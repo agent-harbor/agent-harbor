@@ -59,8 +59,12 @@ repos:
 
       - id: check-added-large-files
         name: check added large files (>1MB)
-        entry: |
-          bash -c 'set -e; limit="$LIMIT"; [ -z "$limit" ] && limit=1048576; rc=0; for f in "$@"; do [ -f "$f" ] || continue; sz=$(stat -c %s "$f" 2>/dev/null || stat -f %z "$f"); if [ "$sz" -gt "$limit" ]; then echo "File too large: $f ($sz bytes)"; rc=1; fi; done; exit $rc' --
+        # Python instead of inline bash because prek on Windows funnels the
+        # entry through an outer `bash -c "cmd file1 file2 ..."`, and files
+        # under `webui/app/src/routes/(app)/...` (SolidJS route groups) put
+        # `(` on that outer command line and kill the parser before the
+        # hook runs. Python takes argv straight from CreateProcess.
+        entry: python3 scripts/hooks/check-added-large-files.py
         language: system
         # Exclude vendored third-party files and source-controlled lockfiles that exceed the size limit.
         exclude: (^third_party/detours-rs/|^yarn\.lock$)
@@ -69,8 +73,9 @@ repos:
 
       - id: check-merge-conflict
         name: check merge conflict markers
-        entry: |
-          bash -c 'set -e; rc=0; for f in "$@"; do [ -f "$f" ] || continue; if rg -n "^(<<<<<<<|=======|>>>>>>>)" --color never --hidden --glob "!*.rej" --no-ignore-vcs -- "$f" >/dev/null; then echo "Merge conflict markers in $f"; rc=1; fi; done; exit $rc' --
+        # Same rationale as check-added-large-files: bash-wrapped one-liners
+        # blow up on `(` in file paths on Windows. Python takes argv straight.
+        entry: python3 scripts/hooks/check-merge-conflict.py
         language: system
         types: [text]
         # Exclude third-party files with header underlines that look like merge conflict markers
@@ -128,7 +133,7 @@ repos:
       # ========================================================================
       - id: cspell
         name: cspell
-        entry: cspell lint --no-progress --cache --config .cspell.json --exclude .obsidian/**
+        entry: cspell --no-must-find-files --no-progress --cache --config .cspell.json --exclude .obsidian/**
         language: system
         files: \.(md)$
         exclude: ^\.ah/
@@ -139,22 +144,14 @@ repos:
       # ========================================================================
       - id: eslint
         name: eslint
-        entry: |
-          bash -c '
-          # Skip in nix build environment
-          if [ -n "${NIX_BUILD_TOP:-}" ]; then
-            echo "Skipping eslint in nix build." >&2
-            exit 0
-          fi
-          if [[ "${NODE_OPTIONS:-}" != *"--max-old-space-size="* ]]; then
-            if [ -n "${NODE_OPTIONS:-}" ]; then
-              export NODE_OPTIONS="${NODE_OPTIONS} --max-old-space-size=${ESLINT_NODE_MAX_OLD_SPACE_SIZE_MB:-8192}"
-            else
-              export NODE_OPTIONS="--max-old-space-size=${ESLINT_NODE_MAX_OLD_SPACE_SIZE_MB:-8192}"
-            fi
-          fi
-          exec yarn run -T eslint --fix "$@"
-          ' --
+        # Python instead of an inline bash script because prek on Windows
+        # funnels the entry through an outer `bash -c "cmd file1 file2 ..."`
+        # and SolidJS route groups (`routes/(app)/...`) put `(` on that
+        # outer command line and kill the parser before eslint runs.
+        # The Python wrapper also batches argv to stay under the Windows
+        # CreateProcess ~8 KiB command-line cap (same budget as the
+        # previous `xargs -s 6000`).
+        entry: python3 scripts/hooks/run-eslint.py
         language: system
         files: \.[jt]s(x?)$
         exclude: (\.obsidian|\.yarn|electron-app|^third_party/|^fixtures/)
@@ -181,7 +178,11 @@ repos:
         name: markdownlint-cli2 (fix)
         # Use --no-globs to disable the .markdownlint-cli2.yaml config's glob pattern,
         # ensuring only the specific files passed by prek are linted (not all specs/**/*.md)
-        entry: markdownlint-cli2 --fix --no-globs
+        #
+        # Wrap the tool in run-node-tool.py so on Windows we bypass the
+        # `.cmd` shim (which re-enters cmd.exe and dies on `(` in paths
+        # like `routes/(app)/…`).
+        entry: python3 scripts/hooks/run-node-tool.py markdownlint-cli2 --fix --no-globs --
         language: system
         files: \.md$
         exclude: ^third_party/
@@ -192,7 +193,10 @@ repos:
       # ========================================================================
       - id: nixfmt
         name: nixfmt
-        entry: nixfmt
+        # `nixfmt` isn't packaged for Windows (there's no native `nixfmt`
+        # binary outside Nix), so run-nixfmt.py short-circuits on Windows.
+        # The Nix devshell / CI (Linux) is the authoritative formatter.
+        entry: python3 scripts/hooks/run-nixfmt.py
         language: system
         files: \.nix$
         types: [file]
@@ -205,7 +209,11 @@ repos:
         # --check --write: check first, then auto-fix
         # --ignore-unknown: skip files prettier doesn't understand
         # --log-level warn: reduce noise
-        entry: prettier --check --ignore-unknown --log-level warn --write
+        #
+        # Wrap the tool in run-node-tool.py so on Windows we bypass the
+        # `.cmd` shim (which re-enters cmd.exe and dies on `(` in paths
+        # like `routes/(app)/…`).
+        entry: python3 scripts/hooks/run-node-tool.py prettier --check --ignore-unknown --log-level warn --write --
         language: system
         types: [text]
         exclude: (\.yarn|^third_party/)
@@ -215,7 +223,24 @@ repos:
       # ========================================================================
       - id: rustfmt
         name: cargo fmt
-        entry: cargo fmt --
+        # On Windows both per-file `cargo fmt -- <files>` and workspace-wide
+        # `cargo fmt --all --` trip MAX_PATH (os error 206) because cargo spawns
+        # rustfmt with long absolute paths that overflow the 260-char limit.
+        # This is a documented Windows toolchain limitation; skip gracefully so
+        # local hook runs succeed, and rely on the Nix devshell / CI (Linux) to
+        # enforce formatting.
+        entry: |
+          bash -c '
+          set -o pipefail
+          out=$(cargo fmt -- "$@" 2>&1)
+          rc=$?
+          if [ $rc -ne 0 ] && printf "%s" "$out" | grep -q "os error 206"; then
+            echo "Skipping cargo fmt: unavailable in this Windows environment (path-length limitation)" >&2
+            exit 0
+          fi
+          printf "%s" "$out"
+          exit $rc
+          ' --
         language: system
         files: \.rs$
         exclude: ^third_party/
@@ -237,17 +262,20 @@ repos:
       # ========================================================================
       - id: spdx-addlicense
         name: SPDX headers (addlicense, fix then fail-on-change)
+        # Hash each file before and after addlicense so we only detect changes
+        # addlicense itself made — not any pre-existing working-tree edits that
+        # `git diff` would also surface (which turned this hook into a false-
+        # positive under `prek --all-files` against a dirty tree).
         entry: |
           bash -c '
           set -euo pipefail
-          # Run addlicense in-place on the files given by prek
+          before=$(sha256sum "$@" 2>/dev/null | sort)
           addlicense -l AGPL-3.0-only -s=only -c "Schelling Point Labs Inc" "$@"
-
-          # If anything changed, fail the hook (so the commit stops).
-          # Users re-stage and commit again, like with formatters.
-          if ! git diff --exit-code -- "$@"; then
+          after=$(sha256sum "$@" 2>/dev/null | sort)
+          if [ "$before" != "$after" ]; then
             echo
-            echo "addlicense inserted SPDX headers in the files above."
+            echo "addlicense inserted SPDX headers in one of these files:"
+            printf "  %s\n" "$@"
             echo "Please review, stage the changes, and re-run your commit."
             exit 1
           fi
@@ -261,6 +289,8 @@ repos:
 
       - id: spdx-addlicense-apache
         name: SPDX headers — Apache-2.0 (public integration surface)
+        # Hash before/after so this doesn't trip on unrelated working-tree edits
+        # under `prek --all-files` (see comment on spdx-addlicense above).
         entry: |
           bash -c '
           set -euo pipefail
@@ -270,11 +300,13 @@ repos:
           # per-file headers: ah-lib (ah-lib/LICENSE) and docs CONTENT (*.md/*.mdx,
           # CC-BY-4.0 via apps/docs.agent-harbor.com/LICENSE) — those extensions are
           # intentionally absent from the file pattern below.
+          before=$(sha256sum "$@" 2>/dev/null | sort)
           addlicense -l Apache-2.0 -s=only -c "Schelling Point Labs Inc" "$@"
-
-          if ! git diff --exit-code -- "$@"; then
+          after=$(sha256sum "$@" 2>/dev/null | sort)
+          if [ "$before" != "$after" ]; then
             echo
-            echo "addlicense inserted Apache-2.0 SPDX headers in the files above."
+            echo "addlicense inserted Apache-2.0 SPDX headers in one of these files:"
+            printf "  %s\n" "$@"
             echo "Please review, stage the changes, and re-run your commit."
             exit 1
           fi

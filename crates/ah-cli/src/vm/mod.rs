@@ -775,14 +775,14 @@ where
     F: FnMut(u32) -> bool,
 {
     while parent_alive(parent_pid) {
-        if cleanup_watchdog_cancelled(cancel_file) {
+        if cleanup_watchdog_cancelled_after_vm_absent(orchestrators, vm_name_or_id, cancel_file)? {
             return Ok(format!(
                 "VM cleanup watchdog for '{vm_name_or_id}' cancelled before parent {parent_pid} exited\n"
             ));
         }
         std::thread::sleep(poll_interval);
     }
-    if cleanup_watchdog_cancelled(cancel_file) {
+    if cleanup_watchdog_cancelled_after_vm_absent(orchestrators, vm_name_or_id, cancel_file)? {
         return Ok(format!(
             "VM cleanup watchdog for '{vm_name_or_id}' cancelled after parent {parent_pid} exited\n"
         ));
@@ -811,15 +811,32 @@ where
     ))
 }
 
-fn cleanup_watchdog_cancelled(cancel_file: Option<&Path>) -> bool {
+fn cleanup_watchdog_cancelled_after_vm_absent(
+    orchestrators: &[&dyn VmOrchestrator],
+    vm_name_or_id: &str,
+    cancel_file: Option<&Path>,
+) -> Result<bool> {
     let Some(path) = cancel_file else {
-        return false;
+        return Ok(false);
     };
     if !path.exists() {
-        return false;
+        return Ok(false);
     }
+
+    // The sentinel marks that normal teardown has completed. Do not let a
+    // stale or forged file become authority to keep a temporary VM alive.
+    if find_vm_optional(orchestrators, vm_name_or_id)?.is_some() {
+        let _ = fs::remove_file(path);
+        tracing::warn!(
+            vm = vm_name_or_id,
+            cancel_file = %path.display(),
+            "ignoring VM cleanup watchdog cancel sentinel because the VM still exists"
+        );
+        return Ok(false);
+    }
+
     let _ = fs::remove_file(path);
-    true
+    Ok(true)
 }
 
 fn process_is_alive(pid: u32) -> bool {
@@ -1097,6 +1114,18 @@ fn state_style(state: &str) -> Style {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unique_vm_test_log(name: &str) -> PathBuf {
+        let dir = PathBuf::from("target/test-logs/ah-cli-vm");
+        fs::create_dir_all(&dir).expect("create VM test log dir");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time")
+            .as_nanos();
+        let path = dir.join(format!("{name}-{}-{nanos}.log", std::process::id()));
+        fs::write(&path, format!("test log for {name}\n")).expect("write VM test log");
+        path
+    }
 
     /// Devcontainer recipes use the Docker-compatible backend. Keep it in the
     /// auto-detection registry so `ah vm build --backend docker` reaches the
@@ -1388,31 +1417,18 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_watchdog_cancel_file_skips_delete() {
-        use ah_vm::VmCreateOptions;
+    fn cleanup_watchdog_cancel_file_skips_delete_after_vm_absent() {
         use ah_vm::mock::MockVmOrchestrator;
 
         let temp = tempfile::tempdir().expect("tempdir");
         let cancel_file = temp.path().join("cancel");
         fs::write(&cancel_file, b"normal teardown").expect("write cancel sentinel");
-        let mock = MockVmOrchestrator::new().with_image("ubuntu:22.04");
-        let vm_id = mock
-            .create_vm(&VmCreateOptions {
-                name: Some("temporary-review-vm"),
-                image: "ubuntu:22.04",
-                cpus: None,
-                memory_mb: None,
-                disk_gb: None,
-                mounts: Vec::new(),
-                ssh_user: None,
-                cloud_init: None,
-            })
-            .expect("create temporary VM");
+        let mock = MockVmOrchestrator::new();
         let orchs: Vec<&dyn VmOrchestrator> = vec![&mock];
 
         let output = run_vm_cleanup_watchdog(
             &orchs,
-            &vm_id,
+            "temporary-review-vm",
             42,
             Duration::from_millis(0),
             Some(&cancel_file),
@@ -1430,8 +1446,69 @@ mod tests {
         );
         assert!(
             mock.calls_for("delete_vm").is_empty(),
-            "cancelled watchdog must not delete a VM during normal teardown"
+            "cancelled watchdog must not delete after normal teardown already removed the VM"
         );
+    }
+
+    #[test]
+    fn cleanup_watchdog_ignores_cancel_file_while_vm_still_exists() {
+        use ah_vm::VmCreateOptions;
+        use ah_vm::mock::MockVmOrchestrator;
+
+        let log_path = unique_vm_test_log("cleanup-watchdog-forged-cancel");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let cancel_file = temp.path().join("cancel");
+        fs::write(&cancel_file, b"forged normal teardown").expect("write forged cancel sentinel");
+        let mock = MockVmOrchestrator::new().with_image("ubuntu:22.04");
+        let vm_id = mock
+            .create_vm(&VmCreateOptions {
+                name: Some("temporary-review-vm"),
+                image: "ubuntu:22.04",
+                cpus: None,
+                memory_mb: None,
+                disk_gb: None,
+                mounts: Vec::new(),
+                ssh_user: None,
+                cloud_init: None,
+            })
+            .expect("create temporary VM");
+        let orchs: Vec<&dyn VmOrchestrator> = vec![&mock];
+        let mut polls = 0;
+
+        let output = run_vm_cleanup_watchdog(
+            &orchs,
+            &vm_id,
+            42,
+            Duration::from_millis(0),
+            Some(&cancel_file),
+            |_| {
+                polls += 1;
+                polls == 1
+            },
+        )
+        .expect("watchdog cleanup should ignore forged sentinel");
+
+        assert!(
+            output.contains("deleted after parent 42 exited"),
+            "forged cancel sentinel must not suppress VM deletion while the VM still exists: {output}; log={} ({} bytes)",
+            log_path.display(),
+            fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
+        );
+        assert!(
+            !cancel_file.exists(),
+            "watchdog should consume the forged one-shot sentinel; log={} ({} bytes)",
+            log_path.display(),
+            fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
+        );
+        let delete_calls = mock.calls_for("delete_vm");
+        assert_eq!(
+            delete_calls.len(),
+            1,
+            "watchdog must still delete the temporary VM after a forged cancel sentinel; log={} ({} bytes)",
+            log_path.display(),
+            fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
+        );
+        assert_eq!(delete_calls[0].args[0], vm_id);
     }
 
     #[test]

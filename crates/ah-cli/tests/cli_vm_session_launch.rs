@@ -58,6 +58,8 @@ struct CapturedLaunchRequest {
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
+    acp_agent_cmd: Option<String>,
+    #[serde(default)]
     fs_snapshots: Option<String>,
     #[serde(default)]
     owner_rest_base_url: Option<String>,
@@ -148,6 +150,7 @@ async fn cli_thin_client_posts_to_rest_endpoint() {
         parent_session_id: Some("parent-session"),
         cwd: Some("/Users/admin/workspace"),
         model: Some("claude-sonnet-4"),
+        acp_agent_cmd: None,
         fs_snapshots: Some("agentfs"),
         owner_rest_base_url: Some(&base_url),
         server_url: &base_url,
@@ -222,6 +225,7 @@ async fn cli_thin_client_skips_optional_fields_when_unset() {
         parent_session_id: None,
         cwd: None,
         model: None,
+        acp_agent_cmd: None,
         fs_snapshots: None,
         owner_rest_base_url: None,
         server_url: &base_url,
@@ -252,6 +256,7 @@ async fn cli_thin_client_skips_optional_fields_when_unset() {
     assert_eq!(body.owner_rest_base_url, None);
     assert_eq!(body.cwd, None);
     assert_eq!(body.model, None);
+    assert_eq!(body.acp_agent_cmd, None);
     assert_eq!(body.fs_snapshots, None);
     assert_eq!(body.tenant_id, None);
     assert_eq!(body.project_id, None);
@@ -328,6 +333,7 @@ async fn cli_thin_client_propagates_timeout_status() {
         parent_session_id: None,
         cwd: None,
         model: None,
+        acp_agent_cmd: None,
         fs_snapshots: None,
         owner_rest_base_url: None,
         server_url: &base_url,
@@ -366,6 +372,7 @@ async fn cli_thin_client_propagates_error_status() {
         parent_session_id: None,
         cwd: None,
         model: None,
+        acp_agent_cmd: None,
         fs_snapshots: None,
         owner_rest_base_url: None,
         server_url: &base_url,

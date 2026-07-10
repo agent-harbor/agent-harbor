@@ -7,7 +7,7 @@
  * Three Solid.js components for the harness session event types:
  * - SubAgentActivityCard: Sub-agent lifecycle events (spawned, progress, completed, failed)
  * - DelegationActivityCard: Delegation phase events with sub-agent counts
- * - OrchestrationActivityCard: REST API orchestration actions with per-kind icons
+ * - OrchestrationActivityCard: REST API orchestration actions
  *
  * All cards wrap the shared ActivityCard component for consistent layout.
  *
@@ -78,22 +78,24 @@ export function SubAgentActivityCard(props: SubAgentActivityCardProps): JSX.Elem
       timestamp={props.timestamp}
       isDimmed={props.isDimmed ?? false}
     >
-      <div class="space-y-1.5" data-testid="sub-agent-card">
-        <div class="flex items-center gap-2 text-xs">
+      <div class="min-w-0 space-y-1.5" data-testid="sub-agent-card">
+        <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs">
           <span
             class={`inline-block w-1.5 h-1.5 rounded-full ${statusDotColor()}`}
             aria-label={`Status: ${props.status ?? 'spawned'}`}
           />
-          <span class="font-mono text-indigo-400/80 text-[10px]">{props.subAgentId}</span>
+          <span class="min-w-0 break-all font-mono text-indigo-400/80 text-[10px]">
+            {props.subAgentId}
+          </span>
           <Show when={props.eventCount && props.eventCount > 0}>
             <span class="text-text-ghost">{'\u00B7'}</span>
             <span class="text-text-ghost">{props.eventCount} events</span>
           </Show>
         </div>
-        <p class="text-xs text-secondary">{props.latestActivity}</p>
+        <p class="text-xs text-secondary break-words">{props.latestActivity}</p>
         <Show when={props.activityLines?.length}>
           <ul class="space-y-0.5 text-[11px] text-muted">
-            <For each={props.activityLines}>{line => <li class="truncate">{line}</li>}</For>
+            <For each={props.activityLines}>{line => <li class="min-w-0 truncate">{line}</li>}</For>
           </ul>
         </Show>
         <Show when={props.onDrillDown}>
@@ -156,8 +158,8 @@ export function DelegationActivityCard(props: DelegationActivityCardProps): JSX.
       timestamp={props.timestamp}
       isDimmed={props.isDimmed ?? false}
     >
-      <div class="space-y-2" data-testid="delegation-card">
-        <div class="flex items-center gap-2">
+      <div class="min-w-0 space-y-2" data-testid="delegation-card">
+        <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
           <span class="text-xs font-semibold uppercase tracking-wide text-teal-400">
             {props.kind}
           </span>
@@ -166,7 +168,7 @@ export function DelegationActivityCard(props: DelegationActivityCardProps): JSX.
           </span>
         </div>
         <Show when={props.description}>
-          <p class="text-sm text-gray-300">{props.description}</p>
+          <p class="text-sm text-gray-300 break-words">{props.description}</p>
         </Show>
         {/* Progress bar */}
         <div class="h-1 w-full rounded-full bg-gray-800 overflow-hidden">
@@ -189,21 +191,30 @@ export function DelegationActivityCard(props: DelegationActivityCardProps): JSX.
 // OrchestrationActivityCard
 // =============================================================================
 
-/**
- * Icon mapping for orchestration event kinds.
- */
-const ORCHESTRATION_ICONS: Record<string, string> = {
-  task_created: '\u2795', // +
-  session_created: '\u25B6', // play
-  snapshot_created: '\uD83D\uDCF8', // camera
-  branch_created: '\uD83D\uDD00', // shuffle
-  milestone_updated: '\uD83C\uDFC1', // flag
-  review_requested: '\uD83D\uDC41', // eye
-  memory_updated: '\uD83E\uDDE0', // brain
-  specs_searched: '\uD83D\uDD0D', // magnifying glass
-  prompt_sent: '\uD83D\uDCAC', // speech bubble
-  session_cancelled: '\u23F9', // stop
-};
+export function displayOrchestrationKind(kind: string): string {
+  switch (kind) {
+    case 'session_log_info':
+    case 'session_log_warn':
+    case 'session_log_error':
+    case 'session_log_debug':
+      return 'session log';
+    case 'tool_started':
+      return 'tool started';
+    case 'tool_finished':
+      return 'tool finished';
+    default:
+      return kind.replace(/_/g, ' ');
+  }
+}
+
+function isSessionLogKind(kind: string): boolean {
+  return (
+    kind === 'session_log_info' ||
+    kind === 'session_log_warn' ||
+    kind === 'session_log_error' ||
+    kind === 'session_log_debug'
+  );
+}
 
 /**
  * Props for the OrchestrationActivityCard component.
@@ -224,34 +235,40 @@ export interface OrchestrationActivityCardProps {
 /**
  * Activity card for orchestration REST API actions.
  *
- * Renders a distinct icon per orchestration kind, with the kind label and
- * a description. Optionally shows the target session ID.
+ * Shows the action in the shared card header and keeps the body focused on
+ * the human-readable description. Optionally shows the target session ID.
  */
 export function OrchestrationActivityCard(props: OrchestrationActivityCardProps): JSX.Element {
-  const icon = () => ORCHESTRATION_ICONS[props.kind] ?? '\uD83C\uDFAF'; // fallback: target
-  const title = () => `${icon()} ${props.kind}: ${props.description}`;
+  const displayKind = () => displayOrchestrationKind(props.kind);
+  const title = () => `${displayKind()}: ${props.description}`;
 
   return (
     <ActivityCard
       type="orchestration"
       title={title()}
+      senderName="Harbor"
+      actionLabel={displayKind()}
       timestamp={props.timestamp}
       isDimmed={props.isDimmed ?? false}
     >
-      <div class="space-y-2" data-testid="orchestration-card">
-        <div class="flex items-center gap-2">
-          <span class="text-lg" aria-hidden="true">
-            {icon()}
-          </span>
-          <span class="text-xs font-semibold uppercase tracking-wide text-amber-400">
-            {props.kind}
-          </span>
-        </div>
-        <p class="text-sm text-gray-300">{props.description}</p>
+      <div class="min-w-0 space-y-2" data-testid="orchestration-card">
+        <Show
+          when={isSessionLogKind(props.kind)}
+          fallback={<p class="text-sm text-gray-300 break-words">{props.description}</p>}
+        >
+          <pre
+            class="max-h-80 min-w-0 overflow-auto whitespace-pre-wrap break-words rounded border border-white/10 bg-black/20 p-2 font-mono text-xs leading-relaxed text-gray-300"
+            data-testid="session-log-message"
+          >
+            {props.description}
+          </pre>
+        </Show>
         <Show when={props.targetSessionId}>
-          <div class="flex items-center gap-1.5 text-xs text-gray-500">
+          <div class="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-gray-500">
             <span>Target:</span>
-            <span class="font-mono text-amber-300/80">{props.targetSessionId}</span>
+            <span class="min-w-0 break-all font-mono text-amber-300/80">
+              {props.targetSessionId}
+            </span>
           </div>
         </Show>
       </div>

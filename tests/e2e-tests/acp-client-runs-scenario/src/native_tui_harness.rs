@@ -172,6 +172,38 @@ const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 /// keep it in sync here rather than depending on the agent type's
 /// internal API. The same `.claude.json` shape is also used by the
 /// project's `scripts/manual-test-agent-start.py`.
+/// Detect a native agent CLI's version by running `<bin> --version` and
+/// extracting the first semver-like token (e.g. `2.1.123`, optionally with a
+/// pre-release/build suffix like `1.19.0-rc.1`). Returns `None` if the binary is
+/// absent or prints nothing parseable. Used to thread the real version to the
+/// mock proxy so its version-exact question-capability model classifies the
+/// scripted question as Supported (see the call site in `initialize`).
+fn detect_agent_version(native_bin: &str) -> Option<String> {
+    let output = std::process::Command::new(native_bin).arg("--version").output().ok()?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // Scan for the first `N.N.N` (with optional `-suffix`) token.
+    for token in text.split(|c: char| c.is_whitespace() || c == '(' || c == ')') {
+        let core = token.trim_start_matches('v');
+        let mut parts = core.splitn(3, '.');
+        let (a, b, c) = (parts.next(), parts.next(), parts.next());
+        if let (Some(a), Some(b), Some(c)) = (a, b, c) {
+            let major_ok = !a.is_empty() && a.chars().all(|ch| ch.is_ascii_digit());
+            let minor_ok = !b.is_empty() && b.chars().all(|ch| ch.is_ascii_digit());
+            // Patch may carry a suffix: `123`, `123-rc.1`, `0-acp`.
+            let patch_num = c.split(['-', '+']).next().unwrap_or("");
+            let patch_ok = !patch_num.is_empty() && patch_num.chars().all(|ch| ch.is_ascii_digit());
+            if major_ok && minor_ok && patch_ok {
+                return Some(core.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn write_claude_onboarding_skip(
     home_dir: &Path,
     repo_dir: &Path,
@@ -248,6 +280,13 @@ fn write_claude_onboarding_skip(
         "sonnet45MigrationComplete": true,
         "changelogLastFetched": timestamp_ms,
         "shiftEnterKeyBindingInstalled": true,
+        // Claude's FIRST-RUN theme picker ("Choose the text style…") is a
+        // SEPARATE gate from onboarding: it appears whenever `theme` is unset,
+        // even with hasCompletedOnboarding=true. Without it, real claude under
+        // the recorder PTY blocks on the theme menu (a numbered list the
+        // native-TUI recognizer can even false-match as a question) and never
+        // reaches the actual AskUserQuestion. Pin a theme to skip it.
+        "theme": "dark",
         "hasCompletedOnboarding": true,
         "lastOnboardingVersion": "2.1.138",
         "hasOpusPlanDefault": false,
@@ -261,6 +300,148 @@ fn write_claude_onboarding_skip(
     let config_path = home_dir.join(".claude.json");
     fs::write(&config_path, serde_json::to_string_pretty(&config)?)?;
     Ok(())
+}
+
+/// Seed `<home>/.gemini/settings.json` so real Gemini CLI skips its first-run
+/// onboarding (theme picker + auth-method selection) and starts straight at the
+/// composer. Mirrors the production `ah-agents::gemini` config: Gemini reads
+/// `~/.gemini/settings.json` (relative to `HOME`), so the per-test HOME isolates
+/// it. Workspace trust is handled by the `GEMINI_CLI_TRUST_WORKSPACE=true` env on
+/// the launch command.
+fn write_gemini_onboarding_skip(home_dir: &Path) -> std::io::Result<()> {
+    let gemini_dir = home_dir.join(".gemini");
+    fs::create_dir_all(&gemini_dir)?;
+    // Gemini 0.40.x settings.json uses NESTED sections, and the auth method is
+    // `security.auth.selectedType` — NOT a flat `selectedAuthType`. Pinning it to
+    // `gemini-api-key` skips the interactive "How would you like to authenticate?"
+    // picker (which otherwise blocks before the composer and even false-matches as
+    // a question). Mirrors ah-agents::gemini::setup_onboarding_skip.
+    let settings = serde_json::json!({
+        "general": {
+            "disableAutoUpdate": true,
+            "disableUpdateNag": true,
+        },
+        "ide": {
+            "enabled": false,
+            "hasSeenNudge": true,
+        },
+        "ui": {
+            "hideTips": true,
+        },
+        "security": {
+            "auth": {
+                "selectedType": "gemini-api-key",
+            },
+        },
+    });
+    fs::write(
+        gemini_dir.join("settings.json"),
+        serde_json::to_string_pretty(&settings)?,
+    )?;
+    Ok(())
+}
+
+/// Seed `<home>/.qwen/settings.json` so real qwen-code skips its first-run
+/// onboarding (theme picker + auth-method selection) and starts straight at the
+/// composer. qwen-code is a fork of Gemini CLI, so it reads the same nested
+/// `settings.json` shape — just under `~/.qwen/` instead of `~/.gemini/` (relative
+/// to `HOME`, which the per-test HOME isolates). Mirrors `write_gemini_onboarding_skip`
+/// but adapts auth: qwen authenticates via the OpenAI-compatible surface
+/// (`OPENAI_BASE_URL`/`OPENAI_API_KEY`), so `security.auth.selectedType` is pinned
+/// to `openai` to skip the interactive "How would you like to authenticate?" picker.
+fn write_qwen_onboarding_skip(home_dir: &Path) -> std::io::Result<()> {
+    let qwen_dir = home_dir.join(".qwen");
+    fs::create_dir_all(&qwen_dir)?;
+    // qwen-code inherits Gemini 0.40.x's NESTED settings.json sections; the auth
+    // method is `security.auth.selectedType` — NOT a flat `selectedAuthType`.
+    // Pinning it to `openai` (qwen's OpenAI-compatible auth) skips the interactive
+    // "How would you like to authenticate?" picker (which otherwise blocks before
+    // the composer and even false-matches as a question).
+    let settings = serde_json::json!({
+        "general": {
+            "disableAutoUpdate": true,
+            "disableUpdateNag": true,
+        },
+        "ide": {
+            "enabled": false,
+            "hasSeenNudge": true,
+        },
+        "ui": {
+            "hideTips": true,
+        },
+        "security": {
+            "auth": {
+                "selectedType": "openai",
+            },
+        },
+    });
+    fs::write(
+        qwen_dir.join("settings.json"),
+        serde_json::to_string_pretty(&settings)?,
+    )?;
+    Ok(())
+}
+
+/// Pre-write GitHub Copilot CLI config under `<home>/.copilot` so real copilot
+/// skips its interactive folder-trust dialog at startup.
+///
+/// Captured first-hand from github-copilot-cli 1.0.40 driven under a PTY: on a
+/// fresh HOME, copilot renders a "Confirm folder trust — Do you trust the files
+/// in this folder? 1. Yes / 2. Yes, and remember / 3. No (Esc)" numbered dialog
+/// BEFORE it processes any prompt (it never reaches the LLM/tool-approval surface
+/// while parked there). Copilot persists trust in `~/.copilot/config.json` under
+/// the camelCase key `trustedFolders` (NOT the snake_case `trusted_folders` the
+/// ah-agents launcher wrote for older builds — copilot 1.0.40 rewrites it), and
+/// tracks onboarding via `firstLaunchAt`. Pre-seeding both skips the dialog so
+/// copilot reaches its composer and, after the prompt, its genuine tool-approval
+/// consent surface. User settings (theme) live in `settings.json`.
+fn write_copilot_onboarding_skip(home_dir: &Path) -> std::io::Result<()> {
+    let copilot_dir = home_dir.join(".copilot");
+    fs::create_dir_all(&copilot_dir)?;
+    let working = home_dir.to_string_lossy().to_string();
+    // config.json: managed-automatically file holding trustedFolders + firstLaunchAt.
+    let config = serde_json::json!({
+        "trustedFolders": [".", working],
+        "firstLaunchAt": "2026-03-11T00:00:00.000Z",
+    });
+    fs::write(
+        copilot_dir.join("config.json"),
+        serde_json::to_string_pretty(&config)?,
+    )?;
+    // settings.json: user settings; pin the theme so no theme picker renders.
+    let settings = serde_json::json!({
+        "theme": "dark",
+    });
+    fs::write(
+        copilot_dir.join("settings.json"),
+        serde_json::to_string_pretty(&settings)?,
+    )?;
+    Ok(())
+}
+
+/// Write the amp settings file the RA-Amp native-TUI path needs and return its
+/// path.
+///
+/// Captured first-hand from amp-cli (build g64087b) driven under a PTY (see
+/// `crates/amp-poc-backend/SPEC.md`). Three settings are load-bearing for the
+/// approval round-trip:
+/// - `amp.url` points amp at the mock proxy's amp backend (RivetKit / thread-
+///   actor endpoints under `/api/*` + `/actors/*`).
+/// - `amp.permissions:[{tool:"Bash", action:"ask"}]` forces the Bash tool to
+///   resolve to `ask` — amp otherwise runs tools without asking, so the native
+///   "Approval Required" dialog never renders.
+/// - `amp.showWelcome:false` dismisses the first-run "Welcome to Amp / Space to
+///   continue" splash that would otherwise block the composer.
+fn write_amp_settings(home_dir: &Path, amp_url: &str) -> std::io::Result<PathBuf> {
+    fs::create_dir_all(home_dir)?;
+    let settings_path = home_dir.join("amp-settings.json");
+    let settings = serde_json::json!({
+        "amp.url": amp_url,
+        "amp.showWelcome": false,
+        "amp.permissions": [{"tool": "Bash", "action": "ask"}],
+    });
+    fs::write(&settings_path, serde_json::to_string_pretty(&settings)?)?;
+    Ok(settings_path)
 }
 
 fn collect_session_search_dirs(root: &Path, dirs: &mut Vec<PathBuf>) {
@@ -417,6 +598,13 @@ pub struct NativeTuiHarness {
     /// chained MITM-style proxy in front of a scenario-driven backend) and
     /// needs the harness to point the agent at an externally-managed port.
     external_proxy: bool,
+
+    /// Enable the recorder's unattended native-TUI question pipe
+    /// (Agent-Question-Automation M12). Only meaningful with `use_recorder`: the
+    /// recorder is launched with `--native-tui-auto-answer` so a question the
+    /// real agent renders on its terminal is detected, parked, and answered by
+    /// the Manager injecting the selection keystrokes into the PTY.
+    native_tui_auto_answer: bool,
 }
 
 impl NativeTuiHarness {
@@ -473,7 +661,14 @@ impl NativeTuiHarness {
             task_manager_socket,
             recorder: Mutex::new(None),
             external_proxy,
+            native_tui_auto_answer: false,
         }
+    }
+
+    /// Enable/disable the recorder's unattended native-TUI question pipe. Set by
+    /// the builder; only takes effect with `use_recorder`.
+    pub fn set_native_tui_auto_answer(&mut self, enabled: bool) {
+        self.native_tui_auto_answer = enabled;
     }
 
     /// Check if terminal output capture is enabled.
@@ -633,8 +828,15 @@ impl NativeTuiHarness {
             self.scenario_path.display()
         );
 
-        // Convert tokio::process::Command to a std Command for ProxyHandle
-        let mut std_cmd = tokio::process::Command::new("llm-api-proxy");
+        // Resolve the FRESHLY-BUILT workspace `llm-api-proxy` (target/debug),
+        // NOT a bare `$PATH` lookup: a stale PATH proxy predates newer scenario
+        // events (e.g. the Agent-Capability-Model CM0 `enterPlanMode` event) and
+        // fails scenario parsing with "data did not match any variant of untagged
+        // enum TimelineEvent". `resolve_or_build_binary` prefers/builds the
+        // workspace binary from this checkout.
+        let proxy_bin = crate::workspace_binaries::resolve_or_build_binary("llm-api-proxy")
+            .context("resolve/build the workspace llm-api-proxy binary")?;
+        let mut std_cmd = tokio::process::Command::new(&proxy_bin);
         std_cmd
             .arg("test-server")
             .arg("--port")
@@ -643,6 +845,67 @@ impl NativeTuiHarness {
             .arg(&self.scenario_path)
             .arg("--agent-type")
             .arg(self.agent_type.proxy_agent_type());
+
+        // Enable the proxy's request-archive so a first-seen agent's tool-bearing
+        // request is captured into the cross-version corpus
+        // (agent-requests/<agent>/<version>/tools.json). Mirrors the orchestrator:
+        // default to a THROWAWAY temp dir so normal test runs never mutate the
+        // git-tracked fixtures, but RESPECT an existing LLM_API_PROXY_AGENT_REQUESTS_DIR
+        // so a developer can point it at the checked-in `agent-requests/` to refresh
+        // / grow the corpus. Without this the archive override is unset, so the
+        // proxy's observed-request capture never fires for the native-TUI matrix.
+        if std::env::var_os("LLM_API_PROXY_AGENT_REQUESTS_DIR").is_none() {
+            let scratch = self.working_dir.join(format!(
+                "llm-api-proxy-agent-requests-{}",
+                uuid::Uuid::new_v4()
+            ));
+            std_cmd.env("LLM_API_PROXY_AGENT_REQUESTS_DIR", scratch);
+        }
+
+        // Thread the REAL native-agent version to the proxy. Its question-capability
+        // model is version-EXACT for some agents (e.g. Claude `AskUserQuestion` is
+        // absent from `-acp` builds, so the registry only marks specific CLI
+        // versions Supported). Without the version the proxy resolves it to
+        // "unknown", `classify(...)` returns Invalid, and the scripted question tool
+        // call is NEVER emitted — the agent silently skips straight to the follow-up,
+        // so a native-TUI question round-trip can appear to "continue" without any
+        // real question ever being asked. Detect it from the native binary.
+        if let Some(native_bin) = self.agent_type.native_tui_binary() {
+            if let Some(version) = detect_agent_version(native_bin) {
+                info!(agent = ?self.agent_type, %version, "threading native agent version to proxy");
+                std_cmd.arg("--agent-version").arg(version);
+            } else {
+                warn!(
+                    agent = ?self.agent_type,
+                    "could not detect native agent version; proxy question-capability \
+                     classification may fall back to \"unknown\" and skip the scripted question"
+                );
+            }
+        }
+
+        // Opt-in (AH_DEBUG_AHR): make the proxy log the RESPONSE bodies it serves,
+        // so a native-TUI question investigation can confirm whether the scripted
+        // question tool call (e.g. Claude `AskUserQuestion`) was actually emitted.
+        if std::env::var("AH_DEBUG_AHR").is_ok() {
+            std_cmd.arg("--log-responses").arg("--log-body");
+        }
+
+        // RA-Amp: the proxy mounts the amp RivetKit backend (amp_poc_backend::
+        // amp_proto) on its router. Point it at a marker + framelog under the
+        // per-test working dir via the same env vars the standalone POC binary
+        // reads. The backend leases a `Bash: touch <marker>` tool over the
+        // thread-actor protocol, so real amp renders its native "Approval Required"
+        // dialog; on approval amp runs the gated tool and the marker lands
+        // (the authoritative filesystem continuation proof). The framelog records
+        // every WS frame, including amp's `executor_tool_result{status:done}`.
+        if matches!(self.agent_type, AgentType::Amp) {
+            std_cmd.env("AMP_POC_MARKER", self.working_dir.join("amp-marker"));
+            std_cmd.env(
+                "AMP_POC_FRAMELOG",
+                self.working_dir.join("amp-framelog.jsonl"),
+            );
+            std_cmd.env("RUST_LOG", "info,amp_proto=debug");
+        }
 
         // Spawn the proxy
         let proxy =
@@ -779,13 +1042,61 @@ impl NativeTuiHarness {
 
         info!("Recorder agent command: {}", agent_cmd);
 
-        // Configure recorder options
+        // Configure recorder options. Thread the agent identity so the recorder's
+        // native-TUI question pipe (Agent-Question-Automation M12) selects the
+        // right recognizer, and enable unattended auto-answer when requested.
+        //
+        // The native-TUI question recognizer is now **screen-size-adaptive**
+        // (M13): the recorder threads its ACTUAL PTY geometry into the vt100
+        // emulation and re-sizes on `PtyEvent::Resize`, so a question the agent
+        // paints anywhere on screen (e.g. codex rendering near the bottom of a
+        // 40-row PTY) is emulated at the same geometry and recognized. The M12
+        // hack that forced the wrapped agent's PTY to 80x24 whenever auto-answer
+        // was active is therefore removed — the harness runs at its natural size,
+        // and the post-hoc `.ahr` stream scan recognizes against that same size.
+        // RA-Amp: amp is a Bun-based Ink TUI whose terminal rendering is corrupted,
+        // and whose RivetKit bootstrap is stalled, by the recorder's LD_PRELOAD
+        // command-trace shim (`libah_command_trace_shim`). ROOT CAUSE (verified
+        // first-hand by decoding the failing `.ahr`): the shim is injected into amp
+        // regardless of `AH_CMDTRACE_DISABLE_SHIM` — that env only disables the
+        // shim's passthrough REWRITE, not the LD_PRELOAD injection or its INFO
+        // logging. The result is a 3.7 KB recording whose ENTIRE terminal content is
+        // shim spam (`Socket path configured`, `Shim Ready`, `self-reported`), amp's
+        // engine WS frozen at engine-init (no `client_append_user_msg`, no
+        // `tool_lease`), and no composer, splash, or dialog ever rendered — the
+        // prompt is dropped because amp never reaches a usable composer.
+        //
+        // The FIX is to pass `--no-monitoring` to the recorder for amp, which
+        // suppresses the shim injection ENTIRELY (`inject_command_trace_shim =
+        // !args.no_monitoring && …` in ah-tui `record.rs`). amp does not need
+        // command-trace rewriting for this round-trip — the proxy amp backend leases
+        // the `Bash: touch <marker>` tool and amp runs it locally, so the marker
+        // lands and the framelog carries `executor_tool_result{done}` without the
+        // shim. The native-TUI question pipe (`--agent-software amp` +
+        // `--native-tui-auto-answer`) is INDEPENDENT of monitoring, so it stays
+        // fully wired to recognize + answer amp's Approval Required dialog.
+        let mut env_vars: Vec<(String, String)> = Vec::new();
+        let mut no_monitoring = false;
+        if matches!(self.agent_type, AgentType::Amp) {
+            no_monitoring = true;
+            // Belt-and-suspenders: also silence any shim/hook logging in case the
+            // shim is loaded via a route `--no-monitoring` does not cover (e.g. an
+            // externally-preloaded lib), so amp's PTY paint stays clean.
+            env_vars.push(("AH_CMDTRACE_DISABLE_SHIM".into(), "1".into()));
+            env_vars.push(("STACKABLE_HOOKS_LOG".into(), "0".into()));
+            env_vars.push(("AH_CMDTRACE_LOG".into(), "0".into()));
+        }
+
         let options = RecorderOptions {
             out_file: self.ahr_output_file.clone(),
             task_manager_socket: self.task_manager_socket.clone(),
             headless: true, // Always headless for automated tests
             cols: Some(DEFAULT_COLS),
             rows: Some(DEFAULT_ROWS),
+            agent_software: Some(self.agent_type.binary_name().to_string()),
+            native_tui_auto_answer: self.native_tui_auto_answer,
+            no_monitoring,
+            env_vars,
             ..Default::default()
         };
 
@@ -795,16 +1106,54 @@ impl NativeTuiHarness {
             .context("Failed to spawn ah agent record")?;
 
         info!(
-            "Agent spawned via recorder (pid={:?}, ipc_socket={})",
+            "Agent spawned via recorder (pid={:?}, session_socket={})",
             recorder.pid(),
-            recorder.ipc_socket().display()
+            recorder.session_socket().display()
         );
 
         // Store the recorder handle
         *self.recorder.lock().unwrap() = Some(recorder);
 
-        // Give the agent time to start up and render its UI
-        tokio::time::sleep(Duration::from_millis(2000)).await;
+        // Give the agent time to start up and render its UI before any input is
+        // injected. Codex 0.128's native TUI loads skills/config and paints its
+        // composer over several seconds; injecting the prompt before it is ready
+        // drops the keystrokes and no turn (and no session file) is ever started.
+        // Claude Code likewise loads its full TUI (marketplace/plugins banner,
+        // model line) after clearing the onboarding-skip gates before its composer
+        // accepts input — under the recorder it needs the same generous settle, or
+        // the prompt is dropped and no session `.jsonl` is ever created ("Failed to
+        // find session file").
+        let startup_wait = match self.agent_type {
+            // Gemini's Ink TUI does auth + MCP init + sandbox setup before its
+            // composer accepts input; it needs a longer settle than Codex/Claude or
+            // the injected prompt is dropped and the composer stays empty. Qwen
+            // (Gemini-CLI fork) has the same Ink startup cost, so it gets the same
+            // generous settle.
+            AgentType::Gemini | AgentType::Qwen => Duration::from_millis(12000),
+            // Copilot's Ink TUI runs offline detection, workspace init (session
+            // store), IDE-lock scan, and skill/LSP setup before its composer
+            // accepts input; under the recorder it needs a generous settle or the
+            // injected prompt is dropped and no turn is ever started.
+            AgentType::Copilot => Duration::from_millis(12000),
+            // OpenCode's interactive TUI (RA-OpenCode consent path, recorder only)
+            // performs a one-time SQLite DB migration on a fresh HOME and boots its
+            // Bubble Tea UI before the composer accepts input; under the recorder it
+            // needs a generous settle or the injected prompt is dropped and no turn
+            // starts. (The non-recorder `opencode run` path never reaches here.)
+            AgentType::OpenCode if self.use_recorder => Duration::from_millis(12000),
+            // Amp's native TUI first connects the BARE-framed userActor engine WS,
+            // creates the thread actor, and completes the executor bootstrap before
+            // its composer accepts input. Rather than a blind fixed settle (which
+            // races amp's variable Bun/RivetKit bootstrap and drops the prompt),
+            // RA-Amp gates the prompt injection on amp's OWN readiness signals in
+            // `send_amp_prompt_readiness_gated` (framelog `engine-init` →
+            // `client_append_user_msg`). This startup_wait only covers recorder +
+            // PTY spin-up; the real readiness wait happens at inject time.
+            AgentType::Amp => Duration::from_millis(2000),
+            AgentType::Codex | AgentType::ClaudeCode => Duration::from_millis(5000),
+            _ => Duration::from_millis(2000),
+        };
+        tokio::time::sleep(startup_wait).await;
 
         Ok(())
     }
@@ -855,12 +1204,20 @@ impl NativeTuiHarness {
                 // We generate the config here and store the path for later use by
                 // send_opencode_run_command().
                 let api_style = self.agent_type.preferred_api_style();
+                // RA-OpenCode consent round-trip: when driven under the recorder's
+                // native-TUI auto-answer pipe, gate tool execution so opencode
+                // renders its "△ Permission required" approval dialog (its genuine
+                // native consent surface) for the pipe to recognize + answer. In the
+                // plain `opencode run` path (no recorder) tools stay ungated so the
+                // non-interactive session completes without a dialog.
+                let gate_permissions = self.use_recorder && self.native_tui_auto_answer;
                 let config_path = config_gen::generate_opencode_config_with_options(
                     &self.working_dir,
                     &config_gen::ConfigOptions::new()
                         .with_proxy_port(self.proxy_port)
                         .with_session_id(uuid::Uuid::new_v4().to_string())
-                        .with_api_style(api_style),
+                        .with_api_style(api_style)
+                        .with_gate_permissions(gate_permissions),
                 )
                 .context("Failed to generate OpenCode config")?;
 
@@ -965,6 +1322,89 @@ impl NativeTuiHarness {
                 cmd.arg("--always-approve");
                 cmd.arg("--no-subagents");
             }
+            AgentType::Gemini => {
+                // Gemini native TUI: point at the mock proxy, isolate config under
+                // the per-test HOME, and skip onboarding + workspace trust.
+                let base_url = format!("http://localhost:{}", self.proxy_port);
+                if let Err(e) = write_gemini_onboarding_skip(&self.working_dir) {
+                    warn!("Failed to pre-write gemini onboarding-skip settings: {}", e);
+                }
+                cmd = CommandBuilder::new("gemini");
+                cmd.env("HOME", &self.working_dir);
+                cmd.env("USERPROFILE", &self.working_dir);
+                cmd.env("GEMINI_API_KEY", "test-session");
+                cmd.env("GOOGLE_GEMINI_BASE_URL", &base_url);
+                cmd.env("GEMINI_CLI_TRUST_WORKSPACE", "true");
+            }
+            AgentType::Qwen => {
+                // Qwen native TUI (Gemini-CLI fork): point at the mock proxy, isolate
+                // config under the per-test HOME, and skip onboarding + workspace
+                // trust. Unlike Gemini's native `generateContent`, qwen-code speaks
+                // an OpenAI-compatible API and reads OPENAI_BASE_URL/OPENAI_API_KEY.
+                // The base URL MUST include the `/v1` suffix (OpenAI clients append
+                // `/chat/completions`): the mock proxy serves `/v1/chat/completions`
+                // (and aliases qwen/DashScope's `/compatible-mode/v1/...`), so a bare
+                // host yields 404s (mirrors Codex's `.../v1`).
+                let base_url = format!("http://localhost:{}/v1", self.proxy_port);
+                if let Err(e) = write_qwen_onboarding_skip(&self.working_dir) {
+                    warn!("Failed to pre-write qwen onboarding-skip settings: {}", e);
+                }
+                cmd = CommandBuilder::new("qwen");
+                cmd.env("HOME", &self.working_dir);
+                cmd.env("USERPROFILE", &self.working_dir);
+                cmd.env("OPENAI_API_KEY", "test-session");
+                cmd.env("OPENAI_BASE_URL", &base_url);
+                cmd.env("GEMINI_CLI_TRUST_WORKSPACE", "true");
+            }
+            AgentType::Copilot => {
+                // Copilot native TUI over BYOK (no GitHub auth): point at the mock
+                // proxy via COPILOT_PROVIDER_BASE_URL (which MUST end in `/v1` — the
+                // proxy serves `/v1/chat/completions`), send a dummy Bearer key, pin
+                // the model, select the completions wire, and force offline so no
+                // GitHub traffic is attempted. Config/onboarding (folder-trust) is
+                // isolated + skipped under the per-test HOME's ~/.copilot. Copilot is
+                // launched WITHOUT --allow-all-tools so its on-screen tool-approval
+                // prompt renders for the recorder pipe to recognize + answer; only
+                // --allow-all-paths is set to skip the file-path gate.
+                let base_url = format!("http://localhost:{}/v1", self.proxy_port);
+                if let Err(e) = write_copilot_onboarding_skip(&self.working_dir) {
+                    warn!("Failed to pre-write copilot onboarding-skip config: {}", e);
+                }
+                cmd = CommandBuilder::new("copilot");
+                cmd.arg("--allow-all-paths");
+                cmd.arg("--no-color");
+                cmd.env("HOME", &self.working_dir);
+                cmd.env("USERPROFILE", &self.working_dir);
+                cmd.env("COPILOT_PROVIDER_BASE_URL", &base_url);
+                cmd.env("COPILOT_PROVIDER_API_KEY", "test");
+                cmd.env("COPILOT_MODEL", "gpt-4o");
+                cmd.env("COPILOT_PROVIDER_WIRE_API", "completions");
+                cmd.env("COPILOT_OFFLINE", "true");
+            }
+            AgentType::Amp => {
+                // Amp native TUI: point at the mock proxy's amp RivetKit backend
+                // via AMP_URL, write the amp settings (gate Bash to `ask` + skip the
+                // welcome splash) into the per-test HOME, and isolate amp's data
+                // dirs under it. The proxy leases a `Bash: touch <marker>` tool over
+                // the thread-actor protocol, so real amp renders its native
+                // "Approval Required" dialog for the recorder pipe to answer.
+                let amp_url = format!("http://localhost:{}", self.proxy_port);
+                let settings_path = write_amp_settings(&self.working_dir, &amp_url)
+                    .context("write amp settings")?;
+                cmd = CommandBuilder::new("amp");
+                cmd.arg("--no-ide");
+                cmd.arg("--no-notifications");
+                cmd.arg("--settings-file");
+                cmd.arg(settings_path.to_string_lossy().as_ref());
+                cmd.env("HOME", &self.working_dir);
+                cmd.env("USERPROFILE", &self.working_dir);
+                cmd.env("AMP_URL", &amp_url);
+                cmd.env("AMP_API_KEY", "test-session");
+                cmd.env(
+                    "AMP_HOME",
+                    self.working_dir.join(".amp").to_string_lossy().as_ref(),
+                );
+            }
             AgentType::MockAgent => {
                 // MockAgent doesn't have a native TUI mode
                 anyhow::bail!("MockAgent does not support native TUI mode");
@@ -1020,8 +1460,37 @@ impl NativeTuiHarness {
                 // anti-hang env vars described in the matching branch of
                 // `build_agent_command` above (telemetry kill-switch,
                 // per-test HOME, and the Nix-wrapper executable override).
+                //
+                // CRITICAL: the recorder path (this string builder) does NOT go
+                // through `build_agent_command`, so it must write the
+                // onboarding-skip `.claude.json` itself. Without it, real claude
+                // launches into a FRESH config and blocks on the theme picker →
+                // API-key approval → login menu, never reaching the actual
+                // AskUserQuestion (and the recognizer can even false-match the
+                // numbered theme menu as a "question").
+                //
+                // Claude Code IGNORES `HOME` for its config/session storage — it
+                // uses `CLAUDE_CONFIG_DIR` (falling back to the developer's REAL
+                // ~/.claude). So HOME-based isolation silently leaks into (and
+                // reads onboarding state from) the real ~/.claude. We isolate via
+                // `CLAUDE_CONFIG_DIR=<working_dir>/.claude`: the onboarding-skip
+                // config is written INSIDE it (`.claude.json`), the trust/project
+                // key is the CWD (`working_dir`), and sessions land in
+                // `<working_dir>/.claude/projects/<encoded-cwd>` where
+                // `get_session_directory` looks. HOME is still set for good measure.
+                let config_dir = self.working_dir.join(".claude");
+                if let Err(e) =
+                    write_claude_onboarding_skip(&config_dir, &self.working_dir, "test-session")
+                {
+                    warn!(
+                        "Failed to pre-write claude onboarding-skip config; \
+                         claude may hang on the welcome/login screen: {}",
+                        e
+                    );
+                }
                 let base_url = format!("http://localhost:{}", self.proxy_port);
                 let home_str = self.working_dir.to_string_lossy().to_string();
+                let config_dir_str = config_dir.to_string_lossy().to_string();
                 let executable_env =
                     if let Some(path) = crate::agent_launcher::find_compatible_claude_binary() {
                         format!(
@@ -1031,11 +1500,22 @@ impl NativeTuiHarness {
                     } else {
                         String::new()
                     };
+                // `--dangerously-skip-permissions`: after real Claude answers the
+                // AskUserQuestion it proceeds to the scripted post-answer `runCmd`
+                // (a Bash tool call), which Claude otherwise GATES behind a
+                // tool-permission prompt ("Do you want to proceed? 1. Yes / 2. …").
+                // That gate is NOT the agent question under test — it blocks the
+                // continuation-proof command from ever running (notes.md stays
+                // unwritten → continued=false). Skipping tool permissions lets the
+                // genuine AskUserQuestion round-trip complete end-to-end; the
+                // question itself is unaffected (it is a genuine question, not a
+                // permission gate).
                 let mut cmd = format!(
                     "ANTHROPIC_BASE_URL={} ANTHROPIC_API_KEY=test-session \
-                     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
-                     HOME={} USERPROFILE={}{} claude",
+                     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 CLAUDE_CONFIG_DIR={} \
+                     HOME={} USERPROFILE={}{} claude --dangerously-skip-permissions",
                     shell_escape::escape(base_url.into()),
+                    shell_escape::escape(config_dir_str.into()),
                     shell_escape::escape(home_str.clone().into()),
                     shell_escape::escape(home_str.into()),
                     executable_env,
@@ -1052,13 +1532,68 @@ impl NativeTuiHarness {
                 Ok(cmd)
             }
             AgentType::Codex => {
-                // Codex needs OpenAI API environment
                 let base_url = format!("http://localhost:{}/v1", self.proxy_port);
-                Ok(format!(
-                    "OPENAI_BASE_URL={} CODEX_API_KEY=test-session {}",
-                    shell_escape::escape(base_url.into()),
-                    self.agent_type.binary_name()
-                ))
+                if self.native_tui_auto_answer {
+                    // Native-TUI question path (Agent-Question-Automation M12): launch
+                    // the REAL native `codex` interactive TUI (NOT `codex-acp`, which
+                    // is a stdio ACP JSON-RPC server with no terminal UI and therefore
+                    // can never render a question). Point it at the mock proxy via a
+                    // custom OpenAI-compatible model provider (the same shape
+                    // ah-agents::codex uses), and disable approvals/sandbox so it runs
+                    // unattended under the recorder. Plan-mode entry is driven
+                    // separately by the CM0 enterPlanMode event
+                    // (resolved_native_mode_entries / inject_mode_entry).
+                    let codex_home = self.working_dir.join(".codex");
+                    let _ = fs::create_dir_all(&codex_home);
+                    // Pre-trust the working directory so codex 0.128 skips its
+                    // interactive "Do you trust the contents of this directory?"
+                    // startup dialog — otherwise codex sits on that prompt under
+                    // the recorder PTY, never sends a request to the mock proxy,
+                    // and no session/rollout file is ever written.
+                    self.write_codex_trust_config(&codex_home)?;
+                    let home = self.working_dir.to_string_lossy().to_string();
+                    let provider = format!(
+                        "model_providers.aharbor={{ name = \"aharbor\", base_url = \"{base_url}\", \
+                         env_key = \"OPENAI_API_KEY\", wire_api = \"responses\" }}"
+                    );
+                    // Apply any resolved LaunchFlag mode-entry (Agent-Capability-Model
+                    // CM0) on the codex command line — for Codex this is
+                    // `-c features.default_mode_request_user_input=true`, which makes
+                    // `request_user_input` available in the default collaboration mode
+                    // (codex-cli 0.128.0). Applied at LAUNCH, not injected into the PTY.
+                    let launch_flags = self.resolved_launch_flag_args();
+                    let launch_flag_suffix = if launch_flags.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " {}",
+                            launch_flags
+                                .into_iter()
+                                .map(|arg| shell_escape::escape(arg.into()).into_owned())
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        )
+                    };
+                    Ok(format!(
+                        "OPENAI_API_KEY=test-session CODEX_API_KEY=test-session \
+                         OPENAI_BASE_URL={base} CODEX_HOME={home_esc}/.codex HOME={home_esc} codex \
+                         -c {provider} \
+                         -c model_provider=\"aharbor\" \
+                         -c model=\"gpt-5.2-codex\" \
+                         -c approval_policy=\"never\" \
+                         -c sandbox_mode=\"danger-full-access\"{launch_flag_suffix}",
+                        base = shell_escape::escape(base_url.clone().into()),
+                        home_esc = shell_escape::escape(home.clone().into()),
+                        provider = shell_escape::escape(provider.into()),
+                    ))
+                } else {
+                    // Non-question native path keeps the historical codex-acp wrapper.
+                    Ok(format!(
+                        "OPENAI_BASE_URL={} CODEX_API_KEY=test-session {}",
+                        shell_escape::escape(base_url.into()),
+                        self.agent_type.binary_name()
+                    ))
+                }
             }
             AgentType::Goose => {
                 // Goose needs OpenAI-style environment
@@ -1104,6 +1639,159 @@ impl NativeTuiHarness {
                     shell_escape::escape(home_str.into()),
                 ))
             }
+            AgentType::Gemini => {
+                // Gemini native TUI: mock-proxy base URL, isolated config under the
+                // per-test HOME, onboarding + workspace-trust skipped.
+                //
+                // Approval mode `--yolo` (source-backed against gemini-cli v0.40.1):
+                // yolo does NOT blanket-auto-answer `ask_user`. Its policy
+                // (`packages/core/src/policy/policies/yolo.toml`) has an EXPLICIT
+                // high-priority rule keeping `ask_user` interactive even in YOLO
+                // ("Ask-user tool always requires user interaction", decision
+                // =ask_user=, interactive=true), so the genuine `ask_user` picker
+                // still RENDERS for the recorder pipe to answer — while every OTHER
+                // tool falls to the `*` → allow rule, so the post-answer
+                // `run_shell_command` (the echo → notes.md) is AUTO-APPROVED with no
+                // second consent surface. Under `--approval-mode auto_edit` `ask_user`
+                // also renders, but the echo raises a `run_shell_command` approval the
+                // pipe must additionally answer; `--yolo` removes that second surface
+                // so the round-trip's continuation (notes.md write) is deterministic.
+                // (The earlier "yolo auto-answers ask_user" observation predated the
+                // `kind`→`type` args fix, when `ask_user` could not render in ANY mode.)
+                let base_url = format!("http://localhost:{}", self.proxy_port);
+                if let Err(e) = write_gemini_onboarding_skip(&self.working_dir) {
+                    warn!("Failed to pre-write gemini onboarding-skip settings: {}", e);
+                }
+                let home_str = self.working_dir.to_string_lossy().to_string();
+                Ok(format!(
+                    "HOME={} USERPROFILE={} GEMINI_API_KEY=test-session \
+                     GOOGLE_GEMINI_BASE_URL={} GEMINI_CLI_TRUST_WORKSPACE=true \
+                     gemini --yolo",
+                    shell_escape::escape(home_str.clone().into()),
+                    shell_escape::escape(home_str.into()),
+                    shell_escape::escape(base_url.into()),
+                ))
+            }
+            AgentType::Qwen => {
+                // Qwen native TUI (Gemini-CLI fork): mock-proxy base URL over the
+                // OpenAI-compatible surface (OPENAI_BASE_URL/OPENAI_API_KEY, NOT
+                // Gemini's GOOGLE_GEMINI_BASE_URL), isolated config under the
+                // per-test HOME, onboarding + workspace-trust skipped.
+                //
+                // Approval mode `--yolo` (inherited from gemini-cli): yolo does NOT
+                // blanket-auto-answer `ask_user`. The Gemini-lineage policy keeps
+                // `ask_user` interactive even in YOLO ("Ask-user tool always requires
+                // user interaction"), so the genuine `ask_user` picker still RENDERS
+                // for the recorder pipe to answer — while every OTHER tool falls to
+                // the `*` → allow rule, so the post-answer `run_shell_command` (the
+                // echo → notes.md) is AUTO-APPROVED with no second consent surface.
+                // `--yolo` thus removes the second shell-approval surface so the
+                // round-trip's continuation (notes.md write) is deterministic.
+                // Base URL MUST include `/v1` (OpenAI clients append
+                // `/chat/completions`); the proxy serves `/v1/chat/completions`,
+                // so a bare host 404s. Mirrors Codex's `.../v1`.
+                let base_url = format!("http://localhost:{}/v1", self.proxy_port);
+                if let Err(e) = write_qwen_onboarding_skip(&self.working_dir) {
+                    warn!("Failed to pre-write qwen onboarding-skip settings: {}", e);
+                }
+                let home_str = self.working_dir.to_string_lossy().to_string();
+                Ok(format!(
+                    "HOME={} USERPROFILE={} OPENAI_API_KEY=test-session \
+                     OPENAI_BASE_URL={} GEMINI_CLI_TRUST_WORKSPACE=true \
+                     qwen --yolo",
+                    shell_escape::escape(home_str.clone().into()),
+                    shell_escape::escape(home_str.into()),
+                    shell_escape::escape(base_url.into()),
+                ))
+            }
+            AgentType::Copilot => {
+                // Copilot native TUI over BYOK (no GitHub auth) under the recorder.
+                // The base URL MUST end in `/v1` (the proxy serves
+                // `/v1/chat/completions`). Config/onboarding (folder-trust) is
+                // isolated + skipped under the per-test HOME's ~/.copilot. Launched
+                // WITHOUT --allow-all-tools so copilot's on-screen tool-approval
+                // prompt renders for the recorder pipe to recognize + answer; only
+                // --allow-all-paths skips the file-path gate. --no-color keeps the
+                // vt100 stream clean for the recognizer.
+                let base_url = format!("http://localhost:{}/v1", self.proxy_port);
+                if let Err(e) = write_copilot_onboarding_skip(&self.working_dir) {
+                    warn!("Failed to pre-write copilot onboarding-skip config: {}", e);
+                }
+                let home_str = self.working_dir.to_string_lossy().to_string();
+                Ok(format!(
+                    "HOME={} USERPROFILE={} COPILOT_PROVIDER_BASE_URL={} \
+                     COPILOT_PROVIDER_API_KEY=test COPILOT_MODEL=gpt-4o \
+                     COPILOT_PROVIDER_WIRE_API=completions COPILOT_OFFLINE=true \
+                     copilot --allow-all-paths --no-color",
+                    shell_escape::escape(home_str.clone().into()),
+                    shell_escape::escape(home_str.into()),
+                    shell_escape::escape(base_url.into()),
+                ))
+            }
+            AgentType::Amp => {
+                // Amp native TUI under the recorder (RA-Amp). Point amp at the mock
+                // proxy's amp RivetKit backend via AMP_URL, write the amp settings
+                // (gate Bash → `ask` + skip the welcome splash) into the per-test
+                // HOME, isolate amp's data under it, and launch the interactive amp
+                // TUI. The proxy leases a `Bash: touch <marker>` tool over the
+                // thread-actor protocol so real amp renders its native "Approval
+                // Required" dialog for the recorder pipe to recognize + answer.
+                let amp_url = format!("http://localhost:{}", self.proxy_port);
+                let settings_path = write_amp_settings(&self.working_dir, &amp_url)
+                    .context("write amp settings")?;
+                let home_str = self.working_dir.to_string_lossy().to_string();
+                let amp_home = self.working_dir.join(".amp").to_string_lossy().to_string();
+                let settings_str = settings_path.to_string_lossy().to_string();
+                // Set the shim-disable + log-silence vars INLINE in the command
+                // (the recorder builds the PTY child's env from the `--` command's
+                // own assignments, so recorder-process `cmd.env` overrides do NOT
+                // reach amp — the inline form is the reliable path). RA-Amp does not
+                // need command-trace rewriting; disabling the LD_PRELOAD shim keeps
+                // amp's PTY clean and its Bun/RivetKit bootstrap fast enough to reach
+                // its native dialog within the drive window.
+                // Emit amp's internal debug log to the per-test working dir so the
+                // RA-Amp round-trip's bootstrap/composer timing can be inspected
+                // first-hand (engine WS connect, executor bootstrap) when diagnosing
+                // a drive failure. `--no-monitoring` (RecorderOptions) already
+                // suppresses the LD_PRELOAD command-trace shim, so these are purely
+                // diagnostic.
+                let amp_log =
+                    self.working_dir.join("amp-internal.log").to_string_lossy().to_string();
+                // AMP_SKIP_UPDATE_CHECK=1 matches the standalone POC's env (its
+                // `/bin/amp` Nix wrapper sets it): the test amp binary lives at a
+                // "non-standard binary path" (a Nix store libexec), so amp's first-run
+                // update checker would otherwise render an interactive update WARNING.
+                // Setting it removes that variable from the drive so the ONLY residual
+                // is amp's Ink render loop (see `send_amp_prompt_readiness_gated` and
+                // the RA-Amp (None,_) skip in matrix_native_tui.rs for the true,
+                // first-hand-characterized residual: amp's Ink TUI stalls on its
+                // startup splash under the recorder's headless PTY — the SAME binary +
+                // backend reach the composer + Approval dialog + marker under a bare
+                // `pty.fork()`).
+                // NO_ANIMATION=1 is a REAL amp env var (verified in the binary:
+                // detectAnimationSupport() returns "disabled" when it is set). Under
+                // the recorder's headless portable_pty PTS, amp's frame-delta welcome
+                // ANIMATION never converges (Bug #1, verified first-hand) so its Ink
+                // TUI stalls on the "Orb" splash and never mounts the composer. With
+                // the animation DISABLED, amp paints a static welcome and mounts the
+                // interactive composer ("? for shortcuts" appears) under the SAME
+                // recorder PTY — the prerequisite for the prompt to be accepted +
+                // submitted (client_append_user_msg) and the Approval dialog to render.
+                Ok(format!(
+                    "AH_CMDTRACE_DISABLE_SHIM=1 STACKABLE_HOOKS_LOG=0 AH_CMDTRACE_LOG=0 \
+                     AMP_SKIP_UPDATE_CHECK=1 NO_ANIMATION=1 \
+                     AMP_LOG_LEVEL=debug AMP_LOG_FILE={} \
+                     HOME={} USERPROFILE={} AMP_HOME={} AMP_URL={} \
+                     AMP_API_KEY=test-session \
+                     amp --no-ide --no-notifications --settings-file {}",
+                    shell_escape::escape(amp_log.into()),
+                    shell_escape::escape(home_str.clone().into()),
+                    shell_escape::escape(home_str.into()),
+                    shell_escape::escape(amp_home.into()),
+                    shell_escape::escape(amp_url.into()),
+                    shell_escape::escape(settings_str.into()),
+                ))
+            }
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not support native TUI mode")
             }
@@ -1127,6 +1815,25 @@ impl NativeTuiHarness {
     /// `None` otherwise.
     pub fn ahr_output_file(&self) -> Option<&Path> {
         self.ahr_output_file.as_deref()
+    }
+
+    /// Write a codex `config.toml` into `codex_home` that marks the harness
+    /// working directory as a trusted project, so codex 0.128 skips its startup
+    /// trust dialog. The recorder spawns codex with `cwd = working_dir`, so the
+    /// project key must match that path (canonicalized to survive symlinked temp
+    /// roots). Any `-c` overrides on the command line still merge over this file.
+    fn write_codex_trust_config(&self, codex_home: &Path) -> Result<()> {
+        let project = self
+            .working_dir
+            .canonicalize()
+            .unwrap_or_else(|_| self.working_dir.clone())
+            .to_string_lossy()
+            .to_string();
+        let config_path = codex_home.join("config.toml");
+        let contents = format!("[projects.\"{project}\"]\ntrust_level = \"trusted\"\n");
+        fs::write(&config_path, contents)
+            .with_context(|| format!("write codex trust config at {}", config_path.display()))?;
+        Ok(())
     }
 
     fn prepare_grok_home(&self) -> Result<PathBuf> {
@@ -1163,6 +1870,20 @@ impl NativeTuiHarness {
     /// for a session file to appear in that directory. Once a session file is
     /// found, it creates the appropriate watcher for that file.
     async fn start_session_watcher(&self) -> Result<()> {
+        // Amp has no watchable transcript file the RA-Amp round-trip depends on
+        // (it caches threads under ~/.local/share/amp/threads only after a turn
+        // commits, which does not happen within the drive window). The round-trip
+        // asserts on the recorder `.ahr` + the leased tool's marker + the proxy
+        // framelog, so skip the (up-to-90s) session-file wait entirely and run
+        // without an event stream — the `send_prompt` caller treats this as
+        // non-fatal under native-TUI auto-answer.
+        if matches!(self.agent_type, AgentType::Amp) {
+            anyhow::bail!(
+                "Amp has no watchable session-transcript file for the RA-Amp round-trip; \
+                 proceeding without an event stream (asserts on .ahr / marker / framelog)"
+            );
+        }
+
         // Determine the session directory based on agent type
         let session_dir = self.get_session_directory()?;
 
@@ -1171,9 +1892,14 @@ impl NativeTuiHarness {
             session_dir.display()
         );
 
-        // Wait for the agent to create a session file
+        // Wait for the agent to create a session file. The timeout is generous
+        // because a real native-TUI agent (esp. Claude) loads its full TUI, calls
+        // the mock LLM, and only THEN writes its first session `.jsonl` — and on a
+        // heavily loaded CI/dev host (build farms can push load past 100) that
+        // whole path runs many× slower. A tight 30s bound turns a slow-but-healthy
+        // startup into a spurious "Failed to find session file" skip.
         let session_file = self
-            .find_session_file(&session_dir, Duration::from_secs(30))
+            .find_session_file(&session_dir, Duration::from_secs(90))
             .await
             .context("Failed to find session file")?;
 
@@ -1182,10 +1908,23 @@ impl NativeTuiHarness {
             session_file.display()
         );
 
-        // Create the watcher
-        let (mut watcher, agent_type) = create_watcher_for_path(&session_file)
-            .await
-            .context("Failed to create session watcher")?;
+        // Create the watcher. The native-TUI auto-answer (Manager) path asserts on
+        // the recorder `.ahr` + the scenario's file effect, NOT on session-watcher
+        // events, and some agents (e.g. Gemini) have no registered session-file
+        // watcher. In that mode a watcher-creation failure is non-fatal: log it and
+        // proceed without an event stream rather than aborting the whole round-trip.
+        let (mut watcher, agent_type) = match create_watcher_for_path(&session_file).await {
+            Ok(pair) => pair,
+            Err(e) if self.native_tui_auto_answer => {
+                warn!(
+                    "No session-file watcher for {} ({e}); proceeding without an event \
+                     stream (native-TUI auto-answer asserts on the .ahr, not events)",
+                    session_file.display()
+                );
+                return Ok(());
+            }
+            Err(e) => return Err(e).context("Failed to create session watcher"),
+        };
 
         debug!("Created watcher for agent type: {:?}", agent_type);
 
@@ -1222,6 +1961,23 @@ impl NativeTuiHarness {
 
         loop {
             if start.elapsed() > timeout {
+                // Diagnostic: dump what the agent ACTUALLY wrote under its projects
+                // root, so a path-encoding mismatch (expected dir vs the dir the
+                // agent chose) is distinguishable from "agent never started a turn".
+                if let Some(projects_root) = session_dir.parent() {
+                    let siblings: Vec<String> = std::fs::read_dir(projects_root)
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .map(|e| e.file_name().to_string_lossy().to_string())
+                        .collect();
+                    warn!(
+                        expected = %session_dir.display(),
+                        projects_root = %projects_root.display(),
+                        actual_dirs = ?siblings,
+                        "session-file timeout: projects-root contents (path-encoding check)"
+                    );
+                }
                 anyhow::bail!(
                     "Timeout waiting for session file in {} (waited {:?})",
                     session_dir.display(),
@@ -1296,6 +2052,28 @@ impl NativeTuiHarness {
             }
             AgentType::Grok => {
                 let mut dirs = Vec::new();
+                collect_session_search_dirs(session_dir, &mut dirs);
+                dirs
+            }
+            AgentType::Gemini => {
+                // Gemini nests chat logs under ~/.gemini/tmp/<project-hash>/; search
+                // the tmp root and its child dirs.
+                let mut dirs = vec![session_dir.to_path_buf()];
+                collect_session_search_dirs(session_dir, &mut dirs);
+                dirs
+            }
+            AgentType::Qwen => {
+                // Qwen (Gemini-CLI fork) nests chat logs under
+                // ~/.qwen/tmp/<project-hash>/ mirroring Gemini; search the tmp root
+                // and its child dirs.
+                let mut dirs = vec![session_dir.to_path_buf()];
+                collect_session_search_dirs(session_dir, &mut dirs);
+                dirs
+            }
+            AgentType::Copilot => {
+                // Copilot nests per-session state under
+                // ~/.copilot/session-state/<uuid>/; search the root and child dirs.
+                let mut dirs = vec![session_dir.to_path_buf()];
                 collect_session_search_dirs(session_dir, &mut dirs);
                 dirs
             }
@@ -1380,13 +2158,13 @@ impl NativeTuiHarness {
 
         match self.agent_type {
             AgentType::OpenCode => {
-                // OpenCode 1.14.x stores live session data in SQLite. The
+                // Current OpenCode stores live session data in SQLite. The
                 // OpenCodeSessionWatcher detects the SQLite format from the
                 // `.db` extension and reads message/part rows directly.
                 //
                 // Keep the older 1.1.x metadata-file pattern for compatibility
                 // with older locally-pinned OpenCode builds.
-                file_name == "opencode-stable.db"
+                matches!(file_name.as_ref(), "opencode.db" | "opencode-stable.db")
                     || (file_name.starts_with("ses_") && file_name.ends_with(".json"))
             }
             AgentType::ClaudeCode => {
@@ -1394,8 +2172,12 @@ impl NativeTuiHarness {
                 file_name.ends_with(".jsonl")
             }
             AgentType::Codex => {
-                // Codex: *.rollout.jsonl
-                file_name.ends_with(".rollout.jsonl")
+                // Codex 0.128 writes rollout files named
+                // `rollout-<timestamp>-<uuid>.jsonl` under
+                // `$CODEX_HOME/sessions/YYYY/MM/DD/`. Older codex builds used the
+                // `<id>.rollout.jsonl` suffix; accept both.
+                (file_name.starts_with("rollout-") && file_name.ends_with(".jsonl"))
+                    || file_name.ends_with(".rollout.jsonl")
             }
             AgentType::Goose => {
                 // Goose: *.jsonl (typically with YYYYMMDD_HHMMSS prefix)
@@ -1404,6 +2186,36 @@ impl NativeTuiHarness {
             AgentType::Grok => {
                 // Grok: chat_history.jsonl under ~/.grok/sessions/<encoded-cwd>/<uuid>/
                 file_name == "chat_history.jsonl"
+            }
+            AgentType::Gemini => {
+                // Gemini CLI writes chat logs/checkpoints under ~/.gemini/tmp/<hash>/.
+                // Best-effort pattern; the session-file-timeout diagnostic dumps the
+                // actual layout on the first live run so this can be tightened.
+                file_name.ends_with(".json") || file_name.ends_with(".jsonl")
+            }
+            AgentType::Qwen => {
+                // Qwen (Gemini-CLI fork) writes chat logs/checkpoints under
+                // ~/.qwen/tmp/<hash>/ mirroring Gemini. Best-effort pattern; the
+                // session-file-timeout diagnostic dumps the actual layout on the
+                // first live run so this can be tightened.
+                file_name.ends_with(".json") || file_name.ends_with(".jsonl")
+            }
+            AgentType::Copilot => {
+                // Copilot stores per-session state under ~/.copilot/session-state/
+                // <session-uuid>/ (workspace.yaml + checkpoints/) rather than a
+                // transcript JSONL. The RA-Copilot round-trip proves continuation via
+                // the authoritative filesystem effect (notes.md) + the recorder's
+                // .ahr, not via session-file watching, so this pattern is best-effort.
+                file_name == "workspace.yaml" || file_name.ends_with(".jsonl")
+            }
+            AgentType::Amp => {
+                // Amp caches threads under ~/.local/share/amp/threads/T-*.json.
+                // The RA-Amp round-trip proves the flow via the authoritative
+                // filesystem effect (the leased tool's marker) + the recorder's
+                // .ahr, not via session-file watching, so this pattern is
+                // best-effort (the auto-answer path treats a missing watcher as
+                // non-fatal).
+                file_name.starts_with("T-") && file_name.ends_with(".json")
             }
             AgentType::MockAgent => false,
         }
@@ -1417,7 +2229,8 @@ impl NativeTuiHarness {
     ///
     /// # Session Directory Locations
     ///
-    /// - OpenCode 1.14.x: `~/.local/share/opencode/opencode-stable.db` (SQLite)
+    /// - OpenCode current SQLite: `~/.local/share/opencode/opencode.db`
+    /// - OpenCode stable-channel SQLite: `~/.local/share/opencode/opencode-stable.db`
     /// - OpenCode 1.1.x: `~/.local/share/opencode/storage/session/` (multi-directory structure)
     /// - ClaudeCode: `~/.claude/projects/<encoded-path>/`
     /// - Codex: `~/.codex/sessions/YYYY/MM/DD/`
@@ -1441,16 +2254,32 @@ impl NativeTuiHarness {
         let path = match self.agent_type {
             AgentType::OpenCode => self.working_dir.join(".local/share/opencode"),
             AgentType::ClaudeCode => {
-                // Claude Code: ~/.claude/projects/<encoded-path>/<session-id>.jsonl
-                // The path encoding replaces '/' with '-', keeping the leading dash.
-                // For example, /tmp/foo becomes -tmp-foo
-                let encoded_path = self.working_dir.to_string_lossy().replace('/', "-");
-                PathBuf::from(&home).join(".claude/projects").join(encoded_path)
+                // Claude Code: $CLAUDE_CONFIG_DIR/projects/<encoded-path>/<session-id>.jsonl.
+                // Claude IGNORES `HOME` for its config/session storage and uses
+                // `CLAUDE_CONFIG_DIR` (falling back to the REAL ~/.claude) — so the
+                // recorder command sets `CLAUDE_CONFIG_DIR=<working_dir>/.claude` to
+                // isolate each test (mirroring the Codex `CODEX_HOME` handling
+                // below). We must therefore look under that per-test config dir, NOT
+                // the harness process's real $HOME/.claude (which would never
+                // contain this run's freshly-created session and also pollutes the
+                // developer's real ~/.claude/projects).
+                // Claude's project-dir encoding replaces BOTH '/' and '.' with '-'
+                // (e.g. `/home/u/.aht/.tmpX` → `-home-u--aht--tmpX`), so a dotted
+                // temp path like `/…/.aht-…/.tmpXXXX` becomes `…--aht-…--tmpXXXX`.
+                // Encoding only '/' misses the dotted segments and the watcher never
+                // finds the freshly-created session file.
+                let encoded_path = self.working_dir.to_string_lossy().replace(['/', '.'], "-");
+                self.working_dir.join(".claude/projects").join(encoded_path)
             }
             AgentType::Codex => {
-                // Codex: ~/.codex/sessions/YYYY/MM/DD/<session-id>.rollout.jsonl
+                // Codex: $CODEX_HOME/sessions/YYYY/MM/DD/<session-id>.rollout.jsonl.
+                // Both the PTY launch (`build_agent_command`) and the recorder
+                // command string set `CODEX_HOME=<working_dir>/.codex` (and
+                // `HOME=<working_dir>`) so each test is isolated, so we must look
+                // under the per-test working dir — NOT the harness process's real
+                // $HOME.
                 let now = chrono::Utc::now();
-                PathBuf::from(&home).join(".codex/sessions").join(format!(
+                self.working_dir.join(".codex/sessions").join(format!(
                     "{}/{:02}/{:02}",
                     now.format("%Y"),
                     now.format("%m"),
@@ -1465,6 +2294,37 @@ impl NativeTuiHarness {
                 // Grok: ~/.grok/sessions/<url-encoded-cwd>/<session-uuid>/
                 let encoded_cwd = url_encode_absolute_path(&self.working_dir);
                 self.working_dir.join(".grok/sessions").join(encoded_cwd)
+            }
+            AgentType::Gemini => {
+                // Gemini CLI stores per-project chat logs/checkpoints under
+                // ~/.gemini/tmp/<project-hash>/ (HOME = per-test working_dir). The
+                // exact <hash> is discovered from the first live run's diagnostic;
+                // find_newest_session_file searches child dirs under this root.
+                self.working_dir.join(".gemini/tmp")
+            }
+            AgentType::Qwen => {
+                // Qwen (Gemini-CLI fork) stores per-project chat logs/checkpoints
+                // under ~/.qwen/tmp/<project-hash>/ (HOME = per-test working_dir),
+                // mirroring Gemini. The exact <hash> is discovered from the first
+                // live run's diagnostic; find_newest_session_file searches child dirs
+                // under this root.
+                self.working_dir.join(".qwen/tmp")
+            }
+            AgentType::Copilot => {
+                // Copilot stores per-session state under
+                // ~/.copilot/session-state/<session-uuid>/ (HOME = per-test
+                // working_dir). find_newest_session_file searches child dirs under
+                // this root. The RA-Copilot continuation proof is notes.md, not the
+                // session file, so this is a best-effort location.
+                self.working_dir.join(".copilot/session-state")
+            }
+            AgentType::Amp => {
+                // Amp caches threads under ~/.local/share/amp/threads/ (data root
+                // set via AMP_HOME/HOME = per-test working_dir). The RA-Amp
+                // continuation proof is the leased tool's marker + the recorder's
+                // .ahr, not the thread cache, so this is a best-effort location and a
+                // missing watcher is non-fatal under native-TUI auto-answer.
+                self.working_dir.join(".local/share/amp/threads")
             }
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not have a session directory");
@@ -1528,39 +2388,276 @@ impl NativeTuiHarness {
         }
     }
 
-    /// Send input to the agent via the recorder's IPC socket.
+    /// Resolve the scenario's native mode-transition events
+    /// (`enterPlanMode` / `enterMode`, Agent-Capability-Model CM0) against the
+    /// agent this harness is driving, returning the native entry mechanisms to
+    /// execute (in timeline order) BEFORE the scripted turn.
     ///
-    /// This injects input through the `ah agent record` IPC protocol, which
-    /// then forwards it to the agent's PTY. This method blocks while waiting
-    /// for the async IPC operation to complete.
-    fn send_recorder_input(&self, input: &str) -> Result<()> {
-        debug!("Sending input via recorder IPC: {}", input);
+    /// Each event's agent-restriction metadata is resolved through the capability
+    /// model ([`EnterModeData::dispatch`]): an agent that matches AND offers the
+    /// mode yields its native entry mechanism; an agent that does not match the
+    /// restriction or genuinely lacks the mode is a benign SKIP (no-op); an agent
+    /// that should have the mode but has no known entry is a hard failure.
+    fn resolved_native_mode_entries(
+        &self,
+    ) -> Result<Vec<ah_scenario_format::agent_question::ModeEntryMechanism>> {
+        use ah_scenario_format::{EnterModeDispatch, TimelineEvent};
 
-        let mut recorder_guard = self.recorder.lock().unwrap();
-        let recorder = recorder_guard.as_mut().context("Recorder not available")?;
+        let Some((agent, version)) = self.agent_type.registry_agent() else {
+            return Ok(Vec::new());
+        };
 
-        // Append newline to simulate Enter key press
-        let input_with_newline = format!("{}\n", input);
-
-        // Use tokio runtime to execute async inject_input
-        // This is necessary because send_pty_input is called from sync context
-        let rt = tokio::runtime::Handle::try_current();
-        match rt {
-            Ok(handle) => {
-                // We're already in an async context, use block_on
-                // Note: This works because we're in a multi-threaded runtime
-                std::thread::scope(|_| {
-                    handle.block_on(async { recorder.inject_input(&input_with_newline).await })
-                })
-                .context("Failed to inject input via recorder")?;
-            }
-            Err(_) => {
-                // No runtime available - this shouldn't happen in tests
-                anyhow::bail!("No tokio runtime available for recorder input injection");
+        let mut mechanisms = Vec::new();
+        for tagged in &self.scenario.timeline {
+            let (data, is_plan_sugar) = match &tagged.event {
+                TimelineEvent::EnterPlanMode {
+                    enter_plan_mode, ..
+                } => (enter_plan_mode, true),
+                TimelineEvent::EnterMode { enter_mode, .. } => (enter_mode, false),
+                _ => continue,
+            };
+            match data.dispatch(is_plan_sugar, agent, Some(version)) {
+                EnterModeDispatch::Drive { mode_id, mechanism } => {
+                    info!(
+                        "native-TUI mode entry (CM0): driving {:?} into `{}` via {:?}",
+                        self.agent_type, mode_id, mechanism
+                    );
+                    mechanisms.push(mechanism);
+                }
+                EnterModeDispatch::Skip { reason } => {
+                    info!(
+                        "native-TUI mode entry (CM0) skipped for {:?}: {}",
+                        self.agent_type, reason
+                    );
+                }
+                EnterModeDispatch::Fail { reason } => {
+                    anyhow::bail!(
+                        "native-TUI mode entry (CM0) failed for {:?}: {}",
+                        self.agent_type,
+                        reason
+                    );
+                }
             }
         }
+        Ok(mechanisms)
+    }
 
-        debug!("Sent input via recorder: {}", input);
+    /// Resolve the scenario's native mode-transition events and return only the
+    /// [`ModeEntryMechanism::LaunchFlag`] entries, split into the argv tokens to
+    /// append to the agent's launch command line (Agent-Capability-Model CM0).
+    ///
+    /// A `LaunchFlag` mode-entry (e.g. Codex's
+    /// `-c features.default_mode_request_user_input=true`) is applied when
+    /// SPAWNING the agent — NOT injected into the running PTY like a
+    /// `SlashCommand`/`KeyChord`. This is called by the command builders so the
+    /// flag is present on the process argv from the start.
+    fn resolved_launch_flag_args(&self) -> Vec<String> {
+        use ah_scenario_format::agent_question::ModeEntryMechanism;
+        let mechanisms = match self.resolved_native_mode_entries() {
+            Ok(m) => m,
+            Err(_) => return Vec::new(),
+        };
+        let mut args = Vec::new();
+        for mechanism in mechanisms {
+            if let ModeEntryMechanism::LaunchFlag(flag) = mechanism {
+                // A launch flag may carry multiple whitespace-separated argv
+                // tokens (e.g. `-c key=value`); split them so the caller can add
+                // each as a distinct argument.
+                args.extend(flag.split_whitespace().map(str::to_string));
+            }
+        }
+        args
+    }
+
+    /// Execute a resolved native mode-entry mechanism by injecting it into the
+    /// agent's PTY (Agent-Capability-Model CM0 playback in the native-TUI path).
+    ///
+    /// Only `SlashCommand`/`KeyChord`/`AcpSetMode` are handled here; a
+    /// `LaunchFlag` mechanism is applied at agent-spawn time (see
+    /// [`Self::resolved_launch_flag_args`]) and is a no-op during PTY playback.
+    fn inject_mode_entry(
+        &self,
+        mechanism: &ah_scenario_format::agent_question::ModeEntryMechanism,
+    ) -> Result<()> {
+        use ah_scenario_format::agent_question::ModeEntryMechanism;
+        match mechanism {
+            // Type the slash command into the composer, followed by Enter
+            // (send_pty_input / recorder inject append the newline).
+            ModeEntryMechanism::SlashCommand(cmd) => {
+                info!("injecting native mode-entry slash command: {}", cmd);
+                self.send_pty_input(cmd)
+            }
+            // Raw key-chord escape sequence (e.g. Shift+Tab) — inject verbatim.
+            ModeEntryMechanism::KeyChord(bytes) => {
+                let seq = String::from_utf8_lossy(bytes).to_string();
+                info!(
+                    "injecting native mode-entry key chord ({} bytes)",
+                    bytes.len()
+                );
+                self.send_recorder_input_raw(&seq)
+            }
+            // A launch flag is applied at spawn time (resolved_launch_flag_args),
+            // not injected mid-session — a no-op during PTY playback.
+            ModeEntryMechanism::LaunchFlag(flag) => {
+                debug!(
+                    "native mode-entry launch flag {:?} already applied at agent spawn; \
+                     nothing to inject at playback time",
+                    flag
+                );
+                Ok(())
+            }
+            // ACP set_mode has no native-TUI analogue.
+            ModeEntryMechanism::AcpSetMode(mode) => {
+                warn!(
+                    "native mode-entry via ACP set_mode ({:?}) is not applicable to the \
+                     native-TUI path; ignoring",
+                    mode
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// Inject raw bytes (no trailing newline) into the agent's PTY via the
+    /// recorder session socket (or the direct PTY writer when not using the
+    /// recorder).
+    fn send_recorder_input_raw(&self, input: &str) -> Result<()> {
+        if self.use_recorder {
+            return self.inject_bytes_via_recorder(input.as_bytes().to_vec());
+        }
+        let mut writer_guard = self.pty_writer.lock().unwrap();
+        if let Some(ref mut writer) = *writer_guard {
+            writer.write_all(input.as_bytes()).context("Failed to write raw PTY input")?;
+            writer.flush().context("Failed to flush PTY")?;
+            Ok(())
+        } else {
+            anyhow::bail!("PTY writer not available for raw injection");
+        }
+    }
+
+    /// Send a prompt to the agent via the recorder's session socket, then submit
+    /// it with a SEPARATE Enter keystroke after a short pause.
+    ///
+    /// This injects through the current `ah agent record` wire protocol (a
+    /// length-prefixed SSZ `TaskManagerMessage::InjectInput` frame written to the
+    /// recorder's `--session-socket`, forwarded to the agent's PTY). The text and
+    /// the submit key are sent as TWO separate injections — mirroring the
+    /// recorder's own `--initial-input` handling (`split_initial_input_submit` in
+    /// record.rs). A native TUI composer (e.g. codex) treats a single paste that
+    /// ends in a newline as a literal newline in the composer rather than a turn
+    /// submit; only a distinct Enter (`\r`) keystroke after the text has settled
+    /// actually submits the turn. It blocks until both injections complete.
+    fn send_recorder_input(&self, input: &str) -> Result<()> {
+        debug!("Sending input via recorder session socket: {}", input);
+        // 1) the prompt text (no trailing newline)
+        self.inject_bytes_via_recorder(input.as_bytes().to_vec())?;
+        // 2) let the composer render the pasted text, then submit with Enter
+        std::thread::sleep(Duration::from_millis(500));
+        self.inject_bytes_via_recorder(vec![b'\r'])?;
+        debug!("Sent input + submit via recorder: {}", input);
+        Ok(())
+    }
+
+    /// Inject raw bytes into the wrapped agent's PTY through the recorder's
+    /// `--session-socket`, using the current length-prefixed SSZ
+    /// `TaskManagerMessage::InjectInput` protocol.
+    ///
+    /// `send_pty_input` (and thus this method) is called from a SYNC context that
+    /// may already be running inside the test's tokio runtime, so we must not
+    /// `block_on` the current runtime thread (that panics with "Cannot start a
+    /// runtime from within a runtime"). We resolve the socket path, then perform
+    /// the connect+write on a DEDICATED OS thread with its own current-thread
+    /// runtime, joining for the result — safe regardless of the caller's runtime
+    /// flavor.
+    fn inject_bytes_via_recorder(&self, bytes: Vec<u8>) -> Result<()> {
+        let socket_path = {
+            let guard = self.recorder.lock().unwrap();
+            let recorder = guard.as_ref().context("Recorder not available")?;
+            recorder.session_socket().to_path_buf()
+        };
+
+        let frame = ah_core::task_manager_wire::TaskManagerMessage::InjectInput(bytes)
+            .to_length_prefixed_bytes();
+
+        std::thread::spawn(move || -> Result<()> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("build recorder-inject runtime")?;
+            rt.block_on(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut socket = ah_ipc::connect(&socket_path)
+                    .await
+                    .context("connect recorder session socket")?;
+                socket.write_all(&frame).await.context("write InjectInput frame")?;
+                socket.flush().await.context("flush InjectInput frame")?;
+                // The recorder's session-socket handler (record.rs
+                // `setup_session_socket`) streams the buffered PTY backlog to every
+                // follower BEFORE it enters its read loop for injected frames. If we
+                // close immediately without reading, that backlog write fails and the
+                // handler returns BEFORE consuming our InjectInput frame — so the
+                // keystrokes never reach the agent's PTY. Drain (and discard) the
+                // backlog for a short grace period so the recorder's writer completes,
+                // it reaches the read loop, and our frame is delivered.
+                let mut scratch = [0u8; 8192];
+                let _ = tokio::time::timeout(Duration::from_millis(800), async {
+                    loop {
+                        match socket.read(&mut scratch).await {
+                            Ok(0) => break,
+                            Ok(_) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                })
+                .await;
+                Ok(())
+            })
+        })
+        .join()
+        .map_err(|_| anyhow::anyhow!("recorder-inject thread panicked"))?
+    }
+
+    /// Deliver a human answer (Agent-Question-Automation M14 human path) to the
+    /// currently PARKED native-TUI question, through the recorder's
+    /// `--session-socket` via `TaskManagerMessage::DeliverQuestionAnswer`. The
+    /// recorder routes it to the native-TUI question pipe's `deliver_answer`
+    /// (recognize → drive → confirm), so `answer` is the option LABEL (e.g.
+    /// `"JWT"`), not keystrokes. Requires recorder mode (`native_tui_auto_answer`
+    /// OFF so the pipe parks for a human).
+    ///
+    /// This is `async` (unlike the sync `inject_bytes_via_recorder`) so the whole
+    /// delivery is cancellable at await points by an enclosing `tokio::time::timeout`
+    /// — a blocking `thread::join` here would be un-cancellable and could hang the
+    /// test under host load if the socket connect/drain stalled.
+    pub async fn deliver_human_answer(&self, answer: &str) -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let socket_path = {
+            let guard = self.recorder.lock().unwrap();
+            let recorder = guard.as_ref().context("Recorder not available")?;
+            recorder.session_socket().to_path_buf()
+        };
+        let frame = ah_core::task_manager_wire::TaskManagerMessage::DeliverQuestionAnswer(
+            answer.as_bytes().to_vec(),
+        )
+        .to_length_prefixed_bytes();
+
+        let mut socket =
+            ah_ipc::connect(&socket_path).await.context("connect recorder session socket")?;
+        socket.write_all(&frame).await.context("write DeliverQuestionAnswer frame")?;
+        socket.flush().await.context("flush DeliverQuestionAnswer frame")?;
+        // Drain the backlog for a grace period so the recorder's writer completes
+        // and its read loop consumes our frame (see inject_bytes_via_recorder).
+        let mut scratch = [0u8; 8192];
+        let _ = tokio::time::timeout(Duration::from_millis(800), async {
+            loop {
+                match socket.read(&mut scratch).await {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+            }
+        })
+        .await;
         Ok(())
     }
 
@@ -1621,6 +2718,189 @@ impl NativeTuiHarness {
 
         info!("opencode run command spawned with PID: {}", pid);
         Ok(())
+    }
+
+    /// Path to the amp proxy framelog (`AMP_POC_FRAMELOG`) the harness points the
+    /// proxy's amp backend at (see `start_proxy`, `AgentType::Amp` branch). Every
+    /// thread-actor WS frame amp exchanges with the proxy is appended here as one
+    /// JSON line, so the harness can gate on amp's protocol progress first-hand.
+    fn amp_framelog_path(&self) -> PathBuf {
+        self.working_dir.join("amp-framelog.jsonl")
+    }
+
+    /// Count framelog lines whose JSON contains `needle` (a frame `kind`/`method`
+    /// substring). Missing/short framelog reads as 0. Used to detect amp's engine
+    /// connect (`engine-init`) and the user-message submit (`client_append_user_msg`).
+    fn amp_framelog_contains(&self, needle: &str) -> bool {
+        std::fs::read_to_string(self.amp_framelog_path())
+            .map(|s| s.lines().any(|l| l.contains(needle)))
+            .unwrap_or(false)
+    }
+
+    /// Reconstruct the CURRENT vt100 screen text from the recorder's live `.ahr`
+    /// file (the recorder writes `Data`/`Resize` records incrementally as the
+    /// wrapped agent paints its PTY). Returns the screen as plain text so the
+    /// harness can gate injection on WHAT AMP ACTUALLY RENDERED (a SCREEN gate),
+    /// mirroring `drive_amp.py`'s "wait until the composer is visible" gate rather
+    /// than a protocol-only (framelog) gate. Empty/absent `.ahr` reads as `None`.
+    fn recorder_screen_text(&self) -> Option<String> {
+        use ah_agents::native_tui_question::{ScreenSize, screen_from_bytes};
+        let ahr = self.ahr_output_file.as_ref()?;
+        let mut reader = ah_recorder::AhrReader::new(ahr).ok()?;
+        let events = reader.read_all_events().ok()?;
+        let mut acc: Vec<u8> = Vec::new();
+        let mut size = ScreenSize::default();
+        for event in events {
+            match event {
+                ah_recorder::AhrEvent::Resize { cols, rows, .. } => {
+                    size = ScreenSize::new(cols, rows);
+                }
+                ah_recorder::AhrEvent::Data { data, .. } => acc.extend_from_slice(&data),
+                _ => {}
+            }
+        }
+        if acc.is_empty() {
+            return None;
+        }
+        Some(screen_from_bytes(&acc, size).screen().contents())
+    }
+
+    /// True when the recorder's live screen shows amp's MOUNTED interactive
+    /// composer — the point at which typed keystrokes reach the input box and a
+    /// separate Enter submits the turn. amp's composer footer renders
+    /// "? for shortcuts" (and a context indicator) once mounted; the input box
+    /// prompt glyph `›` is also a mounted-composer marker.
+    fn amp_composer_visible(&self) -> bool {
+        self.recorder_screen_text()
+            .map(|s| {
+                let l = s.to_lowercase();
+                l.contains("for shortcuts") || s.contains('›') || s.contains('▌')
+            })
+            .unwrap_or(false)
+    }
+
+    /// RA-Amp: inject the prompt into amp's Ink composer GATED on amp's actual
+    /// composer readiness, using the harness's STANDARD input path
+    /// (`send_pty_input` → `send_recorder_input`), NOT a custom injector.
+    ///
+    /// Root cause of the historical drop (verified first-hand by decoding the
+    /// `.ahr`): amp's Bun/RivetKit bootstrap only connects its engine WS + opens
+    /// its composer several seconds in (longer under host contention), so a single
+    /// blind inject at a fixed offset races the bootstrap and is silently dropped.
+    ///
+    /// Strategy — gate on amp's OWN protocol signals from the proxy framelog:
+    ///   1. Wait for `engine-init` (amp's userActor engine WS connected) with a
+    ///      generous cap — the earliest point the composer can be near-ready.
+    ///   2. A short settle + a few bare Space keystrokes to clear any first-run
+    ///      splash/animation overlay that would otherwise swallow the first line.
+    ///   3. Inject the prompt via the standard path, then poll the framelog for
+    ///      `client_append_user_msg` — the DEFINITIVE proof amp accepted the line
+    ///      and submitted the turn (the backend then leases the tool → Approval
+    ///      dialog). If it does not appear, RE-INJECT (bounded retries) to cover
+    ///      composer-not-ready-yet timing. This readiness-gated retry replaces the
+    ///      blind fixed sleep.
+    async fn send_amp_prompt_readiness_gated(&self, prompt: &str) -> Result<()> {
+        // (1) Wait for amp's engine WS to connect (framelog `engine-init`). Cap
+        // generously: under host contention amp's Bun bootstrap can take well over
+        // a minute; a blind sleep would be either too short (drop) or wastefully
+        // long. Poll cheaply until the signal or the cap.
+        let engine_cap = Duration::from_secs(90);
+        let started = std::time::Instant::now();
+        while !self.amp_framelog_contains("engine-init") && started.elapsed() < engine_cap {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        if self.amp_framelog_contains("engine-init") {
+            info!(
+                "RA-Amp: amp engine connected after {:?}; composer nearing ready",
+                started.elapsed()
+            );
+        } else {
+            warn!(
+                "RA-Amp: amp engine did not connect within {engine_cap:?}; injecting anyway \
+                 (the SCREEN gate below waits for the composer to actually render)"
+            );
+        }
+        // (2) SCREEN gate (best-effort): wait until the recorder's live vt100
+        // screen actually shows amp's MOUNTED composer (its "? for shortcuts"
+        // footer / input-box glyph) — a WHAT-AMP-RENDERED gate, not merely a
+        // protocol/framelog signal. This mirrors `drive_amp.py`, which types the
+        // prompt only after the welcome is gone and the composer is visible.
+        //
+        // With NO_ANIMATION=1 (set in the amp launch env) amp's frame-delta welcome
+        // animation is disabled, so amp paints a STATIC welcome and DOES mount the
+        // interactive composer under the recorder's headless PTY — verified
+        // first-hand by decoding the .ahr: the recording shows the mounted composer
+        // ("Welcome to Amp", "? for shortcuts") echoing the injected prompt, then
+        // the "Approval Required" dialog. (Under the OLD animated welcome the Ink
+        // loop never converged and the composer never mounted — Bug #1.)
+        //
+        // Caveat (verified): the recorder's `AhrWriter` buffers PTY output into
+        // blocks and flushes only when a block fills, so the live .ahr on disk LAGS
+        // amp's real screen by a few seconds. This gate therefore reads a slightly
+        // stale screen and may not observe the composer within the cap even though
+        // amp has mounted it. That is fine: it is a settle-wait, and the
+        // AUTHORITATIVE submit proof is the framelog `client_append_user_msg` gate
+        // in step (3), which retries until amp accepts + submits the turn.
+        let composer_cap = Duration::from_secs(30);
+        let composer_started = std::time::Instant::now();
+        while !self.amp_composer_visible() && composer_started.elapsed() < composer_cap {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        if self.amp_composer_visible() {
+            info!(
+                "RA-Amp: amp composer VISIBLE on the recorder screen after {:?}; injecting prompt",
+                composer_started.elapsed()
+            );
+        } else {
+            warn!(
+                "RA-Amp: amp composer not yet visible on the (buffered, lagging) live .ahr within \
+                 {composer_cap:?}; injecting anyway — the framelog submit gate below retries until \
+                 amp accepts + submits the turn (client_append_user_msg)"
+            );
+        }
+
+        // (3) Inject the prompt via the STANDARD path, then confirm it landed by
+        // watching for amp's `client_append_user_msg` in the framelog. Between
+        // attempts keep driving a Space to keep amp's loop alive, and clear any
+        // partially-typed composer content (Ctrl-U) so retries never accumulate text.
+        // Retry until amp accepts the line (composer ready) or the cap.
+        let submit_cap = Duration::from_secs(60);
+        let submit_started = std::time::Instant::now();
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            info!("RA-Amp: injecting prompt into amp composer (attempt {attempt})");
+            // Clear any partially-typed composer content from a prior attempt
+            // (Ctrl-U kills the line) so retries never accumulate text.
+            if attempt > 1 {
+                let _ = self.send_recorder_input_raw("\u{15}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            self.send_pty_input(prompt)?;
+            // Wait for amp to submit the turn (framelog `client_append_user_msg`),
+            // polling for a few seconds before re-injecting.
+            let wait_deadline = std::time::Instant::now() + Duration::from_secs(6);
+            while std::time::Instant::now() < wait_deadline {
+                if self.amp_framelog_contains("client_append_user_msg") {
+                    info!(
+                        "RA-Amp: amp accepted the prompt + submitted the turn after \
+                         {attempt} attempt(s), {:?}",
+                        submit_started.elapsed()
+                    );
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            if submit_started.elapsed() >= submit_cap {
+                warn!(
+                    "RA-Amp: amp did not submit a turn (no client_append_user_msg) after \
+                     {attempt} injection attempt(s) in {:?}; proceeding — the .ahr/framelog \
+                     verdict will report the true residual",
+                    submit_started.elapsed()
+                );
+                return Ok(());
+            }
+        }
     }
 
     /// Send a prompt to Grok using its native non-interactive CLI mode.
@@ -1706,7 +2986,57 @@ impl NativeTuiHarness {
     /// Collect events from the session watcher.
     async fn collect_events(&self) -> Result<Vec<TestEvent>> {
         let mut rx_guard = self.event_rx.lock().await;
-        let rx = rx_guard.as_mut().context("Event receiver not available")?;
+        // No event stream: the native-TUI auto-answer path may run without a
+        // session-file watcher (agents with no registered watcher, e.g. Gemini) —
+        // it asserts on the recorder `.ahr`, not events, so an empty stream is fine.
+        let Some(rx) = rx_guard.as_mut() else {
+            if self.native_tui_auto_answer {
+                // No session-file event stream (agents with no watcher, e.g.
+                // Gemini/Amp): the round-trip asserts on the recorder `.ahr` /
+                // marker, not events. But the recorder pipe answers the native
+                // dialog ASYNCHRONOUSLY as it observes the PTY, so we must still
+                // DWELL here to give the real agent its window to (a) reach the
+                // dialog and (b) continue after the pipe injects the answer. Amp in
+                // particular needs its RivetKit bootstrap + tool-lease + tool-run to
+                // complete. Hold for the harness `timeout` before tearing down.
+                drop(rx_guard);
+                info!(
+                    "native-TUI auto-answer without an event stream: dwelling up to {:?} to let the \
+                     recorder pipe detect + answer the dialog and the agent continue",
+                    self.timeout
+                );
+                // Poll for the round-trip's COMPLETION evidence and return as soon
+                // as it lands, instead of always sleeping the full `timeout`. For
+                // Amp the definitive completion is: the leased tool ran — the marker
+                // file exists AND the proxy framelog carries amp's own
+                // `executor_tool_result` (status done). Exiting early once that
+                // evidence is present keeps the test bounded (the full flat sleep
+                // otherwise burns the whole `timeout` even though the round-trip
+                // finished seconds after the pipe answered). If the evidence never
+                // appears we still dwell the full window so the caller's .ahr/marker
+                // verdict reports the true residual.
+                let deadline = std::time::Instant::now() + self.timeout;
+                let marker_path = self.working_dir.join("amp-marker");
+                loop {
+                    let done = matches!(self.agent_type, AgentType::Amp)
+                        && marker_path.exists()
+                        && self.amp_framelog_contains("executor_tool_result");
+                    if done {
+                        info!(
+                            "native-TUI auto-answer: round-trip completion evidence present \
+                             (marker + executor_tool_result); ending dwell early"
+                        );
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                return Ok(Vec::new());
+            }
+            anyhow::bail!("Event receiver not available");
+        };
 
         let mut events = Vec::new();
         let start = Instant::now();
@@ -1918,8 +3248,31 @@ impl TestHarness for NativeTuiHarness {
         // Ensure harness is initialized
         self.initialize().await?;
 
-        // Send the prompt to the agent via PTY
-        self.send_pty_input(prompt)?;
+        // Agent-Capability-Model CM0: execute any native mode-transition events
+        // (enterPlanMode / enterMode) the scenario declares for THIS agent BEFORE
+        // the scripted turn, so e.g. real Codex is in Plan mode when the mocked
+        // LLM emits its Plan-mode-only request_user_input question. Non-matching
+        // agents resolve to a benign skip and inject nothing.
+        let mode_entries = self.resolved_native_mode_entries()?;
+        for mechanism in &mode_entries {
+            self.inject_mode_entry(mechanism)?;
+            // Give the agent time to switch modes / redraw before the next input.
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+        }
+
+        // RA-Amp: gate the prompt injection on amp's COMPOSER READINESS instead of a
+        // blind fixed sleep. amp is a Bun/Ink TUI whose composer only accepts input
+        // AFTER its engine WS connects + the executor bootstrap completes (~7-12s
+        // standalone, longer under host contention). A single blind inject at a
+        // fixed offset races that bootstrap and is silently dropped — leaving amp's
+        // composer empty and no turn started (framelog frozen at engine-init, no
+        // `client_append_user_msg`). See `send_amp_prompt_readiness_gated`.
+        if matches!(self.agent_type, AgentType::Amp) {
+            self.send_amp_prompt_readiness_gated(prompt).await?;
+        } else {
+            // Send the prompt to the agent via PTY
+            self.send_pty_input(prompt)?;
+        }
 
         // Wait for the agent to start processing and create a session file.
         // Some agents (like OpenCode 1.1.x) only create session files when they
@@ -1933,8 +3286,28 @@ impl TestHarness for NativeTuiHarness {
         // Start the session file watcher if not already running.
         // This is done lazily because session files may not exist until after
         // the agent receives its first prompt.
+        //
+        // Under native-TUI auto-answer, the round-trip asserts on the recorder's
+        // `.ahr` (and, for RA-Amp, the leased tool's marker + the proxy framelog),
+        // NOT on session-file events — and some agents (Amp) never write a
+        // watchable transcript file in time (amp caches threads under
+        // ~/.local/share/amp/threads only after a turn commits). A session-file
+        // timeout must therefore NOT abort the drive: proceed without an event
+        // stream so the recorder pipe still gets its window to detect + answer the
+        // native dialog. Mirrors the non-fatal watcher-creation handling in
+        // `start_session_watcher`.
         if self.session_watcher.lock().unwrap().is_none() {
-            self.start_session_watcher().await?;
+            match self.start_session_watcher().await {
+                Ok(()) => {}
+                Err(e) if self.native_tui_auto_answer => {
+                    warn!(
+                        "No session file for the native-TUI auto-answer drive ({e}); proceeding \
+                         without an event stream (the round-trip asserts on the .ahr / marker, \
+                         not session events)"
+                    );
+                }
+                Err(e) => return Err(e),
+            }
         }
 
         // Collect events from the session watcher
@@ -1976,6 +3349,62 @@ impl TestHarness for NativeTuiHarness {
 
         info!("NativeTuiHarness cleanup complete");
         Ok(())
+    }
+}
+
+impl NativeTuiHarness {
+    /// M14 human path: send `prompt`, wait for the agent to render + PARK its
+    /// native-TUI question, then deliver `answer` (option label) as a HUMAN answer
+    /// through the recorder's `deliver_answer` seam, and collect events until the
+    /// same agent continues. Requires recorder mode with `native_tui_auto_answer`
+    /// OFF (so the pipe parks for a human rather than auto-answering).
+    ///
+    /// The answer is delivered a few times across a window because the harness
+    /// cannot observe the pipe's park state over the fire-and-forget socket:
+    /// `deliver_answer` is a no-op until the question is parked, so re-sending
+    /// covers render/park timing under host load without double-answering (once
+    /// resumed, the pipe is Idle and further deliveries are no-ops).
+    pub async fn send_prompt_delivering_human_answer(
+        &mut self,
+        prompt: &str,
+        answer: &str,
+    ) -> Result<Vec<TestEvent>> {
+        info!("NativeTuiHarness: send_prompt_delivering_human_answer({prompt}, {answer})");
+        self.initialize().await?;
+
+        let mode_entries = self.resolved_native_mode_entries()?;
+        for mechanism in &mode_entries {
+            self.inject_mode_entry(mechanism)?;
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+        }
+
+        self.send_pty_input(prompt)?;
+        // Let the agent process the prompt, call the (mock) LLM, render the
+        // question, and let the recorder settle + park it.
+        tokio::time::sleep(Duration::from_millis(3000)).await;
+
+        if self.session_watcher.lock().unwrap().is_none() {
+            self.start_session_watcher().await?;
+        }
+
+        // Deliver the human answer across a window to cover render/park timing.
+        for _ in 0..6 {
+            if let Err(e) = self.deliver_human_answer(answer).await {
+                debug!("deliver_human_answer attempt failed (will retry): {e}");
+            }
+            tokio::time::sleep(Duration::from_millis(2000)).await;
+        }
+
+        let events = self.collect_events().await?;
+        self.all_events.lock().unwrap().extend(events.clone());
+        if let Some(TestEvent::Status { state, .. }) = events.last() {
+            *self.last_stop_reason.lock().unwrap() = Some(match state {
+                TestState::Completed | TestState::Failed => StopReason::EndTurn,
+                TestState::Cancelled => StopReason::Cancelled,
+                _ => StopReason::EndTurn,
+            });
+        }
+        Ok(events)
     }
 }
 
@@ -2031,6 +3460,10 @@ pub struct NativeTuiHarnessBuilder {
     /// `proxy_port` and skips its own `start_proxy()` step. Configured via
     /// [`Self::with_external_proxy`].
     external_proxy: bool,
+
+    /// Enable the recorder's unattended native-TUI question pipe
+    /// (Agent-Question-Automation M12). Requires `use_recorder`.
+    native_tui_auto_answer: bool,
 }
 
 impl NativeTuiHarnessBuilder {
@@ -2048,6 +3481,7 @@ impl NativeTuiHarnessBuilder {
             ahr_output_file: None,
             task_manager_socket: None,
             external_proxy: false,
+            native_tui_auto_answer: false,
         }
     }
 
@@ -2129,6 +3563,19 @@ impl NativeTuiHarnessBuilder {
         self
     }
 
+    /// Enable the recorder's unattended native-TUI question pipe
+    /// (Agent-Question-Automation M12). Implies (and requires) `use_recorder`:
+    /// the agent runs under `ah agent record --native-tui-auto-answer`, so a
+    /// question the real agent renders on its terminal is detected, parked, and
+    /// answered by the Manager injecting the selection keystrokes into the PTY.
+    pub fn native_tui_auto_answer(mut self, enabled: bool) -> Self {
+        self.native_tui_auto_answer = enabled;
+        if enabled {
+            self.use_recorder = true;
+        }
+        self
+    }
+
     /// Set the path for .ahr output file when using recorder.
     ///
     /// This enables recording to the specified file. The .ahr file contains:
@@ -2193,9 +3640,17 @@ impl NativeTuiHarnessBuilder {
         };
 
         // Perform session seeding for agents that support it
-        // If the scenario has historical events (before sessionStart), seed them
+        // If the scenario has historical events (before sessionStart), seed them.
+        //
+        // The native-TUI auto-answer question flow is a LIVE interaction: real
+        // claude must start a FRESH conversation, receive the prompt over the
+        // PTY, call the (mock) LLM, and render its genuine AskUserQuestion — the
+        // SAME shape as the Codex native-TUI path (which is never seeded). Seeding
+        // here would launch `claude --continue <id>` against the per-test HOME,
+        // which has no such conversation ("No conversation found to continue"),
+        // so the agent exits before ever asking. Skip seeding in that mode.
         let seeded_session_id = match self.agent_type {
-            AgentType::ClaudeCode => {
+            AgentType::ClaudeCode if !self.native_tui_auto_answer => {
                 let seeder = SessionSeeder::new(&working_dir);
                 seeder
                     .seed_claude_code_session(&scenario)
@@ -2205,7 +3660,7 @@ impl NativeTuiHarnessBuilder {
             _ => None,
         };
 
-        Ok(NativeTuiHarness::new(
+        let mut harness = NativeTuiHarness::new(
             self.agent_type,
             scenario,
             self.scenario_path,
@@ -2219,7 +3674,9 @@ impl NativeTuiHarnessBuilder {
             self.ahr_output_file,
             self.task_manager_socket,
             self.external_proxy,
-        ))
+        );
+        harness.set_native_tui_auto_answer(self.native_tui_auto_answer);
+        Ok(harness)
     }
 }
 
@@ -2405,6 +3862,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_opencode_session_file_discovery_finds_current_sqlite_db() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
+
+        if !scenario_path.exists() {
+            info!("SKIP: Scenario file not found");
+            return Ok(());
+        }
+
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::OpenCode)
+            .working_dir(temp_dir.path().to_path_buf())
+            .build()
+            .await?;
+
+        let session_dir = temp_dir.path().join(".local/share/opencode");
+        std::fs::create_dir_all(&session_dir)?;
+        let session_file = session_dir.join("opencode.db");
+        std::fs::write(
+            &session_file,
+            b"SQLite format is parsed by OpenCodeSessionWatcher",
+        )?;
+
+        let found = harness.find_newest_session_file(&session_dir)?;
+        assert_eq!(found.as_deref(), Some(session_file.as_path()));
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_grok_session_directory_uses_synthetic_grok_home() -> Result<()> {
         let temp_dir = TempDir::new()?;
         let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
@@ -2426,11 +3913,14 @@ mod tests {
             "Grok session discovery must use synthetic GROK_HOME, got {}",
             session_dir.display()
         );
+        // The cwd path separator gets URL-encoded on both platforms — POSIX
+        // `/` becomes `%2F`, Windows `\` becomes `%5C`. Accept either so
+        // the same test binary works on both hosts.
         assert!(
             session_dir
                 .file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.contains("%2F")),
+                .is_some_and(|name| name.contains("%2F") || name.contains("%5C")),
             "Grok session discovery must use encoded cwd, got {}",
             session_dir.display()
         );

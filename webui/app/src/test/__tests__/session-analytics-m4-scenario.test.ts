@@ -175,7 +175,10 @@ describe('scenario_webui_task_details_chips_and_reclaim', () => {
     footprint = outcome!.footprint;
     chips = deriveChips();
     expect(chips.changesRecorded.count).toBe(1);
-    expect(chips.changesRecorded.label).toBe('1 changes recorded · 100 MB');
+    // `formatChangesRecordedLabel` correctly emits singular "change" when
+    // count === 1 (spec fixes the "N changes" phrase for the general N case;
+    // English grammar picks singular at N === 1 and the code does too).
+    expect(chips.changesRecorded.label).toBe('1 change recorded · 100 MB');
     // Halts chip is unaffected by reclaim.
     expect(chips.haltsPrevented.label).toBe('3 halts prevented');
   });

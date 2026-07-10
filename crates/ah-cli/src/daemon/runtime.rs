@@ -36,10 +36,15 @@ use tracing::{debug, info, warn};
 
 #[cfg(unix)]
 use super::serve::pin_daemon_runtime_root_if_configured;
+// `should_reconcile_stale_recordings_on_startup` is defined only under
+// `#[cfg(unix)]` in super::serve (activation-store platform bits are
+// unix-only), and the sole caller lives inside the unix-gated
+// `run_unified_server` below — gate the import to match so Windows builds.
+#[cfg(unix)]
+use super::serve::should_reconcile_stale_recordings_on_startup;
 use super::serve::{
     bind_rest_listener, handle_acp_connection, load_daemon_rendezvous_url,
     resolve_active_threshold, resolve_webui_shim_path,
-    should_reconcile_stale_recordings_on_startup,
 };
 use super::upgrade::signal_readiness_if_requested;
 #[cfg(unix)]
@@ -173,6 +178,31 @@ impl ShutdownSignals {
     }
 }
 
+fn image_gc_reconciliation_counters(
+    outcome: &crate::gc::ImageGcReconcileOutcome,
+) -> ah_local_db::ImageGcReconciliationCounters {
+    ah_local_db::ImageGcReconciliationCounters {
+        adopted_in_flight_builds: outcome.adopted_in_flight_builds,
+        deleted_orphaned_cloud_images: outcome.deleted_orphaned_cloud_images,
+        stale_locks_removed: outcome.stale_locks_removed,
+        partial_finalizations_removed: outcome.partial_finalizations_removed,
+        stale_create_intents_removed: outcome.stale_create_intents_removed,
+        reclaimed_cloud_storage_cost_micros: outcome.reclaimed_cloud_storage_cost_micros,
+    }
+}
+
+// `run_unified_server` calls out to helpers (`remove_daemon_pid_file_if_owned`,
+// `daemon_join_result`, `rest_join_result`, `should_reconcile_stale_recordings_on_startup`)
+// that are gated `#[cfg(unix)]` because the activation store / signal /
+// legacy-webui-shim plumbing they depend on is unix-only. Gate the whole
+// entry point on unix and provide a Windows stub that bails, matching the
+// existing pattern used for other unix-only server entry points.
+#[cfg(not(unix))]
+pub async fn run_unified_server(_config: UnifiedServerConfig) -> Result<()> {
+    bail!("ah server start is not yet supported on this platform");
+}
+
+#[cfg(unix)]
 pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // Install signal handlers FIRST, before any other work. The B5
     // `sigterm_triggers_graceful_shutdown` integration test can send
@@ -373,6 +403,93 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     let env_jwt_secret = nonempty_env("AH_JWT_SECRET");
     let env_api_key = nonempty_env("AH_API_KEY");
     let rest_auth_configured = env_jwt_secret.is_some() || env_api_key.is_some();
+    let mut recording_index_pool: Option<ah_local_db::AnyPool> = None;
+
+    // Task-Resource-Management M3/M4: the LOCAL resource reconciler + reboot
+    // re-establishment. This is the concrete daemon-lifecycle wiring the M3
+    // pass primitive (`Reconciler::reconcile_once`) and the M4 re-establishment
+    // pass (`Reconciler::reestablish_once`) were factored to accept: it runs the
+    // startup re-establishment pass (re-mount/re-attach durable branches, reap
+    // intents whose on-disk data is gone) AND the startup reconcile pass BEFORE
+    // any work-serving surface is spawned — before the REST server binds/serves,
+    // before any socket is bound, and before the accept loop starts — i.e. the
+    // startup passes are AWAITED before the daemon serves new work. Only then is
+    // the periodic reconcile spawned on a timer. The engine + providers live in
+    // `ah-fs-snapshots` (the crate that can see both the M2 provider contract and
+    // the M1 ledger; the daemon crate cannot, because
+    // `ah-fs-snapshots -> ah-fs-snapshots-daemon` already exists), and this
+    // ah-cli entry point links them. All passes are best-effort: a substrate/DB
+    // error is logged and never blocks daemon startup. Opt out via
+    // `AH_FS_RECONCILE_ENABLED=0`.
+    {
+        let fs_reconcile_enabled = std::env::var("AH_FS_RECONCILE_ENABLED")
+            .ok()
+            .map(|v| !matches!(v.trim(), "0" | "false" | "no" | "off"))
+            .unwrap_or(true);
+        if !fs_reconcile_enabled {
+            info!(
+                "Task-Resource-Management: local resource reconciler disabled via \
+                 AH_FS_RECONCILE_ENABLED"
+            );
+        } else {
+            let fs_db_path = ah_daemon::recorder::default_daemon_db_path();
+            if let Some(parent) = fs_db_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let fs_db_url = format!("sqlite:{}", fs_db_path.to_string_lossy());
+            match ah_local_db::Database::open(&fs_db_url, &Default::default()).await {
+                Ok(db) => {
+                    let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
+                        .unwrap_or_else(|_| "ah-local".to_string());
+                    let interval_secs = std::env::var("AH_FS_RECONCILE_INTERVAL_SECS")
+                        .ok()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(300);
+                    let config = ah_fs_snapshots::reconciler::ReconcileConfig::new(deployment_id);
+                    // The cloned pool is an Arc-backed handle that keeps the
+                    // file-backed connections alive after `db` drops — same
+                    // pattern the M3/M4/M5 HA workers above use.
+                    let pool = db.pool().clone();
+                    // M10: the level-triggered cleanup inbox loop publishes into
+                    // the SAME on-disk store the REST notification inbox serves
+                    // (the daemon DB file), scoped to the local single-user
+                    // tenant/recipient. Passing the URL turns on the publish +
+                    // response-consumer loop inside `spawn_local_reconciler`.
+                    // M16: inject a control-transport BranchControl so the
+                    // reconciler gains a first-class inventory of *logical*
+                    // AgentFS branches (which the path-based FSKit/FUSE
+                    // inventories cannot see). Uses the default mount; lists
+                    // gracefully (empty) when no AgentFS control plane is up.
+                    let branch_control: std::sync::Arc<
+                        dyn ah_fs_snapshots::resource_provider::BranchControl,
+                    > = std::sync::Arc::new(crate::agent::branch::TransportBranchControl::new(
+                        None,
+                    ));
+                    let _periodic = ah_fs_snapshots::reestablish::spawn_local_reconciler(
+                        pool,
+                        config,
+                        Duration::from_secs(interval_secs.max(1)),
+                        Some(fs_db_url.clone()),
+                        Some(branch_control),
+                    )
+                    .await;
+                    info!(
+                        interval_secs,
+                        "Task-Resource-Management M3/M4/M10: startup re-establishment + reconcile \
+                         + cleanup-candidate publish complete (before serving new work); periodic \
+                         reaper running"
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "Task-Resource-Management: could not open the daemon DB; local resource \
+                         reconciler not started"
+                    );
+                }
+            }
+        }
+    }
 
     // Probe a free REST port (drop the probe listener, then let the REST
     // server re-bind it). The brief window between probe-drop and rebind
@@ -427,6 +544,103 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                     .context("marking stale persisted running sessions stopped")?;
                 (failed_vm_sessions, stopped_sessions)
             };
+            {
+                let tenant = ah_local_db::TenantContext::default();
+                let starting_point_store = ah_local_db::StartingPointStore::new(db.pool(), &tenant);
+                let image_gc_reconciliation_store =
+                    ah_local_db::ImageGcReconciliationStore::new(db.pool(), &tenant);
+                let image_gc_started_at = Utc::now();
+                match crate::gc::ProductionImageGcBackend::with_default_backends_async(&db, &tenant)
+                    .await
+                {
+                    Ok(backend) => {
+                        match crate::gc::reconcile_image_artifacts(
+                            &starting_point_store,
+                            &backend,
+                            false,
+                        )
+                        .await
+                        {
+                            Ok(outcome) => {
+                                let image_gc_finished_at = Utc::now();
+                                if let Err(err) = image_gc_reconciliation_store
+                                    .record_success(
+                                        ah_local_db::ImageGcReconciliationSource::DaemonStartup,
+                                        image_gc_started_at,
+                                        image_gc_finished_at,
+                                        false,
+                                        image_gc_reconciliation_counters(&outcome),
+                                    )
+                                    .await
+                                {
+                                    warn!(
+                                        error = %err,
+                                        "failed to persist image artifact startup reconciliation success"
+                                    );
+                                }
+                                if outcome.stale_locks_removed > 0
+                                    || outcome.partial_finalizations_removed > 0
+                                    || outcome.stale_create_intents_removed > 0
+                                {
+                                    info!(
+                                        stale_locks_removed = outcome.stale_locks_removed,
+                                        partial_finalizations_removed =
+                                            outcome.partial_finalizations_removed,
+                                        stale_create_intents_removed =
+                                            outcome.stale_create_intents_removed,
+                                        "reconciled image artifacts before publishing daemon REST endpoint"
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                let image_gc_finished_at = Utc::now();
+                                if let Err(record_err) = image_gc_reconciliation_store
+                                    .record_failure(
+                                        ah_local_db::ImageGcReconciliationSource::DaemonStartup,
+                                        image_gc_started_at,
+                                        image_gc_finished_at,
+                                        false,
+                                        ah_local_db::ImageGcReconciliationCounters::default(),
+                                        err.to_string(),
+                                    )
+                                    .await
+                                {
+                                    warn!(
+                                        error = %record_err,
+                                        "failed to persist image artifact startup reconciliation failure"
+                                    );
+                                }
+                                warn!(
+                                    error = %err,
+                                    "image artifact startup reconciliation failed; continuing with fail-closed GC"
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let image_gc_finished_at = Utc::now();
+                        if let Err(record_err) = image_gc_reconciliation_store
+                            .record_unavailable(
+                                ah_local_db::ImageGcReconciliationSource::DaemonStartup,
+                                image_gc_started_at,
+                                image_gc_finished_at,
+                                false,
+                                err.to_string(),
+                            )
+                            .await
+                        {
+                            warn!(
+                                error = %record_err,
+                                "failed to persist image artifact startup reconciliation unavailable status"
+                            );
+                        }
+                        warn!(
+                            error = %err,
+                            "image artifact startup reconciliation failed; continuing with fail-closed GC"
+                        );
+                    }
+                }
+            }
             db.close().await;
             if failed_vm_sessions > 0 {
                 info!(
@@ -511,6 +725,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 .await
                 .context("constructing REST server dependencies")?;
         let mut state = deps.into_state();
+        recording_index_pool = Some(state.db.pool().clone());
         state.tray_metrics = Some(tray_metrics.clone());
 
         // SC2: when the caller provided a shared SVID issuer (e.g.
@@ -1214,9 +1429,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             .context("constructing ah_rest_server::Server")?;
 
         let join = tokio::spawn(async move {
-            if let Err(err) = server.run().await {
-                warn!(?err, "REST server exited with error");
-            }
+            server.run().await.context("daemon REST server exited with error")
         });
 
         info!(
@@ -1387,11 +1600,13 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             _ => None,
         };
         shutdown_uploader = uploader.clone();
-        let aggregator = ah_daemon::recorder::RecordingAggregator::with_uploader(
-            recordings_dir,
-            Some(tray_metrics.clone()),
-            uploader,
-        );
+        let aggregator =
+            ah_daemon::recorder::RecordingAggregator::with_uploader_and_recordings_index(
+                recordings_dir,
+                Some(tray_metrics.clone()),
+                uploader,
+                recording_index_pool.clone(),
+            );
         if reconcile_stale_sessions_on_startup {
             aggregator.spawn_startup_stale_recording_reconciliation();
         }
@@ -1586,15 +1801,19 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // dropping the join handle / PreBoundListeners cascades into the
     // socket-file cleanup.
     let mut daemon_handle = daemon_handle;
+    let rest_enabled = rest_join.is_some();
+    let mut rest_handle =
+        rest_join.unwrap_or_else(|| tokio::spawn(async { std::future::pending().await }));
+    let mut rest_join_completed = false;
     let result = tokio::select! {
         join_res = &mut daemon_handle => {
-            match join_res {
-                Ok(inner) => inner,
-                Err(join_err) if join_err.is_cancelled() => Ok(()),
-                Err(join_err) => Err(anyhow::anyhow!(
-                    "daemon accept-loop task panicked: {join_err}"
-                )),
-            }
+            daemon_join_result(join_res)
+        }
+        join_res = &mut rest_handle, if rest_enabled => {
+            rest_join_completed = true;
+            daemon_handle.abort();
+            let _ = daemon_handle.await;
+            rest_join_result(join_res)
         }
         signal = shutdown_signals.recv() => {
             info!(signal, "received shutdown signal; exiting daemon");
@@ -1619,9 +1838,9 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         uploader.flush_all_for_shutdown(Duration::from_secs(5)).await;
     }
 
-    if let Some(handle) = rest_join {
-        handle.abort();
-        let _ = handle.await;
+    if !rest_join_completed {
+        rest_handle.abort();
+        let _ = rest_handle.await;
     }
 
     drop(webui_cleanup);
@@ -1630,6 +1849,40 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     result
 }
 
+#[cfg(unix)]
+fn daemon_join_result(
+    join_res: std::result::Result<Result<()>, tokio::task::JoinError>,
+) -> Result<()> {
+    match join_res {
+        Ok(inner) => inner,
+        Err(join_err) if join_err.is_cancelled() => Ok(()),
+        Err(join_err) => Err(anyhow::anyhow!(
+            "daemon accept-loop task panicked: {join_err}"
+        )),
+    }
+}
+
+#[cfg(unix)]
+fn rest_join_result(
+    join_res: std::result::Result<Result<()>, tokio::task::JoinError>,
+) -> Result<()> {
+    match join_res {
+        Ok(Ok(())) => Err(anyhow::anyhow!("daemon REST server exited unexpectedly")),
+        Ok(Err(err)) => Err(err.context("daemon REST server exited unexpectedly")),
+        Err(join_err) if join_err.is_cancelled() => Err(anyhow::anyhow!(
+            "daemon REST server task was cancelled unexpectedly"
+        )),
+        Err(join_err) => Err(anyhow::anyhow!(
+            "daemon REST server task panicked: {join_err}"
+        )),
+    }
+}
+
+// Only called from `#[cfg(unix)]` code paths (the daemon runtime is
+// unix-only for now) and uses unix-scoped imports (`ErrorKind`,
+// `read_pid_file_opt`, the `tracing` macros brought in above). Gate the
+// helper so the Windows build does not try to resolve those imports.
+#[cfg(unix)]
 fn remove_daemon_pid_file_if_owned(path: &PathBuf, owner_pid: u32, label: &str) {
     match read_pid_file_opt(path) {
         Ok(Some(contents)) if contents.pid == owner_pid => {
@@ -1812,6 +2065,42 @@ mod tests {
             acp_sock: None,
             task_manager_sock: None,
         }
+    }
+
+    #[tokio::test]
+    async fn rest_join_result_treats_clean_rest_exit_as_fatal() {
+        let log = create_test_log("rest-join-result-treats-clean-rest-exit-as-fatal");
+        let handle = tokio::spawn(async { Ok::<(), anyhow::Error>(()) });
+
+        let err = rest_join_result(handle.await).expect_err("clean REST exit should fail");
+
+        assert!(
+            err.to_string().contains("daemon REST server exited unexpectedly"),
+            "unexpected error: {err:#}; log={}",
+            log.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn rest_join_result_preserves_rest_server_error() {
+        let log = create_test_log("rest-join-result-preserves-rest-server-error");
+        let handle = tokio::spawn(async {
+            Err::<(), anyhow::Error>(anyhow::anyhow!("listener accept failed"))
+        });
+
+        let err = rest_join_result(handle.await).expect_err("REST server error should fail");
+        let rendered = format!("{err:#}");
+
+        assert!(
+            rendered.contains("daemon REST server exited unexpectedly"),
+            "missing daemon context in {rendered}; log={}",
+            log.display()
+        );
+        assert!(
+            rendered.contains("listener accept failed"),
+            "missing original REST error in {rendered}; log={}",
+            log.display()
+        );
     }
 
     #[test]

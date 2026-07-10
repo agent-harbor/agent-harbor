@@ -5,9 +5,9 @@
 
 use ah_local_db::models::{DraftRecord, DraftStore};
 use ah_local_db::{
-    AgentRecord, AgentStore, Database, FsSnapshotRecord, FsSnapshotStore, RepoRecord, RepoStore,
-    RuntimeStore, SessionRecord, SessionStore, TaskLaunchParamsRecord, TaskLaunchParamsStore,
-    TenantContext,
+    AgentRecord, AgentStore, Database, FsSnapshotRecord, FsSnapshotStore, PoolConfig, RepoRecord,
+    RepoStore, RuntimeStore, SessionRecord, SessionStore, TaskLaunchParamsRecord,
+    TaskLaunchParamsStore, TenantContext,
 };
 use ah_repo::VcsRepo;
 
@@ -30,7 +30,15 @@ impl DatabaseManager {
 
     /// Create a new database manager with custom database path.
     pub async fn with_path(url: &str) -> crate::Result<Self> {
-        let db = Database::open(url, &ah_local_db::PoolConfig::default()).await?;
+        Self::with_path_and_pool_config(url, &PoolConfig::default()).await
+    }
+
+    /// Create a new database manager with custom database path and pool config.
+    pub async fn with_path_and_pool_config(
+        url: &str,
+        pool_config: &PoolConfig,
+    ) -> crate::Result<Self> {
+        let db = Database::open(url, pool_config).await?;
         Ok(Self { db })
     }
 

@@ -20,7 +20,10 @@ use crate::model::{
 };
 use crate::publish_await::PendingAwaitRegistry;
 use crate::resolver::RouteResolver;
-use crate::router::{BasicNotificationRouter, NotificationRouter, RouterError, record_response};
+use crate::router::{
+    BasicNotificationRouter, NotificationRouter, RouterError, record_level_triggered_response,
+    record_response,
+};
 use crate::sink::SinkRegistry;
 use crate::store::{ListNotificationsFilters, ListRoutesFilter, NotificationStore, StoreError};
 use axum::Json;
@@ -667,16 +670,34 @@ async fn respond_notification(
             .map_err(|msg| HandlerError::BadRequest(format!("response schema mismatch: {msg}")))?;
     }
 
-    // Run the state machine transition.
-    let resolved = record_response(
-        state.store.as_ref(),
-        &state.registry,
-        &tenant.0,
-        id,
-        body,
-        None,
-    )
-    .await?;
+    // Run the state machine transition.  Level-triggered items (e.g.
+    // `ResourceCleanupSuggested`) are a live mirror of a standing
+    // condition: a response is an action on the *current* condition, not a
+    // terminal acknowledgement, so the parent must NOT be driven to
+    // `Completed` — it persists as the mirror of the remaining condition
+    // (the daemon-side consumer that owns the substrate providers picks up
+    // the recorded response, executes it, and republishes the remainder).
+    let resolved = if notif.kind.is_level_triggered() {
+        record_level_triggered_response(
+            state.store.as_ref(),
+            &state.registry,
+            &tenant.0,
+            id,
+            body,
+            None,
+        )
+        .await?
+    } else {
+        record_response(
+            state.store.as_ref(),
+            &state.registry,
+            &tenant.0,
+            id,
+            body,
+            None,
+        )
+        .await?
+    };
     let Some(resolved) = resolved else {
         // Notification already in terminal state.
         return Ok((

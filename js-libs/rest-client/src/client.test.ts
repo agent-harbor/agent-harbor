@@ -5,6 +5,10 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiClient } from './client.js';
+import type {
+  BranchMaintenanceStatusResponse,
+  StartingPointImageGcStatusResponse,
+} from './types.js';
 
 class TestEventSource {
   static readonly CONNECTING = 0;
@@ -69,6 +73,36 @@ describe('ApiClient', () => {
     const [url] = fetchMock.mock.calls[0] ?? [];
     expect(url).toBe(
       'http://example.test/api/v1/sessions?status=running&tenant_id=tenant-e2e&project_id=project-e2e&task_id=task-1&page=2&perPage=50',
+    );
+  });
+
+  it('serializes listTasks filters with REST query names', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      text: async () =>
+        JSON.stringify({
+          tasks: [],
+          total: 0,
+        }),
+    });
+    const client = new ApiClient({
+      baseUrl: 'http://example.test/api/v1',
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    await client.listTasks({
+      status: 'running',
+      loopType: 'CUSTOM',
+      workspacePath: '/workspaces/agent-harbor',
+      limit: 25,
+      offset: 50,
+    });
+
+    const [url] = fetchMock.mock.calls[0] ?? [];
+    expect(url).toBe(
+      'http://example.test/api/v1/tasks?status=running&loop_type=CUSTOM&workspace_path=%2Fworkspaces%2Fagent-harbor&limit=25&offset=50',
     );
   });
 
@@ -168,6 +202,180 @@ describe('ApiClient', () => {
     expect(session.prompt).toBe('Inspect credentials storage');
     expect(session.createdAt).toBe('2026-06-19T15:01:42Z');
     expect(session.agent.type).toBe('claude-code');
+  });
+
+  it('fetches starting-point branch-maintenance status without normalizing nested wire fields', async () => {
+    const body = {
+      configuredTrackedRefs: [
+        {
+          project: 'agent-harbor',
+          'repo-url': 'https://github.com/agent-harbor/core.git',
+          ref: 'refs/heads/main',
+          'execution-environments': [
+            {
+              kind: 'devcontainer',
+              name: 'default',
+              os: 'linux',
+              arch: 'x86_64',
+              'artifact-kind': 'oci-image',
+            },
+          ],
+          'refresh-cadence': '15m',
+          'stale-after': '1h',
+        },
+      ],
+      statuses: [
+        {
+          key: {
+            project: 'agent-harbor',
+            repo_url: 'https://github.com/agent-harbor/core.git',
+            ref_name: 'refs/heads/main',
+            environment: { kind: 'devcontainer', name: 'default' },
+            architecture: { os: 'linux', arch: 'x86_64', variant: null },
+            artifact_kind: 'oci-image',
+          },
+          in_flight: null,
+          last_result: {
+            outcome: 'built',
+            trigger: 'manual',
+            resolved_source_commit: 'commit-1',
+            artifact: {
+              artifact_identity: 'artifact:agent-harbor',
+              resolved_source_commit: 'commit-1',
+              source_ref: 'refs/heads/main',
+              created_at: '2026-07-05T10:01:00Z',
+            },
+            previous_valid_artifact: null,
+            message: 'Layer-4 artifact built',
+            completed_at: '2026-07-05T10:02:00Z',
+          },
+          previous_valid_artifact: null,
+          next_retry_at: null,
+          consecutive_failures: 0,
+        },
+      ],
+      count: 1,
+    } satisfies BranchMaintenanceStatusResponse;
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      text: async () => JSON.stringify(body),
+    });
+    const client = new ApiClient({
+      baseUrl: 'http://example.test/api/v1',
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    const response = await client.getStartingPointBranchMaintenanceStatus();
+
+    const [url, init] = fetchMock.mock.calls[0] ?? [];
+    expect(url).toBe('http://example.test/api/v1/starting-points/branch-maintenance/status');
+    expect(init.method).toBeUndefined();
+    expect(response).toEqual(body);
+    expect(response.configuredTrackedRefs[0]?.['repo-url']).toBe(
+      'https://github.com/agent-harbor/core.git',
+    );
+    expect(
+      response.configuredTrackedRefs[0]?.['execution-environments'][0]?.['artifact-kind'],
+    ).toBe('oci-image');
+    expect(response.statuses[0]?.last_result?.artifact?.artifact_identity).toBe(
+      'artifact:agent-harbor',
+    );
+  });
+
+  it('fetches starting-point image GC status as a read-only GET', async () => {
+    const body = {
+      activeImageArtifactCount: 1,
+      activeProviderNativeReferenceCount: 1,
+      missingProviderNativeReferenceCount: 0,
+      groups: [
+        {
+          artifactKind: 'oci-image',
+          provider: 'oci',
+          count: 1,
+          providerNativeReferenceCount: 1,
+          missingProviderNativeReferenceCount: 0,
+          totalSizeBytes: 4096,
+          totalActualSizeBytes: 2048,
+          totalLogicalSizeBytes: 8192,
+          totalCloudStorageCostMicros: 0,
+          artifacts: [
+            {
+              startingPointId: 'sp-layer4-main',
+              repoUrl: 'https://github.com/agent-harbor/core.git',
+              recordKind: 'clean-build',
+              artifactKind: 'oci-image',
+              artifactIdentity: 'artifact:layer4-main',
+              parentArtifactIdentity: 'artifact:parent',
+              provider: 'oci',
+              providerReference: 'registry.example/core:main',
+              providerMetadata: { layer: '4' },
+              resolvedSourceCommit: 'commit-1',
+              sourceRef: 'refs/heads/main',
+              recipeCacheKey: 'recipe-main',
+              retentionClass: 'cache',
+              sizeBytes: 4096,
+              actualSizeBytes: 2048,
+              logicalSizeBytes: 8192,
+              cloudStorageCostMicros: null,
+              artifactCreatedAt: '2026-07-05T10:01:00Z',
+              artifactLastUsedAt: null,
+              artifactUseCount: 0,
+            },
+          ],
+        },
+      ],
+      intentTracking: {
+        status: 'available',
+        unfinishedCount: 1,
+        malformedCount: 0,
+        unfinishedByProvider: [
+          {
+            provider: 'aws-ec2',
+            count: 1,
+            statuses: [{ status: 'remote-create-in-flight', count: 1 }],
+          },
+        ],
+        message: null,
+      },
+      lastReconciliation: {
+        status: 'succeeded',
+        message: 'startup image reconciliation completed successfully',
+        runId: 'reconcile-run-1',
+        source: 'daemon-startup',
+        startedAt: '2026-07-05T10:00:00Z',
+        finishedAt: '2026-07-05T10:00:01Z',
+        dryRun: false,
+        adoptedInFlightBuilds: 1,
+        deletedOrphanedCloudImages: 2,
+        staleLocksRemoved: 3,
+        partialFinalizationsRemoved: 4,
+        staleCreateIntentsRemoved: 5,
+        reclaimedCloudStorageCostMicros: 6,
+      },
+    } satisfies StartingPointImageGcStatusResponse;
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      text: async () => JSON.stringify(body),
+    });
+    const client = new ApiClient({
+      baseUrl: 'http://example.test/api/v1',
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    const response = await client.getStartingPointImageGcStatus();
+
+    const [url, init] = fetchMock.mock.calls[0] ?? [];
+    expect(url).toBe('http://example.test/api/v1/starting-points/gc/status');
+    expect(init.method).toBeUndefined();
+    expect(response).toEqual(body);
+    expect(response.groups[0]?.artifacts[0]?.providerReference).toBe('registry.example/core:main');
+    expect(response.intentTracking.unfinishedByProvider[0]?.provider).toBe('aws-ec2');
+    expect(response.lastReconciliation.status).toBe('succeeded');
+    expect(response.lastReconciliation.staleLocksRemoved).toBe(3);
   });
 
   it('logs retryable EventSource errors as warnings', () => {

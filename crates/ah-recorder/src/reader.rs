@@ -6,10 +6,11 @@
 // Reads compressed AHR blocks, decompresses them, and yields individual records
 // for replay or analysis.
 
-use crate::format::{AhrBlockHeader, Record};
+use crate::format::{AhrBlockHeader, REC_AGENT_EVENT, RecHeader, Record};
+use byteorder::{ByteOrder, LittleEndian};
 // use byteorder::{LittleEndian, ReadBytesExt}; // Unused
 use std::fs::File;
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufReader, Cursor, Read};
 use std::path::Path;
 
 use crate::ahr_events::*;
@@ -68,6 +69,34 @@ impl AhrReader {
         Ok(records)
     }
 
+    /// Visit `REC_AGENT_EVENT` records without materializing unrelated
+    /// high-level replay events.
+    ///
+    /// The callback receives a payload slice borrowed from the current
+    /// decompressed block. Callers that only need a subset of agent events can
+    /// inspect `event_kind_tag` before deserializing JSON, avoiding expensive
+    /// reconstruction of large tool/log payloads.
+    pub fn visit_agent_event_records(
+        &mut self,
+        mut visit: impl FnMut(u64, u32, u8, &[u8]) -> io::Result<()>,
+    ) -> io::Result<usize> {
+        let mut count = 0;
+        loop {
+            match self.read_block_header() {
+                Ok(header) => {
+                    let mut compressed = vec![0u8; header.compressed_len as usize];
+                    self.file.read_exact(&mut compressed)?;
+                    let decompressed =
+                        self.decompress_block(&compressed, header.uncompressed_len as usize)?;
+                    count += self.visit_agent_event_records_in_block(&decompressed, &mut visit)?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(count)
+    }
+
     /// Read the next block and return all events from it
     pub fn read_next_block(&mut self) -> io::Result<Option<Vec<AhrEvent>>> {
         // Try to read the next block header
@@ -101,6 +130,70 @@ impl AhrReader {
 
         // Parse records from decompressed data
         self.parse_records(&decompressed)
+    }
+
+    fn visit_agent_event_records_in_block(
+        &self,
+        data: &[u8],
+        visit: &mut impl FnMut(u64, u32, u8, &[u8]) -> io::Result<()>,
+    ) -> io::Result<usize> {
+        let mut count = 0;
+        let mut offset = 0;
+
+        while offset < data.len() {
+            let record_start = offset;
+            let mut cursor = Cursor::new(&data[offset..]);
+            let header = RecHeader::read_from(&mut cursor)?;
+            offset += cursor.position() as usize;
+
+            if header.tag != REC_AGENT_EVENT {
+                let (_, consumed) = Record::parse_from_bytes(&data[record_start..])?;
+                if consumed == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "record parser consumed zero bytes",
+                    ));
+                }
+                offset = record_start + consumed;
+                continue;
+            }
+
+            let fixed_len = 4 + 1 + 4;
+            let fixed_end = offset.checked_add(fixed_len).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "agent event header overflow")
+            })?;
+            if fixed_end > data.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated agent event fixed fields",
+                ));
+            }
+
+            let event_idx = LittleEndian::read_u32(&data[offset..offset + 4]);
+            let event_kind_tag = data[offset + 4];
+            let payload_len = LittleEndian::read_u32(&data[offset + 5..offset + 9]) as usize;
+            let payload_start = fixed_end;
+            let payload_end = payload_start.checked_add(payload_len).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "agent event payload overflow")
+            })?;
+            if payload_end > data.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated agent event payload",
+                ));
+            }
+
+            visit(
+                header.ts_ns,
+                event_idx,
+                event_kind_tag,
+                &data[payload_start..payload_end],
+            )?;
+            count += 1;
+            offset = payload_end;
+        }
+
+        Ok(count)
     }
 
     /// Decompress a block's data
@@ -200,6 +293,8 @@ impl AhrReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::{EVENT_TAG_SESSION_INFO, EVENT_TAG_TOOL_EXECUTION, RecAgentEvent, RecData};
+    use crate::writer::{AhrWriter, WriterConfig};
     use tempfile::NamedTempFile;
 
     /// Verifies AhrReader can be created from a valid file path.
@@ -219,5 +314,52 @@ mod tests {
         let events = reader.read_all_events();
         assert!(events.is_ok());
         assert_eq!(events.unwrap().len(), 0);
+    }
+
+    #[test]
+    fn visit_agent_event_records_borrows_payloads_and_skips_non_agent_records() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let mut writer = AhrWriter::create(temp_file.path(), WriterConfig::default()).unwrap();
+        writer
+            .append_record(Record::Data(RecData::new(1, 0, b"pty output".to_vec())))
+            .unwrap();
+        writer
+            .append_record(Record::AgentEvent(RecAgentEvent::new(
+                2,
+                7,
+                EVENT_TAG_TOOL_EXECUTION,
+                vec![b'x'; 128 * 1024],
+            )))
+            .unwrap();
+        let session_payload =
+            b"{\"type\":\"status\",\"status\":\"running\",\"timestamp\":3}".to_vec();
+        let session_payload_len = session_payload.len();
+        writer
+            .append_record(Record::AgentEvent(RecAgentEvent::new(
+                3,
+                8,
+                EVENT_TAG_SESSION_INFO,
+                session_payload,
+            )))
+            .unwrap();
+        writer.finalize().unwrap();
+
+        let mut reader = AhrReader::new(temp_file.path()).unwrap();
+        let mut seen = Vec::new();
+        let count = reader
+            .visit_agent_event_records(|ts_ns, event_idx, event_kind_tag, payload| {
+                seen.push((ts_ns, event_idx, event_kind_tag, payload.len()));
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(count, 2);
+        assert_eq!(
+            seen,
+            vec![
+                (2, 7, EVENT_TAG_TOOL_EXECUTION, 128 * 1024),
+                (3, 8, EVENT_TAG_SESSION_INFO, session_payload_len)
+            ]
+        );
     }
 }

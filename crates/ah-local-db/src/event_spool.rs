@@ -59,7 +59,7 @@
 //! [`Daemon-Hot-Upgrades.md`]: ../../../specs/Public/Daemon-Hot-Upgrades.md
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -70,6 +70,25 @@ use sqlx::{AnyPool, Row};
 
 use crate::db_time::db_now;
 use crate::dialect::portable;
+
+/// `fsync` a directory entry's parent so a freshly-created / renamed entry is
+/// durable. Windows: `File::open` on a directory returns `PermissionDenied`
+/// (opening a directory handle needs `FILE_FLAG_BACKUP_SEMANTICS`, which
+/// `std::fs::OpenOptions` doesn't expose), and NTFS journals directory
+/// entries on file close rather than a separate directory fsync — so the
+/// no-op is not a durability weakening on Windows.
+fn fsync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let f = std::fs::File::open(dir)?;
+        f.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
 
 // ===========================================================================
 // Frame identity
@@ -846,8 +865,7 @@ impl ExecutorSpool {
         }
         std::fs::rename(&tmp, &path)?;
         if let Some(parent) = path.parent() {
-            let d = std::fs::File::open(parent)?;
-            d.sync_all()?;
+            fsync_dir(parent)?;
         }
         Ok(())
     }

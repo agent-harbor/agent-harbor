@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use tokio::sync::broadcast;
 
+use crate::starting_point_selector::selector_repository;
 use crate::{
     PlanEntry, PlanEntryStatus, SessionEvent, TaskLaunchParams, TaskLaunchResult, TaskManager,
     TaskStopResult,
@@ -599,16 +600,24 @@ where
     }
 
     async fn launch_task(&self, params: TaskLaunchParams) -> TaskLaunchResult {
-        // Parse repository URL (validation already done in TaskLaunchParams::new)
-        let repo_url = url::Url::parse(params.repository())
-            .expect("Repository URL should be valid (validated in TaskLaunchParams::new)");
+        let selector_repo = starting_point_selector_repo(params.starting_point());
+        let repository = selector_repo.as_deref().or_else(|| {
+            let repository = params.repository();
+            (!repository.is_empty()).then_some(repository)
+        });
+        let repo_url = repository.and_then(|repository| url::Url::parse(repository).ok());
+        let workspace_path = repository.filter(|_| repo_url.is_none()).map(str::to_string);
 
         // Use agents directly from parameters
         let agents: Vec<ah_domain_types::AgentChoice> = params.models().to_vec();
 
         let repo = ah_rest_api_contract::RepoConfig {
-            mode: ah_rest_api_contract::RepoMode::Git,
-            url: Some(repo_url),
+            mode: if repo_url.is_some() {
+                ah_rest_api_contract::RepoMode::Git
+            } else {
+                ah_rest_api_contract::RepoMode::None
+            },
+            url: repo_url,
             branch: Some(params.branch().to_string()),
             commit: None,
         };
@@ -680,7 +689,7 @@ where
             repo,
             runtime,
             workspace: None,
-            workspace_path: None,
+            workspace_path,
             working_copy_mode: None,
             sandbox,
             secret_shielding: None,
@@ -695,7 +704,7 @@ where
             labels: std::collections::HashMap::new(),
             webhooks: vec![],
             fleet: None, // No fleet configuration
-            from_snapshot: None,
+            from_snapshot: starting_point_snapshot_selector(params.starting_point()),
             context_files: None,
             task_context_files: None,
             with_desktop: None,
@@ -838,6 +847,27 @@ where
     }
 }
 
+fn starting_point_snapshot_selector(
+    starting_point: &crate::task_manager::StartingPoint,
+) -> Option<String> {
+    match starting_point {
+        crate::task_manager::StartingPoint::FilesystemSnapshot { snapshot_id } => {
+            Some(snapshot_id.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn starting_point_selector_repo(
+    starting_point: &crate::task_manager::StartingPoint,
+) -> Option<String> {
+    let crate::task_manager::StartingPoint::FilesystemSnapshot { snapshot_id } = starting_point
+    else {
+        return None;
+    };
+    selector_repository(snapshot_id).map(str::to_string)
+}
+
 /// Type alias for the most common usage: RestTaskManager with a dynamic RestApiClient
 pub type RestTaskManager = GenericRestTaskManager<Box<dyn RestApiClient>>;
 
@@ -946,7 +976,273 @@ impl RestApiClient for ah_rest_client::RestClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::task_manager::StartingPoint;
     use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+    use std::sync::{Arc, Mutex};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[derive(Clone, Default)]
+    struct RecordingRestClient {
+        requests: Arc<Mutex<Vec<ah_rest_api_contract::CreateTaskRequest>>>,
+    }
+
+    impl RecordingRestClient {
+        fn take_requests(&self) -> Vec<ah_rest_api_contract::CreateTaskRequest> {
+            std::mem::take(&mut *self.requests.lock().expect("requests mutex poisoned"))
+        }
+    }
+
+    #[async_trait]
+    impl RestApiClient for RecordingRestClient {
+        async fn create_task(
+            &self,
+            request: &ah_rest_api_contract::CreateTaskRequest,
+        ) -> Result<
+            ah_rest_api_contract::CreateTaskResponse,
+            Box<dyn std::error::Error + Send + Sync>,
+        > {
+            self.requests.lock().expect("requests mutex poisoned").push(request.clone());
+            Ok(ah_rest_api_contract::CreateTaskResponse {
+                task_id: "task-m64-rest-mapper".to_string(),
+                session_ids: vec!["session-m64-rest-mapper".to_string()],
+                status: ah_rest_api_contract::SessionStatus::Queued,
+                links: ah_rest_api_contract::TaskLinks {
+                    self_link: "/api/v1/tasks/task-m64-rest-mapper".to_string(),
+                    events: "/api/v1/sessions/session-m64-rest-mapper/events".to_string(),
+                    logs: "/api/v1/sessions/session-m64-rest-mapper/logs".to_string(),
+                },
+                fleet: None,
+                phase: None,
+                executive_summary: None,
+                elapsed_ms: None,
+            })
+        }
+
+        async fn stream_session_events(
+            &self,
+            _session_id: &str,
+        ) -> Result<
+            Pin<
+                Box<
+                    dyn Stream<
+                            Item = Result<
+                                ah_rest_api_contract::SessionEvent,
+                                Box<dyn std::error::Error + Send + Sync>,
+                            >,
+                        > + Send,
+                >,
+            >,
+            Box<dyn std::error::Error + Send + Sync>,
+        > {
+            Ok(Box::pin(futures::stream::empty()))
+        }
+
+        async fn list_sessions(
+            &self,
+            _filters: Option<&ah_rest_api_contract::FilterQuery>,
+        ) -> Result<
+            ah_rest_api_contract::SessionListResponse,
+            Box<dyn std::error::Error + Send + Sync>,
+        > {
+            unimplemented!("not used by request-mapping tests")
+        }
+
+        async fn list_repositories(
+            &self,
+            _tenant_id: Option<&str>,
+            _project_id: Option<&str>,
+        ) -> Result<Vec<ah_rest_api_contract::Repository>, Box<dyn std::error::Error + Send + Sync>>
+        {
+            unimplemented!("not used by request-mapping tests")
+        }
+
+        async fn get_repository_branches(
+            &self,
+            _repository_id: &str,
+        ) -> Result<Vec<ah_rest_api_contract::BranchInfo>, Box<dyn std::error::Error + Send + Sync>>
+        {
+            unimplemented!("not used by request-mapping tests")
+        }
+
+        async fn save_draft_task(
+            &self,
+            _draft_id: &str,
+            _description: &str,
+            _repository: &str,
+            _branch: &str,
+            _models: &[ah_domain_types::AgentChoice],
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            unimplemented!("not used by request-mapping tests")
+        }
+
+        async fn stop_session(
+            &self,
+            _session_id: &str,
+            _reason: Option<&str>,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            unimplemented!("not used by request-mapping tests")
+        }
+
+        async fn get_repository_files(
+            &self,
+            _repository_id: &str,
+        ) -> Result<
+            Vec<ah_rest_api_contract::RepositoryFile>,
+            Box<dyn std::error::Error + Send + Sync>,
+        > {
+            unimplemented!("not used by request-mapping tests")
+        }
+    }
+
+    fn rest_task_manager_test_agent() -> AgentChoice {
+        AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: "latest".to_string(),
+            },
+            model: "sonnet".to_string(),
+            count: 1,
+            settings: std::collections::HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+        }
+    }
+
+    #[test]
+    fn rest_task_manager_preserves_starting_point_selectors_for_rest() {
+        let log_dir = std::env::temp_dir().join("agent-harbor-test-logs/ah-core-rest-task-manager");
+        std::fs::create_dir_all(&log_dir).expect("create rest task manager test log directory");
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time after epoch")
+            .as_nanos();
+        let log_path = log_dir.join(format!(
+            "rest_task_manager_preserves_starting_point_selectors_for_rest-{}-{timestamp}.log",
+            std::process::id(),
+        ));
+        std::fs::write(&log_path, b"starting-point REST selector preservation\n")
+            .expect("write rest task manager test log");
+
+        let auto = crate::task_manager::StartingPoint::FilesystemSnapshot {
+            snapshot_id: "auto:https://github.com/example/repo.git".to_string(),
+        };
+        assert_eq!(
+            starting_point_snapshot_selector(&auto).as_deref(),
+            Some("auto:https://github.com/example/repo.git"),
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            starting_point_selector_repo(&auto).as_deref(),
+            Some("https://github.com/example/repo.git"),
+            "log={}",
+            log_path.display()
+        );
+        let local_auto = crate::task_manager::StartingPoint::FilesystemSnapshot {
+            snapshot_id: "auto:/workspaces/local-repo".to_string(),
+        };
+        assert_eq!(
+            starting_point_snapshot_selector(&local_auto).as_deref(),
+            Some("auto:/workspaces/local-repo"),
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            starting_point_selector_repo(&local_auto).as_deref(),
+            Some("/workspaces/local-repo"),
+            "log={}",
+            log_path.display()
+        );
+
+        let specific = crate::task_manager::StartingPoint::FilesystemSnapshot {
+            snapshot_id: "sp-artifact-sha256-specific".to_string(),
+        };
+        assert_eq!(
+            starting_point_snapshot_selector(&specific).as_deref(),
+            Some("sp-artifact-sha256-specific"),
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            starting_point_selector_repo(&specific),
+            None,
+            "log={}",
+            log_path.display()
+        );
+        std::fs::write(
+            &log_path,
+            b"auto_selector=auto:https://github.com/example/repo.git\nauto_repo=https://github.com/example/repo.git\nlocal_auto=auto:/workspaces/local-repo\nspecific=sp-artifact-sha256-specific\n",
+        )
+        .expect("write rest task manager test result log");
+    }
+
+    #[tokio::test]
+    async fn rest_task_manager_maps_local_auto_selector_to_workspace_path() {
+        let log_dir = std::env::temp_dir().join("agent-harbor-test-logs/ah-core-rest-task-manager");
+        std::fs::create_dir_all(&log_dir).expect("create rest task manager test log directory");
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time after epoch")
+            .as_nanos();
+        let log_path = log_dir.join(format!(
+            "rest_task_manager_maps_local_auto_selector_to_workspace_path-{}-{timestamp}.log",
+            std::process::id(),
+        ));
+        std::fs::write(&log_path, b"starting local selector request mapping test\n")
+            .expect("write rest task manager mapping test log");
+
+        let client = RecordingRestClient::default();
+        let manager = GenericRestTaskManager::new(client.clone());
+        let params = TaskLaunchParams::builder()
+            .starting_point(StartingPoint::FilesystemSnapshot {
+                snapshot_id: "auto:/workspaces/local-repo".to_string(),
+            })
+            .working_copy_mode(crate::WorkingCopyMode::InPlace)
+            .description("verify local auto selector mapping".to_string())
+            .agents(vec![rest_task_manager_test_agent()])
+            .agent_type(AgentSoftware::Claude)
+            .task_id("task-m64-local-selector".to_string())
+            .build()
+            .expect("valid task launch params");
+
+        let result = manager.launch_task(params).await;
+        assert!(
+            matches!(result, TaskLaunchResult::Success { .. }),
+            "launch should call recording REST client successfully; result={result:?}; log={}",
+            log_path.display()
+        );
+        let requests = client.take_requests();
+        assert_eq!(requests.len(), 1, "log={}", log_path.display());
+        let request = &requests[0];
+        assert_eq!(
+            request.from_snapshot.as_deref(),
+            Some("auto:/workspaces/local-repo"),
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            request.workspace_path.as_deref(),
+            Some("/workspaces/local-repo"),
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            request.repo.mode,
+            ah_rest_api_contract::RepoMode::None,
+            "local path selectors must not be misclassified as Git URLs; log={}",
+            log_path.display()
+        );
+        assert!(
+            request.repo.url.is_none(),
+            "local path selectors must not populate repo.url; log={}",
+            log_path.display()
+        );
+        std::fs::write(
+            &log_path,
+            b"from_snapshot=auto:/workspaces/local-repo\nworkspace_path=/workspaces/local-repo\nrepo_mode=none\n",
+        )
+        .expect("write rest task manager mapping test result log");
+    }
 
     /// Verifies TaskLaunchParams validation rejects invalid inputs.
     #[tokio::test]

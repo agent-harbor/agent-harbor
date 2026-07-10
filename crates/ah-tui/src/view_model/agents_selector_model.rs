@@ -101,6 +101,7 @@ type RepositoryLoadResult = (
     std::collections::HashMap<String, (String, String)>,
     Vec<ah_domain_types::Repository>,
 );
+type ClipboardWriter = dyn Fn(&str) + Send + Sync;
 
 const ESC_CONFIRMATION_MESSAGE: &str = "Press Esc again to quit";
 const REPOSITORY_PATH_HINT_MESSAGE: &str = "Tip: type any directory path and press Enter to use it";
@@ -1384,13 +1385,11 @@ impl ViewModel {
                 ModalType::TaskInfo => {
                     // Task info modals are read-only, but support a
                     // single-key shortcut to copy the Working Dir to the
-                    // system clipboard on macOS.
+                    // system clipboard.
                     if matches!(ch, 'c' | 'C') && !modal.input_value.is_empty() {
-                        copy_to_system_clipboard(&modal.input_value);
-                        self.set_status_message(
-                            "Working directory copied to clipboard".to_string(),
-                        );
-                        self.needs_redraw = true;
+                        let working_dir = modal.input_value.clone();
+                        let _ = modal;
+                        self.copy_working_dir_to_clipboard(&working_dir);
                         return true;
                     }
 
@@ -4624,6 +4623,7 @@ pub struct ViewModel {
     pub repositories_enumerator: Arc<dyn RepositoriesEnumerator>,
     pub branches_enumerator: Arc<dyn BranchesEnumerator>,
     pub agents_enumerator: Arc<dyn ah_core::AgentsEnumerator>,
+    clipboard_writer: Arc<ClipboardWriter>,
 
     // Autocomplete system
     pub autocomplete: InlineAutocomplete,
@@ -5307,6 +5307,7 @@ impl ViewModel {
             repositories_enumerator: repositories_enumerator.clone(),
             branches_enumerator: branches_enumerator.clone(),
             agents_enumerator: agents_enumerator.clone(),
+            clipboard_writer: Arc::new(copy_to_system_clipboard),
 
             // Autocomplete system
             autocomplete: {
@@ -6660,11 +6661,8 @@ impl ViewModel {
                     if let Some(modal) = self.active_modal.as_ref() {
                         if let ModalType::TaskInfo = modal.modal_type {
                             if !modal.input_value.is_empty() {
-                                copy_to_system_clipboard(&modal.input_value);
-                                self.set_status_message(
-                                    "Working directory copied to clipboard".to_string(),
-                                );
-                                self.needs_redraw = true;
+                                let working_dir = modal.input_value.clone();
+                                self.copy_working_dir_to_clipboard(&working_dir);
                                 return true;
                             }
                         }
@@ -11497,6 +11495,23 @@ impl ViewModel {
     pub fn set_status_message(&mut self, message: String) {
         self.status_message = Some(message.clone());
         self.status_bar.status_message = Some(message);
+    }
+
+    /// Override the clipboard writer used by copy shortcuts.
+    ///
+    /// Headless tests should inject a deterministic writer so they do not
+    /// start platform clipboard owner processes such as `xclip`.
+    pub fn set_clipboard_writer<F>(&mut self, writer: F)
+    where
+        F: Fn(&str) + Send + Sync + 'static,
+    {
+        self.clipboard_writer = Arc::new(writer);
+    }
+
+    fn copy_working_dir_to_clipboard(&mut self, working_dir: &str) {
+        (self.clipboard_writer)(working_dir);
+        self.set_status_message("Working directory copied to clipboard".to_string());
+        self.needs_redraw = true;
     }
 
     /// Clear status message

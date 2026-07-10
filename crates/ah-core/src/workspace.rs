@@ -131,6 +131,12 @@ fn workspace_id(root: &Path) -> String {
 fn find_ancestor_with(start: &Path, marker: &str) -> Option<PathBuf> {
     let mut current = Some(start.to_path_buf());
     while let Some(dir) = current {
+        if is_system_root_or_child(&dir) {
+            // Do not treat the user home / filesystem root / temp dir itself
+            // as a workspace root — markers there (e.g. a global `~/.ah`
+            // config dir) must not be mistaken for a project marker.
+            return None;
+        }
         if dir.join(marker).exists() {
             return Some(dir);
         }
@@ -149,7 +155,8 @@ fn find_top_most_vcs_parent(start: &Path) -> Option<PathBuf> {
     let mut current = start.parent().map(|p| p.to_path_buf());
 
     while let Some(dir) = current {
-        // Don't consider filesystem root or its direct children as workspace candidates
+        // Don't consider filesystem root, user home, or its direct children as
+        // workspace candidates.
         if is_system_root_or_child(&dir) {
             break;
         }
@@ -163,26 +170,43 @@ fn find_top_most_vcs_parent(start: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Returns true if `dir` is the filesystem root, a direct child of root,
-/// or the system temp directory.
+/// Returns true if `dir` is a directory we must not treat as a workspace root.
 ///
-/// These directories should not be considered workspace candidates as they
-/// may contain unrelated VCS repos from concurrent processes. On macOS the
-/// temp dir (`/private/var/folders/.../T`) is deeply nested so the simple
-/// depth check is insufficient.
+/// These include:
+/// * the filesystem root and its direct children (e.g. `/`, `/tmp`, `/home`,
+///   `C:\`, `C:\Users`),
+/// * the system temp directory itself (on macOS this is deeply nested under
+///   `/private/var/folders/...` and concurrent test processes populate it
+///   with unrelated VCS repos),
+/// * the current user's home directory (which typically contains a global
+///   `~/.ah` config directory and other unrelated markers).
 fn is_system_root_or_child(dir: &Path) -> bool {
     match dir.parent() {
         None => return true,                                      // filesystem root
-        Some(parent) if parent.parent().is_none() => return true, // e.g. /tmp, /home
+        Some(parent) if parent.parent().is_none() => return true, // e.g. /tmp, /home, C:\Users
         _ => {}
     }
+    let canonical_dir = dir.canonicalize().ok();
     // On macOS the per-user temp dir is deeply nested (e.g.
     // /private/var/folders/XX/.../T) and concurrent test processes
     // populate it with VCS repos, causing false multi-repo detection.
     if let Ok(tmp) = std::env::temp_dir().canonicalize() {
-        if let Ok(canonical) = dir.canonicalize() {
-            if canonical == tmp {
+        if let Some(canonical) = &canonical_dir {
+            if canonical == &tmp {
                 return true;
+            }
+        }
+    }
+    // The user's home directory typically contains a global `~/.ah` marker
+    // used for shared config and other unrelated VCS-tracked dot-directories.
+    // Treat it as a hard boundary so a project deep under `~` never gets
+    // mis-detected as living under a "workspace" rooted at `~`.
+    if let Some(home) = dirs::home_dir() {
+        if let Ok(canonical_home) = home.canonicalize() {
+            if let Some(canonical) = &canonical_dir {
+                if canonical == &canonical_home {
+                    return true;
+                }
             }
         }
     }

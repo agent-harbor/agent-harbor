@@ -403,15 +403,33 @@ pub trait SessionFileWatcher: Send + Sync {
 /// assert_eq!(infer_agent_type_from_path(path), AgentType::Goose);
 /// ```
 pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
-    let path_str = path.to_string_lossy();
+    // Normalize backslashes to forward slashes for substring matching. Every
+    // agent-directory pattern below is expressed with `/` because the on-disk
+    // conventions are defined that way in the agents' own docs — matching the
+    // native `path.to_string_lossy()` on Windows (which yields `\` separators)
+    // would spuriously miss valid session files.
+    let raw = path.to_string_lossy();
+    let path_str: std::borrow::Cow<'_, str> = if raw.contains('\\') {
+        std::borrow::Cow::Owned(raw.replace('\\', "/"))
+    } else {
+        raw
+    };
 
     // Claude Code: ~/.claude/projects/<encoded-path>/<session-id>.jsonl
     if path_str.contains(".claude/projects/") && path_str.ends_with(".jsonl") {
         return AgentType::ClaudeCode;
     }
 
-    // Codex: ~/.codex/sessions/YYYY/MM/DD/<session-id>.rollout.jsonl
-    if path_str.contains(".codex/sessions/") && path_str.ends_with(".rollout.jsonl") {
+    // Codex rollout files under ~/.codex/sessions/YYYY/MM/DD/:
+    //   - codex 0.128: `rollout-<timestamp>-<uuid>.jsonl`
+    //   - older builds: `<session-id>.rollout.jsonl`
+    if path_str.contains(".codex/sessions/")
+        && (path_str.ends_with(".rollout.jsonl")
+            || path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl")))
+    {
         return AgentType::Codex;
     }
 
@@ -420,8 +438,15 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
         return AgentType::Goose;
     }
 
-    // OpenCode 1.14.x: ~/.local/share/opencode/opencode-stable.db
-    if path_str.contains(".local/share/opencode/") && path_str.ends_with("/opencode-stable.db") {
+    // OpenCode SQLite stores:
+    //   - current local wrapper: ~/.local/share/opencode/opencode.db
+    //   - older/stable channel builds: ~/.local/share/opencode/opencode-stable.db
+    if path_str.contains(".local/share/opencode/")
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| matches!(name, "opencode.db" | "opencode-stable.db"))
+    {
         return AgentType::OpenCode;
     }
 
@@ -641,7 +666,9 @@ mod tests {
     #[test]
     fn test_infer_agent_type_opencode() {
         let paths = [
+            "/home/user/.local/share/opencode/opencode.db",
             "/home/user/.local/share/opencode/opencode-stable.db",
+            "/Users/dev/.local/share/opencode/opencode.db",
             "/Users/dev/.local/share/opencode/opencode-stable.db",
             "/home/user/.local/share/opencode/storage/session/global/ses_123.json",
             "/home/user/.local/share/opencode/sessions/session-123.json",

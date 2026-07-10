@@ -8,7 +8,7 @@ import { Show } from 'solid-js';
 import { Title, Meta } from '@solidjs/meta';
 import { TaskFeed } from '../../components/task-feed/TaskFeed';
 import { DashboardLoading } from '../../components/dashboard/DashboardLoading';
-import { getSessions, getDrafts } from '~/lib/server-data.js';
+import { getSessions, getDrafts, getTasks } from '~/lib/server-data.js';
 
 // Simple logger that respects quiet mode for testing
 const logger = {
@@ -38,8 +38,39 @@ const getSessionsData = cache(async (tenantId?: string, projectId?: string) => {
   return data;
 }, 'sessions');
 
-const getDraftsData = cache(async () => {
+// Tasks and drafts are NOT tenant-partitioned in the mock server (unlike
+// sessions, which mock_control_store isolates by URL `?tenant_id=`). If a
+// test-supplied tenant_id is present in the URL, real product data would leak
+// across parallel Playwright workers (see webui/e2e-tests investigations —
+// tenants like `test-vr-base-*`, `test-toast-visual-*` were seeing task cards
+// created by other tests running against the shared default tenant). Return an
+// empty listing for isolated test tenants so seeded sessions render instead of
+// being masked by unrelated tasks. The (tenantId, projectId) cache keys keep
+// results scoped per tenant so parallel workers do not read each other's cache.
+const getTasksData = cache(async (tenantId?: string, projectId?: string) => {
   'use server';
+  if (tenantId) {
+    logger.log('[Dashboard] Skipping tasks fetch for isolated test tenant', {
+      tenantId,
+      projectId,
+    });
+    return { tasks: [], total: 0 };
+  }
+  logger.log('[Dashboard] Fetching tasks...');
+  const data = await getTasks({ limit: 50 });
+  logger.log(`[Dashboard] Fetched ${data.tasks.length} tasks`);
+  return data;
+}, 'tasks');
+
+const getDraftsData = cache(async (tenantId?: string, projectId?: string) => {
+  'use server';
+  if (tenantId) {
+    logger.log('[Dashboard] Skipping drafts fetch for isolated test tenant', {
+      tenantId,
+      projectId,
+    });
+    return [];
+  }
   logger.log('[Dashboard] Fetching drafts...');
   const data = await getDrafts();
   logger.log(`[Dashboard] Fetched ${data.length} drafts`);
@@ -62,13 +93,16 @@ export const route = {
     const tenantId = searchParams.get('tenant_id') || undefined;
     const projectId = searchParams.get('project_id') || undefined;
 
-    // SSR mode: Preload both to ensure data is cached before component renders
+    // SSR mode: Preload dashboard data to ensure it is cached before component renders
     logger.log('[Route] Preloading data...', { tenantId, projectId });
-    const [sessions, drafts] = await Promise.all([
+    const [tasks, sessions, drafts] = await Promise.all([
+      getTasksData(tenantId, projectId),
       getSessionsData(tenantId, projectId),
-      getDraftsData(),
+      getDraftsData(tenantId, projectId),
     ]);
-    logger.log(`[Route] Preloaded ${sessions.items.length} sessions, ${drafts.length} drafts`);
+    logger.log(
+      `[Route] Preloaded ${tasks.tasks.length} tasks, ${sessions.items.length} sessions, ${drafts.length} drafts`,
+    );
   },
 } satisfies RouteDefinition;
 
@@ -85,10 +119,15 @@ export default function Dashboard() {
   };
 
   // Use cached data - deferStream: false blocks SSR until data is ready
+  const tasksData = createAsync(() => getTasksData(tenantId(), projectId()), {
+    deferStream: false,
+  });
   const sessionsData = createAsync(() => getSessionsData(tenantId(), projectId()), {
     deferStream: false,
   });
-  const draftsData = createAsync(() => getDraftsData(), { deferStream: false });
+  const draftsData = createAsync(() => getDraftsData(tenantId(), projectId()), {
+    deferStream: false,
+  });
 
   // DraftProvider is now global (in app.tsx)
   // deferStream: false blocks SSR rendering until async data is ready
@@ -99,8 +138,9 @@ export default function Dashboard() {
         name="description"
         content="Create and manage AI agent coding sessions with real-time monitoring"
       />
-      <Show when={sessionsData() && draftsData()} fallback={<DashboardLoading />}>
+      <Show when={tasksData() && sessionsData() && draftsData()} fallback={<DashboardLoading />}>
         <TaskFeed
+          initialTasks={tasksData()!}
           initialSessions={sessionsData()!}
           initialDrafts={draftsData()!}
           onDraftTaskCreated={taskId => {

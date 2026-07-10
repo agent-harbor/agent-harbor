@@ -103,6 +103,10 @@ transport/auth and the per-OS injection + PTY backends.
   WinRM) and a writable working directory exist. We provision only our own
   binaries (daemon, and the interpose shim for overlay/sandbox modes) — uploaded
   over the transport or fetched from a release URL on the target (§4.3).
+- **Not generic SSH/WinRM administration.** `ah ssh` / `ah winrm` are
+  project-session launchers. They are not replacements for arbitrary remote
+  shell administration, remote package management, or general-purpose WinRM/SSH
+  command runners.
 
 ## 3. User-Facing UX
 
@@ -111,6 +115,7 @@ ah ssh user@host[:port] \
        [--key <path> | --password | --agent] \
        [--workdir <path>] \
        [--agentfs | --sandbox <profile>] \
+       [--starting-point <auto|clean|dirty|ID> | --from-snapshot <ID>] \
        --agent claude -- "implement the feature"
 
 ah winrm user@host  …            # Windows targets (WinRM transport)
@@ -128,6 +133,18 @@ ah task --remote user@host  …    # retained alias for `ah ssh`
   platform sandbox. These select the overlay/sandboxed server backends (§1.1).
 - `--workdir <path>` is the remote directory the session operates in (in-place
   mode) or roots the overlay at (agentfs mode).
+- Starting-point selectors are parsed on `ah ssh`, `ah winrm`, and the retained
+  `ah task --remote` alias so all three surfaces share validation:
+  - In default in-place mode, omitting a selector means "use the existing remote
+    workdir." This is not a managed dirty starting point and does not capture,
+    populate, or restore a workspace. Supplying `--starting-point …` or
+    `--from-snapshot …` in in-place mode is rejected with a typed error.
+  - In remote `--agentfs` / `--sandbox` mode, omitting a selector is allowed and
+    recorded as an overlay session with no managed starting point.
+  - Explicit selectors in remote `--agentfs` / `--sandbox` mode are currently
+    deferred: the command returns a typed unsupported error with remediation to
+    omit the selector for now or use local/VM/devcontainer managed starting
+    points until a remote AgentFS starting-point provider is wired.
 - The OS is probed (`uname` / Windows equivalents) to choose the injection
   mechanism, shell, and PTY backend; `--os` overrides the probe.
 

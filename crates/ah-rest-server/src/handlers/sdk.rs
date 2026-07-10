@@ -69,6 +69,8 @@ pub struct SpawnSubSessionRequest {
     role: String,
     prompt: String,
     #[serde(default)]
+    agent: Option<AgentChoice>,
+    #[serde(default)]
     parent_session_ids: Vec<String>,
     #[serde(default)]
     continues_from: Option<String>,
@@ -239,6 +241,11 @@ pub async fn spawn_sub_session(
         .as_ref()
         .map(|compaction| format!("{compaction}\n\n{}", request.prompt))
         .unwrap_or_else(|| request.prompt.clone());
+    let agent = request
+        .agent
+        .clone()
+        .or_else(|| template.map(|session| session.agent.clone()))
+        .unwrap_or_else(default_agent);
 
     let session = Session {
         id: session_id.clone(),
@@ -249,7 +256,7 @@ pub async fn spawn_sub_session(
             attachments: HashMap::new(),
             labels: labels.clone(),
         },
-        agent: template.map(|session| session.agent.clone()).unwrap_or_else(default_agent),
+        agent,
         runtime: template.map(|session| session.runtime.clone()).unwrap_or_else(default_runtime),
         workspace: WorkspaceInfo {
             snapshot_provider: template
@@ -275,6 +282,8 @@ pub async fn spawn_sub_session(
         forked_from: None,
         agentfs_branch_id: None,
         base_snapshot: None,
+        starting_point_selection: None,
+        starting_point_fallback_reason: None,
         head_snapshot: None,
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{session_id}"),
@@ -321,10 +330,24 @@ pub async fn spawn_sub_session(
         .await
         .map_err(|err| ServerError::Internal(format!("failed to create sub-session: {err}")))?;
 
+    for parent_session_id in &request.parent_session_ids {
+        state
+            .session_store
+            .register_parent_session(&session_id, parent_session_id)
+            .await
+            .map_err(|err| {
+                ServerError::Internal(format!(
+                    "failed to register sub-session parent fan-out: {err}"
+                ))
+            })?;
+    }
+
     Ok((
         StatusCode::CREATED,
         Json(TaskSessionInfo {
             id: session_id,
+            task_id: Some(task_id),
+            agent: Some(session.agent.agent.software.to_string()),
             role: Some(request.role),
             iteration: None,
             status: session.status.to_string(),
@@ -335,6 +358,8 @@ pub async fn spawn_sub_session(
             forked_from: None,
             agentfs_branch_id: None,
             base_snapshot: None,
+            starting_point_selection: None,
+            starting_point_fallback_reason: None,
             head_snapshot: None,
             prompt: Some(prompt),
             labels: session.task.labels,
@@ -762,9 +787,8 @@ fn default_runtime() -> RuntimeConfig {
 
 fn validate_sub_session_role(role: &str) -> ServerResult<()> {
     match role {
-        "implementation" | "coordinator" | "reviewer" | "supervisor" | "research" | "planning" => {
-            Ok(())
-        }
+        "implementation" | "coordinator" | "reviewer" | "supervisor" | "research" | "planning"
+        | "synthesizer" => Ok(()),
         _ => Err(ServerError::BadRequest(format!(
             "unsupported SDK sub-session role '{role}'"
         ))),

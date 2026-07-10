@@ -1,6 +1,12 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// Every test in this file wires up unix-only APIs (std::os::unix,
+// PermissionsExt, UnixStream, tokio::net::UnixStream); nothing here
+// runs on Windows in practice, so gate the whole test target on unix
+// to keep the Windows workspace build green.
+#![cfg(unix)]
+
 //! SC11 integration test for `ah repo check` against a project
 //! that ships a `.devcontainer/ah-healthcheck` script.
 //!

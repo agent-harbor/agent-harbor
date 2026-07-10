@@ -8,6 +8,7 @@
 //! It's designed for testing the TUI and other components with realistic
 //! behavior and configurable delays.
 
+use ah_core::task_manager::StartingPoint;
 use ah_core::{
     SessionEvent, SplitMode, TaskLaunchParams, TaskLaunchResult, TaskManager, TaskState,
     TaskStopResult,
@@ -172,13 +173,58 @@ impl MockRestClient {
         if params.models().is_empty() {
             return Err("At least one model must be selected".to_string());
         }
-        if params.repository().trim().is_empty() {
-            return Err("Repository cannot be empty".to_string());
-        }
-        if params.branch().trim().is_empty() {
-            return Err("Branch cannot be empty".to_string());
+        match params.starting_point() {
+            StartingPoint::RepositoryBranch { repository, branch } => {
+                if repository.trim().is_empty() {
+                    return Err("Repository cannot be empty".to_string());
+                }
+                if branch.trim().is_empty() {
+                    return Err("Branch cannot be empty".to_string());
+                }
+            }
+            StartingPoint::RepositoryCommit { repository, commit } => {
+                if repository.trim().is_empty() {
+                    return Err("Repository cannot be empty".to_string());
+                }
+                if commit.trim().is_empty() {
+                    return Err("Commit cannot be empty".to_string());
+                }
+            }
+            StartingPoint::FilesystemSnapshot { snapshot_id } => {
+                if snapshot_id.trim().is_empty() {
+                    return Err("Snapshot ID cannot be empty".to_string());
+                }
+            }
         }
         Ok(())
+    }
+
+    fn repository_label(params: &TaskLaunchParams) -> String {
+        match params.starting_point() {
+            StartingPoint::RepositoryBranch { repository, .. }
+            | StartingPoint::RepositoryCommit { repository, .. } => repository.clone(),
+            StartingPoint::FilesystemSnapshot { snapshot_id } => snapshot_id
+                .strip_prefix("dirty:")
+                .or_else(|| snapshot_id.strip_prefix("clean:"))
+                .unwrap_or(snapshot_id)
+                .to_string(),
+        }
+    }
+
+    fn branch_label(params: &TaskLaunchParams) -> String {
+        match params.starting_point() {
+            StartingPoint::RepositoryBranch { branch, .. } => branch.clone(),
+            StartingPoint::RepositoryCommit { commit, .. } => commit.clone(),
+            StartingPoint::FilesystemSnapshot { snapshot_id } => {
+                if snapshot_id.starts_with("dirty:") {
+                    "dirty".to_string()
+                } else if snapshot_id.starts_with("clean:") {
+                    "clean".to_string()
+                } else {
+                    "snapshot".to_string()
+                }
+            }
+        }
     }
 }
 
@@ -216,8 +262,8 @@ impl TaskManager for MockRestClient {
             id: task_id.clone(),
             title: params.description().to_string(),
             status: "running".to_string(),
-            repository: params.repository().to_string(),
-            branch: params.branch().to_string(),
+            repository: Self::repository_label(&params),
+            branch: Self::branch_label(&params),
             created_at: chrono::Utc::now().to_rfc3339(),
             models: params.models().to_vec(),
             repository_id: None, // Running tasks not linked to catalog in mock
@@ -1039,6 +1085,8 @@ impl ah_core::RestApiClient for MockRestClient {
                 forked_from: None,
                 agentfs_branch_id: None,
                 base_snapshot: None,
+                starting_point_selection: None,
+                starting_point_fallback_reason: None,
                 head_snapshot: None,
                 links: ah_rest_api_contract::SessionLinks {
                     self_link: format!("/api/v1/sessions/{}", task.id),
@@ -1659,7 +1707,7 @@ impl MockEventState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ah_core::RestApiClient;
+    use ah_core::{RestApiClient, WorkingCopyMode};
     use ah_domain_types::AgentSoftware;
 
     /// Verifies that a properly configured task launches successfully and returns the expected task ID.
@@ -1693,6 +1741,44 @@ mod tests {
 
         assert!(result.is_success());
         assert_eq!(result.session_ids().unwrap()[0], "test-task-id");
+    }
+
+    /// Verifies that filesystem snapshot starting points are valid mock launches.
+    #[tokio::test]
+    async fn mock_client_accepts_filesystem_snapshot_starting_points() {
+        let client = MockRestClient::with_delay(0);
+        let params = TaskLaunchParams::builder()
+            .starting_point(StartingPoint::FilesystemSnapshot {
+                snapshot_id: "dirty:/tmp/repo".to_string(),
+            })
+            .working_copy_mode(WorkingCopyMode::InPlace)
+            .description("Continue from dirty workspace".to_string())
+            .agents(vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "default".to_string(),
+                count: 1,
+                settings: std::collections::HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            }])
+            .split_mode(SplitMode::None)
+            .focus(false)
+            .agent_type(AgentSoftware::Codex)
+            .record(true)
+            .task_id("dirty-snapshot-task".to_string())
+            .build()
+            .expect("filesystem snapshot params should build");
+
+        let result = client.launch_task(params).await;
+
+        assert!(result.is_success());
+        let launched = client.get_launched_tasks().await;
+        assert_eq!(launched.len(), 1);
+        assert_eq!(launched[0].repository, "/tmp/repo");
+        assert_eq!(launched[0].branch, "dirty");
     }
 
     /// Verifies that the TaskLaunchParams builder rejects tasks with empty descriptions.

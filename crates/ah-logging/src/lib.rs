@@ -9,8 +9,9 @@
 pub mod logging_config;
 
 use serde::{Deserialize, Serialize};
-use std::io;
+use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
 // Re-export clap for convenience when using CliLoggingArgs
@@ -51,6 +52,53 @@ impl std::str::FromStr for LogFormat {
                 s
             )),
         }
+    }
+}
+
+/// File-backed tracing writer that flushes each formatted event.
+///
+/// The global tracing subscriber is intentionally installed for the process
+/// lifetime. When a process later calls `exec()`, normal Rust destructors do
+/// not run, so buffered file writers can lose the final parent-side events.
+/// Flushing the guard after each event keeps exec-boundary logs durable.
+struct FlushingFileWriter {
+    file: Arc<Mutex<std::fs::File>>,
+}
+
+struct FlushingFileGuard<'a> {
+    file: MutexGuard<'a, std::fs::File>,
+}
+
+impl FlushingFileWriter {
+    fn new(file: std::fs::File) -> Self {
+        Self {
+            file: Arc::new(Mutex::new(file)),
+        }
+    }
+}
+
+impl Write for FlushingFileGuard<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.file.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Drop for FlushingFileGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.flush();
+    }
+}
+
+impl<'writer> tracing_subscriber::fmt::MakeWriter<'writer> for FlushingFileWriter {
+    type Writer = FlushingFileGuard<'writer>;
+
+    fn make_writer(&'writer self) -> Self::Writer {
+        let file = self.file.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        FlushingFileGuard { file }
     }
 }
 
@@ -189,8 +237,8 @@ impl CliLoggingArgs {
     ) -> anyhow::Result<()> {
         let level = self.log_level.unwrap_or(default_level).into();
 
-        // Determine if we should log to file
-        let should_log_to_file = is_tui || self.log_file.is_some() || self.log_dir.is_some();
+        // Determine if we should log to file.
+        let should_log_to_file = self.should_log_to_file(is_tui);
 
         if should_log_to_file {
             // File logging
@@ -259,6 +307,13 @@ impl CliLoggingArgs {
             && self.log_format.is_none()
             && self.log_dir.is_none()
             && self.log_file.is_none()
+    }
+
+    fn should_log_to_file(&self, is_tui: bool) -> bool {
+        is_tui
+            || self.log_file.is_some()
+            || self.log_dir.is_some()
+            || std::env::var_os(AH_LOG_FILE_ENV).is_some()
     }
 }
 
@@ -502,7 +557,12 @@ pub fn init_to_file(
     }
     let log_file = opts.open(log_path)?;
 
-    init_with_writer(component, default_level, format, log_file)
+    init_with_writer(
+        component,
+        default_level,
+        format,
+        FlushingFileWriter::new(log_file),
+    )
 }
 
 /// Initialize logging to the standard platform-specific log file
@@ -596,13 +656,25 @@ pub fn default_env_filter_directive(default_level: Level, component: &str) -> St
         "tower",
         "rustls",
     ];
-    let mut directive = format!("{level},{component}={level}", level = default_level);
+    let level = level_filter_directive(default_level);
+    let component = component.replace('-', "_");
+    let mut directive = format!("{level},{component}={level}");
     for noisy in NOISY_AT_DEBUG {
         directive.push(',');
         directive.push_str(noisy);
         directive.push_str("=info");
     }
     directive
+}
+
+fn level_filter_directive(level: Level) -> &'static str {
+    match level {
+        Level::ERROR => "error",
+        Level::WARN => "warn",
+        Level::INFO => "info",
+        Level::DEBUG => "debug",
+        Level::TRACE => "trace",
+    }
 }
 
 /// Initialize logging for testing with a buffer
@@ -745,7 +817,13 @@ pub mod test_utils {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, OnceLock};
     use tracing::{debug, error, info, trace, warn};
+
+    fn env_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
 
     /// Verifies that redact() masks sensitive data in Display and Debug.
     #[test]
@@ -860,9 +938,10 @@ mod tests {
     fn default_env_filter_suppresses_http_transport_crates_in_debug_builds() {
         let directive = default_env_filter_directive(Level::DEBUG, "agent-harbor");
         // Global default + component are at DEBUG so `ah_*` instrumentation
-        // still surfaces.
+        // still surfaces. EnvFilter targets use Rust module/crate spelling,
+        // so hyphenated binary names are normalized to underscores.
         assert!(
-            directive.starts_with("DEBUG,agent-harbor=DEBUG,"),
+            directive.starts_with("debug,agent_harbor=debug,"),
             "global + component must stay at DEBUG; got `{directive}`"
         );
         // Every well-known noisy crate is forced down to INFO.
@@ -891,28 +970,36 @@ mod tests {
     /// Verifies that CliLoggingArgs has correct file logging defaults.
     #[test]
     fn test_cli_logging_args_defaults() {
+        let _guard = env_lock().lock().expect("env lock poisoned");
+        let prev_log_file = std::env::var_os(AH_LOG_FILE_ENV);
+        std::env::remove_var(AH_LOG_FILE_ENV);
+
         // Test that CliLoggingArgs has sensible defaults
         let args = CliLoggingArgs::default();
 
         // Non-TUI binary with no file options should log to console
-        let is_tui = false;
-        let should_log_to_file = is_tui || args.log_file.is_some() || args.log_dir.is_some();
-        assert!(!should_log_to_file); // Should be false for non-TUI with no file options
+        assert!(!args.should_log_to_file(false)); // Should be false for non-TUI with no file options
 
         // TUI binary should always log to file
-        let is_tui = true;
-        let should_log_to_file_tui = is_tui || args.log_file.is_some() || args.log_dir.is_some();
-        assert!(should_log_to_file_tui); // Should be true for TUI
+        assert!(args.should_log_to_file(true)); // Should be true for TUI
 
         // Non-TUI with log_file should log to file
-        let is_tui = false;
         let args_with_file = CliLoggingArgs {
             log_file: Some("test.log".to_string()),
             ..Default::default()
         };
-        let should_log_to_file_with_file =
-            is_tui || args_with_file.log_file.is_some() || args_with_file.log_dir.is_some();
-        assert!(should_log_to_file_with_file); // Should be true when log_file is provided
+        assert!(args_with_file.should_log_to_file(false)); // Should be true when log_file is provided
+
+        // AH_LOG_FILE is the exec-boundary path override used by agent and
+        // daemon subprocesses, so it must also opt non-TUI commands into file
+        // logging when no CLI file flags are present.
+        std::env::set_var(AH_LOG_FILE_ENV, "env-provided.log");
+        assert!(CliLoggingArgs::default().should_log_to_file(false));
+
+        match prev_log_file {
+            Some(value) => std::env::set_var(AH_LOG_FILE_ENV, value),
+            None => std::env::remove_var(AH_LOG_FILE_ENV),
+        }
     }
 
     /// Verifies that component log paths use platform-specific directories.

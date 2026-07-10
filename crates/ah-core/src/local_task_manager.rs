@@ -16,7 +16,7 @@ use crate::task_manager::{
     TaskLaunchParams, TaskLaunchResult, TaskManager, TaskStopResult,
 };
 use crate::task_manager_ipc::{BoxedIpcStream, IpcListener as TaskManagerListener};
-use crate::task_manager_wire::{TaskManagerMessage, socket_dir};
+use crate::task_manager_wire::{TaskManagerMessage, portable_socket_path};
 use ah_domain_types::{
     AgentChoice, LogLevel, TaskExecution, TaskInfo, TaskState, ToolStatus, WorkspacePrepareOutput,
 };
@@ -25,9 +25,31 @@ use async_trait::async_trait;
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Mutex as TokioMutex, broadcast, mpsc};
+
+fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
+    match msg {
+        TaskManagerMessage::SessionEvent(_) => "SessionEvent",
+        TaskManagerMessage::InjectInput(_) => "InjectInput",
+        TaskManagerMessage::PtyData(_) => "PtyData",
+        TaskManagerMessage::PtyResize(_) => "PtyResize",
+        TaskManagerMessage::CommandChunk(_) => "CommandChunk",
+        TaskManagerMessage::PtyExit(_) => "PtyExit",
+        TaskManagerMessage::Signal(_) => "Signal",
+        TaskManagerMessage::ExitStatus(_) => "ExitStatus",
+        TaskManagerMessage::SessionFileEvent(_) => "SessionFileEvent",
+        TaskManagerMessage::RegisterSession(_) => "RegisterSession",
+        TaskManagerMessage::SessionEventSeq(_) => "SessionEventSeq",
+        TaskManagerMessage::SendPrompt(_) => "SendPrompt",
+        TaskManagerMessage::PassthroughPing(_) => "PassthroughPing",
+        TaskManagerMessage::PassthroughPong(_) => "PassthroughPong",
+        TaskManagerMessage::RegisterRunner(_) => "RegisterRunner",
+        TaskManagerMessage::DeliverQuestionAnswer(_) => "DeliverQuestionAnswer",
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AnsiParseState {
@@ -1304,14 +1326,11 @@ fn prefer_user_bin_dirs_in_path(original_path: &str) -> String {
 }
 
 fn unique_task_manager_socket_path() -> std::path::PathBuf {
-    use std::time::{SystemTime, UNIX_EPOCH};
+    static NEXT_SOCKET_ID: AtomicU64 = AtomicU64::new(0);
 
     let pid = std::process::id();
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    socket_dir().join(format!("task-manager-{}-{}.sock", pid, nonce))
+    let nonce = NEXT_SOCKET_ID.fetch_add(1, Ordering::Relaxed);
+    portable_socket_path(&format!("tm-{pid}-{nonce:x}.sock"))
 }
 
 /// Headless Local task manager.
@@ -1535,8 +1554,34 @@ impl GenericLocalTaskManager {
         tui_user_shell: Option<String>,
         db_url: &str,
     ) -> anyhow::Result<Self> {
-        Self::new_with_snapshot_provider_and_db_path(config, tui_user_shell, None, Some(db_url))
-            .await
+        Self::new_with_snapshot_provider_and_db_path(
+            config,
+            tui_user_shell,
+            None,
+            Some(db_url),
+            None,
+        )
+        .await
+    }
+
+    /// Create a manager with a caller-supplied SQLite/Postgres pool config.
+    ///
+    /// Load-sensitive tests use this to keep an isolated database path while
+    /// giving SQLite migrations enough acquire budget under workspace-wide I/O.
+    pub async fn new_with_db_path_and_pool_config(
+        config: crate::AgentExecutionConfig,
+        tui_user_shell: Option<String>,
+        db_url: &str,
+        pool_config: &ah_local_db::PoolConfig,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_snapshot_provider_and_db_path(
+            config,
+            tui_user_shell,
+            None,
+            Some(db_url),
+            Some(pool_config),
+        )
+        .await
     }
 
     /// Create a new local task manager with an optional snapshot provider for COW isolation.
@@ -1549,6 +1594,7 @@ impl GenericLocalTaskManager {
             config,
             tui_user_shell,
             snapshot_provider,
+            None,
             None,
         )
         .await
@@ -1563,10 +1609,16 @@ impl GenericLocalTaskManager {
         tui_user_shell: Option<String>,
         snapshot_provider: Option<Arc<dyn ah_fs_snapshots_traits::FsSnapshotProvider>>,
         db_url: Option<&str>,
+        db_pool_config: Option<&ah_local_db::PoolConfig>,
     ) -> anyhow::Result<Self> {
         let agent_executor = std::sync::Arc::new(crate::AgentExecutor::new(config));
         let db_manager = match db_url {
-            Some(url) => DatabaseManager::with_path(url).await?,
+            Some(url) => match db_pool_config {
+                Some(pool_config) => {
+                    DatabaseManager::with_path_and_pool_config(url, pool_config).await?
+                }
+                None => DatabaseManager::with_path(url).await?,
+            },
             None => DatabaseManager::new().await?,
         };
         let task_manager_socket_path = unique_task_manager_socket_path();
@@ -2656,6 +2708,15 @@ impl GenericLocalTaskManager {
                         "Ignoring passthrough latency probe on local task manager socket"
                     );
                 }
+                Ok(TaskManagerMessage::DeliverQuestionAnswer(_)) => {
+                    // M14 human-answer delivery is a task-manager → recorder control
+                    // message consumed by the recorder's session-socket handler
+                    // (record.rs setup_session_socket), not by the event stream.
+                    tracing::trace!(
+                        session_id = %session_id,
+                        "Ignoring DeliverQuestionAnswer frame on local task manager event stream"
+                    );
+                }
                 Err(_) => {
                     match <ah_rest_api_contract::types::SessionEvent as ssz::Decode>::from_ssz_bytes(
                         &buf,
@@ -2745,17 +2806,35 @@ impl GenericLocalTaskManager {
         tracing::debug!("Recorder connection closed for session: {}", session_id);
     }
 
-    /// Read the session ID from the recorder connection
+    /// Read the session ID from the recorder connection.
+    ///
+    /// Accept both the legacy raw UTF-8 session id payload and the current
+    /// task-manager registration messages. This keeps old producers compatible
+    /// while allowing new runners to declare protocol version and resume state.
     async fn read_session_id(stream: &mut BoxedIpcStream) -> anyhow::Result<String> {
-        // Read length-prefixed session ID
         let mut len_buf = [0u8; 4];
         stream.read_exact(&mut len_buf).await?;
         let len = u32::from_le_bytes(len_buf) as usize;
 
-        let mut id_buf = vec![0u8; len];
-        stream.read_exact(&mut id_buf).await?;
+        let mut open_buf = vec![0u8; len];
+        stream.read_exact(&mut open_buf).await?;
 
-        String::from_utf8(id_buf).map_err(|e| anyhow::anyhow!("Invalid UTF-8 in session ID: {}", e))
+        match <TaskManagerMessage as ssz::Decode>::from_ssz_bytes(&open_buf) {
+            Ok(TaskManagerMessage::RegisterSession(payload)) => {
+                String::from_utf8(payload.session_id)
+                    .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in session ID: {}", e))
+            }
+            Ok(TaskManagerMessage::RegisterRunner(payload)) => {
+                String::from_utf8(payload.session_id)
+                    .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in session ID: {}", e))
+            }
+            Ok(other) => anyhow::bail!(
+                "recorder opening frame must register a session, got {}",
+                task_manager_message_debug_name(&other)
+            ),
+            Err(_) => String::from_utf8(open_buf)
+                .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in session ID: {}", e)),
+        }
     }
 }
 
@@ -2842,6 +2921,15 @@ impl TaskManager for GenericLocalTaskManager {
         let env = Self::build_pane_env_vars();
 
         let workspace_path = workspace_prepare_output.as_ref().map(|w| w.exec_path.clone());
+
+        if params.record() {
+            self.ensure_session_channels(&session_id).await.map_err(|e| {
+                format!(
+                    "Failed to set up recording channels for prepared session {}: {}",
+                    session_id, e
+                )
+            })?;
+        }
 
         Ok(PreparedSession {
             session_id,
@@ -4013,6 +4101,66 @@ mod tests {
         client.write_all(session_id.as_bytes()).await.expect("write id");
         client
             .write_all(&TaskManagerMessage::ExitStatus(0).to_length_prefixed_bytes())
+            .await
+            .expect("write exit status");
+        drop(client);
+
+        let mut final_state = None;
+        for _ in 0..4 {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+                .await
+                .expect("timeout waiting for event")
+                .expect("recv event");
+            let _ = writeln!(log.file, "event: {event:?}");
+            if let crate::task_manager::SessionEvent::Status { status, .. } = event {
+                final_state = Some(status);
+                break;
+            }
+        }
+
+        assert_eq!(final_state, Some(ah_domain_types::TaskState::Completed));
+
+        handler.await.expect("handler join");
+    }
+
+    #[tokio::test]
+    async fn recorder_register_runner_marks_session_completed() {
+        let mut log = TestLog::new("recorder_register_runner_marks_session_completed");
+
+        let (server, mut client) = tokio::io::duplex(4096);
+
+        let session_id = "test-session-register-runner".to_string();
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<crate::task_manager::SessionEvent>(16);
+        let event_senders = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashMap::from([(session_id.clone(), tx)]),
+        ));
+        let recorder_senders =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let stop_requested = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashSet::<String>::new(),
+        ));
+
+        let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
+            Box::new(server),
+            std::sync::Arc::clone(&event_senders),
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            std::sync::Arc::clone(&recorder_senders),
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            std::sync::Arc::clone(&stop_requested),
+        ));
+
+        crate::task_manager_wire::TaskManagerMessage::RegisterRunner(
+            crate::task_manager_wire::RegisterRunnerPayload {
+                session_id: session_id.as_bytes().to_vec(),
+                runner_protocol_version: crate::task_manager_wire::RUNNER_PROTOCOL_VERSION_CURRENT,
+                last_event_seq: 0,
+            },
+        )
+        .write_to(&mut client)
+        .await
+        .expect("write RegisterRunner");
+        crate::task_manager_wire::TaskManagerMessage::ExitStatus(0)
+            .write_to(&mut client)
             .await
             .expect("write exit status");
         drop(client);
@@ -6285,6 +6433,11 @@ mod tests {
         assert_eq!(
             prepared.recorder_socket_path,
             manager.task_manager_socket_path
+        );
+        #[cfg(unix)]
+        assert!(
+            manager.task_manager_socket_path.exists(),
+            "prepare_session must bind the recorder socket before returning launch argv"
         );
         assert!(
             !prepared.agent_argv.is_empty(),

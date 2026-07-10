@@ -16,13 +16,18 @@
 use std::path::PathBuf;
 
 use ah_cli::remote::{
-    RemoteConfigDefaults, RemoteModeArgs, RemoteTaskArgs, RemoteTransport, RemoteTransportError,
-    ResolvedRemoteSession, resolve_remote_mode, resolve_remote_session,
-    winrm_not_yet_implemented_error,
+    AH_RECORD_REMOTE_STARTING_POINT_ENV, RemoteConfigDefaults, RemoteModeArgs,
+    RemoteStartingPointError, RemoteStartingPointSelector, RemoteTaskArgs, RemoteTransport,
+    RemoteTransportError, ResolvedRemoteSession, resolve_remote_mode, resolve_remote_session,
+    validate_remote_starting_point_behavior, winrm_not_yet_implemented_error,
 };
 use ah_cli::ssh::SshArgs;
+use ah_cli::task::TaskCommands;
+use ah_cli::{Cli, Commands};
+use ah_domain_types::starting_point::{StartingPointId, StartingPointMode};
 use ah_remote_exec::AuthMethod;
 use ah_remote_session::ServerMode;
+use clap::{CommandFactory, Parser};
 
 /// Build an `SshArgs` for a target with key auth and the given mode knobs.
 fn ssh_args(target: &str, key: Option<&str>, mode: RemoteModeArgs) -> SshArgs {
@@ -40,6 +45,8 @@ fn ssh_args(target: &str, key: Option<&str>, mode: RemoteModeArgs) -> SshArgs {
         prompt: None,
         prompt_file: None,
         branch: None,
+        starting_point: None,
+        from_snapshot: None,
         prompt_words: Vec::new(),
     }
 }
@@ -247,4 +254,260 @@ fn ah_winrm_resolves_and_reports_not_yet_implemented() {
         msg.contains("WinRM") && msg.contains("M6"),
         "the WinRM error must document that Windows support lands in M6; got: {msg}"
     );
+}
+
+fn validate_remote_starting_point_for_args(
+    task: &RemoteTaskArgs,
+    starting_point: &Option<StartingPointMode>,
+    from_snapshot: &Option<String>,
+) -> Result<ah_cli::remote::RemoteStartingPointMetadata, RemoteStartingPointError> {
+    let resolved = resolve_remote_session(
+        task.transport,
+        task,
+        &task.mode,
+        &RemoteConfigDefaults::default(),
+        None,
+    )
+    .expect("remote target resolves")
+    .expect("a remote target is present");
+    validate_remote_starting_point_behavior(&resolved, from_snapshot, starting_point)
+}
+
+#[test]
+fn test_remote_inplace_rejects_managed_starting_point_selector() {
+    let mut ssh = ssh_args(
+        "alice@host.example",
+        Some("/keys/id"),
+        RemoteModeArgs::default(),
+    );
+    ssh.starting_point = Some(StartingPointMode::Clean);
+    let ssh_task = ssh.to_remote_task_args(RemoteTransport::Ssh);
+    let ssh_err =
+        validate_remote_starting_point_for_args(&ssh_task, &ssh.starting_point, &ssh.from_snapshot)
+            .expect_err("ah ssh in-place must reject managed starting-point selectors");
+    assert_eq!(
+        ssh_err,
+        RemoteStartingPointError::InPlaceManagedSelector {
+            selector: RemoteStartingPointSelector::StartingPoint(StartingPointMode::Clean)
+        }
+    );
+    let ssh_msg = ssh_err.to_string();
+    assert!(
+        ssh_msg.contains("existing remote workdir")
+            && ssh_msg.contains("does not support managed starting-point selectors"),
+        "in-place error must describe the remote workdir boundary; got: {ssh_msg}"
+    );
+
+    let cli = Cli::try_parse_from([
+        "ah",
+        "task",
+        "create",
+        "--remote",
+        "bob@host.example",
+        "--starting-point",
+        "dirty",
+        "--prompt",
+        "fix it",
+    ])
+    .expect("ah task --remote --starting-point should parse before shared validation");
+    let Commands::Task { subcommand } = cli.command.expect("task command parsed") else {
+        panic!("expected task command");
+    };
+    let TaskCommands::Create(task_args) = subcommand else {
+        panic!("expected task create command");
+    };
+    let task_err = validate_remote_starting_point_for_args(
+        &task_args.remote,
+        &task_args.starting_point,
+        &task_args.from_snapshot,
+    )
+    .expect_err("ah task --remote in-place must reject managed selectors");
+    assert_eq!(
+        task_err,
+        RemoteStartingPointError::InPlaceManagedSelector {
+            selector: RemoteStartingPointSelector::StartingPoint(StartingPointMode::Dirty)
+        },
+        "ah task --remote must use the same in-place selector rejection as ah ssh"
+    );
+
+    let snap_args = RemoteTaskArgs {
+        remote: Some("carol@host.example".to_string()),
+        ..Default::default()
+    };
+    let snap_err =
+        validate_remote_starting_point_for_args(&snap_args, &None, &Some("snap-123".to_string()))
+            .expect_err("--from-snapshot is also a managed selector in remote in-place mode");
+    assert_eq!(
+        snap_err,
+        RemoteStartingPointError::InPlaceManagedSelector {
+            selector: RemoteStartingPointSelector::FromSnapshot("snap-123".to_string())
+        }
+    );
+}
+
+#[test]
+fn test_remote_agentfs_starting_point_selector_is_explicit() {
+    let agentfs_task = RemoteTaskArgs {
+        remote: Some("alice@host.example".to_string()),
+        mode: RemoteModeArgs {
+            agentfs: true,
+            sandbox: None,
+        },
+        ..Default::default()
+    };
+    let metadata = validate_remote_starting_point_for_args(&agentfs_task, &None, &None)
+        .expect("remote AgentFS without a managed selector is allowed");
+    assert_eq!(metadata.transport, "ssh");
+    assert_eq!(metadata.mode, "agentfs");
+    assert_eq!(metadata.server_mode, "agentfs");
+    assert!(!metadata.starting_point.managed);
+    assert_eq!(
+        metadata.starting_point.behavior, "overlay-no-managed-starting-point",
+        "remote overlay without a selector must be explicit metadata, not a silent managed default"
+    );
+
+    let agentfs_err = validate_remote_starting_point_for_args(
+        &agentfs_task,
+        &Some(StartingPointMode::Specific(StartingPointId::new(
+            "sp-remote",
+        ))),
+        &None,
+    )
+    .expect_err("remote AgentFS selectors are explicitly deferred");
+    assert_eq!(
+        agentfs_err,
+        RemoteStartingPointError::AgentfsSelectorDeferred {
+            selector: RemoteStartingPointSelector::StartingPoint(StartingPointMode::Specific(
+                StartingPointId::new("sp-remote")
+            )),
+            mode: "agentfs".to_string(),
+        }
+    );
+    let agentfs_msg = agentfs_err.to_string();
+    assert!(
+        agentfs_msg.contains("omit the selector for now")
+            && agentfs_msg.contains("remote AgentFS provider support is wired"),
+        "deferred AgentFS error must include remediation; got: {agentfs_msg}"
+    );
+
+    let sandbox_task = RemoteTaskArgs {
+        remote: Some("alice@host.example".to_string()),
+        mode: RemoteModeArgs {
+            agentfs: false,
+            sandbox: Some("confined".to_string()),
+        },
+        ..Default::default()
+    };
+    let sandbox_metadata = validate_remote_starting_point_for_args(&sandbox_task, &None, &None)
+        .expect("remote sandbox without a managed selector is allowed as overlay metadata");
+    assert_eq!(sandbox_metadata.mode, "sandbox");
+    assert_eq!(sandbox_metadata.server_mode, "agentfs");
+    assert_eq!(
+        sandbox_metadata.sandbox_profile.as_deref(),
+        Some("confined")
+    );
+
+    let sandbox_err = validate_remote_starting_point_for_args(
+        &sandbox_task,
+        &None,
+        &Some("snap-456".to_string()),
+    )
+    .expect_err("remote sandbox selectors are explicitly deferred with AgentFS provider support");
+    assert_eq!(
+        sandbox_err,
+        RemoteStartingPointError::AgentfsSelectorDeferred {
+            selector: RemoteStartingPointSelector::FromSnapshot("snap-456".to_string()),
+            mode: "sandbox".to_string(),
+        }
+    );
+}
+
+#[test]
+fn test_remote_session_metadata_records_starting_point_mode() {
+    let agentfs_task = RemoteTaskArgs {
+        remote: Some("alice@host.example".to_string()),
+        mode: RemoteModeArgs {
+            agentfs: true,
+            sandbox: None,
+        },
+        ..Default::default()
+    };
+    let metadata = validate_remote_starting_point_for_args(&agentfs_task, &None, &None)
+        .expect("accepted remote AgentFS no-selector launch should produce metadata");
+    let value = metadata.to_record_env_value().expect("metadata env payload should serialize");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&value).expect("metadata env payload must be valid JSON");
+
+    assert_eq!(
+        AH_RECORD_REMOTE_STARTING_POINT_ENV,
+        "AH_RECORD_REMOTE_STARTING_POINT"
+    );
+    assert_eq!(parsed["transport"].as_str(), Some("ssh"));
+    assert_eq!(parsed["mode"].as_str(), Some("agentfs"));
+    assert_eq!(parsed["server_mode"].as_str(), Some("agentfs"));
+    assert_eq!(parsed["starting_point"]["managed"].as_bool(), Some(false));
+    assert_eq!(
+        parsed["starting_point"]["behavior"].as_str(),
+        Some("overlay-no-managed-starting-point")
+    );
+    assert!(
+        parsed.get("host").is_none() && parsed.get("auth").is_none(),
+        "remote starting-point metadata must not include target/auth material: {parsed}"
+    );
+}
+
+#[test]
+fn ah_ssh_winrm_help_and_parsing_expose_starting_point_flags() {
+    let mut command = Cli::command();
+    let ssh_help = command
+        .find_subcommand_mut("ssh")
+        .expect("ssh subcommand exists")
+        .render_long_help()
+        .to_string();
+    assert!(
+        ssh_help.contains("--starting-point <MODE|ID>")
+            && ssh_help.contains("--from-snapshot <ID>"),
+        "ah ssh help must expose remote starting-point boundary flags; help:\n{ssh_help}"
+    );
+
+    let mut command = Cli::command();
+    let winrm_help = command
+        .find_subcommand_mut("winrm")
+        .expect("winrm subcommand exists")
+        .render_long_help()
+        .to_string();
+    assert!(
+        winrm_help.contains("--starting-point <MODE|ID>")
+            && winrm_help.contains("--from-snapshot <ID>"),
+        "ah winrm help must expose remote starting-point boundary flags; help:\n{winrm_help}"
+    );
+
+    let parsed_ssh = Cli::try_parse_from([
+        "ah",
+        "ssh",
+        "alice@host.example",
+        "--starting-point",
+        "clean",
+        "--",
+        "fix it",
+    ])
+    .expect("ah ssh --starting-point should parse");
+    let Commands::Ssh(ssh) = parsed_ssh.command.expect("ssh command parsed") else {
+        panic!("expected ssh command");
+    };
+    assert_eq!(ssh.starting_point, Some(StartingPointMode::Clean));
+    assert_eq!(ssh.prompt_words, vec!["fix it".to_string()]);
+
+    let parsed_winrm = Cli::try_parse_from([
+        "ah",
+        "winrm",
+        "admin@winhost",
+        "--from-snapshot",
+        "snap-win",
+    ])
+    .expect("ah winrm --from-snapshot should parse");
+    let Commands::Winrm(winrm) = parsed_winrm.command.expect("winrm command parsed") else {
+        panic!("expected winrm command");
+    };
+    assert_eq!(winrm.inner.from_snapshot.as_deref(), Some("snap-win"));
 }

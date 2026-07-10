@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS vault_objects (
     -- the bearer token's tenant claim. Enforces tenant isolation on reads.
     tenant_id   TEXT,
     -- Client-chosen stable object id (e.g. a content/credential identifier).
-    -- Unique per user so a PUT replaces the caller's own prior version.
+    -- Unique per user within the tenant/personal vault scope so a PUT replaces
+    -- the caller's own prior version without colliding across tenants.
     object_id   TEXT NOT NULL,
     -- Monotonically increasing version for optimistic concurrency. A fresh
     -- object is version 1; each accepted replacement increments by exactly one.
@@ -38,12 +39,16 @@ CREATE TABLE IF NOT EXISTS vault_objects (
     -- cannot and must not decrypt it. NEVER plaintext, NEVER a key.
     ciphertext  TEXT NOT NULL,
     created_at  TEXT NOT NULL,
-    updated_at  TEXT NOT NULL,
-    -- A user has at most one row per object id; replacement bumps `version`.
-    UNIQUE (user_id, object_id)
+    updated_at  TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_vault_objects_user_id
     ON vault_objects(user_id);
 CREATE INDEX IF NOT EXISTS idx_vault_objects_tenant_id
     ON vault_objects(tenant_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_vault_objects_user_tenant_object
+    ON vault_objects(user_id, tenant_id, object_id)
+    WHERE tenant_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_vault_objects_user_personal_object
+    ON vault_objects(user_id, object_id)
+    WHERE tenant_id IS NULL;

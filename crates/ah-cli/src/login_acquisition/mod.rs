@@ -525,7 +525,16 @@ impl LoginAcquisitionRuntime for DefaultLoginAcquisitionRuntime {
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (service, profile_path);
-            let reason = if survey.browsers.is_empty() {
+            // Match the Linux/macOS SessionImporter contract: those platforms
+            // report "no importable browser installs found" whenever the
+            // effective candidate list — flat-mapped profiles across the
+            // surveyed browsers — is empty. A survey that lists a browser but
+            // no profiles inside it produces zero candidates and therefore the
+            // same reason here. Only when there IS at least one profile to try
+            // do we surface the platform-specific "not supported" reason.
+            let has_importable_candidates =
+                survey.browsers.iter().any(|browser| !browser.profiles.is_empty());
+            let reason = if !has_importable_candidates {
                 "no importable browser installs found".to_string()
             } else {
                 "best-effort browser-session import is not supported on this OS".to_string()

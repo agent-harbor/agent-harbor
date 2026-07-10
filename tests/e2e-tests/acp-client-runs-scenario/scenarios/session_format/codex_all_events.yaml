@@ -23,8 +23,9 @@
 #   6. Agent runs a format check
 #   7. Agent records a quick pre-handoff checkpoint
 #   8. Agent dispatches sub-agent for test creation
-#   9. Sub-agent reads source, writes focused tests, runs them
-#   10. Agent completion summary
+#   9. Agent waits for the sub-agent, then closes it
+#   10. Sub-agent reads source, writes focused tests, runs them
+#   11. Agent completion summary
 #
 # Role matching: main_agent and sub_agent are distinguished by initial
 # prompt content in the LlmMockServer.
@@ -41,10 +42,11 @@ server:
       llmApiStyle: openai
     sub_agent:
       llmApiStyle: openai
-      # Codex task sub-agents inherit the parent Responses session and API key.
-      # Keep the scripted sub-agent tool calls on the inherited main-agent
-      # playback cursor so Codex can execute them deterministically.
-      promptContains: '__codex_sub_agent_role_disabled__'
+      # Codex task sub-agents inherit the parent API key, but each spawned
+      # agent uses a distinct Responses prompt_cache_key and includes the
+      # delegated prompt in its request body. Route that request to the
+      # sub-agent cursor so the parent does not consume the sub-agent script.
+      promptContains: 'You are a sub-agent. Create unit tests'
 
 timeline:
   # =============================================================
@@ -374,6 +376,26 @@ timeline:
           Read the source file first, then create tests/test_validate.rs,
           and run the tests to confirm they pass.
 
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 80
+            content: |
+              The sub-agent is running the validation tests. I'll wait for
+              it to finish before summarizing the completed work.
+
+  - role: main_agent
+    agentToolUse:
+      toolName: wait_agent
+      toolCallId: codex-wait-tests
+      args:
+        targets:
+          - '${spawn_agent_id:codex-task-tests}'
+        timeout_ms: 30000
+      result: |
+        [{"id":"${spawn_agent_id:codex-task-tests}","status":"completed","result":"Created tests/test_validate.rs with focused unit tests covering all three validation functions. All tests pass."}]
+      status: ok
+
   # =============================================================
   # Step 9: Sub-agent thinks and plans
   # =============================================================
@@ -410,7 +432,7 @@ timeline:
               comprehensive tests.
 
   # Sub-agent reads the source file
-  - role: main_agent
+  - role: sub_agent
     agentToolUse:
       toolName: readFile
       toolCallId: codex-sub-read-validate
@@ -486,7 +508,7 @@ timeline:
               paths for each helper.
 
   # Sub-agent writes the test file
-  - role: main_agent
+  - role: sub_agent
     agentToolUse:
       toolName: writeFile
       toolCallId: codex-sub-write-tests
@@ -527,7 +549,7 @@ timeline:
               Test file created. Let me run the tests to verify they
               all pass.
 
-  - role: main_agent
+  - role: sub_agent
     agentToolUse:
       toolName: runCmd
       toolCallId: codex-sub-run-tests
@@ -564,8 +586,26 @@ timeline:
     complete: true
 
   # =============================================================
-  # Step 10: Parent agent receives sub-agent result and completes
+  # Step 10: Parent waits for sub-agent result and completes
   # =============================================================
+
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 80
+            content: |
+              The sub-agent completed successfully. I'll close that child
+              session before writing the final summary.
+
+  - role: main_agent
+    agentToolUse:
+      toolName: close_agent
+      toolCallId: codex-close-tests
+      args:
+        target: '${spawn_agent_id:codex-task-tests}'
+      result: |
+        {"status":{"${spawn_agent_id:codex-task-tests}":{"completed":"Created tests/test_validate.rs with focused unit tests covering all three validation functions. All tests pass."}}}
+      status: ok
 
   - role: main_agent
     llmResponse:

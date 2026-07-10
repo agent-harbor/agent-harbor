@@ -10,6 +10,7 @@ pub mod admission;
 pub mod command_journal;
 pub mod commands;
 pub mod connection;
+pub mod crash_recovery;
 pub mod db_time;
 pub mod delegated_agents;
 pub mod dialect;
@@ -18,6 +19,7 @@ pub mod event_spool;
 pub mod executor_epoch;
 pub mod executor_features;
 pub mod executor_gateways;
+pub mod image_gc_reconciliation;
 pub mod instance_leases;
 pub mod migrations;
 pub mod models;
@@ -26,12 +28,15 @@ pub mod org_cell_directory;
 pub mod pending_drafts;
 pub mod placement;
 pub mod quarantine;
+pub mod resource_intents;
 pub mod safety_action_store;
 pub mod scheduled_tasks;
 pub mod schema;
 pub mod session_events;
+pub mod session_fence;
 pub mod shard_coordinator;
 pub mod shards;
+pub mod starting_point_selection;
 pub mod team_membership;
 pub mod tenant;
 pub mod vm_lifecycle;
@@ -129,6 +134,16 @@ pub use instance_leases::{
 
 pub use quarantine::{ObservedUnknown, QuarantineRecord, QuarantineStore};
 
+/// Local resource-intent ledger (Task-Resource-Management M1): the durable
+/// R1/R2 write-ahead record — an owning-branch ownership root plus per-resource
+/// intents committed with `state=creating` BEFORE any provider create side
+/// effect (R1), identity written back idempotently keyed by the intent token
+/// (R2), and a confirm-before-terminal transition to `terminated`.
+pub use resource_intents::{
+    BranchRecord, ResourceIntent, ResourceIntentPlan, ResourceIntentState, ResourceIntentStore,
+    ResourceProvider,
+};
+
 /// Independent safety-action store (Durable-Execution-State-and-HA M8 §4):
 /// the emergency ledger that keeps stop/terminate available during a Postgres
 /// outage — a strongly-consistent conditional-create store INDEPENDENT of the
@@ -203,12 +218,45 @@ pub use shard_coordinator::{
 /// used to reject stale-owner RPCs across process restarts.
 pub use executor_epoch::{EpochCheck, ExecutorEpochError, ExecutorEpochResult, ExecutorEpochStore};
 
+/// Agent liveness + session execution-epoch fencing + split-brain-safe restart
+/// (Task-Resource-Management M8 §8): the agent-level twin of the shard-epoch
+/// machinery. [`SessionEpochFence`] is the in-memory authoritative-sink fence
+/// (reject any effect below the highest granted epoch), [`SessionEpochStore`] its
+/// durable per-`session_id` high-water store, [`classify_liveness`] the §8.1
+/// unreachable-≠-dead policy, and [`RestartCoordinator`] the §8.3/§8.4/§8.6
+/// `bump → STONITH → confirm-gone → launch` state machine over an injectable
+/// [`SubstrateController`].
+pub use session_fence::{
+    EffectKind, FenceDecision, HealthSignal, LivenessVerdict, RestartCoordinator, RestartError,
+    RestartPhase, ResumePlan, ResumeSource, SessionEpoch, SessionEpochFence, SessionEpochStore,
+    SessionEpochStoreError, SessionEpochStoreResult, SubstrateController, classify_liveness,
+};
+
+/// Non-cooperative server-crash recovery (Task-Resource-Management M9 §9): the
+/// uncooperative counterpart of the cooperative hot-upgrade handoff.
+/// [`take_over_crashed_shard`] composes the REAL [`ShardStore`] leaderless
+/// claim + epoch bump on lease expiry; [`classify_handoff`] decides
+/// cooperative-vs-crash (and the effective salvage window) from the durable
+/// [`SalvageWindowStore`]; [`classify_salvage`] decides, per agent, salvage
+/// (re-adopt within the window) vs recover (the §8 fence → STONITH → resume
+/// path); [`shard_owner_lease_expired`] is the DB-time expiry check.
+pub use crash_recovery::{
+    HandoffKind, SalvageDisposition, TakeoverOutcome, classify_handoff, classify_salvage,
+    shard_owner_lease_expired, take_over_crashed_shard,
+};
+
 /// Executor-gateway ownership coordinator (Durable-Execution-State-and-HA M5
 /// §4, axis 2): leaderless claim + DB-time lease over the `executor_gateways`
 /// table — a gateway owns the QUIC connection for each executor, sharded by
 /// `executor_id` and independent of the teams it serves.
 pub use executor_gateways::{
     ExecutorGateway, ExecutorGatewayStore, GatewayClaim, GatewayError, GatewayResult,
+};
+
+/// Durable startup image-GC reconciliation status.
+pub use image_gc_reconciliation::{
+    ImageGcReconciliationCounters, ImageGcReconciliationRun, ImageGcReconciliationSource,
+    ImageGcReconciliationStatus, ImageGcReconciliationStore,
 };
 
 /// Durable command queue (Durable-Execution-State-and-HA M5 §4): the work queue
@@ -282,6 +330,7 @@ pub use models::{
     // Feedback types (task-centric)
     CreateFeedbackRequestParams,
     // Starting point types (M7 — Session Starting Points)
+    CreateStartingPointArtifactParams,
     CreateStartingPointParams,
     // Task types (first-class user entity)
     CreateTaskParams,
@@ -300,6 +349,8 @@ pub use models::{
     FsSnapshotRecord,
     FsSnapshotStore,
     KvStore,
+    RecordLayer3ProjectImageArtifactParams,
+    RecordLayer4BranchStartingPointArtifactParams,
     // Recordings index (Dev-VM-Sessions M3 AHR streaming HWM + finalize state)
     RecordingsIndexRecord,
     RecordingsIndexStore,
@@ -425,6 +476,13 @@ mod integration_tests {
         let repo_store = RepoStore::new(db.pool(), &tenant_ctx);
         let repos = repo_store.list().await.unwrap();
         assert_eq!(repos.len(), 0); // Should be empty but queryable
+
+        let cloud_image_intent_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM cloud_image_intents")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(cloud_image_intent_count, 0);
     }
 
     /// Test session CRUD operations.
@@ -469,6 +527,8 @@ mod integration_tests {
         let session = SessionRecord {
             id: "test-session-1".to_string(),
             task_id: Some("test-task-1".to_string()),
+            role: Some("implementation".to_string()),
+            project_id: Some("project-db-monitoring".to_string()),
             repo_id: None,
             workspace_id: None,
             agent_id: Some(agent_id),
@@ -494,6 +554,9 @@ mod integration_tests {
             agentfs_branch_id: None,
             base_snapshot_id: None,
             head_snapshot_id: None,
+            starting_point_selection_kind: None,
+            starting_point_artifact_identity: None,
+            starting_point_fallback_reason: None,
         };
         session_store.insert(&session).await.unwrap();
 
@@ -505,6 +568,11 @@ mod integration_tests {
             .expect("Session should exist");
         assert_eq!(retrieved.id, "test-session-1");
         assert_eq!(retrieved.status, "running");
+        assert_eq!(retrieved.role.as_deref(), Some("implementation"));
+        assert_eq!(
+            retrieved.project_id.as_deref(),
+            Some("project-db-monitoring")
+        );
 
         // Update session status
         session_store
@@ -522,7 +590,29 @@ mod integration_tests {
             .unwrap()
             .expect("Session should exist");
         assert_eq!(updated.status, "completed");
+        assert_eq!(updated.role.as_deref(), Some("implementation"));
+        assert_eq!(updated.project_id.as_deref(), Some("project-db-monitoring"));
         assert!(updated.ended_at.is_some());
+
+        let mut replaced = updated.clone();
+        replaced.status = "running".to_string();
+        replaced.ended_at = None;
+        replaced.role = Some("reviewer".to_string());
+        replaced.project_id = Some("project-db-monitoring-updated".to_string());
+        session_store.update(&replaced).await.unwrap();
+
+        let replaced = session_store
+            .get("test-session-1")
+            .await
+            .unwrap()
+            .expect("Session should exist after full update");
+        assert_eq!(replaced.status, "running");
+        assert_eq!(replaced.role.as_deref(), Some("reviewer"));
+        assert_eq!(
+            replaced.project_id.as_deref(),
+            Some("project-db-monitoring-updated")
+        );
+        assert!(replaced.ended_at.is_none());
     }
 
     /// Test repository store operations.
@@ -682,6 +772,7 @@ mod integration_tests {
             .to_string(),
             disk_usage_bytes: 1024,
             creation_duration_ms: 500,
+            artifact: None,
         }
     }
 
@@ -708,6 +799,7 @@ mod integration_tests {
             .to_string(),
             disk_usage_bytes: 4096,
             creation_duration_ms: 1200,
+            artifact: None,
         };
 
         let record = store.insert(&params).await.unwrap();
@@ -730,6 +822,415 @@ mod integration_tests {
         let fetched = store.get("sp-001").await.unwrap().expect("record should exist");
         assert_eq!(fetched.id, record.id);
         assert_eq!(fetched.base_commit, "abc123");
+    }
+
+    /// Test: Persist and retrieve image-backed artifact metadata.
+    #[tokio::test]
+    async fn test_db_starting_point_artifact_insert() {
+        let db = Database::open_in_memory().await.unwrap();
+        let tenant_ctx = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant_ctx);
+
+        let artifact_json = serde_json::json!({
+            "id": "sp-artifact-sha256-test",
+            "kind": "oci-image",
+            "parent_layer": "sp-artifact-parent",
+            "recipe_cache_key": "recipe-linux-x86_64-v1",
+            "resolved_source_commit": "feedface",
+            "source_ref": "refs/heads/main",
+            "execution_environment": {
+                "kind": "devcontainer",
+                "name": "default-devcontainer"
+            },
+            "architecture": {
+                "os": "linux",
+                "arch": "x86_64"
+            },
+            "provider_native_artifact_ref": {
+                "provider": "oci",
+                "reference": "registry.example.com/acme/repo:feedface",
+                "metadata": {
+                    "digest": "sha256:abcdef"
+                }
+            },
+            "size_bytes": 123456,
+            "build_duration": 9876,
+            "created_at": "2026-06-30T12:00:00Z",
+            "use_count": 2,
+            "retention_class": "cache"
+        })
+        .to_string();
+
+        let params = CreateStartingPointParams {
+            id: Some("sp-artifact-row".to_string()),
+            kind: "clean-build".to_string(),
+            repo_url: "https://github.com/test/repo.git".to_string(),
+            base_commit: "feedface".to_string(),
+            working_copy_patch: None,
+            storage_json: r#"{"type":"fs-snapshot","snapshot_id":"snap-artifact","provider_kind":"git","snapshot_meta":{}}"#.to_string(),
+            disk_usage_bytes: 123456,
+            creation_duration_ms: 9876,
+            artifact: Some(CreateStartingPointArtifactParams {
+                artifact_json,
+                artifact_kind: "oci-image".to_string(),
+                artifact_identity: "sp-artifact-sha256-test".to_string(),
+                parent_artifact_identity: Some("sp-artifact-parent".to_string()),
+                recipe_cache_key: Some("recipe-linux-x86_64-v1".to_string()),
+                resolved_source_commit: "feedface".to_string(),
+                source_ref: Some("refs/heads/main".to_string()),
+                execution_environment_json:
+                    r#"{"kind":"devcontainer","name":"default-devcontainer"}"#.to_string(),
+                architecture_json: r#"{"os":"linux","arch":"x86_64"}"#.to_string(),
+                provider_artifact_ref_json:
+                    r#"{"provider":"oci","reference":"registry.example.com/acme/repo:feedface","metadata":{"digest":"sha256:abcdef"}}"#.to_string(),
+                artifact_size_bytes: 123456,
+                artifact_build_duration_ms: 9876,
+                artifact_created_at: "2026-06-30T12:00:00+00:00".to_string(),
+                artifact_last_used_at: Some("2026-06-30T12:30:00+00:00".to_string()),
+                artifact_use_count: 2,
+                retention_class: "cache".to_string(),
+            }),
+        };
+
+        let record = store.insert(&params).await.unwrap();
+
+        assert_eq!(record.artifact_kind.as_deref(), Some("oci-image"));
+        assert_eq!(
+            record.artifact_identity.as_deref(),
+            Some("sp-artifact-sha256-test")
+        );
+        assert_eq!(
+            record.parent_artifact_identity.as_deref(),
+            Some("sp-artifact-parent")
+        );
+        assert_eq!(
+            record.recipe_cache_key.as_deref(),
+            Some("recipe-linux-x86_64-v1")
+        );
+        assert_eq!(record.resolved_source_commit.as_deref(), Some("feedface"));
+        assert_eq!(record.source_ref.as_deref(), Some("refs/heads/main"));
+        assert_eq!(record.artifact_size_bytes, Some(123456));
+        assert_eq!(record.artifact_build_duration_ms, Some(9876));
+        assert_eq!(
+            record.artifact_created_at.as_deref(),
+            Some("2026-06-30T12:00:00+00:00")
+        );
+        assert_eq!(
+            record.artifact_last_used_at.as_deref(),
+            Some("2026-06-30T12:30:00+00:00")
+        );
+        assert_eq!(record.artifact_use_count, Some(2));
+        assert_eq!(record.retention_class.as_deref(), Some("cache"));
+        assert!(record.artifact_json.as_deref().unwrap().contains("oci-image"));
+        assert!(record.execution_environment_json.as_deref().unwrap().contains("devcontainer"));
+        assert!(record.architecture_json.as_deref().unwrap().contains("x86_64"));
+        assert!(
+            record
+                .provider_artifact_ref_json
+                .as_deref()
+                .unwrap()
+                .contains("registry.example.com")
+        );
+    }
+
+    /// Test: Successful Layer-3 image builds are durable artifact records.
+    #[tokio::test]
+    async fn test_layer3_project_image_recorded_in_artifact_store() {
+        use ah_domain_types::starting_point::{
+            StartingPointArchitecture, StartingPointArtifactKind,
+            StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let log_path = temp.path().join("test_layer3_project_image_recorded_in_artifact_store.log");
+        let db = Database::open_in_memory().await.unwrap();
+        let tenant_ctx = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant_ctx);
+        let created_at = chrono::DateTime::parse_from_rfc3339("2026-06-30T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        let params = RecordLayer3ProjectImageArtifactParams {
+            repo_url: "https://github.com/agent-harbor/agent-harbor.git".to_string(),
+            resolved_source_commit: "feedfacecafebeef".to_string(),
+            source_ref: Some("refs/heads/dev".to_string()),
+            recipe_cache_key: "recipe-cache-key-layer3".to_string(),
+            recipe_name: "agent-harbor".to_string(),
+            parent_base_image: "agent-harbor-agents-base-nixos:latest".to_string(),
+            parent_base_image_digest: "sha256:parent-base".to_string(),
+            artifact_kind: StartingPointArtifactKind::OciImage,
+            provider: "oci".to_string(),
+            provider_reference: "ah-linux-nixos-24.11-agent-harbor:latest".to_string(),
+            execution_environment: StartingPointExecutionEnvironment {
+                kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                name: "default-devcontainer".to_string(),
+            },
+            architecture: StartingPointArchitecture {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                variant: None,
+            },
+            size_bytes: 20_000,
+            actual_size_bytes: Some(12_000),
+            logical_size_bytes: Some(20_000),
+            build_duration: std::time::Duration::from_millis(1500),
+            created_at,
+        };
+
+        let record = store.record_layer3_project_image_artifact(&params).await.unwrap();
+        std::fs::write(
+            &log_path,
+            format!(
+                "record_id={}\nartifact_identity={:?}\n",
+                record.id, record.artifact_identity
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(record.kind, "clean-build");
+        assert_eq!(record.repo_url, params.repo_url);
+        assert_eq!(record.base_commit, params.resolved_source_commit);
+        assert_eq!(
+            record.recipe_cache_key.as_deref(),
+            Some(params.recipe_cache_key.as_str())
+        );
+        assert_eq!(
+            record
+                .parent_artifact_identity
+                .as_deref()
+                .map(|value| value.starts_with("sp-artifact-sha256-")),
+            Some(true)
+        );
+        let artifact_json: serde_json::Value =
+            serde_json::from_str(record.artifact_json.as_deref().unwrap()).unwrap();
+        assert_eq!(artifact_json["kind"], "oci-image");
+        assert_eq!(artifact_json["actual_size_bytes"], 12_000);
+        assert_eq!(artifact_json["logical_size_bytes"], 20_000);
+        assert_eq!(
+            artifact_json["provider_native_artifact_ref"]["metadata"]["parent_base_image"],
+            "agent-harbor-agents-base-nixos:latest"
+        );
+        assert_eq!(
+            artifact_json["provider_native_artifact_ref"]["metadata"]["parent_base_image_digest"],
+            "sha256:parent-base"
+        );
+        assert_eq!(record.artifact_size_bytes, Some(20_000));
+
+        let repeated = store.record_layer3_project_image_artifact(&params).await.unwrap();
+        assert_eq!(
+            repeated.id,
+            record.id,
+            "recording the same immutable artifact twice must be idempotent; log={}",
+            log_path.display()
+        );
+    }
+
+    /// Test: Successful Layer-4 image builds record the immutable commit and
+    /// parent artifact identity.
+    #[tokio::test]
+    async fn test_layer4_builder_records_commit_and_parent_layer() {
+        use ah_domain_types::starting_point::{
+            StartingPointArchitecture, StartingPointArtifactKind,
+            StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let log_path = temp.path().join("test_layer4_builder_records_commit_and_parent_layer.log");
+        let db = Database::open_in_memory().await.unwrap();
+        let tenant_ctx = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant_ctx);
+        let created_at = chrono::DateTime::parse_from_rfc3339("2026-06-30T13:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        let params = RecordLayer4BranchStartingPointArtifactParams {
+            repo_url: "https://github.com/agent-harbor/agent-harbor.git".to_string(),
+            resolved_source_commit: "1234567890abcdef".to_string(),
+            source_ref: Some("refs/heads/feature".to_string()),
+            recipe_cache_key: "materialization-key-layer4".to_string(),
+            recipe_name: "agent-harbor".to_string(),
+            mode: "clean".to_string(),
+            parent_artifact_identity: "sp-artifact-sha256-layer3-parent".to_string(),
+            artifact_kind: StartingPointArtifactKind::LocalVmImage,
+            provider: "qemu".to_string(),
+            provider_reference: "ah-linux-agent-harbor-startingpoint-1234567".to_string(),
+            provider_metadata: std::collections::BTreeMap::from([
+                (
+                    "targetRestUrl".to_string(),
+                    "http://127.0.0.1:49170".to_string(),
+                ),
+                (
+                    "targetWorkspaceIdentity".to_string(),
+                    "/workspace".to_string(),
+                ),
+            ]),
+            execution_environment: StartingPointExecutionEnvironment {
+                kind: StartingPointExecutionEnvironmentKind::LocalVm,
+                name: "qemu".to_string(),
+            },
+            architecture: StartingPointArchitecture {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                variant: None,
+            },
+            size_bytes: 30_000,
+            actual_size_bytes: Some(18_000),
+            logical_size_bytes: Some(30_000),
+            build_duration: std::time::Duration::from_millis(2500),
+            created_at,
+        };
+
+        let record = store.record_layer4_branch_starting_point_artifact(&params).await.unwrap();
+        std::fs::write(
+            &log_path,
+            format!(
+                "record_id={}\nartifact_identity={:?}\nparent={:?}\n",
+                record.id, record.artifact_identity, record.parent_artifact_identity
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(record.kind, "clean-build");
+        assert_eq!(record.base_commit, params.resolved_source_commit);
+        assert_eq!(
+            record.resolved_source_commit.as_deref(),
+            Some(params.resolved_source_commit.as_str())
+        );
+        assert_eq!(
+            record.parent_artifact_identity.as_deref(),
+            Some(params.parent_artifact_identity.as_str())
+        );
+        assert_eq!(
+            record.recipe_cache_key.as_deref(),
+            Some(params.recipe_cache_key.as_str())
+        );
+        assert_eq!(record.artifact_kind.as_deref(), Some("local-vm-image"));
+        assert_eq!(record.artifact_size_bytes, Some(30_000));
+
+        let storage: serde_json::Value =
+            serde_json::from_str(&record.storage_json).expect("storage JSON parses");
+        assert_eq!(storage["layer"], 4);
+        assert_eq!(
+            storage["parent_artifact_identity"],
+            params.parent_artifact_identity.as_str()
+        );
+
+        let artifact_json: serde_json::Value =
+            serde_json::from_str(record.artifact_json.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            artifact_json["resolved_source_commit"],
+            params.resolved_source_commit.as_str()
+        );
+        assert_eq!(
+            artifact_json["provider_native_artifact_ref"]["metadata"]["layer"],
+            "4"
+        );
+        assert_eq!(
+            artifact_json["provider_native_artifact_ref"]["metadata"]["mode"],
+            "clean"
+        );
+        assert_eq!(
+            artifact_json["provider_native_artifact_ref"]["metadata"]["targetRestUrl"],
+            "http://127.0.0.1:49170"
+        );
+        assert_eq!(
+            artifact_json["provider_native_artifact_ref"]["metadata"]["targetWorkspaceIdentity"],
+            "/workspace"
+        );
+
+        let repeated = store.record_layer4_branch_starting_point_artifact(&params).await.unwrap();
+        assert_eq!(
+            repeated.id,
+            record.id,
+            "recording the same Layer-4 artifact twice must be idempotent; log={}",
+            log_path.display()
+        );
+    }
+
+    /// Test: Caller-supplied Layer-4 provider metadata can add access-point
+    /// metadata, but cannot override authoritative structural metadata.
+    #[tokio::test]
+    async fn test_layer4_provider_metadata_cannot_override_structural_keys() {
+        use ah_domain_types::starting_point::{
+            StartingPointArchitecture, StartingPointArtifactKind,
+            StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let log_path = temp
+            .path()
+            .join("test_layer4_provider_metadata_cannot_override_structural_keys.log");
+        let db = Database::open_in_memory().await.unwrap();
+        let tenant_ctx = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant_ctx);
+        let created_at = chrono::DateTime::parse_from_rfc3339("2026-06-30T13:10:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        let params = RecordLayer4BranchStartingPointArtifactParams {
+            repo_url: "https://github.com/agent-harbor/agent-harbor.git".to_string(),
+            resolved_source_commit: "fedcba0987654321".to_string(),
+            source_ref: Some("refs/heads/provider-metadata".to_string()),
+            recipe_cache_key: "materialization-key-layer4-metadata".to_string(),
+            recipe_name: "agent-harbor".to_string(),
+            mode: "clean".to_string(),
+            parent_artifact_identity: "sp-artifact-sha256-layer3-parent".to_string(),
+            artifact_kind: StartingPointArtifactKind::LocalVmImage,
+            provider: "qemu".to_string(),
+            provider_reference: "ah-linux-agent-harbor-startingpoint-metadata".to_string(),
+            provider_metadata: std::collections::BTreeMap::from([
+                ("layer".to_string(), "caller-layer".to_string()),
+                ("recipe_name".to_string(), "caller-recipe".to_string()),
+                ("mode".to_string(), "caller-mode".to_string()),
+                (
+                    "parent_artifact_identity".to_string(),
+                    "caller-parent".to_string(),
+                ),
+                (
+                    "targetRestUrl".to_string(),
+                    "http://127.0.0.1:49170".to_string(),
+                ),
+            ]),
+            execution_environment: StartingPointExecutionEnvironment {
+                kind: StartingPointExecutionEnvironmentKind::LocalVm,
+                name: "qemu".to_string(),
+            },
+            architecture: StartingPointArchitecture {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                variant: None,
+            },
+            size_bytes: 30_000,
+            actual_size_bytes: Some(18_000),
+            logical_size_bytes: Some(30_000),
+            build_duration: std::time::Duration::from_millis(2500),
+            created_at,
+        };
+
+        let record = store.record_layer4_branch_starting_point_artifact(&params).await.unwrap();
+        let artifact_json: serde_json::Value =
+            serde_json::from_str(record.artifact_json.as_deref().unwrap()).unwrap();
+        let metadata = &artifact_json["provider_native_artifact_ref"]["metadata"];
+
+        assert_eq!(metadata["layer"], "4");
+        assert_eq!(metadata["recipe_name"], "agent-harbor");
+        assert_eq!(metadata["mode"], "clean");
+        assert_eq!(
+            metadata["parent_artifact_identity"],
+            "sp-artifact-sha256-layer3-parent"
+        );
+        assert_eq!(metadata["targetRestUrl"], "http://127.0.0.1:49170");
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "record_id={}\nartifact_identity={}\nlog_path={}\n",
+                record.id,
+                record.artifact_identity.unwrap_or_default(),
+                log_path.display()
+            ),
+        )
+        .unwrap();
     }
 
     /// Test: Find starting points by repository URL and commit.
@@ -1037,6 +1538,7 @@ mod integration_tests {
                 storage_json: r#"{"FsSnapshot":{"snapshot_id":"snap-1","provider_kind":"Git","snapshot_meta":{}}}"#.to_string(),
                 disk_usage_bytes: 1024,
                 creation_duration_ms: 100,
+                artifact: None,
             })
             .await
             .unwrap();
@@ -1104,6 +1606,7 @@ mod integration_tests {
                 storage_json: r#"{"FsSnapshot":{"snapshot_id":"snap-2","provider_kind":"Git","snapshot_meta":{}}}"#.to_string(),
                 disk_usage_bytes: 2048,
                 creation_duration_ms: 200,
+                artifact: None,
             })
             .await
             .unwrap();
@@ -1315,6 +1818,7 @@ mod integration_tests {
                     .to_string(),
             disk_usage_bytes: 999,
             creation_duration_ms: 42,
+            artifact: None,
         };
         let record = store.insert(&params).await.unwrap();
 

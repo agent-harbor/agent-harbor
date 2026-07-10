@@ -540,25 +540,19 @@ impl RestTaskHarness {
 
         info!("Starting REST server for testing");
 
-        // Create server config with port 0 for dynamic allocation and UNIQUE database file.
-        // CRITICAL: We use a unique temp file database to ensure each test cell
-        // has an ISOLATED database. The default ":memory:" uses cache=shared
-        // which causes all in-memory DBs in the process to share the same
-        // underlying database - leading to cross-cell executor interference
-        // where cell 1's executor picks up cell 2's sessions.
-        //
-        // Using a temp file database ensures complete isolation between cells.
-        let unique_db_path = std::env::temp_dir().join(format!(
-            "ah_test_db_{}.sqlite",
-            uuid::Uuid::new_v4().as_simple()
-        ));
+        // Create server config with port 0 for dynamic allocation and an
+        // isolated in-memory database. `Database::open_in_memory()` gives each
+        // server a unique named shared-memory cache, so the migration pool and
+        // runtime pool share state within this server without leaking sessions
+        // to other matrix cells or paying disk/WAL startup cost under full-suite
+        // I/O pressure.
         let isolated_env = IsolatedAgentHarborEnv::new()?;
         let ah_bin = crate::workspace_binaries::resolve_or_build_binary("ah")
             .context("resolve workspace ah binary")?;
         let mut config = ServerConfig {
             bind_addr: "127.0.0.1:0".parse().expect("valid bind address"),
             enable_cors: true, // Enable CORS for testing
-            database_path: unique_db_path.to_string_lossy().to_string(),
+            database_path: ":memory:".to_string(),
             ..Default::default()
         };
         config.recordings_dir = Some(isolated_env.recordings_dir());

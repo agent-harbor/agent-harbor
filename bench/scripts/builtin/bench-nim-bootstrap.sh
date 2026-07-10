@@ -34,6 +34,26 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 repo_root=$(pwd)
 echo "Nim bootstrap benchmark in: $repo_root"
 
+# Keep compiler caches inside the measured workspace. The macOS sandbox permits
+# workspace writes but intentionally does not grant broad write access to the
+# user's home cache; Nim otherwise writes koch artifacts under ~/.cache/nim.
+# Keep the Nim cache on the logical workspace path so bootstrapped compiler
+# artifacts record stable source identities instead of ephemeral AgentFS
+# backstore paths.
+export HOME="$repo_root/.bench-home"
+export XDG_CACHE_HOME="$repo_root/.bench-cache"
+mkdir -p "$HOME"
+rm -rf "$repo_root/.bench-cache"
+nimcache_dir="$repo_root/.bench-cache/nimcache"
+mkdir -p "$nimcache_dir"
+
+# The nix dev shell exports BASH_ENV to the repository's nix override shim.
+# Compiler wrappers may spawn bash while this benchmark runs inside an AgentFS
+# workspace rooted at the Nim checkout, where the Agent Harbor repo is outside
+# the daemon namespace. The benchmark does not need per-shell nix overrides
+# after launch, so keep child shells self-contained.
+unset BASH_ENV
+
 # --- Sanity checks ---------------------------------------------------------
 
 if [ ! -f koch.nim ]; then
@@ -62,6 +82,127 @@ if [ -z "$csources_url" ] || [ -z "$csources_hash" ] || [ -z "$csources_dir" ]; 
 fi
 
 echo "csources: url=$csources_url branch=$csources_branch hash=$csources_hash dir=$csources_dir"
+
+ah_koch_commit() {
+  local name="$1"
+  local value
+  value=$(grep -E "^  ${name} = " koch.nim | head -n 1 | cut -d'"' -f2)
+  if [ -z "$value" ]; then
+    echo "FATAL: failed to parse $name from koch.nim" >&2
+    exit 2
+  fi
+  printf '%s\n' "$value"
+}
+
+nimble_hash=$(ah_koch_commit NimbleStableCommit)
+atlas_hash=$(ah_koch_commit AtlasStableCommit)
+checksums_hash=$(ah_koch_commit ChecksumsStableCommit)
+sat_hash=$(ah_koch_commit SatStableCommit)
+
+ah_git_init_fetch_checkout() {
+  local dest="$1"
+  local url="$2"
+  local commit="$3"
+
+  if [ -d "$dest/.git" ] && { [ ! -f "$dest/.git/HEAD" ] || [ ! -f "$dest/.git/config" ]; }; then
+    echo "bench-nim-bootstrap.sh: removing incomplete dependency repo: $dest"
+    rm -rf "$dest"
+  fi
+
+  local git_dest="$dest"
+
+  mkdir -p "$git_dest"
+  (
+    cd "$git_dest" || exit 1
+    git init -q
+    if git remote get-url origin >/dev/null 2>&1; then
+      git remote set-url origin "$url"
+    else
+      git remote add origin "$url"
+    fi
+
+    if [ "$commit" = "HEAD" ]; then
+      git fetch -q --depth 1 origin HEAD || git fetch -q --depth 1 origin
+      git checkout -q FETCH_HEAD
+      exit 0
+    fi
+
+    if ! git cat-file -e "$commit^{commit}" >/dev/null 2>&1; then
+      git fetch -q --depth 1 origin "$commit" ||
+        git fetch -q --depth 1 origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*' ||
+        git fetch -q origin
+    fi
+    if ! git cat-file -e "$commit^{commit}" >/dev/null 2>&1; then
+      git fetch -q origin
+    fi
+    git checkout -q "$commit"
+  )
+}
+
+ah_remove_nested_git_dir() {
+  local dest="$1"
+  if [ -d "$dest/.git" ]; then
+    echo "bench-nim-bootstrap.sh: removing nested git metadata: $dest/.git"
+    rm -rf "$dest/.git"
+  fi
+}
+
+ah_remove_nested_git_dirs_under() {
+  local dest="$1"
+  if [ -d "$dest" ]; then
+    find "$dest" -type d -name .git -prune -exec rm -rf {} +
+  fi
+}
+
+ah_preseed_git_submodules() {
+  local root="$1"
+  local inspect_root="$root"
+
+  if [ ! -f "$inspect_root/.gitmodules" ]; then
+    return
+  fi
+
+  git -C "$inspect_root" config -f .gitmodules --get-regexp '^submodule\..*\.path$' |
+    while read -r key submodule_path; do
+      local name="${key#submodule.}"
+      name="${name%.path}"
+
+      local url
+      url=$(git -C "$inspect_root" config -f .gitmodules --get "submodule.${name}.url")
+      if [ -z "$url" ]; then
+        echo "FATAL: missing submodule URL for $name in $inspect_root/.gitmodules" >&2
+        exit 2
+      fi
+
+      local commit
+      commit=$(git -C "$inspect_root" ls-tree HEAD "$submodule_path" | awk '{print $3}')
+      if [ -z "$commit" ]; then
+        echo "FATAL: missing submodule commit for $submodule_path in $inspect_root" >&2
+        exit 2
+      fi
+
+      ah_git_init_fetch_checkout "$root/$submodule_path" "$url" "$commit"
+    done
+}
+
+ah_preseed_koch_boot_dependencies() {
+  # checksums is treated as bundled by koch when a non-git dist/checksums tree
+  # already exists. Seed sources at the pinned revision and then remove `.git`
+  # so every filesystem mode exercises the same logical workspace behavior.
+  ah_git_init_fetch_checkout dist/checksums https://github.com/nim-lang/checksums.git "$checksums_hash"
+  ah_remove_nested_git_dir dist/checksums
+}
+
+ah_preseed_koch_tools_dependencies() {
+  ah_git_init_fetch_checkout dist/c2nim https://github.com/nim-lang/c2nim.git HEAD
+  ah_git_init_fetch_checkout dist/nimble https://github.com/nim-lang/nimble.git "$nimble_hash"
+  ah_preseed_git_submodules dist/nimble
+  ah_remove_nested_git_dirs_under dist/nimble
+  ah_git_init_fetch_checkout dist/atlas https://github.com/nim-lang/atlas.git "$atlas_hash"
+  ah_git_init_fetch_checkout dist/atlas/dist/sat https://github.com/nim-lang/sat.git "$sat_hash"
+  ah_remove_nested_git_dir dist/atlas/dist/sat
+  ah_remove_nested_git_dir dist/atlas
+}
 
 # Pick the right C compiler / build entrypoint for this host. The Nim
 # csources_v* build.bat hardcodes `gcc` (MinGW) and build.sh defaults to
@@ -98,7 +239,7 @@ MINGW* | MSYS* | CYGWIN* | Windows*)
   ;;
 *)
   is_windows=0
-  csources_build_cmd="CC=gcc sh build.sh"
+  csources_build_cmd="CC=cc bash build.sh"
   ;;
 esac
 
@@ -143,74 +284,22 @@ fi
 # --- Phase 1: csources clone ----------------------------------------------
 
 ah_phase_begin csources-clone
-csources_created=0
-if [ ! -d "$csources_dir/.git" ]; then
-  csources_created=1
-  # WORKAROUND (interpose-mode-friendly): `git clone URL` (with or
-  # without `-b BRANCH`) creates the repo with mingw's
-  # `create_default_files` which calls
-  # `_wopen(.../.git/HEAD, O_WRONLY|O_CREAT|O_TRUNC, 0666)` on a
-  # path whose parent (`.git`) is still a freshly-created overlay
-  # directory.  Some MSVCRT/path_conv pre-check inside _wopen bails
-  # before CreateFileW reaches our shim, so HEAD never materialises
-  # in the overlay and clone fails with "could not open '.git/HEAD'
-  # for writing: No such file or directory".
-  #
-  # Replacing `git clone` with the equivalent
-  # `git init` + `git remote add` + `git fetch` + `git checkout`
-  # sidesteps the issue: `git init` writes HEAD via the lockfile
-  # (HEAD.lock + rename) flow that the shim handles correctly, and
-  # the subsequent fetch/checkout reuse the now-materialised HEAD.
-  # The resulting working tree is byte-identical to a clone — same
-  # commit checked out, same remote configured.  Tracked in the
-  # M3+ milestones doc as "git clone HEAD-materialisation".
-  mkdir -p "$csources_dir"
-fi
-(
-  cd "$csources_dir" || exit 1
-  git init -q
-  if git remote get-url origin >/dev/null 2>&1; then
-    git remote set-url origin "$csources_url"
-  else
-    git remote add origin "$csources_url"
-  fi
-)
+# The bench harness's between-cell reset does `git clean -fdx` at the
+# outer nim-bootstrap level, which deliberately skips nested Git repos.
+# Remove the generated csources repo explicitly so interrupted runs cannot
+# leave checkout artifacts that collide with the next AgentFS overlay run.
+rm -rf "$csources_dir"
 
-# Fetch the pinned commit directly; fall back to fetching the named
-# branch (and then unshallow) so that older git servers that refuse
-# arbitrary-SHA fetches still work.  Use `cd` rather than `git -C` —
-# the interpose shim's path resolution is more reliable in a fixed
-# CWD context.
-(
-  cd "$csources_dir" || exit 1
-  git fetch -q --depth 1 origin "$csources_hash" ||
-    git fetch -q --depth 1 origin "$csources_branch" ||
-    git fetch -q --unshallow origin || true
-)
-# Use `cd` rather than `git -C` (see note above re shim path resolution).
-(
-  cd "$csources_dir" || exit 1
-  git checkout -q "$csources_hash"
-  # Wipe stale build artifacts INSIDE the nested csources_v3 repo. The
-  # bench harness's between-cell reset does `git clean -fdx` at the
-  # outer nim-bootstrap level, which SKIPS nested git repositories
-  # (csources_v3 is one). Without this, a previous interrupted run's
-  # .o files corrupt the csources build.
-  # A freshly initialized csources repo cannot contain stale build
-  # artifacts yet, and skipping this avoids immediately traversing
-  # backend-specific phantom directory entries in interpose-mode runs.
-  if [ "$csources_created" = "0" ]; then
-    git clean -fdx
-  fi
-)
+ah_git_init_fetch_checkout "$csources_dir" "$csources_url" "$csources_hash"
+mkdir -p "$csources_dir"
 ah_phase_end
 
 # --- Phase 2: csources build (stage0 nim.exe) -----------------------------
 
 ah_phase_begin csources-build
 (
-  cd "$csources_dir"
-  # Build the stage0 nim binary into ../bin (which is $repo_root/bin).
+  csources_build_dir="$csources_dir"
+  cd "$csources_build_dir"
   eval "$csources_build_cmd"
 )
 # The build.sh entrypoint writes `../bin/nim` even under Git Bash/Windows.
@@ -218,7 +307,7 @@ ah_phase_begin csources-build
 # that synthetic suffix can fail for freshly overlay-created files. Prefer the
 # concrete build.sh output path and let MSYS2/Win32 execute the PE image there.
 stage0_nim="bin/nim"
-if [ ! -x "$stage0_nim" ]; then
+if [ "${stage0_nim#/}" = "$stage0_nim" ] && [ ! -x "$stage0_nim" ]; then
   if [ "$is_windows" = "1" ] && [ -x "bin/nim.exe" ]; then
     stage0_nim="bin/nim.exe"
   else
@@ -227,7 +316,7 @@ if [ ! -x "$stage0_nim" ]; then
     exit 4
   fi
 fi
-if [ ! -x "$stage0_nim" ]; then
+if [ "${stage0_nim#/}" = "$stage0_nim" ] && [ ! -x "$stage0_nim" ]; then
   echo "FATAL: stage0 nim binary not executable after csources build: $stage0_nim" >&2
   ls -la bin >&2 || true
   exit 4
@@ -248,7 +337,23 @@ ah_phase_begin koch-compile
 # Mirrors `bin/nim c --noNimblePath --skipUserCfg --skipParentCfg --hints:off koch`
 # from build_all.sh. These flags isolate the build from per-user nimble/config
 # state so timing isn't polluted by ambient state.
-"./$stage0_nim" c --noNimblePath --skipUserCfg --skipParentCfg --hints:off koch
+if [ "${stage0_nim#/}" = "$stage0_nim" ]; then
+  stage0_cmd="./$stage0_nim"
+else
+  stage0_cmd="$stage0_nim"
+fi
+# Point Nim at the host C compiler. On POSIX `cc` is always a real
+# clang/gcc alias; on Windows MinGW there is no `cc.exe`, only `gcc.exe`,
+# so trying `--clang.exe:cc` there dies with "Requested command not found:
+# 'cc.exe -c ...'". Use the MinGW `gcc` toolchain on Windows and keep
+# clang-as-cc on POSIX (which is where 438b62a8c's macOS interpose fix
+# originally needed the clang backend).
+if [ "$is_windows" = "1" ]; then
+	nim_cc_flags=(--lib:"$repo_root/lib" --cc:gcc --nimcache:"$nimcache_dir")
+else
+	nim_cc_flags=(--lib:"$repo_root/lib" --cc:clang --clang.exe:cc --clang.linkerexe:cc --nimcache:"$nimcache_dir")
+fi
+"$stage0_cmd" c --noNimblePath --skipUserCfg --skipParentCfg --hints:off "${nim_cc_flags[@]}" koch
 ah_phase_end
 
 if [ "$is_windows" = "1" ]; then
@@ -263,14 +368,16 @@ fi
 
 # --- Phase 4: koch boot (real compiler) -----------------------------------
 
+ah_preseed_koch_boot_dependencies
 ah_phase_begin koch-boot
-"$koch_bin" boot -d:release --skipUserCfg --skipParentCfg --hints:off
+"$koch_bin" boot -d:release --skipUserCfg --skipParentCfg --hints:off "${nim_cc_flags[@]}"
 ah_phase_end
 
 # --- Phase 5: koch tools --------------------------------------------------
 
+ah_preseed_koch_tools_dependencies
 ah_phase_begin koch-tools
-"$koch_bin" tools --skipUserCfg --skipParentCfg --hints:off
+"$koch_bin" tools --skipUserCfg --skipParentCfg --hints:off "${nim_cc_flags[@]}"
 ah_phase_end
 
 # --- Sanity probe: does the freshly built compiler actually compile? ------

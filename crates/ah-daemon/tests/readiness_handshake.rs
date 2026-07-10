@@ -22,7 +22,7 @@
 use std::ffi::OsString;
 use std::time::Duration;
 
-use ah_daemon::client::READY_TOKEN_ENV;
+use ah_daemon::client::{EnsureDaemonOptions, READY_TOKEN_ENV, ensure_daemon_running};
 use ah_daemon::spawn::spawn_detached;
 use ah_ipc::{ReadinessChannel, ReadinessError};
 
@@ -72,5 +72,112 @@ fn child_exit_without_signal_is_detected_as_died() {
     assert!(
         matches!(res, Err(ReadinessError::Died)),
         "expected Died when the child exits without signalling, got {res:?}"
+    );
+}
+
+/// M18 regression: a daemon that crashes *during initialisation* before
+/// signalling readiness (observed as readiness-pipe EOF -> `Died`) must be
+/// respawned by the launcher — up to a bounded maximum — rather than failing
+/// the whole discovery call on the first unlucky spawn. This is the exact
+/// load-induced flake that blocked the SSH real-agent cells: under contention
+/// the freshly-forked daemon loses an init race (tmux/mux spawn, socket bind)
+/// and exits early, and the old launcher gave up immediately.
+///
+/// Here the "daemon" always dies during init (records the spawn, then exits
+/// without signalling). We assert the launcher retried the spawn the bounded
+/// number of times (5) and then surfaced the init-crash error.
+#[tokio::test]
+async fn ensure_daemon_retries_bounded_on_crash_during_init() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pid_file = dir.path().join("server.pid");
+    let control_sock = dir.path().join("control.sock");
+    let counter = dir.path().join("spawn-count");
+
+    // Each spawn appends one byte to the counter file, then exits WITHOUT
+    // writing the ready byte to `$AH_DAEMON_READY_TOKEN` — a crash-during-init.
+    let script = format!("printf x >> '{}'; exit 0", counter.display());
+    let mut opts = EnsureDaemonOptions::new(pid_file, control_sock);
+    opts.spawn_args = vec!["/bin/sh".into(), "-c".into(), script.into()];
+    // Generous enough to cover all attempts + backoff, so failure is due to the
+    // bounded-retry cap, not the deadline.
+    opts.overall_timeout = Duration::from_secs(30);
+
+    let res = ensure_daemon_running(opts).await;
+    assert!(
+        res.is_err(),
+        "a daemon that always dies during init must ultimately fail"
+    );
+    let msg = format!("{:#}", res.err().expect("err"));
+    assert!(
+        msg.contains("exited during initialisation"),
+        "unexpected error message: {msg}"
+    );
+
+    let spawns = std::fs::read(&counter).map(|b| b.len()).unwrap_or(0);
+    assert_eq!(
+        spawns, 5,
+        "launcher must respawn a crash-during-init daemon up to the bounded max \
+         (MAX_SPAWN_ATTEMPTS = 5); observed {spawns} spawn(s)"
+    );
+}
+
+/// M18 regression (happy recovery): a *transient* init crash must not be fatal.
+/// The first spawn dies during init; the respawn signals readiness and the
+/// launcher connects successfully — exactly the recovery the SSH cells need
+/// under load.
+#[tokio::test]
+async fn ensure_daemon_recovers_after_transient_init_crash() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pid_file = dir.path().join("server.pid");
+    let control_sock = dir.path().join("control.sock");
+    let counter = dir.path().join("spawn-count");
+    let marker = dir.path().join("first-attempt-done");
+
+    // Resilient control-socket server: (re)bind whenever the socket file is
+    // absent and accept+drop connections. The launcher's `cleanup_stale`
+    // unlinks the socket between retry attempts, so the server must rebind for
+    // the final `connect_with_retry` to succeed — mirroring how the real daemon
+    // rebinds its control socket on each (re)start.
+    let sock = control_sock.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            if !sock.exists() {
+                if let Ok(mut listener) = ah_ipc::IpcListener::bind(&sock) {
+                    tokio::spawn(async move {
+                        while let Ok(stream) = listener.accept().await {
+                            drop(stream);
+                        }
+                    });
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+
+    // First spawn: record + exit without signalling (Died). Second spawn (marker
+    // present): record + signal readiness, then linger so the launcher observes
+    // Ready before this process exits.
+    let script = format!(
+        "printf x >> '{cnt}'; if [ -e '{mk}' ]; then printf x >&$AH_DAEMON_READY_TOKEN; sleep 3; \
+         else : > '{mk}'; exit 0; fi",
+        cnt = counter.display(),
+        mk = marker.display()
+    );
+    let mut opts = EnsureDaemonOptions::new(pid_file, control_sock);
+    opts.spawn_args = vec!["/bin/sh".into(), "-c".into(), script.into()];
+    opts.overall_timeout = Duration::from_secs(30);
+
+    let res = ensure_daemon_running(opts).await;
+    server.abort();
+    assert!(
+        res.is_ok(),
+        "launcher must recover once a respawn signals readiness"
+    );
+
+    let spawns = std::fs::read(&counter).map(|b| b.len()).unwrap_or(0);
+    assert_eq!(
+        spawns, 2,
+        "expected exactly one crash-during-init spawn then one successful respawn; \
+         observed {spawns} spawn(s)"
     );
 }

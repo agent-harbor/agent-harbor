@@ -47,6 +47,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs;
+use std::io::BufRead as _;
 use std::io::Read as _;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
@@ -74,7 +75,7 @@ use ah_fs_snapshots_traits::{
 };
 
 use ah_daemon::uploader::{AhrUploader, EncodedFrame};
-use ah_domain_types::AgentSoftware;
+use ah_domain_types::{AcpLaunchCommand, AgentSoftware};
 use ah_executor_control_proto::{
     AgentCredentialEnv, AgentCredentialFile, AgentExitPayload, AgentOutputFile, BranchDiffPayload,
     BranchFilePayload, BranchFileWrittenPayload, BranchStatusPayload, BranchSummary,
@@ -130,6 +131,16 @@ pub struct NativeSessionEventsArgs {
     /// Keep watching for newly-created native session files and events.
     #[arg(long = "follow")]
     pub follow: bool,
+
+    /// Unix epoch milliseconds used by the parent uploader to avoid replaying
+    /// native transcript files that predate the current Agent Harbor session.
+    #[arg(long = "replay-cutoff-ms", hide = true)]
+    pub replay_cutoff_ms: Option<u64>,
+
+    /// Workspace cwd expected for the launched agent session. Used to avoid
+    /// attaching a recorder to another concurrent native agent transcript.
+    #[arg(long = "expected-cwd", hide = true)]
+    pub expected_cwd: Option<PathBuf>,
 }
 
 impl NativeSessionEventsArgs {
@@ -502,6 +513,65 @@ fn apply_agent_launch_env_overrides(
     if is_agent_binary(binary, "gemini") && non_interactive {
         upsert_launch_env(env_vars, "GEMINI_CLI_TRUST_WORKSPACE", "true".to_string());
     }
+}
+
+fn acp_agent_cmd_for_request(
+    request: &ExecuteAgentRequest<'_>,
+) -> Result<Option<String>, PullRpcError> {
+    let Some(cmd) = request.acp_agent_cmd.map(str::trim).filter(|cmd| !cmd.is_empty()) else {
+        return Ok(None);
+    };
+
+    if !request.agent.eq_ignore_ascii_case("acp") {
+        return Err(PullRpcError::bad_request(format!(
+            "acp_agent_cmd is only valid for agent='acp', got agent='{}'",
+            request.agent
+        )));
+    }
+    AcpLaunchCommand::from_command_string(cmd).map_err(|err| {
+        PullRpcError::bad_request(format!("invalid acp_agent_cmd for in-VM ACP launch: {err}"))
+    })?;
+    Ok(Some(cmd.to_string()))
+}
+
+fn build_acp_client_arg_plan(
+    acp_agent_cmd: &str,
+    prompt: Option<&str>,
+    model: Option<&str>,
+    non_interactive: bool,
+    fs_snapshots: Option<&str>,
+    session_home: &Path,
+) -> Result<Vec<String>, PullRpcError> {
+    AcpLaunchCommand::from_command_string(acp_agent_cmd).map_err(|err| {
+        PullRpcError::bad_request(format!("invalid acp_agent_cmd for in-VM ACP launch: {err}"))
+    })?;
+
+    let mut args = vec![
+        "tui".to_string(),
+        "acp-client".to_string(),
+        "--acp-agent-cmd".to_string(),
+        acp_agent_cmd.to_string(),
+        "--session-home".to_string(),
+        session_home.display().to_string(),
+    ];
+    if let Some(prompt) = prompt {
+        args.push("--prompt".to_string());
+        args.push(prompt.to_string());
+    }
+    if let Some(model) = model {
+        args.push("--model".to_string());
+        args.push(model.to_string());
+    }
+    if non_interactive {
+        args.push("--non-interactive".to_string());
+        args.push("--output-format".to_string());
+        args.push("basic-text".to_string());
+    }
+    if let Some(fs_snapshots) = fs_snapshots {
+        args.push("--fs-snapshots".to_string());
+        args.push(fs_snapshots.to_string());
+    }
+    Ok(args)
 }
 
 /// Build the argv (excluding the binary itself) for a given agent.
@@ -2128,6 +2198,49 @@ struct NativeSessionUploadGuard {
 
 type NativeSessionSeenSet = Arc<AsyncMutex<HashSet<(PathBuf, u64)>>>;
 
+fn native_session_replay_cutoff_ms(cutoff: std::time::SystemTime) -> Option<u64> {
+    cutoff.duration_since(std::time::UNIX_EPOCH).ok().and_then(|duration| {
+        let millis = duration.as_millis();
+        (millis <= u64::MAX as u128).then_some(millis as u64)
+    })
+}
+
+fn native_session_replay_cutoff_from_ms(ms: u64) -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms)
+}
+
+fn native_session_replay_start_offset(
+    path: &Path,
+    replay_cutoff: Option<std::time::SystemTime>,
+) -> u64 {
+    let Some(cutoff) = replay_cutoff else {
+        return 0;
+    };
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return 0;
+    };
+    let modified_after_cutoff =
+        metadata.modified().map(|modified| modified >= cutoff).unwrap_or(true);
+    if modified_after_cutoff {
+        0
+    } else {
+        metadata.len()
+    }
+}
+
+fn native_session_filter_replay_events_after_offset(
+    events: Vec<ah_agents::session_watchers::SessionFileEvent>,
+    replay_start_offset: u64,
+) -> Vec<ah_agents::session_watchers::SessionFileEvent> {
+    if replay_start_offset == 0 {
+        return events;
+    }
+    events
+        .into_iter()
+        .filter(|event| event.file_offset >= replay_start_offset)
+        .collect()
+}
+
 impl NativeSessionUploadGuard {
     async fn stop(mut self) {
         // Let file watchers pick up transcript writes flushed as the agent exits.
@@ -2158,28 +2271,32 @@ impl Drop for NativeSessionUploadGuard {
     }
 }
 
-fn spawn_native_session_event_uploader(
+struct NativeSessionUploadConfig {
     session_id: String,
     agent: AgentSoftware,
-    agent_home: PathBuf,
+    session_root: PathBuf,
+    expected_cwd: Option<PathBuf>,
     uploader: Arc<AhrUploader>,
     upload_seq: Arc<AtomicU64>,
     drop_target: Option<AgentPrivilegeWrapper>,
+}
+
+struct NativeSessionUploadWorker {
+    config: NativeSessionUploadConfig,
+    stop: Arc<AtomicBool>,
+}
+
+fn spawn_native_session_event_uploader(
+    config: NativeSessionUploadConfig,
 ) -> Option<NativeSessionUploadGuard> {
-    let session_root = vm_native_session_watch_root(&agent_home, agent)?;
     let stop = Arc::new(AtomicBool::new(false));
     let stop_for_task = stop.clone();
+    let worker = NativeSessionUploadWorker {
+        config,
+        stop: stop_for_task,
+    };
     let handle = tokio::spawn(async move {
-        run_native_session_event_uploader(
-            session_id,
-            agent,
-            session_root,
-            uploader,
-            upload_seq,
-            stop_for_task,
-            drop_target,
-        )
-        .await;
+        run_native_session_event_uploader(worker).await;
     });
     Some(NativeSessionUploadGuard {
         stop,
@@ -2187,40 +2304,40 @@ fn spawn_native_session_event_uploader(
     })
 }
 
-async fn run_native_session_event_uploader(
-    session_id: String,
-    agent: AgentSoftware,
-    session_root: PathBuf,
-    uploader: Arc<AhrUploader>,
-    upload_seq: Arc<AtomicU64>,
-    stop: Arc<AtomicBool>,
-    drop_target: Option<AgentPrivilegeWrapper>,
-) {
-    if let Some(target) = drop_target {
-        run_native_session_event_uploader_via_child(
-            session_id,
-            agent,
-            session_root,
-            uploader,
-            upload_seq,
-            stop,
-            target,
-        )
-        .await;
+async fn run_native_session_event_uploader(worker: NativeSessionUploadWorker) {
+    if worker.config.drop_target.is_some() {
+        run_native_session_event_uploader_via_child(worker).await;
         return;
     }
 
     use ah_agents::session_watchers::SessionFileWatcher;
 
+    let NativeSessionUploadWorker { config, stop } = worker;
+    let NativeSessionUploadConfig {
+        session_id,
+        agent,
+        session_root,
+        expected_cwd,
+        uploader,
+        upload_seq,
+        drop_target: _,
+    } = config;
+    let upload_started_at = std::time::SystemTime::now();
     if !wait_for_native_session_root(&session_id, agent, &session_root, &stop).await {
         return;
     }
 
     let mut watched = HashSet::new();
+    let mut replay_start_offsets = HashMap::new();
     let mut watcher_tasks = Vec::new();
     let seen_events: NativeSessionSeenSet = Arc::new(AsyncMutex::new(HashSet::new()));
     while !stop.load(Ordering::SeqCst) {
-        for path in find_vm_native_session_files(&session_root, agent) {
+        for path in find_vm_native_session_files(
+            &session_root,
+            agent,
+            expected_cwd.as_deref(),
+            Some(upload_started_at),
+        ) {
             if !watched.insert(path.clone()) {
                 continue;
             }
@@ -2230,7 +2347,11 @@ async fn run_native_session_event_uploader(
                     Some(watcher) => watcher,
                     None => continue,
                 };
-            let mut rx = match watcher.start(false).await {
+            let replay_start_offset =
+                native_session_replay_start_offset(&path, Some(upload_started_at));
+            replay_start_offsets.insert(path.clone(), replay_start_offset);
+            let start_from_end = replay_start_offset > 0;
+            let mut rx = match watcher.start(start_from_end).await {
                 Ok(rx) => rx,
                 Err(err) => {
                     warn!(
@@ -2250,6 +2371,8 @@ async fn run_native_session_event_uploader(
                 session_id = %session_id,
                 agent = ?agent,
                 path = %path.display(),
+                replay_start_offset,
+                start_from_end,
                 "SC8: native session watcher uploading live AHR events"
             );
             let session_id_for_events = session_id.clone();
@@ -2296,14 +2419,17 @@ async fn run_native_session_event_uploader(
         let _ = tokio::time::timeout(std::time::Duration::from_secs(1), task).await;
     }
 
-    let replayed = replay_native_session_files(
-        &session_id,
+    let replayed = replay_native_session_files(NativeSessionReplayConfig {
+        session_id: &session_id,
         agent,
-        &session_root,
-        uploader.as_ref(),
-        upload_seq.as_ref(),
+        session_root: &session_root,
+        uploader: uploader.as_ref(),
+        upload_seq: upload_seq.as_ref(),
         seen_events,
-    )
+        replay_cutoff: Some(upload_started_at),
+        replay_start_offsets: &replay_start_offsets,
+        expected_cwd: expected_cwd.as_deref(),
+    })
     .await;
     if replayed > 0 {
         info!(
@@ -2316,22 +2442,31 @@ async fn run_native_session_event_uploader(
     }
 }
 
-async fn run_native_session_event_uploader_via_child(
-    session_id: String,
-    agent: AgentSoftware,
-    session_root: PathBuf,
-    uploader: Arc<AhrUploader>,
-    upload_seq: Arc<AtomicU64>,
-    stop: Arc<AtomicBool>,
-    drop_target: AgentPrivilegeWrapper,
-) {
+async fn run_native_session_event_uploader_via_child(worker: NativeSessionUploadWorker) {
+    let NativeSessionUploadWorker { config, stop } = worker;
+    let NativeSessionUploadConfig {
+        session_id,
+        agent,
+        session_root,
+        expected_cwd,
+        uploader,
+        upload_seq,
+        drop_target,
+    } = config;
+    let Some(drop_target) = drop_target else {
+        return;
+    };
     let seen_events: NativeSessionSeenSet = Arc::new(AsyncMutex::new(HashSet::new()));
+    let upload_started_at = std::time::SystemTime::now();
+    let replay_cutoff_ms = native_session_replay_cutoff_ms(upload_started_at);
     let mut live_child = match spawn_native_session_events_child(
         agent,
         &session_root,
         true,
         Some(&drop_target),
         std::process::Stdio::piped(),
+        replay_cutoff_ms,
+        expected_cwd.as_deref(),
     ) {
         Ok(child) => child,
         Err(err) => {
@@ -2414,15 +2549,17 @@ async fn run_native_session_event_uploader_via_child(
         let _ = tokio::time::timeout(std::time::Duration::from_secs(1), task).await;
     }
 
-    let replayed = replay_native_session_files_via_child(
-        &session_id,
+    let replayed = replay_native_session_files_via_child(NativeSessionReplayViaChildConfig {
+        session_id: &session_id,
         agent,
-        &session_root,
-        uploader.as_ref(),
-        upload_seq.as_ref(),
+        session_root: &session_root,
+        uploader: uploader.as_ref(),
+        upload_seq: upload_seq.as_ref(),
         seen_events,
-        &drop_target,
-    )
+        drop_target: &drop_target,
+        replay_cutoff_ms,
+        expected_cwd: expected_cwd.as_deref(),
+    })
     .await;
     if replayed > 0 {
         info!(
@@ -2510,6 +2647,77 @@ fn agent_software_from_launch_shape(binary: &str, args: &[String]) -> Option<Age
         .or_else(|| args.iter().find_map(|arg| agent_software_from_binary(arg)))
 }
 
+fn launch_env_value(env_vars: &[(String, String)], key: &str) -> Option<String> {
+    env_vars
+        .iter()
+        .rev()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            std::env::var(key)
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })
+}
+
+fn is_ah_binary_arg(value: &str) -> bool {
+    Path::new(value)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| matches!(name, "ah" | "ah.exe"))
+}
+
+fn launch_shape_invokes_ah_agent_launcher(
+    program: &str,
+    args: &[String],
+    agent: AgentSoftware,
+) -> bool {
+    let mut words = std::iter::once(program).chain(args.iter().map(String::as_str));
+    while let Some(word) = words.next() {
+        if !is_ah_binary_arg(word) {
+            continue;
+        }
+
+        for candidate in words.by_ref() {
+            if candidate == "--" {
+                break;
+            }
+            if candidate == agent.cli_arg() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn launch_shape_uses_home_isolation_host(args: &[String]) -> bool {
+    args.iter().enumerate().any(|(idx, arg)| {
+        arg == "--home-isolation=host"
+            || arg.strip_prefix("--home-isolation=") == Some("host")
+            || (arg == "--home-isolation" && args.get(idx + 1).is_some_and(|value| value == "host"))
+    })
+}
+
+fn managed_agent_home_name(agent: AgentSoftware) -> Option<&'static str> {
+    match agent {
+        AgentSoftware::Claude => Some("claude"),
+        AgentSoftware::Codex => Some("codex"),
+        AgentSoftware::Goose => Some("goose"),
+        AgentSoftware::Opencode => Some("opencode"),
+        _ => None,
+    }
+}
+
+fn managed_agent_home_for(agent_home: &Path, agent: AgentSoftware) -> Option<PathBuf> {
+    let agent_name = managed_agent_home_name(agent)?;
+    let base_dir = std::env::var_os("AH_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| agent_home.join(".agent-harbor"));
+    Some(base_dir.join("agents").join(agent_name))
+}
+
 fn vm_native_session_watch_root(agent_home: &Path, agent: AgentSoftware) -> Option<PathBuf> {
     match agent {
         AgentSoftware::Claude => Some(agent_home.join(".claude").join("projects")),
@@ -2522,10 +2730,36 @@ fn vm_native_session_watch_root(agent_home: &Path, agent: AgentSoftware) -> Opti
     }
 }
 
+fn vm_native_session_watch_root_for_launch(
+    agent_home: &Path,
+    agent: AgentSoftware,
+    program: &str,
+    args: &[String],
+    env_vars: &[(String, String)],
+) -> Option<PathBuf> {
+    let uses_ah_launcher = launch_shape_invokes_ah_agent_launcher(program, args, agent);
+    let uses_isolated_home = uses_ah_launcher && !launch_shape_uses_home_isolation_host(args);
+
+    if uses_isolated_home {
+        return managed_agent_home_for(agent_home, agent)
+            .and_then(|managed_home| vm_native_session_watch_root(&managed_home, agent));
+    }
+
+    if agent == AgentSoftware::Codex {
+        if let Some(codex_home) = launch_env_value(env_vars, "CODEX_HOME") {
+            return Some(PathBuf::from(codex_home).join("sessions"));
+        }
+    }
+
+    vm_native_session_watch_root(agent_home, agent)
+}
+
 fn native_session_events_child_command(
     agent: AgentSoftware,
     session_root: &Path,
     follow: bool,
+    replay_cutoff_ms: Option<u64>,
+    expected_cwd: Option<&Path>,
 ) -> Vec<String> {
     let mut command = vec![
         locate_ah_binary().display().to_string(),
@@ -2541,6 +2775,14 @@ fn native_session_events_child_command(
     if follow {
         command.push("--follow".to_string());
     }
+    if let Some(replay_cutoff_ms) = replay_cutoff_ms {
+        command.push("--replay-cutoff-ms".to_string());
+        command.push(replay_cutoff_ms.to_string());
+    }
+    if let Some(expected_cwd) = expected_cwd {
+        command.push("--expected-cwd".to_string());
+        command.push(expected_cwd.display().to_string());
+    }
     command
 }
 
@@ -2549,8 +2791,16 @@ fn native_session_events_command_parts(
     session_root: &Path,
     follow: bool,
     drop_target: Option<&AgentPrivilegeWrapper>,
+    replay_cutoff_ms: Option<u64>,
+    expected_cwd: Option<&Path>,
 ) -> (String, Vec<String>) {
-    let mut child_command = native_session_events_child_command(agent, session_root, follow);
+    let mut child_command = native_session_events_child_command(
+        agent,
+        session_root,
+        follow,
+        replay_cutoff_ms,
+        expected_cwd,
+    );
     if let Some(target) = drop_target {
         return drop_privs_command_for(target, child_command);
     }
@@ -2564,9 +2814,17 @@ fn spawn_native_session_events_child(
     follow: bool,
     drop_target: Option<&AgentPrivilegeWrapper>,
     stdout: std::process::Stdio,
+    replay_cutoff_ms: Option<u64>,
+    expected_cwd: Option<&Path>,
 ) -> std::io::Result<tokio::process::Child> {
-    let (program, args) =
-        native_session_events_command_parts(agent, session_root, follow, drop_target);
+    let (program, args) = native_session_events_command_parts(
+        agent,
+        session_root,
+        follow,
+        drop_target,
+        replay_cutoff_ms,
+        expected_cwd,
+    );
     tokio::process::Command::new(program)
         .args(args)
         .stdout(stdout)
@@ -2582,16 +2840,31 @@ struct NativeSessionEventLine {
 }
 
 async fn run_native_session_events_command(args: NativeSessionEventsArgs) -> anyhow::Result<()> {
+    let replay_cutoff = args.replay_cutoff_ms.map(native_session_replay_cutoff_from_ms);
     if args.follow {
-        follow_native_session_events_as_json_lines(args.agent, args.session_root).await
+        follow_native_session_events_as_json_lines(
+            args.agent,
+            args.session_root,
+            replay_cutoff,
+            args.expected_cwd,
+        )
+        .await
     } else {
-        write_native_session_events_snapshot_as_json_lines(args.agent, &args.session_root).await
+        write_native_session_events_snapshot_as_json_lines(
+            args.agent,
+            &args.session_root,
+            replay_cutoff,
+            args.expected_cwd.as_deref(),
+        )
+        .await
     }
 }
 
 async fn follow_native_session_events_as_json_lines(
     agent: AgentSoftware,
     session_root: PathBuf,
+    replay_cutoff: Option<std::time::SystemTime>,
+    expected_cwd: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     use ah_agents::session_watchers::SessionFileWatcher;
 
@@ -2602,10 +2875,16 @@ async fn follow_native_session_events_as_json_lines(
     let stdout = Arc::new(AsyncMutex::new(tokio::io::stdout()));
     let seen_events: NativeSessionSeenSet = Arc::new(AsyncMutex::new(HashSet::new()));
     let mut watched = HashSet::new();
+    let mut replay_start_offsets = HashMap::new();
     let mut watcher_tasks = Vec::new();
 
     loop {
-        for path in find_vm_native_session_files(&session_root, agent) {
+        for path in find_vm_native_session_files(
+            &session_root,
+            agent,
+            expected_cwd.as_deref(),
+            replay_cutoff,
+        ) {
             if !watched.insert(path.clone()) {
                 continue;
             }
@@ -2615,7 +2894,9 @@ async fn follow_native_session_events_as_json_lines(
                     Some(watcher) => watcher,
                     None => continue,
                 };
-            let mut rx = match watcher.start(false).await {
+            let replay_start_offset = native_session_replay_start_offset(&path, replay_cutoff);
+            replay_start_offsets.insert(path.clone(), replay_start_offset);
+            let mut rx = match watcher.start(replay_start_offset > 0).await {
                 Ok(rx) => rx,
                 Err(err) => {
                     warn!(
@@ -2663,12 +2944,20 @@ async fn follow_native_session_events_as_json_lines(
 async fn write_native_session_events_snapshot_as_json_lines(
     agent: AgentSoftware,
     session_root: &Path,
+    replay_cutoff: Option<std::time::SystemTime>,
+    expected_cwd: Option<&Path>,
 ) -> anyhow::Result<()> {
     let stdout = Arc::new(AsyncMutex::new(tokio::io::stdout()));
     let seen_events: NativeSessionSeenSet = Arc::new(AsyncMutex::new(HashSet::new()));
-    for line in collect_native_session_event_lines_once(agent, session_root, seen_events)
-        .await
-        .map_err(anyhow::Error::msg)?
+    for line in collect_native_session_event_lines_once(
+        agent,
+        session_root,
+        seen_events,
+        replay_cutoff,
+        expected_cwd,
+    )
+    .await
+    .map_err(anyhow::Error::msg)?
     {
         write_native_session_event_line(&stdout, &line.path, &line.event).await?;
     }
@@ -2696,8 +2985,19 @@ fn native_session_watcher(
     }
 }
 
-fn find_vm_native_session_files(root: &Path, agent: AgentSoftware) -> Vec<PathBuf> {
-    fn visit(dir: &Path, agent: AgentSoftware, files: &mut Vec<PathBuf>) {
+fn find_vm_native_session_files(
+    root: &Path,
+    agent: AgentSoftware,
+    expected_cwd: Option<&Path>,
+    session_start_cutoff: Option<std::time::SystemTime>,
+) -> Vec<PathBuf> {
+    fn visit(
+        dir: &Path,
+        agent: AgentSoftware,
+        expected_cwd: Option<&Path>,
+        session_start_cutoff: Option<std::time::SystemTime>,
+        files: &mut Vec<PathBuf>,
+    ) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
@@ -2707,17 +3007,24 @@ fn find_vm_native_session_files(root: &Path, agent: AgentSoftware) -> Vec<PathBu
                 continue;
             };
             if metadata.is_dir() {
-                visit(&path, agent, files);
+                visit(&path, agent, expected_cwd, session_start_cutoff, files);
                 continue;
             }
-            if is_vm_native_session_file(&path, agent) {
+            if is_vm_native_session_file(&path, agent)
+                && native_session_file_matches_launch_filters(
+                    &path,
+                    agent,
+                    expected_cwd,
+                    session_start_cutoff,
+                )
+            {
                 files.push(path);
             }
         }
     }
 
     let mut files = Vec::new();
-    visit(root, agent, &mut files);
+    visit(root, agent, expected_cwd, session_start_cutoff, &mut files);
     files.sort();
     files
 }
@@ -2743,26 +3050,153 @@ fn is_vm_native_session_file(path: &Path, agent: AgentSoftware) -> bool {
     }
 }
 
-async fn replay_native_session_files(
-    session_id: &str,
+fn native_session_file_matches_launch_filters(
+    path: &Path,
     agent: AgentSoftware,
-    session_root: &Path,
-    uploader: &AhrUploader,
-    upload_seq: &AtomicU64,
+    expected_cwd: Option<&Path>,
+    session_start_cutoff: Option<std::time::SystemTime>,
+) -> bool {
+    match agent {
+        AgentSoftware::Claude | AgentSoftware::Codex | AgentSoftware::Goose => {
+            let metadata = native_session_file_declared_metadata(path);
+            if let (Some(declared_cwd), Some(expected_cwd)) =
+                (metadata.cwd.as_deref(), expected_cwd)
+            {
+                if !native_session_cwd_matches(declared_cwd, expected_cwd) {
+                    return false;
+                }
+            }
+            if let (Some(session_started_at), Some(cutoff)) =
+                (metadata.session_started_at, session_start_cutoff)
+            {
+                if session_started_at < cutoff {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+#[derive(Debug, Default)]
+struct NativeSessionFileMetadata {
+    cwd: Option<PathBuf>,
+    session_started_at: Option<std::time::SystemTime>,
+}
+
+fn native_session_file_declared_metadata(path: &Path) -> NativeSessionFileMetadata {
+    const CWD_SCAN_LINE_LIMIT: usize = 32;
+
+    let mut metadata = NativeSessionFileMetadata::default();
+    let Ok(file) = std::fs::File::open(path) else {
+        return metadata;
+    };
+    let reader = std::io::BufReader::new(file);
+    for line in reader.lines().take(CWD_SCAN_LINE_LIMIT).flatten() {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if metadata.cwd.is_none() {
+            metadata.cwd = native_session_json_cwd(&value);
+        }
+        if metadata.session_started_at.is_none() {
+            metadata.session_started_at = native_session_json_timestamp(&value);
+        }
+        if metadata.cwd.is_some() && metadata.session_started_at.is_some() {
+            return metadata;
+        }
+    }
+    metadata
+}
+
+fn native_session_json_cwd(value: &serde_json::Value) -> Option<PathBuf> {
+    value
+        .get("payload")
+        .and_then(|payload| payload.get("cwd"))
+        .and_then(|cwd| cwd.as_str())
+        .or_else(|| value.get("cwd").and_then(|cwd| cwd.as_str()))
+        .map(PathBuf::from)
+}
+
+fn native_session_json_timestamp(value: &serde_json::Value) -> Option<std::time::SystemTime> {
+    value
+        .get("payload")
+        .and_then(|payload| payload.get("timestamp"))
+        .and_then(|timestamp| timestamp.as_str())
+        .or_else(|| value.get("timestamp").and_then(|timestamp| timestamp.as_str()))
+        .and_then(native_session_timestamp_from_rfc3339)
+}
+
+fn native_session_timestamp_from_rfc3339(value: &str) -> Option<std::time::SystemTime> {
+    let parsed = chrono::DateTime::parse_from_rfc3339(value).ok()?;
+    let millis = parsed.timestamp_millis();
+    if millis < 0 {
+        return None;
+    }
+    Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(millis as u64))
+}
+
+fn native_session_cwd_matches(declared_cwd: &Path, expected_cwd: &Path) -> bool {
+    if declared_cwd == expected_cwd {
+        return true;
+    }
+    match (
+        std::fs::canonicalize(declared_cwd),
+        std::fs::canonicalize(expected_cwd),
+    ) {
+        (Ok(declared), Ok(expected)) => declared == expected,
+        _ => false,
+    }
+}
+
+struct NativeSessionReplayConfig<'a> {
+    session_id: &'a str,
+    agent: AgentSoftware,
+    session_root: &'a Path,
+    uploader: &'a AhrUploader,
+    upload_seq: &'a AtomicU64,
     seen_events: NativeSessionSeenSet,
-) -> usize {
+    replay_cutoff: Option<std::time::SystemTime>,
+    replay_start_offsets: &'a HashMap<PathBuf, u64>,
+    expected_cwd: Option<&'a Path>,
+}
+
+async fn replay_native_session_files(config: NativeSessionReplayConfig<'_>) -> usize {
     let mut uploaded = 0usize;
-    for path in find_vm_native_session_files(session_root, agent) {
-        match collect_unseen_native_session_file_events(agent, &path, seen_events.clone()).await {
+    for path in find_vm_native_session_files(
+        config.session_root,
+        config.agent,
+        config.expected_cwd,
+        config.replay_cutoff,
+    ) {
+        let replay_start_offset = config
+            .replay_start_offsets
+            .get(&path)
+            .copied()
+            .unwrap_or_else(|| native_session_replay_start_offset(&path, config.replay_cutoff));
+        match collect_unseen_native_session_file_events(
+            config.agent,
+            &path,
+            config.seen_events.clone(),
+        )
+        .await
+        {
             Ok(events) => {
-                for event in events {
-                    match upload_native_session_file_event(uploader, session_id, upload_seq, &event)
-                    {
+                for event in
+                    native_session_filter_replay_events_after_offset(events, replay_start_offset)
+                {
+                    match upload_native_session_file_event(
+                        config.uploader,
+                        config.session_id,
+                        config.upload_seq,
+                        &event,
+                    ) {
                         Ok(Some(_)) => uploaded += 1,
                         Ok(None) => {}
                         Err(err) => warn!(
                             component = "in-vm-local-services",
-                            session_id,
+                            session_id = config.session_id,
                             path = %path.display(),
                             error = %err,
                             "SC8: failed to encode native session event during final replay"
@@ -2772,7 +3206,7 @@ async fn replay_native_session_files(
             }
             Err(err) => warn!(
                 component = "in-vm-local-services",
-                session_id,
+                session_id = config.session_id,
                 path = %path.display(),
                 error = %err,
                 "SC8: failed to replay native session file during final sweep"
@@ -2782,28 +3216,36 @@ async fn replay_native_session_files(
     uploaded
 }
 
-async fn replay_native_session_files_via_child(
-    session_id: &str,
+struct NativeSessionReplayViaChildConfig<'a> {
+    session_id: &'a str,
     agent: AgentSoftware,
-    session_root: &Path,
-    uploader: &AhrUploader,
-    upload_seq: &AtomicU64,
+    session_root: &'a Path,
+    uploader: &'a AhrUploader,
+    upload_seq: &'a AtomicU64,
     seen_events: NativeSessionSeenSet,
-    drop_target: &AgentPrivilegeWrapper,
+    drop_target: &'a AgentPrivilegeWrapper,
+    replay_cutoff_ms: Option<u64>,
+    expected_cwd: Option<&'a Path>,
+}
+
+async fn replay_native_session_files_via_child(
+    config: NativeSessionReplayViaChildConfig<'_>,
 ) -> usize {
     let mut child = match spawn_native_session_events_child(
-        agent,
-        session_root,
+        config.agent,
+        config.session_root,
         false,
-        Some(drop_target),
+        Some(config.drop_target),
         std::process::Stdio::piped(),
+        config.replay_cutoff_ms,
+        config.expected_cwd,
     ) {
         Ok(child) => child,
         Err(err) => {
             warn!(
                 component = "in-vm-local-services",
-                session_id,
-                agent = ?agent,
+                session_id = config.session_id,
+                agent = ?config.agent,
                 error = %err,
                 "SC8: failed to spawn dropped native session replay reader"
             );
@@ -2813,7 +3255,8 @@ async fn replay_native_session_files_via_child(
     let Some(stdout) = child.stdout.take() else {
         warn!(
             component = "in-vm-local-services",
-            session_id, "SC8: dropped native session replay reader started without stdout pipe"
+            session_id = config.session_id,
+            "SC8: dropped native session replay reader started without stdout pipe"
         );
         let _ = child.start_kill();
         let _ = child.wait().await;
@@ -2821,8 +3264,8 @@ async fn replay_native_session_files_via_child(
     };
     let stderr_task = child.stderr.take().map(|stderr| {
         tokio::spawn(log_native_session_child_stderr(
-            session_id.to_string(),
-            agent,
+            config.session_id.to_string(),
+            config.agent,
             stderr,
         ))
     });
@@ -2832,10 +3275,10 @@ async fn replay_native_session_files_via_child(
         match lines.next_line().await {
             Ok(Some(line)) => {
                 match upload_native_session_event_line_once(
-                    uploader,
-                    session_id,
-                    upload_seq,
-                    seen_events.as_ref(),
+                    config.uploader,
+                    config.session_id,
+                    config.upload_seq,
+                    config.seen_events.as_ref(),
                     &line,
                 )
                 .await
@@ -2844,7 +3287,7 @@ async fn replay_native_session_files_via_child(
                     Ok(false) => {}
                     Err(err) => warn!(
                         component = "in-vm-local-services",
-                        session_id,
+                        session_id = config.session_id,
                         error = %err,
                         "SC8: failed to replay native event from dropped reader"
                     ),
@@ -2854,7 +3297,7 @@ async fn replay_native_session_files_via_child(
             Err(err) => {
                 warn!(
                     component = "in-vm-local-services",
-                    session_id,
+                    session_id = config.session_id,
                     error = %err,
                     "SC8: failed to read dropped native session replay stdout"
                 );
@@ -2866,13 +3309,13 @@ async fn replay_native_session_files_via_child(
         Ok(Ok(status)) if status.success() => {}
         Ok(Ok(status)) => warn!(
             component = "in-vm-local-services",
-            session_id,
+            session_id = config.session_id,
             status = %status,
             "SC8: dropped native session replay reader exited unsuccessfully"
         ),
         Ok(Err(err)) => warn!(
             component = "in-vm-local-services",
-            session_id,
+            session_id = config.session_id,
             error = %err,
             "SC8: failed to wait for dropped native session replay reader"
         ),
@@ -2880,7 +3323,8 @@ async fn replay_native_session_files_via_child(
             let _ = child.start_kill();
             warn!(
                 component = "in-vm-local-services",
-                session_id, "SC8: timed out waiting for dropped native session replay reader"
+                session_id = config.session_id,
+                "SC8: timed out waiting for dropped native session replay reader"
             );
         }
     }
@@ -2894,15 +3338,22 @@ async fn collect_native_session_event_lines_once(
     agent: AgentSoftware,
     session_root: &Path,
     seen_events: NativeSessionSeenSet,
+    replay_cutoff: Option<std::time::SystemTime>,
+    expected_cwd: Option<&Path>,
 ) -> Result<Vec<NativeSessionEventLine>, String> {
     let mut lines = Vec::new();
-    for path in find_vm_native_session_files(session_root, agent) {
+    for path in find_vm_native_session_files(session_root, agent, expected_cwd, replay_cutoff) {
+        let replay_start_offset = native_session_replay_start_offset(&path, replay_cutoff);
         let events =
             collect_unseen_native_session_file_events(agent, &path, seen_events.clone()).await?;
-        lines.extend(events.into_iter().map(|event| NativeSessionEventLine {
-            path: path.clone(),
-            event,
-        }));
+        lines.extend(
+            native_session_filter_replay_events_after_offset(events, replay_start_offset)
+                .into_iter()
+                .map(|event| NativeSessionEventLine {
+                    path: path.clone(),
+                    event,
+                }),
+        );
     }
     Ok(lines)
 }
@@ -3631,7 +4082,12 @@ impl LocalServices for InVmLocalServices {
         &self,
         request: ExecuteAgentRequest<'_>,
     ) -> Result<AgentExitPayload, PullRpcError> {
-        let binary = resolve_agent_binary(request.agent);
+        let acp_agent_cmd = acp_agent_cmd_for_request(&request)?;
+        let binary = if acp_agent_cmd.is_some() {
+            locate_ah_binary().display().to_string()
+        } else {
+            resolve_agent_binary(request.agent)
+        };
         let vm_id = self.vm_id.clone().unwrap_or_else(|| "unknown-vm".to_string());
         let session_id = request
             .session_id
@@ -4010,24 +4466,38 @@ impl LocalServices for InVmLocalServices {
         // cannot call setuid(2), so image/package sudoers grant it a
         // narrow non-interactive path to run this exact internal helper
         // as root before the helper immediately drops to `agent`.
-        let agent_plan = build_agent_arg_plan(
-            &binary,
-            request.model,
-            request.prompt,
-            request.non_interactive,
-        );
-        let (agent_program, agent_argv) = if let Some(prompt) = agent_plan.stdin_prompt.as_deref() {
-            let prompt_dir = agent_plan.prompt_dir.ok_or_else(|| {
-                PullRpcError::internal(format!(
-                    "stdin prompt requested for '{binary}' without a prompt directory"
-                ))
-            })?;
-            let prompt_file =
-                write_agent_prompt_file(&agent_home, prompt_dir, prompt, drop_target.as_ref())
-                    .await?;
-            wrap_agent_command_with_prompt_stdin(binary.clone(), agent_plan.args, &prompt_file)
+        let (agent_program, agent_argv) = if let Some(acp_agent_cmd) = acp_agent_cmd.as_deref() {
+            (
+                binary.clone(),
+                build_acp_client_arg_plan(
+                    acp_agent_cmd,
+                    request.prompt,
+                    request.model,
+                    request.non_interactive,
+                    request.fs_snapshots,
+                    &agent_home,
+                )?,
+            )
         } else {
-            (binary.clone(), agent_plan.args)
+            let agent_plan = build_agent_arg_plan(
+                &binary,
+                request.model,
+                request.prompt,
+                request.non_interactive,
+            );
+            if let Some(prompt) = agent_plan.stdin_prompt.as_deref() {
+                let prompt_dir = agent_plan.prompt_dir.ok_or_else(|| {
+                    PullRpcError::internal(format!(
+                        "stdin prompt requested for '{binary}' without a prompt directory"
+                    ))
+                })?;
+                let prompt_file =
+                    write_agent_prompt_file(&agent_home, prompt_dir, prompt, drop_target.as_ref())
+                        .await?;
+                wrap_agent_command_with_prompt_stdin(binary.clone(), agent_plan.args, &prompt_file)
+            } else {
+                (binary.clone(), agent_plan.args)
+            }
         };
         let had_flake_workspace =
             cwd_override.as_deref().is_some_and(|cwd| cwd.join("flake.nix").is_file());
@@ -4054,6 +4524,15 @@ impl LocalServices for InVmLocalServices {
         }
         let native_session_agent = agent_software_from_launch_shape(&agent_program, &agent_argv)
             .or_else(|| agent_software_from_binary(&binary));
+        let native_session_root = native_session_agent.and_then(|agent| {
+            vm_native_session_watch_root_for_launch(
+                &agent_home,
+                agent,
+                &agent_program,
+                &agent_argv,
+                &env_vars,
+            )
+        });
         if native_session_agent.is_none() {
             debug!(
                 component = "in-vm-local-services",
@@ -4118,15 +4597,16 @@ impl LocalServices for InVmLocalServices {
             ..Default::default()
         };
         let native_session_upload = live_uploader.as_ref().and_then(|uploader| {
-            native_session_agent.and_then(|agent| {
-                spawn_native_session_event_uploader(
-                    session_id.clone(),
+            native_session_agent.zip(native_session_root).and_then(|(agent, session_root)| {
+                spawn_native_session_event_uploader(NativeSessionUploadConfig {
+                    session_id: session_id.clone(),
                     agent,
-                    agent_home.clone(),
-                    uploader.clone(),
-                    upload_seq.clone(),
-                    drop_target.clone(),
-                )
+                    session_root,
+                    expected_cwd: cwd_override.clone(),
+                    uploader: uploader.clone(),
+                    upload_seq: upload_seq.clone(),
+                    drop_target: drop_target.clone(),
+                })
             })
         });
         let live_ahr_upload = live_uploader.as_ref().map(|uploader| {
@@ -5108,6 +5588,7 @@ pub(crate) async fn spawn_session_mitm_proxy(
         response_rehydrator: None,
         shield_event_tx: None,
         pattern_event_tx: None,
+        allowlist: None,
         plaintext_dir: Some(plaintext_dir),
         task_tracker: Some(tracker.clone()),
     };
@@ -5305,6 +5786,13 @@ fn spawn_cmdtrace_server_with_trigger(
                                 error_message: None,
                             },
                         ));
+                    }
+                    // This recorder-side sink does not own an allowlist; the
+                    // allowlist ops are handled by the ACP client's allowlist
+                    // authority. Ignore them here.
+                    ah_command_trace_proto::Request::AllowlistInsert(_)
+                    | ah_command_trace_proto::Request::AllowlistMatchConsume(_) => {
+                        return None;
                     }
                 };
                 if let Some(event) = convert_request_to_session_event(&request) {
@@ -5986,6 +6474,98 @@ mod tests {
         path
     }
 
+    struct EnvVarGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set_path(key: &'static str, value: &Path) -> Self {
+            let previous = std::env::var_os(key);
+            unsafe {
+                std::env::set_var(key, value);
+            }
+            Self { key, previous }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let previous = std::env::var_os(key);
+            unsafe {
+                std::env::remove_var(key);
+            }
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if let Some(previous) = &self.previous {
+                    std::env::set_var(self.key, previous);
+                } else {
+                    std::env::remove_var(self.key);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn set_file_modified_time_for_test(path: &Path, unix_seconds: i64) {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+            .expect("test path should not contain interior nul bytes");
+        let times = [
+            libc::timeval {
+                tv_sec: unix_seconds as libc::time_t,
+                tv_usec: 0,
+            },
+            libc::timeval {
+                tv_sec: unix_seconds as libc::time_t,
+                tv_usec: 0,
+            },
+        ];
+        let result = unsafe { libc::utimes(c_path.as_ptr(), times.as_ptr()) };
+        assert_eq!(
+            result,
+            0,
+            "failed to set test mtime for {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+
+    fn codex_message_line_for_test(role: &str, content: &str) -> String {
+        serde_json::json!({
+            "timestamp": "2026-07-03T10:22:25.000Z",
+            "type": "message",
+            "payload": {
+                "role": role,
+                "content": [
+                    {
+                        "type": "text",
+                        "text": content,
+                    }
+                ],
+            },
+        })
+        .to_string()
+    }
+
+    fn codex_session_meta_line_for_test(cwd: &str, timestamp: &str) -> String {
+        serde_json::json!({
+            "timestamp": timestamp,
+            "type": "session_meta",
+            "payload": {
+                "id": "codex-test-session",
+                "timestamp": timestamp,
+                "cwd": cwd,
+                "originator": "codex-tui",
+            },
+        })
+        .to_string()
+    }
+
     #[derive(Default)]
     struct RecordingAhrSink {
         frames: StdMutex<Vec<(String, u64, usize)>>,
@@ -6075,6 +6655,108 @@ mod tests {
         );
     }
 
+    #[test]
+    fn vm_native_session_watch_root_for_ah_codex_uses_managed_codex_home() {
+        let log_path =
+            create_test_log("vm_native_session_watch_root_for_ah_codex_uses_managed_home");
+        let home = tempfile::tempdir().expect("temp home");
+        let ah_home = tempfile::tempdir().expect("temp AH_HOME");
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let args = vec![
+            "codex".to_string(),
+            "--no-record".to_string(),
+            "--no-sandbox".to_string(),
+            "--working-copy".to_string(),
+            "in-place".to_string(),
+            "fix tests".to_string(),
+        ];
+
+        let root = vm_native_session_watch_root_for_launch(
+            home.path(),
+            AgentSoftware::Codex,
+            "/work/agent-harbor/target/debug/ah",
+            &args,
+            &[],
+        )
+        .expect("Codex direct launcher should have a native session root");
+
+        assert_eq!(
+            root,
+            ah_home.path().join("agents/codex/.codex/sessions"),
+            "`ah codex` with default isolated home must watch the CODEX_HOME used by the child; log={}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn vm_native_session_watch_root_for_raw_codex_honors_codex_home() {
+        let log_path =
+            create_test_log("vm_native_session_watch_root_for_raw_codex_honors_codex_home");
+        let home = tempfile::tempdir().expect("temp home");
+        let codex_home = tempfile::tempdir().expect("temp CODEX_HOME");
+        let _ah_home = EnvVarGuard::remove("AH_HOME");
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let env_vars = vec![(
+            "CODEX_HOME".to_string(),
+            codex_home.path().display().to_string(),
+        )];
+
+        let root = vm_native_session_watch_root_for_launch(
+            home.path(),
+            AgentSoftware::Codex,
+            "codex",
+            &["exec".to_string(), "-".to_string()],
+            &env_vars,
+        )
+        .expect("raw Codex should have a native session root");
+
+        assert_eq!(
+            root,
+            codex_home.path().join("sessions"),
+            "raw Codex launches must still honor explicit CODEX_HOME; log={}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn vm_native_session_watch_root_for_ah_codex_host_mode_honors_codex_home() {
+        let log_path = create_test_log(
+            "vm_native_session_watch_root_for_ah_codex_host_mode_honors_codex_home",
+        );
+        let home = tempfile::tempdir().expect("temp home");
+        let codex_home = tempfile::tempdir().expect("temp CODEX_HOME");
+        let _ah_home = EnvVarGuard::remove("AH_HOME");
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let env_vars = vec![(
+            "CODEX_HOME".to_string(),
+            codex_home.path().display().to_string(),
+        )];
+        let args = vec![
+            "codex".to_string(),
+            "--no-record".to_string(),
+            "--home-isolation".to_string(),
+            "host".to_string(),
+            "fix tests".to_string(),
+        ];
+
+        let root = vm_native_session_watch_root_for_launch(
+            home.path(),
+            AgentSoftware::Codex,
+            "/work/agent-harbor/target/debug/ah",
+            &args,
+            &env_vars,
+        )
+        .expect("Codex host-home launch should have a native session root");
+
+        assert_eq!(
+            root,
+            codex_home.path().join("sessions"),
+            "`ah codex --home-isolation host` must not be forced into AH_HOME; log={}",
+            log_path.display()
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn native_session_events_command_wraps_reader_as_agent() {
@@ -6089,6 +6771,8 @@ mod tests {
                 user: "agent".to_string(),
                 home: home.clone(),
             }),
+            Some(1_700_000_123_456),
+            Some(Path::new("/home/agent/agent-harbor")),
         );
 
         assert_eq!(program, locate_sudo_binary().display().to_string());
@@ -6129,6 +6813,10 @@ mod tests {
                 "--session-root".to_string(),
                 "/home/agent/.claude/projects".to_string(),
                 "--follow".to_string(),
+                "--replay-cutoff-ms".to_string(),
+                "1700000123456".to_string(),
+                "--expected-cwd".to_string(),
+                "/home/agent/agent-harbor".to_string(),
             ],
             "native session helper command should parse as the agent user"
         );
@@ -6456,6 +7144,221 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn native_session_replay_skips_stale_codex_rollouts_before_upload_cutoff() {
+        use ah_agents::session_watchers::SessionEntryType;
+
+        let log_path = create_test_log(
+            "native_session_replay_skips_stale_codex_rollouts_before_upload_cutoff",
+        );
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let sessions_root = workspace.path().join(".codex").join("sessions");
+        let day_dir = sessions_root.join("2026").join("07").join("03");
+        std::fs::create_dir_all(&day_dir).unwrap_or_else(|err| {
+            panic!(
+                "failed to create Codex session dir {}; log={}: {err}",
+                day_dir.display(),
+                log_path.display()
+            )
+        });
+
+        let stale_path = day_dir.join("rollout-2026-07-03T09-00-00-stale.jsonl");
+        let fresh_path = day_dir.join("rollout-2026-07-03T10-22-25-fresh.jsonl");
+        let expected_cwd = workspace.path().join("agent-harbor");
+        std::fs::create_dir_all(&expected_cwd).unwrap_or_else(|err| {
+            panic!(
+                "failed to create expected workspace {}; log={}: {err}",
+                expected_cwd.display(),
+                log_path.display()
+            )
+        });
+        std::fs::write(
+            &stale_path,
+            format!(
+                "{}\n{}\n",
+                codex_session_meta_line_for_test(
+                    &expected_cwd.display().to_string(),
+                    "2026-07-03T10:00:00.000Z"
+                ),
+                codex_message_line_for_test("assistant", "Completed iteration 1.12 stale")
+            ),
+        )
+        .unwrap_or_else(|err| {
+            panic!(
+                "failed to write stale Codex rollout {}; log={}: {err}",
+                stale_path.display(),
+                log_path.display()
+            )
+        });
+        std::fs::write(
+            &fresh_path,
+            format!(
+                "{}\n{}\n",
+                codex_session_meta_line_for_test(
+                    &expected_cwd.display().to_string(),
+                    "2026-07-03T10:22:24.000Z"
+                ),
+                codex_message_line_for_test("assistant", "Curated-Backlog Iteration 1.14 fresh")
+            ),
+        )
+        .unwrap_or_else(|err| {
+            panic!(
+                "failed to write fresh Codex rollout {}; log={}: {err}",
+                fresh_path.display(),
+                log_path.display()
+            )
+        });
+
+        let replay_cutoff =
+            native_session_timestamp_from_rfc3339("2026-07-03T10:10:00.000Z").unwrap();
+        let after_cutoff_secs = native_session_timestamp_from_rfc3339("2026-07-03T10:30:00.000Z")
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        set_file_modified_time_for_test(&stale_path, after_cutoff_secs);
+        set_file_modified_time_for_test(&fresh_path, after_cutoff_secs);
+
+        let seen_events: NativeSessionSeenSet = Arc::new(AsyncMutex::new(HashSet::new()));
+        let lines = collect_native_session_event_lines_once(
+            AgentSoftware::Codex,
+            &sessions_root,
+            seen_events,
+            Some(replay_cutoff),
+            Some(&expected_cwd),
+        )
+        .await
+        .unwrap_or_else(|err| {
+            panic!("native replay should parse Codex rollout files; log={log_path:?}: {err}")
+        });
+
+        let messages: Vec<_> = lines
+            .iter()
+            .filter_map(|line| match &line.event.entry_type {
+                SessionEntryType::AgentMessage { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            messages,
+            vec!["Curated-Backlog Iteration 1.14 fresh"],
+            "native replay must not inject stale Codex rollout content into a new session; log={}",
+            log_path.display()
+        );
+        assert!(
+            lines.iter().all(|line| line.path == fresh_path),
+            "all replayed events should come from the fresh rollout; log={}",
+            log_path.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn native_session_replay_filters_codex_rollouts_by_expected_cwd() {
+        use ah_agents::session_watchers::SessionEntryType;
+
+        let log_path =
+            create_test_log("native_session_replay_filters_codex_rollouts_by_expected_cwd");
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let sessions_root = workspace.path().join(".codex").join("sessions");
+        let day_dir = sessions_root.join("2026").join("07").join("03");
+        std::fs::create_dir_all(&day_dir).unwrap_or_else(|err| {
+            panic!(
+                "failed to create Codex session dir {}; log={}: {err}",
+                day_dir.display(),
+                log_path.display()
+            )
+        });
+
+        let expected_workspace = workspace.path().join("agent-harbor");
+        let other_workspace = workspace.path().join("other-agent-harbor");
+        std::fs::create_dir_all(&expected_workspace).unwrap_or_else(|err| {
+            panic!(
+                "failed to create expected workspace {}; log={}: {err}",
+                expected_workspace.display(),
+                log_path.display()
+            )
+        });
+        std::fs::create_dir_all(&other_workspace).unwrap_or_else(|err| {
+            panic!(
+                "failed to create other workspace {}; log={}: {err}",
+                other_workspace.display(),
+                log_path.display()
+            )
+        });
+
+        let expected_path = day_dir.join("rollout-2026-07-03T10-00-00-expected.jsonl");
+        let other_path = day_dir.join("rollout-2026-07-03T10-00-01-other.jsonl");
+        std::fs::write(
+            &expected_path,
+            format!(
+                "{}\n{}\n",
+                codex_session_meta_line_for_test(
+                    &expected_workspace.display().to_string(),
+                    "2026-07-03T10:22:24.000Z"
+                ),
+                codex_message_line_for_test("assistant", "Curated-Backlog Iteration 1.16 expected"),
+            ),
+        )
+        .unwrap_or_else(|err| {
+            panic!(
+                "failed to write expected Codex rollout {}; log={}: {err}",
+                expected_path.display(),
+                log_path.display()
+            )
+        });
+        std::fs::write(
+            &other_path,
+            format!(
+                "{}\n{}\n",
+                codex_session_meta_line_for_test(
+                    &other_workspace.display().to_string(),
+                    "2026-07-03T10:22:25.000Z"
+                ),
+                codex_message_line_for_test("assistant", "Curated-Backlog Iteration 1.15 stale"),
+            ),
+        )
+        .unwrap_or_else(|err| {
+            panic!(
+                "failed to write other Codex rollout {}; log={}: {err}",
+                other_path.display(),
+                log_path.display()
+            )
+        });
+
+        let seen_events: NativeSessionSeenSet = Arc::new(AsyncMutex::new(HashSet::new()));
+        let lines = collect_native_session_event_lines_once(
+            AgentSoftware::Codex,
+            &sessions_root,
+            seen_events,
+            None,
+            Some(&expected_workspace),
+        )
+        .await
+        .unwrap_or_else(|err| {
+            panic!("native replay should parse Codex rollout files; log={log_path:?}: {err}")
+        });
+
+        let messages: Vec<_> = lines
+            .iter()
+            .filter_map(|line| match &line.event.entry_type {
+                SessionEntryType::AgentMessage { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            messages,
+            vec!["Curated-Backlog Iteration 1.16 expected"],
+            "native replay must not attach a new session to another workspace's Codex rollout; log={}",
+            log_path.display()
+        );
+        assert!(
+            lines.iter().all(|line| line.path == expected_path),
+            "all replayed events should come from the cwd-matched rollout; log={}",
+            log_path.display()
+        );
+    }
+
     #[tokio::test]
     async fn native_session_event_snapshot_lines_include_path_and_event() {
         use ah_agents::session_watchers::SessionEntryType;
@@ -6505,6 +7408,8 @@ mod tests {
             AgentSoftware::Claude,
             &workspace.path().join(".claude").join("projects"),
             seen_events,
+            None,
+            None,
         )
         .await
         .unwrap_or_else(|err| {
@@ -6717,6 +7622,83 @@ mod tests {
         );
         assert_eq!(plan.stdin_prompt.as_deref(), Some("hello"));
         assert_eq!(plan.prompt_dir, Some(".gemini/agent-harbor-prompts"));
+    }
+
+    #[test]
+    fn build_acp_client_arg_plan_runs_acp_command_through_bridge() {
+        let log_path = create_test_log("build-acp-client-arg-plan");
+        let session_home = PathBuf::from("/home/agent");
+
+        let args = build_acp_client_arg_plan(
+            "mock-agent --scenario '/workspace/fixtures/security review.yaml'",
+            Some("review the diff"),
+            Some("mock-acp"),
+            true,
+            Some("agentfs"),
+            &session_home,
+        )
+        .unwrap_or_else(|err| {
+            panic!(
+                "ACP bridge argv should build; err={err:?}; diagnostic log: {}",
+                log_path.display()
+            )
+        });
+
+        assert_eq!(
+            args,
+            vec![
+                "tui",
+                "acp-client",
+                "--acp-agent-cmd",
+                "mock-agent --scenario '/workspace/fixtures/security review.yaml'",
+                "--session-home",
+                "/home/agent",
+                "--prompt",
+                "review the diff",
+                "--model",
+                "mock-acp",
+                "--non-interactive",
+                "--output-format",
+                "basic-text",
+                "--fs-snapshots",
+                "agentfs",
+            ],
+            "in-VM ACP sessions must invoke the ACP client bridge, not the ACP server directly; diagnostic log: {}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn acp_agent_cmd_is_rejected_for_non_acp_agent_requests() {
+        let log_path = create_test_log("acp-agent-cmd-non-acp-rejected");
+        let request = ExecuteAgentRequest {
+            session_id: Some("session-acp-guard"),
+            agent: "claude",
+            prompt: None,
+            cwd: None,
+            model: None,
+            acp_agent_cmd: Some("mock-agent --scenario /tmp/test.yaml"),
+            non_interactive: true,
+            fs_snapshots: None,
+            credential_files: &[],
+            credential_env: &[],
+            output_files: &[],
+        };
+
+        let err = acp_agent_cmd_for_request(&request)
+            .expect_err("non-ACP launches must reject acp_agent_cmd");
+        assert_eq!(
+            err.code,
+            "bad_request",
+            "diagnostic log: {}",
+            log_path.display()
+        );
+        assert!(
+            err.message.contains("only valid for agent='acp'"),
+            "unexpected error message: {}; diagnostic log: {}",
+            err.message,
+            log_path.display()
+        );
     }
 
     #[test]
@@ -7233,6 +8215,7 @@ mod tests {
             prompt: Some(&script_arg),
             cwd: None,
             model: None,
+            acp_agent_cmd: None,
             non_interactive: true,
             fs_snapshots: None,
             credential_files: &[],

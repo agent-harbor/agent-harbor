@@ -63,6 +63,27 @@ struct IsolatedOpenCode {
     model_name: String,
 }
 
+fn opencode_stderr_line_signals_readiness(line: &str) -> bool {
+    line.contains("service=acp-command setup connection")
+        || line.contains("service=server")
+        || line.contains("Database migration complete")
+        || line.contains("message=\"setup connection\"")
+        || line.contains("message=setup connection")
+}
+
+#[test]
+fn opencode_readiness_accepts_current_and_legacy_log_lines() {
+    assert!(opencode_stderr_line_signals_readiness(
+        "timestamp=2026-07-03T02:43:59.959Z level=INFO run=d212167e message=\"setup connection\""
+    ));
+    assert!(opencode_stderr_line_signals_readiness(
+        "timestamp=2026-07-02T13:20:07.818Z level=INFO service=acp-command setup connection"
+    ));
+    assert!(!opencode_stderr_line_signals_readiness(
+        "timestamp=2026-07-03T02:43:59.959Z level=INFO message=loading path=/tmp/opencode.jsonc"
+    ));
+}
+
 impl IsolatedOpenCode {
     async fn create(
         root: &Path,
@@ -121,16 +142,21 @@ impl IsolatedOpenCode {
         let mut reader = BufReader::new(stderr).lines();
 
         let wait_for_ready = async {
+            let mut stderr_tail = Vec::new();
             while let Some(line) = reader.next_line().await? {
-                if line.contains("service=acp-command setup connection")
-                    || line.contains("message=\"setup connection\"")
-                    || line.contains("service=server")
-                    || line.contains("Database migration complete")
-                {
+                if stderr_tail.len() == 8 {
+                    stderr_tail.remove(0);
+                }
+                stderr_tail.push(line.clone());
+
+                if opencode_stderr_line_signals_readiness(&line) {
                     return Ok::<(), anyhow::Error>(());
                 }
             }
-            anyhow::bail!("opencode-local acp exited before signaling readiness");
+            anyhow::bail!(
+                "opencode-local acp exited before signaling readiness; stderr tail: {}",
+                stderr_tail.join("\n")
+            );
         };
 
         // opencode-local reaches `service=acp-command setup connection` within

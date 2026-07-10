@@ -88,8 +88,8 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 
 use crate::{
-    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmOrchestrator,
-    VmState,
+    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmImageSize, VmInfo,
+    VmOrchestrator, VmState,
 };
 
 // ---------------------------------------------------------------------------
@@ -1745,6 +1745,15 @@ impl VmOrchestrator for QemuKvmOrchestrator {
         let metadata = fs::metadata(&image_path).map_err(VmError::Io)?;
         let timestamp = metadata.created().or_else(|_| metadata.modified()).map_err(VmError::Io)?;
         Ok(chrono::DateTime::<chrono::Utc>::from(timestamp))
+    }
+
+    fn image_size(&self, image: &str) -> Result<VmImageSize, VmError> {
+        let image_path = self.resolve_image_path(image)?;
+        let metadata = fs::metadata(&image_path).map_err(VmError::Io)?;
+        Ok(VmImageSize {
+            actual_bytes: Some(metadata.len()),
+            logical_bytes: None,
+        })
     }
 
     /// Take a named snapshot of the VM's disk using QEMU's internal

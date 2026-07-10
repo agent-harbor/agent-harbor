@@ -238,6 +238,9 @@ async fn spawn_m2_server_with_recordings_dir(
         starting_point_ownership: Arc::new(
             ah_rest_server::state::StartingPointOwnershipRegistry::new(),
         ),
+        branch_maintenance_service: None,
+        branch_maintenance_tracked_refs: Arc::new(Vec::new()),
+        branch_maintenance_shutdown_tx: Arc::new(std::sync::Mutex::new(None)),
         host_registry: Arc::new(DynamicHostRegistry::with_standard_hosts()),
         enrollment_service: None,
         sandbox_host_capacity: Arc::new(
@@ -538,6 +541,68 @@ async fn wait_for_log_count(client: &RestClient, session_id: &str, min_count: us
     }
 }
 
+async fn collect_task_sse_payloads_until(
+    base_url: &str,
+    task_id: &str,
+    mut predicate: impl FnMut(&[serde_json::Value]) -> bool,
+) -> anyhow::Result<Vec<serde_json::Value>> {
+    let response = reqwest::Client::new()
+        .get(format!("{base_url}/api/v1/tasks/{task_id}/events"))
+        .header(reqwest::header::ACCEPT, "text/event-stream")
+        .send()
+        .await?;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    assert!(
+        content_type.contains("text/event-stream"),
+        "task events should be an SSE stream, got content-type {content_type:?}"
+    );
+
+    let mut stream = response.bytes_stream();
+    let mut buffer = Vec::new();
+    let mut payloads = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+
+    while tokio::time::Instant::now() < deadline && !predicate(&payloads) {
+        let chunk = match tokio::time::timeout(Duration::from_millis(250), stream.next()).await {
+            Ok(Some(Ok(chunk))) => chunk,
+            Ok(Some(Err(err))) => return Err(err.into()),
+            Ok(None) => break,
+            Err(_) => continue,
+        };
+        buffer.extend_from_slice(&chunk);
+        while let Some(pos) = buffer.windows(2).position(|window| window == b"\n\n") {
+            let frame: Vec<u8> = buffer.drain(..pos + 2).collect();
+            if let Some(payload) = parse_sse_json_payload(&frame) {
+                payloads.push(payload);
+                if predicate(&payloads) {
+                    return Ok(payloads);
+                }
+            }
+        }
+    }
+
+    Ok(payloads)
+}
+
+fn parse_sse_json_payload(frame: &[u8]) -> Option<serde_json::Value> {
+    let text = String::from_utf8_lossy(frame);
+    let mut data = String::new();
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("data:") {
+            if !data.is_empty() {
+                data.push('\n');
+            }
+            data.push_str(value.trim_start());
+        }
+    }
+    serde_json::from_str(&data).ok()
+}
+
 fn response_ids(response: &TaskControlResponse) -> HashSet<String> {
     response.affected_sessions.iter().map(|session| session.id.clone()).collect()
 }
@@ -665,6 +730,86 @@ async fn get_task_sessions_treats_ahr_only_session_id_as_standalone_route() -> a
     assert_eq!(task_sessions.task_id, session_id);
     assert!(task_sessions.sessions.is_empty());
     assert_eq!(task_sessions.total, 0);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_events_stream_replays_events_from_all_task_sessions() -> anyhow::Result<()> {
+    let mut log = TestLog::new("task-events-stream");
+    let server = spawn_m2_server().await?;
+    let (task_id, ids) = create_task_with_sessions(
+        &server.db,
+        &server.store,
+        &[SessionStatus::Running, SessionStatus::Running],
+    )
+    .await?;
+    log.record(format!("task_id={task_id} sessions={ids:?}"));
+
+    server
+        .store
+        .add_session_event(
+            &ids[0],
+            SessionEvent::log(
+                SessionLogLevel::Info,
+                "task-event-alpha".to_string(),
+                None,
+                1_700_000_001_000,
+            ),
+        )
+        .await?;
+    server
+        .store
+        .add_session_event(
+            &ids[1],
+            SessionEvent::log(
+                SessionLogLevel::Info,
+                "task-event-beta".to_string(),
+                None,
+                1_700_000_001_010,
+            ),
+        )
+        .await?;
+
+    let payloads = collect_task_sse_payloads_until(&server.base_url, &task_id, |payloads| {
+        payloads.iter().any(|payload| {
+            payload.get("message").and_then(|value| value.as_str()) == Some("task-event-alpha")
+        }) && payloads.iter().any(|payload| {
+            payload.get("message").and_then(|value| value.as_str()) == Some("task-event-beta")
+        })
+    })
+    .await?;
+    log.record(format!("payloads={payloads:?}"));
+
+    let alpha = payloads
+        .iter()
+        .find(|payload| {
+            payload.get("message").and_then(|value| value.as_str()) == Some("task-event-alpha")
+        })
+        .expect("task stream should include first session event");
+    assert_eq!(
+        alpha.get("task_id").and_then(|value| value.as_str()),
+        Some(task_id.as_str())
+    );
+    assert_eq!(
+        alpha.get("session_id").and_then(|value| value.as_str()),
+        Some(ids[0].as_str())
+    );
+
+    let beta = payloads
+        .iter()
+        .find(|payload| {
+            payload.get("message").and_then(|value| value.as_str()) == Some("task-event-beta")
+        })
+        .expect("task stream should include second session event");
+    assert_eq!(
+        beta.get("task_id").and_then(|value| value.as_str()),
+        Some(task_id.as_str())
+    );
+    assert_eq!(
+        beta.get("session_id").and_then(|value| value.as_str()),
+        Some(ids[1].as_str())
+    );
 
     Ok(())
 }

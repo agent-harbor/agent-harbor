@@ -359,11 +359,21 @@ pub(crate) struct User {
     pub(crate) groups: Vec<u32>,
 }
 
-/// Path category for access control and policy enforcement
+/// Path category for access control and policy enforcement.
+///
+/// Public so downstream adapters (WinFsp host, FUSE host) can query
+/// the classifier via [`FsCore::classify_path_for_branch`] and gate
+/// per-entry-point read/write access on the returned category.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PathCategory {
+pub enum PathCategory {
     /// Inside the workspace - full overlay semantics
     Workspace,
+    /// Overlay-backed cache (spec §5.2 row 2) — reads pass through to the
+    /// host (surfacing pre-existing cache contents), writes copy-up into
+    /// the session upper layer and are discarded at branch teardown.  The
+    /// host copy is never mutated.  Distinct from [`WritableCarveout`],
+    /// which mutates the host directly and persists past teardown.
+    OverlayBackedCache,
     /// Outside workspace but in writable carve-outs - passthrough writes
     WritableCarveout,
     /// Outside workspace and read-only - passthrough reads, deny writes
@@ -1142,29 +1152,21 @@ impl FsCore {
     /// Best-effort backstore reconciliation for paths that exist on disk
     /// in the upper layer but are NOT registered in the VFS metadata tree.
     ///
-    /// **Why this is needed (interpose-mode only).** On Windows, when the
-    /// daemon returns a real NTFS HANDLE to a backstore file (from
-    /// `windows_fd_open`), the caller can subsequently issue NT calls
-    /// that target the BACKSTORE file directly — bypassing the shim's
-    /// path-based hooks.  In particular, `NtCreateFile` with a non-NULL
-    /// `RootDirectory` (a directory HANDLE) is intentionally passed
-    /// through to ntdll by the shim because there's no general way to
-    /// resolve a HANDLE → path mapping for arbitrary base handles
-    /// without a kernel-side helper.  MSYS2/Cygwin's `open()` on a
-    /// relative path uses exactly this form: it caches a HANDLE to the
-    /// CWD (which, in interpose mode, points at the backstore CWD
-    /// because the original `open(".", O_RDONLY)` came through our
-    /// hooks) and then issues `NtCreateFile(RootDirectory=cwd_handle,
-    /// ObjectName=".gitignore")` to create the file.  The write lands
-    /// in the backstore on disk, but the daemon's VFS metadata tree
-    /// remains empty for that path.
+    /// **Why this is needed (interpose-mode only).** Some operations can
+    /// target the HostFs backstore directly after the daemon returns a native
+    /// file descriptor/HANDLE. On Unix this happens when a build script
+    /// intentionally disables the shim for a toolchain step that writes into
+    /// the backstore bind mount. On Windows, `NtCreateFile` with a non-NULL
+    /// `RootDirectory` can similarly create a file relative to a cached
+    /// backstore directory HANDLE. In both cases the write lands in the
+    /// backstore on disk, but the daemon's VFS metadata tree remains empty
+    /// for that path.
     ///
-    /// **Symptom.** A subsequent `lstat(".gitignore")` reaches the
-    /// daemon via the shim's `GetFileAttributesExW` hook → daemon
-    /// `Request::Stat` → `FsCore::stat()` → `resolve_path()` returns
-    /// `NotFound`.  Without this reconciliation step the stat returns
-    /// ENOENT and `git checkout` aborts with "unable to stat just-
-    /// written file .gitignore: No such file or directory".
+    /// **Symptom.** A subsequent `lstat(".gitignore")` or
+    /// `stat("bin/nim")` reaches the daemon via the shim, then
+    /// `FsCore::stat()`/`FsCore::lstat()` sees `resolve_path()` return
+    /// `NotFound`. Without this reconciliation step the stat returns ENOENT
+    /// even though the upper file exists on disk.
     ///
     /// **The fix.** When `resolve_path()` returns `NotFound` for a
     /// workspace path in interpose mode, and the lower layer also
@@ -1184,32 +1186,28 @@ impl FsCore {
         pid: &PID,
         path: &Path,
     ) -> Option<crate::types::Attributes> {
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = (pid, path);
-            None
+        // Only meaningful in interpose mode with a backstore configured.
+        if !self.config.interpose.enabled {
+            return None;
+        }
+        if self.is_whiteout(pid, path) {
+            return None;
         }
 
+        // Compute the backstore disk path.  effective_vfs_path strips
+        // the lower_root prefix and yields a workspace-relative VFS path
+        // (e.g. "/.gitignore"); join it with the backstore root.
+        let vfs_path = self.effective_vfs_path(path).ok()?;
+        let upper_path = self.backstore_path_for_workspace_path(path)?;
+
+        // Probe the backstore on disk.  symlink_metadata is the lstat
+        // equivalent — does NOT follow symlinks.
+        let meta = std::fs::symlink_metadata(&upper_path).ok()?;
+
+        let attrs = Self::attributes_from_host_metadata(&meta);
+
         #[cfg(target_os = "windows")]
-        {
-            // Only meaningful in interpose mode with a backstore configured.
-            if !self.config.interpose.enabled {
-                return None;
-            }
-            if self.is_whiteout(pid, path) {
-                return None;
-            }
-
-            // Compute the backstore disk path.  effective_vfs_path strips
-            // the lower_root prefix and yields a workspace-relative VFS path
-            // (e.g. "/.gitignore"); join it with the backstore root.
-            let vfs_path = self.effective_vfs_path(path).ok()?;
-            let upper_path = self.backstore_path_for_workspace_path(path)?;
-
-            // Probe the backstore on disk.  symlink_metadata is the lstat
-            // equivalent — does NOT follow symlinks.
-            let meta = std::fs::symlink_metadata(&upper_path).ok()?;
-
+        let attrs = {
             // Build Attributes from the disk metadata.  We synthesize uid/gid
             // from the calling process's effective user so the resulting VFS
             // node passes `enforce_posix_permissions` checks owned by the same
@@ -1237,7 +1235,7 @@ impl FsCore {
             // for any Windows file, so reconciled entries behave
             // identically to lower-layer entries from the caller's POV.
             let mode_bits: u32 = 0o777;
-            let attrs = Attributes {
+            Attributes {
                 len: if is_dir { 0 } else { meta.len() },
                 times: FileTimes {
                     atime: modified_secs,
@@ -1272,36 +1270,29 @@ impl FsCore {
                     exec: is_dir,
                 },
                 mode_bits,
-            };
-
-            // Register the entry in VFS metadata so subsequent lookups
-            // resolve without re-probing the disk.  Best-effort: a failure
-            // here (e.g. parent directory still missing in VFS for an
-            // already-deleted ancestor) just means we'll re-probe next
-            // time; the caller still gets the correct attrs.
-            //
-            // **Restricted to regular files.**  Registering directories or
-            // symlinks via this path is risky: a directory created by an
-            // unhooked NtCreateFile is typically followed by hooked file
-            // creations inside it, which take the
-            // `fd_open_windows_resolve` → `register_fd_copyup_node` path
-            // and would observe a "directory child node already exists
-            // with file kind" mismatch.  More importantly, registering a
-            // directory via this synthesized-attrs path bypasses the
-            // parent linkage that the dir-creation hooks set up, and
-            // injecting a synthesized dir node into the VFS tree can
-            // confuse subsequent `chmod`/`stat` flows that read the
-            // node-bound permission bits.  When the missing entry is a
-            // directory we still return synthesized attrs so the caller's
-            // stat succeeds, but we leave the VFS tree untouched and let
-            // a future hooked open re-establish the registration via the
-            // canonical path.
-            if !attrs.is_dir && !attrs.is_symlink {
-                let _ = self.register_fd_copyup_node(pid, path, vfs_path.as_path(), &attrs);
             }
+        };
 
-            Some(attrs)
+        // Register the entry in VFS metadata so subsequent lookups resolve
+        // without re-probing the disk. Best-effort: a failure here (e.g.
+        // parent directory still missing in VFS for an already-deleted
+        // ancestor) just means we'll re-probe next time; the caller still
+        // gets the correct attrs.
+        //
+        // **Restricted to regular files.** Registering directories or
+        // symlinks via this path is risky: a directory created through an
+        // unhooked path is typically followed by hooked file creations inside
+        // it, which take the canonical registration path and would observe a
+        // directory child node already exists with an unexpected kind. When
+        // the missing entry is a directory we still return synthesized attrs
+        // so the caller's stat succeeds, but leave the VFS tree untouched and
+        // let a future hooked open re-establish registration via the canonical
+        // path.
+        if !attrs.is_dir && !attrs.is_symlink {
+            let _ = self.register_fd_copyup_node(pid, path, vfs_path.as_path(), &attrs);
         }
+
+        Some(attrs)
     }
 
     /// Materialise a lower-layer entry into the upper (VFS) layer.
@@ -2080,11 +2071,20 @@ impl FsCore {
     /// classes operative across concurrent sandbox sessions served by a
     /// single shared WinFsp host.
     ///
-    /// Categories:
-    /// - Workspace: Inside any of the configured workspace_roots (full overlay semantics)
-    /// - WritableCarveout: Outside workspace but in writable carve-outs list
-    /// - Blacklisted: In the blacklist (all access denied)
-    /// - ReadOnlyPassthrough: Outside workspace, not blacklisted (read-only access)
+    /// Priority order (first match wins):
+    /// 1. `Blacklisted` — path is in (or under) any `blacklisted_paths` entry,
+    ///    including symlink targets that resolve into the blacklist in
+    ///    interpose mode.
+    /// 2. `Workspace` — path is in (or under) any `workspace_roots` entry
+    ///    (or a relative path in interpose mode; or the legacy `lower_root`
+    ///    when `workspace_roots` is empty).
+    /// 3. `OverlayBackedCache` — path is in (or under) any `overlay_paths`
+    ///    entry (spec §5.2 row 2: reads passthrough to host, writes copy-up
+    ///    into session upper).
+    /// 4. `WritableCarveout` — path is in (or under) any `writable_carveouts`
+    ///    entry (writes go directly to host and persist past teardown).
+    /// 5. `ReadOnlyPassthrough` — default for any other path (reads
+    ///    passthrough to host, writes denied).
     fn classify_path(&self, branch_id: BranchId, path: &Path) -> PathCategory {
         let path = Self::lexically_normalize_path(path);
         let host_policy = &self.config.overlay.path_policy;
@@ -2159,6 +2159,18 @@ impl FsCore {
                 if path == lower_root || path.starts_with(&lower_root) {
                     return PathCategory::Workspace;
                 }
+            }
+        }
+
+        // Check overlay-backed cache paths (spec §5.2 row 2).  Priority is
+        // below blacklist + workspace and above writable_carveouts: an
+        // `--overlay` path that also happens to be listed as a workspace
+        // root stays a workspace (full CoW semantics), while an overlay
+        // entry beats a `--mount-rw` carveout at the same prefix.
+        for overlay in &policy.overlay_paths {
+            let overlay = Self::lexically_normalize_path(overlay);
+            if path == overlay || path.starts_with(&overlay) {
+                return PathCategory::OverlayBackedCache;
             }
         }
 
@@ -2245,6 +2257,12 @@ impl FsCore {
         #[cfg(not(unix))]
         let (uid, gid) = (0, 0);
 
+        let mode_from_bits = |read: u32, write: u32, exec: u32| FileMode {
+            read: (mode_bits & read) != 0,
+            write: (mode_bits & write) != 0,
+            exec: (mode_bits & exec) != 0,
+        };
+
         Attributes {
             len: metadata.len(),
             times: FileTimes {
@@ -2263,21 +2281,9 @@ impl FsCore {
             is_symlink: file_type.is_symlink(),
             special_kind: None,
             nlink: 1,
-            mode_user: FileMode {
-                read: true,
-                write: file_type.is_dir() || !metadata.permissions().readonly(),
-                exec: true,
-            },
-            mode_group: FileMode {
-                read: true,
-                write: file_type.is_dir() || !metadata.permissions().readonly(),
-                exec: true,
-            },
-            mode_other: FileMode {
-                read: true,
-                write: false,
-                exec: file_type.is_dir(),
-            },
+            mode_user: mode_from_bits(0o400, 0o200, 0o100),
+            mode_group: mode_from_bits(0o040, 0o020, 0o010),
+            mode_other: mode_from_bits(0o004, 0o002, 0o001),
             mode_bits,
         }
     }
@@ -4108,6 +4114,51 @@ impl FsCore {
         branch_id: BranchId,
     ) -> Option<crate::config::PathPolicyConfig> {
         self.branches.lock().ok()?.get(&branch_id)?.path_policy.clone()
+    }
+
+    /// Public accessor for the immutable host-level [`FsConfig`] used at
+    /// construction time. Adapters (WinFsp host, FUSE host) need this to
+    /// short-circuit the path-class enforcement helpers when no sandbox
+    /// policy is configured — a zero-config mount that a bench harness or
+    /// shared test suite drives directly must fall through to the default
+    /// pass-through behavior rather than gate every write on the
+    /// classifier's `ReadOnlyPassthrough` default-outside category.
+    pub fn config(&self) -> &crate::config::FsConfig {
+        &self.config
+    }
+
+    /// Returns `true` when any branch registered on this `FsCore` has a
+    /// per-branch `PathPolicyConfig` installed. Used by adapters to
+    /// decide whether path-class enforcement is meaningful — a mount
+    /// serving branches that all inherit the host's (empty) default
+    /// policy is a zero-config mount and enforcement must no-op.
+    pub fn any_branch_has_policy(&self) -> bool {
+        let Ok(branches) = self.branches.lock() else {
+            return false;
+        };
+        branches.values().any(|b| b.path_policy.is_some())
+    }
+
+    /// Public wrapper around [`FsCore::classify_path`] for downstream
+    /// adapters (WinFsp host, FUSE host).  Consults the per-branch
+    /// `PathPolicyConfig` and returns the spec §5.2 category of `path`
+    /// so callers can gate read/write access at every entry point.
+    ///
+    /// This is the sole authoritative classifier — callers MUST NOT
+    /// reinvent the priority order (see `classify_path` for the ordered
+    /// list).  Blacklisted read-time enforcement (M3) and outside-workspace
+    /// write-time enforcement (M4) both flow through this method.
+    pub fn classify_path_for_branch(&self, branch_id: BranchId, path: &Path) -> PathCategory {
+        self.classify_path(branch_id, path)
+    }
+
+    /// Public wrapper for callers that operate on a `PID` rather than a
+    /// resolved `BranchId` — resolves the branch via
+    /// [`FsCore::branch_for_process`] first, then delegates to
+    /// [`FsCore::classify_path_for_branch`].
+    pub fn classify_path_for_pid(&self, pid: &PID, path: &Path) -> PathCategory {
+        let branch_id = self.branch_for_process(pid);
+        self.classify_path(branch_id, path)
     }
 
     /// Create a branch with a fresh empty upper-VFS root.
@@ -6417,11 +6468,6 @@ impl FsCore {
                                 };
                             }
 
-                            // File exists in lower layer, check size limits
-                            if attrs.len > self.config.interpose.max_copy_bytes {
-                                return Err("File too large for forwarding".to_string());
-                            }
-
                             // Check if backstore supports native reflink
                             let backstore_supports_reflink =
                                 if let Some(backstore) = &self.backstore {
@@ -6429,6 +6475,40 @@ impl FsCore {
                                 } else {
                                     false
                                 };
+
+                            // Large read-only lower files do not need copy-up. Open them
+                            // directly and pass the descriptor to the shim so tools like Git
+                            // can read pack files without inlining or duplicating them.
+                            if attrs.len > self.config.interpose.max_copy_bytes
+                                && !write
+                                && !truncate
+                                && !append
+                            {
+                                let lower_root = self
+                                    .config
+                                    .overlay
+                                    .lower_root
+                                    .as_ref()
+                                    .ok_or("No lower root configured")?;
+                                let lower_path =
+                                    lower_root.join(vfs_path.strip_prefix("/").unwrap_or(vfs_path));
+
+                                let mut open_options = std::fs::OpenOptions::new();
+                                open_options.read(read);
+
+                                return match open_options.open(&lower_path) {
+                                    Ok(file) => {
+                                        use std::os::unix::io::IntoRawFd;
+                                        Ok(file.into_raw_fd() as i64)
+                                    }
+                                    Err(e) => Err(format!("Failed to open lower file: {}", e)),
+                                };
+                            }
+
+                            // File exists in lower layer, check copy-up size limits.
+                            if attrs.len > self.config.interpose.max_copy_bytes {
+                                return Err("File too large for forwarding".to_string());
+                            }
 
                             // Check policy requirements
                             if self.config.interpose.require_reflink && !backstore_supports_reflink
@@ -6475,11 +6555,14 @@ impl FsCore {
                                 };
 
                                 match copy_result {
-                                    Ok(()) => {
+                                    Ok(()) | Err(FsError::AlreadyExists) => {
                                         // Register the copied-up file in the VFS node tree so
                                         // subsequent resolve_path() calls find it in the upper
                                         // layer rather than re-copying from lower (which would
                                         // overwrite any writes made through the returned fd).
+                                        // `AlreadyExists` is also success here: concurrent readers
+                                        // can race to copy up the same lower file, and the loser
+                                        // should open the upper file the winner materialized.
                                         if let Err(e) = self.register_fd_copyup_node(
                                             &pid_struct,
                                             path,
@@ -7103,6 +7186,91 @@ impl FsCore {
                             Err(e) => Err(format!("Failed to open carve-out file: {}", e)),
                         }
                     }
+                    PathCategory::OverlayBackedCache => {
+                        // Spec §5.2 row 2: reads come from the host cache
+                        // (upper checked first, then host), writes copy-up
+                        // into the session upper (backstore) so the host
+                        // cache is never mutated.  We don't have a full
+                        // per-branch backstore-path resolver for arbitrary
+                        // outside-workspace paths in the Unix interpose
+                        // flow yet (the WinFsp adapter is the primary
+                        // consumer of overlay-backed caches — see M3/M4
+                        // of the Windows-Sandbox-Path-Class-Enforcement
+                        // campaign).  Route through the backstore-rooted
+                        // upper if one is configured; otherwise fall
+                        // through to a host-read for non-write intents so
+                        // pre-existing cache files remain visible.
+                        if let Some(backstore) = &self.backstore {
+                            let upper_path = if backstore.root_path().as_os_str().is_empty() {
+                                path.to_path_buf()
+                            } else {
+                                let rel = path
+                                    .strip_prefix(std::path::MAIN_SEPARATOR_STR)
+                                    .unwrap_or(path);
+                                backstore.root_path().join(rel)
+                            };
+                            if let Some(parent) = upper_path.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            let upper_exists = upper_path.exists();
+                            if write {
+                                let mut open_options = std::fs::OpenOptions::new();
+                                open_options.read(read).write(true);
+                                if truncate {
+                                    open_options.truncate(true);
+                                }
+                                if append {
+                                    open_options.append(true);
+                                }
+                                // Copy-up: seed the upper with host contents
+                                // on first write so the caller observes the
+                                // pre-existing cache data at offset 0
+                                // instead of a fresh empty file.
+                                if !upper_exists && !truncate && !excl {
+                                    if let Ok(bytes) = std::fs::read(path) {
+                                        let _ = std::fs::write(&upper_path, &bytes);
+                                    }
+                                }
+                                if create {
+                                    if excl {
+                                        open_options.create_new(true);
+                                    } else if !upper_path.exists() {
+                                        open_options.create(true);
+                                    }
+                                }
+                                match open_options.open(&upper_path) {
+                                    Ok(file) => {
+                                        use std::os::unix::io::IntoRawFd;
+                                        Ok(file.into_raw_fd() as i64)
+                                    }
+                                    Err(e) => Err(format!(
+                                        "Failed to open overlay-backed cache upper: {}",
+                                        e
+                                    )),
+                                }
+                            } else {
+                                // Read-only intent: prefer session upper if
+                                // present, else fall through to host.
+                                let read_path = if upper_exists {
+                                    upper_path
+                                } else {
+                                    path.to_path_buf()
+                                };
+                                match std::fs::File::open(&read_path) {
+                                    Ok(file) => {
+                                        use std::os::unix::io::IntoRawFd;
+                                        Ok(file.into_raw_fd() as i64)
+                                    }
+                                    Err(e) => Err(format!(
+                                        "Failed to open overlay-backed cache read: {}",
+                                        e
+                                    )),
+                                }
+                            }
+                        } else {
+                            Err("No backstore configured for overlay-backed cache".to_string())
+                        }
+                    }
                     PathCategory::Workspace => {
                         // This shouldn't happen since PathOutsideWorkspace was returned
                         Err("Unexpected workspace path in outside-workspace handler".to_string())
@@ -7186,6 +7354,38 @@ impl FsCore {
         //    workspace categories are handled below (passthrough or refusal).
         match category {
             PathCategory::Workspace => {}
+            PathCategory::OverlayBackedCache => {
+                // Spec §5.2 row 2: reads from host, writes copy-up into
+                // session upper.  For reads (no write intent), return the
+                // upper path if it already exists, otherwise pass through
+                // to the host path so pre-existing cache data is visible.
+                // For writes, resolve the same backstore-rooted upper path
+                // the workspace branch would use — the daemon then opens
+                // that path with the write-capable CreateFileW below,
+                // materializing the write into the session upper.  The
+                // caller-facing WinFsp adapter (M3/M4) is responsible for
+                // seeding the upper with host content on first write; this
+                // resolver just names the backstore file.
+                let backstore = self.backstore.as_ref().ok_or(FsError::Unsupported)?;
+                let upper_path = if backstore.root_path().as_os_str().is_empty() {
+                    path.to_path_buf()
+                } else {
+                    let rel = path.strip_prefix(std::path::MAIN_SEPARATOR_STR).unwrap_or(path);
+                    backstore.root_path().join(rel)
+                };
+                if write {
+                    if let Some(parent) = upper_path.parent() {
+                        if let Err(e) = std::fs::create_dir_all(parent) {
+                            return Err(FsError::Io(e));
+                        }
+                    }
+                    return Ok(upper_path);
+                }
+                if upper_path.exists() {
+                    return Ok(upper_path);
+                }
+                return Ok(path.to_path_buf());
+            }
             PathCategory::ReadOnlyPassthrough => {
                 if write {
                     return Err(FsError::ReadOnlyFilesystem);
@@ -7207,12 +7407,28 @@ impl FsCore {
         let upper_path =
             backstore.root_path().join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path));
 
-        // 7. If parent directories don't exist in the backstore, create them.
-        if let Some(parent) = upper_path.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                return Err(FsError::Io(e));
+        // 7. Materialize the parent directory chain in the backstore ONLY when
+        //    we are about to create a file / directory there.  Deferring the
+        //    `create_dir_all(parent)` call into the create branches prevents
+        //    a read-only open of a non-existent workspace path from
+        //    persistently materialising parent directories in the backstore
+        //    (bench-nim reproducer: Cygwin/MSYS bash on Windows can issue
+        //    NtCreateFile with a workspace-prefixed path whose tail is the
+        //    entire bash `-c` script text with embedded `\` separators;
+        //    unconditional `create_dir_all(parent)` would then create the
+        //    script-text-derived directory chain in the backstore, and the
+        //    top-level entry would leak into every subsequent readdir of
+        //    the workspace root as a phantom entry).  The materialization
+        //    below is a closure to avoid duplicating the same three lines
+        //    at every actual-create site.
+        let ensure_parent = |target: &Path| -> Result<(), FsError> {
+            if let Some(parent) = target.parent() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    return Err(FsError::Io(e));
+                }
             }
-        }
+            Ok(())
+        };
 
         let pid_struct = PID(pid);
 
@@ -7231,6 +7447,7 @@ impl FsCore {
                     matches!(node.kind, NodeKind::Directory { .. })
                 };
                 if is_dir {
+                    ensure_parent(&upper_path)?;
                     std::fs::create_dir_all(&upper_path).map_err(FsError::Io)?;
                 } else if write
                     || (flags & platform::O_APPEND) != 0
@@ -7261,6 +7478,7 @@ impl FsCore {
                             // initially empty; readdir merges upper +
                             // lower minus whiteouts at enumeration time.
                             if attrs.is_dir {
+                                ensure_parent(&upper_path)?;
                                 std::fs::create_dir_all(&upper_path).map_err(FsError::Io)?;
                                 let _ = self.register_fd_copyup_node(
                                     &pid_struct,
@@ -7281,6 +7499,7 @@ impl FsCore {
                                 .ok_or(FsError::InvalidArgument)?;
                             let lower_path =
                                 lower_root.join(vfs_rel.strip_prefix("/").unwrap_or(vfs_rel));
+                            ensure_parent(&upper_path)?;
                             std::fs::copy(&lower_path, &upper_path).map_err(FsError::Io)?;
                             // Register the new upper node so subsequent
                             // resolve_path() calls see it as an upper entry
@@ -7303,6 +7522,7 @@ impl FsCore {
                             // the backstore.
                             if create {
                                 let want_dir = (flags & platform::O_DIRECTORY) != 0;
+                                ensure_parent(&upper_path)?;
                                 if want_dir {
                                     std::fs::create_dir_all(&upper_path).map_err(FsError::Io)?;
                                 } else {
@@ -7328,6 +7548,7 @@ impl FsCore {
                     }
                 } else if create {
                     let want_dir = (flags & platform::O_DIRECTORY) != 0;
+                    ensure_parent(&upper_path)?;
                     if want_dir {
                         std::fs::create_dir_all(&upper_path).map_err(FsError::Io)?;
                     } else {
@@ -8177,6 +8398,43 @@ impl FsCore {
             let branch_id = self.branch_for_process(pid);
             match self.classify_path(branch_id, path) {
                 PathCategory::Blacklisted => return Err(FsError::AccessDenied),
+                PathCategory::OverlayBackedCache => {
+                    // Spec §5.2 row 2: writes copy-up into the session upper
+                    // (backstore) and are NEVER applied to the host cache.
+                    // Materialize the directory in the backstore-rooted
+                    // upper path so subsequent `fd_open` / `stat` calls
+                    // classified as OverlayBackedCache observe it, then
+                    // return.  The host cache directory is untouched.
+                    let backstore = self.backstore.as_ref().ok_or(FsError::Unsupported)?;
+                    let upper_path = if backstore.root_path().as_os_str().is_empty() {
+                        path.to_path_buf()
+                    } else {
+                        let rel = path.strip_prefix(std::path::MAIN_SEPARATOR_STR).unwrap_or(path);
+                        backstore.root_path().join(rel)
+                    };
+                    return match std::fs::create_dir_all(&upper_path) {
+                        Ok(()) => {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                let _ = std::fs::set_permissions(
+                                    &upper_path,
+                                    std::fs::Permissions::from_mode(mode & 0o7777),
+                                );
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                let _ = mode;
+                            }
+                            Ok(())
+                        }
+                        Err(e) => match e.kind() {
+                            std::io::ErrorKind::AlreadyExists => Err(FsError::AlreadyExists),
+                            std::io::ErrorKind::PermissionDenied => Err(FsError::AccessDenied),
+                            _ => Err(FsError::Io(e)),
+                        },
+                    };
+                }
                 PathCategory::WritableCarveout => {
                     // POSIX-only ownership/perm setup.  On Windows the
                     // carveout directory inherits its ACL from the
@@ -8521,6 +8779,25 @@ impl FsCore {
                 PathCategory::Blacklisted => return Err(FsError::AccessDenied),
                 PathCategory::ReadOnlyPassthrough => {
                     return Err(FsError::AccessDenied);
+                }
+                PathCategory::OverlayBackedCache => {
+                    // Spec §5.2 row 2: mutate the session upper only, never
+                    // the host cache directory.  If the upper doesn't
+                    // exist, surface NotFound rather than removing the host
+                    // directory — a subsequent read would then still see
+                    // the host copy.
+                    let backstore = self.backstore.as_ref().ok_or(FsError::Unsupported)?;
+                    let upper_path = if backstore.root_path().as_os_str().is_empty() {
+                        path.to_path_buf()
+                    } else {
+                        let rel = path.strip_prefix(std::path::MAIN_SEPARATOR_STR).unwrap_or(path);
+                        backstore.root_path().join(rel)
+                    };
+                    return match std::fs::remove_dir(&upper_path) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(FsError::NotFound),
+                        Err(e) => Err(FsError::Io(e)),
+                    };
                 }
                 PathCategory::WritableCarveout => {
                     return match std::fs::remove_dir(path) {
@@ -8890,9 +9167,34 @@ impl FsCore {
                 PathCategory::Blacklisted => {
                     return Err(FsError::AccessDenied);
                 }
-                PathCategory::WritableCarveout | PathCategory::ReadOnlyPassthrough => {
-                    // Paths outside workspace - read directory from host filesystem
-                    let entries = self.readdir_from_host_filesystem(path)?;
+                PathCategory::OverlayBackedCache
+                | PathCategory::WritableCarveout
+                | PathCategory::ReadOnlyPassthrough => {
+                    // Read directory from host filesystem.  For
+                    // OverlayBackedCache we prefer the session upper if the
+                    // directory has been materialized there (writes copy-up
+                    // into it), otherwise the host cache directory is
+                    // enumerated so pre-existing entries remain visible.
+                    let entries = if matches!(category, PathCategory::OverlayBackedCache) {
+                        let upper_path = self.backstore.as_ref().and_then(|bs| {
+                            if bs.root_path().as_os_str().is_empty() {
+                                None
+                            } else {
+                                let rel = path
+                                    .strip_prefix(std::path::MAIN_SEPARATOR_STR)
+                                    .unwrap_or(path);
+                                let up = bs.root_path().join(rel);
+                                if up.is_dir() { Some(up) } else { None }
+                            }
+                        });
+                        if let Some(up) = upper_path {
+                            self.readdir_from_host_filesystem(&up)?
+                        } else {
+                            self.readdir_from_host_filesystem(path)?
+                        }
+                    } else {
+                        self.readdir_from_host_filesystem(path)?
+                    };
 
                     // Create a dummy node ID for outside-workspace directories
                     let node_id = NodeId(0);
@@ -9801,6 +10103,30 @@ impl FsCore {
                 PathCategory::ReadOnlyPassthrough => {
                     return Err(FsError::AccessDenied);
                 }
+                PathCategory::OverlayBackedCache => {
+                    // Spec §5.2 row 2: mutate the session upper only, never
+                    // the host cache file.  If the upper doesn't have the
+                    // file, surface NotFound; a subsequent read still sees
+                    // the host copy.  Sibling directory handling matches
+                    // the WritableCarveout arm.
+                    let backstore = self.backstore.as_ref().ok_or(FsError::Unsupported)?;
+                    let upper_path = if backstore.root_path().as_os_str().is_empty() {
+                        path.to_path_buf()
+                    } else {
+                        let rel = path.strip_prefix(std::path::MAIN_SEPARATOR_STR).unwrap_or(path);
+                        backstore.root_path().join(rel)
+                    };
+                    if let Ok(meta) = std::fs::symlink_metadata(&upper_path) {
+                        if meta.is_dir() {
+                            return Err(FsError::IsADirectory);
+                        }
+                    }
+                    return match std::fs::remove_file(&upper_path) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(FsError::NotFound),
+                        Err(e) => Err(FsError::Io(e)),
+                    };
+                }
                 PathCategory::WritableCarveout => {
                     // A directory here must surface `IsADirectory` so the
                     // daemon's POSIX `remove()` handler falls back to
@@ -10318,6 +10644,21 @@ impl FsCore {
                 PathCategory::Blacklisted => {
                     return Err(FsError::AccessDenied);
                 }
+                PathCategory::OverlayBackedCache => {
+                    // Spec §5.2 row 2: session upper wins if present,
+                    // otherwise fall through to the host cache entry.
+                    if let Some(bs) = &self.backstore {
+                        if !bs.root_path().as_os_str().is_empty() {
+                            let rel =
+                                path.strip_prefix(std::path::MAIN_SEPARATOR_STR).unwrap_or(path);
+                            let up = bs.root_path().join(rel);
+                            if up.symlink_metadata().is_ok() {
+                                return self.stat_from_host_filesystem(&up, true);
+                            }
+                        }
+                    }
+                    return self.stat_from_host_filesystem(path, true);
+                }
                 PathCategory::WritableCarveout | PathCategory::ReadOnlyPassthrough => {
                     // Paths outside workspace - passthrough to host filesystem
                     return self.stat_from_host_filesystem(path, true);
@@ -10501,16 +10842,31 @@ impl FsCore {
             return;
         }
         let Some(lower_fs) = &self.lower_fs else {
+            if let Some(upper_path) = self.backstore_path_for_workspace_path(host_path) {
+                if let Ok(upper_attrs) = std::fs::symlink_metadata(&upper_path)
+                    .map(|m| Self::attributes_from_host_metadata(&m))
+                {
+                    attrs.len = upper_attrs.len;
+                    attrs.times = upper_attrs.times;
+                }
+            }
             return;
         };
-        let Ok(lower_path) = self.lower_lookup_path_for_stat(host_path) else {
-            return;
-        };
-        let Ok(lower_attrs) = lower_fs.stat(&lower_path) else {
-            return;
-        };
-        attrs.len = lower_attrs.len;
-        attrs.times = lower_attrs.times;
+        if let Ok(lower_path) = self.lower_lookup_path_for_stat(host_path) {
+            if let Ok(lower_attrs) = lower_fs.stat(&lower_path) {
+                attrs.len = lower_attrs.len;
+                attrs.times = lower_attrs.times;
+                return;
+            }
+        }
+        if let Some(upper_path) = self.backstore_path_for_workspace_path(host_path) {
+            if let Ok(upper_attrs) = std::fs::symlink_metadata(&upper_path)
+                .map(|m| Self::attributes_from_host_metadata(&m))
+            {
+                attrs.len = upper_attrs.len;
+                attrs.times = upper_attrs.times;
+            }
+        }
     }
 
     /// Get file status (lstat) for a path - does not follow symlinks
@@ -10525,6 +10881,21 @@ impl FsCore {
             match category {
                 PathCategory::Blacklisted => {
                     return Err(FsError::AccessDenied);
+                }
+                PathCategory::OverlayBackedCache => {
+                    // Spec §5.2 row 2: session upper wins if present,
+                    // otherwise fall through to the host cache entry.
+                    if let Some(bs) = &self.backstore {
+                        if !bs.root_path().as_os_str().is_empty() {
+                            let rel =
+                                path.strip_prefix(std::path::MAIN_SEPARATOR_STR).unwrap_or(path);
+                            let up = bs.root_path().join(rel);
+                            if up.symlink_metadata().is_ok() {
+                                return self.stat_from_host_filesystem(&up, false);
+                            }
+                        }
+                    }
+                    return self.stat_from_host_filesystem(path, false);
                 }
                 PathCategory::WritableCarveout | PathCategory::ReadOnlyPassthrough => {
                     // Paths outside workspace - passthrough to host filesystem
@@ -11549,35 +11920,31 @@ impl FsCore {
         hasher.finish()
     }
 
+    fn path_ends_with_dot_component(path: &Path) -> bool {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        let mut end = bytes.len();
+        while end > 0 && Self::is_raw_path_separator(bytes[end - 1]) {
+            end -= 1;
+        }
+        if end == 0 {
+            return false;
+        }
+
+        let start = bytes[..end]
+            .iter()
+            .rposition(|byte| Self::is_raw_path_separator(*byte))
+            .map_or(0, |index| index + 1);
+        matches!(&bytes[start..end], b"." | b"..")
+    }
+
+    fn is_raw_path_separator(byte: u8) -> bool {
+        byte == b'/' || (cfg!(windows) && byte == b'\\')
+    }
+
     /// Rename a node from old path to new path. Fails if destination exists.
     pub fn rename(&self, pid: &PID, old: &Path, new: &Path) -> FsResult<()> {
-        // Fix 2: Reject rename of "." or ".." as final component
-        if let Some(old_name) = old.file_name().and_then(|n| n.to_str()) {
-            if old_name == "." || old_name == ".." {
-                return Err(FsError::InvalidArgument);
-            }
-        } else {
-            // No file_name means path ends in ".." or is root-like
-            let last = old.components().next_back();
-            if matches!(
-                last,
-                Some(std::path::Component::ParentDir) | Some(std::path::Component::CurDir)
-            ) {
-                return Err(FsError::InvalidArgument);
-            }
-        }
-        if let Some(new_name) = new.file_name().and_then(|n| n.to_str()) {
-            if new_name == "." || new_name == ".." {
-                return Err(FsError::InvalidArgument);
-            }
-        } else {
-            let last = new.components().next_back();
-            if matches!(
-                last,
-                Some(std::path::Component::ParentDir) | Some(std::path::Component::CurDir)
-            ) {
-                return Err(FsError::InvalidArgument);
-            }
+        if Self::path_ends_with_dot_component(old) || Self::path_ends_with_dot_component(new) {
+            return Err(FsError::InvalidArgument);
         }
 
         // Validate PATH_MAX early before any path resolution to ensure ENAMETOOLONG

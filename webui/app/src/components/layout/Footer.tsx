@@ -144,8 +144,8 @@ export const Footer = () => {
   return (
     <footer
       class={`
-        flex items-center justify-between border-t border-bdr/60 bg-surface-card
-        px-4 py-2 font-mono text-[9px] text-muted
+        flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-t border-bdr/60
+        bg-surface-card px-3 py-2 font-mono text-[9px] text-muted sm:px-4
       `}
       role="contentinfo"
       aria-label="Keyboard shortcuts"
@@ -161,12 +161,17 @@ export const Footer = () => {
           `}
           aria-label={`New draft task (${modKey()}+N)`}
         >
-          <span class="text-secondary font-bold">{modKey()}+N</span> <span>New task</span>
+          <span class="hidden text-secondary font-bold sm:inline">{modKey()}+N </span>
+          <span>New task</span>
         </button>
       </div>
 
       {/* Center - Context-sensitive shortcuts */}
-      <div class="flex gap-4" role="toolbar" aria-label="Keyboard shortcuts">
+      <div
+        class="hidden flex-wrap justify-center gap-x-4 gap-y-1 sm:flex"
+        role="toolbar"
+        aria-label="Keyboard shortcuts"
+      >
         <Show when={footerContext() === 'task-feed'}>
           <span aria-label="Keyboard shortcut: Navigate between tasks">
             <span class="text-secondary font-bold">↑↓</span> Navigate

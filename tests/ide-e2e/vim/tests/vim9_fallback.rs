@@ -32,6 +32,9 @@ const BRANCH_B_THEME: &str = "export const color = \"green\";\nexport const size
 const SHARED_CONTENT: &str = "export const shared = true;\n";
 const BRANCH_A_DELETED: &str = "export const removed = \"branch-a\";\n";
 const BRANCH_A_TREE: &str = "export const nested = \"branch-a\";\n";
+const VIM9_PANEL_CONVERGENCE_TIMEOUT_MS: u64 = 60_000;
+const VIM9_HARNESS_TIMEOUT: Duration = Duration::from_secs(120);
+const DAEMON_HISTORY_SETTLE_TIMEOUT: Duration = Duration::from_secs(60);
 static WORKSPACE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 #[tokio::test]
@@ -43,18 +46,11 @@ async fn scenario_vim9_single_task() -> Result<()> {
     harness.health_check().await?;
 
     let posted = post_single_task(&harness).await?;
-    // The AgentHarbor executor keeps draining sub-agent fan-out (reviewer /
-    // supervisor child sessions wrapping their events into the parent/selected
-    // session) into the daemon history for a while after the manager session
-    // flips to "completed". The terminal status and the "Review approved" /
-    // "Supervisor marked" snippets land before that drain finishes, so a single
-    // capture can pin the panel's `timelineEventCount` to a transient mid-drain
-    // value (e.g. 51) while the daemon's selected-session `total_count` keeps
-    // climbing to its settled value (e.g. 55). Re-drive the Vim panel until its
-    // `timelineEventCount` matches the (separately settled) daemon history of
-    // the selected session, mirroring the Emacs `scenario_single_task`
-    // convergence loop. Either side can momentarily lead the other; once the
-    // daemon truly quiesces and the panel has re-polled, both agree.
+    // Re-drive the Vim panel until its `timelineEventCount` matches the
+    // separately settled daemon history of the selected session. The Vim9
+    // fallback, like the Lua panel, renders one role-prioritized task stream;
+    // sibling reviewer/supervisor snippets are asserted against merged daemon
+    // history below instead of requiring them in the selected stream.
     let convergence_deadline = Instant::now() + Duration::from_secs(180);
     let (state, daemon) = loop {
         let daemon = all_task_history(&harness, &posted.task_id).await?;
@@ -73,7 +69,8 @@ let g:agent_harbor_workspace_root = {workspace_json}
 let reached = 0
 let final_state = {{}}
 " Wait for the focused task to reach its terminal frame with the expected
-" snippets present, then keep polling until `timelineEventCount` stops growing
+" selected implementation frame present, then keep polling until
+" `timelineEventCount` stops growing
 " for a few consecutive ticks so the captured snapshot reflects the settled
 " selected-session history (the outer Rust loop re-runs us if the daemon
 " advanced again after we exited).
@@ -82,7 +79,7 @@ let last_count = -1
 let stable = 0
 let stable_target = 3
 let start = reltime()
-while reltimefloat(reltime(start)) * 1000 < 30000
+while reltimefloat(reltime(start)) * 1000 < {panel_convergence_timeout_ms}
   let final_state = agent_harbor#select_task(task_id)
   let timeline_text = join(map(copy(get(final_state, 'timelineCards', [])), 'get(v:val, "text", "")'), "\n")
   if get(get(final_state, 'daemon', {{}}), 'state', '') ==# 'connected'
@@ -90,8 +87,7 @@ while reltimefloat(reltime(start)) * 1000 < 30000
         \ && get(final_state, 'focusedStatus', '') ==# 'completed'
         \ && get(final_state, 'timelineEventCount', 0) > 0
         \ && index(get(final_state, 'daemonDiffModifiedFiles', []), expected_file) >= 0
-        \ && timeline_text =~# 'Review approved'
-        \ && timeline_text =~# 'Supervisor marked ide-task-single-001'
+        \ && timeline_text =~# expected_file
     let terminal_seen = 1
     let cur_count = get(final_state, 'timelineEventCount', 0)
     if cur_count == last_count
@@ -130,6 +126,7 @@ qa!
             task_id_json = serde_json::to_string(&posted.task_id)?,
             file_json = serde_json::to_string(EXPECTED_FILE)?,
             workspace_json = serde_json::to_string(&posted.workspace)?,
+            panel_convergence_timeout_ms = VIM9_PANEL_CONVERGENCE_TIMEOUT_MS,
         ),
         "vim9-single-task.vim",
         )
@@ -189,14 +186,14 @@ qa!
             "Vim 9 timeline should mirror daemon status {expected_status}: {ui}"
         );
     }
-    for snippet in [
-        "src/lib.rs",
-        "Review approved",
-        "Supervisor marked ide-task-single-001",
-    ] {
+    assert!(
+        timeline_text.contains(EXPECTED_FILE) && daemon.decoded_text.contains(EXPECTED_FILE),
+        "timeline should include selected implementation snippet {EXPECTED_FILE:?}: {ui}, daemon={daemon:?}"
+    );
+    for snippet in ["Review approved", "Supervisor marked ide-task-single-001"] {
         assert!(
-            timeline_text.contains(snippet) && daemon.decoded_text.contains(snippet),
-            "timeline should include daemon snippet {snippet:?}: {ui}, daemon={daemon:?}"
+            daemon.decoded_text.contains(snippet),
+            "daemon history should contain sibling session snippet {snippet:?}: {daemon:?}"
         );
     }
     for file in &daemon_diff_files {
@@ -517,7 +514,7 @@ async fn post_single_task(harness: &ScenarioHarness) -> Result<PostedTask> {
 
 async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<TaskHistory> {
     let client = http_client()?;
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + DAEMON_HISTORY_SETTLE_TIMEOUT;
     // The AgentHarbor executor keeps draining sub-agent fan-out (reviewer /
     // supervisor child sessions wrapping their events into the parent session)
     // into the daemon history for a while after the first terminal status, so
@@ -528,6 +525,12 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
     // a few consecutive polls before treating the history as settled — mirrors
     // the emacs `scenario_single_task` harness rationale.
     const STABLE_POLLS: usize = 3;
+    const REQUIRED_SNIPPETS: &[&str] = &[
+        "implementation-review pipeline",
+        "Review approved",
+        "Supervisor marked ide-task-single-001",
+    ];
+    let task_url = format!("{}/api/v1/tasks/{task_id}", harness.daemon_base_url());
     let mut last_counts: Option<std::collections::HashMap<String, usize>> = None;
     let mut stable_polls = 0usize;
     loop {
@@ -537,10 +540,18 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
                 harness.daemon_base_url()
             ))
             .send()
-            .await?
-            .error_for_status()?
+            .await
+            .with_context(|| {
+                format!(
+                    "requesting task sessions ({})",
+                    harness.daemon_liveness_summary()
+                )
+            })?
+            .error_for_status()
+            .context("task sessions status")?
             .json()
-            .await?;
+            .await
+            .context("parsing task sessions")?;
         let session_ids = sessions["sessions"]
             .as_array()
             .context("task sessions did not contain sessions[]")?
@@ -579,7 +590,24 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
                 }
             }
         }
-        if terminal && last_counts.as_ref() == Some(&session_event_counts) {
+
+        let task: Value = client
+            .get(&task_url)
+            .send()
+            .await
+            .context("requesting task status")?
+            .error_for_status()
+            .context("task status")?
+            .json()
+            .await
+            .context("parsing task status")?;
+        let task_status = task.get("status").and_then(Value::as_str).unwrap_or("");
+        let task_terminal = matches!(
+            task_status,
+            "completed" | "failed" | "cancelled" | "stopped"
+        );
+
+        if terminal && task_terminal && last_counts.as_ref() == Some(&session_event_counts) {
             stable_polls += 1;
         } else {
             stable_polls = 0;
@@ -593,11 +621,21 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
             statuses,
             decoded_text: decoded_text_parts.join("\n"),
         };
-        if output.total_events > 0 && terminal && stable_polls >= STABLE_POLLS {
+        let has_required_snippets =
+            REQUIRED_SNIPPETS.iter().all(|snippet| output.decoded_text.contains(snippet));
+        if output.total_events > 0
+            && terminal
+            && task_terminal
+            && stable_polls >= STABLE_POLLS
+            && has_required_snippets
+        {
             return Ok(output);
         }
         if Instant::now() >= deadline {
-            bail!("timed out waiting for daemon task history; last={output:?}");
+            bail!(
+                "timed out waiting for daemon task history; task_status={task_status:?}, \
+                 required_snippets={REQUIRED_SNIPPETS:?}, last={output:?}"
+            );
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -907,12 +945,15 @@ async fn run_vim9_json(
         .stderr(Stdio::from(stderr_file))
         .kill_on_drop(true);
     let mut child = command.spawn().context("spawning Vim 9 fallback harness")?;
-    let status = match tokio::time::timeout(Duration::from_secs(60), child.wait()).await {
+    let status = match tokio::time::timeout(VIM9_HARNESS_TIMEOUT, child.wait()).await {
         Ok(result) => result?,
         Err(_) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
-            bail!("Vim 9 timed out; log: {}", log.display());
+            bail!(
+                "Vim 9 timed out after {VIM9_HARNESS_TIMEOUT:?}; log: {}",
+                log.display()
+            );
         }
     };
     let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();

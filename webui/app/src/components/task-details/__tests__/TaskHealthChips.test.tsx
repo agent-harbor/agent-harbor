@@ -1,0 +1,60 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+import { cleanup, render, screen } from '@solidjs/testing-library';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { TaskHealthChips } from '../TaskHealthChips';
+import type { TaskHealthChips as TaskHealthChipsVM } from '~/viewmodel/task-health-chips-vm';
+
+describe('TaskHealthChips', () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  const chips: TaskHealthChipsVM = {
+    haltsPrevented: {
+      icon: 'halts-prevented',
+      count: 0,
+      label: '0 halts prevented',
+      testId: 'task-health-chip-halts-prevented',
+      nav: {
+        target: 'analytics-session',
+        sessionId: 'session-1',
+        route: '/analytics/sessions/session-1',
+      },
+    },
+    changesRecorded: {
+      icon: 'changes-recorded',
+      count: 0,
+      label: '0 snapshots recorded · 0 B',
+      diskBytes: 0,
+      diskLabel: '0 B',
+      testId: 'task-health-chip-changes-recorded',
+      nav: {
+        target: 'snapshot-browser',
+        sessionId: 'session-1',
+        route: '/tasks/task-1?panel=snapshots',
+      },
+    },
+  };
+
+  it('keeps mobile health chips compact while preserving accessible labels', () => {
+    render(() => <TaskHealthChips chips={chips} onActivate={vi.fn()} />);
+
+    const container = screen.getByTestId('task-health-chips');
+    expect(container.className).toContain('flex-wrap');
+    expect(container.className).toContain('gap-1');
+    expect(container.className).toContain('sm:gap-2');
+
+    const halts = screen.getByTestId('task-health-chip-halts-prevented');
+    const changes = screen.getByTestId('task-health-chip-changes-recorded');
+
+    expect(halts.getAttribute('aria-label')).toBe('0 halts prevented');
+    expect(changes.getAttribute('aria-label')).toBe('0 snapshots recorded · 0 B');
+    expect(halts.querySelector('span:last-child')?.className).toContain('hidden sm:inline');
+    expect(changes.querySelector('span:last-child')?.className).toContain('hidden sm:inline');
+  });
+});

@@ -266,14 +266,14 @@ end
 local function open_route(route)
   ensure_daemon()
   if route.kind == "task" then
-    local branch, selected_session_id = task_branch(route.taskId)
+    local branch, selected_session_id, sessions = task_branch(route.taskId)
     local root = branch and branch_root(branch) or nil
     local selected_branch_id = branch and branch_id(branch) or nil
     if not selected_branch_id or not root then
       error("task " .. route.taskId .. " does not have a local AgentFS branch path")
     end
     vim.cmd("AgentHarbor")
-    require("agent-harbor.panel").select_task(route.taskId)
+    require("agent-harbor.panel").focus_task_session(route.taskId, selected_session_id, sessions)
     require("agent-harbor.workspace").focus(route.taskId, { branch_id = selected_branch_id })
     return {
       kind = "task",

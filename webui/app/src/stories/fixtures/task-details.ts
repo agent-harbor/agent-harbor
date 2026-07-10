@@ -11,6 +11,8 @@
 import type {
   Session,
   SessionEvent,
+  BranchMaintenanceStatusResponse,
+  StartingPointImageGcStatusResponse,
   ThinkingEvent,
   ToolExecutionEvent,
   FileEditEvent,
@@ -31,6 +33,18 @@ export const mockSession: Session = {
   status: 'running',
   prompt: 'Implement OAuth2 authentication with refresh token rotation',
   createdAt: '2026-01-26T10:22:00Z',
+  baseSnapshot: {
+    kind: 'starting-point-image',
+    id: 'sp-oauth2-layer4-clean',
+    contentId: 'sha256:oauth2-layer4-selected',
+  } as unknown as NonNullable<Session['baseSnapshot']>,
+  startingPointSelection: {
+    kind: 'image-backed',
+    startingPointId: 'sp-oauth2-layer4-clean',
+    selectedArtifactIdentity: 'sha256:oauth2-layer4-selected',
+    fallbackReason: 'clean request reused the nearest compatible Layer-4 artifact',
+  } as NonNullable<Session['startingPointSelection']>,
+  startingPointFallbackReason: 'clean request reused the nearest compatible Layer-4 artifact',
   vcs: {
     repo_url: 'https://github.com/agent-harbor/core.git',
     branch: 'feature/oauth2',
@@ -44,6 +58,150 @@ export const mockSession: Session = {
     self: `/api/v1/sessions/${SESSION_ID}`,
     events: `/api/v1/sessions/${SESSION_ID}/events`,
     logs: `/api/v1/sessions/${SESSION_ID}/logs`,
+  },
+};
+
+export const mockBranchMaintenanceStatus: BranchMaintenanceStatusResponse = {
+  configuredTrackedRefs: [
+    {
+      project: 'agent-harbor-core',
+      'repo-url': 'https://github.com/agent-harbor/core.git',
+      ref: 'refs/heads/feature/oauth2',
+      'execution-environments': [
+        {
+          kind: 'devcontainer',
+          name: 'default',
+          os: 'linux',
+          arch: 'x86_64',
+          'artifact-kind': 'oci-image',
+        },
+      ],
+      'refresh-cadence': '15m',
+      'stale-after': '1h',
+    },
+  ],
+  statuses: [
+    {
+      key: {
+        project: 'agent-harbor-core',
+        repo_url: 'https://github.com/agent-harbor/core.git',
+        ref_name: 'refs/heads/feature/oauth2',
+        environment: { kind: 'devcontainer', name: 'default' },
+        architecture: { os: 'linux', arch: 'x86_64', variant: null },
+        artifact_kind: 'oci-image',
+      },
+      in_flight: null,
+      last_result: {
+        outcome: 'built',
+        trigger: 'manual',
+        resolved_source_commit: 'oauth2-build-commit',
+        artifact: {
+          artifact_identity: 'sha256:oauth2-layer4-current',
+          resolved_source_commit: 'oauth2-build-commit',
+          source_ref: 'refs/heads/feature/oauth2',
+          created_at: '2026-01-26T10:20:00Z',
+        },
+        previous_valid_artifact: {
+          artifact_identity: 'sha256:oauth2-layer4-previous',
+          resolved_source_commit: 'oauth2-previous-commit',
+          source_ref: 'refs/heads/feature/oauth2',
+          created_at: '2026-01-25T09:20:00Z',
+        },
+        message: 'Layer-4 artifact built',
+        completed_at: '2026-01-26T10:21:00Z',
+      },
+      previous_valid_artifact: {
+        artifact_identity: 'sha256:oauth2-layer4-current',
+        resolved_source_commit: 'oauth2-build-commit',
+        source_ref: 'refs/heads/feature/oauth2',
+        created_at: '2026-01-26T10:20:00Z',
+      },
+      next_retry_at: null,
+      consecutive_failures: 0,
+    },
+  ],
+  count: 1,
+};
+
+export const mockStartingPointImageGcStatus: StartingPointImageGcStatusResponse = {
+  activeImageArtifactCount: 2,
+  activeProviderNativeReferenceCount: 2,
+  missingProviderNativeReferenceCount: 0,
+  groups: [
+    {
+      artifactKind: 'oci-image',
+      provider: 'oci',
+      count: 2,
+      providerNativeReferenceCount: 2,
+      missingProviderNativeReferenceCount: 0,
+      totalSizeBytes: 10485760,
+      totalActualSizeBytes: 7340032,
+      totalLogicalSizeBytes: 20971520,
+      totalCloudStorageCostMicros: 0,
+      artifacts: [
+        {
+          startingPointId: 'sp-oauth2-layer4-clean',
+          repoUrl: 'https://github.com/agent-harbor/core.git',
+          recordKind: 'clean-build',
+          artifactKind: 'oci-image',
+          artifactIdentity: 'sha256:oauth2-layer4-current',
+          parentArtifactIdentity: 'sha256:oauth2-layer3',
+          provider: 'oci',
+          providerReference: 'registry.example/agent-harbor/oauth2:current',
+          providerMetadata: { layer: '4', mode: 'clean' },
+          resolvedSourceCommit: 'oauth2-build-commit',
+          sourceRef: 'refs/heads/feature/oauth2',
+          recipeCacheKey: 'oauth2-layer4-clean',
+          retentionClass: 'cache',
+          sizeBytes: 5242880,
+          actualSizeBytes: 3670016,
+          logicalSizeBytes: 10485760,
+          cloudStorageCostMicros: null,
+          artifactCreatedAt: '2026-01-26T10:20:00Z',
+          artifactLastUsedAt: null,
+          artifactUseCount: 1,
+        },
+        {
+          startingPointId: 'sp-oauth2-layer4-previous',
+          repoUrl: 'https://github.com/agent-harbor/core.git',
+          recordKind: 'clean-build',
+          artifactKind: 'oci-image',
+          artifactIdentity: 'sha256:oauth2-layer4-previous',
+          parentArtifactIdentity: 'sha256:oauth2-layer3',
+          provider: 'oci',
+          providerReference: 'registry.example/agent-harbor/oauth2:previous',
+          providerMetadata: { layer: '4', mode: 'clean' },
+          resolvedSourceCommit: 'oauth2-previous-commit',
+          sourceRef: 'refs/heads/feature/oauth2',
+          recipeCacheKey: 'oauth2-layer4-previous',
+          retentionClass: 'cache',
+          sizeBytes: 5242880,
+          actualSizeBytes: 3670016,
+          logicalSizeBytes: 10485760,
+          cloudStorageCostMicros: null,
+          artifactCreatedAt: '2026-01-25T09:20:00Z',
+          artifactLastUsedAt: null,
+          artifactUseCount: 0,
+        },
+      ],
+    },
+  ],
+  intentTracking: {
+    status: 'available',
+    unfinishedCount: 1,
+    malformedCount: 0,
+    unfinishedByProvider: [
+      {
+        provider: 'aws-ec2',
+        count: 1,
+        statuses: [{ status: 'remote-create-in-flight', count: 1 }],
+      },
+    ],
+    message: null,
+  },
+  lastReconciliation: {
+    status: 'not-run',
+    message: 'startup image reconciliation has not run for this tenant yet',
   },
 };
 

@@ -87,7 +87,7 @@ let
     experimental-features = nix-command flakes
     trusted-users = root agent
     substituters = https://cache.nixos.org https://agent-harbor.cachix.org https://mcl-public-cache.cachix.org https://nix-community.cachix.org
-    trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= agent-harbor.cachix.org-1:OkD+ev9p7Lt5iEgN+1OUjFwm9TmTrEKDoYqcUe11/y0= mcl-public-cache.cachix.org-1:F1S4tQGZ6jiyxA9OOL/2J64KO0pcKzv+jHcKv+IO4iE= nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs=
+    trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= agent-harbor.cachix.org-1:2x123W9OUoHUzXoSvPv2CRXPo7rjLKAOd6/MkaHFNRA= mcl-public-cache.cachix.org-1:OcUzMeoSAwNEd3YCaEbNjLV5/Gd+U5VFxdN2WGHfpCI= nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs=
     EOF
     systemctl restart nix-daemon 2>/dev/null || true
 
@@ -144,7 +144,7 @@ let
     cat > /etc/profile.d/ah-test-guest.sh <<'EOF'
     export AH_TEST_GUEST_VCPUS=8
     export AH_TEST_GUEST_MEMORY_MIB=16384
-    export AH_TEST_GUEST_DISK_MIB=102400
+    export AH_TEST_GUEST_DISK_MIB=163840
     export AH_TEST_RECOMMENDED_TEST_THREADS=4
     EOF
     chmod 0644 /etc/profile.d/ah-test-guest.sh
@@ -230,7 +230,7 @@ in
   #   sshPort     — host port forwarded to guest:22 (default 2228)
   #   memoryMiB   — RAM (default 16 GiB)
   #   vcpus       — vCPUs (default 8)
-  #   diskSizeMiB — virtual disk (default 100 GiB)
+  #   diskSizeMiB — virtual disk (default 160 GiB)
   makeNixosAhTestGuest =
     {
       cloudImage ? null,
@@ -239,7 +239,7 @@ in
       sshPort ? 2228,
       memoryMiB ? 16384,
       vcpus ? 8,
-      diskSizeMiB ? 102400,
+      diskSizeMiB ? 163840,
     }:
     let
       sshKey = cloudInit.generateTestSSHKey { name = "nixos-ah-test-guest-key"; };

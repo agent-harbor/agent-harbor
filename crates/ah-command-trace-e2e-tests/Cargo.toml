@@ -95,6 +95,7 @@ chrono = "0.4"
 ci-skip-tracker = { workspace = true }
 llm-api-proxy = { workspace = true }
 serial_test = "3"
+ssz = { package = "ethereum_ssz", version = "0.8" }
 tempfile = "3"
 tokio = { version = "1.0", features = [
   "net",

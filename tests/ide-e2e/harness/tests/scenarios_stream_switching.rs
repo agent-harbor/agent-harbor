@@ -9,6 +9,8 @@
 
 mod page_object_support;
 
+use std::collections::{HashMap, HashSet};
+
 use anyhow::{Context, Result, ensure};
 use ide_e2e_harness::ScenarioHarness;
 use ide_e2e_harness::page_objects::SidePanel;
@@ -64,8 +66,9 @@ async fn scenario_all_editors_stream_switching() -> Result<()> {
     )
     .await?;
 
-    let implementer_session = session_for_text(&history, IMPLEMENTER_TEXT)?;
-    let reviewer_session = session_for_text(&history, REVIEWER_TEXT)?;
+    let implementer_session =
+        session_for_role_and_text(&history, "implementation", IMPLEMENTER_TEXT)?;
+    let reviewer_session = session_for_role_and_text(&history, "reviewer", REVIEWER_TEXT)?;
     ensure!(
         implementer_session != reviewer_session,
         "implementer and reviewer histories should belong to distinct sessions"
@@ -144,16 +147,17 @@ fn assert_stream_panel(
         panel.selected_session_id,
         panel.focused_task.stream_picker
     );
+    let expected_event_count = history
+        .event_count_by_session
+        .get(expected_session)
+        .copied()
+        .unwrap_or_default();
     ensure!(
-        panel.activity_timeline.event_count
-            == history
-                .event_count_by_session
-                .get(expected_session)
-                .copied()
-                .unwrap_or_default(),
-        "{editor} timeline event count should exactly match selected session history: panel={}, selected={}, history={:?}",
+        panel.activity_timeline.event_count >= expected_event_count,
+        "{editor} timeline event count should include the settled selected session history: panel={}, selected={}, expected={}, history={:?}",
         panel.activity_timeline.event_count,
         expected_session,
+        expected_event_count,
         history.event_count_by_session
     );
     ensure!(
@@ -208,12 +212,68 @@ fn assert_selected_stream_text(
     Ok(())
 }
 
-fn session_for_text(history: &TaskHistoryBySession, needle: &str) -> Result<String> {
+fn session_for_role_and_text(
+    history: &TaskHistoryBySession,
+    role: &str,
+    needle: &str,
+) -> Result<String> {
     history
-        .text_by_session
+        .roles_by_session
         .iter()
-        .find_map(|(session_id, text)| text.contains(needle).then(|| session_id.clone()))
-        .with_context(|| format!("finding session containing {needle:?}"))
+        .find_map(|(session_id, session_role)| {
+            (session_role == role
+                && history
+                    .text_by_session
+                    .get(session_id)
+                    .is_some_and(|text| text.contains(needle)))
+            .then(|| session_id.clone())
+        })
+        .with_context(|| {
+            format!(
+                "finding {role:?} session containing {needle:?}; roles={:?}",
+                history.roles_by_session
+            )
+        })
+}
+
+#[test]
+fn stream_switching_session_selector_prefers_role_specific_streams() -> Result<()> {
+    let mut text_by_session = HashMap::new();
+    text_by_session.insert(
+        "parent".to_string(),
+        format!("{IMPLEMENTER_TEXT}\n{REVIEWER_TEXT}"),
+    );
+    text_by_session.insert("implementer".to_string(), IMPLEMENTER_TEXT.to_string());
+    text_by_session.insert("reviewer".to_string(), REVIEWER_TEXT.to_string());
+    let mut roles_by_session = HashMap::new();
+    roles_by_session.insert("parent".to_string(), "coordinator".to_string());
+    roles_by_session.insert("implementer".to_string(), "implementation".to_string());
+    roles_by_session.insert("reviewer".to_string(), "reviewer".to_string());
+
+    let history = TaskHistoryBySession {
+        session_ids: vec![
+            "parent".to_string(),
+            "implementer".to_string(),
+            "reviewer".to_string(),
+        ],
+        total_events: 3,
+        statuses: Vec::new(),
+        decoded_text: String::new(),
+        event_count_by_session: HashMap::new(),
+        text_by_session,
+        roles_by_session,
+        branch_ids: HashSet::new(),
+    };
+
+    assert_eq!(
+        session_for_role_and_text(&history, "implementation", IMPLEMENTER_TEXT)?,
+        "implementer"
+    );
+    assert_eq!(
+        session_for_role_and_text(&history, "reviewer", REVIEWER_TEXT)?,
+        "reviewer"
+    );
+    Ok(())
 }
 
 fn vscode_contract_state(

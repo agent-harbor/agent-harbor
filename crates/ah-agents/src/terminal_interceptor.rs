@@ -415,9 +415,10 @@ pub async fn intercept_terminal_create_with_handler<H: TerminalInterceptionHandl
                 session_id = %session_id,
                 command = %full_command,
                 error = %e,
+                error_chain = %format!("{e:#}"),
                 "Terminal executor failed to start command"
             );
-            Some(Err(TerminalInterceptError::ExecutorError(e.to_string())))
+            Some(Err(TerminalInterceptError::ExecutorError(format!("{e:#}"))))
         }
     }
 }
@@ -442,6 +443,28 @@ pub async fn intercept_terminal_create(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_socket_tempdir() -> tempfile::TempDir {
+        #[cfg(unix)]
+        {
+            let temp_dir = tempfile::Builder::new()
+                .prefix("ahti-")
+                .tempdir_in("/tmp")
+                .expect("Failed to create short socket temp dir");
+            let example_socket = temp_dir.path().join("00000000-0000-0000-0000-000000000000.sock");
+            assert!(
+                example_socket.to_string_lossy().len() < 100,
+                "test socket path must fit Unix sun_path: {}",
+                example_socket.display()
+            );
+            temp_dir
+        }
+
+        #[cfg(not(unix))]
+        {
+            tempfile::TempDir::new().expect("Failed to create temp dir")
+        }
+    }
 
     /// Verifies non-terminal messages return None from intercept.
     #[test]
@@ -531,6 +554,19 @@ mod tests {
         });
     }
 
+    #[test]
+    fn terminal_executor_error_display_preserves_context_chain() {
+        let error = TerminalInterceptError::ExecutorError(format!(
+            "{:#}",
+            anyhow::anyhow!("inner").context("outer")
+        ));
+
+        assert!(
+            error.to_string().contains("outer: inner"),
+            "terminal/create startup errors should preserve inner context: {error}"
+        );
+    }
+
     /// Verifies AccessPointHandler rewrites params to ah command.
     #[test]
     fn test_access_point_handler_on_execution_start() {
@@ -587,7 +623,7 @@ mod tests {
         });
 
         // Create a real executor with a temp directory
-        let temp_dir = tempfile::tempdir().unwrap();
+        let temp_dir = test_socket_tempdir();
         let config = crate::terminal_executor::TerminalExecConfig {
             session_socket_dir: temp_dir.path().to_path_buf(),
             sandbox_config: None,

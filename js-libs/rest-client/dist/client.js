@@ -216,6 +216,18 @@ function normalizeSession(value) {
     if (baseSnapshot !== undefined) {
         session.baseSnapshot = baseSnapshot;
     }
+    const startingPointSelection = raw['startingPointSelection'] ?? raw['starting_point_selection'];
+    if (startingPointSelection !== undefined) {
+        session.startingPointSelection = startingPointSelection;
+    }
+    const startingPointFallbackReason = typeof raw['startingPointFallbackReason'] === 'string'
+        ? raw['startingPointFallbackReason']
+        : typeof raw['starting_point_fallback_reason'] === 'string'
+            ? raw['starting_point_fallback_reason']
+            : undefined;
+    if (startingPointFallbackReason !== undefined) {
+        session.startingPointFallbackReason = startingPointFallbackReason;
+    }
     const headSnapshot = raw['headSnapshot'] ?? raw['head_snapshot'];
     if (headSnapshot !== undefined) {
         session.headSnapshot = headSnapshot;
@@ -619,6 +631,36 @@ export class ApiClient {
             body: JSON.stringify(data),
         });
     }
+    /**
+     * Lists logical tasks with optional filtering.
+     *
+     * @param params - Optional filter and pagination parameters
+     * @returns Paginated task list including loop metadata
+     */
+    async listTasks(params) {
+        const searchParams = new URLSearchParams();
+        if (params?.status)
+            searchParams.set('status', params.status);
+        if (params?.loopType)
+            searchParams.set('loop_type', params.loopType);
+        if (params?.workspacePath)
+            searchParams.set('workspace_path', params.workspacePath);
+        if (params?.limit != null)
+            searchParams.set('limit', params.limit.toString());
+        if (params?.offset != null)
+            searchParams.set('offset', params.offset.toString());
+        const query = searchParams.toString();
+        return this.request(`/tasks${query ? `?${query}` : ''}`);
+    }
+    /**
+     * Gets a logical task by ID.
+     *
+     * @param taskId - Task ID
+     * @returns Task details including loop metadata
+     */
+    async getTask(taskId) {
+        return this.request(`/tasks/${taskId}`);
+    }
     // ===========================================================================
     // Session Operations
     // ===========================================================================
@@ -656,6 +698,24 @@ export class ApiClient {
     async getSession(id) {
         const response = await this.request(`/sessions/${id}`);
         return normalizeSession(response);
+    }
+    /**
+     * Gets tracked branch maintenance status for image-backed starting points.
+     *
+     * This exposes configured tracked refs plus any in-flight refresh and last
+     * completed build result metadata known to the REST server.
+     */
+    async getStartingPointBranchMaintenanceStatus() {
+        return this.request('/starting-points/branch-maintenance/status');
+    }
+    /**
+     * Gets read-only image artifact GC/cleanup observability for starting points.
+     *
+     * This only reports REST-owned database state; it does not trigger provider
+     * reconciliation or destructive cleanup.
+     */
+    async getStartingPointImageGcStatus() {
+        return this.request('/starting-points/gc/status');
     }
     /**
      * Stops a running session gracefully.

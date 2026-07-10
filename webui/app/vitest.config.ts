@@ -114,6 +114,7 @@ export default defineConfig({
     ],
   },
   resolve: {
+    dedupe: ['solid-js'],
     alias: [
       { find: '~', replacement: resolve(__dirname, './src') },
       // Contract subpath aliases first so they win over bare package resolution.

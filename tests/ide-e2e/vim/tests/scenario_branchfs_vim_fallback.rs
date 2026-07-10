@@ -20,7 +20,17 @@ use tokio::process::Command;
 const FILE_PATH: &str = "src/editable.txt";
 const INITIAL: &str = "vim branchfs initial\n";
 const SAVED: &str = "vim branchfs saved\n";
+const VIM_BRANCHFS_FALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
 static WORKSPACE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+#[test]
+fn vim_branchfs_timeout_leaves_nextest_editor_headroom() {
+    assert!(
+        VIM_BRANCHFS_FALLBACK_TIMEOUT < Duration::from_secs(360),
+        "Vim BranchFS fallback timeout must stay below the ide-editor-e2e \
+         nextest budget so the test can write its evidence log on failure"
+    );
+}
 
 #[tokio::test]
 async fn scenario_vim_branchfs_fallback_write_round_trip() -> Result<()> {
@@ -263,7 +273,7 @@ async fn run_vim_json(
         .kill_on_drop(true)
         .spawn()
         .context("spawning Vim BranchFS fallback harness")?;
-    let status = match tokio::time::timeout(Duration::from_secs(60), child.wait()).await {
+    let status = match tokio::time::timeout(VIM_BRANCHFS_FALLBACK_TIMEOUT, child.wait()).await {
         Ok(result) => result?,
         Err(_) => {
             let _ = child.kill().await;

@@ -39,8 +39,9 @@ pub enum RecipeError {
 /// A full project VM recipe.
 ///
 /// Top-level container for the four blocks defined by the spec:
-/// `[recipe]`, `[base]`, one or more `[[stage]]` entries, `[output]`,
-/// and `[shutdown]`.
+/// `[recipe]`, `[base]`, Layer-3 / Layer-4 stage groups, `[output]`,
+/// and `[shutdown]`. The legacy top-level `[[stage]]` form remains
+/// accepted for backward compatibility and is interpreted as Layer 3.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recipe {
@@ -50,9 +51,18 @@ pub struct Recipe {
     /// `[base]` — parent image reference.
     pub base: BaseRef,
 
-    /// `[[stage]]` — ordered build steps.
-    #[serde(default, rename = "stage")]
+    /// Legacy `[[stage]]` — ordered Layer-3 build steps. New recipes
+    /// should use `[[layer3.stage]]` and `[[layer4.stage]]` instead.
+    #[serde(default, rename = "stage", skip_serializing_if = "Vec::is_empty")]
     pub stages: Vec<Stage>,
+
+    /// `[layer3]` — project-image stage graph.
+    #[serde(default, skip_serializing_if = "StageGroup::is_empty")]
+    pub layer3: StageGroup,
+
+    /// `[layer4]` — starting-point stage graph layered over Layer 3.
+    #[serde(default, skip_serializing_if = "StageGroup::is_empty")]
+    pub layer4: StageGroup,
 
     /// `[output]` — tagging / retention / publication.
     pub output: Output,
@@ -60,6 +70,22 @@ pub struct Recipe {
     /// `[shutdown]` — finalize / cleanup behaviour. Optional in TOML.
     #[serde(default)]
     pub shutdown: Shutdown,
+}
+
+/// Explicit recipe stage group for one layer of the image pipeline.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageGroup {
+    /// `[[layerN.stage]]` — ordered stages in this layer.
+    #[serde(default, rename = "stage", skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<Stage>,
+}
+
+impl StageGroup {
+    /// Returns true when the group declares no stages.
+    pub fn is_empty(&self) -> bool {
+        self.stages.is_empty()
+    }
 }
 
 /// `[recipe]` identification block.
@@ -214,7 +240,16 @@ pub struct Stage {
     pub name: String,
 
     /// Path to the executable script (relative to the recipe file).
+    ///
+    /// For legacy stages this script is the repair/install action. For stages
+    /// that declare `[stage.idempotence]`, the explicit repair action is used
+    /// for execution and Dockerfile lowering while this field remains a
+    /// backward-compatible script anchor.
     pub script: String,
+
+    /// Explicit idempotence contract for retry-portable stages.
+    #[serde(default, skip_serializing_if = "StageIdempotence::is_empty")]
+    pub idempotence: StageIdempotence,
 
     /// In-VM user to run the stage as. When unset the driver applies the
     /// platform-aware default (`admin` on macOS, `agent` on Linux/Windows).
@@ -225,7 +260,8 @@ pub struct Stage {
     #[serde(default)]
     pub only_if: Option<String>,
 
-    /// Per-stage timeout in seconds.
+    /// Per-stage timeout in seconds. The default is 1800 seconds; `0`
+    /// explicitly disables the execution timeout for this stage.
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
 
@@ -249,6 +285,98 @@ pub struct Stage {
     /// Host-side directories exposed inside the VM as shares.
     #[serde(default, rename = "share")]
     pub shares: Vec<StageShare>,
+}
+
+impl Stage {
+    /// Returns true when this stage declares any explicit idempotence action.
+    pub fn has_explicit_idempotence(&self) -> bool {
+        !self.idempotence.is_empty()
+    }
+
+    /// Returns true when the stage declares the full check / repair / verify
+    /// contract required by explicit Layer-3 and Layer-4 groups.
+    pub fn has_complete_idempotence_contract(&self) -> bool {
+        self.idempotence.check.is_some()
+            && self.idempotence.repair.is_some()
+            && self.idempotence.verify.is_some()
+    }
+
+    /// Effective check script, if one is declared.
+    pub fn check_script(&self) -> Option<&str> {
+        self.idempotence.check.as_ref().map(|action| action.script.as_str())
+    }
+
+    /// Effective repair/install script.
+    ///
+    /// Legacy stages use `stage.script`; explicit idempotence contracts use
+    /// `[stage.idempotence.repair].script`.
+    pub fn repair_script(&self) -> &str {
+        self.idempotence
+            .repair
+            .as_ref()
+            .map(|action| action.script.as_str())
+            .unwrap_or(self.script.as_str())
+    }
+
+    /// Effective verify script, if one is declared.
+    pub fn verify_script(&self) -> Option<&str> {
+        self.idempotence.verify.as_ref().map(|action| action.script.as_str())
+    }
+
+    /// Ordered unique script paths used by the effective idempotence contract.
+    pub fn idempotence_script_paths(&self) -> Vec<&str> {
+        let mut paths = Vec::new();
+        for path in [
+            self.check_script(),
+            Some(self.repair_script()),
+            self.verify_script(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+        paths
+    }
+}
+
+/// Stage idempotence contract.
+///
+/// A complete contract is `check`, `repair` (or `install` as a TOML alias),
+/// and `verify`. The VM and Dockerfile lowering paths run `check`; if it fails they
+/// run `repair`; then they run `verify`. Legacy stages that omit this block run
+/// `stage.script` once and rely on its exit status.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageIdempotence {
+    /// Probe whether the stage is already satisfied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<StageAction>,
+
+    /// Repair/install the stage when `check` reports drift.
+    #[serde(default, alias = "install", skip_serializing_if = "Option::is_none")]
+    pub repair: Option<StageAction>,
+
+    /// Verify the post-condition after `check` or `repair`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify: Option<StageAction>,
+}
+
+impl StageIdempotence {
+    /// Returns true when no idempotence actions are declared.
+    pub fn is_empty(&self) -> bool {
+        self.check.is_none() && self.repair.is_none() && self.verify.is_none()
+    }
+}
+
+/// One idempotence action script.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageAction {
+    /// Path to the action script, relative to the recipe root.
+    pub script: String,
 }
 
 fn default_timeout_secs() -> u64 {
@@ -470,6 +598,56 @@ impl Recipe {
         Self::from_str(&bytes)
     }
 
+    /// True when the recipe uses explicit Layer-3 / Layer-4 stage groups.
+    pub fn has_explicit_stage_groups(&self) -> bool {
+        !self.layer3.is_empty() || !self.layer4.is_empty()
+    }
+
+    /// Layer-3 project-image stages.
+    ///
+    /// Legacy `[[stage]]` recipes are treated as Layer 3 so existing recipe
+    /// files and in-memory callers remain compatible.
+    pub fn layer3_stages(&self) -> &[Stage] {
+        if self.has_explicit_stage_groups() {
+            &self.layer3.stages
+        } else {
+            &self.stages
+        }
+    }
+
+    /// Layer-4 starting-point stages.
+    pub fn layer4_stages(&self) -> &[Stage] {
+        &self.layer4.stages
+    }
+
+    /// Provider-neutral stage graph in execution order: Layer 3, then Layer 4.
+    pub fn execution_stages(&self) -> Vec<&Stage> {
+        self.layer3_stages().iter().chain(self.layer4_stages()).collect()
+    }
+
+    /// Validate a recipe for cross-OS execution where host source cannot be
+    /// mounted in-place with write-through semantics.
+    ///
+    /// Read-only source carriers and explicit delta/host-file inputs remain
+    /// portable. Writable `[[stage.share]]` mounts are rejected because they
+    /// depend on direct writes into the host checkout.
+    pub fn validate_cross_os_portability(&self) -> Result<(), RecipeError> {
+        self.validate()?;
+        for stage in self.execution_stages() {
+            for share in &stage.shares {
+                if share.mode == "rw" {
+                    return Err(RecipeError::Validation(format!(
+                        "stage '{}': cross-OS execution rejects writable host-source share \
+                         tag='{}' host='{}'; use a read-only source carrier plus an explicit \
+                         guest-local build directory or workspace delta",
+                        stage.name, share.tag, share.host
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Apply semantic validation:
     ///
     /// - `recipe.name` matches `^[a-z][a-z0-9-]*$`.
@@ -495,13 +673,37 @@ impl Recipe {
 
         validate_base_flavor(&self.base)?;
         validate_base_resources(&self.base)?;
+
+        if !self.stages.is_empty() && self.has_explicit_stage_groups() {
+            return Err(RecipeError::Validation(
+                "recipe cannot mix legacy top-level [[stage]] entries with explicit \
+                 [[layer3.stage]] / [[layer4.stage]] groups"
+                    .to_string(),
+            ));
+        }
+
         // Stage names unique.
         let mut seen = std::collections::HashSet::new();
-        for stage in &self.stages {
+        for (layer_name, stage) in self.validation_stage_entries() {
             if !seen.insert(stage.name.as_str()) {
                 return Err(RecipeError::Validation(format!(
-                    "stage name '{}' is not unique within the recipe",
+                    "stage name '{}' is not unique within the recipe stage graph",
                     stage.name
+                )));
+            }
+
+            if stage.has_explicit_idempotence() && !stage.has_complete_idempotence_contract() {
+                return Err(RecipeError::Validation(format!(
+                    "stage '{}': [stage.idempotence] must declare check, repair/install, and verify actions",
+                    stage.name
+                )));
+            }
+            if matches!(layer_name, "layer3" | "layer4")
+                && !stage.has_complete_idempotence_contract()
+            {
+                return Err(RecipeError::Validation(format!(
+                    "stage '{}': [[{}.stage]] requires an explicit idempotence contract with check, repair/install, and verify actions",
+                    stage.name, layer_name
                 )));
             }
 
@@ -510,6 +712,20 @@ impl Recipe {
                 &stage.script,
                 false,
             )?;
+            for (phase, script) in [
+                ("check", stage.check_script()),
+                ("repair", Some(stage.repair_script())),
+                ("verify", stage.verify_script()),
+            ]
+            .into_iter()
+            .filter_map(|(phase, script)| script.map(|script| (phase, script)))
+            {
+                validate_recipe_relative_path(
+                    &format!("stage '{}': idempotence.{phase}.script", stage.name),
+                    script,
+                    false,
+                )?;
+            }
 
             for input in &stage.cache_key_inputs {
                 validate_recipe_relative_path(
@@ -626,6 +842,19 @@ impl Recipe {
         }
 
         Ok(())
+    }
+
+    fn validation_stage_entries(&self) -> Vec<(&'static str, &Stage)> {
+        if self.has_explicit_stage_groups() {
+            self.layer3
+                .stages
+                .iter()
+                .map(|stage| ("layer3", stage))
+                .chain(self.layer4.stages.iter().map(|stage| ("layer4", stage)))
+                .collect()
+        } else {
+            self.stages.iter().map(|stage| ("stage", stage)).collect()
+        }
     }
 }
 
@@ -911,6 +1140,109 @@ graceful_timeout_secs = 90
         assert_eq!(retention.keep_for.as_deref(), Some("14d"));
 
         assert_eq!(recipe.shutdown.graceful_timeout_secs, 90);
+    }
+
+    #[test]
+    fn test_recipe_ir_separates_layer3_and_layer4_stages() {
+        let layered = r#"
+[recipe]
+name = "demo"
+description = "layered"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+image = "ah-linux-nixos-base"
+family = "linux-nixos-24.11"
+
+[[layer3.stage]]
+name = "project-image"
+script = "stages/l3-repair.sh"
+
+[layer3.stage.idempotence.check]
+script = "stages/l3-check.sh"
+
+[layer3.stage.idempotence.repair]
+script = "stages/l3-repair.sh"
+
+[layer3.stage.idempotence.verify]
+script = "stages/l3-verify.sh"
+
+[[layer4.stage]]
+name = "starting-point"
+script = "stages/l4-repair.sh"
+
+[layer4.stage.idempotence.check]
+script = "stages/l4-check.sh"
+
+[layer4.stage.idempotence.repair]
+script = "stages/l4-repair.sh"
+
+[layer4.stage.idempotence.verify]
+script = "stages/l4-verify.sh"
+
+[output]
+tags = ["latest"]
+"#;
+        let recipe = Recipe::from_str(layered).expect("layered recipe parses");
+        assert!(
+            recipe.stages.is_empty(),
+            "new IR should not use legacy [[stage]]"
+        );
+        assert_eq!(
+            recipe
+                .layer3_stages()
+                .iter()
+                .map(|stage| stage.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["project-image"]
+        );
+        assert_eq!(
+            recipe
+                .layer4_stages()
+                .iter()
+                .map(|stage| stage.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["starting-point"]
+        );
+        assert_eq!(
+            recipe
+                .execution_stages()
+                .into_iter()
+                .map(|stage| stage.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["project-image", "starting-point"]
+        );
+
+        let plan = crate::cloud::plan_cloud_vm_build(&recipe).expect("cloud plan");
+        assert_eq!(plan.stages.len(), 2);
+        assert_eq!(plan.stages[0].layer, crate::cloud::RecipeLayer::Layer3);
+        assert_eq!(plan.stages[1].layer, crate::cloud::RecipeLayer::Layer4);
+        assert_eq!(
+            plan.stages[0].check_script.as_deref(),
+            Some("stages/l3-check.sh")
+        );
+        assert_eq!(plan.stages[0].repair_script, "stages/l3-repair.sh");
+        assert_eq!(
+            plan.stages[0].verify_script.as_deref(),
+            Some("stages/l3-verify.sh")
+        );
+
+        let ambiguous = layered.replace(
+            "[output]\ntags = [\"latest\"]",
+            r#"
+[[stage]]
+name = "legacy"
+script = "stages/legacy.sh"
+
+[output]
+tags = ["latest"]
+"#,
+        );
+        let err = Recipe::from_str(&ambiguous).expect_err("mixed legacy and explicit groups");
+        assert!(
+            err.to_string().contains("cannot mix legacy top-level [[stage]]"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -1731,6 +2063,44 @@ tags = ["latest"]
         let msg = format!("{err}");
         assert!(
             msg.contains("devcontainer [[stage.share]].mode must be 'ro'"),
+            "got: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_recipe_rejects_nonportable_in_place_cross_os_mount() {
+        let recipe = Recipe::from_str(
+            r#"
+[recipe]
+name = "x"
+description = "y"
+output_image_pattern = "z"
+
+[base]
+kind = "vm"
+image = "ah-linux-nixos-base"
+family = "linux-nixos-24.11"
+
+[[stage]]
+name = "s"
+script = "a.sh"
+
+[[stage.share]]
+host = "."
+tag = "workspaces"
+mode = "rw"
+
+[output]
+tags = ["latest"]
+"#,
+        )
+        .expect("local VM recipes may still parse writable shares");
+
+        let err = crate::cloud::plan_cloud_vm_build(&recipe)
+            .expect_err("cloud/cross-OS plan must reject writable host source mounts");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("cross-OS execution rejects writable host-source share"),
             "got: {msg}"
         );
     }

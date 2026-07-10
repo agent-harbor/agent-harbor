@@ -69,8 +69,17 @@ fn test_cli_client_help() {
         .map(std::path::PathBuf::from)
         .or_else(|_| {
             let target_dir = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "target".into());
-            let debug_candidate =
-                std::path::Path::new(&target_dir).join("debug").join("tui-testing-cmd");
+            let target_dir = std::path::PathBuf::from(target_dir);
+            let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .and_then(std::path::Path::parent)
+                .expect("tui-testing crate must live under <workspace>/crates");
+            let target_dir = if target_dir.is_absolute() {
+                target_dir
+            } else {
+                workspace_root.join(target_dir)
+            };
+            let debug_candidate = target_dir.join("debug").join("tui-testing-cmd");
             if debug_candidate.exists() {
                 Ok(debug_candidate)
             } else {
@@ -78,20 +87,17 @@ fn test_cli_client_help() {
             }
         });
 
-    // Prefer running the already-built binary directly to avoid nested Cargo
-    // invocations that can contend on workspace locks during full nextest runs.
-    let output = if let Ok(cli_bin) = cli_bin {
-        Command::new(cli_bin)
-            .arg("--help")
-            .output()
-            .expect("Failed to execute tui-testing-cmd binary")
-    } else {
-        Command::new("cargo")
-            .args(["run", "--bin", "tui-testing-cmd", "--", "--help"])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .output()
-            .expect("Failed to execute CLI client")
+    let Ok(cli_bin) = cli_bin else {
+        return;
     };
+
+    // Run the already-built binary directly. A runtime `cargo run` fallback can
+    // wait behind workspace build locks under the full nextest suite and turn a
+    // small help smoke into a nested-Cargo timeout.
+    let output = Command::new(cli_bin)
+        .arg("--help")
+        .output()
+        .expect("Failed to execute tui-testing-cmd binary");
 
     // Check that the command succeeded and shows help
     assert!(

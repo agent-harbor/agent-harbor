@@ -46,6 +46,7 @@ struct M3Env {
     task_manager_sock: PathBuf,
     acp_sock: PathBuf,
     recordings_dir: PathBuf,
+    daemon_db_path: PathBuf,
     evidence_dir: PathBuf,
     activation_store: PathBuf,
     ah_bin: PathBuf,
@@ -68,6 +69,7 @@ impl M3Env {
         let runtime_dir = root.join("runtime");
         let evidence_dir = root.join("evidence");
         let recordings_dir = root.join("recordings");
+        let daemon_db_path = root.join("daemon.sqlite");
         let activation_store = root.join("activation-store");
         std::fs::create_dir_all(runtime_dir.join("agentharbor"))?;
         std::fs::create_dir_all(&evidence_dir)?;
@@ -82,6 +84,7 @@ impl M3Env {
             ah_home,
             runtime_dir,
             recordings_dir,
+            daemon_db_path,
             evidence_dir,
             activation_store,
             ah_bin: ah_bin.to_path_buf(),
@@ -97,6 +100,7 @@ impl M3Env {
             .env("XDG_RUNTIME_DIR", &self.runtime_dir)
             .env("AH_SOCKET_DIR", &self.runtime_dir)
             .env("AH_RECORDINGS_DIR", &self.recordings_dir)
+            .env("AH_DAEMON_DB_PATH", &self.daemon_db_path)
             .env("AH_ACTIVATION_STORE", &self.activation_store)
             .env("AH_DAEMON_PAYLOAD_VERSION", "unset")
             .stdin(Stdio::null())
@@ -107,15 +111,11 @@ impl M3Env {
 }
 
 fn socket_safe_temp_base() -> PathBuf {
-    #[cfg(target_os = "macos")]
-    {
-        PathBuf::from("/tmp")
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        std::env::temp_dir()
-    }
+    // The test suite deliberately points TMPDIR at a long per-run directory.
+    // These tests bind Unix sockets below their temp root, so use a short root
+    // everywhere instead of inheriting a path that can exceed SUN_LEN before
+    // the product code under test starts.
+    PathBuf::from("/tmp")
 }
 
 fn runner_session_sock_path(env: &M3Env, session_id: &str) -> PathBuf {

@@ -15,7 +15,7 @@ if [ -n "${BITBUCKET_TOKEN:-}" ]; then
 fi
 if [ -n "$NETRC_CONTENT" ]; then
   echo "Configuring ~/.netrc for git authentication"
-  printf "%s" "$NETRC_CONTENT" > "$HOME/.netrc"
+  printf "%s" "$NETRC_CONTENT" >"$HOME/.netrc"
   chmod 600 "$HOME/.netrc"
   GET_TASK_CMD="get-task --autopush"
 else
@@ -24,7 +24,7 @@ fi
 
 # Create AGENTS.md file if we can write to the parent directory
 if [ -w "$(dirname "$AH_DIR")" ]; then
-  cat > ../AGENTS.md << EOF
+  cat >../AGENTS.md <<EOF
 When you a given a task description or developer instructions that
 just state "go", execute the shell command \`${GET_TASK_CMD}\` under
 the repository root and follow the instructions provided in the output.
@@ -52,16 +52,10 @@ else
 fi
 
 . "$AH_DIR/common-pre-setup"
+. "$AH_DIR/common-setup-env"
 
 SETUP_ENV="$("$AH_DIR/bin/get-task" --get-setup-env 2>/dev/null)"
-if [ -n "$SETUP_ENV" ]; then
-  # Export each line as an environment variable
-  while IFS= read -r line; do
-    export "$line"
-  done <<EOF
-$SETUP_ENV
-EOF
-fi
+ah_export_setup_env "$SETUP_ENV"
 
 if [ -f .agents/codex-setup ]; then
   .agents/codex-setup

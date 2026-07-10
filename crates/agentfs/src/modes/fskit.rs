@@ -108,7 +108,12 @@ pub(crate) mod fskit_impl {
     const BUMP_ALLOCATOR_BLOCK_SIZE: u64 = 4096;
 
     /// Maximum number of retries when verifying the mount succeeded.
-    const MOUNT_VERIFY_RETRIES: u32 = 20;
+    ///
+    /// FSKit can report `mount -F` completion before the extension-published
+    /// volume appears in the mount table, especially when the full Rust suite is
+    /// concurrently exercising daemon-backed filesystems. Keep this bounded, but
+    /// give the system extension enough time to publish the successful mount.
+    const MOUNT_VERIFY_RETRIES: u32 = 120;
 
     /// Delay between mount verification retries.
     const MOUNT_VERIFY_DELAY: Duration = Duration::from_millis(250);
@@ -146,6 +151,55 @@ pub(crate) mod fskit_impl {
         /// Temporary directory that owns the backing image and mount point.
         /// Dropped automatically during cleanup, removing all contained files.
         _temp_dir: TempDir,
+    }
+
+    impl Drop for FSKitState {
+        /// Best-effort safety net for the case where a mount is dropped without
+        /// a successful `teardown()` - e.g. a panic between `setup()` and
+        /// `teardown()`. Without this, the raw `hdiutil` attachment leaks into
+        /// macOS `fskitd`, which leaks a file descriptor per attached image and
+        /// eventually wedges every FSKit mount (it is SIP-protected and cannot
+        /// be restarted, so recovery then requires a reboot).
+        ///
+        /// `teardown()` clears `device_path` after detaching, so this is a
+        /// no-op on the normal path. This runs synchronously (`Drop` cannot
+        /// await) and cannot help when the process is hard-killed (SIGKILL) -
+        /// the shared `scripts/cleanup-leaked-fskit-attachments.sh` sweep covers
+        /// that remaining case.
+        fn drop(&mut self) {
+            if self.device_path.is_empty() {
+                return;
+            }
+            warn!(
+                "FSKitState dropped without teardown; detaching leaked device {}",
+                self.device_path
+            );
+            // Clean `umount` only — NOT `umount -f`. A forced unmount does not
+            // tear down the FileProvider-backed FSKit volume; it leaves a zombie
+            // that stays registered in livefsd (blocking future mounts at this
+            // path with error 516) and keeps the device pinned. A clean umount
+            // removes the registration; then the device detaches normally.
+            let _ = std::process::Command::new("umount").arg(&self.mount_point).output();
+            let _ = std::process::Command::new("hdiutil")
+                .args(["detach", "-force"])
+                .arg(&self.device_path)
+                .output();
+        }
+    }
+
+    struct MountCommandOutcome {
+        status_code: Option<i32>,
+        stdout: String,
+        stderr: String,
+    }
+
+    impl MountCommandOutcome {
+        fn describe(&self) -> String {
+            format!(
+                "mount -F exit={:?}, stdout={:?}, stderr={:?}",
+                self.status_code, self.stdout, self.stderr
+            )
+        }
     }
 
     /// Check if the AgentFS FSKit extension is activated.
@@ -313,22 +367,10 @@ pub(crate) mod fskit_impl {
         })
     }
 
-    /// Mount the FSKit filesystem using `mount -F`.
-    ///
-    /// Runs `mount -F -t AgentHarborFS <device> <mount_point>`. This command
-    /// may print "Unable to invoke task" to stderr and exit non-zero even when
-    /// the mount actually succeeds (a known macOS quirk). Therefore, the mount
-    /// is always verified separately using `mount | grep`.
-    async fn mount_fskit(
+    async fn run_mount_command(
         device_path: &str,
         mount_point: &std::path::Path,
-    ) -> Result<(), AgentFsError> {
-        info!(
-            "Mounting FSKit filesystem: device={}, mount_point={}",
-            device_path,
-            mount_point.display()
-        );
-
+    ) -> Result<MountCommandOutcome, AgentFsError> {
         let output = Command::new("mount")
             .args([
                 "-F",
@@ -343,16 +385,76 @@ pub(crate) mod fskit_impl {
 
         // Log but don't fail on non-zero exit - mount -F often reports errors
         // even when the mount succeeds. We verify with `mount | grep` below.
+        let outcome = MountCommandOutcome {
+            status_code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).trim().to_string(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        };
+
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
             debug!(
                 "mount -F exited with status {} (this may be normal): {}",
                 output.status.code().unwrap_or(-1),
-                stderr.trim()
+                outcome.stderr
             );
         }
 
-        Ok(())
+        Ok(outcome)
+    }
+
+    async fn refresh_fskit_agent_after_mount_failure() {
+        warn!("Refreshing fskit_agent after FSKit mount failure");
+
+        let output = match Command::new("pgrep").arg("fskit_agent").output().await {
+            Ok(output) => output,
+            Err(err) => {
+                warn!(error = %err, "failed to locate fskit_agent for refresh");
+                return;
+            }
+        };
+
+        let Some(pid) = String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .next()
+            .map(str::to_owned)
+        else {
+            warn!("fskit_agent was not running during FSKit mount refresh");
+            return;
+        };
+
+        if let Err(err) = Command::new("kill").args(["-HUP", &pid]).output().await {
+            warn!(pid = %pid, error = %err, "failed to signal fskit_agent for refresh");
+            return;
+        }
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+
+    /// Mount the FSKit filesystem using `mount -F`.
+    ///
+    /// Runs `mount -F -t AgentHarborFS <device> <mount_point>`. This command
+    /// may print "Unable to invoke task" to stderr and exit non-zero even when
+    /// the mount actually succeeds (a known macOS quirk). Therefore, the mount
+    /// is always verified separately using `mount | grep`.
+    async fn mount_fskit(
+        device_path: &str,
+        mount_point: &std::path::Path,
+    ) -> Result<MountCommandOutcome, AgentFsError> {
+        info!(
+            "Mounting FSKit filesystem: device={}, mount_point={}",
+            device_path,
+            mount_point.display()
+        );
+
+        let first_outcome = run_mount_command(device_path, mount_point).await?;
+        tokio::time::sleep(MOUNT_VERIFY_DELAY).await;
+        let mount_candidates = mount_visibility_candidates(mount_point);
+        if mount_table_contains_any(&mount_candidates).await? {
+            return Ok(first_outcome);
+        }
+
+        refresh_fskit_agent_after_mount_failure().await;
+        run_mount_command(device_path, mount_point).await
     }
 
     fn push_unique_candidate(candidates: &mut Vec<String>, candidate: String) {
@@ -440,18 +542,10 @@ pub(crate) mod fskit_impl {
         )))
     }
 
-    async fn run_umount(target: &str, force: bool) -> Result<std::process::Output, std::io::Error> {
-        let mut command = Command::new("umount");
-        if force {
-            command.arg("-f");
-        }
-        command.arg(target).output().await
-    }
-
-    async fn run_diskutil_force_unmount(
-        target: &str,
-    ) -> Result<std::process::Output, std::io::Error> {
-        Command::new("diskutil").args(["unmount", "force", target]).output().await
+    /// Run a CLEAN `umount` (never `-f`). Forcing does not tear down a
+    /// FileProvider-backed FSKit volume; it leaves a zombie registration.
+    async fn run_umount(target: &str) -> Result<std::process::Output, std::io::Error> {
+        Command::new("umount").arg(target).output().await
     }
 
     async fn wait_until_unmounted(mount_candidates: &[String]) -> Result<bool, AgentFsError> {
@@ -484,98 +578,95 @@ pub(crate) mod fskit_impl {
 
         let mut errors = Vec::new();
 
-        for force in [false, true] {
-            for attempt in 1..=UNMOUNT_COMMAND_RETRIES {
-                for candidate in &mount_candidates {
-                    match run_umount(candidate, force).await {
-                        Ok(output) if output.status.success() => {
-                            debug!(
-                                target = %candidate,
-                                force,
-                                attempt,
-                                "umount command succeeded; verifying mount table"
-                            );
-                            if wait_until_unmounted(&mount_candidates).await? {
-                                return Ok(());
-                            }
-                            errors.push(format!(
-                                "umount{} {candidate} reported success but mount remained visible",
-                                if force { " -f" } else { "" }
-                            ));
+        // Only ever CLEAN `umount`. A forced unmount (`umount -f` /
+        // `diskutil unmount force`) does NOT tear down a FileProvider-backed
+        // FSKit volume — it leaves a "zombie": the volume stays registered in
+        // livefsd (so the next mount at this path fails with LiveFS error 516)
+        // and the backing device stays pinned by fskitd. If a clean umount
+        // cannot succeed, the mount is genuinely wedged; we return an error so
+        // the caller can escalate to a full fskitd reset (see the daemon's
+        // reset operation) rather than silently zombifying the mount point.
+        for attempt in 1..=UNMOUNT_COMMAND_RETRIES {
+            for candidate in &mount_candidates {
+                match run_umount(candidate).await {
+                    Ok(output) if output.status.success() => {
+                        debug!(
+                            target = %candidate,
+                            attempt,
+                            "umount command succeeded; verifying mount table"
+                        );
+                        if wait_until_unmounted(&mount_candidates).await? {
+                            return Ok(());
                         }
-                        Ok(output) => {
-                            let stderr = String::from_utf8_lossy(&output.stderr);
-                            let message = format!(
-                                "umount{} {candidate} failed with status {:?}: {}",
-                                if force { " -f" } else { "" },
-                                output.status.code(),
-                                stderr.trim()
-                            );
-                            if force {
-                                warn!("{message}");
-                            } else {
-                                debug!("{message}");
-                            }
-                            errors.push(message);
-                        }
-                        Err(e) => {
-                            let message = format!(
-                                "failed to run umount{} {candidate}: {e}",
-                                if force { " -f" } else { "" }
-                            );
-                            warn!("{message}");
-                            errors.push(message);
-                        }
+                        errors.push(format!(
+                            "umount {candidate} reported success but mount remained visible"
+                        ));
+                    }
+                    Ok(output) => {
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        let message = format!(
+                            "umount {candidate} failed with status {:?}: {}",
+                            output.status.code(),
+                            stderr.trim()
+                        );
+                        debug!("{message}");
+                        errors.push(message);
+                    }
+                    Err(e) => {
+                        let message = format!("failed to run umount {candidate}: {e}");
+                        warn!("{message}");
+                        errors.push(message);
                     }
                 }
-
-                if !mount_table_contains_any(&mount_candidates).await? {
-                    return Ok(());
-                }
-
-                sleep(UNMOUNT_RETRY_DELAY).await;
             }
-        }
 
-        warn!(
-            candidates = ?mount_candidates,
-            "umount retries exhausted, trying diskutil force unmount"
-        );
-
-        for candidate in &mount_candidates {
-            match run_diskutil_force_unmount(candidate).await {
-                Ok(output) if output.status.success() => {
-                    debug!("diskutil force-unmounted {} successfully", candidate);
-                    if wait_until_unmounted(&mount_candidates).await? {
-                        return Ok(());
-                    }
-                    errors.push(format!(
-                        "diskutil unmount force {candidate} reported success but mount remained visible"
-                    ));
-                }
-                Ok(output) => {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    let message = format!(
-                        "diskutil unmount force {candidate} failed with status {:?}: {}",
-                        output.status.code(),
-                        stderr.trim()
-                    );
-                    warn!("{message}");
-                    errors.push(message);
-                }
-                Err(e) => {
-                    let message = format!("failed to run diskutil unmount force {candidate}: {e}");
-                    warn!("{message}");
-                    errors.push(message);
-                }
+            if !mount_table_contains_any(&mount_candidates).await? {
+                return Ok(());
             }
+
+            sleep(UNMOUNT_RETRY_DELAY).await;
         }
 
         Err(AgentFsError::MountFailed(format!(
-            "Failed to unmount FSKit mount at any of {:?}: {}",
+            "Failed to cleanly unmount FSKit mount at any of {:?} (refusing to \
+             force-unmount, which would leave a zombie livefsd registration; a \
+             full fskitd reset is required): {}",
             mount_candidates,
             errors.join("; ")
         )))
+    }
+
+    /// Escalate a wedged FSKit teardown to the privileged daemon's reboot-free
+    /// `fskitd` reset (Task-Resource-Management M0). Best-effort: returns a
+    /// human-readable note describing the escalation outcome, which the caller
+    /// folds into the teardown error for diagnosis.
+    ///
+    /// NOTE on the live-mount interaction: the daemon reset refuses while a live
+    /// `AgentHarborFS` mount is still present (it is designed for the
+    /// *post-unmount* leaked-registration / descriptor-exhaustion case,
+    /// FsKit-Resource-Management.md §3.4 step 1). When a clean umount is
+    /// genuinely exhausted the volume may still be listed, in which case the
+    /// reset reports a refusal here rather than tearing down a live mount — that
+    /// refusal is surfaced (not swallowed) so an operator can act.
+    async fn escalate_teardown_to_daemon_reset() -> String {
+        use ah_fs_snapshots_daemon::client::DaemonClient;
+
+        // The client is blocking I/O; run it off the async runtime.
+        let result = tokio::task::spawn_blocking(|| DaemonClient::new().reset_fskitd(false)).await;
+        match result {
+            Ok(Ok(message)) => {
+                info!("escalated wedged FSKit teardown to daemon fskitd reset: {message}");
+                format!("escalated to daemon fskitd reset: {message}")
+            }
+            Ok(Err(err)) => {
+                warn!("daemon fskitd reset escalation failed: {err}");
+                format!("daemon fskitd reset escalation failed: {err}")
+            }
+            Err(join_err) => {
+                warn!("daemon fskitd reset escalation task panicked: {join_err}");
+                format!("daemon fskitd reset escalation task error: {join_err}")
+            }
+        }
     }
 
     /// Wait for the filesystem to become ready after mounting.
@@ -716,6 +807,19 @@ pub(crate) mod fskit_impl {
             let guard = self.state.lock().unwrap();
             guard.as_ref().map(|s| (s.device_path.clone(), s.backing_image.clone()))
         }
+
+        /// Disarm the [`FSKitState`] `Drop` safety net after the backing
+        /// device's ownership has been transferred elsewhere - e.g. saved to
+        /// the resource pool for reuse via [`device_info`](Self::device_info).
+        ///
+        /// Without this, dropping the mode after saving the device to the pool
+        /// would `hdiutil detach` the very device the pool intends to reuse,
+        /// silently invalidating the pooled entry.
+        pub fn release_device_ownership(&self) {
+            if let Some(state) = self.state.lock().unwrap().as_mut() {
+                state.device_path.clear();
+            }
+        }
     }
 
     impl Default for FSKitMode {
@@ -775,20 +879,23 @@ pub(crate) mod fskit_impl {
 
             // Step 6: Mount the FSKit filesystem.
             // If mount fails, we need to detach the device before returning.
-            if let Err(e) = mount_fskit(&device_path, &mount_point).await {
-                let _ = detach_device(&device_path).await;
-                return Err(e);
-            }
+            let mount_outcome = match mount_fskit(&device_path, &mount_point).await {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    let _ = detach_device(&device_path).await;
+                    return Err(e);
+                }
+            };
 
-            // Step 7: Verify the mount is visible in the mount table.
-            // mount -F may report success/failure unreliably, so we always verify.
             if let Err(e) = verify_mount(&mount_point).await {
-                let _ = unmount(&mount_point).await;
                 let _ = detach_device(&device_path).await;
-                return Err(e);
+                return Err(AgentFsError::MountFailed(format!(
+                    "{e}; {}",
+                    mount_outcome.describe()
+                )));
             }
 
-            // Step 8: Wait for the filesystem to be ready for I/O.
+            // Step 7: Wait for the filesystem to be ready for I/O.
             if let Err(e) = wait_for_filesystem_ready(&mount_point, config.timeout).await {
                 // Clean up on failure: unmount then detach
                 let _ = unmount(&mount_point).await;
@@ -802,7 +909,7 @@ pub(crate) mod fskit_impl {
                 device_path
             );
 
-            // Step 9: Configure BumpAllocator backstore if requested.
+            // Step 8: Configure BumpAllocator backstore if requested.
             // This sets the `user.afs.backstore` xattr on the mount root, which
             // the Swift extension handles by calling af_set_backstore() FFI to
             // switch the FsCore from InMemory to BumpAllocator mode.
@@ -888,20 +995,25 @@ pub(crate) mod fskit_impl {
                 guard.take()
             };
 
-            if let Some(state) = state_opt {
+            if let Some(mut state) = state_opt {
                 info!(
                     "Tearing down FSKit mount: mount_point={}, device={}",
                     state.mount_point.display(),
                     state.device_path
                 );
 
-                // Step 1: Unmount the filesystem (with force fallback)
+                // Step 1: Unmount the filesystem cleanly. `unmount` refuses to
+                // force-unmount (which would leave a zombie livefsd
+                // registration), so an Err here means the clean umount is
+                // genuinely exhausted. Escalate to the privileged daemon's
+                // reboot-free fskitd reset rather than surfacing a raw error.
                 if let Err(err) = unmount(&state.mount_point).await {
+                    let reset_note = escalate_teardown_to_daemon_reset().await;
                     let mut guard = self.state.lock().unwrap();
                     if guard.is_none() {
                         *guard = Some(state);
                     }
-                    return Err(err);
+                    return Err(AgentFsError::MountFailed(format!("{err}; {reset_note}")));
                 }
 
                 // Step 2: Detach the backing device
@@ -912,6 +1024,10 @@ pub(crate) mod fskit_impl {
                     }
                     return Err(err);
                 }
+
+                // Detach succeeded: disarm the `Drop` safety net so the state
+                // drop below does not issue a redundant `hdiutil detach`.
+                state.device_path.clear();
 
                 // Step 3: _temp_dir is dropped here, cleaning up the backing
                 // image and mount point directory automatically.
@@ -954,6 +1070,9 @@ mod fskit_impl {
         pub fn device_info(&self) -> Option<(String, std::path::PathBuf)> {
             None
         }
+
+        /// Stub: no-op on non-macOS platforms (no backing device exists).
+        pub fn release_device_ownership(&self) {}
     }
 
     impl Default for FSKitMode {

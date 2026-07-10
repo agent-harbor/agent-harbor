@@ -82,6 +82,9 @@ function M.unwrap_sub_agent(event)
     json = raw
   elseif type(raw) == "table" then
     json = bytes_to_string(raw)
+    if not json then
+      return raw
+    end
   end
   if type(json) ~= "string" or json == "" then
     return nil
@@ -95,7 +98,7 @@ end
 
 -- Returns the "effective" event seen by the user. For sub_agent envelopes
 -- (fan-out from a child session into the parent task's timeline) this
--- returns the inner SessionEvent so the rest of the render pipeline acts
+-- returns the innermost SessionEvent so the rest of the render pipeline acts
 -- on the actual agent output ("Review approved", "Supervisor marked …",
 -- a file_edit, a tool_use, …). For non-sub_agent events it returns the
 -- event unchanged.
@@ -103,14 +106,19 @@ function M.effective_event(event)
   if type(event) ~= "table" then
     return event
   end
-  local raw_type = M.text_field("type", event)
-  if raw_type == "sub_agent" then
-    local inner = M.unwrap_sub_agent(event)
-    if inner then
-      return inner
+  local current = event
+  for _ = 1, 16 do
+    local raw_type = M.text_field("type", current)
+    if raw_type ~= "sub_agent" then
+      return current
     end
+    local inner = M.unwrap_sub_agent(current)
+    if not inner then
+      return current
+    end
+    current = inner
   end
-  return event
+  return current
 end
 
 function M.event_type(event)

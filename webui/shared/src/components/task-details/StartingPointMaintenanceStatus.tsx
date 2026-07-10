@@ -1,0 +1,148 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+import { Show, type JSX } from 'solid-js';
+
+import type { TaskDetailsStartingPointMaintenanceVM } from '../../viewmodel/task-details-starting-point-maintenance-vm.js';
+
+export interface StartingPointMaintenanceStatusProps {
+  status: TaskDetailsStartingPointMaintenanceVM | null | undefined;
+  class?: string;
+}
+
+function rootTone(status: TaskDetailsStartingPointMaintenanceVM): string {
+  if (status.isInFlight) return 'border-cyan-500/25 bg-cyan-500/10';
+  if (status.outcome === 'failed' || status.outcome === 'backing-off') {
+    return 'border-red-500/25 bg-red-500/10';
+  }
+  return 'border-emerald-500/25 bg-emerald-500/10';
+}
+
+function stateTone(status: TaskDetailsStartingPointMaintenanceVM): string {
+  if (status.isInFlight) return 'text-brand';
+  if (status.outcome === 'failed' || status.outcome === 'backing-off') return 'text-status-error';
+  return 'text-status-success';
+}
+
+export function StartingPointMaintenanceStatus(
+  props: StartingPointMaintenanceStatusProps,
+): JSX.Element {
+  const title = () => {
+    const status = props.status;
+    if (!status) return '';
+    return [
+      `${status.repoUrl} ${status.refName}`,
+      status.message,
+      status.resolvedSourceCommit ? `commit ${status.resolvedSourceCommit}` : undefined,
+      status.selectedArtifactIdentity ? `artifact ${status.selectedArtifactIdentity}` : undefined,
+      status.previousArtifactIdentity
+        ? `previous artifact ${status.previousArtifactIdentity}`
+        : undefined,
+      status.nextRetryAt ? `next retry ${status.nextRetryAt}` : undefined,
+    ]
+      .filter(Boolean)
+      .join(' | ');
+  };
+
+  return (
+    <Show when={props.status}>
+      {status => (
+        <div
+          class={`
+            inline-flex max-w-full min-w-0 items-center gap-1.5 rounded border
+            px-2 py-1 text-[11px] leading-none text-secondary
+            ${rootTone(status())}
+            ${props.class ?? ''}
+          `}
+          title={title()}
+          data-testid="task-details-starting-point-maintenance-status"
+        >
+          <span class="flex-none font-medium text-primary">{status().title}</span>
+          <span
+            class={`flex-none font-medium ${stateTone(status())}`}
+            data-testid="task-details-starting-point-maintenance-state"
+          >
+            {status().stateLabel}
+          </span>
+          <Show when={status().outcome}>
+            {outcome => (
+              <span class="sr-only" data-testid="task-details-starting-point-maintenance-outcome">
+                {outcome()}
+              </span>
+            )}
+          </Show>
+          <Show when={status().resolvedSourceCommit}>
+            {commit => (
+              <code
+                class="max-w-24 truncate font-mono text-[10px] text-primary"
+                data-testid="task-details-starting-point-maintenance-commit"
+              >
+                {commit()}
+              </code>
+            )}
+          </Show>
+          <Show when={status().selectedArtifactIdentity}>
+            {identity => (
+              <>
+                <span class="flex-none text-muted">artifact</span>
+                <code
+                  class="max-w-36 truncate font-mono text-[10px] text-primary"
+                  data-testid="task-details-starting-point-maintenance-selected-artifact"
+                >
+                  {identity()}
+                </code>
+              </>
+            )}
+          </Show>
+          <Show when={!status().selectedArtifactIdentity && status().previousArtifactIdentity}>
+            {identity => (
+              <>
+                <span class="flex-none text-muted">previous</span>
+                <code
+                  class="max-w-36 truncate font-mono text-[10px] text-primary"
+                  data-testid="task-details-starting-point-maintenance-previous-artifact"
+                >
+                  {identity()}
+                </code>
+              </>
+            )}
+          </Show>
+          <Show when={status().message}>
+            {message => (
+              <span
+                class="max-w-48 truncate text-muted"
+                data-testid="task-details-starting-point-maintenance-message"
+              >
+                {message()}
+              </span>
+            )}
+          </Show>
+          <Show when={status().consecutiveFailures}>
+            {failures => (
+              <span
+                class="flex-none text-status-error"
+                data-testid="task-details-starting-point-maintenance-failures"
+              >
+                {failures()} failures
+              </span>
+            )}
+          </Show>
+          <Show when={status().nextRetryAt}>
+            {nextRetry => (
+              <span
+                class="max-w-36 truncate text-status-warning"
+                data-testid="task-details-starting-point-maintenance-next-retry"
+              >
+                retry {nextRetry()}
+              </span>
+            )}
+          </Show>
+        </div>
+      )}
+    </Show>
+  );
+}
+
+export default StartingPointMaintenanceStatus;

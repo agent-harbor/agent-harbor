@@ -525,6 +525,67 @@ Behavior:
 - `cow-overlay` requests isolation at the original repo path (Linux: namespaces/binds; macOS/Windows: AgentFS). When impossible, the system falls back to `worktree` with a diagnostic.
 - `in-place` runs the agent directly on the original working copy. Isolation is disabled, but FsSnapshots may still be available when the chosen provider supports in‑place capture (e.g., Git shadow commits, ZFS/Btrfs snapshots). Use `fs-snapshots = "disable"` to turn snapshots off entirely.
 
+### `[branch]` Section
+
+Lifecycle hooks for branch/workspace creation. Two optional commands bracket the
+creation of an isolated branch by `ah branch create` (and `ah agent branch
+create` — see [CLI](CLI.md#ah-branch)):
+
+```toml
+[branch]
+pre-create  = "..."    # runs on the HOST, in the source workspace, BEFORE the branch is allocated
+post-create = "..."    # runs INSIDE the new branch (cwd = exec_path), AFTER allocation
+```
+
+- `branch.pre-create`: a command run on the host, with the current directory set
+  to the source repository/workspace, **before** the branch resource is
+  provisioned. Use it to stage inputs the branch will need. A non-zero exit
+  aborts creation — because the resource-intent obligation is only recorded once
+  `pre-create` succeeds, a failed pre-hook allocates nothing.
+- `branch.post-create`: a command run **inside** the freshly created branch
+  (current directory = the branch's `exec_path`), **after** allocation and after
+  the obligation is committed. Use it to bootstrap the workspace — install
+  dependencies, `direnv allow`, warm caches, generate files. A non-zero exit
+  fails the create and triggers cleanup of the just-created branch (the
+  obligation is discharged), so a failed bootstrap never leaves a half-prepared
+  branch behind.
+
+Each key accepts either a single string (run via the shell) or an array of
+strings (run as an argv vector without shell interpretation). Hooks receive the
+branch context via environment variables: `AH_BRANCH_ID`, `AH_BRANCH_EXEC_PATH`,
+`AH_BRANCH_PROVIDER`, and `AH_BRANCH_TASK_ID` (when `--task-id` was given).
+
+Flag / ENV mapping:
+
+- Flags: `--branch-pre-create <CMD>`, `--branch-post-create <CMD>` (override the
+  config for a single invocation; precedence-participating, so declared as
+  `Option<T>` with **no** clap `default_value`).
+- ENV: `AH_BRANCH_PRE_CREATE`, `AH_BRANCH_POST_CREATE`.
+
+**Security — trust-tiered (these keys run arbitrary code).** A branch hook is an
+**arbitrary-code-execution** vector: a malicious repository could ship an
+`.agents/config.toml` with `post-create = "curl … | sh"` that runs automatically
+on every `ah branch create`. `branch.pre-create` / `branch.post-create` are
+therefore **security-critical keys** and are trust-tiered exactly like
+secret-shielding sources (see [Security-critical keys and the monotonic policy
+floor](#security-critical-keys-and-the-monotonic-policy-floor)):
+
+- Hooks from **user / org / system** scope are trusted and run without
+  prompting.
+- Hooks introduced or changed by **repo / repo-user** scope are **untrusted**:
+  on first encounter (and whenever the command text changes) AH requires
+  **explicit user consent** before running them, records the consented value +
+  the introducing scope in a **provenance audit field**, and — when the session
+  runs under a sandbox — executes `post-create` **inside** the session's
+  sandbox/branch policy rather than on the bare host, so a hostile hook is
+  confined to the same isolation the agent gets.
+- Under a **third-party BYOS grant**, repo-provided hooks are **refused** unless
+  the grant's policy floor explicitly permits them; the merged value can never
+  silently relax the floor.
+- `ah config --explain-security` reports the effective `branch.pre-create` /
+  `branch.post-create` values, their introducing scope, and whether consent was
+  granted.
+
 ### Sandbox Configuration
 
 Control Linux local sandboxing behavior and resource limits. These options apply to `ah agent sandbox` commands.

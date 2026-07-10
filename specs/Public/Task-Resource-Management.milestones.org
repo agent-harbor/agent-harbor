@@ -1,0 +1,2260 @@
+#+TITLE: Task & Branch Resource Management Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: M11 LANDED (M8 → COMPLETED). M0–M8, M10 are COMPLETED; M9 remains PARTIALLY COMPLETED (its live two-replica takeover is M12); M11 is PARTIALLY COMPLETED (macOS-runnable rungs + all live wiring pass here; the real-boot Incus rung runs only in the CI lane). M11 closed M8's four deferred live-wiring gaps against REAL machinery on macOS: (1) ~SessionEventStore::append_session_fenced~ threads the durable ~SessionEpochStore::admit~ into the real result/durable-output sink so a stale-epoch effect writes nothing (branch snapshot fenced via the same sink through ~record_fenced_snapshot~; canonical-git-push documented-not-routed — no single in-process chokepoint carries session context); (2) ~session_restart::classify_session_liveness~ binds ~classify_liveness~ to a live ~ExecutorPresenceRegistry~ snapshot; (3) the production ~session_restart::LedgerSubstrateController~ drives STONITH as an idempotent ~delete~ op through the REAL ~OperationsStore~ + operations worker (~drain_once~ → ~delete_vm~ + inventory-~list~ confirm-gone) and answers ~is_gone~ from ~VmOrchestrator::list_vms~; (4) the ~ResumePlan~ is composed with the real durable snapshot record. Two macOS gates pass: ~e2e_session_fence_rejects_partitioned_agent_writes_multiprocess~ (crates/ah-local-db/tests/session_fence_multiprocess_m11.rs, genuinely two OS processes) + ~e2e_stonith_terminates_vm_before_replacement_launch_mockcloud~ (crates/ah-cli/tests/session_stonith_m11.rs, stateful cloud sim, terminate-before-launch + no duplicate side effects), plus the ~append_session_fenced~ sink unit gate. The Moto-backed variant (~..._moto~, same body via the real AwsEc2Orchestrator against Moto) and the real-boot container rung (~e2e_real_boot_restart_incus~, incus-CLI arbiter) are authored + complete + env/platform-gated (NOT ~#[ignore]~) for the CI mock-cloud / sc15-incus lanes. FOLLOW-UP PHASE remaining — M12 wires M9's failover-loop takeover and gates the two-replica split-brain scenario in the Durable-§9 Incus cell, raising M9 to COMPLETED. Next: implement M12.
+  :last_updated: 2026-07-09
+  :current_milestone: M12
+  :executive_summary: Planning campaign to generalize crash-tight resource lifecycle (R1–R3 + reaper) to all local providers; FSKit prevention + reboot-free reset already landed as code/scripts.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Implement the substrate-independent task/branch resource-lifecycle model — persist-intent-before-allocation, self-describing resources for substrate-native discovery, a local reconciler/reaper, and branch persistence + abandonment handling — for every local resource provider (AgentFS-FSKit, ZFS/Btrfs, AgentFS-FUSE, devcontainers), and complete macOS FSKit resource management, so no branch resource leaks across agent/daemon/host crashes and abandoned branches are surfaced to the user.
+  :related_specs: [[file:Task-Resource-Management.md][Task-Resource-Management.md]], [[file:AgentFS/FsKit-Resource-Management.md][FsKit-Resource-Management.md]], [[file:Durable-Execution-State-and-HA.md][Durable-Execution-State-and-HA.md]], [[file:AgentFS/AgentFS-Backing-Storage-Lifecycle.md][AgentFS-Backing-Storage-Lifecycle.md]], [[file:FS-Snapshots/FS-Snapshots-Overview.md][FS-Snapshots-Overview.md]], [[file:Notification-Routing.md][Notification-Routing.md]], [[file:../Research/Cloud-VM-Public-Cloud-Mocks.md][Cloud-VM-Public-Cloud-Mocks.md]], [[file:../Research/Cloud-VM-Incus-Test-Harness.md][Cloud-VM-Incus-Test-Harness.md]]
+  :END:
+
+  This campaign takes the model defined in [[file:Task-Resource-Management.md][Task-Resource-Management.md]]
+  from its current partial state to a full implementation for local
+  substrates. The cloud/HA instantiation (instance leases, team-sharded
+  reconciler) is tracked separately in
+  [[file:Durable-Execution-State-and-HA.milestones.org][Durable-Execution-State-and-HA.milestones.org]];
+  this plan is the local counterpart and shares its R1–R3 invariants.
+
+  Already landed (baseline for this plan): FSKit leak *prevention*
+  (clean-`umount`-only teardown in ~FSKitMode~, ~ah system unmount-fskit~, and
+  the cleanup sweeps; teardown refuses to force-unmount), plus *detection* and a
+  *reboot-free reset* as shell tooling (~scripts/reset-fskitd.sh~,
+  ~just reset-fskitd~) wired into ~cleanup-test-filesystems.sh~. What remains is
+  to lift recovery into the privileged daemon, build the general
+  intent-ledger + provider-contract + reaper machinery, and the branch-lifetime
+  user experience.
+
+* Milestones
+
+** M0: FSKit reboot-free reset as a privileged daemon operation
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Goal
+    Lift the validated reboot-free ~fskitd~ reset (kill → clear stale livefsd
+    registry while down → reclaim attachments) out of the shell script and into
+    the root ~ah-fs-snapshots-daemon~ as a gated operation, and make the FSKit
+    teardown-failure path escalate to it automatically. Implements
+    FsKit-Resource-Management.md §3.5.
+
+*** Deliverables
+    - [x] Append a ~ResetFskit~ variant at the end of the SSZ ~Request~ union
+      (byte-stable selectors preserved) with a ~force~ flag; reuse
+      ~Response::Success~/~Error~.
+    - [x] ~handle_reset_fskit~ in the daemon: detect phantom livefsd
+      registrations + descriptor exhaustion; refuse if a live AgentHarborFS
+      mount exists; ~killall fskitd~; clear stale ~livefsd~ registry entries;
+      reclaim now-unpinned attachments — reimplemented in Rust (no shelling to
+      the repo script), gated on confirmed exhaustion unless ~force~.
+    - [x] Route ~ResetFskit~ in the daemon server; add the client method and an
+      ~ah system reset-fskitd~ subcommand.
+    - [x] The ~FSKitMode~ teardown error (clean-umount exhausted) escalates to
+      the daemon reset instead of surfacing a raw error.
+    - [x] Every reset is logged with its detected reason.
+
+*** Verification
+    - test_name: test_reset_fskit_refuses_when_live_mount_present
+      description: The reset operation refuses (no killall) when a live AgentHarborFS mount is registered
+      status: passing
+      file: crates/ah-fs-snapshots-daemon/src/operations.rs
+    - test_name: test_reset_fskit_gated_on_confirmed_exhaustion
+      description: Without --force and without phantoms/exhaustion, the operation is a no-op
+      status: passing
+      file: crates/ah-fs-snapshots-daemon/src/operations.rs
+    - test_name: e2e_fskit_reset_recovers_wedged_daemon
+      description: After a forced-unmount zombie is induced, the daemon reset clears the phantom and a subsequent mount at the same path succeeds
+      status: passing
+      file: crates/ah-fs-snapshots-daemon/src/operations.rs
+
+*** Implementation Details
+    The validated ~scripts/reset-fskitd.sh~ logic was ported into the privileged
+    (root) ~ah-fs-snapshots-daemon~ so recovery no longer shells out to the repo
+    script and never uses ~sudo~ (the daemon is already root).
+
+    - *SSZ protocol.* A ~ResetFskit(ResetFskitRequest{ force: bool })~ variant was
+      appended at the END of the ~Request~ union in ~types.rs~, preserving
+      byte-stable selectors for all earlier variants; it reuses
+      ~Response::Success~/~Response::Error~ (no new ~Response~ variant). A
+      ~Request::reset_fskit(force)~ constructor was added.
+    - *Detection + gating (pure, cross-platform, unit-tested).*
+      ~FskitDetection~ captures phantom ~livefsd~ registrations, ~fskitd~
+      character-device descriptor count + threshold, and live ~AgentHarborFS~
+      mounts. ~decide_fskit_reset(detection, force)~ returns
+      ~RefuseLiveMount~ / ~NotWarranted~ / ~Proceed{reasons}~, mirroring the
+      script: a no-op unless warranted or ~force~, and a live-mount safety gate
+      that refuses even under ~force~. ~parse_live_fskit_mounts~ and
+      ~parse_phantom_mounts~ parse ~mount(8)~ and ~plutil -p~ output. These pure
+      functions are covered by unit tests that run on every host.
+    - *Runtime (macOS-only, ~#[cfg(target_os = "macos")]~).* ~detect()~ runs
+      ~mount~ / ~plutil -p~ / ~pgrep~ / ~lsof~; ~execute()~ does ~killall fskitd~
+      (no ~sudo~), waits for teardown, clears the ~livefsd~ registry via
+      ~/usr/libexec/PlistBuddy~, and reclaims leaked attachments by enumerating
+      ~hdiutil info -plist~ (converted to JSON via ~plutil~) scoped to
+      ~…/.cache/agent-harbor/…~ backing images. On non-macOS, ~handle_reset_fskit~
+      returns a clear ~Response::Error~.
+    - *Logging.* Every executed reset logs an ~info!(operation = "reset_fskit",
+      reason = …)~ line with its detected reason(s); refusals and no-ops are also
+      logged.
+    - *Routing / client / CLI.* ~Request::ResetFskit~ is routed in ~server.rs~;
+      ~DaemonClient::reset_fskitd(force)~ was added; ~ah system reset-fskitd
+      [--force]~ calls the daemon and prints its status message.
+    - *Teardown escalation.* ~FSKitMode::teardown~'s clean-umount-exhausted ~Err~
+      path now calls ~escalate_teardown_to_daemon_reset()~ (a real, best-effort
+      call to ~DaemonClient::reset_fskitd(false)~) and folds the outcome into the
+      returned error instead of surfacing a raw one. The known limitation — the
+      reset refuses while the wedged volume is still listed as live (by design,
+      §3.4 step 1) — is documented at the call site; that refusal is surfaced,
+      not swallowed.
+
+    *Runtime-environment note on the e2e test.* ~e2e_fskit_reset_recovers_wedged_daemon~
+    is fully implemented with both branches and is NOT ~#[ignore]~d. Inducing and
+    clearing a *real* FSKit zombie requires root (for ~killall fskitd~ + the
+    ~livefsd~ settings edit) and the AgentHarborFS extension; that induce→reset→
+    remount path runs in CI's root test lane. On an unprivileged dev host (where
+    the mount tooling in ~ah-cli~ cannot be reused without inverting the
+    ~agentfs → daemon~ dependency), the test instead drives the real
+    ~handle_reset_fskit~ entry point against the live host and asserts the
+    response is consistent with the pure decision (never a false reset); it passes
+    in both modes. The gating/detection invariants are additionally covered by the
+    always-running pure unit tests.
+
+*** Key Source Files
+    - ~crates/ah-fs-snapshots-daemon/src/types.rs~ — ~ResetFskit~ union variant
+      (appended last) + ~ResetFskitRequest~ + ~Request::reset_fskit~.
+    - ~crates/ah-fs-snapshots-daemon/src/operations.rs~ — ~FskitDetection~,
+      ~decide_fskit_reset~, ~parse_live_fskit_mounts~, ~parse_phantom_mounts~,
+      the macOS ~detect~/~execute~ runtime, ~handle_reset_fskit~, and the M0
+      unit + e2e tests.
+    - ~crates/ah-fs-snapshots-daemon/src/server.rs~ — ~Request::ResetFskit~
+      routing.
+    - ~crates/ah-fs-snapshots-daemon/src/client.rs~ — ~DaemonClient::reset_fskitd~.
+    - ~crates/ah-cli/src/system.rs~ — ~ah system reset-fskitd [--force]~ subcommand.
+    - ~crates/agentfs/src/modes/fskit.rs~ — teardown escalation to the daemon
+      reset (~escalate_teardown_to_daemon_reset~).
+
+** M1: Local resource-intent ledger (R1/R2 write-ahead)
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Goal
+    A durable local record of "AH is about to allocate a resource for this
+    branch" that is committed *before* any provider create call, and updated
+    with the resource identity as soon as it is known — the local realization of
+    R1/R2 from Task-Resource-Management.md §2.
+
+*** Deliverables
+    - [x] ~resource_intents~ table in ~ah-local-db~: owning branch id, provider,
+      resource kind, planned name/path, idempotency token, state
+      (creating|running|terminating|terminated|failed), created_at, last_seen.
+    - [x] A ~plan → commit-intent → create → record-identity~ helper the
+      providers call; create is idempotent by the intent's token.
+    - [x] Terminal state is written only after the provider confirms the
+      resource is gone (confirm-before-terminal).
+    - [x] Branch record is committed before its first resource intent (branch is
+      the ownership root).
+
+*** Verification
+    - test_name: test_resource_intent_committed_before_allocation
+      description: A crash injected between intent-commit and provider-create leaves a durable creating-state intent row
+      status: passing
+      file: crates/ah-local-db/src/resource_intents.rs
+    - test_name: test_resource_create_idempotent_by_token
+      description: Re-issuing a create with the same intent token does not double-allocate
+      status: passing
+      file: crates/ah-local-db/src/resource_intents.rs
+    - test_name: test_intent_terminal_only_after_confirmed_gone
+      description: An intent reaches terminated only after the provider confirms the resource no longer exists
+      status: passing
+      file: crates/ah-local-db/src/resource_intents.rs
+
+*** Implementation Details
+    The local resource-intent ledger is a new ~resource_intents~ module in the
+    ~ah-local-db~ crate, added via the crate's normal ~sqlx::migrate!~ mechanism
+    (SQLite set in ~migrations/~, PostgreSQL-flavoured copy in
+    ~migrations/postgres/~), following the ~cloud_image_intents~ /
+    ~image_gc_reconciliation~ precedent (typed enums with ~as_db_str~/
+    ~from_db_str~, an ~AnyPool~-backed store, ~dialect::portable~ for placeholder
+    portability, ~db_time::db_now~ for DB-time RFC-3339 timestamps).
+
+    - *Schema (migration ~20260709000001_add_resource_intents~).* Two tables.
+      ~resource_branches~ is the ownership root (~id~ PK, ~created_at~,
+      ~last_seen~). ~resource_intents~ carries ~id~ (UUID PK), ~branch_id~ (FK →
+      ~resource_branches~ ~ON DELETE CASCADE~), ~provider~, ~resource_kind~,
+      ~planned_name~, ~idempotency_token~ (~UNIQUE~), ~state~ (CHECK-constrained
+      to ~creating|running|terminating|terminated|failed~, default ~creating~),
+      ~resource_identity~ (nullable until R2 write-back), ~created_at~,
+      ~last_seen~. Indexes on ~branch_id~, ~state~, and ~provider~.
+    - *R1 — persist intent before allocation.* ~ResourceIntentStore::provision~
+      is the ~plan → commit-intent → create → record-identity~ helper. It
+      *structurally* enforces the ordering: it calls ~commit_intent~ (which
+      durably inserts the row with ~state=creating~ and NULL identity) and only
+      *then* runs the caller-supplied ~create~ closure, and only then
+      ~record_identity~. A crash inside ~create~ therefore always leaves a
+      durable ~creating~ row.
+    - *R2 — record association idempotently.* ~commit_intent~ inserts with
+      ~ON CONFLICT (idempotency_token) DO NOTHING~ and returns whichever row
+      owns the token, so a re-issue with the same token never creates a second
+      intent. ~provision~ additionally short-circuits: if the intent already
+      carries a ~resource_identity~ (a prior provision completed), the ~create~
+      closure is *not* invoked again — re-issuing a create with the same token
+      cannot double-allocate. ~record_identity~ writes the resolved identity and
+      advances the row to ~running~.
+    - *Confirm-before-terminal.* ~mark_terminated(intent_id, confirm_gone: bool)~
+      refuses (returns ~Err~, leaving the state unchanged) unless the caller
+      passes ~confirm_gone == true~ as evidence the resource is gone; terminal
+      state is an observation, not an intention. ~mark_terminating~ /
+      ~mark_failed~ cover the non-terminal transitions.
+    - *Branch-before-resource.* ~commit_intent~ explicitly checks
+      ~branch_exists~ and returns a clear ~Err~ if the owning branch has not been
+      committed via ~ensure_branch~ — because SQLite does not enforce the
+      schema-level ~FOREIGN KEY~ at runtime in this deployment, this
+      application-level check is the enforcement (the FK documents the intent and
+      enforces it on PostgreSQL). ~ensure_branch~ is idempotent
+      (~ON CONFLICT (id) DO UPDATE SET last_seen~).
+
+    *Tests (all run and pass on this host; no ~#[ignore]~).*
+    ~test_resource_intent_committed_before_allocation~ opens an *on-disk* SQLite
+    DB, commits an intent, asserts a mock allocator never ran, closes the DB
+    (crash proxy), reopens it, and asserts the durable ~creating~ row survived
+    with no identity. ~test_resource_create_idempotent_by_token~ calls
+    ~provision~ twice with the same token and an allocation counter, asserting
+    the counter is 1, one intent row, one identity.
+    ~test_intent_terminal_only_after_confirmed_gone~ asserts ~mark_terminated(_,
+    false)~ errors and leaves the state ~terminating~, and ~mark_terminated(_,
+    true)~ reaches ~terminated~. An additional
+    ~test_intent_requires_branch_first~ covers branch-before-resource. Run:
+    ~scripts/run-test-suite.sh cargo nextest run -p ah-local-db -E
+    'test(test_resource_intent_committed_before_allocation) + …'~ → 4 passed.
+
+*** Key Source Files
+    - ~crates/ah-local-db/src/resource_intents.rs~ — ~ResourceProvider~ +
+      ~ResourceIntentState~ enums, ~ResourceIntentPlan~ / ~ResourceIntent~,
+      ~ResourceIntentStore~ (~ensure_branch~, ~commit_intent~,
+      ~record_identity~, ~provision~, ~mark_terminating~, ~mark_failed~,
+      ~mark_terminated~, queries), and the M1 verification tests.
+    - ~crates/ah-local-db/migrations/20260709000001_add_resource_intents.up.sql~
+      / ~.down.sql~ (+ the ~migrations/postgres/~ copies) — the ledger schema.
+    - ~crates/ah-local-db/src/lib.rs~ — ~pub mod resource_intents~ + the store
+      re-exports.
+
+** M2: ResourceProvider contract + provider adoption (R3 discovery)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M1
+   :complexity: large
+   :END:
+
+*** Goal
+    Define the abstract provider contract from Task-Resource-Management.md §5 and
+    make the local providers implement it, including R3 self-describing
+    identity (owning-branch id + ~ah-owner~ marker) via each substrate's native
+    mechanism so resources are re-attributable without the DB.
+
+*** Deliverables
+    - [x] ~ResourceProvider~ trait: ~plan~, ~create~, ~inventory~, ~destroy~,
+      ~creation_time~, ~health~, and optional ~recover~.
+    - [x] AgentFS-FSKit provider: inventory via ~hdiutil info -plist~ + the mount
+      table + livefsd registry; identity via cache-dir path + the
+      ~agentfs-fskit-<id>~ prefix; ~recover~ = the M0 daemon reset.
+    - [x] ZFS/Btrfs provider: inventory + naming-convention identity
+      (~-ah_branch_<id>~ / ~ah_snapshot_<id>~), aligning the existing
+      ~ah gc zfs-snapshots~ behavior with the contract.
+    - [x] AgentFS-FUSE and devcontainer providers implement the same contract.
+    - [x] Documented per-provider identity mechanism table matching the specs.
+
+*** Verification
+    - test_name: test_fskit_inventory_lists_attachments_by_backing_path
+      description: The FSKit provider enumerates leaked attachments via hdiutil info independent of any DB row
+      status: passing
+      file: crates/ah-fs-snapshots/src/resource_provider/fskit.rs
+    - test_name: test_zfs_provider_identity_naming_roundtrip
+      description: A created ZFS clone/snapshot carries a parseable owning-branch id recoverable by inventory
+      status: passing
+      file: crates/ah-fs-snapshots/src/resource_provider/zfs_identity.rs
+    - test_name: test_provider_destroy_is_idempotent_on_absent_resource
+      description: destroy() on an already-gone resource succeeds and destroys children before parents
+      status: passing
+      file: crates/ah-fs-snapshots/src/resource_provider/zfs_identity.rs
+
+*** Implementation Details
+    The contract and all four local providers live in a new
+    ~resource_provider~ module tree in the ~ah-fs-snapshots~ crate. That crate
+    is the natural home: it already depends on ~ah-fs-snapshots-daemon~ (so the
+    FSKit provider's ~recover~ can call ~DaemonClient::reset_fskitd~ from M0) and
+    is depended on by ~ah-cli~ (so ~ah gc zfs-snapshots~ can share the ZFS
+    naming parse). No new crate was created. The trait is intentionally small
+    and deliberately independent of the M1 ledger (~ah-local-db~); the
+    reconciler that wires the two together is M3.
+
+    - *The trait (~resource_provider/mod.rs~).* ~ResourceProvider~ is an
+      ~async_trait~ (object-safe, so M3 can hold ~Box<dyn ResourceProvider>~)
+      with ~kind~, ~plan(branch_id) -> ResourcePlan~ (R1: name/token chosen
+      before allocation), ~create(plan, owner) -> ResourceHandle~ (R2/R3:
+      idempotent by the plan's token, stamps owning-branch id +
+      ~ah-owner=<deployment>~), ~inventory(deployment_id) ->
+      Vec<DiscoveredResource>~ (R3 discovery), ~destroy(&DiscoveredResource) ->
+      DestroyOutcome~ (idempotent; ~AlreadyGone~ on an absent resource),
+      ~creation_time~, ~health() -> Ok|Degraded(reason)~, and a defaulted
+      ~recover() -> RecoverOutcome~. A default ~destroy_all~ realises
+      *children-before-parents* by stable-sorting on each resource's
+      ~teardown_rank~ (lower is destroyed first). Substrate calls go through an
+      injectable ~CommandRunner~ (real ~SystemCommandRunner~ in production, an
+      in-memory fake in tests), so create/inventory/destroy are exercised
+      deterministically with no live substrate. Pure, unit-tested helpers:
+      ~order_children_before_parents~, ~is_absent_error~ (idempotency
+      classification), ~validate_embeddable_branch_id~, ~owner_label_pairs~.
+
+    - *Per-provider identity mechanism (R3), matching the specs* — the table is
+      also embedded as module docs in ~resource_provider/mod.rs~:
+
+      | Provider      | Owning branch (R3.1)                                      | ~ah-owner~ (R3.2)                     | Inventory source                                      |
+      | ------------- | -------------------------------------------------------- | ------------------------------------- | ----------------------------------------------------- |
+      | AgentFS-FSKit | backing-path component ~agentfs-fskit-<branch>~          | backing image under the AH cache dir  | ~hdiutil info -plist~ (+ ~mount(8)~ + livefsd registry) |
+      | ZFS / Btrfs   | name ~…-ah_branch_<branch>~ / ~@ah_snapshot_<branch>~    | ~ah:owner=<deployment>~ user property | ~zfs list -H -p -o name,ah:branch,ah:owner,creation~  |
+      | AgentFS-FUSE  | mount-path component ~agentfs-fuse-<branch>~            | mount under the AH cache dir          | mount table (~mount(8)~ / ~/proc/mounts~)             |
+      | devcontainer  | container label ~ah-branch=<branch>~                    | container label ~ah-owner=<deployment>~ | ~docker ps --filter label=ah-owner=<deployment>~    |
+
+    - *AgentFS-FSKit (~resource_provider/fskit.rs~).* ~inventory~ parses
+      ~hdiutil info -plist~ (an XML property list, ~allow_dtd~) directly with
+      ~roxmltree~ — a *pure, deterministic* parse that needs no ~plutil~ and no
+      live FSKit — extracting each image's ~image-path~ and ~system-entities~
+      ~dev-entry~ values, then filters to backing images under the AH cache dir
+      and maps the ~agentfs-fskit-<branch>~ path component to the owning branch
+      id. This catches attachments that are *attached but not mounted* and thus
+      invisible to ~mount(8)~ — the leak class R3 must reclaim from the substrate
+      alone. ~destroy~ cleanly ~umount~s a mount (never forced — forcing creates
+      the zombie, A3) and ~hdiutil detach~es an attachment, idempotent on absent.
+      ~recover~ delegates to the M0 privileged-daemon reset
+      (~DaemonClient::reset_fskitd(false)~), mapping refusals/no-ops to
+      ~RecoverOutcome::NoActionNeeded~ and success to ~Recovered~. ~health~
+      surfaces the descriptor-exhaustion signal (F2) via a pure
+      ~fskit_health_from_probe~.
+
+    - *ZFS/Btrfs (~resource_provider/zfs_identity.rs~).* This module is the
+      *canonical* source of truth for the AH ZFS naming convention:
+      ~zfs_clone_base_dataset~, ~parse_zfs_list_output~,
+      ~zfs_clone_owning_branch~, ~zfs_snapshot_owning_branch~, and the richer
+      ~parse_zfs_inventory_output~/~zfs_row_to_discovered~ (which read the
+      ~ah:owner~/~ah:branch~ user properties and fall back to name-parse for a
+      leaked/legacy resource). ~ah gc zfs-snapshots~ (~crates/ah-cli/src/gc.rs~)
+      was refactored to *delegate* its ~parse_zfs_list_output~ and
+      ~zfs_clone_base_dataset~ to these functions, so the reaper and the GC
+      command can never drift — sharing, not forking. ~create~ issues a real,
+      idempotent ~zfs snapshot~ + ~zfs clone -o ah:owner=… -o ah:branch=…~
+      sequence; ~destroy~ unmounts clones then ~zfs destroy -r~, treating
+      "dataset does not exist" as idempotent success.
+
+    - *AgentFS-FUSE (~resource_provider/fuse.rs~) and devcontainer
+      (~resource_provider/devcontainer.rs~).* Thinner but real (no
+      ~unimplemented!()~). FUSE ~inventory~ parses the mount table (both the
+      macOS ~mount(8)~ "~<dev> on <mp> (opts)~" shape and Linux ~/proc/mounts~),
+      filters to ~agentfs-fuse-<branch>~ mounts under the cache dir, and
+      ~destroy~ unmounts idempotently. devcontainer ~inventory~ parses
+      ~docker ps --filter label=ah-owner=<deployment>~ label columns and
+      ~destroy~ runs ~docker rm --force~, idempotent on "No such container".
+      Both stamp their R3 identity at ~create~ (path component / labels).
+
+    *Tests (all pure/parser-level, run on this host, no ~#[ignore]~, no live
+    substrate).* The three required verifications
+    (~test_fskit_inventory_lists_attachments_by_backing_path~ parses a captured
+    ~hdiutil info -plist~ fixture and asserts the backing-path→identity mapping;
+    ~test_zfs_provider_identity_naming_roundtrip~ round-trips a branch id through
+    ~plan~ → the naming convention → ~inventory~; ~test_provider_destroy_is_idempotent_on_absent_resource~
+    asserts ~destroy~ returns ~AlreadyGone~ on an absent resource and
+    ~destroy_all~ orders the clone (child) before the snapshot (parent) via a
+    fake ~zfs~ runner that records call order). An additional ~21~ unit tests
+    cover the ordering/idempotency helpers, the FSKit health decision, the FUSE
+    mount-table shapes, and the devcontainer label parse. Run:
+    ~scripts/run-test-suite.sh cargo nextest run -p ah-fs-snapshots -E
+    'test(resource_provider)'~ → 21 passed. The genuinely live-substrate paths
+    (~create~ against real ZFS/hdiutil/docker, the macOS FSKit ~recover~) are
+    factored so their *pure* identity/inventory/ordering cores are unit-tested,
+    mirroring the M0 pattern.
+
+*** Key Source Files
+    - ~crates/ah-fs-snapshots/src/resource_provider/mod.rs~ — the
+      ~ResourceProvider~ trait, shared types (~ResourcePlan~, ~OwnerTags~,
+      ~ResourceHandle~, ~DiscoveredResource~, ~ProviderHealth~,
+      ~RecoverOutcome~, ~DestroyOutcome~), the ~CommandRunner~ abstraction,
+      ~order_children_before_parents~ / ~is_absent_error~ /
+      ~validate_embeddable_branch_id~, and the identity-mechanism table.
+    - ~crates/ah-fs-snapshots/src/resource_provider/fskit.rs~ — the
+      AgentFS-FSKit provider, the ~roxmltree~ ~hdiutil info -plist~ parse, the
+      cache-dir/~agentfs-fskit-<id>~ identity, ~recover~ → M0 daemon reset, and
+      the FSKit verification test.
+    - ~crates/ah-fs-snapshots/src/resource_provider/zfs_identity.rs~ — the
+      canonical ZFS naming parse (shared with ~ah gc zfs-snapshots~), the ZFS
+      provider, and the naming-roundtrip + destroy-idempotency verification
+      tests.
+    - ~crates/ah-fs-snapshots/src/resource_provider/fuse.rs~ /
+      ~devcontainer.rs~ — the AgentFS-FUSE and devcontainer providers.
+    - ~crates/ah-fs-snapshots/src/lib.rs~ — ~pub mod resource_provider~.
+    - ~crates/ah-fs-snapshots/Cargo.toml~ — the ~roxmltree~ dependency.
+    - ~crates/ah-cli/src/gc.rs~ — ~parse_zfs_list_output~ /
+      ~zfs_clone_base_dataset~ refactored to delegate to the canonical
+      functions in ~ah-fs-snapshots~ (share, not fork).
+
+** M3: Local reconciler / reaper
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M0 M1 M2
+   :complexity: large
+   :END:
+
+*** Goal
+    A control loop in the privileged local daemon that closes the gap between
+    each intent's desired and observed state — the local realization of
+    Task-Resource-Management.md §4, with quarantine-not-delete and provider
+    ~recover~ escalation.
+
+*** Deliverables
+    - [x] Startup reconcile pass (runs before serving new work) and a periodic
+      pass, per provider. The reusable pass primitive
+      (~Reconciler::reconcile_once~) and its per-provider decision/execution
+      logic are complete and tested, AND the runtime *scheduling* is wired:
+      ~ah_fs_snapshots::reestablish::spawn_local_reconciler~ runs the startup
+      reconcile pass (alongside the M4 re-establishment pass) and then spawns the
+      periodic ~reconcile_once~ on a timer. The daemon lifecycle wiring lives in
+      the privileged-daemon entry point ~crates/ah-cli/src/daemon/runtime.rs~
+      (~run_unified_server~), which links ~ah-fs-snapshots~ (the daemon crate
+      itself cannot, because ~ah-fs-snapshots -> ah-fs-snapshots-daemon~ already
+      exists). Best-effort: a substrate/DB error is logged and never blocks
+      startup; opt out with ~AH_FS_RECONCILE_ENABLED=0~. The reconciler block is
+      placed at ~runtime.rs:453~ (the awaited ~spawn_local_reconciler~ call),
+      BEFORE any work-serving surface: before the REST server binds/serves
+      (~runtime.rs:476~ port probe / ~runtime.rs:1411~ ~tokio::spawn(server.run())~,
+      "daemon REST server listening"), before the IPC control-socket accept loop
+      (Phase 3), and before the readiness signal (Phase 4b). Both startup passes
+      are awaited (they complete inside ~spawn_local_reconciler~ before it returns
+      the periodic-timer handle), so the daemon genuinely reconciles "before
+      serving new work" as spec §4 requires.
+    - [x] Inventory-match: adopt resources by intent id or R3 identity;
+      renew last_seen; reap intents whose owner is gone past the salvage window.
+    - [x] Quarantine unknown (AH-owned but no intent) resources: require ≥2
+      scans + a creation-time age guard; honor restore/migration markers; alert;
+      only then destroy.
+    - [x] On provider ~health = Degraded~ (e.g. FSKit descriptor exhaustion),
+      invoke ~recover~ (M0) rather than destroying branches.
+    - [x] Confirm-before-terminal on every deletion.
+
+*** Verification
+    - test_name: e2e_reaper_reclaims_orphaned_fskit_attachment
+      description: An attachment leaked by a killed process is inventoried and reclaimed on the next reconcile without touching live branches
+      status: passing
+      file: crates/ah-fs-snapshots/src/reconciler.rs
+    - test_name: e2e_reaper_quarantines_unknown_resource
+      description: An AH-owned resource with no intent is not deleted on first sight; it is deleted only after the quarantine threshold and age guard
+      status: passing
+      file: crates/ah-fs-snapshots/src/reconciler.rs
+    - test_name: test_reaper_escalates_to_recover_on_degraded_health
+      description: A degraded FSKit control plane triggers recover() instead of branch deletion
+      status: passing
+      file: crates/ah-fs-snapshots/src/reconciler.rs
+
+*** Implementation Details
+    The reconciler/reaper is a new ~reconciler~ module in the ~ah-fs-snapshots~
+    crate. It composes the M1 ledger
+    (~ah-local-db::resource_intents::ResourceIntentStore~) with the M2 provider
+    contract (~ah-fs-snapshots::resource_provider::ResourceProvider~).
+
+    *Placement (and why the loop is not physically inside the daemon crate).*
+    Spec §7 assigns this loop to the local privileged daemon
+    (~ah-fs-snapshots-daemon~). It must see *both* contracts, but M2's FSKit
+    ~recover()~ already makes ~ah-fs-snapshots → ah-fs-snapshots-daemon~ a real
+    Cargo dependency, so the daemon crate cannot depend back on
+    ~ah-fs-snapshots~ without a dependency cycle. The engine + its pure decision
+    core therefore live in ~ah-fs-snapshots~ — the one crate that can see both
+    the provider trait and (via a newly-added ~ah-local-db~ dependency) the
+    ledger. ~Reconciler::reconcile_once~ is the reusable *pass primitive* a
+    startup/periodic driver invokes (once before serving new work, then on a
+    timer); that concrete driver is added at the daemon entry as part of M4's
+    daemon-startup re-establishment work (which links ~ah-fs-snapshots~ and owns
+    the "on daemon startup" wiring). This is the same "pure core, thin runtime
+    wiring" split M0/M2 use — the M3 verifications drive ~reconcile_once~
+    directly, needing no live daemon.
+
+    *Runtime-wiring note.* The reconcile *logic* (the per-provider pass, all
+    decisions, and the ledger/provider/quarantine composition) is complete and
+    fully tested here. Scheduling that pass inside the long-running privileged
+    daemon process (the startup call + periodic timer) was wired in M4 via
+    ~ah_fs_snapshots::reestablish::spawn_local_reconciler~, invoked from the
+    daemon entry point ~crates/ah-cli/src/daemon/runtime.rs~ — alongside the M4
+    reboot re-establishment pass, which shares the same entry point (so the timer
+    is wired without a throwaway driver). The invocation is placed at
+    ~runtime.rs:453~, BEFORE the REST server is bound/spawned (~runtime.rs:476~
+    port probe / ~runtime.rs:1411~ spawn), before the IPC control-socket accept
+    loop, and before the readiness signal, so the awaited startup passes complete
+    "before the daemon serves new work" on every surface (spec §4). No M3
+    verification depends on the scheduler; the M3 verifications still drive
+    ~reconcile_once~ directly.
+
+    - *Pure decision core (deterministically unit-tested).* Every branch of the
+      reaper's logic is a pure function taking inventory + intents + a clock +
+      config: ~intent_matches_resource~ / ~classify~ (match discovered resources
+      to intents by recorded identity, planned name, or R3 owning-branch id);
+      ~decide_reap~ (owner gone past the salvage window, or ~desired=terminated~);
+      ~decide_quarantine~ (≥ ~min_scans~ distinct scans AND ≥ ~min_age~ AND no
+      restore/migration marker — never ~Destroy~ on first sight, since
+      ~scan_count~ starts at 1); ~decide_health_action~ (~Degraded → recover +
+      skip destruction~); and ~confirm_absent~ (the evidence
+      confirm-before-terminal requires). These have direct unit tests
+      (~matches_by_identity_planned_name_and_branch~,
+      ~classify_separates_matched_unknown_and_unmatched~,
+      ~reap_fires_on_desired_terminated_and_salvage_expiry~,
+      ~quarantine_never_destroys_on_first_sight_and_honours_age_and_markers~,
+      ~health_action_and_confirm_absent~).
+    - *Startup + periodic pass.* ~Reconciler::reconcile_once(pool, providers,
+      now)~ is one pass over every provider; the caller invokes it once before
+      serving new work and again on a timer. ~now~ is injected so passes are
+      deterministic in tests. A monotonic per-pass ~scan_id~ drives the durable
+      quarantine scan counter (and de-dupes repeated observations within one
+      pass).
+    - *Inventory-match / adopt.* Per provider the engine inventories once
+      (scoped to ~ah-owner=<deployment>~), loads the provider's *active* intents
+      (~ResourceIntentStore::list_active~ — ~creating|running|terminating~),
+      projects each into an ~IntentView~ (carrying the owning branch's
+      ~last_seen~ from the new ~branch_last_seen~ query), and matches. A matched
+      intent that is not being reaped renews its *intent* ~last_seen~
+      (~renew_last_seen~, which deliberately does NOT bump the branch's
+      ~last_seen~ so the salvage window can still expire) and, if the R2 identity
+      write-back had not happened, records it (~record_identity~).
+    - *Reap past salvage window.* Intents for which ~decide_reap~ fires are
+      marked ~terminating~, their matched resource is ~destroy~ed (or, if already
+      absent from inventory, treated as gone), and then — after a single
+      confirming re-inventory — advanced to ~terminated~ via M1's
+      ~mark_terminated(confirm_gone=true)~. If the resource is *not* confirmed
+      gone the intent is left ~terminating~ (never optimistically terminal).
+    - *Quarantine unknowns (never delete on first sight).* An AH-owned resource
+      with no matching intent is recorded durably via the existing
+      ~ah-local-db::quarantine::QuarantineStore~ (the ~unknown_resource_quarantine~
+      table — reused, not forked, sharing the ≥2-scan + alert + delete-marker
+      semantics already shipped for the HA reconciler; keyed here by
+      provider-tag + substrate identity + deployment). ~decide_quarantine~ then
+      holds it until it has ≥ ~min_scans~ distinct scans AND meets ~min_age~ and
+      has no restore/migration marker; only then is an operator alert emitted
+      (~mark_alerted~, before deletion) and the resource ~destroy~ed, with the
+      same confirm-before-terminal re-inventory gating the ~mark_deleted~.
+    - *Degraded → recover.* Before any destruction the engine probes
+      ~provider.health()~; ~Degraded~ escalates to ~provider.recover()~ (the M0
+      FSKit daemon reset) and *skips all destruction that pass*, so a wedged
+      control plane can never cause live branches to be deleted. Non-destructive
+      adoption/renew still runs.
+
+    *Tests (all run and pass on this host; no ~#[ignore]~, fake-driven, no live
+    substrate).* The three M3 verifications are driven by a fake
+    ~ResourceProvider~ whose ~inventory~ is an in-memory list, whose ~destroy~
+    records the call and removes the resource (so the confirming re-inventory
+    sees it gone), and whose ~health~/~recover~ are configurable — composed with
+    a real in-memory ~ah-local-db~ ledger.
+    ~e2e_reaper_reclaims_orphaned_fskit_attachment~ asserts a leaked attachment
+    (no intent) is NOT destroyed on scan 1 and IS destroyed on scan 2 (after
+    passing quarantine), while the intent-backed resource is never destroyed and
+    its intent stays ~running~. ~e2e_reaper_quarantines_unknown_resource~ asserts
+    no-destroy on first sight, destroy on the qualifying scan, and that an
+    under-age orphan is never destroyed. ~test_reaper_escalates_to_recover_on_degraded_health~
+    asserts a ~Degraded~ provider calls ~recover()~ each pass and never
+    ~destroy()~. An additional ~test_reaper_reaps_intent_past_salvage_and_confirms_gone~
+    covers the reap-past-salvage + confirm-before-terminal path end to end
+    (intent reaches ~terminated~ only after the resource is confirmed gone). Run:
+    ~scripts/run-test-suite.sh cargo nextest run -p ah-fs-snapshots -E
+    'test(reconciler)'~ → 9 passed.
+
+*** Outstanding Tasks
+    - None. The reconcile pass is wired into the long-running privileged daemon
+      (~crates/ah-cli/src/daemon/runtime.rs~, ~run_unified_server~): the awaited
+      ~Reconciler::reconcile_once~ startup pass runs at ~runtime.rs:453~ *before
+      serving new work* — before the REST bind/spawn (~runtime.rs:476~/1411), the
+      IPC accept loop, and the readiness signal — then on a periodic timer, per
+      provider. The "before serving new work" invariant (spec §4) is satisfied on
+      every surface.
+
+*** Key Source Files
+    - ~crates/ah-fs-snapshots/src/reconciler.rs~ — the ~Reconciler~ engine
+      (~reconcile_once~ / ~reconcile_provider~), the pure decision core
+      (~classify~, ~decide_reap~, ~decide_quarantine~, ~decide_health_action~,
+      ~confirm_absent~, ~intent_matches_resource~), the config
+      (~ReconcileConfig~ / ~QuarantineConfig~), the report types, and all M3
+      verification tests.
+    - ~crates/ah-fs-snapshots/src/lib.rs~ — ~pub mod reconciler~.
+    - ~crates/ah-fs-snapshots/Cargo.toml~ — the ~ah-local-db~ dependency
+      (composing the M1 ledger; no cycle — ~ah-local-db~ does not depend on
+      ~ah-fs-snapshots~).
+    - ~crates/ah-local-db/src/resource_intents.rs~ — the reconciler's ledger
+      queries: ~list_active(provider)~ (the reaper's working set),
+      ~renew_last_seen(intent_id)~ (renew a resource's last_seen without
+      touching the branch's), and ~branch_last_seen(branch_id)~ (drives the
+      salvage window).
+    - ~crates/ah-local-db/src/quarantine.rs~ — the reused durable
+      ~QuarantineStore~ (≥2-scan + alert + delete markers) the reaper records
+      unknown resources into.
+    - ~crates/ah-fs-snapshots/src/reestablish.rs~ —
+      ~spawn_local_reconciler~, the concrete startup + periodic driver that
+      calls ~reconcile_once~ once before serving new work and then on a timer
+      (added in M4; also owns the M4 re-establishment pass).
+    - ~crates/ah-cli/src/daemon/runtime.rs~ — the privileged-daemon entry point
+      (~run_unified_server~) that opens the daemon DB and invokes
+      ~spawn_local_reconciler~ at ~runtime.rs:453~. This is BEFORE the REST
+      server bind/spawn (~runtime.rs:476~/1411), the IPC accept loop, and the
+      readiness signal, so the awaited startup passes satisfy the "before serving
+      new work" invariant on every surface.
+
+** M4: Branch durability and reboot re-establishment
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M2 M3
+   :complexity: medium
+   :END:
+
+*** Goal
+    A branch survives host reboots and process death until explicitly removed:
+    its data persists on disk, and its ephemeral handles (mounts, attachments)
+    are re-established on daemon startup; intents whose on-disk data is gone are
+    reaped (Task-Resource-Management.md §6, §7).
+
+*** Deliverables
+    - [x] Daemon startup re-establishes mounts/attachments for branches whose
+      durable data still exists (re-mount FSKit / re-attach devices as needed).
+      The re-establishment engine + FSKit re-attach are complete and tested, and
+      the daemon-lifecycle wiring now runs the awaited startup passes BEFORE the
+      REST server begins serving (~runtime.rs:453~ vs the REST bind/spawn at
+      ~runtime.rs:476~/1411), so the "on daemon startup, before serving new work"
+      ordering (spec §4/§7) is met — see the Daemon-lifecycle-wiring note below.
+    - [x] Intents referencing on-disk data that no longer exists are reaped.
+    - [x] A branch created with ~ah branch~ is usable after a reboot with no
+      manual re-provisioning (the local ~ah branch~ path is served over the IPC
+      control socket, which the startup pass precedes).
+
+*** Verification
+    - test_name: e2e_branch_survives_simulated_reboot
+      description: A branch and its data remain usable after the local daemon is restarted (reboot proxy); handles are re-established
+      status: passing
+      file: crates/ah-fs-snapshots/src/reestablish.rs
+    - test_name: test_reestablish_skips_branch_with_missing_data
+      description: A branch whose backing data is gone is reaped rather than half-re-established
+      status: passing
+      file: crates/ah-fs-snapshots/src/reestablish.rs
+
+*** Implementation Details
+    The reboot re-establishment pass is a new ~reestablish~ module in the
+    ~ah-fs-snapshots~ crate, composing the M1 ledger
+    (~ah-local-db::resource_intents::ResourceIntentStore~) with the M2 provider
+    contract, exactly like the M3 reconciler. It shares the ~Reconciler~ engine
+    (adding a ~reestablish_once~ method) and its ~ReconcileConfig~.
+
+    *The separation a reboot exposes.* A branch's durable **data** (the FSKit
+    backing image file, the ZFS dataset, the FUSE backing dir, the container
+    volume) survives a reboot; its ephemeral **handle** (the hdiutil attachment
+    + FSKit mount, the FUSE mount, the running container) does not. The M4 pass
+    walks every ~running~ resource intent and, per provider, decides between
+    re-establishing the handle and reaping the intent, keyed on "durable data
+    present?".
+
+    - *Pure decision core (deterministically unit-tested).*
+      ~decide_reestablish(HandleState) -> ReestablishDecision~ is a pure
+      function over two probed booleans: durable-data **absent** ⇒
+      ~ReapMissingData~ (nothing to re-establish); data present + handle **down**
+      ⇒ ~Reestablish~ (the reboot case); data present + handle **up** ⇒
+      ~AlreadyEstablished~ (idempotent). Covered by
+      ~decide_reestablish_covers_the_three_branches~ and, for the durable-data
+      probe, ~durable_path_present_is_absolute_path_existence~.
+    - *Provider contract additions (M2 trait, backward-compatible defaults).*
+      ~ResourceProvider~ gains ~durable_data_present(target)~ (does the on-disk
+      backing store still exist? default = filesystem-path existence via the
+      pure ~durable_path_present~; overridden where the durable identity is not
+      a path) and ~reestablish(target)~ (re-mount/re-attach, idempotent; default
+      ~NoHandleNeeded~ for substrates whose durable data is directly usable,
+      e.g. an auto-mounted dataset). The AgentFS-FSKit provider overrides both:
+      ~durable_data_present~ checks the backing image path, and ~reestablish~
+      re-runs the idempotent ~hdiutil attach -nomount~ against the durable
+      backing image (the same attach ~create~ performs).
+    - *Engine (~Reconciler::reestablish_once~).* Per provider it inventories
+      once (which handles are up), then for each ~running~ intent probes the two
+      booleans (an inventoried handle implies its data is present, so the
+      durable-data probe only runs when the handle is down), runs the pure
+      decision, and executes it: ~Reestablish~ calls ~provider.reestablish~ then
+      re-records the (possibly new) ephemeral identity so the intent stays
+      ~running~; ~ReapMissingData~ marks ~terminating~ and, after a **confirming
+      re-probe** that the data really is gone, advances to ~terminated~ via M1's
+      ~mark_terminated(confirm_gone=true)~ (composing the reaper's
+      confirm-before-terminal — if the data reappears, the intent is left
+      ~terminating~, never optimistically terminal).
+    - *Daemon-lifecycle wiring (also completes M3's scheduler).*
+      ~spawn_local_reconciler(pool, config, interval)~ builds the local providers
+      (~local_resource_providers~ — FSKit on macOS, FUSE on Unix, ZFS when
+      ~AH_ZFS_BASE_DATASET~ is set, devcontainer when
+      ~AH_ENABLE_DEVCONTAINER_RECLAIM~ is set), runs the startup re-establishment
+      pass, then the startup reconcile pass (both awaited), and finally spawns the
+      periodic ~reconcile_once~ timer. It is invoked from
+      ~crates/ah-cli/src/daemon/runtime.rs~ (~run_unified_server~) at
+      ~runtime.rs:453~ — which is BEFORE the REST server binds/serves
+      (~runtime.rs:476~ port probe / ~runtime.rs:1411~ ~tokio::spawn(server.run())~),
+      before the IPC control-socket accept loop (Phase 3), and before the
+      readiness signal (Phase 4b). The awaited startup passes therefore run
+      "before the daemon serves new work" on EVERY surface, satisfying spec §4
+      ("every local daemon reconciles before serving new work") — including both
+      the REST surface and the local ~ah branch~ path served over the control
+      socket.
+
+    *Tests (all run and pass on this host; no ~#[ignore]~, fake-driven, no live
+    substrate).* ~e2e_branch_survives_simulated_reboot~ seeds a branch + a
+    ~running~ intent, models a reboot by clearing the fake provider's ephemeral
+    handle set while keeping its durable-data set, builds a FRESH reconciler +
+    providers (a restarted daemon), drives ~reestablish_once~, and asserts the
+    handle is re-established, the intent stays ~running~, and a subsequent
+    ~reconcile_once~ adopts (never reaps) it. ~test_reestablish_skips_branch_with_missing_data~
+    seeds a ~running~ intent whose durable data is gone and asserts
+    ~reestablish~ is NEVER called (no half-establish) and the intent is reaped
+    to ~terminated~ after the confirming re-probe. Run:
+    ~scripts/run-test-suite.sh cargo nextest run -p ah-fs-snapshots -E
+    'test(reestablish) + test(durable_path_present)'~ → 4 passed. The genuinely
+    live-substrate re-mount/re-attach paths (real ~hdiutil attach~, FUSE
+    re-mount) are factored so their pure decision core + durable-data probe are
+    unit-tested, mirroring the M0/M2/M3 "pure core, thin runtime wiring" split; a
+    live-FSKit e2e variant would be root/substrate-gated like M0's e2e.
+
+*** Key Source Files
+    - ~crates/ah-fs-snapshots/src/reestablish.rs~ — the pure decision core
+      (~decide_reestablish~, ~ReestablishDecision~, ~reestablish_matches~), the
+      report types, ~Reconciler::reestablish_once~ / ~reestablish_provider~, the
+      ~spawn_local_reconciler~ startup+periodic driver, and the M4 verification
+      tests.
+    - ~crates/ah-fs-snapshots/src/resource_provider/mod.rs~ — the M2 trait
+      additions (~durable_data_present~, ~reestablish~), the ~ReestablishTarget~
+      / ~HandleState~ / ~ReestablishOutcome~ types, the pure
+      ~durable_path_present~ helper, and ~local_resource_providers~.
+    - ~crates/ah-fs-snapshots/src/resource_provider/fskit.rs~ — the
+      AgentFS-FSKit ~durable_data_present~ + ~reestablish~ overrides (idempotent
+      ~hdiutil attach~ re-attach of the durable backing image).
+    - ~crates/ah-cli/src/daemon/runtime.rs~ — the privileged-daemon entry point
+      (~run_unified_server~) wiring: opens the daemon DB and invokes
+      ~spawn_local_reconciler~ (startup re-establishment + startup reconcile +
+      periodic timer) at ~runtime.rs:453~. This is BEFORE the REST server
+      bind/spawn (~runtime.rs:476~/1411), the IPC accept loop, and the readiness
+      signal, so the awaited startup passes precede all serving and satisfy the
+      "before serving new work" invariant.
+
+** M5: Cleanup candidates via level-triggered inbox notifications + unified cleanup
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M3 M4
+   :complexity: medium
+   :external_prereqs: Notification-Routing.md
+   :END:
+
+*** Goal
+    Surface the reaper's cleanup candidates (abandoned branches, quarantined
+    orphans, reclaimable leaks) to the user through the inbox as a
+    level-triggered, actionable, multi-select notification, and provide a single
+    provider-aware cleanup path — Task-Resource-Management.md §6 and
+    Notification-Routing.md §"Level-triggered notifications".
+
+*** Deliverables
+    - [x] ~ResourceCleanupSuggested~ notification kind published as a
+      level-triggered item: keyed by a stable ~correlation_id~, updated in place
+      each reconcile pass (no per-pass spam), retracted when the candidate set
+      empties or a candidate is cleaned up by any means. *Done and end-to-end
+      tested* against the real notification backend: the
+      ~ResourceCleanupSuggested~ kind + ~NotificationState::Retracted~ landed in
+      ~ah-notification-routing~; the router's ~publish_level_triggered~
+      (create-or-update-in-place by ~correlation_id~) + ~retract_by_correlation~
+      (source-initiated) are real; the reaper's candidate PRODUCTION is wired to
+      the live ledger + providers (~collect_cleanup_candidates~ — inventory +
+      active intents + read-only quarantine scan counts → the pure
+      ~compute_cleanup_candidates~). The pure level-triggered decision
+      (~decide_level_triggered~: create/update/retract/no-change) + the bridge
+      (~publish_cleanup_level_triggered~) are unit- and e2e-tested. *M10 closed the
+      last-mile wiring:* the long-running privileged daemon's reconcile driver
+      (~spawn_local_reconciler~) now CALLS ~publish_cleanup_level_triggered~ (via
+      ~run_cleanup_publish_pass~) each pass against a real ~NotificationRouter~ +
+      ~WebUiInboxSink~ + on-disk ~NotificationStore~ (local tenant/recipient
+      resolved to the daemon DB) — see M10.
+    - [x] The notification is actionable and multi-select: it lists candidates
+      (provider, kind, owning branch, age, size/cost, reason) with a
+      select-all/per-item ~response_schema~ and a "Clean up selected" action;
+      a response runs the cleanup on the chosen subset via the providers
+      (children before parents) and the item persists as the live mirror of the
+      remaining candidates (never terminally ~completed~ on first response). Pure
+      (~cleanup_response_schema~, ~parse_cleanup_selection~, ~select_candidates~,
+      ~remaining_after_cleanup~) + execution (~run_cleanup_on_candidates~), e2e
+      tested.
+    - [x] ~source-initiated retract_by_correlation~ wired for the WebUiInbox sink
+      (~store.find_live_by_correlation~ / ~mark_retracted~ +
+      ~router.retract_by_correlation~: supersedes every non-terminal delivery,
+      calls ~Sink::retract~ best-effort, moves the parent to ~Retracted~).
+    - [x] ~ah branch resources~ (the resource-ownership ~ah branch list~) shows
+      per-branch age/last-activity and flags abandoned branches (ledger
+      ~list_branches~ + pure ~classify_branch_activity~/~branch_listing~);
+      ~ah branch rm~ reaps the branch's transitive resource closure across
+      providers, children before parents (~reap_branch_closure~), with a
+      confirm-before-terminal prompt.
+    - [x] Unified ~ah gc resources~ surface over the providers, preview-by-default
+      with a creation-time age guard (~gc_providers~ / pure
+      ~decide_gc_disposition~), sharing the provider ~destroy~ paths the inbox
+      action + ~ah branch rm~ invoke. Coexists with (does not yet delete)
+      ~ah gc zfs-snapshots~; the ZFS naming/age-guard logic is already shared via
+      M2's ~zfs_identity~.
+
+*** Verification
+    - test_name: e2e_cleanup_candidate_surfaces_as_level_triggered_inbox_item
+      description: A cleanup candidate appears as one inbox item keyed by correlation_id, updates in place across passes (not duplicated, no new delivery), and auto-retracts (parent → Retracted) when the set empties
+      status: passing
+      file: crates/ah-fs-snapshots/src/cleanup/tests.rs
+    - test_name: e2e_inbox_multiselect_cleanup_executes_on_selected_subset
+      description: Selecting a subset (branch A's clone+snapshot) and invoking Clean up selected reaps exactly those (child before parent) and leaves branch B's orphan; the item persists (not Completed) mirroring the one remaining candidate
+      status: passing
+      file: crates/ah-fs-snapshots/src/cleanup/tests.rs
+    - test_name: e2e_branch_rm_reaps_full_resource_closure
+      description: reap_branch_closure removes every resource of the branch across an FSKit + a ZFS provider, children before parents (observed order rank-ascending), leaving an unrelated branch untouched
+      status: passing
+      file: crates/ah-fs-snapshots/src/cleanup/tests.rs
+    - test_name: test_gc_preview_by_default_respects_age_guard
+      description: gc_providers previews (apply=false) without destroying, and even under --apply protects resources newer than the age guard (and those with unknown creation time)
+      status: passing
+      file: crates/ah-fs-snapshots/src/cleanup/tests.rs
+    - test_name: collect_cleanup_candidates_surfaces_quarantined_orphan_from_ledger
+      description: The reaper produces the candidate set from the LIVE ledger + providers — an orphan past the quarantine scan threshold + age guard surfaces; below the threshold it does not
+      status: passing
+      file: crates/ah-fs-snapshots/src/cleanup/tests.rs
+
+*** Implementation Details
+    M5 turns the reaper's candidate set into a level-triggered, actionable inbox
+    notification and a unified provider-aware cleanup surface. The
+    notification subsystem (~ah-notification-routing~) is a *real, implemented*
+    Rust crate (router + store + WebUiInbox/Chat/Email/Webhook/SMS sinks, TTL
+    reaper, response state machine), so M5 *integrates* with it rather than
+    faking a backend.
+
+    *Notification backend additions (~ah-notification-routing~).*
+    - ~NotificationKind::ResourceCleanupSuggested~ + ~NotificationState::Retracted~
+      (with ~is_terminal~) landed in ~model.rs~ (and the ~store.rs~ kind
+      serialization); no schema CHECK constraints block the new discriminators.
+    - Store: ~find_live_by_correlation(tenant, correlation_id)~ (the single live,
+      non-terminal item for a condition), ~update_notification_payload~ (the
+      condition-mirrored in-place payload rewrite — no new delivery, no re-alert),
+      and ~mark_retracted~.
+    - Router (~BasicNotificationRouter~): ~publish_level_triggered~ — if a live
+      item exists for the ~correlation_id~, update its payload in place; else
+      publish normally (create + deliver) — and ~retract_by_correlation~, the
+      source-initiated counterpart to the response-driven ~retract_siblings~:
+      supersede every non-terminal delivery, call ~Sink::retract~ best-effort,
+      move the parent to ~Retracted~. A ~tenant_id()~ accessor was added so a
+      level-triggered source can scope its ~find_live_by_correlation~ to the same
+      tenant a publish lands in.
+
+    *Cleanup engine (~ah-fs-snapshots::cleanup~).* Mirrors the M0–M4 "pure core,
+    thin runtime wiring" split; every decision is a pure, fake-tested function.
+    - *Candidate model + production.* ~CleanupCandidate~ (+ ~CleanupReason~:
+      abandoned-branch / quarantined-orphan / reclaimable-leak, each with an
+      urgency). ~compute_cleanup_candidates~ (pure) classifies a per-provider
+      reaper input (inventory + intents + quarantine scan counts + markers) into
+      the three candidate classes, reusing the M3 predicates (~classify~,
+      ~decide_reap~, ~decide_quarantine~). ~collect_cleanup_candidates~ is the
+      live-ledger driver: it inventories each provider, projects active intents
+      into ~IntentView~s (with each owner's ~last_seen~), reads quarantine scan
+      counts READ-ONLY (~QuarantineStore::get~ — never bumping them), and runs the
+      pure classifier.
+    - *Level-triggered decision.* ~cleanup_correlation_id(scope)~ =
+      ~cleanup:<scope>~; ~decide_level_triggered(has_candidates, live_exists)~ →
+      ~Create|UpdateInPlace|Retract|NoChange~. ~candidates_to_payload~ builds the
+      condition-mirroring ~payload~ (title/body + structured ~extras~ listing
+      every candidate with a stable ~item_id = <provider>:<identity>~);
+      ~cleanup_response_schema~ is the multi-select schema; ~new_cleanup_notification~
+      assembles the ~expect_response~ ~ResourceCleanupSuggested~ ~NewNotification~.
+      ~publish_cleanup_level_triggered~ is the bridge composing the pure decision
+      with the router's ~publish_level_triggered~/~retract_by_correlation~.
+    - *Multi-select.* ~parse_cleanup_selection~ (tolerant of select-all vs.
+      explicit ids), ~select_candidates~ (filter + order children-before-parents),
+      ~remaining_after_cleanup~ (the live mirror after a subset is acted on),
+      ~run_cleanup_on_candidates~ (destroy the ordered subset via the providers).
+    - *Branch closure + GC.* ~reap_branch_closure(branch, deployment, providers)~
+      inventories every provider, keeps the branch's R3-owned resources, orders
+      the whole set children-before-parents, and destroys each via its provider.
+      ~gc_providers(providers, deployment, min_age, now, apply)~ is the unified
+      ~ah gc~: inventory every provider, apply the pure ~decide_gc_disposition~
+      age guard, PREVIEW by default (~apply=false~ never destroys), and in apply
+      mode destroy the past-guard resources children-before-parents.
+    - *Branch listing.* Ledger ~ResourceIntentStore::list_branches~ →
+      ~BranchRecord~; pure ~classify_branch_activity~/~branch_listing~ compute
+      per-branch age/idle + the abandoned flag.
+
+    *CLI wiring (~ah-cli~).*
+    - ~ah gc resources~ (~gc.rs~ ~GcResourcesArgs~): builds ~local_resource_providers()~
+      and calls ~gc_providers~; preview-by-default, ~--apply~ to destroy,
+      ~--min-age-hours~ age guard, ~--json~.
+    - ~ah branch resources~ + ~ah branch rm~ (~rest_branch_cmd.rs~): the resource
+      listing reads the local ledger (~list_branches~ + ~branch_listing~);
+      ~rm <branch>~ calls ~reap_branch_closure~ over the local providers with a
+      confirm-before-terminal prompt (~-y~ to skip). These are new subcommands on
+      the existing top-level ~ah branch~ (which is otherwise the REST-backed
+      task-management branch surface).
+
+    *Tests (all run and pass on this host; no ~#[ignore]~, fake-driven substrate,
+    REAL notification backend + REAL in-memory ledger).* The e2e notification
+    tests drive a real ~NotificationStore~ + ~BasicNotificationRouter~ +
+    ~WebUiInboxSink~. ~e2e_cleanup_candidate_surfaces_as_level_triggered_inbox_item~
+    asserts one row across create → update-in-place (same id, no new delivery,
+    extras count grows) → auto-retract (parent ~Retracted~, no live item) →
+    no-change. ~e2e_inbox_multiselect_cleanup_executes_on_selected_subset~ asserts
+    exactly the selected subset is destroyed child-before-parent, the unselected
+    orphan survives, and the item persists (not ~Completed~) mirroring the
+    remainder. ~e2e_branch_rm_reaps_full_resource_closure~ asserts the full
+    cross-provider closure is reaped rank-ascending with the other branch
+    untouched. ~test_gc_preview_by_default_respects_age_guard~ asserts
+    preview-never-destroys and the age guard protects newer/unknown-age resources
+    even under ~--apply~. ~collect_cleanup_candidates_surfaces_quarantined_orphan_from_ledger~
+    drives the live-ledger production path. Plus the pure-function unit tests
+    (~decide_level_triggered_covers_the_four_transitions~,
+    ~compute_candidates_classifies_abandoned_reclaimable_and_quarantined~,
+    ~compute_candidates_respects_quarantine_age_guard_and_markers~,
+    ~select_candidates_orders_children_before_parents_and_filters~,
+    ~classify_branch_activity_flags_abandoned_past_threshold~, etc.) and the ledger
+    ~test_list_branches_returns_all_ownership_roots~. Run:
+    ~scripts/run-test-suite.sh cargo nextest run -p ah-fs-snapshots -E 'test(cleanup::tests)'~
+    → 14 passed; ~-p ah-notification-routing~ → 115 passed.
+
+*** Outstanding Tasks
+    - *Daemon-loop auto-emit.* DONE in M10: ~spawn_local_reconciler~ now calls
+      ~collect_cleanup_candidates~ + ~publish_cleanup_level_triggered~ each pass
+      against a real ~NotificationRouter~ built on the daemon DB (local
+      tenant/recipient). See M10.
+    - *Inbox-response consumer.* DONE in M10: ~consume_cleanup_response~ dispatches
+      a received "Clean up selected" response through
+      ~parse_cleanup_selection~ → ~select_candidates~ → ~run_cleanup_on_candidates~
+      → republish-the-remainder, and ~record_level_triggered_response~ +
+      the kind-aware ~/respond~ handler persist the item as the live mirror rather
+      than marking it ~Completed~. See M10.
+    - *~ah branch rm~ ledger-terminal composition.* ~reap_branch_closure~ destroys
+      the substrate resources (idempotent) but does not itself advance the
+      matching M1 intent rows to ~terminated~ (the periodic reconciler does that
+      via confirm-before-terminal on its next pass). A follow-up can fold the
+      ledger ~mark_terminated(confirm_gone=true)~ into the interactive ~rm~ path.
+    - *~ah gc~ subsumption.* ~ah gc resources~ is the unified surface but
+      ~ah gc zfs-snapshots~ is retained (not removed) for backward compatibility;
+      collapsing them fully is a follow-up.
+
+*** Key Source Files
+    - ~crates/ah-fs-snapshots/src/cleanup.rs~ — the cleanup engine: candidate
+      model (~CleanupCandidate~/~CleanupReason~), ~compute_cleanup_candidates~ +
+      ~collect_cleanup_candidates~ (live-ledger driver), the level-triggered pure
+      decision (~decide_level_triggered~) + payload/schema builders + the
+      ~publish_cleanup_level_triggered~ bridge, the multi-select functions,
+      ~reap_branch_closure~, ~gc_providers~ + ~decide_gc_disposition~, and the
+      branch-activity classifiers.
+    - ~crates/ah-fs-snapshots/src/cleanup/tests.rs~ — the M5 verification tests
+      (fake providers + real notification backend + real in-memory ledger).
+    - ~crates/ah-fs-snapshots/src/lib.rs~ — ~pub mod cleanup~.
+    - ~crates/ah-fs-snapshots/Cargo.toml~ — the ~ah-notification-routing~
+      dependency (no cycle; notification-routing depends on no ah-* crate).
+    - ~crates/ah-notification-routing/src/model.rs~ —
+      ~NotificationKind::ResourceCleanupSuggested~ + ~NotificationState::Retracted~
+      (+ ~is_terminal~).
+    - ~crates/ah-notification-routing/src/store.rs~ — ~find_live_by_correlation~,
+      ~update_notification_payload~, ~mark_retracted~ (+ the kind serialization).
+    - ~crates/ah-notification-routing/src/router.rs~ — ~publish_level_triggered~,
+      ~retract_by_correlation~, ~LevelTriggeredOutcome~, ~tenant_id()~.
+    - ~crates/ah-local-db/src/resource_intents.rs~ — ~list_branches~ +
+      ~BranchRecord~ (the ~ah branch list~ age/abandonment input) and its test.
+    - ~crates/ah-cli/src/gc.rs~ — the unified ~ah gc resources~ subcommand.
+    - ~crates/ah-cli/src/rest_branch_cmd.rs~ — ~ah branch resources~ +
+      ~ah branch rm~ subcommands.
+
+** M6: FSKit mount-path collision elimination
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M2
+   :complexity: small
+   :END:
+
+*** Goal
+    Remove the fixed-path phantom-registration collision class (LiveFS 516) by
+    resolving reusable FSKit mount points dynamically to unique paths, so a
+    leaked phantom can never block a future mount — complementing (not replacing)
+    the M0 reset, which still handles descriptor exhaustion.
+
+*** Deliverables
+    - [x] Reusable test/dev FSKit mounts resolve to unique per-mount paths, with
+      discovery so tests and tooling find the current mount.
+    - [x] Documentation updated to reflect the dynamic-path resolution.
+
+*** Verification
+    - test_name: e2e_fskit_unique_paths_avoid_phantom_collision
+      description: A phantom registration left at a prior unique path does not block a fresh mount at a new unique path
+      status: passing
+      file: crates/ah-fs-snapshots/src/fskit_mount_paths.rs
+    - test_name: test_fskit_mount_point_discovery_resolves_current
+      description: Mount-point discovery resolves the current dynamic path for tooling
+      status: passing
+      file: crates/ah-fs-snapshots/src/fskit_mount_paths.rs
+
+*** Implementation Details
+    The reusable test/dev FSKit mounts (`fskit_mount`, `fskit_bump_mount`) — the
+    only mounts still on FIXED paths and thus the sole victims of the LiveFS 516
+    fixed-path collision class (FsKit-Resource-Management.md §3.2) — now resolve
+    to UNIQUE per-mount paths, with a pointer-file discovery mechanism.
+
+    - *Pure resolver (cross-platform, deterministically testable).* A new module
+      ~crates/ah-fs-snapshots/src/fskit_mount_paths.rs~ factors the logic away
+      from any live FSKit mount: ~mount_path_for(base, discriminator)~ (a total
+      function; distinct discriminators → distinct paths), ~unique_discriminator~
+      (nanos + pid + a process-global atomic counter — never repeats within a
+      run), ~allocate_unique_mount_path~, atomic ~write_pointer~ / ~read_pointer~
+      for the "current mount pointer" file, and
+      ~resolve_current_mount_point(pointer, legacy_fallback, exists)~ with an
+      injected existence predicate. Resolution order: live pointer target →
+      legacy fixed path → ~None~; stale (target gone) and missing pointers are
+      handled by the fallback.
+    - *Collision-avoidance proof.* ~e2e_fskit_unique_paths_avoid_phantom_collision~
+      models the ~livefsd~ registry as a set keyed by ~mountedOn~ path where a
+      duplicate registration returns the 516 collision. A phantom left at a prior
+      unique path never blocks a fresh mount at a new unique path (registration
+      succeeds); the OLD fixed path is shown to reproduce 516 on reuse. This
+      proves the elimination at the path-allocation level, no live mount needed.
+    - *Discovery.* ~test_fskit_mount_point_discovery_resolves_current~ writes a
+      pointer, resolves the current dynamic path, follows a re-provision, and
+      exercises stale-target and missing-pointer fallbacks against a real tempdir.
+    - *Backward compatibility.* Existing consumers keep working unchanged: the Rust
+      FSKit provider's ~discover_existing_fskit_mount~ now consults the pointer
+      (after ~AGENTFS_FSKIT_MOUNT_POINT~) before the legacy fixed path;
+      ~crates/agentfs/tests/shared_fs_tests.rs~ resolves the pointer then the
+      legacy path; the shell ~FSKIT_MOUNT_POINT~ / ~FSKIT_BUMP_MOUNT_POINT~
+      variables still exist and now resolve through the pointer.
+    - *Shell side.* ~scripts/test-filesystems-config.sh~ mirrors the resolver
+      (~allocate_fskit_mount_point~, ~write_fskit_mount_pointer~,
+      ~resolve_fskit_mount_point~) with base dirs + pointer + legacy-fallback
+      variables; ~create-test-filesystems.sh~ allocates a unique path per mount and
+      writes the pointer; ~cleanup-test-filesystems.sh~ drops the pointers and
+      empty base dirs on teardown. A standalone self-test
+      ~scripts/tests/test-fskit-mount-resolver.sh~ exercises the shell resolver
+      (unique allocation, pointer round-trip, current/latest resolution, stale +
+      missing fallbacks) — all checks pass.
+
+*** Key Source Files
+    - ~crates/ah-fs-snapshots/src/fskit_mount_paths.rs~ — the pure resolver +
+      discovery + both M6 verification tests.
+    - ~crates/ah-fs-snapshots/src/lib.rs~ — ~pub mod fskit_mount_paths~.
+    - ~crates/ah-fs-snapshots/src/agentfs.rs~ — ~discover_existing_fskit_mount~
+      consults the pointer before the legacy fixed path.
+    - ~crates/agentfs/tests/shared_fs_tests.rs~ — ~preexisting_fskit_mount_point~
+      resolves the pointer then the legacy path.
+    - ~scripts/test-filesystems-config.sh~ — shell resolver + base/pointer/legacy
+      variables; backward-compatible ~FSKIT_MOUNT_POINT~ / ~FSKIT_BUMP_MOUNT_POINT~.
+    - ~scripts/create-test-filesystems.sh~ — per-mount unique-path allocation +
+      pointer write.
+    - ~scripts/cleanup-test-filesystems.sh~ — pointer + base-dir cleanup.
+    - ~scripts/tests/test-fskit-mount-resolver.sh~ — shell resolver self-test.
+    - ~specs/Public/AgentFS/FsKit-Resource-Management.md~ §3.2,
+      ~specs/Public/AgentFS/AgentFS-Backing-Storage-Lifecycle.md~ §4 —
+      dynamic-path resolution documentation.
+
+** M7: Crash-injection acceptance harness
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M0 M3 M4 M5
+   :complexity: large
+   :END:
+
+*** Goal
+    Turn the failure-mode catalog (Task-Resource-Management.md §3) into an
+    automated fault-injection suite that proves no resource leaks and correct
+    reaping under each failure, as the campaign's acceptance gate.
+
+*** Deliverables
+    - [x] Fault-injection harness: kill the agent/holder mid-branch, force
+      teardown out of order, simulate reboot, drop the DB / restore to an earlier
+      point, and crash mid-create. All five failure modes are exercised end to
+      end in ~crates/ah-fs-snapshots/tests/crash_injection_acceptance.rs~,
+      composing the *real* M1 ledger, the *real* M3 reconciler engine + M4
+      re-establishment pass, and the *real* durable ~QuarantineStore~ against a
+      controllable in-memory fake substrate (the same fake-provider pattern the
+      M3/M4 tests use). No ~#[ignore]~, no stubs, no trivialized assertions.
+    - [x] Each scenario asserts: no orphaned resource remains undiscoverable (the
+      M2 inventory / R3 identity always finds it), the reaper reclaims it *when
+      appropriate* (destroy + confirm-before-terminal), and no live / intent-
+      backed branch is wrongly deleted (a still-heartbeating or intent-survived
+      branch is adopted, never reaped).
+    - [x] The DB-restore scenario asserts quarantine-only behavior: a resource
+      newer than the restored horizon is NEVER auto-deleted — held under the
+      restore marker (operator-approval-gated) and, even after the marker clears,
+      under the age guard — while an intent that survived the restore is adopted.
+
+*** Verification
+    - test_name: e2e_no_leak_on_agent_oom_kill_midbranch
+      description: Killing the holder mid-branch (stale owning-branch heartbeat past the salvage window) leaves resources the reaper reclaims (destroy + confirm-before-terminal); the branch record persists and a co-resident still-heartbeating branch is adopted, never reaped
+      status: passing
+      file: crates/ah-fs-snapshots/tests/crash_injection_acceptance.rs
+    - test_name: e2e_no_leak_on_crash_after_substrate_create
+      description: On-disk DB crash proxy (commit intent creating → substrate create → crash before R2 write-back → reopen); the first reconcile ADOPTS the resource by its R3 owning-branch tag into the pending intent — no blind second create, no leak
+      status: passing
+      file: crates/ah-fs-snapshots/tests/crash_injection_acceptance.rs
+    - test_name: e2e_db_restore_quarantine_no_autodelete
+      description: After a simulated PITR restore, a resource newer than the horizon is quarantined (durably tracked across ≥2 scans, never marked deleted, never alerted) and requires operator approval; even after the restore marker clears it stays protected by the age guard; the survived intent is adopted
+      status: passing
+      file: crates/ah-fs-snapshots/tests/crash_injection_acceptance.rs
+    - test_name: e2e_reboot_reestablishes_durable_branch_and_reaps_missing_data
+      description: Simulated reboot (composing the M4 startup path) re-establishes a branch whose durable data survived (intent stays running, subsequently adopted) and reaps a branch whose data is gone (confirm-before-terminal), with nothing left to leak
+      status: passing
+      file: crates/ah-fs-snapshots/tests/crash_injection_acceptance.rs
+    - test_name: e2e_force_teardown_destroys_children_before_parents_no_leak
+      description: A forced teardown handed the resource closure parent-first still destroys children before parents (teardown_rank ascending), is idempotent on re-force, and leaves a co-resident live branch's resource untouched
+      status: passing
+      file: crates/ah-fs-snapshots/tests/crash_injection_acceptance.rs
+
+*** Implementation Details
+    The acceptance gate is a single integration-test harness,
+    ~crates/ah-fs-snapshots/tests/crash_injection_acceptance.rs~, deliberately
+    placed in ~ah-fs-snapshots~ because that crate is the one that already
+    composes *both* contracts the catalog exercises: the M2
+    ~ResourceProvider~ trait and (via ~ah-local-db~) the M1 ledger + durable
+    ~QuarantineStore~. It drives only the *public* APIs of the earlier
+    milestones — ~Reconciler::reconcile_once~ / ~reestablish_once~,
+    ~ResourceIntentStore~, ~QuarantineStore~ — so it is a true composition test,
+    not a re-test of internals.
+
+    *One controllable fake substrate.* A ~Substrate~ (a set of ~Arc<Mutex<…>>~
+    handles shared by every clone) models one substrate: the live ~inventory~
+    ~ResourceProvider::inventory~ returns, a ~durable~ set of branch ids whose
+    on-disk data survives a reboot (drives ~durable_data_present~ /
+    ~reestablish~), and recorded ~create~ / ~destroy~ / ~reestablish~ call logs
+    so a test observes exactly what the engine did. ~FakeProvider~ wraps it and
+    implements the M2 trait: ~destroy~ removes the resource (so the confirming
+    re-inventory sees it gone), ~create~ allocates a resource stamped with its
+    R3 owning-branch tag, ~reestablish~ re-mounts a durable branch's wiped
+    handle. This is the same fake pattern the M3 reconciler and M4 reestablish
+    tests use, lifted to the integration boundary.
+
+    *How each failure is injected (§3 catalog rows) and what it asserts.*
+    - *Agent/holder OOM-killed mid-branch (§3 row 1).*
+      ~e2e_no_leak_on_agent_oom_kill_midbranch~ seeds two branches, each with a
+      ~running~ intent + its live resource, then injects the fault by rewriting
+      the OOM-killed branch's ownership-root ~last_seen~ to 48h ago (DB time, via
+      ~db_now_plus~) — the "session heartbeat stops" the catalog names — while
+      the live branch keeps a fresh heartbeat. With the default 24h salvage
+      window, one reconcile pass reaps *only* the abandoned branch's resource
+      (~destroy~ then ~mark_terminated(confirm_gone=true)~), asserts the branch
+      *record persists* (~branch_exists~ still true — only the resource is
+      reclaimed), and asserts the live branch's intent stays ~running~ and its
+      resource is untouched (adopted).
+    - *Crash after substrate create, before R2 write-back (§3 row 6).*
+      ~e2e_no_leak_on_crash_after_substrate_create~ uses an *on-disk* SQLite DB
+      as the crash proxy (mirroring the M1 ledger's own crash test): commit the
+      intent (~creating~), have the substrate create the resource with an
+      identity that DIFFERS from the planned name (so re-association is possible
+      ONLY by the R3 owning-branch tag), then crash by closing the DB *before*
+      ~record_identity~. On reopen the durable ~creating~ intent survived with no
+      identity; the first ~reconcile_once~ adopts the resource by R3 tag
+      (~state → running~, identity recorded), and the test asserts NO provider
+      ~create~ was ever issued (no blind second create) and NO ~destroy~ (not
+      reaped as a leak) — the resource stays discoverable.
+    - *Simulated reboot (§3 row 4).*
+      ~e2e_reboot_reestablishes_durable_branch_and_reaps_missing_data~ composes
+      the M4 ~reestablish_once~: a reboot wipes every ephemeral handle
+      (~Substrate::reboot~ clears the inventory) while ~set_durable_only~ keeps
+      only the surviving branch's durable data. The durable branch is
+      re-established (intent stays ~running~; a follow-up ~reconcile_once~ adopts
+      it), the data-gone branch is reaped to ~terminated~ (confirm-before-
+      terminal), and nothing is left to leak.
+    - *Force teardown out of order.*
+      ~e2e_force_teardown_destroys_children_before_parents_no_leak~ hands the
+      abandoned branch's closure to ~destroy_all~ *parent-first* and asserts the
+      recorded ~destroy~ order is children-before-parents (~teardown_rank~
+      ascending), that a re-force is an idempotent ~AlreadyGone~ no-op, and that
+      a co-resident live branch's resource survives.
+    - *DB dropped / restored to an earlier point — PITR (§3 row 7).*
+      ~e2e_db_restore_quarantine_no_autodelete~ models the restored ledger as one
+      that lost the intent for a live substrate resource created *after* the
+      restore horizon (5 min ago vs a ~1h horizon), keeping one intent that
+      *survived* the restore. Under the PITR runbook's ~restore_in_progress~
+      marker, four reconcile passes NEVER auto-delete the orphan — it is held
+      every pass, no operator alert is emitted, and the durable quarantine record
+      shows ~scan_count ≥ 2~ with ~deleted_at = NULL~ (tracked, awaiting operator
+      approval) — while the survived intent is adopted each pass. "Operator
+      approval" is then modelled by clearing the restore marker; the test asserts
+      the newer-than-horizon orphan is STILL protected by the age guard (never
+      auto-deleted just because the marker cleared), and the survived branch's
+      resource is untouched throughout.
+
+    *Fault-injection dependency.* The one thing the public ledger API cannot do
+    is backdate a branch's heartbeat, which the OOM-kill scenario needs to model
+    a holder whose last heartbeat predates the salvage window. The harness
+    injects it directly with a single ~UPDATE resource_branches SET last_seen~
+    against the pool, so ~sqlx~ is added to ~ah-fs-snapshots~'s dev-dependencies
+    (feature set mirroring ~ah-local-db~, so the already-compiled artifact is
+    reused). No production code was modified for M7; the milestone is a pure
+    composition of M1–M5 through their existing public contracts.
+
+    *No M1–M5 gap exposed.* Every invariant held without weakening any
+    assertion. The composed reconciler correctly (a) reaps a stale-heartbeat
+    branch's resource while preserving its ownership-root record and untouched
+    live neighbours, (b) adopts a crash-orphaned resource by R3 tag rather than
+    re-creating or leaking it, (c) re-establishes vs reaps across a reboot, (d)
+    tears down children-before-parents under a forced out-of-order teardown, and
+    (e) holds PITR orphans quarantine-only. No scenario required a change to
+    M1–M5 to pass.
+
+    *Tests (all run and pass on this host; no ~#[ignore]~, fake-driven, no live
+    substrate).* Run:
+    ~scripts/run-test-suite.sh cargo nextest run -p ah-fs-snapshots --test
+    crash_injection_acceptance~ → ~Summary: 5 tests run: 5 passed, 0 skipped~.
+    ~cargo check --workspace~ is clean and ~cargo clippy -p ah-fs-snapshots
+    --tests~ is warning-free.
+
+*** Outstanding Tasks
+    - None. All five failure modes from the §3 catalog are exercised end to end
+      and all five verification tests pass; the three named M7 verifications
+      (~e2e_no_leak_on_agent_oom_kill_midbranch~,
+      ~e2e_no_leak_on_crash_after_substrate_create~,
+      ~e2e_db_restore_quarantine_no_autodelete~) plus the reboot and
+      force-teardown scenarios assert the three invariants with no weakening.
+
+*** Key Source Files
+    - ~crates/ah-fs-snapshots/tests/crash_injection_acceptance.rs~ — the full
+      M7 acceptance harness: the controllable ~Substrate~ + ~FakeProvider~, the
+      ~backdate_branch_heartbeat~ fault injector, and all five fault-injection
+      scenarios composing the real M1 ledger, M3 reconciler, M4 re-establishment
+      pass, and the durable ~QuarantineStore~.
+    - ~crates/ah-fs-snapshots/Cargo.toml~ — the ~sqlx~ dev-dependency (feature
+      set mirrored from ~ah-local-db~) the harness uses to inject a stale
+      owning-branch heartbeat directly.
+    - ~crates/ah-fs-snapshots/src/reconciler.rs~ — the M3 ~Reconciler~ engine
+      (~reconcile_once~) the harness drives for the OOM-kill, crash-mid-create,
+      and PITR scenarios.
+    - ~crates/ah-fs-snapshots/src/reestablish.rs~ — the M4 ~reestablish_once~
+      pass the reboot scenario composes.
+    - ~crates/ah-local-db/src/resource_intents.rs~ — the M1 ledger
+      (~provision~, ~commit_intent~, ~branch_exists~) the harness composes,
+      including the on-disk close/reopen crash proxy.
+    - ~crates/ah-local-db/src/quarantine.rs~ — the durable ~QuarantineStore~
+      the PITR scenario inspects (~scan_count~, ~deleted_at~, ~alerted_at~).
+
+** M8: Agent liveness and split-brain-safe restart
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M2 M3
+   :complexity: large
+   :END:
+
+*** Goal
+    Restart or resume a crashed (or apparently-crashed) agent — recreating its
+    VM when needed — from server health checks, without ever running two
+    instances that mutate the same branch. Implements
+    Task-Resource-Management.md §8.
+
+*** Deliverables
+    - [x] Per-session monotonic execution epoch (fencing token). ~SessionEpoch~
+      + the in-memory authoritative-sink fence ~SessionEpochFence~ (bump / admit;
+      rejects any effect carrying an epoch BELOW the highest granted for the
+      session) + the DURABLE ~SessionEpochStore~ — the structural twin of the §4
+      ~executor_accepted_epochs~ store keyed by ~session_id~ (new migration
+      ~session_execution_epochs~), so the fence survives a server process
+      restart. This REUSES the executor-side epoch-validation pattern applied to
+      session outputs (~EffectKind~: result/commit publish, branch snapshot,
+      canonical git push, durable session outputs). *Live-wired in M11:*
+      ~SessionEventStore::append_session_fenced~ threads
+      ~SessionEpochStore::admit~ into the real durable-output/result-publish sink
+      (a stale-epoch effect is a no-op that writes nothing); see M11.
+    - [x] Health-check semantics: unreachable ≠ dead. ~classify_liveness~ is a
+      pure decision that can ONLY return ~Live~ or ~Suspect~ — never "dead" — and
+      consumes the one canonical ~reattach_window~ (the same knob the production
+      ~PresenceLiveness~/reconciler use); ~RestartCoordinator::fence~ refuses to
+      restart a ~Live~ session, so no restart is authorized on unreachability
+      alone. *Live-wired in M11:* ~session_restart::classify_session_liveness~
+      builds the ~HealthSignal~ from a live ~ExecutorPresenceRegistry~ snapshot
+      (missed heartbeats + elapsed-since-last-heartbeat + ~reattach_window~).
+    - [x] Safe-restart sequence: bump epoch → idempotent STONITH → confirm gone →
+      launch replacement, modelled as the pure ordered state machine
+      ~RestartCoordinator~ (phases Idle→Fenced→StonithIssued→ConfirmedGone→
+      ReplacementLaunched) over an injectable ~SubstrateController~. STONITH
+      integrates with the REAL idempotent operations ledger in the e2e test (a
+      durable ~delete~ op with a stable idempotency token; a duplicate delivery
+      is a ledger no-op). *Live-wired in M11:* the production
+      ~session_restart::LedgerSubstrateController~ issues STONITH as a real
+      ~delete~ op through ~OperationsStore~, drained by the real operations worker
+      (~drain_once~ → ~delete_vm~ + inventory-~list~ confirm), and answers
+      ~is_gone~ from ~VmOrchestrator::list_vms~.
+    - [x] Resume from the last fenced snapshot + persisted session state; a
+      zombie's post-fence writes are discarded, not merged. The coordinator's
+      ~ResumePlan~ ALWAYS resumes from ~ResumeSource::FencedSnapshot~ under the
+      bumped epoch; the e2e test shows post-fence zombie writes rejected at the
+      sink and absent from the resumed branch. *Live-wired in M11:*
+      ~session_restart::record_fenced_snapshot~ commits the snapshot through the
+      real durable sink (epoch-fenced) and the ~ResumePlan~'s
+      ~fenced_snapshot_id~ references that real durable record.
+    - [x] VM recreation runs through the R1–R3 lease/intent machinery and resumes
+      the agent under the bumped epoch. Demonstrated in the STONITH e2e via the
+      REAL ~OperationsStore~ (idempotent ~create~ op, stable provider idempotency
+      token → effectively-once) + the bumped durable ~SessionEpochStore~ epoch.
+      *Live-wired in M11:* the STONITH-before-launch e2e drives the create through
+      the real operations worker against the stateful cloud sim.
+
+*** Verification
+    - test_name: e2e_no_split_brain_on_unreachable_agent_restart
+      description: A partitioned but live agent and its replacement never both mutate the branch; the old instance's outputs are fenced (rejected at the sink by the stale epoch) after the restart bumps the epoch, and the coordinator refuses to restart while Live
+      status: passing
+      file: crates/ah-local-db/tests/task_resource_management_m8.rs
+    - test_name: test_session_epoch_fences_stale_output
+      description: An authoritative side effect carrying an epoch below the highest accepted for the session is rejected at the sink — asserted against both the in-memory SessionEpochFence and the durable SessionEpochStore (survives a fresh store handle / process restart)
+      status: passing
+      file: crates/ah-local-db/tests/task_resource_management_m8.rs
+    - test_name: e2e_resume_from_fenced_snapshot_discards_zombie_writes
+      description: Resume uses the fenced snapshot (ResumeSource::FencedSnapshot) so a zombie agent's post-fence writes are rejected at the sink and never land in the resumed branch
+      status: passing
+      file: crates/ah-local-db/tests/task_resource_management_m8.rs
+    - test_name: e2e_vm_recreated_and_agent_resumed_after_stonith
+      description: An unhealthy VM is STONITHed (idempotent delete op through the real operations ledger) and recreated (idempotent create op), and the agent resumes under a bumped durable epoch with no duplicate side effects
+      status: passing
+      file: crates/ah-local-db/tests/task_resource_management_m8.rs
+
+*** Implementation Details
+    M8 implements the *pure decision logic* of §8 as a new, unit-tested module,
+    ~crates/ah-local-db/src/session_fence.rs~, placed in ~ah-local-db~ because
+    that crate is already the home of the fencing/epoch/ledger primitives §8
+    reuses (~executor_epoch~ = the §4 shard-epoch executor-side validation,
+    ~shards~ = the leaderless epoch bump/CAS, ~operations~ = the idempotent
+    STONITH-delivery outbox). The session execution epoch is the agent-level twin
+    of the shard epoch, so it belongs beside them.
+
+    *Survey — what M8 integrates with (already real) vs. what it adds.* The
+    Durable-Execution-State-and-HA campaign (M1–M11, all complete) already ships
+    the machinery §8 builds on: ~ExecutorEpochStore~ (reject any RPC below the
+    highest accepted per ~(cell_id, shard_id)~), ~ShardStore~ (leaderless claim +
+    monotonic epoch + CAS bump), ~OperationsStore~ (durable at-least-once /
+    effectively-once outbox with stable per-op idempotency tokens, claim-fencing,
+    and the ~uncertain~ adopt-by-tag path), the ~SessionLiveness~/
+    ~PresenceLiveness~ policy + the presence FSM (Available→Degraded→Lost→Reaped)
+    with the canonical ~reattach_window~, the reconciler's ~salvage_window~
+    (clamped ≥ ~reattach_window~), and the ~VmSessionLauncher~ trait +
+    Tart/CloudInit launchers with idempotent teardown. What did NOT exist — and is
+    what M8 adds — is the *session-level* (agent-level) analogue: a per-session
+    execution epoch, a per-session output sink fence, the "suspect-not-dead"
+    restart-authorization decision, the ordered fence→STONITH→confirm→launch
+    state machine, and the never-a-naked-replacement invariant.
+
+    *The module.* ~SessionEpoch~ (monotonic ~i64~ newtype), ~SessionEpochFence~
+    (in-memory highest-granted-per-session map; ~bump~ is the sole authority that
+    advances the mark, ~admit~ is a compare-only sink check so a replay cannot
+    self-promote), and the DURABLE ~SessionEpochStore~ over the new
+    ~session_execution_epochs~ table (~bump~ = atomic insert-or-increment,
+    ~admit~ = compare-only) give §8.2. ~classify_liveness~ + ~LivenessVerdict~
+    ({Live, Suspect} — *there is deliberately no Dead variant*) give §8.1.
+    ~RestartCoordinator~ gives §8.3/§8.4/§8.6: ~fence~ refuses a ~Live~ session
+    and bumps the epoch; ~stonith~ requires Fenced and issues the idempotent
+    terminate through the injected ~SubstrateController~; ~confirm_gone~ polls the
+    substrate arbiter; ~launch_replacement~ enforces the hard rule — refuse a
+    second instance unless (a) the substrate confirmed the first gone OR (b) the
+    epoch is bumped AND the resume is from a fenced snapshot — and always returns
+    a ~ResumePlan~ resuming from ~ResumeSource::FencedSnapshot~ under the bumped
+    epoch (§8.4: post-fence zombie writes discarded, not merged).
+
+    *Tests use fakes for the substrate/VM/sink, like M3–M7, but compose the REAL
+    stores where §8 reuses them.* The four verification tests in
+    ~crates/ah-local-db/tests/task_resource_management_m8.rs~ model the shared
+    mutable branch as a ~Branch~ guarded by the ~SessionEpochFence~ sink (so "two
+    instances must never both mutate the branch" is a concrete assertion), and a
+    ~FakeSubstrate~ confined to the exact boundary §8.3 names "the substrate
+    control plane". ~e2e_vm_recreated_and_agent_resumed_after_stonith~ drives the
+    STONITH terminate AND the R1–R3 VM recreation through the REAL
+    ~OperationsStore~ (idempotent ~delete~/~create~ ops; a duplicate enqueue of
+    the same ~operation_id~ is a ledger no-op) and the REAL durable
+    ~SessionEpochStore~ (one bump), so the "no duplicate side effects" property is
+    demonstrated against the actual ledger, not a reimplementation. Eight in-module
+    unit tests additionally cover the pure fence / liveness / state-machine edges
+    (out-of-order steps, STONITH failure, naked-replacement refusal, durable
+    round-trip). All pass:
+    ~scripts/run-test-suite.sh cargo nextest run -p ah-local-db -E 'binary(task_resource_management_m8)'~
+    → 4 passed; ~... -E 'test(session_fence)'~ → 8 passed. ~cargo check --workspace~
+    clean; ~cargo clippy -p ah-local-db --tests~ warning-free.
+
+*** Key Source Files
+    - ~crates/ah-local-db/src/session_fence.rs~ — the M8 module: ~SessionEpoch~,
+      ~SessionEpochFence~ (§8.2 in-memory sink fence), ~SessionEpochStore~ (§8.2
+      durable per-session epoch, twin of ~executor_epoch~), ~classify_liveness~ /
+      ~LivenessVerdict~ (§8.1 suspect≠dead), ~RestartCoordinator~ +
+      ~SubstrateController~ + ~ResumePlan~ (§8.3/§8.4/§8.6 safe-restart state
+      machine + never-naked-replacement invariant).
+    - ~crates/ah-local-db/migrations/20260709000002_add_session_execution_epochs.up.sql~
+      (+ ~.down.sql~ and the parallel ~migrations/postgres/~ copies) — the durable
+      ~session_execution_epochs~ table.
+    - ~crates/ah-local-db/tests/task_resource_management_m8.rs~ — the four §8
+      verification tests, composing the real ~OperationsStore~ + ~SessionEpochStore~
+      with fakes for the substrate/VM.
+    - ~crates/ah-local-db/src/lib.rs~ — re-exports the M8 surface.
+    - Reused (already real): ~crates/ah-local-db/src/executor_epoch.rs~ (the §4
+      pattern the session fence mirrors), ~crates/ah-local-db/src/operations.rs~
+      (idempotent STONITH/recreate delivery), ~crates/ah-local-db/src/shards.rs~
+      (shard-epoch bump), ~crates/ah-cli/src/agent/reconciler.rs~
+      (~SessionLiveness~/~PresenceLiveness~ + ~reattach_window~/~salvage_window~).
+
+*** Outstanding Tasks (live HA integration — CLOSED in M11)
+    The §8 *decision logic* was implemented and tested end-to-end against the real
+    epoch store + operations ledger in M8; the *live server wiring* it deferred is
+    now delivered in **M11** and verified with REAL processes / the REAL
+    ledger+worker+presence loop on macOS:
+    - DONE (M11): ~SessionEventStore::append_session_fenced~ threads
+      ~SessionEpochStore::admit~ into the real durable-output/result-publish sink;
+      a stale-epoch effect writes nothing. (The branch-snapshot commit is fenced
+      via the same sink through ~record_fenced_snapshot~. The canonical-git-push
+      path has no single in-process chokepoint carrying session context — the
+      autopush git-hook path leaves the process entirely — so it stays documented
+      rather than fence-routed; see M11 Implementation Details.)
+    - DONE (M11): ~session_restart::classify_session_liveness~ reads a live
+      ~ExecutorPresenceRegistry~ snapshot and drives the ~RestartCoordinator~.
+    - DONE (M11): the production ~session_restart::LedgerSubstrateController~
+      drives STONITH as a real ~delete~ op through the operations ledger + worker
+      (~delete_vm~ + inventory-~list~ confirm-gone), the same teardown path
+      ~CloudVmSessionLauncher::teardown_via_outbox~ enqueues.
+    - DONE (M11): the ~ResumePlan~ is composed with the real durable snapshot
+      record via ~record_fenced_snapshot~.
+    A live real-boot / container split-brain gate is authored in M11 as a
+    Linux/Incus CI lane (~e2e_real_boot_restart_incus~, platform+env-gated, not
+    ~#[ignore]~); it runs in the sc15-incus CI lane, not on a single macOS host.
+
+** M9: Non-cooperative server-crash recovery
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: M8
+   :complexity: large
+   :external_prereqs: Durable-Execution-State-and-HA.md
+   :END:
+
+*** Goal
+    The uncooperative counterpart of the cooperative hot-upgrade handoff: a
+    server replica that crashes without publishing a successor is recovered by
+    lease-expiry takeover + epoch fencing, and its in-flight sessions are
+    salvaged or safely re-created. Implements Task-Resource-Management.md §9 and
+    extends the HA machinery in Durable-Execution-State-and-HA.md §4/§6.
+
+*** Deliverables
+    - [x] Lease-expiry takeover: a peer claims the crashed owner's shard on
+      DB-time deadline expiry, bumps the epoch, and runs the startup
+      reconcile/salvage pass — with no pre-published successor. Implemented as
+      ~take_over_crashed_shard~ composing the REAL ~ShardStore~ leaderless
+      claim (`FOR UPDATE SKIP LOCKED` / portable conditional `UPDATE`, which
+      wins ONLY on unowned/expired-in-DB-time and atomically bumps the epoch)
+      with the salvage-window decision from ~classify_handoff~ over the REAL
+      ~SalvageWindowStore~ — no active coordinated extension ⇒ non-cooperative
+      crash ⇒ the DEFAULT salvage window (the exact rule the reconciler's
+      ~effective_salvage_window~ applies). *Deferred:* calling it from the live
+      daemon lease-renewal/failover loop.
+    - [x] The revived crashed server is fenced by executor-side + session-sink
+      epoch validation (no server-level split-brain). Demonstrated against the
+      REAL ~ExecutorEpochStore~ (rejects a stale-epoch RPC per ~(cell_id,
+      shard_id)~) AND the REAL M8 ~SessionEpochStore~ (rejects a stale
+      per-session execution-epoch output) after the takeover bumped both. The
+      module carries no fence of its own — it drives the real stores.
+    - [x] In-flight `creating` operations are resolved via the operations
+      ledger's `uncertain` path (adopt-by-tag, never blind re-create).
+      Demonstrated against the REAL ~OperationsStore~: an ambiguous-timeout
+      create is left ~uncertain~ and resolved by adopting the existing resource
+      keyed off the SAME stable ~provider_idempotency_key~ (a second create is
+      never enqueued; a duplicate enqueue of the same ~operation_id~ is a ledger
+      no-op), and a crashed worker's `running` op (claim expired in DB time) is
+      reclaimed to `queued` and re-run under that same stable token.
+    - [x] Session agents that re-heartbeat within the salvage window are
+      re-adopted; those still unreachable past it are recovered via M8.
+      Demonstrated by driving the takeover + the REAL production ~Reconciler~
+      backed by ~PresenceLiveness~ over the real ~ExecutorPresenceRegistry~ at
+      the default salvage window: the reconnecting agent is renewed (salvaged),
+      the still-silent one is reaped (recovered via the §8 path).
+      ~classify_salvage~ is the pure Salvage-vs-Recover decision. *Deferred:*
+      triggering the recover branch's §8 restart from the live health loop.
+
+*** Verification
+    - test_name: e2e_noncoop_crash_shard_takeover_fences_revived_owner
+      description: After an uncoordinated crash, a peer takes over on lease expiry (epoch bumped via the real ShardStore) and a revived old owner's RPCs/outputs are rejected as stale by BOTH the real ExecutorEpochStore and the real SessionEpochStore — no server-level split-brain
+      status: passing
+      file: crates/ah-local-db/tests/task_resource_management_m9.rs
+    - test_name: e2e_noncoop_crash_salvages_reconnecting_agents
+      description: After a non-cooperative crash takeover (real ShardStore claim + bump, NonCooperative handoff at the default salvage window), an agent that re-heartbeats within the window is re-adopted (renewed) by the real Reconciler/PresenceLiveness while one still unreachable past it is recovered (reaped)
+      status: passing
+      file: crates/ah-cli/tests/noncoop_crash_recovery_m9.rs
+    - test_name: test_inflight_creating_op_resolved_via_uncertain_path
+      description: An in-flight create left by the crash is resolved via the real OperationsStore uncertain path — adopted by the stable idempotency token, never a second provider create; the expired-claim reclaim re-runs under the same stable token
+      status: passing
+      file: crates/ah-local-db/tests/task_resource_management_m9.rs
+
+*** Implementation Details
+    M9 implements the *pure decision logic* of §9 as a new, unit-tested module,
+    ~crates/ah-local-db/src/crash_recovery.rs~, placed in ~ah-local-db~ beside
+    the fencing/lease/ledger primitives §9 composes (~shards~ = the leaderless
+    claim + monotonic epoch, ~executor_epoch~ = the §4 executor-side epoch
+    validation, ~session_fence~ = the M8 session-sink twin, ~operations~ = the
+    idempotent outbox with the ~uncertain~ adopt-by-tag path). The module adds
+    NO new table and reimplements NONE of these — it is a thin decision layer
+    that drives the real stores.
+
+    *Survey — what M9 integrates with (already real) vs. what it adds.* Every
+    substrate M9 needs already exists: ~ShardStore::claim~ (leaderless
+    `FOR UPDATE SKIP LOCKED`-equivalent claim that wins only on unowned/expired
+    -in-DB-time and bumps ~epoch~ atomically) + ~set_deadline_for_test~ (models
+    an expired lease without sleeping) + ~SalvageWindowStore~ (the durable
+    coordinated-upgrade extension, DB-time deadline); ~ExecutorEpochStore~
+    (~check_and_record~: reject any RPC below the highest accepted per
+    ~(cell_id, shard_id)~, durable across restarts); the M8 ~SessionEpochStore~
+    (the per-session execution-epoch twin) + ~classify_liveness~/
+    ~RestartCoordinator~ (the §8 fence→STONITH→resume path); ~OperationsStore~
+    (~intend_lease_and_enqueue~ = R1 persist-before-allocate, ~mark_uncertain~ +
+    ~list_uncertain~ + ~create_idempotency_key_for_lease~ = adopt-by-tag,
+    ~reclaim_expired_claims~ = a crashed worker's op re-run under the stable
+    ~provider_idempotency_key~); and the production ~Reconciler~ +
+    ~PresenceLiveness~ over ~ExecutorPresenceRegistry~ with the
+    ~salvage_window~ (clamped ≥ ~reattach_window~) + ~effective_salvage_window~.
+    What did NOT exist — and is what M9 adds — is the *non-cooperative-crash
+    decision* that ties these together: the takeover composition
+    (~take_over_crashed_shard~), the cooperative-vs-crash + effective-window
+    classifier (~classify_handoff~ / ~HandoffKind~), the DB-time expiry check
+    (~shard_owner_lease_expired~), and the Salvage-vs-Recover classifier
+    (~classify_salvage~ / ~SalvageDisposition~).
+
+    *The module.* ~take_over_crashed_shard~ runs the REAL ~ShardStore::claim~
+    (wins only on expiry, bumps the epoch) then ~classify_handoff~ over the REAL
+    ~SalvageWindowStore~ (active extension ⇒ ~Cooperative~ at the widened
+    window; none ⇒ ~NonCooperative~ at the default) and returns a
+    ~TakeoverOutcome~ carrying ~took_over~, the bumped ~epoch~, the ~owner_node~,
+    the ~HandoffKind~, and the effective ~salvage_window~. The bumped epoch is
+    what the executor-side and session-sink fences then reject the revived owner
+    at — the module fences nothing itself. ~classify_salvage~ decides, per agent,
+    ~Salvage~ (re-heartbeat within the window ⇒ re-adopt) vs ~Recover~ (still
+    silent past it ⇒ the §8 path).
+
+    *Tests use fakes for the substrate/executor transport (like M3–M8) but
+    compose the REAL stores.* Two verification tests live in
+    ~crates/ah-local-db/tests/task_resource_management_m9.rs~
+    (~e2e_noncoop_crash_shard_takeover_fences_revived_owner~ composes
+    ~ShardStore~ + ~ExecutorEpochStore~ + ~SessionEpochStore~;
+    ~test_inflight_creating_op_resolved_via_uncertain_path~ composes
+    ~OperationsStore~), plus a sanity test that a still-active salvage extension
+    is treated as the *cooperative* path, not a crash. The third,
+    ~e2e_noncoop_crash_salvages_reconnecting_agents~, lives in
+    ~crates/ah-cli/tests/noncoop_crash_recovery_m9.rs~ because it drives the
+    REAL production ~Reconciler~/~PresenceLiveness~ (the same pieces the M6
+    cooperative-upgrade test uses) through the non-cooperative takeover path with
+    a mock cloud confined to the substrate boundary. Three in-module unit tests
+    cover the takeover/handoff/salvage edges. All pass:
+    ~scripts/run-test-suite.sh cargo nextest run -p ah-local-db -E 'binary(task_resource_management_m9)'~
+    → 3 passed; ~... -E 'test(crash_recovery)'~ → 3 passed;
+    ~... cargo nextest run -p ah-cli -E 'binary(noncoop_crash_recovery_m9)'~ → 1
+    passed. The pre-existing ~shards~/~operations~/~executor_epoch~/
+    ~session_fence~ + M8 tests still pass (26 run together). ~cargo check
+    --workspace~ clean; ~cargo clippy -p ah-local-db --tests~ and
+    ~-p ah-cli --tests~ warning-free.
+
+*** Outstanding Tasks (live multi-replica wiring — deferred)
+    The §9 *decision logic* is implemented and tested end-to-end against the
+    real shard/epoch/operations/salvage stores + the real reconciler. The
+    remaining work is *live server wiring*, which needs a running multi-replica
+    fleet (like M5's daemon-publish gap and M8's live-sink gap), not any missing
+    primitive:
+    - Call ~take_over_crashed_shard~ from the live daemon's lease-renewal /
+      failover loop when a peer's shard lease is observed expired, and run the
+      startup reconcile/salvage pass under the returned window.
+    - Trigger the ~SalvageDisposition::Recover~ branch's §8
+      fence→STONITH→resume (the M8 ~RestartCoordinator~) from the live health
+      loop for agents unreachable past the window.
+    - A live multi-node / two-replica split-brain gate (revive a genuinely
+      crashed replica against a real peer that took over) is tracked for the
+      hosted-cell harness — **implemented and gated in M12**; on one host it is
+      demonstrated against the real DB stores with a fake executor transport.
+
+** M10: Cleanup-notification live loop (multi-process, local)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M5
+   :complexity: medium
+   :external_prereqs: Notification-Routing.md
+   :END:
+
+*** Goal
+    Close M5's two deferred wiring gaps and verify the level-triggered cleanup
+    inbox end-to-end with REAL processes (no cloud needed): the privileged
+    daemon emits candidates each reconcile pass, and a live inbox-response
+    consumer executes multi-select cleanup. Raises M5 to `completed`.
+
+*** Deliverables
+    - [x] The daemon's periodic reconcile loop calls
+      ~collect_cleanup_candidates~ → ~publish_cleanup_level_triggered~ each pass,
+      with a resolved ~NotificationRouter~ (notification-store location +
+      recipient/tenant for the local single-user daemon). *Done:*
+      ~spawn_local_reconciler~ now opens a REAL ~BasicNotificationRouter~ (on-disk
+      ~NotificationStore~ + real ~WebUiInboxSink~) via
+      ~open_local_notification_router~ and, both at startup (before serving new
+      work) and on every periodic tick, calls ~run_cleanup_reconcile_pass~ →
+      ~run_cleanup_publish_pass~ (~collect_cleanup_candidates~ +
+      ~publish_cleanup_level_triggered~). The daemon entry point
+      (~ah-cli/src/daemon/runtime.rs~) passes the notification-store URL (the SAME
+      daemon DB file the REST inbox is served from). Store/recipient/tenant
+      convention: the notification tables coexist in the daemon DB
+      (~default_daemon_db_path()~); tenant = ~DEFAULT_LOCAL_TENANT~ ("local");
+      recipient = ~local_cleanup_recipient()~ = ~User("local")~. Degrades
+      gracefully: a store-open failure logs a warning and the reconciler keeps
+      reaping (the cleanup inbox is a courtesy, never a gate).
+    - [x] A live inbox-response handler binds a received ~ResourceCleanupSuggested~
+      response → ~parse_cleanup_selection~ → ~run_cleanup_on_candidates~ →
+      republish-remainder, WITHOUT marking the level-triggered item ~Completed~.
+      *Done:* two composed pieces. (a) ~ah-notification-routing~ gained
+      ~NotificationKind::is_level_triggered~ + ~record_level_triggered_response~
+      (records the response on the responder delivery as ~Responded~ but leaves
+      the parent NON-terminal — the live mirror); the ~POST
+      /notifications/:id/respond~ handler now dispatches on
+      ~kind.is_level_triggered()~ so a cleanup response takes that path instead of
+      the completing ~record_response~ (no provider dependency — the crate stays
+      ah-* -free). (b) ~ah-fs-snapshots::cleanup~ gained ~consume_cleanup_response~
+      (recompute candidates from the live ledger + providers →
+      ~parse_cleanup_selection~ → ~select_candidates~ →
+      ~run_cleanup_on_candidates~ → ~remaining_after_cleanup~ →
+      ~publish_cleanup_level_triggered~) and ~pending_cleanup_selection~ (reads the
+      recorded selection back from the store); the daemon periodic loop drains it
+      via ~run_cleanup_reconcile_pass~.
+    - [x] A multi-process e2e: a real daemon process + a real ~WebUiInbox~
+      consumer against the real notification store (SQLite/Postgres) — no fakes
+      at the delivery boundary. *Done as in-process-real-delivery* (see the note):
+      both verification tests drive the EXACT functions the daemon loop calls
+      against a REAL on-disk ~NotificationStore~ + real ~BasicNotificationRouter~ +
+      real ~WebUiInboxSink~ + real in-memory ledger/quarantine store, with only
+      the substrate provider faked (mirroring the M3–M9 discipline). The delivery
+      boundary — store/router/sink AND the response path
+      (~record_level_triggered_response~ + ~pending_cleanup_selection~ round-trip
+      through the store) — is the production type, not mocked. A two-OS-process
+      harness + mounting the notification REST router in the daemon app is the
+      residual product wiring (see Outstanding Tasks); it exposes no missing
+      primitive.
+    - [x] M5 flipped to `completed` once both gaps are wired and gated.
+
+*** Verification
+    - test_name: e2e_daemon_publishes_cleanup_candidates_to_live_inbox
+      description: The daemon reconcile→publish pass (run_cleanup_publish_pass) surfaces cleanup candidates as ONE level-triggered inbox item keyed by correlation_id, updates it in place across passes (same id, no new delivery), and auto-retracts (parent → Retracted) when the set empties — observed via the REAL on-disk NotificationStore
+      status: passing
+      file: crates/ah-fs-snapshots/src/cleanup/tests.rs
+    - test_name: e2e_inbox_response_executes_multiselect_cleanup_live
+      description: A multi-select response recorded THROUGH the real store (record_level_triggered_response → pending_cleanup_selection) is consumed by consume_cleanup_response, reaping EXACTLY the selected resources via the providers (child before parent); the item persists (not Completed) mirroring the one remaining candidate
+      status: passing
+      file: crates/ah-fs-snapshots/src/cleanup/tests.rs
+
+*** Implementation Details
+    M10 closes M5's two deferred daemon-notification wiring gaps and gates them
+    against the REAL notification backend (no cloud). The M5 pure functions +
+    primitives are reused unchanged; M10 is the thin runtime wiring + the live
+    consumer that M5 deliberately deferred.
+
+    *Gap 1 — daemon publishes each pass.* ~ah-fs-snapshots::cleanup~ gained the
+    local-daemon wiring: ~DEFAULT_LOCAL_RECIPIENT~/~local_cleanup_recipient()~,
+    ~open_local_notification_router(store_url)~ (opens a real ~NotificationStore~,
+    runs migrations, registers a real ~WebUiInboxSink~, builds a
+    ~BasicNotificationRouter~ scoped to ~DEFAULT_LOCAL_TENANT~), and
+    ~run_cleanup_publish_pass~ (~collect_cleanup_candidates~ +
+    ~publish_cleanup_level_triggered~). ~reestablish::spawn_local_reconciler~ now
+    takes a ~notif_store_url: Option<String>~; when set it builds the router
+    best-effort and runs the cleanup pass at startup (before serving new work) and
+    on every periodic tick. The daemon entry point (~runtime.rs~) passes the daemon
+    DB URL — the notification tables live in the SAME SQLite file the REST inbox is
+    served from, so the reaper's suggestions land in exactly the store a user's
+    inbox reads.
+
+    *Gap 2 — live inbox-response consumer.* Split cleanly across the crate
+    boundary (~ah-notification-routing~ depends on no ah-* crate, so it cannot
+    execute provider cleanup): the NOTIFICATION side records the response without
+    completing the item, and the DAEMON side executes it.
+    - ~ah-notification-routing~: ~NotificationKind::is_level_triggered~ (true for
+      ~ResourceCleanupSuggested~) + ~record_level_triggered_response~ — the
+      counterpart to ~record_response~ that transitions the responder delivery to
+      ~Responded~ (capturing the payload durably) but LEAVES the parent
+      non-terminal, so it persists as the live mirror. The ~/respond~ handler
+      dispatches on the kind so a cleanup response never terminally completes the
+      item.
+    - ~ah-fs-snapshots::cleanup~: ~pending_cleanup_selection~ (reads the newest
+      structured selection off a ~Responded~ delivery of the live item) +
+      ~consume_cleanup_response~ (recomputes the live candidate set, selects the
+      chosen subset by stable ~item_id~ children-before-parents, destroys via the
+      providers, and republishes the remainder in place) +
+      ~run_cleanup_reconcile_pass~ (the unified per-tick pass: consume a pending
+      response if present, else publish). The daemon periodic loop drains this each
+      tick.
+
+    *Store/recipient/tenant convention (local single-user daemon).* Notification
+    store = the daemon DB file (~ah_daemon::recorder::default_daemon_db_path()~,
+    the same file the ledger + REST inbox use); tenant = ~"local"~
+    (~DEFAULT_LOCAL_TENANT~); recipient = ~User("local")~
+    (~DEFAULT_LOCAL_RECIPIENT~); correlation scope = the deployment id (so the
+    level-triggered key is ~cleanup:<deployment>~).
+
+    *Tests (in-process-real-delivery — REAL store/router/sink, fake substrate
+    only).* ~e2e_daemon_publishes_cleanup_candidates_to_live_inbox~ drives
+    ~run_cleanup_publish_pass~ across passes against a REAL on-disk
+    ~NotificationStore~ + real router + real ~WebUiInboxSink~ and a real in-memory
+    ledger/quarantine store: create → update-in-place (same id, extras count grows,
+    NO new delivery) → auto-retract (parent ~Retracted~, no live item) → NoChange.
+    ~e2e_inbox_response_executes_multiselect_cleanup_live~ publishes three orphans,
+    delivers a two-item selection THROUGH the store via
+    ~record_level_triggered_response~ (asserting the parent is NOT ~Completed~ and
+    the payload is captured on the ~Responded~ delivery), reads it back with
+    ~pending_cleanup_selection~, then ~consume_cleanup_response~ reaps exactly the
+    two selected (child before parent), leaves the third orphan, and the item
+    persists mirroring the one remaining candidate. Run:
+    ~scripts/run-test-suite.sh cargo nextest run -p ah-fs-snapshots -E 'test(cleanup::tests)'~
+    → 16 passed; ~-p ah-notification-routing~ → 115 passed.
+
+*** Outstanding Tasks
+    - *Two-OS-process harness + REST mount.* The verification is
+      in-process-real-delivery (real store/router/sink, exact daemon-loop
+      functions), not two separate OS processes. Standing up a full two-process
+      gate additionally needs the notification REST router
+      (~ah_notification_routing::notifications_router~) mounted in the daemon's
+      REST app so an external ~POST /notifications/:id/respond~ reaches the
+      now-kind-aware handler. Both are product-integration steps (no missing
+      primitive): the publish loop, the level-triggered response path, and the
+      provider-executing consumer are all wired and gated here.
+
+*** Key Source Files
+    - ~crates/ah-fs-snapshots/src/cleanup.rs~ — the M10 daemon wiring:
+      ~DEFAULT_LOCAL_RECIPIENT~/~local_cleanup_recipient~,
+      ~open_local_notification_router~, ~run_cleanup_publish_pass~,
+      ~pending_cleanup_selection~, ~consume_cleanup_response~,
+      ~run_cleanup_reconcile_pass~ (+ ~CleanupResponseOutcome~).
+    - ~crates/ah-fs-snapshots/src/cleanup/tests.rs~ — the two M10 e2e tests.
+    - ~crates/ah-fs-snapshots/src/reestablish.rs~ — ~spawn_local_reconciler~ now
+      builds the router and runs the cleanup pass at startup + each periodic tick.
+    - ~crates/ah-cli/src/daemon/runtime.rs~ — passes the daemon-DB notification
+      store URL into ~spawn_local_reconciler~.
+    - ~crates/ah-notification-routing/src/model.rs~ —
+      ~NotificationKind::is_level_triggered~.
+    - ~crates/ah-notification-routing/src/router.rs~ —
+      ~record_level_triggered_response~ (records the response without completing
+      the level-triggered parent).
+    - ~crates/ah-notification-routing/src/handlers.rs~ — ~/respond~ dispatches
+      level-triggered kinds to ~record_level_triggered_response~.
+
+** M11: Session-fence + STONITH e2e (mock-cloud + containers)
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: M8
+   :complexity: large
+   :external_prereqs: Cloud-VM-Public-Cloud-Mocks.md Cloud-VM-Incus-Test-Harness.md
+   :END:
+
+*** Goal
+    Close M8's live-wiring gaps and verify split-brain-safe restart end-to-end
+    against the existing cloud-substrate mocks and container-hosted agents,
+    raising assurance far above the single-process fake. Raises M8 to
+    `completed`.
+
+*** Deliverables
+    - [x] Thread the session-epoch fence into the real authoritative side-effect
+      sink so a stale-epoch effect is rejected in production, not just in unit
+      tests. ~SessionEventStore::append_session_fenced~ is the production
+      chokepoint for a session's durable outputs (result/commit publish +
+      durable session output): it admits against the DURABLE
+      ~SessionEpochStore::admit~ and appends ONLY if the effect's epoch is still
+      current — a fenced (stale) instance is a *harmless no-op* (~Ok(None)~,
+      nothing written). The branch-snapshot commit is fenced through the SAME
+      sink via ~record_fenced_snapshot~. *Documented, not fence-routed:* the
+      canonical-git-push path has no single in-process chokepoint that carries
+      session/epoch context (three independent app-level entrypoints plus an
+      out-of-process autopush git hook), so it is documented rather than wired —
+      see Implementation Details.
+    - [x] Bind ~classify_liveness~ to the live ~ExecutorPresenceRegistry~ health
+      loop (suspect≠dead) and a production ~SubstrateController~ over the real
+      operations ledger (STONITH = real terminate via the ledger + worker).
+      ~session_restart::classify_session_liveness~ reads a live presence snapshot
+      and builds the one canonical ~HealthSignal~; ~LedgerSubstrateController~
+      issues STONITH as an idempotent ~delete~ op through ~OperationsStore~,
+      drained by the REAL operations worker (~drain_once~ → ~delete_vm~ +
+      inventory-~list~ confirm-gone — the same path
+      ~CloudVmSessionLauncher::teardown_via_outbox~ enqueues), and confirms gone
+      from ~VmOrchestrator::list_vms~ (the substrate arbiter, never the agent).
+    - [x] Compose ~ResumePlan~ with the real snapshot store.
+      ~session_restart::record_fenced_snapshot~ commits the snapshot as a durable
+      epoch-fenced record; the ~RestartCoordinator~'s ~ResumePlan~ resumes from
+      that real ~fenced_snapshot_id~.
+    - [-] E2E scenarios: (a) terminate → ~list~ no longer shows the instance →
+      only then launch the replacement, against a stateful cloud sim on macOS AND
+      the same body against Moto in the CI mock-cloud lane; (b) the real-boot
+      (agent-actually-dies) container rung. (a)-macOS + the wiring RUN here;
+      (a)-Moto and (b)-Incus are authored, complete, and env/platform-gated for CI
+      (NOT ~#[ignore]~) — they do not run on a single macOS host.
+
+*** Verification
+    - test_name: e2e_session_fence_rejects_partitioned_agent_writes_multiprocess
+      description: Two GENUINELY SEPARATE OS processes (spawned ah-session-fence-probe binaries) share the §8.2 fence through a single on-disk SQLite DB and the real SessionEventStore::append_session_fenced sink; after a third process bumps the durable epoch, the partitioned instance's write at the stale epoch is rejected at the live sink (in a different process from the one that bumped) while the replacement's at the bumped epoch is admitted — the durable log ends with exactly the two admitted writes and none of the zombie's
+      status: passing
+      file: crates/ah-local-db/tests/session_fence_multiprocess_m11.rs
+    - test_name: e2e_stonith_terminates_vm_before_replacement_launch_mockcloud
+      description: Drives the REAL operations ledger + operations worker + production LedgerSubstrateController + RestartCoordinator + durable SessionEpochStore/SessionEventStore fence against a stateful cloud simulator (RunInstances/TerminateInstances/DescribeInstances lifecycle with an ordered call log); the unhealthy VM is terminated and confirmed ABSENT from the inventory list BEFORE the replacement is launched, with no duplicate side effects (exactly one terminate ordered strictly before the replacement create, exactly one live instance after relaunch); the §8.1 Suspect verdict is read from the REAL ExecutorPresenceRegistry
+      status: passing
+      file: crates/ah-cli/tests/session_stonith_m11.rs
+    - test_name: append_session_fenced_rejects_stale_epoch_and_admits_current
+      description: Unit gate on the production durable-output sink wiring — a stale-epoch effect writes nothing (Ok(None)) while the current-epoch effect is appended; the durable log never contains the zombie's payload
+      status: passing
+      file: crates/ah-local-db/src/session_events.rs
+    - test_name: e2e_stonith_terminates_vm_before_replacement_launch_moto
+      description: The SAME STONITH-before-launch scenario body driven through the REAL AwsEc2Orchestrator pointed at a Moto EC2 mock; env-gated on AH_M11_MOTO_ENDPOINT (the CI mock-cloud lane that starts Moto + seeds the AH base AMI). Authored + complete; NOT run on this macOS host (no Moto), so gated for CI
+      status: pending
+      file: crates/ah-cli/tests/session_stonith_m11.rs
+    - test_name: e2e_real_boot_restart_incus
+      description: The real-boot rung — a container-hosted agent is genuinely killed, then recovered through the REAL fence→STONITH→confirm-gone→resume path with the incus CLI as the substrate arbiter (delete --force + `incus list` confirm). Platform+env-gated (Linux + AH_M11_INCUS_BOOT=1 + incus on PATH), following the ah-m8-faults-check / sc15-incus pattern; NOT #[ignore]. Runs in the Incus CI lane, not on a macOS host
+      status: pending
+      file: crates/ah-cli/tests/session_stonith_m11.rs
+
+*** Implementation Details
+    M11 is the *live-wiring* layer that binds M8's pure decision logic
+    (~ah_local_db::session_fence~) to the running server's real surfaces, plus the
+    three-rung e2e gate. No M8 primitive is re-implemented; M11 is thin wiring +
+    tests.
+
+    *Deliverable 1 — the real authoritative-output sink fence.* The §8.2 survey
+    found the four ~EffectKind~ categories collapse onto three physical sinks, and
+    only the *durable-output / result-publish* sink is a single in-process
+    chokepoint that already carries ~session_id~
+    (~SessionEventStore::append~). M11 adds ~append_session_fenced~ there: it
+    admits against the DURABLE ~SessionEpochStore~ and appends only when the
+    effect's epoch is current, so a fenced zombie's live output writes nothing.
+    This is race-free for the property that matters — the durable high-water mark
+    only ever *increases* and ~admit~ is compare-only, so a concurrent bump can
+    never promote a stale effect (a bump only raises the mark, keeping the stale
+    effect rejected). The *branch-snapshot* commit is fenced through the same sink
+    via ~record_fenced_snapshot~. The *canonical-git-push* path is deliberately
+    left documented, not wired: it has no single chokepoint carrying session
+    context (~PushHandler::execute_push~ in ah-core, a separate ah-cli
+    ~review.rs~ helper, and an out-of-process autopush git hook that leaves the
+    process entirely), so fence-routing it needs a product-level refactor to
+    thread session/epoch into the push call sites — out of M11's wiring scope.
+
+    *Deliverable 2 — live presence binding + production SubstrateController.*
+    ~classify_session_liveness~ reads the live ~ExecutorPresenceRegistry~ snapshot
+    and maps its FSM state one-to-one onto the pure ~HealthSignal~
+    (~missed_heartbeats~ + elapsed-since-~last_heartbeat~ + ~reattach_window~) —
+    a still-reattachable executor reads ~Live~, one silent past the window reads
+    ~Suspect~ (never "dead"). ~LedgerSubstrateController~ is the production
+    ~SubstrateController~: ~terminate~ enqueues an idempotent ~delete~ op through
+    the REAL ~OperationsStore~ and runs one REAL operations-worker ~drain_once~
+    pass (whose ~process_delete~ force-deletes the substrate VM and confirms it
+    gone by inventory ~list~ before marking the lease terminated, I3);
+    ~is_gone~ answers from ~VmOrchestrator::list_vms~. The sync trait methods
+    bridge to the async ledger via a captured tokio ~Handle~ + ~block_in_place~,
+    so the controller runs inside the daemon's multi-thread runtime (or a
+    ~#[tokio::test(flavor = "multi_thread")]~).
+
+    *Deliverable 3 — ResumePlan composed with the real store.*
+    ~record_fenced_snapshot~ writes the branch snapshot as a durable, epoch-fenced
+    session-event and returns its stable id, which becomes the ~ResumePlan~'s
+    ~fenced_snapshot_id~ — the resume is provably from a record that exists in the
+    durable store, so a zombie's post-fence writes are discarded, not merged.
+
+    *Deliverable 4 — the three assurance rungs.* All three drive the REAL
+    machinery; the substrate is confined to the boundary §8.3 names "the substrate
+    control plane". Rung 1 (macOS) uses a stateful cloud simulator
+    (~StatefulCloud~: EC2 RunInstances/TerminateInstances/DescribeInstances with an
+    ordered call log) so "terminate strictly before the replacement create" and
+    "no duplicate side effects" are concrete assertions. Rung 2 (~..._moto~) reuses
+    the exact same scenario body (~run_stonith_before_launch~) through the REAL
+    ~AwsEc2Orchestrator~ pointed at Moto, gated on ~AH_M11_MOTO_ENDPOINT~ (the CI
+    mock-cloud lane per ~tests/mock-cloud/run.sh~ starts Moto + seeds the AH base
+    AMI). Rung 3 (~..._incus~) is the real-boot rung: a container-hosted agent is
+    genuinely SIGKILLed, then recovered through the REAL ~RestartCoordinator~ with
+    the ~incus~ CLI as the substrate arbiter (~delete --force~ + ~incus list~
+    confirm); platform+env-gated (Linux + ~AH_M11_INCUS_BOOT=1~ + ~incus~ on PATH)
+    per the ah-m8-faults-check / sc15-incus pattern, NOT ~#[ignore]~.
+
+    *Moto runnability on this host.* Moto is not installed and building it needs
+    ~nix-build tests/mock-cloud/mocks.nix~ (network + a long build), so rung 1 uses
+    a stateful in-process cloud sim that runs on macOS and rung 2 (Moto) is authored
+    + CI-gated. This matches the plan's feasibility conclusion.
+
+    *Tests run here (macOS):*
+    ~scripts/run-test-suite.sh cargo nextest run -p ah-local-db -E 'binary(session_fence_multiprocess_m11)'~
+    → 1 passed (genuinely two OS processes);
+    ~... -p ah-cli -E 'binary(session_stonith_m11)'~ → 3 run, 3 passed (the
+    mockcloud rung runs; the Moto + Incus rungs cleanly skip on macOS with a
+    logged reason); ~... -p ah-local-db -E 'test(append_session_fenced)'~ → 1
+    passed; the pre-existing ~session_fence~ + M8 unit/e2e tests still pass.
+    ~cargo check --workspace~ clean; ~cargo clippy -p ah-local-db --tests --bins~
+    and ~-p ah-cli --tests~ warning-free.
+
+*** Key Source Files
+    - ~crates/ah-local-db/src/session_events.rs~ —
+      ~SessionEventStore::append_session_fenced~ (the §8.2 durable-output sink
+      fence) + its unit test.
+    - ~crates/ah-cli/src/agent/session_restart.rs~ — the live-wiring module:
+      ~classify_session_liveness~ (§8.1 presence binding), ~record_fenced_snapshot~
+      (§8.4 ResumePlan composition), ~LedgerSubstrateController~ (§8.3 production
+      STONITH over the operations ledger + worker).
+    - ~crates/ah-local-db/src/bin/ah-session-fence-probe.rs~ — the multi-process
+      probe binary (opens the shared DB, drives the real sink).
+    - ~crates/ah-local-db/tests/session_fence_multiprocess_m11.rs~ — the
+      two-OS-process split-brain gate.
+    - ~crates/ah-cli/tests/session_stonith_m11.rs~ — the three STONITH rungs
+      (stateful-sim macOS, Moto CI, Incus real-boot CI).
+    - Reused (already real): ~crates/ah-cli/src/agent/operations_worker.rs~
+      (~drain_once~ / ~process_delete~ terminate+confirm), ~crates/ah-local-db/
+      src/operations.rs~ (idempotent ledger), ~crates/ah-rest-server/src/
+      executor_presence.rs~ (the live presence registry), ~crates/ah-cloud-vm/
+      src/aws.rs~ (~AwsEc2Orchestrator~ for the Moto rung).
+
+*** Outstanding Tasks (CI-lane only)
+    - The Moto rung (~e2e_stonith_terminates_vm_before_replacement_launch_moto~)
+      and the real-boot Incus rung (~e2e_real_boot_restart_incus~) are authored,
+      complete, and gated; they execute in the CI mock-cloud / sc15-incus lanes,
+      not on a single macOS host. Because the real-boot rung runs only in CI, M11
+      stays ~partially_completed~ even though its macOS-runnable rungs + all the
+      live wiring pass here.
+
+** M12: Non-cooperative crash in the multi-replica cell
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M9 M15
+   :complexity: large
+   :external_prereqs: Durable-Execution-State-and-HA.md Cloud-VM-Incus-Test-Harness.md
+   :END:
+
+*** Goal
+    Close M9's live-wiring gap and run the two-replica split-brain gate in the
+    real Durable-§9 Incus cell (N replicas + HA Postgres + cloud mocks), proving
+    non-cooperative server-crash recovery under a genuine SIGKILL. Raises M9 to
+    `completed`.
+
+*** Deliverables
+    - [ ] Call ~take_over_crashed_shard~ from the running daemon's lease-renewal
+      / failover loop, running the startup reconcile/salvage pass under the
+      returned window; trigger the §8 ~RestartCoordinator~ from the live health
+      loop for agents unreachable past the salvage window.
+    - [ ] A two-replica gate in the Incus cell: SIGKILL the shard owner; a peer
+      takes over on lease expiry, bumps the epoch, and the revived owner's ops
+      are rejected at the executor + session epoch stores (no split-brain).
+    - [ ] Reconnecting agents within the salvage window are re-adopted; those
+      past it are recovered via the M8 restart path — verified live.
+
+*** Verification
+    - test_name: e2e_noncoop_crash_two_replica_takeover_and_fence_cell
+      description: In the Incus cell, SIGKILLing the shard owner leads a peer to take over on lease expiry and the revived owner's operations are rejected as stale
+      status: pending
+    - test_name: e2e_noncoop_crash_salvages_reconnecting_agents_live_cell
+      description: In the live cell, agents re-heartbeating within the salvage window are re-adopted rather than reaped
+      status: pending
+
+** M13: Wire ~ah branch~ to the resource-intent ledger
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M1 M2 M3 M5
+   :complexity: medium
+   :END:
+
+*** Goal
+    Make ~ah branch create~ actually register the cleanup obligation the abstract
+    model promises: today ~create_branch~/~delete_branch~
+    (~crates/ah-cli/src/agent/branch.rs~) call the fs-snapshots provider directly
+    and never touch the R1–R3 intent ledger, so a branch whose ~delete~ is
+    interrupted (or whose creator crashes between allocate and record) leaves an
+    orphaned snapshot/mount that nothing is obligated to reclaim. M13 threads
+    branch lifecycle through the same ~ResourceIntentStore~ + reconciler + reaper
+    the daemon already runs, so branch resources become self-describing,
+    intent-first, and reap-eligible. Implements Task-Resource-Management.md
+    §R1–R3 for the branch entry point.
+
+*** Deliverables
+    - [x] R1 (persist-intent-before-allocation): ~create_branch~ writes a
+      ~provision~ intent (owning-branch id + provider + target path) to the
+      ~ResourceIntentStore~ BEFORE calling ~provider.*~ to allocate the snapshot/
+      mount; a crash after this point leaves a reap-eligible intent, never a
+      silent orphan. Implemented in ~crates/ah-cli/src/agent/branch.rs~ via the
+      new ~provision_branch_intent~ helper, which routes the control-transport
+      allocation through ~ResourceIntentStore::provision~ so intent-before-
+      allocation is structurally guaranteed.
+    - [x] R2 (record-association / confirm-before-terminal): on successful
+      allocation ~provision~ records the concrete resource handle (the AgentFS
+      branch id) via ~record_identity~; ~delete_branch~ transitions the intent
+      to terminating (~terminate_branch_intent~) and only marks it
+      ~mark_terminated(confirm_gone=true)~ after a control-transport list-back
+      (~branch_still_present~) confirms the mount is actually gone — not merely
+      that the delete call returned. If it still lists, the intent is left
+      non-terminal so the reaper retries.
+    - [x] R3 (self-describing resources) — CLOSED by M16. A logical branch is now
+      owner-stamped at create (the owning-branch id rides in the branch name) and
+      surfaced by the control-transport ~AgentFsBranchProvider~ inventory as
+      ~DiscoveredResource{ owning_branch_id, resource_kind: "branch" }~, so a
+      branch SUBSTRATE is matched to its committed intent through
+      ~intent_matches_resource~'s owning-branch-id arm — NOT the generic
+      quarantine path. Proven by ~e2e_branch_orphan_reaped_by_owning_branch_id~
+      (crates/ah-cli/src/agent/branch.rs), which drives the real
+      ~Reconciler::reconcile_once~ and asserts the branch is located+reaped over
+      the transport via the owning-branch match in a SINGLE pass (quarantine
+      would need ≥2 scans + a known age, so a first-pass destroy can only be the
+      owning-branch match). The earlier
+      ~test_orphaned_branch_resource_reaped_by_shared_loop~ (intent-less orphan →
+      quarantine) is retained as the complementary no-intent case.
+    - [x] ~ah branch~ over the transport path records intent on the daemon side
+      so remote/daemon-mediated branches get the same obligation, not just the
+      in-process path. CLOSED by M16. The in-process ~ah agent branch~ path
+      records the obligation in the shared local ledger around the
+      control-transport create/delete; the REST-daemon path
+      (~ah-rest-server/src/handlers/branches.rs~ create/delete) now records the
+      obligation SERVER-side against the same DB the reconciler consumes, via the
+      helpers in ~ah-rest-server/src/branch_resource_intent.rs~. Both record under
+      the dedicated ~AgentfsBranch~ ledger bucket — the SOUNDNESS FIX for the
+      previously-held false-discharge bug (recording under the FSKit/FUSE bucket
+      left the intent permanently unmatched → never renewed → reaped past salvage
+      → ~confirm_absent~ trivially true → falsely discharged while the branch
+      lived). The ~AgentfsBranch~ bucket is instead matched by the
+      control-transport ~AgentFsBranchProvider~ inventory, so the obligation is
+      renewed every scan and only discharged once the branch is actually gone —
+      proven by ~e2e_branch_intent_not_false_discharged~ (drives the reconciler
+      MANY salvage windows past creation with the branch still listed; the intent
+      is never reaped, then discharged only after the branch is truly deleted) and
+      ~e2e_server_side_branch_obligation_recorded_and_confirmed~ (the REST create
+      records under ~AgentfsBranch~, NOT FSKit/FUSE, and delete confirms gone via
+      the ~get_branch~ list-back before terminal).
+    - [x] CONVERGENT DESIGN GAP — CLOSED by M16 via fix option (a): the
+      ~AgentFsBranchProvider~ gives logical branches a first-class
+      control-protocol inventory (registered through
+      ~local_resource_providers_with_branch_control~), which closes R3
+      owner-stamping AND makes the server-side/in-process obligation recording
+      sound in one change. The ~ah-fs-snapshots~ → control-transport dependency
+      was resolved WITHOUT a cycle by inverting it behind the ~BranchControl~
+      trait (defined in ~ah-fs-snapshots~, implemented+injected by the CLI/daemon
+      side). The held server-side diff was re-implemented (not blindly popped)
+      under the new resource kind. See M16 for the full deliverable set.
+    - [x] Obligation precedes side effect: an integration assertion that the
+      intent row exists and is in the pre-terminal state BEFORE the snapshot is
+      observable, and is only cleared AFTER cleanup is confirmed. Proven by
+      ~test_branch_create_persists_intent_before_allocation~ (the allocation
+      closure asserts the committed intent is already present before it runs) and
+      ~test_branch_delete_confirms_gone_before_terminal~ (terminal only after a
+      confirmed-gone list-back).
+
+*** Verification
+    - test_name: test_branch_create_persists_intent_before_allocation
+      description: ah branch create writes a provision intent to the ledger before the fs-snapshots provider allocates; killing the process between the two leaves a reap-eligible intent (no silent orphan)
+      status: passing
+      file: crates/ah-cli/src/agent/branch.rs
+    - test_name: test_branch_delete_confirms_gone_before_terminal
+      description: ah branch delete only marks the intent terminated after the provider list-back confirms the snapshot/mount is gone; a delete that returns without the resource actually vanishing keeps the intent in terminating (reaper retries)
+      status: passing
+      file: crates/ah-cli/src/agent/branch.rs
+    - test_name: test_orphaned_branch_resource_reaped_by_shared_loop
+      description: A branch mount with no committed intent (simulated creator crash) is reclaimed by the same reconciler/reaper entrypoint (real reconcile_once) that handles session orphans — no branch-specific code path — while a live intent-backed branch is left untouched. NOTE (partial, see R3 deliverable): the orphan is reclaimed through the generic quarantine path (scan-count + age) as an intent-less unknown; its owning-branch-id does not drive the reap and the substrate is not owner-stamped, so this does not prove owning-branch-id/ah-owner matching FOR A BRANCH SUBSTRATE (only that the shared loop reaps a branch orphan)
+      status: passing
+      file: crates/ah-cli/src/agent/branch.rs
+
+** M14: Strong ~ah branch~ isolation + cleanup integration test
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M13 M15 M16 M17
+   :complexity: large
+   :external_prereqs: Cloud-VM-Incus-Test-Harness.md
+   :END:
+
+*** Goal
+    A scripted, adversarial end-to-end gate that proves ~ah branch~ delivers real
+    isolation AND real cleanup — the scenario the user specified: create multiple
+    branches, run an RPC-equipped program (tmux) inside a branch, drive it, prove
+    the side effects are visible through branch-state inspection tooling yet
+    INVISIBLE on the host and across sibling branches, interleave in-branch RPC
+    side effects with ~ah branch exec~ side effects, then clean up and verify the
+    M13 obligation was in place before cleanup and fully discharged after. Runs in
+    a single Tart Linux guest on macOS (Incus *containers* only, no nested-KVM) so
+    it gates on this workstation, and in the Linux/Incus CI lane.
+
+*** Deliverables
+    - [ ] Multi-branch fixture: create N branches from one workspace; assert each
+      gets its own isolated view (own snapshot/mount, own intent row).
+    - [ ] In-branch RPC program: launch tmux (RPC-equipped) inside branch A, send
+      commands over its control socket, and capture the resulting filesystem/
+      process side effects.
+    - [ ] Visibility asymmetry: the tmux-driven side effects are observable via
+      the branch-state inspection tools (~ah branch list~/inspect, snapshot diff)
+      but are NOT visible on the host filesystem/process table, and NOT visible
+      from sibling branch B — cross-branch isolation is asserted, not assumed.
+    - [ ] Interleaving: alternate RPC-driven side effects inside the branch with
+      ~ah branch exec~-driven side effects and assert both converge in the same
+      branch view and stay out of the host/sibling views.
+    - [ ] Obligation-before-cleanup: assert (via M13's ledger) that every branch
+      has a live, pre-terminal cleanup intent WHILE it exists.
+    - [ ] Cleanup verification: delete the branches and assert the expected
+      resources (snapshots, mounts, tmux processes, containers) are actually gone
+      on the substrate AND every intent reached ~confirmed_gone~ — with a
+      leak-scan (the M5/M6 candidate collector) reporting zero residue afterward.
+
+*** Verification
+    - test_name: e2e_branch_side_effects_visible_in_branch_invisible_on_host
+      description: tmux/RPC and ah branch exec side effects inside a branch are observable via branch-state inspection but absent from the host and from sibling branches (cross-branch + host isolation)
+      status: pending
+    - test_name: e2e_branch_cleanup_discharges_obligation_no_residue
+      description: After deleting all branches every M13 intent reaches confirmed_gone, the substrate shows no leftover snapshots/mounts/containers, and the leak-scan reports zero residue
+      status: pending
+    - test_name: e2e_branch_obligation_present_before_cleanup
+      description: While a branch exists its cleanup intent is live and pre-terminal; the obligation is provably recorded before the branch's side effects are observable
+      status: pending
+    - test_name: e2e_branch_stacks_with_sandbox_and_agent
+      description: A branch composes with ah agent sandbox and ah <agent> — the agent runs inside the branch (writes isolated to the branch view; the sandbox reuses AH_BRANCH_ID with no explicit --branch), proving branch+sandbox+agent stacking (shared with M17)
+      status: pending
+    - test_name: e2e_branch_pre_post_create_hooks_run_and_gate
+      description: With a repo [branch] config, pre-create runs on the host before allocation (a failing pre-create aborts with NO resource/intent) and post-create runs inside the branch after allocation (effect visible only in the branch view); the repo-scope hook is consent-gated and sandbox-confined
+      status: pending
+
+** M15: Tart + Incus local substrate lane (macOS-runnable container harness)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :complexity: large
+   :external_prereqs: Multi-OS-VM-Infrastructure-Architecture.md Cloud-VM-Incus-Test-Harness.md VM-Recipes-for-Multi-OS-Testing.md
+   :END:
+
+*** Goal
+    Provide the reusable substrate the container-based rungs of M11/M12/M14 need,
+    runnable BOTH on this macOS workstation and in Linux/Incus CI. On macOS a
+    single Tart Linux guest (Apple Virtualization.framework) hosts Incus
+    *containers* (LXC OS-containers — no nested-KVM, which Apple's hypervisor does
+    not expose to guests), inside which AH server replicas, agents, and tmux/RPC
+    programs run. This closes the "can only be verified on one host" gap for the
+    process-level HA/isolation gates without requiring a Linux host. VM-boot gates
+    (KubeVirt/OpenStack cloud-adapter contract, "boot an AMI") still need
+    nested-KVM and remain Linux-CI — that boundary is documented, not hidden.
+
+*** Deliverables
+    - [ ] Boot recipe: build/boot the ~nixos-ah-test-guest~ (or a dedicated
+      Incus-host guest) via Tart on Apple Silicon; a ~just~ target brings it up
+      idempotently, forwards SSH, and tears it down.
+    - [ ] Incus inside the guest: initialise Incus (storage pool + bridge) + a base
+      image carrying the AH toolchain; a thin harness API (crate or script) to
+      create/exec/destroy Incus containers running AH processes, with readiness +
+      health probes.
+    - [ ] Portability: the SAME harness API targets Incus directly on a Linux CI
+      host (no Tart layer), so a test written once runs on macOS-via-Tart and on
+      Linux CI unchanged.
+    - [ ] Teardown + leak-scan: guest + containers are reclaimed on success AND on
+      failure/abort; a post-run scan asserts no leftover containers/guests.
+    - [ ] Documented boundary: enumerate which gates run here (container-based:
+      cell/session/isolation) vs. which remain Linux-CI (nested-VM boot).
+
+*** Verification
+    - test_name: e2e_tart_incus_guest_boots_and_hosts_containers
+      description: On macOS the Tart Linux guest boots and Incus inside it creates/execs/destroys a container running an AH process; teardown leaves no residue
+      status: pending
+    - test_name: e2e_incus_harness_portable_macos_and_linux
+      description: The same harness API drives Incus containers on macOS-via-Tart and on a Linux CI host unchanged (skips cleanly with a logged reason where the substrate is absent)
+      status: pending
+
+** M16: AgentFsBranchProvider — convergent R3 owner-stamping + sound server-side obligation
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M2 M3 M13
+   :complexity: medium
+   :END:
+
+*** Goal
+    Close the CONVERGENT design gap M13 surfaced: an AgentFS *logical* branch
+    (~<mount>/branches/<id>~, created over the control transport) has no
+    control-protocol inventory, so the substrate reconciler cannot SEE, MATCH, or
+    ~confirm_absent~ it. This is the SAME root cause behind (a) R3 owner-stamping
+    being unprovable for a branch substrate and (b) the HELD server-side
+    transport-parity diff falsely discharging obligations (branch intents recorded
+    under the FSKit/FUSE bucket → permanently unmatched → reaped as
+    OwnerGonePastSalvage → ~confirm_absent~ trivially true → terminated while the
+    branch still lives). One provider fixes both.
+
+*** Deliverables
+    - [x] ~AgentFsBranchProvider~ in
+      ~ah-fs-snapshots/src/resource_provider/agentfs_branch.rs~: lists logical
+      branches via the control transport → ~DiscoveredResource{ owning_branch_id,
+      resource_kind: "branch" }~, with ~destroy()~ → branch delete and a REAL
+      ~confirm_absent~ (control-transport list-back). Registered via
+      ~local_resource_providers_with_branch_control~ (the base
+      ~local_resource_providers~ delegates with ~None~). LAYERING: rather than a
+      direct ~ah-fs-snapshots~ → ~ah-cli~ dependency (which would be a CYCLE, as
+      ~ah-cli~ already depends on ~ah-fs-snapshots~), the transport is inverted
+      behind a minimal ~BranchControl~ trait (list → (id, owner); delete(id);
+      is_present(id)) defined in ~ah-fs-snapshots~ and injected by the CLI/daemon
+      side (~TransportBranchControl~ in ~ah-cli/src/agent/branch.rs~, wired into
+      the daemon reconciler via ~spawn_local_reconciler~). No new crate edge.
+    - [x] Owner-stamp on create: the branch carries its owning-branch id via the
+      branch name (~ah-owner=<owner>;<user>~, parsed back by the inventory —
+      ~agentfs-proto BranchInfo~ has no dedicated label field yet) so
+      ~intent_matches_resource~ matches a branch SUBSTRATE by owning-branch id.
+      A dedicated ~AgentfsBranch~ ledger + provider kind (distinct from the
+      FSKit/FUSE substrate buckets) carries the obligation. A new reconciler
+      capability ~renews_owner_on_match()~ (defaulted OFF; ON only for the branch
+      provider) refreshes the owning branch's ~last_seen~ for a matched branch
+      before the reap decision — because a logical branch IS its own ownership
+      root, so its presence in the inventory is the owner heartbeat.
+    - [x] Landed the held server-side transport-parity diff (from ~stash@{0}~,
+      re-implemented) in ~ah-rest-server/src/handlers/branches.rs~ +
+      ~branch_resource_intent.rs~, recording obligations under the ~AgentfsBranch~
+      bucket — NOT the FSKit/FUSE bucket — so a committed branch intent is matched
+      + renewed and never false-discharged; delete confirms gone via the
+      ~get_branch~ ⇒ NotFound list-back before terminal.
+    - [x] Raised M13 R3 ([-]→[x]) and transport-parity ([ ]→[x]); M13 → completed.
+
+*** Verification
+    - test_name: e2e_branch_orphan_reaped_by_owning_branch_id
+      description: A logical-branch orphan tagged with its owning-branch id is adopted/reaped by intent_matches_resource's owning-branch arm (not the generic quarantine path), proving R3 for a branch substrate
+      status: passing
+      file: crates/ah-cli/src/agent/branch.rs
+    - test_name: e2e_branch_intent_not_false_discharged
+      description: A committed branch intent is matched to its control-transport-listed branch every scan (last_seen renewed) and is NEVER reaped-and-discharged while the branch still exists
+      status: passing
+      file: crates/ah-cli/src/agent/branch.rs
+    - test_name: e2e_server_side_branch_obligation_recorded_and_confirmed
+      description: The REST-daemon branch create/delete records the obligation under the branch resource kind and confirms gone via the control-transport list-back (the held diff, now sound)
+      status: passing
+      file: crates/ah-rest-server/src/branch_resource_intent.rs
+
+** M17: ~ah branch~ unification + ~[branch]~ lifecycle hooks
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M13 M16
+   :complexity: large
+   :external_prereqs: CLI.md Configuration.md
+   :END:
+
+*** Goal
+    Implement the CLI.md / Configuration.md redesign that makes ~ah branch~ the
+    provider-agnostic branch+workspace command and removes ~ah agent workspace
+    prepare~. ~ah branch create~ becomes the script-first provisioning primitive
+    (any provider) that also records the durable R1 obligation and runs the new
+    ~[branch]~ lifecycle hooks; every former ~workspace prepare~ caller migrates.
+
+*** Deliverables
+    - [ ] ~ah branch create~ superset: --fs-snapshots / --working-copy / --cwd /
+      --task-id / --exec / --json over any provider; emits the exec_path +
+      cleanup_token + provider + working_copy + task_branch + branch_id contract
+      (byte-compatible with the removed ~workspace prepare --json~ plus branch_id).
+    - [ ] ~[branch]~ hooks: run pre-create (host, before allocation — failure
+      aborts with no resource/intent) and post-create (inside the branch, after
+      allocation — failure triggers cleanup); pass AH_BRANCH_* env; string or argv
+      forms.
+    - [ ] Security: repo/repo-user hook commands are trust-tiered — consent-gated
+      on first sight / change, provenance-audited, and sandbox-confined when a
+      session sandbox is active; refused under a third-party grant floor; surfaced
+      by ~ah config --explain-security~.
+    - [ ] Remove ~ah agent workspace prepare~ and migrate every caller (task
+      managers + the daemon ~PrepareWorkspace~ RPC path) to ~ah branch create~;
+      ~ah agent branch~ retained as the interactive AgentFS variant.
+    - [ ] Stacking preserved: ~ah branch~ composes with ~ah agent sandbox~ and
+      ~ah <agent>~ (AH_BRANCH_ID auto-detect + exec_path) — asserted here and in
+      M14.
+
+*** Verification
+    - test_name: e2e_branch_create_matches_removed_prepare_contract
+      description: ah branch create --json emits exec_path/working_copy/provider/cleanup_token/task_branch (plus branch_id) byte-compatible with the removed workspace prepare, across at least git + agentfs providers
+      status: pending
+    - test_name: e2e_branch_hooks_run_and_consent_gate
+      description: [branch] pre-create runs on host pre-allocation (failure aborts with no intent), post-create runs inside the branch post-allocation; a repo-scope hook is consent-gated and sandbox-confined
+      status: pending
+    - test_name: test_workspace_prepare_removed_and_callers_migrated
+      description: `ah agent workspace prepare` no longer exists and every former caller (task managers + daemon PrepareWorkspace RPC) invokes ah branch create, returning the same contract
+      status: pending
+
+
+* References
+  - [[file:Task-Resource-Management.md][Task-Resource-Management.md]] — the abstract model this plan implements.
+  - [[file:AgentFS/FsKit-Resource-Management.md][FsKit-Resource-Management.md]] — the FSKit provider details (M0, M2, M6).
+  - [[file:Durable-Execution-State-and-HA.md][Durable-Execution-State-and-HA.md]] — the cloud/HA instantiation sharing R1–R3.

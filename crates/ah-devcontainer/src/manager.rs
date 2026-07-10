@@ -52,12 +52,24 @@ const WORKSPACE_CONTAINER_PATH: &str = "/workspace";
 /// explicit remote exposure mode with authentication.
 const LOCALHOST_BIND_IP: &str = "127.0.0.1";
 
-/// How the host workspace is exposed inside the devcontainer.
+/// POSIX shell command used as PID 1 for managed devcontainers.
+///
+/// Many small OCI images, including `alpine`, exit immediately in detached
+/// mode when their image default `CMD` is used. Managed devcontainers need a
+/// stable process so the REST access point can be bootstrapped and subsequent
+/// task commands can be dispatched via `exec`.
+const DEVCONTAINER_KEEPALIVE_SCRIPT: &str =
+    "trap 'exit 0' TERM INT; while :; do sleep 2147483647 & wait $!; done";
+
+/// How the workspace is exposed inside the devcontainer.
 ///
 /// The safe default is [`WorkspaceMountMode::ReadOnly`]. Direct host
 /// write-through is available only through [`WorkspaceMountMode::InPlace`] and
 /// is rejected on non-Linux hosts because Linux build outputs from the
-/// container can corrupt macOS or Windows worktrees.
+/// container can corrupt macOS or Windows worktrees. Image-backed starting
+/// points can opt into [`WorkspaceMountMode::ImageWorkspace`] to use the
+/// workspace already baked into the image without hiding it behind a host bind
+/// mount.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum WorkspaceMountMode {
     /// Mount the host workspace read-only at `/workspace`.
@@ -65,6 +77,8 @@ pub enum WorkspaceMountMode {
     ReadOnly,
     /// Mount the host workspace read-write at `/workspace`.
     InPlace,
+    /// Do not bind-mount the host workspace; use the image's own `/workspace`.
+    ImageWorkspace,
 }
 
 impl WorkspaceMountMode {
@@ -130,6 +144,9 @@ pub struct DevcontainerManager {
     /// Workspace mount policy.
     workspace_mount_mode: WorkspaceMountMode,
 
+    /// Optional caller-provided runtime container name.
+    container_name: Option<String>,
+
     /// Port on the host where the REST access point is exposed.
     ///
     /// This port is always published even if not listed in `forwardPorts`.
@@ -142,6 +159,7 @@ impl std::fmt::Debug for DevcontainerManager {
             .field("container_id", &self.container_id)
             .field("workspace_path", &self.workspace_path)
             .field("workspace_mount_mode", &self.workspace_mount_mode)
+            .field("container_name", &self.container_name)
             .field("access_point_port", &self.access_point_port)
             .finish()
     }
@@ -152,9 +170,10 @@ impl DevcontainerManager {
     ///
     /// Auto-detects the container runtime (Docker or Podman) on the host.
     /// The `workspace_path` is the host directory that will be bind-mounted
-    /// read-only into the container at `/workspace`. Use
+    /// read-only into the container at `/workspace` by default. Use
     /// [`with_workspace_mount_mode`](Self::with_workspace_mount_mode) to opt
-    /// into in-place read-write workspace mounts on Linux hosts.
+    /// into in-place read-write workspace mounts on Linux hosts or to omit the
+    /// host workspace mount for image-backed starting points.
     ///
     /// # Errors
     ///
@@ -175,6 +194,7 @@ impl DevcontainerManager {
             container_id: None,
             workspace_path,
             workspace_mount_mode: WorkspaceMountMode::ReadOnly,
+            container_name: None,
             access_point_port: DEFAULT_ACCESS_POINT_PORT,
         })
     }
@@ -202,6 +222,7 @@ impl DevcontainerManager {
             container_id: None,
             workspace_path,
             workspace_mount_mode: WorkspaceMountMode::ReadOnly,
+            container_name: None,
             access_point_port: DEFAULT_ACCESS_POINT_PORT,
         })
     }
@@ -211,6 +232,9 @@ impl DevcontainerManager {
     /// The default is [`WorkspaceMountMode::ReadOnly`]. Selecting
     /// [`WorkspaceMountMode::InPlace`] allows the container to write directly
     /// to the host workspace and is therefore accepted only on Linux hosts.
+    /// Selecting [`WorkspaceMountMode::ImageWorkspace`] omits the implicit host
+    /// workspace bind mount so the container uses the workspace baked into the
+    /// selected image.
     ///
     /// # Errors
     ///
@@ -234,6 +258,101 @@ impl DevcontainerManager {
     /// Returns an error on macOS and Windows hosts.
     pub fn with_in_place_workspace(self) -> Result<Self> {
         self.with_workspace_mount_mode(WorkspaceMountMode::InPlace)
+    }
+
+    /// Use a caller-provided Docker/Podman container name when starting.
+    ///
+    /// The default behavior remains a generated `ah-devcontainer-<uuid>` name.
+    /// Custom names are intentionally restricted to an ASCII subset accepted by
+    /// Docker and Podman: `[A-Za-z0-9_.-]`, with an alphanumeric first byte.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the name is empty, starts with punctuation, or
+    /// contains characters outside the supported set.
+    pub fn with_container_name(mut self, name: impl Into<String>) -> Result<Self> {
+        let name = name.into();
+        validate_container_name(&name)?;
+        self.container_name = Some(name);
+        Ok(self)
+    }
+
+    /// Returns the caller-provided runtime container name, if configured.
+    pub fn container_name(&self) -> Option<&str> {
+        self.container_name.as_deref()
+    }
+
+    /// Remove a Docker/Podman devcontainer by a validated runtime name.
+    ///
+    /// This is intended for crash-recovery paths where the original
+    /// [`DevcontainerManager`] handle was lost but the deterministic runtime
+    /// container name is known.
+    ///
+    /// Returns `Ok(true)` after a matching runtime container is found and
+    /// cleanup is attempted. Returns `Ok(false)` when Docker/Podman reports no
+    /// matching container by that name, or when neither Docker nor Podman is
+    /// installed on this host (in which case no matching container could
+    /// possibly exist to clean up — the launch that would have created it
+    /// could not have succeeded without a runtime). The underlying
+    /// Docker/Podman lifecycle stop operation is idempotent for
+    /// already-stopped containers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the name is invalid, or if invoking the runtime
+    /// lifecycle fails after runtime detection has succeeded.
+    pub async fn cleanup_container_by_name(container_name: &str) -> Result<bool> {
+        validate_container_name(container_name)?;
+        // Runtime detection failing (e.g. no Docker/Podman installed on this
+        // host) is NOT proof of a leaked container — the launch that would
+        // have created it could not have started either. Treat missing
+        // runtime as "nothing to clean up" so crash-recovery cleanup on a
+        // host that isn't a devcontainer target (a Windows workstation
+        // driving a LocalHost session, for example) doesn't fail the whole
+        // stop path. Real cleanup failures (`stop` returning an error after
+        // successful detection) still surface below.
+        let container_manager = match DockerContainerManager::detect() {
+            Ok(mgr) => mgr,
+            Err(err) => {
+                debug!(
+                    container = %container_name,
+                    error = %format!("{err:#}"),
+                    "no container runtime available for devcontainer cleanup; \
+                     treating as no-op since no matching container can exist"
+                );
+                return Ok(false);
+            }
+        };
+        let runtime_bin = runtime_binary_for(container_manager.runtime_kind());
+
+        let inspect_output = tokio::process::Command::new(runtime_bin)
+            .args(["container", "inspect", container_name])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to inspect devcontainer container {container_name} with {runtime_bin}"
+                )
+            })?;
+        if !inspect_output.status.success() {
+            debug!(
+                container = %container_name,
+                runtime = runtime_bin,
+                exit_code = inspect_output.status.code(),
+                "no matching devcontainer container found for cleanup"
+            );
+            return Ok(false);
+        }
+
+        container_manager
+            .stop(&ContainerId(container_name.to_string()))
+            .await
+            .with_context(|| {
+                format!("failed to clean up devcontainer container {container_name}")
+            })?;
+        Ok(true)
     }
 
     /// Returns the configured workspace mount mode.
@@ -565,8 +684,12 @@ impl DevcontainerManager {
             .resolve_image_spec()
             .map_err(|e| anyhow::anyhow!("failed to resolve container image: {e}"))?;
 
-        // Build the mount list: workspace mount + user-defined mounts.
-        let mut mounts = vec![self.workspace_mount()];
+        // Build the mount list: implicit workspace mount (unless image-backed)
+        // plus user-defined mounts.
+        let mut mounts = Vec::new();
+        if let Some(workspace_mount) = self.workspace_mount() {
+            mounts.push(workspace_mount);
+        }
 
         // Add user-defined mounts from the devcontainer config.
         for entry in &self.config.mounts {
@@ -606,14 +729,14 @@ impl DevcontainerManager {
         published_ports.push(PortMap {
             host_ip: Some(LOCALHOST_BIND_IP.to_string()),
             host: self.access_point_port,
-            container: DEFAULT_ACCESS_POINT_PORT,
+            container: self.access_point_port,
             protocol: "tcp".to_string(),
         });
 
         // Add user-defined forwarded ports (1:1 host:container mapping).
         for &port in &self.config.forward_ports {
             // Skip if this port is already published as the access point.
-            if port == DEFAULT_ACCESS_POINT_PORT {
+            if port == self.access_point_port {
                 continue;
             }
             published_ports.push(PortMap {
@@ -627,13 +750,16 @@ impl DevcontainerManager {
         // Build the environment variables map.
         let environment: HashMap<String, String> = self.config.container_env.clone();
 
-        // Generate a unique container name.
-        let name = format!("ah-devcontainer-{}", uuid::Uuid::new_v4());
+        let name = self
+            .container_name
+            .clone()
+            .unwrap_or_else(|| format!("ah-devcontainer-{}", uuid::Uuid::new_v4()));
 
         let runtime = self.container_manager.runtime_kind();
 
         Ok(ContainerConfig {
             image,
+            command: devcontainer_keepalive_command(),
             mounts,
             network: NetworkSpec {
                 name: "bridge".to_string(),
@@ -811,31 +937,26 @@ impl DevcontainerManager {
         runtime_binary_for(self.container_manager.runtime_kind())
     }
 
-    fn workspace_mount(&self) -> MountSpec {
+    fn workspace_mount(&self) -> Option<MountSpec> {
         match self.workspace_mount_mode {
-            WorkspaceMountMode::ReadOnly => {
-                MountSpec::read_only(&self.workspace_path, WORKSPACE_CONTAINER_PATH)
-            }
-            WorkspaceMountMode::InPlace => {
-                MountSpec::read_write(&self.workspace_path, WORKSPACE_CONTAINER_PATH)
-            }
+            WorkspaceMountMode::ReadOnly => Some(MountSpec::read_only(
+                &self.workspace_path,
+                WORKSPACE_CONTAINER_PATH,
+            )),
+            WorkspaceMountMode::InPlace => Some(MountSpec::read_write(
+                &self.workspace_path,
+                WORKSPACE_CONTAINER_PATH,
+            )),
+            WorkspaceMountMode::ImageWorkspace => None,
         }
     }
 
     /// Set the container ID directly, bypassing `start()`.
     ///
-    /// This is intended for integration tests that start the container via CLI
-    /// (to include a custom command like `sleep infinity`) and then test the
-    /// manager's exec/copy/stop methods. Not exposed in the public API --
-    /// only accessible within the crate and its tests.
-    ///
-    /// # Why this exists
-    ///
-    /// The [`ContainerConfig`] from `ah-container-runtime` does not expose a
-    /// `command` field, so `start()` with alpine will cause the container to
-    /// exit immediately (alpine's default CMD is `/bin/sh` which exits in
-    /// detached mode). Integration tests work around this by starting the
-    /// container manually with `sleep infinity` and injecting the container ID.
+    /// This is intended for integration tests that start or provision the
+    /// container outside [`start`](Self::start) and then exercise the manager's
+    /// exec/copy/stop methods. Not exposed in the public API -- only
+    /// accessible within the crate and its tests.
     #[doc(hidden)]
     pub fn set_container_id_for_testing(&mut self, id: ContainerId) {
         self.container_id = Some(id);
@@ -849,6 +970,14 @@ impl DevcontainerManager {
     pub fn clear_container_id_for_testing(&mut self) {
         self.container_id = None;
     }
+}
+
+fn devcontainer_keepalive_command() -> Vec<String> {
+    vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        DEVCONTAINER_KEEPALIVE_SCRIPT.to_string(),
+    ]
 }
 
 /// Drop handler that performs best-effort container cleanup.
@@ -906,6 +1035,24 @@ fn runtime_binary_for(kind: RuntimeKind) -> &'static str {
         RuntimeKind::Podman => "podman",
         RuntimeKind::Incus => "incus",
     }
+}
+
+fn validate_container_name(name: &str) -> Result<()> {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        bail!("devcontainer container name must be non-empty");
+    };
+    if !first.is_ascii_alphanumeric() {
+        bail!(
+            "devcontainer container name {name:?} must start with an ASCII alphanumeric character and contain only [A-Za-z0-9_.-]"
+        );
+    }
+    if !chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-')) {
+        bail!(
+            "devcontainer container name {name:?} must contain only ASCII letters, digits, '_', '.', or '-'"
+        );
+    }
+    Ok(())
 }
 
 fn validate_workspace_mount_mode_for_current_platform(mode: WorkspaceMountMode) -> Result<()> {
@@ -1238,6 +1385,203 @@ mod tests {
             log_path.display(),
             log_size(&log_path)
         );
+        assert_eq!(
+            workspace_mount.source,
+            workspace.path(),
+            "default devcontainer workspace mount should point at the host workspace. \
+             log={} ({} bytes)",
+            log_path.display(),
+            log_size(&log_path)
+        );
+    }
+
+    #[test]
+    fn image_workspace_mount_mode_omits_host_workspace_mount() {
+        let (log_path, mut log_file) =
+            create_test_log("image_workspace_mount_mode_omits_host_workspace_mount");
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        writeln!(
+            log_file,
+            "checking image workspace mount mode for {}",
+            workspace.path().display()
+        )
+        .ok();
+
+        let manager = DevcontainerManager::with_runtime(
+            minimal_config(),
+            workspace.path().to_path_buf(),
+            RuntimeKind::Docker,
+        )
+        .expect("manager should construct without probing Docker")
+        .with_workspace_mount_mode(WorkspaceMountMode::ImageWorkspace)
+        .expect("image workspace mode is portable");
+        let container_config =
+            manager.to_container_config().expect("container config should render");
+
+        assert!(
+            container_config
+                .mounts
+                .iter()
+                .all(|mount| mount.target != Path::new(WORKSPACE_CONTAINER_PATH)),
+            "image-backed devcontainers must not bind-mount the host workspace over \
+             the image workspace. mounts={:?}; log={} ({} bytes)",
+            container_config.mounts,
+            log_path.display(),
+            log_size(&log_path)
+        );
+    }
+
+    #[test]
+    fn devcontainer_to_container_config_includes_keepalive_command_by_default() {
+        let (log_path, mut log_file) = create_test_log(
+            "devcontainer_to_container_config_includes_keepalive_command_by_default",
+        );
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        writeln!(
+            log_file,
+            "checking managed keepalive command for {}",
+            workspace.path().display()
+        )
+        .ok();
+
+        let manager = DevcontainerManager::with_runtime(
+            minimal_config(),
+            workspace.path().to_path_buf(),
+            RuntimeKind::Docker,
+        )
+        .expect("manager should construct without probing Docker");
+        let container_config =
+            manager.to_container_config().expect("container config should render");
+
+        let expected_command = devcontainer_keepalive_command();
+        assert_eq!(
+            &container_config.command,
+            &expected_command,
+            "managed devcontainers must override image default CMD with the keepalive command. \
+             log={} ({} bytes)",
+            log_path.display(),
+            log_size(&log_path)
+        );
+        assert_eq!(container_config.command[0], "sh");
+        assert_eq!(container_config.command[1], "-c");
+        assert!(
+            container_config.command[2].contains("sleep 2147483647"),
+            "keepalive command should be long-lived and POSIX-shell compatible. \
+             log={} ({} bytes)",
+            log_path.display(),
+            log_size(&log_path)
+        );
+    }
+
+    #[test]
+    fn custom_container_name_is_used_in_container_config() {
+        let (log_path, mut log_file) =
+            create_test_log("custom_container_name_is_used_in_container_config");
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let expected_name = "ah-devcontainer-sp-0123_ABCD.ef";
+        writeln!(
+            log_file,
+            "checking custom container name {expected_name} for workspace {}",
+            workspace.path().display()
+        )
+        .ok();
+
+        let manager = DevcontainerManager::with_runtime(
+            minimal_config(),
+            workspace.path().to_path_buf(),
+            RuntimeKind::Docker,
+        )
+        .expect("manager should construct without probing Docker")
+        .with_container_name(expected_name)
+        .expect("custom name should validate");
+        let container_config =
+            manager.to_container_config().expect("container config should render");
+
+        assert_eq!(
+            manager.container_name(),
+            Some(expected_name),
+            "manager should retain the custom container name. log={} ({} bytes)",
+            log_path.display(),
+            log_size(&log_path)
+        );
+        assert_eq!(
+            container_config.name.as_deref(),
+            Some(expected_name),
+            "custom devcontainer name must reach the container runtime config. \
+             log={} ({} bytes)",
+            log_path.display(),
+            log_size(&log_path)
+        );
+    }
+
+    #[test]
+    fn invalid_custom_container_names_fail_closed() {
+        let (log_path, mut log_file) =
+            create_test_log("invalid_custom_container_names_fail_closed");
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let invalid_names = [
+            "",
+            "-starts-with-dash",
+            ".starts-with-dot",
+            "_underscore",
+            "has/slash",
+            "has space",
+            "ümlaut",
+        ];
+
+        for invalid_name in invalid_names {
+            writeln!(log_file, "checking invalid name {invalid_name:?}").ok();
+            let error = DevcontainerManager::with_runtime(
+                minimal_config(),
+                workspace.path().to_path_buf(),
+                RuntimeKind::Docker,
+            )
+            .expect("manager should construct without probing Docker")
+            .with_container_name(invalid_name)
+            .expect_err("invalid container names must be rejected before runtime launch");
+
+            assert!(
+                error.to_string().contains("devcontainer container name"),
+                "error should identify the invalid custom container name {invalid_name:?}: {error}. \
+                 log={} ({} bytes)",
+                log_path.display(),
+                log_size(&log_path)
+            );
+        }
+    }
+
+    #[test]
+    fn default_container_name_generation_remains_prefixed() {
+        let (log_path, mut log_file) =
+            create_test_log("default_container_name_generation_remains_prefixed");
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        writeln!(
+            log_file,
+            "checking default generated name for workspace {}",
+            workspace.path().display()
+        )
+        .ok();
+
+        let manager = DevcontainerManager::with_runtime(
+            minimal_config(),
+            workspace.path().to_path_buf(),
+            RuntimeKind::Docker,
+        )
+        .expect("manager should construct without probing Docker");
+        let container_config =
+            manager.to_container_config().expect("container config should render");
+        let generated_name = container_config
+            .name
+            .as_deref()
+            .expect("default devcontainer config should include a generated name");
+
+        assert!(
+            generated_name.starts_with("ah-devcontainer-"),
+            "default generated names must keep the existing prefix; got {generated_name:?}. \
+             log={} ({} bytes)",
+            log_path.display(),
+            log_size(&log_path)
+        );
     }
 
     #[test]
@@ -1546,6 +1890,10 @@ mod tests {
 
     #[test]
     fn explicit_in_place_workspace_mount_is_read_write_on_linux() {
+        let (log_path, mut log_file) =
+            create_test_log("explicit_in_place_workspace_mount_is_read_write_on_linux");
+        writeln!(log_file, "checking in-place workspace mount rendering").ok();
+
         let config = DevcontainerConfig::from_json(r#"{ "image": "alpine:latest" }"#)
             .expect("minimal devcontainer config parses");
         let manager = DevcontainerManager::with_runtime(
@@ -1567,12 +1915,15 @@ mod tests {
                 .find(|mount| mount.target.as_path() == Path::new("/workspace"))
                 .expect("implicit workspace mount should exist");
 
+            assert_eq!(workspace_mount.source, PathBuf::from("/host/workspace"));
             assert_eq!(workspace_mount.mode, MountMode::ReadWrite);
         } else {
             let error = manager.expect_err("non-Linux hosts must reject in-place workspace mode");
             assert!(
                 error.to_string().contains("only supported on Linux hosts"),
-                "unexpected error: {error}"
+                "unexpected error: {error}. log={} ({} bytes)",
+                log_path.display(),
+                log_size(&log_path)
             );
         }
     }
@@ -1627,5 +1978,43 @@ mod tests {
                 port.container
             );
         }
+    }
+
+    #[test]
+    fn custom_access_point_port_is_published_to_matching_container_port() {
+        let config = DevcontainerConfig::from_json(
+            r#"{ "image": "alpine:latest", "forwardPorts": [9080, 49290] }"#,
+        )
+        .expect("config should parse");
+        let manager = DevcontainerManager::with_runtime(
+            config,
+            PathBuf::from("/workspace"),
+            RuntimeKind::Docker,
+        )
+        .expect("manager should construct")
+        .with_access_point_port(49290);
+
+        let container_config =
+            manager.to_container_config().expect("container config should be generated");
+        let ports = &container_config.network.published_ports;
+
+        assert!(
+            ports.iter().any(|port| {
+                port.host_ip.as_deref() == Some("127.0.0.1")
+                    && port.host == 49290
+                    && port.container == 49290
+            }),
+            "custom access point must publish the same host/container port \
+             that bootstrap_access_point starts. ports={ports:?}"
+        );
+        assert_eq!(
+            ports.iter().filter(|port| port.host == 49290).count(),
+            1,
+            "forwardPorts must not duplicate the configured access point. ports={ports:?}"
+        );
+        assert!(
+            ports.iter().any(|port| port.host == 9080 && port.container == 9080),
+            "non-access forwardPorts should still be published. ports={ports:?}"
+        );
     }
 }

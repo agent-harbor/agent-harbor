@@ -14,7 +14,7 @@ use std::{
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
     CreateAgentFsBranchRequest, CreateSnapshotRequest, CreateTaskRequest, FilterQuery, LogQuery,
-    OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType, SessionStatus,
+    OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType, SessionLiveness, SessionStatus,
 };
 use ah_rest_client::{AuthConfig, RestClient};
 use ah_rest_server::{
@@ -540,6 +540,8 @@ async fn e2e_complete_rest_m18_cli_blackbox_against_server() -> Result<()> {
         shown_api.workspace.mount_path,
         workspace.to_string_lossy().to_string()
     );
+    let shown_api_view = client.get_session_view(&session_id).await?;
+    assert_eq!(shown_api_view.liveness, SessionLiveness::Live);
 
     let shown_cli = run_ah_json(
         &ah_home,
@@ -555,6 +557,7 @@ async fn e2e_complete_rest_m18_cli_blackbox_against_server() -> Result<()> {
     )?;
     assert_eq!(shown_cli["id"], session_id);
     assert_eq!(shown_cli["status"], "running");
+    assert_eq!(shown_cli["liveness"], "live");
     assert_eq!(
         shown_cli["task"]["prompt"],
         "complete REST M18 CLI blackbox"

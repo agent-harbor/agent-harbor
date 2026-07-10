@@ -27,7 +27,8 @@ echo "DEBUG: Directory created, exists=$(test -d "$TEST_RUN_DIR" && echo yes || 
 # Kill any existing server processes
 echo "Killing any existing server processes..."
 if command -v pkill >/dev/null 2>&1; then
-  pkill -f "yarn.*dev" || true
+  pkill -f "yarn workspace ah-webui-ssr-sidecar run dev" || true
+  pkill -f "vinxi dev" || true
 fi
 # Also kill the SSR sidecar by its (fixed) port to handle processes that don't
 # match the pattern. We deliberately do NOT touch the mock REST API port: it is

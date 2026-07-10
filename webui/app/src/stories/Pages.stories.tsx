@@ -40,9 +40,15 @@ import {
   TaskDetailsShell,
   TaskDetailsSidebarToggleButton,
 } from '../components/task-details/TaskDetailsShell';
+import { StartingPointSummary } from '../components/task-details/StartingPointSummary';
+import { StartingPointMaintenanceStatus } from '../components/task-details/StartingPointMaintenanceStatus';
+import { StartingPointImageGcStatus } from '../components/task-details/StartingPointImageGcStatus';
 import type { ActiveAgent } from '../components/task-details/agent-roles';
 import { TaskListItem } from '../components/task-details/TaskListItem';
 import { TaskDetailsLayoutVM } from '../viewmodel/task-details-layout-vm';
+import { buildTaskDetailsStartingPointSummary } from '../viewmodel/task-details-starting-point-summary-vm';
+import { buildTaskDetailsStartingPointMaintenanceStatus } from '../viewmodel/task-details-starting-point-maintenance-vm';
+import { buildTaskDetailsStartingPointImageGcStatus } from '../viewmodel/task-details-starting-point-image-gc-vm';
 
 // Admin/portal components
 import { TenantList } from '../components/admin/TenantList';
@@ -88,6 +94,9 @@ import type { MilestoneProgressResponse } from '../lib/api';
 
 // Fixture data — mock API responses using REST client types
 import {
+  mockSession,
+  mockBranchMaintenanceStatus,
+  mockStartingPointImageGcStatus,
   mockEvents,
   mockActiveEvent,
   mockModifiedFiles,
@@ -1513,7 +1522,26 @@ export const TaskDetailsPage: Story = {
             onClick={() => setTaskListVisible(v => !v)}
           />
         }
-        headerCenter={<TaskDetailsBreadcrumbs onProgressClick={() => setShowProgress(true)} />}
+        headerCenter={
+          <>
+            <TaskDetailsBreadcrumbs onProgressClick={() => setShowProgress(true)} />
+            <StartingPointSummary
+              summary={buildTaskDetailsStartingPointSummary(mockSession)}
+              class="flex-shrink"
+            />
+            <StartingPointMaintenanceStatus
+              status={buildTaskDetailsStartingPointMaintenanceStatus({
+                session: mockSession,
+                status: mockBranchMaintenanceStatus,
+              })}
+              class="flex-shrink"
+            />
+            <StartingPointImageGcStatus
+              status={buildTaskDetailsStartingPointImageGcStatus(mockStartingPointImageGcStatus)}
+              class="flex-shrink"
+            />
+          </>
+        }
         headerRight={
           <TaskDetailsSidebarToggleButton
             side="right"

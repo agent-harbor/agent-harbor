@@ -14,7 +14,10 @@ import * as os from 'node:os';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
-import { CuratedBacklogStrategy } from '../src/strategies/curated-backlog.js';
+import {
+  CuratedBacklogStrategy,
+  collectSessionEventsWithStatusFallback,
+} from '../src/strategies/curated-backlog.js';
 import { renderCuratedBacklogPrompt } from '../src/prompts/curated-backlog-prompt.js';
 import { getStrategy, isStrategyImplemented } from '../src/strategies/index.js';
 
@@ -198,6 +201,97 @@ Do the thing.
     expect(parsed.highestIterationNumber).toBe(0);
     expect(parsed.recentIterationNumbers).toEqual([]);
   });
+
+  it('parses campaign backlog files that use a top-level Open Items heading', async () => {
+    const backlogPath = path.join(tmpDir, 'campaign-backlog.md');
+    await writeFile(
+      backlogPath,
+      `# Mission
+
+STATUS: Drive the current test baseline to green.
+
+# Iterations
+
+1. completed - Existing pass
+
+# Active Passes
+
+- in progress - Keep existing investigation notes.
+
+# Open Items
+
+1. high - Triage the failed JUnit entries into clusters.
+2. high - Fix task/session state visibility and daemon restart failures.
+3. medium - Fix terminal wait/release exit code handling.
+
+# Campaign Conventions
+
+- Use the narrowest documented test target.
+`,
+      'utf8',
+    );
+
+    const strategy = new CuratedBacklogStrategy();
+    const parsed = await strategy.parseBacklog(backlogPath);
+
+    expect(parsed.openItems.map(i => i.id)).toEqual(['1', '2', '3']);
+    expect(parsed.openItems[0]?.title).toBe(
+      'high - Triage the failed JUnit entries into clusters.',
+    );
+  });
+
+  it('parses plain numbered post-loop campaign clusters under Open Items', async () => {
+    const backlogPath = path.join(tmpDir, 'post-loop-campaign-backlog.md');
+    await writeFile(
+      backlogPath,
+      `# Mission
+
+STATUS: Drive the current \`just test-rust\` baseline to green.
+
+# Iterations
+
+1.12 completed - Earlier pass
+
+# Active Passes
+
+- none.
+
+# Test Status
+
+- Current failed tests: 48.
+
+# Open Items
+
+1. REST task/session response and editor/unified task history convergence:
+   - Impact: many failures.
+   - Evidence: session_ids[0] missing.
+   - Starting tests: focused unified target.
+2. Electron automation built-app resolution for bare Electron:
+   - Impact: three failures.
+   - Starting test: focused ah-core target.
+3. CLOSED - Already handled item:
+   - Should not be dispatched.
+
+# Campaign Conventions
+
+- Use the narrowest documented test target.
+`,
+      'utf8',
+    );
+
+    const strategy = new CuratedBacklogStrategy();
+    const parsed = await strategy.parseBacklog(backlogPath);
+
+    expect(parsed.openItems.map(i => i.id)).toEqual(['1', '2']);
+    expect(parsed.openItems[0]?.title).toBe(
+      'REST task/session response and editor/unified task history convergence:',
+    );
+    expect(parsed.openItems[0]?.body).toContain('session_ids[0] missing');
+    expect(parsed.openItems[1]?.title).toBe(
+      'Electron automation built-app resolution for bare Electron:',
+    );
+    expect(parsed.highestIterationNumber).toBe(12);
+  });
 });
 
 describe('renderCuratedBacklogPrompt', () => {
@@ -220,6 +314,35 @@ describe('renderCuratedBacklogPrompt', () => {
     expect(prompt).toContain('Audit query builders');
     expect(prompt).toContain('1.4, 1.3');
     expect(prompt).toContain('Find SQL injection bugs');
+  });
+
+  it('requires campaign context before backlog sections when provided', () => {
+    const prompt = renderCuratedBacklogPrompt({
+      userPrompt: 'Fix tests in repeated passes',
+      backlogRelPath: '.ah/backlog.md',
+      requiredContextRelPaths: ['.ah/issue-fixing-campaign-context.md'],
+      nextIterationId: '1.6',
+      pickedItem: {
+        id: '1',
+        title: 'Refresh baseline',
+        body: 'Run the current baseline first.',
+      },
+      recentIterationNumbers: ['1.5'],
+    });
+
+    expect(prompt).toContain('Open these context file(s) before selecting or changing work');
+    expect(prompt).toContain('`.ah/issue-fixing-campaign-context.md`');
+    expect(prompt).toContain('Context files are authoritative for campaign-wide ground rules');
+    expect(prompt).toContain('If a required context file says a prerequisite is still pending');
+    expect(prompt).toContain('do that prerequisite instead of the picked backlog item');
+    expect(prompt).toContain('do not use newer backlog iteration notes to override the context');
+    expect(prompt).toContain('after any required context-file prerequisites are satisfied');
+    expect(prompt.indexOf('issue-fixing-campaign-context.md')).toBeLessThan(
+      prompt.indexOf('Open `.ah/backlog.md`'),
+    );
+    expect(prompt.indexOf('Context files are authoritative')).toBeLessThan(
+      prompt.indexOf('The backlog file is the persistent campaign state'),
+    );
   });
 
   it('includes the worked-example git show hint when a SHA is present', () => {
@@ -263,6 +386,47 @@ describe('strategy registry', () => {
     const strategy = getStrategy('CUSTOM');
     expect(strategy).toBeInstanceOf(CuratedBacklogStrategy);
     expect(strategy.name).toBe('CUSTOM');
+  });
+});
+
+describe('collectSessionEventsWithStatusFallback', () => {
+  it('continues waiting when event collection times out while REST says the session is active', async () => {
+    let collectCalls = 0;
+    const logs: string[] = [];
+
+    const result = await collectSessionEventsWithStatusFallback({
+      eventsUrl: 'http://example.test/sessions/session-1/events',
+      sessionId: 'session-1',
+      timeoutMs: 10,
+      getSession: async () => ({ status: 'running' }),
+      collectEvents: async () => {
+        collectCalls++;
+        if (collectCalls === 1) {
+          throw new Error('Event collection timed out after 10ms');
+        }
+        return [{ type: 'status', status: 'completed' }];
+      },
+      log: message => logs.push(message),
+    });
+
+    expect(collectCalls).toBe(2);
+    expect(result.finalStatus).toBe('completed');
+    expect(result.events).toEqual([{ type: 'status', status: 'completed' }]);
+    expect(logs.join('\n')).toContain('continuing to wait');
+  });
+
+  it('uses REST terminal status when the stream times out after the session ends', async () => {
+    const result = await collectSessionEventsWithStatusFallback({
+      eventsUrl: 'http://example.test/sessions/session-1/events',
+      sessionId: 'session-1',
+      timeoutMs: 10,
+      getSession: async () => ({ status: 'completed' }),
+      collectEvents: async () => {
+        throw new Error('Event collection timed out after 10ms');
+      },
+    });
+
+    expect(result).toEqual({ events: [], finalStatus: 'completed' });
   });
 });
 
@@ -382,6 +546,38 @@ describe('CuratedBacklogStrategy.buildContextFiles', () => {
     for (const file of files) {
       expect(file.name).toMatch(re);
     }
+  });
+});
+
+describe('CuratedBacklogStrategy.requiredContextRelPaths', () => {
+  let tmpDir: string;
+
+  beforeEach(async () => {
+    tmpDir = await mkdtemp(path.join(os.tmpdir(), 'curated-backlog-context-test-'));
+  });
+
+  afterEach(async () => {
+    await rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it('discovers the issue-fixing campaign context file when present', async () => {
+    const strategy = new CuratedBacklogStrategy();
+    await mkdir(path.join(tmpDir, '.ah'), { recursive: true });
+    await writeFile(
+      path.join(tmpDir, '.ah', 'issue-fixing-campaign-context.md'),
+      'Ground rules and baseline state.',
+      'utf8',
+    );
+
+    await expect(strategy.requiredContextRelPaths(tmpDir)).resolves.toEqual([
+      '.ah/issue-fixing-campaign-context.md',
+    ]);
+  });
+
+  it('keeps generic curated-backlog loops free of campaign-specific context', async () => {
+    const strategy = new CuratedBacklogStrategy();
+
+    await expect(strategy.requiredContextRelPaths(tmpDir)).resolves.toEqual([]);
   });
 });
 
@@ -559,6 +755,297 @@ Backlog changed, but no commit was created.
     expect(result.success).toBe(false);
     expect(result.decision).toBe('BLOCKED');
     expect(result.summary).toContain('produced no new commit');
+    expect(transitions).toContainEqual(
+      expect.objectContaining({ phase: 'failed', decision: 'BLOCKED' }),
+    );
+  });
+
+  it('outer-restarts when a daemon-backed implementation session stops without loop cancellation', async () => {
+    const backlogPath = path.join(tmpDir, '.ah', 'backlog.md');
+    await mkdir(path.dirname(backlogPath), { recursive: true });
+    await writeFile(
+      backlogPath,
+      `# Section 0 — Mission
+
+Dogfood a long-running implementation session.
+
+# Section 5 — Open Items
+
+## 5.1 Establish the fresh Rust baseline
+
+Run the full baseline and archive the result.
+
+# Iterations
+`,
+      'utf8',
+    );
+
+    const strategy = new CuratedBacklogStrategy();
+    (strategy as any).runDispatchedSession = async () => ({
+      success: false,
+      sessionId: 'sess-stopped-before-progress',
+      events: [],
+      finalStatus: 'stopped',
+      error: 'Session ended with status: stopped',
+    });
+
+    let incrementCalls = 0;
+    const transitions: Array<{ phase: string; reason: string; decision?: string }> = [];
+    const result = await strategy.execute({
+      config: {
+        workspace: tmpDir,
+        prompt: 'test prompt',
+        maxIterations: 1,
+        curatedBacklogPath: backlogPath,
+        workingCopyMode: 'in_place',
+      },
+      decision: { strategy: 'CUSTOM', customLoopConfig: { maxIterations: 1 } },
+      state: { loopId: 'loop-test', phase: 'startup', iteration: 0, sessions: [] },
+      apiClient: {},
+      recorder: null,
+      transitionTo: async (phase: string, reason: string, decision?: string) => {
+        transitions.push({ phase, reason, decision });
+      },
+      emit: () => undefined,
+      log: () => undefined,
+      incrementIteration: () => {
+        incrementCalls++;
+      },
+      setCurrentMilestone: () => undefined,
+      addSessionId: () => undefined,
+      setActiveSessionId: () => undefined,
+      setError: () => undefined,
+      setStrategy: () => undefined,
+      isCancelled: () => false,
+      pauseCheckpoint: async () => true,
+      checkAndDeliverFeedback: async () => [],
+    } as any);
+
+    expect(result.success).toBe(true);
+    expect(result.decision).toBe('CONTINUE_DEVELOPMENT');
+    expect(result.summary).toContain("recoverable status 'stopped'");
+    expect(result.summary).toContain('outer restart');
+    expect(incrementCalls).toBe(0);
+    expect(transitions).toContainEqual(
+      expect.objectContaining({ phase: 'paused', decision: 'CONTINUE_DEVELOPMENT' }),
+    );
+  });
+
+  it('does not outer-restart a stopped session after explicit loop cancellation', async () => {
+    const backlogPath = path.join(tmpDir, '.ah', 'backlog.md');
+    await mkdir(path.dirname(backlogPath), { recursive: true });
+    await writeFile(
+      backlogPath,
+      `# Section 0 — Mission
+
+Dogfood a long-running implementation session.
+
+# Section 5 — Open Items
+
+## 5.1 Establish the fresh Rust baseline
+
+Run the full baseline and archive the result.
+
+# Iterations
+`,
+      'utf8',
+    );
+
+    let cancelled = false;
+    const strategy = new CuratedBacklogStrategy();
+    (strategy as any).runDispatchedSession = async () => {
+      cancelled = true;
+      return {
+        success: false,
+        sessionId: 'sess-user-stopped',
+        events: [],
+        finalStatus: 'stopped',
+        error: 'Session ended with status: stopped',
+      };
+    };
+
+    const transitions: Array<{ phase: string; reason: string; decision?: string }> = [];
+    const result = await strategy.execute({
+      config: {
+        workspace: tmpDir,
+        prompt: 'test prompt',
+        maxIterations: 1,
+        curatedBacklogPath: backlogPath,
+        workingCopyMode: 'in_place',
+      },
+      decision: { strategy: 'CUSTOM', customLoopConfig: { maxIterations: 1 } },
+      state: { loopId: 'loop-test', phase: 'startup', iteration: 0, sessions: [] },
+      apiClient: {},
+      recorder: null,
+      transitionTo: async (phase: string, reason: string, decision?: string) => {
+        transitions.push({ phase, reason, decision });
+      },
+      emit: () => undefined,
+      log: () => undefined,
+      incrementIteration: () => undefined,
+      setCurrentMilestone: () => undefined,
+      addSessionId: () => undefined,
+      setActiveSessionId: () => undefined,
+      setError: () => undefined,
+      setStrategy: () => undefined,
+      isCancelled: () => cancelled,
+      pauseCheckpoint: async () => true,
+      checkAndDeliverFeedback: async () => [],
+    } as any);
+
+    expect(result.success).toBe(false);
+    expect(result.decision).toBe('BLOCKED');
+    expect(result.summary).toContain('Session ended with status: stopped');
+    expect(transitions).toContainEqual(
+      expect.objectContaining({ phase: 'failed', decision: undefined }),
+    );
+  });
+
+  it('continues without a commit in in-place dogfooding mode when the backlog advances', async () => {
+    const backlogPath = path.join(tmpDir, '.ah', 'backlog.md');
+    await mkdir(path.dirname(backlogPath), { recursive: true });
+    await writeFile(
+      backlogPath,
+      `# Section 0 — Mission
+
+Dogfood an intentionally dirty in-place workspace.
+
+# Section 5 — Open Items
+
+## 5.1 First task
+
+Do the thing.
+
+# Iterations
+`,
+      'utf8',
+    );
+
+    const strategy = new CuratedBacklogStrategy();
+    (strategy as any).runDispatchedSession = async () => {
+      await writeFile(
+        backlogPath,
+        `# Section 0 — Mission
+
+Dogfood an intentionally dirty in-place workspace.
+
+# Section 5 — Open Items
+
+## 5.1 First task
+
+Do the thing.
+
+# Iterations
+
+## 1.1 Logged in-place progress
+
+Backlog advanced without creating a commit because the campaign is in-place.
+`,
+        'utf8',
+      );
+      return {
+        success: true,
+        sessionId: 'sess-in-place-no-commit',
+        events: [],
+        finalStatus: 'completed',
+      };
+    };
+
+    const transitions: Array<{ phase: string; reason: string; decision?: string }> = [];
+    const result = await strategy.execute({
+      config: {
+        workspace: tmpDir,
+        prompt: 'test prompt',
+        maxIterations: 1,
+        curatedBacklogPath: backlogPath,
+        workingCopyMode: 'in_place',
+      },
+      decision: { strategy: 'CUSTOM', customLoopConfig: { maxIterations: 1 } },
+      state: { loopId: 'loop-test', phase: 'startup', iteration: 0, sessions: [] },
+      apiClient: {},
+      recorder: null,
+      transitionTo: async (phase: string, reason: string, decision?: string) => {
+        transitions.push({ phase, reason, decision });
+      },
+      emit: () => undefined,
+      log: () => undefined,
+      incrementIteration: () => undefined,
+      setCurrentMilestone: () => undefined,
+      addSessionId: () => undefined,
+      setActiveSessionId: () => undefined,
+      setError: () => undefined,
+      setStrategy: () => undefined,
+      isCancelled: () => false,
+      pauseCheckpoint: async () => true,
+      checkAndDeliverFeedback: async () => [],
+    } as any);
+
+    expect(result.success).toBe(true);
+    expect(result.decision).toBe('CONTINUE_DEVELOPMENT');
+    expect(transitions).toContainEqual(expect.objectContaining({ phase: 'paused' }));
+  });
+
+  it('blocks in in-place dogfooding mode when the session makes no measurable progress', async () => {
+    const backlogPath = path.join(tmpDir, '.ah', 'backlog.md');
+    await mkdir(path.dirname(backlogPath), { recursive: true });
+    await writeFile(
+      backlogPath,
+      `# Section 0 — Mission
+
+Dogfood an intentionally dirty in-place workspace.
+
+# Section 5 — Open Items
+
+## 5.1 First task
+
+Do the thing.
+
+# Iterations
+`,
+      'utf8',
+    );
+
+    const strategy = new CuratedBacklogStrategy();
+    (strategy as any).runDispatchedSession = async () => ({
+      success: true,
+      sessionId: 'sess-in-place-no-progress',
+      events: [],
+      finalStatus: 'completed',
+    });
+
+    const transitions: Array<{ phase: string; reason: string; decision?: string }> = [];
+    const result = await strategy.execute({
+      config: {
+        workspace: tmpDir,
+        prompt: 'test prompt',
+        maxIterations: 1,
+        curatedBacklogPath: backlogPath,
+        workingCopyMode: 'in_place',
+      },
+      decision: { strategy: 'CUSTOM', customLoopConfig: { maxIterations: 1 } },
+      state: { loopId: 'loop-test', phase: 'startup', iteration: 0, sessions: [] },
+      apiClient: {},
+      recorder: null,
+      transitionTo: async (phase: string, reason: string, decision?: string) => {
+        transitions.push({ phase, reason, decision });
+      },
+      emit: () => undefined,
+      log: () => undefined,
+      incrementIteration: () => undefined,
+      setCurrentMilestone: () => undefined,
+      addSessionId: () => undefined,
+      setActiveSessionId: () => undefined,
+      setError: () => undefined,
+      setStrategy: () => undefined,
+      isCancelled: () => false,
+      pauseCheckpoint: async () => true,
+      checkAndDeliverFeedback: async () => [],
+    } as any);
+
+    expect(result.success).toBe(false);
+    expect(result.decision).toBe('BLOCKED');
+    expect(result.summary).toContain('produced no new commit');
+    expect(result.summary).toContain('did not append a 1.X entry');
     expect(transitions).toContainEqual(
       expect.objectContaining({ phase: 'failed', decision: 'BLOCKED' }),
     );

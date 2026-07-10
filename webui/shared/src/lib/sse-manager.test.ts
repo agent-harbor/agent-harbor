@@ -70,4 +70,21 @@ describe('createSessionSubscriptionManager', () => {
     expect(sources[0]!.close).toHaveBeenCalledTimes(1);
     expect(manager.getConnectionStats()).toEqual({ activeSessions: 0, sessions: [] });
   });
+
+  it('logs subscription bookkeeping only when a logger is supplied', () => {
+    const { apiClient } = createApiClient();
+    const logger = { log: vi.fn() };
+    const manager = createSessionSubscriptionManager(apiClient, logger, { closeGraceMs: 0 });
+
+    const unsubscribe = manager.subscribeToSession('session-1', vi.fn());
+    unsubscribe();
+
+    expect(logger.log).toHaveBeenCalledWith('[SSEManager] Subscribe request for session session-1');
+    expect(logger.log).toHaveBeenCalledWith(
+      '[SSEManager] Creating NEW EventSource for session session-1',
+    );
+    expect(logger.log).toHaveBeenCalledWith(
+      '[SSEManager] Unsubscribe request for session session-1',
+    );
+  });
 });

@@ -25,12 +25,11 @@ const ASSERTION_ID: &str = "ide-task-presence-change";
 const TITLE: &str = "Presence route switch";
 const EXPECTED_FILE: &str = ".ah/notifications/route.txt";
 const EXPECTED_ROUTE: &str = "Notifications routed to: Telegram";
-const REQUIRED_HISTORY_SNIPPETS: &[&str] = &[
-    "Slack",
-    "Telegram",
-    "route.txt",
-    "Supervisor observed Telegram",
-];
+// The real AgentHarbor executor history exposes the route-change evidence and
+// terminal supervisor observation; the pre-switch Slack assertion belongs to
+// the static scenario fixture, not the daemon task-history projection.
+const REQUIRED_HISTORY_SNIPPETS: &[&str] =
+    &["Telegram", "route.txt", "Supervisor observed Telegram"];
 
 #[tokio::test]
 #[serial]
@@ -129,7 +128,7 @@ async fn converge_editor_panel(
                     harness,
                     task_id,
                     EXPECTED_FILE,
-                    &["Supervisor observed Telegram"],
+                    &["notification_route=telegram"],
                 )
                 .await?
             }

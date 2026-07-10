@@ -186,6 +186,12 @@ export const LoopConfigSchema = z.object({
   /** Absolute path to the workspace directory */
   workspace: z.string(),
 
+  /** Root Agent Harbor task ID this loop is orchestrating, when known. */
+  taskId: z.string().optional(),
+
+  /** Human-facing task title propagated to task-bound sub-sessions. */
+  taskTitle: z.string().optional(),
+
   /** Initial task prompt */
   prompt: z.string(),
 
@@ -195,8 +201,13 @@ export const LoopConfigSchema = z.object({
   /** Agent type to use (e.g., 'opencode') */
   agentType: z.string().default('opencode'),
 
-  /** Model to use (e.g., 'opencode/grok-code') */
-  model: z.string().default('opencode/grok-code'),
+  /**
+   * Optional explicit model to request from the implementation agent.
+   *
+   * When absent, spawned sessions omit `settings.model` so each agent runtime
+   * can use its native configured default.
+   */
+  model: z.string().trim().min(1).optional(),
 
   /** Working copy mode: how workspace isolation is handled */
   workingCopyMode: z.enum(['in_place', 'git_worktree', 'overlay', 'snapshot']).default('in_place'),
@@ -854,10 +865,10 @@ export interface StrategyExecutionContext {
   setCurrentMilestone: (milestoneId: string | null) => void;
 
   /** Helper to add a session ID to the list */
-  addSessionId: (sessionId: string) => void;
+  addSessionId: (sessionId: string) => Promise<void>;
 
   /** Helper to set/clear the active session ID */
-  setActiveSessionId: (sessionId: string | null) => void;
+  setActiveSessionId: (sessionId: string | null) => Promise<void>;
 
   /** Helper to set error message */
   setError: (error: string | null) => void;
@@ -939,10 +950,36 @@ export interface StrategyFeedbackManager {
  */
 export interface StrategyApiClient {
   createTask(request: CreateTaskRequest): Promise<CreateTaskResponse>;
+  spawnSubSession(
+    taskId: string,
+    request: SpawnSubSessionRequest,
+  ): Promise<SpawnSubSessionResponse>;
   getSession(id: string): Promise<StrategySession>;
   cancelSession(id: string): Promise<void>;
   sendMessage(id: string, message: string): Promise<{ status: string }>;
   getSessionEventsUrl(id: string): string;
+}
+
+export interface SpawnSubSessionRequest {
+  role: string;
+  prompt: string;
+  agent?: AgentConfig;
+  parentSessionIds?: string[];
+  continuesFrom?: string;
+  labels?: Record<string, string>;
+  metadata?: unknown;
+  timeoutMinutes?: number;
+}
+
+export interface SpawnSubSessionResponse {
+  id: string;
+  role?: string;
+  iteration?: number;
+  status: string;
+  parentSessionIds?: string[];
+  continuesFrom?: string;
+  prompt?: string;
+  labels?: Record<string, string>;
 }
 
 /**

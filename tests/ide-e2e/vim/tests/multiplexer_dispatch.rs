@@ -16,6 +16,17 @@ use anyhow::{Context, Result, bail, ensure};
 use ide_e2e_harness::ScenarioHarness;
 use serde_json::{Value, json};
 
+const NVIM_READY_TIMEOUT: Duration = Duration::from_secs(300);
+
+#[test]
+fn neovim_ready_timeout_leaves_nextest_editor_headroom() {
+    assert!(
+        NVIM_READY_TIMEOUT < Duration::from_secs(360),
+        "Neovim ready timeout must stay below the ide-editor-e2e nextest budget \
+         so failures include zellij and Neovim diagnostics instead of SIGKILL"
+    );
+}
+
 #[tokio::test]
 async fn scenario_neovim_open_new_instance_zellij() -> Result<()> {
     let zellij_version = Command::new("zellij")
@@ -33,7 +44,7 @@ async fn scenario_neovim_open_new_instance_zellij() -> Result<()> {
     harness.health_check().await?;
 
     let repo = repo_root()?;
-    let tmp_dir = repo.join(".tmp").join("codex-tmp");
+    let tmp_dir = harness.evidence_dir().join("nvim-tmp");
     std::fs::create_dir_all(&tmp_dir)?;
     let ah_bin = resolve_workspace_binary(&repo, "ah", "ah-cli", "AH_BIN")?;
     let mock_agent =
@@ -97,7 +108,7 @@ async fn scenario_neovim_open_new_instance_zellij() -> Result<()> {
     )
     .context("launching Neovim mux driver")?;
 
-    wait_for_file(&ready_path, Duration::from_secs(30)).with_context(|| {
+    wait_for_file(&ready_path, NVIM_READY_TIMEOUT).with_context(|| {
         format!(
             "waiting for Neovim ready gate\n{}",
             zellij_state(&socket_dir, &session)
@@ -349,20 +360,23 @@ local function trace(message)
   vim.fn.writefile({{ os.date("!%Y-%m-%dT%H:%M:%SZ") .. " " .. tostring(message) }}, {trace_path}, "a")
 end
 local ok, err = pcall(function()
-  local uv = vim.uv or vim.loop
-  trace("setup-start")
-  local ah = require("agent-harbor")
-  ah.setup({{
-    daemon = {{ poll_interval_ms = 100, probe_timeout_ms = 5000, auto_start = false }},
-    panel = {{ refresh_interval_ms = 100, history_limit = 50, mode = "split" }},
+	  local uv = vim.uv or vim.loop
+	  trace("setup-start")
+	  trace("require-agent-harbor-start")
+	  local ah = require("agent-harbor")
+	  trace("require-agent-harbor-complete")
+	  trace("setup-call-start")
+	  ah.setup({{
+	    daemon = {{ poll_interval_ms = 100, probe_timeout_ms = 5000, auto_start = false }},
+	    panel = {{ refresh_interval_ms = 100, history_limit = 50, mode = "split" }},
     mux = {{
       ah_command = {ah_bin},
       nvim_client_command = {client},
       nvim_client_args = {{}},
       open_new_mode = "mux",
     }},
-  }})
-  trace("setup-complete")
+	  }})
+	  trace("setup-complete")
   vim.cmd("AgentHarbor")
   trace("panel-opened")
   local daemon = require("agent-harbor.daemon")

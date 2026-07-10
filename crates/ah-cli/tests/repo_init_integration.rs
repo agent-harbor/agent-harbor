@@ -1,13 +1,23 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// Every test in this file wires up unix-only APIs (std::os::unix,
+// PermissionsExt, UnixStream, tokio::net::UnixStream); nothing here
+// runs on Windows in practice, so gate the whole test target on unix
+// to keep the Windows workspace build green.
+#![cfg(unix)]
+
 use anyhow::Context;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 use tracing::warn;
+
+#[cfg(unix)]
+const REPO_INIT_AGENT_LAUNCH_TIMEOUT: Duration = Duration::from_secs(180);
 
 fn write_ah_lib(template: &str) -> TempDir {
     let dir = TempDir::new().expect("temp ah-lib");
@@ -254,6 +264,19 @@ target_session_arg() {
   printf '%s' "${target:-ah}"
 }
 
+log_launcher_script() {
+  local pane_cmd="$1"
+  case "$pane_cmd" in
+    sh\ */ah-env-*.sh)
+      local script="${pane_cmd#sh }"
+      if [[ -f "$script" ]]; then
+        printf 'launcher-script: %s\n' "$script" >> "$agent_log"
+        sed -n 's/^exec /launcher-exec: exec /p' "$script" >> "$agent_log"
+      fi
+      ;;
+  esac
+}
+
 case "$cmd" in
   -V)
     echo "tmux 3.4"
@@ -304,6 +327,7 @@ case "$cmd" in
     done
     pane_cmd="$*"
     touch "$(session_file "$target")"
+    log_launcher_script "$pane_cmd"
     if [[ "${AH_TEST_TMUX_CAPTURE_ONLY:-}" == "1" ]]; then
       printf 'capture-only: %s\n' "$pane_cmd" >> "$agent_log"
     else
@@ -396,17 +420,250 @@ async fn wait_for_background_agent_exit(state_dir: &Path, timeout: Duration) -> 
 }
 
 #[cfg(unix)]
+fn repo_init_tmux_socket_name(test_name: &str) -> String {
+    let sanitized: String = test_name
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    format!("ah-repo-init-{sanitized}-{}", std::process::id())
+}
+
+#[cfg(unix)]
+struct RepoInitCleanupGuard {
+    state_dir: PathBuf,
+    tmux_socket: String,
+}
+
+#[cfg(unix)]
+impl RepoInitCleanupGuard {
+    fn new(state_dir: PathBuf, tmux_socket: String) -> Self {
+        Self {
+            state_dir,
+            tmux_socket,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RepoInitCleanupGuard {
+    fn drop(&mut self) {
+        terminate_recorded_background_agent(&self.state_dir);
+        reap_tmux_socket(&self.tmux_socket);
+    }
+}
+
+#[cfg(unix)]
+fn terminate_recorded_background_agent(state_dir: &Path) {
+    let pid_path = state_dir.join("last-agent-pid");
+    let Ok(raw_pid) = std::fs::read_to_string(&pid_path) else {
+        return;
+    };
+    let Ok(pid) = raw_pid.trim().parse::<i32>() else {
+        return;
+    };
+    if pid <= 1 || pid == std::process::id() as i32 {
+        return;
+    }
+
+    if !recorded_pid_belongs_to_state(pid, state_dir) {
+        return;
+    }
+
+    terminate_process_tree(pid);
+}
+
+#[cfg(all(unix, target_os = "linux"))]
+fn recorded_pid_belongs_to_state(pid: i32, state_dir: &Path) -> bool {
+    let environ = PathBuf::from(format!("/proc/{pid}/environ"));
+    let Ok(bytes) = std::fs::read(environ) else {
+        return false;
+    };
+    let needle = state_dir.to_string_lossy();
+    bytes
+        .split(|byte| *byte == 0)
+        .any(|entry| String::from_utf8_lossy(entry).contains(needle.as_ref()))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn recorded_pid_belongs_to_state(_pid: i32, _state_dir: &Path) -> bool {
+    true
+}
+
+#[cfg(unix)]
+fn terminate_process_tree(root_pid: i32) {
+    let mut pids = collect_descendants(root_pid);
+    pids.push(root_pid);
+    pids.sort_unstable();
+    pids.dedup();
+
+    for pid in pids.iter().rev() {
+        signal_process(*pid, "TERM");
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if pids.iter().all(|pid| !process_exists(*pid)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    for pid in pids.iter().rev() {
+        if process_exists(*pid) {
+            signal_process(*pid, "KILL");
+        }
+    }
+}
+
+#[cfg(unix)]
+fn collect_descendants(root_pid: i32) -> Vec<i32> {
+    let Ok(output) = Command::new("ps").args(["-eo", "pid=,ppid="]).output() else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+
+    let mut children_by_parent: HashMap<i32, Vec<i32>> = HashMap::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(pid), Some(ppid)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let (Ok(pid), Ok(ppid)) = (pid.parse::<i32>(), ppid.parse::<i32>()) else {
+            continue;
+        };
+        children_by_parent.entry(ppid).or_default().push(pid);
+    }
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack = children_by_parent.get(&root_pid).cloned().unwrap_or_default();
+    while let Some(pid) = stack.pop() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        out.push(pid);
+        if let Some(children) = children_by_parent.get(&pid) {
+            stack.extend(children.iter().copied());
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn process_exists(pid: i32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn signal_process(pid: i32, signal: &str) {
+    let _ = Command::new("kill")
+        .args([format!("-{signal}"), pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+#[cfg(unix)]
+fn reap_tmux_socket(socket: &str) {
+    if socket.is_empty() {
+        return;
+    }
+    let _ = Command::new("tmux")
+        .args(["-L", socket, "kill-server"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct RepoInitRunDiagnostics {
+    child_pid: Option<i32>,
+    child_alive_after_wait: Option<bool>,
+    child_last_status: Option<String>,
+    cli_log: Option<PathBuf>,
+    env: Vec<(String, String)>,
+}
+
+#[cfg(unix)]
+struct RepoInitLogArtifacts<'a> {
+    prompt_log: &'a Path,
+    tmux_log: &'a Path,
+    tmux_agent_log: &'a Path,
+    mock_log: &'a Path,
+}
+
+#[cfg(unix)]
 fn write_e2e_log(
     log_path: &Path,
     args: &[String],
     terminal: &str,
-    prompt_log: &Path,
-    tmux_log: &Path,
-    tmux_agent_log: &Path,
-    mock_log: &Path,
+    diagnostics: &RepoInitRunDiagnostics,
+    artifacts: &RepoInitLogArtifacts<'_>,
 ) {
-    let mut content = format!("args: {args:?}\n\nterminal:\n{terminal}\n");
-    for path in [prompt_log, tmux_log, tmux_agent_log, mock_log] {
+    let mut content = format!("args: {args:?}\n");
+    content.push_str("\nchild:\n");
+    match diagnostics.child_pid {
+        Some(pid) => content.push_str(&format!("pid: {pid}\n")),
+        None => content.push_str("pid: unavailable\n"),
+    }
+    match diagnostics.child_alive_after_wait {
+        Some(alive) => content.push_str(&format!("alive_after_wait: {alive}\n")),
+        None => content.push_str("alive_after_wait: unavailable\n"),
+    }
+    match &diagnostics.child_last_status {
+        Some(status) => content.push_str(&format!("last_status: {status}\n")),
+        None => content.push_str("last_status: unavailable\n"),
+    }
+    if let Some(path) = &diagnostics.cli_log {
+        match std::fs::metadata(path) {
+            Ok(metadata) => content.push_str(&format!(
+                "cli_log: {} exists=true bytes={}\n",
+                path.display(),
+                metadata.len()
+            )),
+            Err(err) => content.push_str(&format!(
+                "cli_log: {} exists=false error={err}\n",
+                path.display()
+            )),
+        }
+    } else {
+        content.push_str("cli_log: unavailable\n");
+    }
+
+    if !diagnostics.env.is_empty() {
+        content.push_str("\nchild_env:\n");
+        for (key, value) in &diagnostics.env {
+            content.push_str(&format!("{key}={value:?}\n"));
+        }
+    }
+
+    content.push_str(&format!("\nterminal:\n{terminal}\n"));
+    for path in [
+        diagnostics.cli_log.as_deref(),
+        Some(artifacts.prompt_log),
+        Some(artifacts.tmux_log),
+        Some(artifacts.tmux_agent_log),
+        Some(artifacts.mock_log),
+    ]
+    .into_iter()
+    .flatten()
+    {
         content.push_str(&format!("\n===== {} =====\n", path.display()));
         match std::fs::read_to_string(path) {
             Ok(text) => content.push_str(&text),
@@ -564,24 +821,70 @@ async fn repo_init_runs_agent_session_with_mock_provider() -> anyhow::Result<()>
 
         let log_dir = persistent_log_dir(&cell_test_name);
         let command_log = log_dir.join(format!("{cell_test_name}.command.log"));
+        let cli_log = log_dir.join(format!("{cell_test_name}.log"));
         let prompt_log = log_dir.join("mock-agent.prompt.log");
         let mock_log = log_dir.join("mock-agent.log");
         let tmux_log = log_dir.join("fake-tmux.log");
         let tmux_agent_log = log_dir.join("fake-tmux-agent.log");
         let tmux_state = home.path().join("fake-tmux-state");
+        let tmux_socket = repo_init_tmux_socket_name(&cell_test_name);
+        let _cleanup_guard = RepoInitCleanupGuard::new(tmux_state.clone(), tmux_socket.clone());
         let fake_bin = home.path().join("bin");
         write_fake_tmux(&fake_bin);
+        let log_artifacts = RepoInitLogArtifacts {
+            prompt_log: &prompt_log,
+            tmux_log: &tmux_log,
+            tmux_agent_log: &tmux_agent_log,
+            mock_log: &mock_log,
+        };
+        let child_env = vec![
+            (
+                "AH_HOME".to_string(),
+                home.path().to_string_lossy().into_owned(),
+            ),
+            (
+                "AH_DAEMON_DB_PATH".to_string(),
+                home.path().join("daemon.sqlite").to_string_lossy().into_owned(),
+            ),
+            (
+                "AH_LOG_FILE".to_string(),
+                cli_log.to_string_lossy().into_owned(),
+            ),
+            (
+                "AH_TEST_TMUX_LOG".to_string(),
+                tmux_log.to_string_lossy().into_owned(),
+            ),
+            (
+                "AH_TEST_TMUX_AGENT_LOG".to_string(),
+                tmux_agent_log.to_string_lossy().into_owned(),
+            ),
+            (
+                "AH_TEST_TMUX_STATE_DIR".to_string(),
+                tmux_state.to_string_lossy().into_owned(),
+            ),
+            (
+                "MOCK_AGENT_PROMPT_LOG".to_string(),
+                prompt_log.to_string_lossy().into_owned(),
+            ),
+            (
+                "MOCK_AGENT_EXPECT_PROMPT_CONTAINS".to_string(),
+                format!("Rust library for repo init E2E {}", cell.name),
+            ),
+            ("PATH".to_string(), prepend_path(&fake_bin)),
+            ("TMUX_TEST_SOCKET".to_string(), tmux_socket),
+            (
+                "AH_TEST_TMUX_CAPTURE_ONLY".to_string(),
+                (if cell.capture_only { "1" } else { "0" }).to_string(),
+            ),
+        ];
+        let setup_diagnostics = RepoInitRunDiagnostics {
+            cli_log: Some(cli_log.clone()),
+            env: child_env.clone(),
+            ..Default::default()
+        };
 
         if cell.expect_prompt_log && !mock_agent.exists() {
-            write_e2e_log(
-                &command_log,
-                &[],
-                "",
-                &prompt_log,
-                &tmux_log,
-                &tmux_agent_log,
-                &mock_log,
-            );
+            write_e2e_log(&command_log, &[], "", &setup_diagnostics, &log_artifacts);
             panic_with_log(
                 &cell_test_name,
                 &command_log,
@@ -626,33 +929,24 @@ async fn repo_init_runs_agent_session_with_mock_provider() -> anyhow::Result<()>
         args.push(format!("Rust library for repo init E2E {}", cell.name));
 
         let ah_bin = assert_cmd::cargo::cargo_bin!("ah");
-        let mut program = tui_testing::TestedTerminalProgram::new(ah_bin.to_string_lossy())
+        let program = tui_testing::TestedTerminalProgram::new(ah_bin.to_string_lossy())
             .args(args.clone())
             .width(120)
             .height(40)
-            .env("AH_HOME", home.path().to_string_lossy())
-            .env(
-                "AH_LOG_FILE",
-                log_dir.join(format!("{cell_test_name}.log")).to_string_lossy(),
-            )
-            .env("AH_TEST_TMUX_LOG", tmux_log.to_string_lossy())
-            .env("AH_TEST_TMUX_AGENT_LOG", tmux_agent_log.to_string_lossy())
-            .env("AH_TEST_TMUX_STATE_DIR", tmux_state.to_string_lossy())
-            .env("MOCK_AGENT_PROMPT_LOG", prompt_log.to_string_lossy())
-            .env(
-                "MOCK_AGENT_EXPECT_PROMPT_CONTAINS",
-                format!("Rust library for repo init E2E {}", cell.name),
-            )
-            .env("PATH", prepend_path(&fake_bin));
-        if cell.capture_only {
-            program = program.env("AH_TEST_TMUX_CAPTURE_ONLY", "1");
-        } else {
-            program = program.env("AH_TEST_TMUX_CAPTURE_ONLY", "0");
-        }
+            .envs(child_env.clone());
 
         let mut runner = program.spawn().await?;
-        let terminal = wait_for_runner_exit(&mut runner, Duration::from_secs(90)).await?;
-        if !runner.child_is_alive() && cell.expect_prompt_log {
+        let child_pid = runner.child_pid();
+        let terminal = wait_for_runner_exit(&mut runner, REPO_INIT_AGENT_LAUNCH_TIMEOUT).await?;
+        let child_alive_after_wait = runner.child_is_alive();
+        let run_diagnostics = RepoInitRunDiagnostics {
+            child_pid: Some(child_pid),
+            child_alive_after_wait: Some(child_alive_after_wait),
+            child_last_status: runner.child_last_status().map(ToOwned::to_owned),
+            cli_log: Some(cli_log.clone()),
+            env: child_env.clone(),
+        };
+        if !child_alive_after_wait && cell.expect_prompt_log {
             let _ = wait_for_file(&prompt_log, Duration::from_secs(30)).await;
             if let Err(err) =
                 wait_for_background_agent_exit(&tmux_state, Duration::from_secs(30)).await
@@ -661,10 +955,8 @@ async fn repo_init_runs_agent_session_with_mock_provider() -> anyhow::Result<()>
                     &command_log,
                     &args,
                     &terminal,
-                    &prompt_log,
-                    &tmux_log,
-                    &tmux_agent_log,
-                    &mock_log,
+                    &run_diagnostics,
+                    &log_artifacts,
                 );
                 panic_with_log(
                     &cell_test_name,
@@ -677,13 +969,11 @@ async fn repo_init_runs_agent_session_with_mock_provider() -> anyhow::Result<()>
             &command_log,
             &args,
             &terminal,
-            &prompt_log,
-            &tmux_log,
-            &tmux_agent_log,
-            &mock_log,
+            &run_diagnostics,
+            &log_artifacts,
         );
 
-        if runner.child_is_alive() {
+        if child_alive_after_wait {
             panic_with_log(
                 &cell_test_name,
                 &command_log,
@@ -769,4 +1059,51 @@ async fn repo_init_runs_agent_session_with_mock_provider() -> anyhow::Result<()>
     }
 
     Ok(())
+}
+
+#[test]
+fn repo_init_tmux_socket_name_is_test_scoped() {
+    let socket = repo_init_tmux_socket_name("repo init/cell.name");
+    assert!(
+        socket.starts_with("ah-repo-init-repo-init-cell-name-"),
+        "socket must be a sanitized repo-init test socket, got {socket:?}"
+    );
+    assert!(
+        socket.ends_with(&std::process::id().to_string()),
+        "socket must include the test process id, got {socket:?}"
+    );
+}
+
+#[test]
+fn repo_init_cleanup_reaps_recorded_background_agent() {
+    let state = TempDir::new().expect("temp fake tmux state");
+    let mut child = Command::new("sh")
+        .args(["-c", "sleep 60 & wait"])
+        .env("AH_TEST_TMUX_STATE_DIR", state.path())
+        .spawn()
+        .expect("spawn background agent fixture");
+    let pid = child.id() as i32;
+    std::fs::write(state.path().join("last-agent-pid"), pid.to_string())
+        .expect("write recorded pid");
+
+    terminate_recorded_background_agent(state.path());
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut exited = false;
+    while Instant::now() < deadline {
+        if child.try_wait().expect("poll background fixture").is_some() {
+            exited = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if !exited {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+
+    assert!(
+        exited,
+        "cleanup must terminate recorded fake-tmux background process {pid}"
+    );
 }

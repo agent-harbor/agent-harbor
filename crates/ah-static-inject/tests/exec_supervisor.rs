@@ -1,0 +1,591 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! SBI-M4a proof: the external ptrace execve-supervisor catches a static
+//! (LD_PRELOAD-immune) target's `execve` at syscall-entry and, per a pluggable
+//! mock policy, either lets it proceed unchanged (`Local`) or substitutes a
+//! different program image with the original argv forwarded (`Route`).
+//!
+//! Fixtures are freestanding, statically-linked, `-nostdlib -no-pie` binaries
+//! with NO PT_INTERP — the exact class LD_PRELOAD cannot touch — so the only way
+//! to catch their exec is a syscall-level trap. Built once into a tempdir with
+//! the host `cc`; skipped (not failed) if no usable compiler is present.
+//!
+//! Like SBI-M2/M3, `ah` is the *parent* of the tracee (fork + `PTRACE_TRACEME`),
+//! which is permitted even under `yama/ptrace_scope=1`. We skip (not fail) when
+//! `ptrace_scope >= 2` or the supervisor reports a loud permission denial.
+//!
+//! The scenarios:
+//!   * `route_substitutes_exec` — policy returns `Route{substitute,…}`; the
+//!     substitute runs with the original argv forwarded, ORIGINAL never runs,
+//!     exit 0.
+//!   * `local_lets_original_run` — policy returns `Local`; the ORIGINAL exec
+//!     proceeds unchanged and its exit code propagates.
+//!   * `multi_exec_is_recaught` — the routed substitute execs *again*; the
+//!     tracer stays attached and the second exec is caught (proving robustness
+//!     across execs).
+//!   * `forked_child_exec_is_supervised` — the target forks a child which
+//!     execs; the supervisor multiplexes both tasks, catches the child's exec,
+//!     and neither deadlocks nor leaks.
+//!   * `permission_denied_surfaces_loud_error` — the loud classification
+//!     contract used for the ACP fallback.
+
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+// reason: host-gated integration test; eprintln! emits skip reasons and captured
+// child output so the SBI-M4a supervise proof is visible under --nocapture.
+#![allow(clippy::disallowed_methods)]
+
+use std::ffi::CString;
+use std::fs;
+use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+use ah_static_inject::{ExecDecision, ExecEvent, ExecSupervisor, StaticInjectError};
+
+// ---------------------------------------------------------------------------
+// Fixtures (freestanding, static, no PT_INTERP). Kept in-test so the proof is
+// self-contained and does not depend on the throwaway spike tree.
+// ---------------------------------------------------------------------------
+
+/// Common freestanding preamble: raw syscall stubs + a naked `_start` that
+/// hands the entry stack pointer to `start_main` without clobbering %rsp.
+const PREAMBLE: &str = r#"
+static long sys_write(long fd, const char *buf, long n){
+  long r;
+  __asm__ volatile("syscall":"=a"(r):"a"(1),"D"(fd),"S"(buf),"d"(n):"rcx","r11","memory");
+  return r;
+}
+static long sys_execve(const char *p, char *const av[], char *const ev[]){
+  long r;
+  __asm__ volatile("syscall":"=a"(r):"a"(59),"D"(p),"S"(av),"d"(ev):"rcx","r11","memory");
+  return r;
+}
+static long sys_fork(void){
+  /* clone(SIGCHLD, 0, 0, 0, 0) == a plain fork. */
+  long r;
+  __asm__ volatile("syscall":"=a"(r):"a"(56),"D"(17),"S"(0),"d"(0):"rcx","r11","memory");
+  return r;
+}
+static long sys_wait4(long pid,int*st,long opt){
+  long r; register long r10 __asm__("r10")=0;
+  __asm__ volatile("syscall":"=a"(r):"a"(61),"D"(pid),"S"(st),"d"(opt),"r"(r10):"rcx","r11","memory");
+  return r;
+}
+static void sys_exit(int code){
+  __asm__ volatile("syscall"::"a"(60),"D"((long)code));
+  __builtin_unreachable();
+}
+static unsigned long slen(const char*s){unsigned long n=0;while(s[n])n++;return n;}
+__attribute__((used,noreturn)) static void start_main(unsigned long*sp);
+__asm__(".globl _start\n.type _start,@function\n_start:\n"
+        "  xor %rbp,%rbp\n  mov %rsp,%rdi\n  and $-16,%rsp\n  call start_main\n");
+"#;
+
+/// `fake_agent`: stands in for grok. Raw-execs a shell tool (argv[1] is the
+/// shell path) with the ORIGINAL command argv.
+const FAKE_AGENT: &str = r#"
+static void start_main(unsigned long*sp){
+  long argc=(long)sp[0]; char**argv=(char**)&sp[1];
+  char**envp=(char**)&sp[1+argc+1];
+  const char b[]="[fake_agent] about to execve the shell tool\n";
+  sys_write(2,b,sizeof(b)-1);
+  if(argc<2){ const char e[]="[fake_agent] need shell path\n"; sys_write(2,e,sizeof(e)-1); sys_exit(2);}
+  const char*shell=argv[1];
+  static char a0[]="FAKESHELL"; static char a1[]="-c";
+  static char a2[]="printf ORIGINAL > /tmp/sbi_orig_marker; echo ORIGINAL-COMMAND-RAN";
+  char*shell_argv[]={a0,a1,a2,0};
+  long r=sys_execve(shell,shell_argv,envp);
+  const char em[]="[fake_agent] execve returned (failed, not substituted)\n";
+  sys_write(2,em,sizeof(em)-1); (void)r; sys_exit(3);
+}
+"#;
+
+/// `fake_shell`: the ORIGINAL program. Prints a distinctive marker + argv, then
+/// exits with a fixed nonzero code (7) so the Local test can prove the ORIGINAL
+/// exit code propagates through the supervisor.
+const FAKE_SHELL: &str = r#"
+static void start_main(unsigned long*sp){
+  long argc=(long)sp[0]; char**argv=(char**)&sp[1];
+  const char m[]="[fake_shell] ORIGINAL shell tool ran; argv:";
+  sys_write(1,m,sizeof(m)-1);
+  for(long i=0;i<argc;i++){sys_write(1," [",2);sys_write(1,argv[i],(long)slen(argv[i]));sys_write(1,"]",1);}
+  sys_write(1,"\n",1); sys_exit(7);
+}
+"#;
+
+/// `substitute`: stands in for `ah agent record --passthrough`. Prints a
+/// distinctive marker + the forwarded argv, then exits 0.
+const SUBSTITUTE: &str = r#"
+static void start_main(unsigned long*sp){
+  long argc=(long)sp[0]; char**argv=(char**)&sp[1];
+  const char m[]="[substitute] SUBSTITUTE ran; forwarded argv:";
+  sys_write(1,m,sizeof(m)-1);
+  for(long i=0;i<argc;i++){sys_write(1," [",2);sys_write(1,argv[i],(long)slen(argv[i]));sys_write(1,"]",1);}
+  sys_write(1,"\n",1); sys_exit(0);
+}
+"#;
+
+/// `substitute_reexec`: like `substitute` but execs argv[1] again (a SECOND
+/// exec) to prove the tracer stays attached across the rewritten exec. If
+/// argv[1] is missing it exits 0.
+const SUBSTITUTE_REEXEC: &str = r#"
+static void start_main(unsigned long*sp){
+  long argc=(long)sp[0]; char**argv=(char**)&sp[1];
+  char**envp=(char**)&sp[1+argc+1];
+  const char m[]="[substitute_reexec] ran; will re-exec argv[1]; argv:";
+  sys_write(1,m,sizeof(m)-1);
+  for(long i=0;i<argc;i++){sys_write(1," [",2);sys_write(1,argv[i],(long)slen(argv[i]));sys_write(1,"]",1);}
+  sys_write(1,"\n",1);
+  if(argc<2) sys_exit(0);
+  static char n0[]="SECOND"; char*av[]={n0,0};
+  sys_execve(argv[1],av,envp);
+  const char e[]="[substitute_reexec] second execve failed\n"; sys_write(2,e,sizeof(e)-1);
+  sys_exit(9);
+}
+"#;
+
+/// `forker`: forks a child; the child execs argv[1] (a shell tool), the parent
+/// waits for it and exits with the child's exit code. Exercises the multi-task
+/// clone/fork path.
+const FORKER: &str = r#"
+static void start_main(unsigned long*sp){
+  long argc=(long)sp[0]; char**argv=(char**)&sp[1];
+  char**envp=(char**)&sp[1+argc+1];
+  const char b[]="[forker] forking a child that will exec\n";
+  sys_write(2,b,sizeof(b)-1);
+  if(argc<2){ const char e[]="[forker] need tool path\n"; sys_write(2,e,sizeof(e)-1); sys_exit(2);}
+  long pid=sys_fork();
+  if(pid==0){
+    static char c0[]="CHILD"; char*av[]={c0,0};
+    sys_execve(argv[1],av,envp);
+    const char e[]="[forker-child] execve failed\n"; sys_write(2,e,sizeof(e)-1); sys_exit(4);
+  }
+  int st=0; sys_wait4(pid,&st,0);
+  const char d[]="[forker] child reaped\n"; sys_write(2,d,sizeof(d)-1);
+  /* propagate the child's exit code (low 8 bits of the wait status >> 8). */
+  int code=(st>>8)&0xff;
+  sys_exit(code);
+}
+"#;
+
+fn ptrace_scope() -> i32 {
+    fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .unwrap_or(0)
+}
+
+/// Build one freestanding static fixture from `PREAMBLE + body`. Returns its
+/// path, or `None` (with a printed skip reason) if `cc` is unavailable.
+fn build_fixture(dir: &Path, name: &str, body: &str) -> Option<PathBuf> {
+    let src = dir.join(format!("{name}.c"));
+    let bin = dir.join(name);
+    let mut full = String::from("/* SPDX-License-Identifier: AGPL-3.0-only */\n");
+    full.push_str(PREAMBLE);
+    full.push_str(body);
+    fs::write(&src, full).expect("write fixture source");
+
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    let out = Command::new(&cc)
+        .args([
+            "-static",
+            "-nostdlib",
+            "-no-pie",
+            "-fno-stack-protector",
+            "-O0",
+            "-o",
+        ])
+        .arg(&bin)
+        .arg(&src)
+        .output();
+    match out {
+        Ok(o) if o.status.success() => Some(bin),
+        Ok(o) => {
+            eprintln!(
+                "SKIP: could not build fixture {name} with {cc}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            None
+        }
+        Err(e) => {
+            eprintln!("SKIP: C compiler {cc} not runnable: {e}");
+            None
+        }
+    }
+}
+
+fn assert_no_pt_interp(bin: &Path) {
+    if let Ok(out) = Command::new("readelf").arg("-l").arg(bin).output() {
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !text.contains("INTERP") && !text.to_lowercase().contains("interpreter"),
+            "fixture unexpectedly has a PT_INTERP (dynamic):\n{text}"
+        );
+    }
+}
+
+/// pipe() helper returning owned fds.
+fn make_pipe() -> (OwnedFd, OwnedFd) {
+    let mut fds = [0i32; 2];
+    let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    assert_eq!(rc, 0, "pipe() failed");
+    unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+}
+
+/// Spawn `target argv…` under the supervisor with fd 1 (stdout) redirected into
+/// a pipe, drive it with `policy`, and return `(exit_code, routes, captured
+/// stdout, recorded events)`. Returns `None` if ptrace is denied (skip signal).
+fn supervise_capture(
+    target: &Path,
+    argv: &[&str],
+    mut policy: impl FnMut(&ExecEvent, &Arc<Mutex<Vec<ExecEvent>>>) -> ExecDecision,
+) -> Option<(i32, u32, String, Vec<ExecEvent>)> {
+    let (read_fd, write_fd) = make_pipe();
+
+    let cargv: Vec<CString> = argv.iter().map(|s| CString::new(*s).unwrap()).collect();
+    let envp: Vec<CString> = Vec::new();
+
+    // Redirect the child's fd 1 (stdout) into the pipe so we capture the
+    // ORIGINAL/SUBSTITUTE markers. spawn_suspended only dups over fd 2, so we
+    // instead spawn with a small wrapper: reuse the M2 spawn with stderr_fd =
+    // None and dup fd 1 in-process is impossible post-fork; so we capture fd 2
+    // markers by having fixtures write markers to fd 1. To capture fd 1 we set
+    // the pipe write end as the child's fd 1 via a pre-exec: not exposed by the
+    // M2 API. Simpler: point the fixtures' markers at fd 2 as well? They use
+    // fd 1. Instead we dup the write end onto our own fd 1 is wrong.
+    //
+    // Pragmatic approach: temporarily connect the pipe write end to the child by
+    // having spawn_suspended redirect fd 2, and capture only markers written to
+    // fd 2. But ORIGINAL/SUBSTITUTE write to fd 1. So: run the target with fd 1
+    // → pipe by dup2 in THIS process before spawn (the child inherits fd table
+    // across fork+execve), saving/restoring our own fd 1.
+    let saved_stdout = unsafe { libc::dup(1) };
+    assert!(saved_stdout >= 0, "dup(1) failed");
+    let rc = unsafe { libc::dup2(write_fd.as_raw_fd(), 1) };
+    assert!(rc >= 0, "dup2 onto fd 1 failed");
+
+    let events: Arc<Mutex<Vec<ExecEvent>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let result = (|| -> Result<(i32, u32), StaticInjectError> {
+        let mut sup = ExecSupervisor::spawn(target, &cargv, &envp)?;
+        let ev = events.clone();
+        let out = sup.run(&mut |e: &ExecEvent| {
+            ev.lock().unwrap().push(e.clone());
+            policy(e, &ev)
+        })?;
+        Ok((out.exit_code, out.routes_applied))
+    })();
+
+    // Restore our own stdout and close the child's write end so the read side
+    // sees EOF.
+    unsafe {
+        libc::dup2(saved_stdout, 1);
+        libc::close(saved_stdout);
+    }
+    drop(write_fd);
+
+    let mut captured = String::new();
+    {
+        let mut f = fs::File::from(read_fd);
+        let _ = f.read_to_string(&mut captured);
+    }
+
+    match result {
+        Ok((code, routes)) => {
+            let recorded = std::mem::take(&mut *events.lock().unwrap());
+            eprintln!("captured child stdout:\n{captured}");
+            Some((code, routes, captured, recorded))
+        }
+        Err(e) if e.is_permission_denied() => {
+            eprintln!("SKIP: ptrace supervise denied on this host: {e}");
+            None
+        }
+        Err(e) => panic!("supervise failed: {e}"),
+    }
+}
+
+fn skip_if_no_ptrace() -> bool {
+    if ptrace_scope() >= 2 {
+        eprintln!(
+            "SKIP: kernel.yama.ptrace_scope = {} (admin-only); the supervise proof \
+             requires <= 1 (host-gated path).",
+            ptrace_scope()
+        );
+        return true;
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Route: the substitute runs with the original argv forwarded; ORIGINAL never
+// runs; exit 0.
+// ---------------------------------------------------------------------------
+#[test]
+fn route_substitutes_exec() {
+    if skip_if_no_ptrace() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (agent, shell, subst) = match (
+        build_fixture(dir.path(), "fake_agent", FAKE_AGENT),
+        build_fixture(dir.path(), "fake_shell", FAKE_SHELL),
+        build_fixture(dir.path(), "substitute", SUBSTITUTE),
+    ) {
+        (Some(a), Some(s), Some(sub)) => (a, s, sub),
+        _ => return,
+    };
+    assert_no_pt_interp(&agent);
+
+    let _ = fs::remove_file("/tmp/sbi_orig_marker");
+    let subst_path = fs::canonicalize(&subst).unwrap();
+
+    let subst_for_policy = subst_path.clone();
+    let out = supervise_capture(
+        &agent,
+        &[agent.to_str().unwrap(), shell.to_str().unwrap()],
+        move |e, _| {
+            // Route any exec whose original argv looks like the shell tool.
+            ExecDecision::Route {
+                program: subst_for_policy.clone(),
+                // Forward the ORIGINAL argv (what grok wanted to run) so the
+                // substitute (== ah agent record --passthrough) sees it.
+                argv: e.argv.clone(),
+            }
+        },
+    );
+    let (code, routes, captured, events) = match out {
+        Some(v) => v,
+        None => return, // skipped (permission)
+    };
+
+    assert!(routes >= 1, "expected at least one Route to be applied");
+    assert!(
+        !events.is_empty(),
+        "policy never saw an exec event (supervisor missed the execve)"
+    );
+    assert!(
+        captured.contains("[substitute] SUBSTITUTE ran"),
+        "substitute did not run; captured: {captured:?}"
+    );
+    assert!(
+        !captured.contains("[fake_shell] ORIGINAL"),
+        "ORIGINAL shell tool ran despite Route; captured: {captured:?}"
+    );
+    // The forwarded argv (original shell argv) must be visible to the substitute.
+    assert!(
+        captured.contains("[FAKESHELL]") && captured.contains("[-c]"),
+        "original argv not forwarded to substitute; captured: {captured:?}"
+    );
+    assert_eq!(code, 0, "substitute did not exit 0 (got {code})");
+    assert!(
+        !Path::new("/tmp/sbi_orig_marker").exists(),
+        "ORIGINAL command side effect ran despite Route"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Local: the original exec proceeds unchanged; ORIGINAL runs; exit code (7)
+// propagated.
+// ---------------------------------------------------------------------------
+#[test]
+fn local_lets_original_run() {
+    if skip_if_no_ptrace() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (agent, shell) = match (
+        build_fixture(dir.path(), "fake_agent", FAKE_AGENT),
+        build_fixture(dir.path(), "fake_shell", FAKE_SHELL),
+    ) {
+        (Some(a), Some(s)) => (a, s),
+        _ => return,
+    };
+
+    let out = supervise_capture(
+        &agent,
+        &[agent.to_str().unwrap(), shell.to_str().unwrap()],
+        |_e, _| ExecDecision::Local,
+    );
+    let (code, routes, captured, events) = match out {
+        Some(v) => v,
+        None => return,
+    };
+
+    assert_eq!(routes, 0, "no Route should have been applied");
+    assert!(!events.is_empty(), "policy never saw the exec");
+    assert!(
+        captured.contains("[fake_shell] ORIGINAL shell tool ran"),
+        "ORIGINAL did not run under Local; captured: {captured:?}"
+    );
+    assert!(
+        !captured.contains("[substitute]"),
+        "substitute ran despite Local; captured: {captured:?}"
+    );
+    assert_eq!(
+        code, 7,
+        "ORIGINAL exit code (7) not propagated (got {code})"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Multi-exec robustness: the routed substitute execs AGAIN; the tracer stays
+// attached and the second exec is caught too.
+// ---------------------------------------------------------------------------
+#[test]
+fn multi_exec_is_recaught() {
+    if skip_if_no_ptrace() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (agent, shell, subst_reexec, second) = match (
+        build_fixture(dir.path(), "fake_agent", FAKE_AGENT),
+        build_fixture(dir.path(), "fake_shell", FAKE_SHELL),
+        build_fixture(dir.path(), "substitute_reexec", SUBSTITUTE_REEXEC),
+        build_fixture(dir.path(), "substitute", SUBSTITUTE),
+    ) {
+        (Some(a), Some(s), Some(r), Some(sec)) => (a, s, r, sec),
+        _ => return,
+    };
+    let reexec_path = fs::canonicalize(&subst_reexec).unwrap();
+    let second_path = fs::canonicalize(&second).unwrap();
+
+    // First exec (fake_agent → shell) routes to substitute_reexec with the
+    // path of `second` as argv[1]; substitute_reexec then execs `second`. The
+    // supervisor must catch BOTH execs.
+    let reexec_for_policy = reexec_path.clone();
+    let second_for_policy = second_path.clone();
+    let out = supervise_capture(
+        &agent,
+        &[agent.to_str().unwrap(), shell.to_str().unwrap()],
+        move |e, _| {
+            // If this is the agent's exec of the shell, route to the re-execing
+            // substitute (handing it `second` to exec). Otherwise leave it.
+            if e.argv.first().map(|s| s.as_str()) == Some("FAKESHELL") {
+                ExecDecision::Route {
+                    program: reexec_for_policy.clone(),
+                    argv: vec![
+                        reexec_for_policy.to_string_lossy().into_owned(),
+                        second_for_policy.to_string_lossy().into_owned(),
+                    ],
+                }
+            } else {
+                // The substitute_reexec's own second exec of `second`: let it
+                // proceed (Local) — but seeing it at all proves re-catch.
+                ExecDecision::Local
+            }
+        },
+    );
+    let (code, routes, captured, events) = match out {
+        Some(v) => v,
+        None => return,
+    };
+
+    assert!(
+        events.len() >= 2,
+        "expected the supervisor to catch >=2 execs (agent's + substitute's re-exec); saw {}: {:?}",
+        events.len(),
+        events.iter().map(|e| &e.argv).collect::<Vec<_>>()
+    );
+    assert_eq!(routes, 1, "exactly one Route (the first exec)");
+    assert!(
+        captured.contains("[substitute_reexec] ran"),
+        "the re-execing substitute did not run; captured: {captured:?}"
+    );
+    assert!(
+        captured.contains("[substitute] SUBSTITUTE ran"),
+        "the second exec's image did not run; captured: {captured:?}"
+    );
+    // The second exec was caught as an event with argv0 "SECOND".
+    assert!(
+        events.iter().any(|e| e.argv.first().map(|s| s.as_str()) == Some("SECOND")),
+        "the substitute's SECOND exec was not re-caught; events: {:?}",
+        events.iter().map(|e| &e.argv).collect::<Vec<_>>()
+    );
+    assert_eq!(code, 0, "final image did not exit 0 (got {code})");
+}
+
+// ---------------------------------------------------------------------------
+// clone/fork child: the target forks a child which execs; the supervisor must
+// multiplex both tasks, catch the child's exec, and not deadlock/leak.
+// ---------------------------------------------------------------------------
+#[test]
+fn forked_child_exec_is_supervised() {
+    if skip_if_no_ptrace() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (forker, shell, subst) = match (
+        build_fixture(dir.path(), "forker", FORKER),
+        build_fixture(dir.path(), "fake_shell", FAKE_SHELL),
+        build_fixture(dir.path(), "substitute", SUBSTITUTE),
+    ) {
+        (Some(f), Some(s), Some(sub)) => (f, s, sub),
+        _ => return,
+    };
+    let subst_path = fs::canonicalize(&subst).unwrap();
+
+    let subst_for_policy = subst_path.clone();
+    let out = supervise_capture(
+        &forker,
+        &[forker.to_str().unwrap(), shell.to_str().unwrap()],
+        move |e, _| {
+            // Route the forked child's exec of the shell to the substitute.
+            ExecDecision::Route {
+                program: subst_for_policy.clone(),
+                argv: e.argv.clone(),
+            }
+        },
+    );
+    let (code, routes, captured, events) = match out {
+        Some(v) => v,
+        None => return,
+    };
+
+    // The forked child performed the exec (argv0 "CHILD"); the supervisor must
+    // have caught it and routed it.
+    assert!(
+        events.iter().any(|e| e.argv.first().map(|s| s.as_str()) == Some("CHILD")),
+        "the forked child's exec was not caught (supervisor missed the clone/fork \
+         task); events: {:?}",
+        events.iter().map(|e| &e.argv).collect::<Vec<_>>()
+    );
+    assert!(routes >= 1, "the child's exec should have been routed");
+    assert!(
+        captured.contains("[substitute] SUBSTITUTE ran"),
+        "substitute (in the forked child) did not run; captured: {captured:?}"
+    );
+    assert!(
+        !captured.contains("[fake_shell] ORIGINAL"),
+        "ORIGINAL ran in the forked child despite Route; captured: {captured:?}"
+    );
+    // The forker propagates the child's exit code; the substitute exits 0.
+    assert_eq!(
+        code, 0,
+        "forker did not exit with the child's code 0 (got {code})"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Permission-denied: the loud classification contract used for the ACP
+// fallback (reuses the M2 negative-test pattern).
+// ---------------------------------------------------------------------------
+#[test]
+fn permission_denied_surfaces_loud_error() {
+    let err = StaticInjectError::PermissionDenied {
+        context: "ptrace PTRACE_SETOPTIONS".into(),
+        errno: 1,
+        detail: "Operation not permitted".into(),
+    };
+    assert!(err.is_permission_denied());
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("DENIED") && msg.contains("fall back to ACP"),
+        "loud permission error must instruct ACP fallback; got: {msg}"
+    );
+
+    let other = StaticInjectError::ExecStopMissing("child exited".into());
+    assert!(!other.is_permission_denied());
+}

@@ -20,6 +20,8 @@ export interface CuratedBacklogPromptArgs {
   userPrompt: string;
   /** Workspace-relative path to the backlog file (e.g. ".ah/backlog.md"). */
   backlogRelPath: string;
+  /** Additional workspace-relative context files the agent must read first. */
+  requiredContextRelPaths?: string[];
   /** Iteration id the agent should append on completion (e.g. "1.7"). */
   nextIterationId: string;
   /** The picked open-item to work on this iteration. */
@@ -36,10 +38,25 @@ export interface CuratedBacklogPromptArgs {
  *   [DYNAMIC] picked item id + iteration id  — varies per iteration only
  */
 export function renderCuratedBacklogPrompt(args: CuratedBacklogPromptArgs): string {
-  const { userPrompt, backlogRelPath, nextIterationId, pickedItem, recentIterationNumbers } = args;
+  const {
+    userPrompt,
+    backlogRelPath,
+    requiredContextRelPaths = [],
+    nextIterationId,
+    pickedItem,
+    recentIterationNumbers,
+  } = args;
 
   const recentList =
     recentIterationNumbers.length > 0 ? recentIterationNumbers.join(', ') : '(none yet)';
+  const requiredContextBlock =
+    requiredContextRelPaths.length > 0
+      ? `Open these context file(s) before selecting or changing work:\n\n${requiredContextRelPaths
+          .map(relPath => `- \`${relPath}\``)
+          .join(
+            '\n',
+          )}\n\nContext files are authoritative for campaign-wide ground rules, prerequisite\nstate, and explicit instructions that must happen before backlog item work.\nIf a required context file says a prerequisite is still pending, do that prerequisite instead of the picked backlog item.\nUpdate the backlog with the result, and do not use newer backlog iteration notes to override the context file's prerequisite instruction.\n\n`
+      : '';
 
   const workedExampleHint = pickedItem.workedExampleSha
     ? `\n## Worked example\n\nThis item references commit \`${pickedItem.workedExampleSha}\`. ` +
@@ -53,6 +70,7 @@ You are a fresh agent session. Treat this prompt as your only context.
 
 ## Required reading FIRST
 
+${requiredContextBlock}
 Open \`${backlogRelPath}\` and read these sections (use Read with offset/limit
 or grep for section markers; the file may be large):
 
@@ -61,8 +79,8 @@ or grep for section markers; the file may be large):
 - The most recent iteration entries: ${recentList}
 - **Section 6 — Picker Heuristics** (only if you discover new work and need to slot it)
 
-The backlog file is the persistent campaign state. Trust it; it is more
-authoritative than this prompt for everything except your specific task this iteration.
+The backlog file is the persistent campaign state. Trust it for item ordering and
+iteration history after any required context-file prerequisites are satisfied.
 
 ## Your task this iteration
 

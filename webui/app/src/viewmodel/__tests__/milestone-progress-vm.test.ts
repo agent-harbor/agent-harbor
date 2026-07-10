@@ -297,6 +297,42 @@ describe('Milestone Progress ViewModel Tests', () => {
         const file = createFileWithMilestones([{ id: 'M0', title: 'A', status: 'planned' }]);
         expect(new MilestoneProgressVM(createResponse({ files: [file] })).hasData).toBe(true);
       });
+
+      it('ignores empty milestone files and prioritizes active progress', () => {
+        const emptyFile = {
+          ...createFileWithMilestones([], { title: 'Platform Analytics Milestones' }),
+          path: 'platform/specs/Platform-Analytics.milestones.org',
+        };
+        const completedFile = {
+          ...createFileWithMilestones(
+            [
+              { id: 'M0', title: 'Done', status: 'completed' },
+              { id: 'M1', title: 'Also Done', status: 'completed' },
+            ],
+            { title: 'Completed Dependency Milestones' },
+          ),
+          path: 'platform/specs/Platform-Commercial.milestones.org',
+        };
+        const activeFile = {
+          ...createFileWithMilestones(
+            [
+              { id: 'M0', title: 'Done', status: 'completed' },
+              { id: 'M1', title: 'Campaign Work', status: 'in_progress' },
+            ],
+            { title: 'Issue Fixing Campaign Milestones', currentMilestone: 'M1' },
+          ),
+          path: 'specs/Public/Issue-Fixing.milestones.org',
+        };
+
+        const vm = new MilestoneProgressVM(
+          createResponse({ files: [emptyFile, completedFile, activeFile] }),
+        );
+
+        expect(vm.hasData).toBe(true);
+        expect(vm.files.map(file => file.title)).toEqual(['Issue Fixing Campaign Milestones']);
+        expect(vm.progressText).toBe('1/2 milestones');
+        expect(vm.currentMilestoneLabel).toBe('M1: Campaign Work (0/0 deliverables)');
+      });
     });
 
     describe('mixed statuses', () => {

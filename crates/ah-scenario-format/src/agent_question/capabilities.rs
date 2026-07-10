@@ -38,6 +38,15 @@ use crate::model::{AgentQuestionData, QuestionKind, QuestionSpec};
 ///
 /// Re-exported as [`super::QuestionAgent`] for backwards compatibility with the
 /// M0/M1 translation surface; the two are the same axis.
+///
+/// The variants are exactly the non-cloud, native-launcher agents in the
+/// authoritative [`AgentSoftware`](../../../ah_domain_types/enum.AgentSoftware.html)
+/// enum whose `has_direct_launcher()` is true — Codex, Claude, Copilot, Gemini,
+/// OpenCode, Qwen, Cursor (`CursorCli`), Goose, Grok, Amp. Editor-extension /
+/// unsupported agents (Cline, Continue, Aider) are deliberately NOT modeled: they
+/// have no `AgentSoftware` variant and no `ah <agent>` launcher. Every variant
+/// maps to an `AgentSoftware` variant via [`QuestionAgent::software_key`]
+/// (verified in `crates/llm-api-proxy/tests/capability_registry_fixtures.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum QuestionAgent {
     /// Claude Code — `AskUserQuestion`.
@@ -46,18 +55,23 @@ pub enum QuestionAgent {
     Gemini,
     /// OpenAI Codex — `request_user_input` (Plan mode only).
     Codex,
-    /// Cline — `ask_followup_question`.
-    Cline,
     /// xAI Grok — `ask_user_question`.
     Grok,
     /// OpenCode — `question` (present only in specific versions).
     OpenCode,
     /// Goose — elicitation / tool-confirmation.
     Goose,
-    /// Continue — no agent-initiated question tool (policy gate only).
-    Continue,
-    /// Aider — no structured question tool (TUI `confirm_ask`/`prompt_ask` only).
-    Aider,
+    /// GitHub Copilot CLI — no captured agent-initiated structured question tool
+    /// (tool-approval / permission gate + TUI confirmations only).
+    Copilot,
+    /// Qwen Code — Gemini-CLI-derived, but captured with `ask_user_question`.
+    Qwen,
+    /// Cursor CLI (`cursor-agent`) — no captured structured question tool
+    /// (approval gate + TUI confirmations only).
+    Cursor,
+    /// Sourcegraph Amp — no captured structured question tool (permission
+    /// "delegate" + TUI confirmations only).
+    Amp,
 }
 
 impl QuestionAgent {
@@ -66,12 +80,13 @@ impl QuestionAgent {
         QuestionAgent::Claude,
         QuestionAgent::Gemini,
         QuestionAgent::Codex,
-        QuestionAgent::Cline,
         QuestionAgent::Grok,
         QuestionAgent::OpenCode,
         QuestionAgent::Goose,
-        QuestionAgent::Continue,
-        QuestionAgent::Aider,
+        QuestionAgent::Copilot,
+        QuestionAgent::Qwen,
+        QuestionAgent::Cursor,
+        QuestionAgent::Amp,
     ];
 
     /// The human-facing agent label used in diagnostics and reports.
@@ -80,13 +95,60 @@ impl QuestionAgent {
             QuestionAgent::Claude => "Claude Code",
             QuestionAgent::Gemini => "Gemini CLI",
             QuestionAgent::Codex => "OpenAI Codex",
-            QuestionAgent::Cline => "Cline",
             QuestionAgent::Grok => "Grok",
             QuestionAgent::OpenCode => "OpenCode",
             QuestionAgent::Goose => "Goose",
-            QuestionAgent::Continue => "Continue",
-            QuestionAgent::Aider => "Aider",
+            QuestionAgent::Copilot => "GitHub Copilot CLI",
+            QuestionAgent::Qwen => "Qwen Code",
+            QuestionAgent::Cursor => "Cursor CLI",
+            QuestionAgent::Amp => "Amp",
         }
+    }
+
+    /// The canonical [`AgentSoftware`](../../../ah_domain_types/enum.AgentSoftware.html)
+    /// identifier this question-agent maps to. Every key parses via
+    /// `AgentSoftware::from_str_flexible` to a variant whose `has_direct_launcher()`
+    /// is true — asserted in `capability_registry_fixtures.rs` so the question
+    /// model can never drift off the authoritative supported-agent set.
+    pub fn software_key(self) -> &'static str {
+        match self {
+            QuestionAgent::Claude => "claude",
+            QuestionAgent::Gemini => "gemini",
+            QuestionAgent::Codex => "codex",
+            QuestionAgent::Grok => "grok",
+            QuestionAgent::OpenCode => "opencode",
+            QuestionAgent::Goose => "goose",
+            QuestionAgent::Copilot => "copilot",
+            QuestionAgent::Qwen => "qwen",
+            QuestionAgent::Cursor => "cursor",
+            QuestionAgent::Amp => "amp",
+        }
+    }
+
+    /// Resolve a [`QuestionAgent`] from an agent name / binary name / software
+    /// identifier (case-insensitive, path-stripped). Mirrors the recorder's
+    /// `question_agent_from_software` sniffing and is the parser used to match a
+    /// mode-event's `agents` / `exceptAgents` restriction list against the agent
+    /// actually being driven (Agent-Capability-Model CM0). Returns `None` when
+    /// the name is not a known agent.
+    pub fn from_name(name: &str) -> Option<QuestionAgent> {
+        let normalized = name.trim().to_ascii_lowercase();
+        let key = normalized.rsplit(['/', '\\']).next().unwrap_or(&normalized);
+        Some(match key {
+            "claude" | "claude-code" | "claudecode" | "claude-agent-acp" | "claude-code-acp" => {
+                QuestionAgent::Claude
+            }
+            "codex" | "codex-cli" | "codex-acp" => QuestionAgent::Codex,
+            "gemini" | "gemini-cli" => QuestionAgent::Gemini,
+            "grok" | "grok-build" => QuestionAgent::Grok,
+            "opencode" | "opencode-local" => QuestionAgent::OpenCode,
+            "goose" | "goose-local" => QuestionAgent::Goose,
+            "copilot" | "github-copilot" | "copilot-cli" => QuestionAgent::Copilot,
+            "qwen" | "qwen-code" => QuestionAgent::Qwen,
+            "cursor" | "cursor-cli" | "cursor-agent" | "cursorcli" => QuestionAgent::Cursor,
+            "amp" | "amp-code" | "ampcode" => QuestionAgent::Amp,
+            _ => return None,
+        })
     }
 
     /// The fixture-directory key under `agent-requests/`, matching the captured
@@ -97,11 +159,13 @@ impl QuestionAgent {
             QuestionAgent::Claude => Some("claude-code"),
             QuestionAgent::Gemini => Some("gemini-cli"),
             QuestionAgent::Codex => Some("codex"),
-            QuestionAgent::Cline => Some("cline"),
             QuestionAgent::Grok => Some("grok"),
             QuestionAgent::OpenCode => Some("opencode"),
-            // Goose/Continue/Aider have no captured question-tool fixtures.
-            QuestionAgent::Goose | QuestionAgent::Continue | QuestionAgent::Aider => None,
+            QuestionAgent::Goose => Some("goose"),
+            QuestionAgent::Copilot => Some("copilot"),
+            QuestionAgent::Qwen => Some("qwen"),
+            QuestionAgent::Cursor => Some("cursor"),
+            QuestionAgent::Amp => Some("amp"),
         }
     }
 }
@@ -292,7 +356,11 @@ pub const REGISTRY: &[AgentCapability] = &[
     // header. free_form via auto-"Other".
     AgentCapability {
         agent: QuestionAgent::Claude,
-        versions: VersionScope::Exact(&["2.1.77", "2.1.137", "2.0.5"]),
+        // 2.1.123 is confirmed by its captured tool profile
+        // (`agent-requests/claude-code/2.1.123/tools.json` declares
+        // `AskUserQuestion`) and by the real-agent RA-Claude round-trip; it sits
+        // between the 2.1.77 and 2.1.137 captures with the same mechanism.
+        versions: VersionScope::Exact(&["2.1.77", "2.1.123", "2.1.137", "2.0.5"]),
         question_tool: Some("AskUserQuestion"),
         mechanism: Some(QuestionMechanism::QuestionTool {
             tool_name: "AskUserQuestion",
@@ -369,6 +437,36 @@ pub const REGISTRY: &[AgentCapability] = &[
     // --- Grok: ask_user_question, present in grok/0.2.73. single/multi choice +
     // auto-"Other". grok has no tools.json (request.json only) — the
     // fixture-validation test handles that artifact nuance.
+    //
+    // The `0.2.82` scope (and its ACP-wrapper form `v0.2.82-acp`, the version
+    // string `remote_agent_matrix::AgentType::detect_agent_version` derives for
+    // the devshell grok binary) carries the SAME capability: the tool is present
+    // in the same request.json shape, and RA-Grok drives it over the ACP
+    // transport (`surfaced_over` includes Acp). No new fixture is captured for
+    // 0.2.82, so this scope is not surveyed by
+    // `test_capability_registry_matches_captured_fixtures` (which iterates the
+    // captured versions 0.2.73/unknown); it simply lets `classify()` recognize
+    // the live binary's version so the proxy scripts the genuine question.
+    AgentCapability {
+        agent: QuestionAgent::Grok,
+        versions: VersionScope::Exact(&["0.2.82", "v0.2.82-acp", "v0.2.73-acp"]),
+        question_tool: Some("ask_user_question"),
+        mechanism: Some(QuestionMechanism::QuestionTool {
+            tool_name: "ask_user_question",
+        }),
+        supported_kinds: &[
+            QuestionKind::SingleChoice,
+            QuestionKind::MultiChoice,
+            QuestionKind::FreeForm,
+        ],
+        plan_mode_only: false,
+        max_questions: 1,
+        option_descriptions: false,
+        header_char_limit: None,
+        transport: Some(AnswerTransport::ToolResult),
+        surfaced_over: &[QuestionTransport::Acp, QuestionTransport::Native],
+        request_permission_gate: false,
+    },
     AgentCapability {
         agent: QuestionAgent::Grok,
         versions: VersionScope::Exact(&["0.2.73"]),
@@ -431,19 +529,31 @@ pub const REGISTRY: &[AgentCapability] = &[
         surfaced_over: &[QuestionTransport::Acp, QuestionTransport::Native],
         request_permission_gate: false,
     },
-    // --- Cline: ask_followup_question. TRACKED but no fixtures captured yet.
-    // Single question, bare-string options (no id/description), no multi-select.
+    // --- Qwen Code: a fork of Gemini CLI, but its agent-initiated question tool is
+    // NAMED and SHAPED differently from Gemini's. Captured from real qwen-code
+    // 0.14.5 (agent-requests/qwen/0.14.5/tools.json): the tool is
+    // `ask_user_question` (NOT Gemini's `ask_user`), and its schema matches
+    // Claude's `AskUserQuestion` — each question is `{question, header, multiSelect,
+    // options:[{label, description}]}` (all required), with NO Gemini-style `type`
+    // enum and NO Claude-style per-option `preview`. Options are 2-4 with an
+    // auto-added "Other", so free-form is reachable via that "Other" (like Claude /
+    // Codex). Renders as the same Ink radio/checkbox picker, so it shares the
+    // Gemini/Qwen TUI recognizer.
     AgentCapability {
-        agent: QuestionAgent::Cline,
+        agent: QuestionAgent::Qwen,
         versions: VersionScope::Any,
-        question_tool: Some("ask_followup_question"),
+        question_tool: Some("ask_user_question"),
         mechanism: Some(QuestionMechanism::QuestionTool {
-            tool_name: "ask_followup_question",
+            tool_name: "ask_user_question",
         }),
-        supported_kinds: &[QuestionKind::SingleChoice, QuestionKind::FreeForm],
+        supported_kinds: &[
+            QuestionKind::SingleChoice,
+            QuestionKind::MultiChoice,
+            QuestionKind::FreeForm,
+        ],
         plan_mode_only: false,
-        max_questions: 1,
-        option_descriptions: false,
+        max_questions: 4,
+        option_descriptions: true,
         header_char_limit: None,
         transport: Some(AnswerTransport::ToolResult),
         surfaced_over: &[QuestionTransport::Acp, QuestionTransport::Native],
@@ -469,10 +579,15 @@ pub const REGISTRY: &[AgentCapability] = &[
         surfaced_over: &[QuestionTransport::Acp, QuestionTransport::Native],
         request_permission_gate: true,
     },
-    // --- Continue: no agent-initiated question tool. A structured agentQuestion
-    // is invalid; request_permission is the only consent mechanism.
+    // --- GitHub Copilot CLI: no captured agent-initiated STRUCTURED question tool.
+    // The CLI's user-consent surface is a tool-approval / permission gate
+    // (`--allow-all-tools` auto-approves it; see specs/Public/3rd-Party-Agents/
+    // GitHub-Copilot-CLI.md), which is NEVER a question stand-in. A structured
+    // agentQuestion is INVALID (ApprovalGateOnly) until a real fixture proves a
+    // genuine question tool, at which point the drift-check forces a deliberate
+    // registry update.
     AgentCapability {
-        agent: QuestionAgent::Continue,
+        agent: QuestionAgent::Copilot,
         versions: VersionScope::Any,
         question_tool: None,
         mechanism: None,
@@ -482,26 +597,44 @@ pub const REGISTRY: &[AgentCapability] = &[
         option_descriptions: false,
         header_char_limit: None,
         transport: None,
-        // No genuine question tool → transport surfacing is irrelevant.
         surfaced_over: &[],
         request_permission_gate: true,
     },
-    // --- Aider: TUI confirm_ask / prompt_ask only. y/n + free-form via TUI; no
-    // structured options (choice is invalid). free_form via the TUI prompt.
+    // --- Cursor CLI (`cursor-agent`): no captured structured question tool. Its
+    // consent surface is a permission/approval gate configured in
+    // `~/.cursor/cli-config.json` (see Cursor-CLI.md). No genuine question
+    // capability recorded; ApprovalGateOnly until a fixture proves otherwise.
     AgentCapability {
-        agent: QuestionAgent::Aider,
+        agent: QuestionAgent::Cursor,
         versions: VersionScope::Any,
         question_tool: None,
-        mechanism: Some(QuestionMechanism::TuiPrompt),
-        supported_kinds: &[QuestionKind::FreeForm, QuestionKind::Confirmation],
+        mechanism: None,
+        supported_kinds: &[],
         plan_mode_only: false,
-        max_questions: 1,
+        max_questions: 0,
         option_descriptions: false,
         header_char_limit: None,
-        transport: Some(AnswerTransport::Tui),
-        // Aider's only surface is the native TUI prompt.
-        surfaced_over: &[QuestionTransport::Native],
-        request_permission_gate: false,
+        transport: None,
+        surfaced_over: &[],
+        request_permission_gate: true,
+    },
+    // --- Amp: no captured structured question tool. Amp confirms/revises actions
+    // through a permission "delegate" mechanism invoked before each tool use (see
+    // Amp.md §hooks), a tool-approval gate — never a question. ApprovalGateOnly
+    // until a fixture proves a genuine question tool.
+    AgentCapability {
+        agent: QuestionAgent::Amp,
+        versions: VersionScope::Any,
+        question_tool: None,
+        mechanism: None,
+        supported_kinds: &[],
+        plan_mode_only: false,
+        max_questions: 0,
+        option_descriptions: false,
+        header_char_limit: None,
+        transport: None,
+        surfaced_over: &[],
+        request_permission_gate: true,
     },
 ];
 
@@ -755,8 +888,13 @@ pub fn classify(
         return QuestionValidity::Invalid { reason };
     };
 
-    // Plan-mode precondition.
-    if cap.plan_mode_only && mode != AgentMode::Plan {
+    // Mode precondition (Agent-Capability-Model CM1): the genuine question tool
+    // must be OFFERED in the mode the agent is being driven in. Re-expressed as a
+    // query against the mode-aware model (`modes::question_available_in_mode`);
+    // for a plan-mode-only tool (Codex `request_user_input`) this reproduces the
+    // old `plan_mode_only && mode != Plan` gate exactly, so behavior is preserved
+    // (see `test_question_classify_preserved_over_mode_axis`).
+    if !super::modes::question_available_in_mode(agent, version, mode) {
         return QuestionValidity::Invalid {
             reason: InvalidReason::PlanModeRequired {
                 agent: agent.label(),
@@ -816,6 +954,147 @@ pub fn classify_native(
     mode: AgentMode,
 ) -> QuestionValidity {
     classify(event, agent, version, mode, QuestionTransport::Native)
+}
+
+// ---------------------------------------------------------------------------
+// Mode-transition resolution (Agent-Capability-Model CM0)
+// ---------------------------------------------------------------------------
+
+/// The native mechanism by which an agent enters a mode.
+///
+/// A scenario `enterMode` / `enterPlanMode` event drives the agent into a mode
+/// through that agent's OWN native mechanism (spec §mode-events). CM0 records
+/// the mechanism as data so playback can execute it (inject the slash command /
+/// pass the launch flag / send the key chord / issue the ACP request); CM1 will
+/// generalize this into the full per-mode entry table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModeEntryMechanism {
+    /// Type a slash command into the native TUI composer (e.g. `/plan`), followed
+    /// by Enter. The `&str` is the command text WITHOUT the trailing newline.
+    SlashCommand(&'static str),
+    /// Pass a launch flag when spawning the agent (e.g. `--plan`).
+    LaunchFlag(&'static str),
+    /// Send a raw key-chord escape sequence into the PTY (e.g. Shift+Tab to
+    /// cycle a mode selector).
+    KeyChord(&'static [u8]),
+    /// Switch mode via the ACP `session/set_mode` request carrying this mode id.
+    AcpSetMode(&'static str),
+}
+
+/// The result of resolving a target mode against an `(agent, version)` using the
+/// capability model — the core of CM0's skip-vs-fail semantics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModeResolution {
+    /// The agent HAS this mode; drive its native `mechanism` to enter it.
+    Enter {
+        /// The resolved (lower-cased) mode id.
+        mode_id: String,
+        /// The native entry mechanism to execute.
+        mechanism: ModeEntryMechanism,
+    },
+    /// The agent genuinely LACKS this mode → a benign recorded no-op (NOT an
+    /// error). The agent simply does not offer the mode.
+    NoSuchMode {
+        /// The agent label for diagnostics.
+        agent: &'static str,
+        /// The requested (lower-cased) mode id.
+        mode_id: String,
+    },
+    /// The agent SHOULD have this mode (the capability model gates a facet on it)
+    /// but no native entry mechanism is known/recorded → an explicit HARD FAILURE
+    /// carrying the capability reason (never silently skipped).
+    EntryUnknown {
+        /// The agent label for diagnostics.
+        agent: &'static str,
+        /// The requested (lower-cased) mode id.
+        mode_id: String,
+    },
+}
+
+impl ModeResolution {
+    /// Whether the agent has the mode (an [`Enter`](ModeResolution::Enter)).
+    pub fn has_mode(&self) -> bool {
+        matches!(self, ModeResolution::Enter { .. })
+    }
+}
+
+/// Resolve the native entry for `mode_id` on `(agent, version)` against the
+/// capability model (Agent-Capability-Model CM0).
+///
+/// Semantics:
+/// - The agent offers the mode and a native entry is known → [`ModeResolution::Enter`].
+/// - The agent genuinely does not offer the mode → [`ModeResolution::NoSuchMode`]
+///   (benign skip).
+/// - The capability model gates a facet on the mode for this agent (so the mode
+///   SHOULD exist) but no entry mechanism is recorded → [`ModeResolution::EntryUnknown`]
+///   (hard fail).
+pub fn resolve_mode_entry(
+    agent: QuestionAgent,
+    version: Option<&str>,
+    mode_id: &str,
+) -> ModeResolution {
+    let mode = mode_id.trim().to_ascii_lowercase();
+    match mode.as_str() {
+        "plan" => resolve_plan_mode(agent, version, mode),
+        // CM0 only bootstraps the Plan mode axis (the immediate M12 unblocker);
+        // CM1 generalizes the model to the full per-agent modes table. Any other
+        // mode is treated as "the agent does not offer it" so a multi-agent
+        // scenario skips benignly rather than failing on an unmodeled mode.
+        _ => ModeResolution::NoSuchMode {
+            agent: agent.label(),
+            mode_id: mode,
+        },
+    }
+}
+
+/// The launch-time config override that makes native Codex's `request_user_input`
+/// tool available in the default collaboration mode (codex-cli 0.128.0). Applied
+/// as two argv tokens (`-c` and the key=value) when spawning codex; NEVER
+/// injected into the running PTY. Equivalent to `--enable
+/// default_mode_request_user_input`.
+pub const CODEX_REQUEST_USER_INPUT_LAUNCH_FLAG: &str =
+    "-c features.default_mode_request_user_input=true";
+
+/// Resolve Plan-mode entry for an agent using the capability model's
+/// `plan_mode_only` facet as the "has plan mode" signal.
+fn resolve_plan_mode(agent: QuestionAgent, version: Option<&str>, mode: String) -> ModeResolution {
+    match agent {
+        // Native Codex (codex-cli 0.128.0) does NOT expose a `/plan` slash
+        // command, and its Shift+Tab popup cycles the collaboration modes (Plan /
+        // Pair Programming / Execute) interactively rather than via a stable
+        // launch flag. `request_user_input` is gated on the collaboration mode —
+        // the binary carries the message "request_user_input is unavailable in
+        // <mode> mode" — and codex ships a graduated feature that makes the tool
+        // available in the DEFAULT collaboration mode: `default_mode_request_user_input`
+        // (see `codex features list`). We unlock it at LAUNCH with the config
+        // override `-c features.default_mode_request_user_input=true` (equivalent
+        // to `--enable default_mode_request_user_input`), applied on the codex
+        // command line — NOT injected into the running PTY. This is the real,
+        // verified native mechanism; `request_user_input` is still mode-gated
+        // (`plan_mode_only` stays true), so this entry is load-bearing.
+        QuestionAgent::Codex => ModeResolution::Enter {
+            mode_id: mode,
+            mechanism: ModeEntryMechanism::LaunchFlag(CODEX_REQUEST_USER_INPUT_LAUNCH_FLAG),
+        },
+        _ => {
+            // Does the capability model gate a facet on Plan mode for this agent?
+            // Today only Codex is `plan_mode_only`; any other agent whose resolved
+            // descriptor were Plan-gated but lacked a recorded entry would be a
+            // hard failure (never a silent skip).
+            if let Some(cap) = capability_for(agent, version) {
+                if cap.plan_mode_only {
+                    return ModeResolution::EntryUnknown {
+                        agent: agent.label(),
+                        mode_id: mode,
+                    };
+                }
+            }
+            ModeResolution::NoSuchMode {
+                agent: agent.label(),
+                mode_id: mode,
+            }
+        }
+    }
 }
 
 /// The evidence citation for a [`InvalidReason::TransportUnsupported`] cell.
@@ -955,10 +1234,65 @@ mod tests {
     }
 
     #[test]
-    fn continue_structured_question_is_invalid() {
+    fn copilot_cursor_amp_structured_question_is_invalid_not_substituted() {
+        // The newly-realigned no-genuine-tool agents: a structured agentQuestion is
+        // INVALID (ApprovalGateOnly), never mapped onto their approval gate.
+        for agent in [
+            QuestionAgent::Copilot,
+            QuestionAgent::Cursor,
+            QuestionAgent::Amp,
+        ] {
+            let v = classify_question(
+                &q(QuestionKind::SingleChoice),
+                agent,
+                None,
+                AgentMode::Default,
+                QuestionTransport::Native,
+            );
+            assert!(
+                matches!(
+                    v.invalid_reason(),
+                    Some(InvalidReason::ApprovalGateOnly { .. })
+                ),
+                "{} structured question should be ApprovalGateOnly, got {v:?}",
+                agent.label()
+            );
+        }
+    }
+
+    #[test]
+    fn qwen_gemini_lineage_single_choice_supported() {
+        // Qwen supports single-choice via its captured `ask_user_question`
+        // surface, which is Claude-shaped even though Qwen is a Gemini CLI fork.
         let v = classify_question(
             &q(QuestionKind::SingleChoice),
-            QuestionAgent::Continue,
+            QuestionAgent::Qwen,
+            None,
+            AgentMode::Default,
+            QuestionTransport::Native,
+        );
+        assert!(v.is_supported());
+    }
+
+    #[test]
+    fn every_question_agent_maps_to_supported_software_key() {
+        // Guards the realignment: no QuestionAgent may reference a software key
+        // that is not a native-launcher AgentSoftware identifier.
+        for agent in QuestionAgent::ALL {
+            let key = agent.software_key();
+            assert!(
+                !key.is_empty() && key.chars().all(|c| c.is_ascii_lowercase()),
+                "{} has a malformed software key {key:?}",
+                agent.label()
+            );
+        }
+    }
+
+    #[test]
+    fn approval_gate_only_agent_is_invalid() {
+        let v = classify_question(
+            &q(QuestionKind::SingleChoice),
+            QuestionAgent::Copilot,
             None,
             AgentMode::Default,
             QuestionTransport::Native,

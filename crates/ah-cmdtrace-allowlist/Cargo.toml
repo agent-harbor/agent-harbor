@@ -1,0 +1,16 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-cmdtrace-allowlist"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+# Intentionally dependency-free (std only). This crate is linked into the
+# command-trace shim, which is an LD_PRELOAD'd `cdylib` with tight dependency
+# constraints: no tokio / serde_json / other heavy deps in its hot path. Keep
+# it that way — the shared allowlist logic here is plain std.
+[dependencies]

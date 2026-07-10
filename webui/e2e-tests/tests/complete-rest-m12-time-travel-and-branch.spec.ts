@@ -4,7 +4,7 @@
  */
 
 import { expect, test, type Route } from '@playwright/test';
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import nodePath from 'node:path';
 import { getMockApiBaseUrl } from '../test-helpers/mock-server';
@@ -118,13 +118,16 @@ function sessionBody(id: string, prompt: string, workspacePath: string) {
 test.describe('Complete REST M12 Session Time Travel', () => {
   test('e2e_complete_rest_m12_time_travel_and_branch', async ({ page }) => {
     test.setTimeout(90_000);
+    // Use a per-test OS-appropriate absolute path. The server's
+    // `normalize_workspace_path_buf` rejects `/tmp/workspace` on Windows
+    // because Rust's Path::is_absolute() requires a drive prefix there
+    // (previously we forced the path via a POSIX-only symlink at
+    // `/tmp/workspace`, which the REST layer then 400s as "must be an
+    // absolute path"). mkdtemp yields an absolute path on every platform.
     const workspaceRoot = await mkdtemp(nodePath.join(tmpdir(), 'ah-rest-m12-e2e-'));
-    const actualParentWorkspace = nodePath.join(workspaceRoot, 'parent');
-    const parentWorkspace = '/tmp/workspace';
+    const parentWorkspace = nodePath.join(workspaceRoot, 'parent');
     const prompt = 'Complete REST M12 browser time-travel and branching';
-    await mkdir(actualParentWorkspace, { recursive: true });
-    await rm(parentWorkspace, { recursive: true, force: true });
-    await symlink(actualParentWorkspace, parentWorkspace, 'dir');
+    await mkdir(parentWorkspace, { recursive: true });
 
     const createdTask = await postApi<CreateTaskResponse>('/tasks', {
       prompt,

@@ -986,6 +986,8 @@ impl SandboxRunArgs {
                 "Running command inside sandbox workspace"
             );
 
+            set_child_pwd_to_working_dir(&mut env_vars, &sandbox_working_dir);
+
             // Use the new SandboxArgs struct instead of deprecated function
             let mut sandbox = create_sandbox(SandboxArgs {
                 allow_network,
@@ -1102,6 +1104,22 @@ impl SandboxRunArgs {
             use ah_macos_launcher::launch_in_sandbox;
 
             let exec_dir = prepared_workspace.exec_path.clone();
+            let is_agentfs_interpose = provider_kind == SnapshotProviderKind::AgentFs
+                && matches!(
+                    fs_snapshots,
+                    FsSnapshotsType::AgentfsInterpose | FsSnapshotsType::Agentfs
+                );
+            let process_workdir = if is_agentfs_interpose {
+                workspace_path.clone()
+            } else {
+                exec_dir.clone()
+            };
+            env_vars.retain(|(k, _)| k != "PWD");
+            env_vars.push((
+                "PWD".to_string(),
+                process_workdir.to_string_lossy().into_owned(),
+            ));
+            std::env::set_var("PWD", &process_workdir);
             let mut launcher_mounts = mount_rw.to_vec();
             let tools_dir = discover_sandbox_tools_dir();
             let original_path = std::env::var("PATH").unwrap_or_default();
@@ -1123,11 +1141,12 @@ impl SandboxRunArgs {
                 tracing::info!("Using macOS sandbox Approach 2 (Seatbelt without chroot)");
             }
 
-            // Prefer running commands from the prepared workspace. The
-            // AgentFS daemon treats that prepared path as the writable
-            // workspace root, so local approach-2 launches must build the
-            // Seatbelt profile around the same path used as the child cwd.
-            let mut chroot_workdir: Option<PathBuf> = Some(exec_dir.clone());
+            // Prefer running commands from the prepared workspace. AgentFS
+            // interpose is the exception: `exec_dir` is the HostFs upper-layer
+            // backstore, while lower files are visible through the shim at the
+            // original workspace path. Tools that call getcwd(3), such as make,
+            // must therefore start in the logical workspace path.
+            let mut chroot_workdir: Option<PathBuf> = Some(process_workdir.clone());
             // The daemon (running as root) can chroot even when the CLI is
             // unprivileged. Track a daemon chroot separately from the local
             // launcher so fallback execution can still succeed without chroot.
@@ -1135,6 +1154,39 @@ impl SandboxRunArgs {
             let mut daemon_chroot_root: Option<PathBuf> = None;
             let mut launcher_chroot_root: Option<PathBuf> = None;
             let mut extra_rw: Vec<PathBuf> = Vec::new();
+            let sandbox_tmp_dir = if is_agentfs_interpose {
+                exec_dir.join(format!(".ah-tmp-{}", std::process::id()))
+            } else {
+                process_workdir.join(format!(".ah-tmp-{}", std::process::id()))
+            };
+            if let Err(err) = std::fs::create_dir_all(&sandbox_tmp_dir) {
+                tracing::warn!(
+                    path = %sandbox_tmp_dir.display(),
+                    error = %err,
+                    "failed to create macOS sandbox temp directory"
+                );
+            } else {
+                extra_rw.push(sandbox_tmp_dir.clone());
+                if let Ok(canonical_tmp_dir) = sandbox_tmp_dir.canonicalize() {
+                    if canonical_tmp_dir != sandbox_tmp_dir {
+                        extra_rw.push(canonical_tmp_dir);
+                    }
+                }
+                let sandbox_tmp_value = sandbox_tmp_dir.to_string_lossy().into_owned();
+                for key in ["TMPDIR", "TEMP", "TMP"] {
+                    env_vars.retain(|(k, _)| k != key);
+                    env_vars.push((key.to_string(), sandbox_tmp_value.clone()));
+                    std::env::set_var(key, &sandbox_tmp_value);
+                }
+            }
+            if is_agentfs_interpose {
+                extra_rw.push(exec_dir.clone());
+                if let Ok(canonical_exec_dir) = exec_dir.canonicalize() {
+                    if canonical_exec_dir != exec_dir {
+                        extra_rw.push(canonical_exec_dir);
+                    }
+                }
+            }
             let mut unix_socket_allow: Vec<PathBuf> = Vec::new();
             let socket_parent = std::env::var("AGENTFS_INTERPOSE_SOCKET")
                 .ok()
@@ -1167,7 +1219,7 @@ impl SandboxRunArgs {
                         // LaunchDaemon; their TMPDIR values differ on macOS.
                         .unwrap_or_else(|_| default_macos_chroot_staging_dir());
 
-                    let mut candidate_root = exec_dir.clone();
+                    let mut candidate_root = process_workdir.clone();
                     if let Some(parent) = socket_parent.as_ref() {
                         candidate_root = common_prefix_path(&candidate_root, parent);
                     }
@@ -1199,10 +1251,10 @@ impl SandboxRunArgs {
                             let _ = symlink("../bin", &branch_usr_bin);
                         }
 
-                        // 2) mirror the absolute path of exec_dir inside the chroot so absolute host paths resolve.
-                        if let Ok(abs_exec) = exec_dir.canonicalize() {
-                            if let Err(err) = mirror_absolute_path(&staging_root, &abs_exec) {
-                                tracing::warn!(error = %err, "Failed to mirror absolute exec path inside chroot");
+                        // 2) mirror the absolute working path inside the chroot so absolute host paths resolve.
+                        if let Ok(abs_workdir) = process_workdir.canonicalize() {
+                            if let Err(err) = mirror_absolute_path(&staging_root, &abs_workdir) {
+                                tracing::warn!(error = %err, "Failed to mirror absolute workdir path inside chroot");
                             }
                         }
 
@@ -1251,8 +1303,8 @@ impl SandboxRunArgs {
                             let _ = symlink("private/var", &branch_var);
                         }
 
-                        // Use staging_root as chroot, with workdir pointing to exec_dir's mirrored location
-                        chroot_workdir = exec_dir
+                        // Use staging_root as chroot, with workdir pointing to the mirrored workdir location.
+                        chroot_workdir = process_workdir
                             .canonicalize()
                             .ok()
                             .map(|abs| Path::new("/").join(abs.strip_prefix("/").unwrap_or(&abs)));
@@ -1430,7 +1482,7 @@ impl SandboxRunArgs {
             );
 
             tracing::info!(
-                workspace_path = %exec_dir.display(),
+                workspace_path = %process_workdir.display(),
                 command = ?command,
                 allow_network = allow_network,
                 "Running command inside macOS sandbox workspace"
@@ -1460,9 +1512,9 @@ impl SandboxRunArgs {
             }
 
             let launcher_workdir = if use_approach_2 {
-                Some(exec_dir.as_path())
+                Some(process_workdir.as_path())
             } else {
-                chroot_workdir.as_deref().or(Some(exec_dir.as_path()))
+                chroot_workdir.as_deref().or(Some(process_workdir.as_path()))
             };
             let launcher_config = configure_macos_launcher(
                 command,
@@ -1535,7 +1587,8 @@ impl SandboxRunArgs {
             let mut fallback_launcher_config = launcher_config.clone();
             if launcher_chroot_root.is_none() {
                 fallback_launcher_config.root = None;
-                fallback_launcher_config.workdir = Some(exec_dir.to_string_lossy().into_owned());
+                fallback_launcher_config.workdir =
+                    Some(process_workdir.to_string_lossy().into_owned());
             }
 
             // Approach 2 (Seatbelt without chroot): Use local launcher directly.
@@ -1664,7 +1717,34 @@ impl SandboxRunArgs {
             } else {
                 None
             };
-            let sandbox_working_dir = if winfsp_overlay_map.is_some() {
+            // For AgentFS interpose, keep the child's CWD at the original
+            // host `workspace_path` even though `exec_dir` is the branch's
+            // physical location under the WinFsp mount. Two reasons:
+            //   1. The shim's WORKDIR_ROOT is set from
+            //      `AGENTFS_INTERPOSE_WORKDIR` to `workspace_path`. Every
+            //      relative-to-CWD open in the child resolves to
+            //      `<CWD>\<file>`; if CWD is `exec_dir`, the absolute path
+            //      the shim sees on `NtCreateFile` is
+            //      `\??\<branch>\...\<workspace_path>\<file>`, which does
+            //      NOT begin with WORKDIR_ROOT — so the shim treats every
+            //      workspace read as an out-of-scope passthrough and the
+            //      daemon is never consulted. That's the exact
+            //      "cat: file: No such file or directory" and "write
+            //      leaked to WinFsp branch" symptoms this cluster surfaces.
+            //   2. `workspace_path` is a real disk dir (the tempdir the
+            //      test created), so `CreateProcess(..., lpCurrentDirectory)`
+            //      succeeds unconditionally. Writes routed through the shim
+            //      still land in the interpose daemon's backstore, not on
+            //      the host workspace — that's the isolation invariant the
+            //      shim's per-hook coverage enforces, defense-in-depth via
+            //      the safety-net drive-letter redirect installed below.
+            let use_workspace_cwd = winfsp_overlay_map.is_some()
+                || (provider_kind == SnapshotProviderKind::AgentFs
+                    && matches!(
+                        fs_snapshots,
+                        FsSnapshotsType::AgentfsInterpose | FsSnapshotsType::Agentfs
+                    ));
+            let sandbox_working_dir = if use_workspace_cwd {
                 workspace_path.clone()
             } else {
                 exec_dir.clone()
@@ -1817,6 +1897,8 @@ impl SandboxRunArgs {
                         && k != "AGENTFS_INTERPOSE_BACKSTORE"
                         && k != "AGENTFS_INTERPOSE_LOGICAL_CWD"
                         && k != "AGENTFS_INTERPOSE_FAIL_FAST"
+                        && k != "AGENTFS_INTERPOSE_BLACKLIST"
+                        && k != "AGENTFS_INTERPOSE_CARVEOUT"
                 });
                 env_vars.push(("AGENTFS_INTERPOSE_PIPE".to_string(), pipe_name.clone()));
                 env_vars.push((
@@ -1834,6 +1916,30 @@ impl SandboxRunArgs {
                 // every hook would then `call_next!` to NTFS.
                 env_vars.push(("AGENTFS_INTERPOSE_FAIL_FAST".to_string(), "1".to_string()));
 
+                // Milestone M3 (spec §5.2 row 5, `Blacklisted`): forward
+                // the effective blacklist to the shim so its NT-API
+                // hooks (`NtCreateFile` / `NtOpenFile` in
+                // `crates/agentfs-interpose-shim/src/windows/nt_hooks.rs`)
+                // can deny out-of-workspace reads before they reach real
+                // NTFS.  Semicolon-separated (NOT colon) because Windows
+                // drive letters use `:` — a colon separator would split
+                // `C:\Users\...` into `C` + `\Users\...`.
+                if !effective_config.blacklist_paths.is_empty() {
+                    let joined = effective_config.blacklist_paths.join(";");
+                    env_vars.push(("AGENTFS_INTERPOSE_BLACKLIST".to_string(), joined));
+                }
+
+                // Milestone M4 (spec §5.2 row 4, `WritableCarveout`):
+                // forward the effective `--mount-rw` list to the shim
+                // so its NT-API hooks EXEMPT those paths from the M4
+                // outside-workspace write-deny.  Same semicolon-
+                // separated encoding as the blacklist above (and for
+                // the same reason — colons collide with drive letters).
+                if !effective_config.rw_paths.is_empty() {
+                    let joined = effective_config.rw_paths.join(";");
+                    env_vars.push(("AGENTFS_INTERPOSE_CARVEOUT".to_string(), joined));
+                }
+
                 tracing::info!(
                     target: "ah::sandbox::agentfs",
                     pipe = %pipe_name,
@@ -1841,6 +1947,54 @@ impl SandboxRunArgs {
                     backstore = %backstore_root.display(),
                     "Configured AGENTFS_INTERPOSE_PIPE / WORKDIR / BACKSTORE for sandbox child"
                 );
+
+                // Milestone M4 follow-up: scope TMPDIR/TEMP/TMP into a
+                // workspace subdirectory so tools like gcc — which spool
+                // intermediate assembler files (e.g. `ccBmzHIe.s`) into
+                // `%TEMP%` — land INSIDE the workspace and pass the M4
+                // outside-workspace write-deny.  Mirrors the macOS block
+                // at ~line 1157-1181.
+                //
+                // Guard 1: only set the env vars when `create_dir_all`
+                // actually succeeded — otherwise MSYS bash, gcc, etc.
+                // would see a TMP that doesn't exist and fail in unrelated
+                // ways (this is what broke the M3/M4/M5 sandbox_path_classes
+                // tests in a prior attempt).
+                //
+                // Guard 2: use `workspace_path` (the logical host path the
+                // child sees through the shim), NOT `exec_dir` (the WinFsp
+                // backstore path).  Writes under `workspace_path` are
+                // routed through the shim to the AgentFS branch — same as
+                // any other in-workspace file — and are therefore exempt
+                // from the M4 outside-workspace deny.  A path under
+                // `exec_dir` would be OUTSIDE `AGENTFS_INTERPOSE_WORKDIR`
+                // as far as the shim is concerned, which would defeat the
+                // whole point of this scoping.
+                let scoped_tmp = workspace_path.join(format!(".ah-tmp-{}", std::process::id()));
+                match std::fs::create_dir_all(&scoped_tmp) {
+                    Ok(()) => {
+                        let tmp_value = scoped_tmp.to_string_lossy().into_owned();
+                        for key in ["TMPDIR", "TEMP", "TMP"] {
+                            env_vars.retain(|(k, _)| k != key);
+                            env_vars.push((key.to_string(), tmp_value.clone()));
+                        }
+                        tracing::debug!(
+                            target: "ah::sandbox::agentfs",
+                            tmp = %tmp_value,
+                            "Scoped TMPDIR/TEMP/TMP into workspace subdir for interpose child"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            path = %scoped_tmp.display(),
+                            error = %err,
+                            "failed to create workspace-scoped temp directory; \
+                             leaving TMPDIR/TEMP/TMP inherited from parent \
+                             (may trigger M4 outside-workspace write-deny for \
+                             tools that spool into %TEMP%)"
+                        );
+                    }
+                }
 
                 _interpose_daemon = Some(daemon);
             }
@@ -3039,18 +3193,28 @@ pub fn configure_macos_launcher(
             wd_string,
             wd
         );
-        config = config.workdir(wd_string.clone()).allow_write(wd_string.clone());
+        config = config
+            .workdir(wd_string.clone())
+            .allow_write(wd_string.clone())
+            .allow_exec(wd_string.clone());
         // Also allow the original path in case the agent uses it directly
         let original_wd_string = wd.to_string_lossy().to_string();
         if original_wd_string != wd_string {
-            config = config.allow_write(original_wd_string);
+            config = config.allow_write(original_wd_string.clone()).allow_exec(original_wd_string);
         }
     }
 
     // Add explicit read/write allowances for runtime/socket paths needed by the shim
     for p in extra_allow_rw {
         if let Some(p_str) = p.to_str() {
-            config = config.allow_read(p_str).allow_write(p_str);
+            config = config.allow_read(p_str).allow_write(p_str).allow_exec(p_str);
+        }
+        if let Ok(canonical) = p.canonicalize() {
+            if canonical != *p {
+                if let Some(p_str) = canonical.to_str() {
+                    config = config.allow_read(p_str).allow_write(p_str).allow_exec(p_str);
+                }
+            }
         }
     }
 
@@ -3158,7 +3322,7 @@ pub fn configure_macos_launcher(
     // Add extra writable mounts
     for path in mount_rw {
         if let Some(path_str) = path.to_str() {
-            config = config.allow_write(path_str);
+            config = config.allow_write(path_str).allow_exec(path_str);
         }
     }
 
@@ -4978,6 +5142,18 @@ fn cleanup_prepared_workspace(
     }
 }
 
+#[cfg(any(test, target_os = "linux"))]
+fn set_child_pwd_to_working_dir(env_vars: &mut Vec<(String, String)>, working_dir: &Path) {
+    // The Unix AgentFS interpose shim initializes AT_FDCWD tracking from
+    // PWD to avoid reentrant getcwd/stat calls while hooks are active.
+    // Keep that logical cwd aligned with the sandbox launcher cwd.
+    env_vars.retain(|(k, _)| k != "PWD");
+    env_vars.push((
+        "PWD".to_string(),
+        working_dir.to_string_lossy().into_owned(),
+    ));
+}
+
 /// Parse a boolean flag string (yes/no, true/false, 1/0)
 pub fn parse_bool_flag(s: &str) -> Result<bool> {
     match s.to_lowercase().as_str() {
@@ -5214,6 +5390,27 @@ mod tests {
             find_agentfs_interpose_shim_in_dir(&lib).as_deref(),
             Some(shim.as_path()),
             "AgentFS interpose lookup must find production package /usr/local/lib and Nix $out/lib layouts"
+        );
+    }
+
+    #[test]
+    fn child_pwd_tracks_sandbox_working_dir() {
+        let mut env_vars = vec![
+            ("PATH".to_string(), "/bin".to_string()),
+            ("PWD".to_string(), "/outer/repo".to_string()),
+        ];
+        let sandbox_working_dir = Path::new("/tmp/ah-workspace");
+
+        set_child_pwd_to_working_dir(&mut env_vars, sandbox_working_dir);
+
+        let pwd_values: Vec<&str> = env_vars
+            .iter()
+            .filter_map(|(key, value)| (key == "PWD").then_some(value.as_str()))
+            .collect();
+        assert_eq!(pwd_values, vec!["/tmp/ah-workspace"]);
+        assert!(
+            env_vars.iter().any(|(key, value)| key == "PATH" && value == "/bin"),
+            "updating PWD must preserve unrelated environment entries"
         );
     }
 
@@ -5464,13 +5661,21 @@ mod tests {
             // - No filesystem snapshot providers available
             // - Insufficient permissions for sandboxing
             // - Missing kernel features
+            // - Windows: the naked `echo` is a cmd.exe built-in, not an
+            //   executable, so `CreateProcessW` fails with os error 267
+            //   (`The directory name is invalid.`) once the sandbox reaches
+            //   the launch phase. That surface still proves the CLI parsed
+            //   the args and reached execution, which is what this test
+            //   asserts.
             assert!(
                 stderr.contains("Failed to prepare sandbox workspace")
                     || stderr.contains("No filesystem snapshot provider")
                     || stderr.contains("permission denied")
                     || stderr.contains("Operation not permitted")
                     || stderr
-                        .contains("Sandbox functionality is only available on Linux and macOS"),
+                        .contains("Sandbox functionality is only available on Linux and macOS")
+                    || stderr.contains("CreateProcessW failed")
+                    || stderr.contains("os error 267"),
                 "Unexpected failure: stdout={}, stderr={}",
                 stdout,
                 stderr

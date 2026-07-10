@@ -54,12 +54,14 @@ ah-agents = { workspace = true }
 # session/project/global metric records the Analytics screen renders.
 ah-analytics = { workspace = true }
 ah-command-trace-proto = { workspace = true }
+ah-config-types = { workspace = true }
 ah-core = { workspace = true }
 # Delegated Agent Layer (Phase F.4) session lifecycle.  Used by the
 # F.4 sessions / audit-log REST handlers to drive the terminate path
 # through the SessionManager.
 ah-delegated-agent-session = { workspace = true }
 ah-delegated-agent-workspace = { workspace = true }
+ah-devcontainer = { workspace = true }
 ah-domain-types = { workspace = true, features = ["clap"] }
 # Executor pull-RPC protocol (Milestone M15 — Executor-Enrollment).  Used
 # by the REST handlers that route to executor-resident services via the
@@ -110,8 +112,9 @@ ah-scheduled-tasks-runtime = { workspace = true }
 ah-semantic-index = { path = "../ah-semantic-index", default-features = false }
 ah-snapshot-service = { workspace = true }
 ah-starting-point = { workspace = true }
+ah-vm = { workspace = true }
 ah-voice = { workspace = true, default-features = false }
-ah-workspace-delta = { workspace = true }
+ah-workspace-delta = { workspace = true, features = ["remote"] }
 
 # Error handling
 anyhow = { workspace = true }
@@ -187,6 +190,7 @@ proptest = "1.4"
 quinn = { workspace = true }
 
 # HTTP client for internal calls
+ah-rest-client = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = [
   "rustls-tls",
   "json",
@@ -261,7 +265,6 @@ ah-access-pointd = { workspace = true }
 # constructs a fake adapter manifest via ah-ampa-manifest.
 ah-ampa-manifest = { workspace = true }
 ah-cli = { workspace = true }
-ah-config-types = { workspace = true }
 ah-domain-types = { workspace = true }
 # M15 integration tests construct mock pull-RPC responses.
 ah-executor-control-proto = { workspace = true }
@@ -274,7 +277,6 @@ ah-lib-loader = { workspace = true }
 # handlers run (the rest-server can't impersonate a second tenant via
 # HTTP in single-user mode).
 ah-notification-routing = { workspace = true }
-ah-rest-client = { workspace = true }
 ah-starting-point = { workspace = true, features = ["test-support"] }
 # Email-Channel M1: anyhow for the fixture's Result type.
 anyhow = { workspace = true }
@@ -335,3 +337,12 @@ fuser = { workspace = true, features = ["abi-7-40"] }
 # non-optional would put a hard libfuse.2.dylib load command in the shipped `ah`.
 [target.'cfg(target_os = "macos")'.dependencies]
 fuser = { workspace = true, features = ["libfuse"], optional = true }
+
+# Windows: process-liveness probing for `handlers::remote_view::any_pid_alive`
+# needs `OpenProcess` + `GetExitCodeProcess` (the equivalent of Unix
+# `kill(pid, 0)`), which live in Win32 System.Threading.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.60", features = [
+  "Win32_Foundation",
+  "Win32_System_Threading",
+] }

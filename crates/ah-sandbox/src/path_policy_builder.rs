@@ -16,18 +16,19 @@
 //! | Spec class                | `PathPolicyConfig` field     |
 //! | ------------------------- | --------------------------- |
 //! | Workspace                 | `workspace_roots`           |
-//! | Overlay-backed cache      | `workspace_roots` (CoW)     |
+//! | Overlay-backed cache      | `overlay_paths`             |
 //! | Persistent carve-out      | `writable_carveouts`        |
 //! | Blacklisted               | `blacklisted_paths`         |
 //! | Read-only passthrough     | (default-outside ReadOnly)  |
 //! | Drive-wide default-deny   | (default-outside Deny)      |
 //!
-//! `OverlayBackedCache` and `Workspace` both land in `workspace_roots`
-//! because they share VFS-level CoW semantics — both get an upper
-//! layer that's discarded at teardown.  The semantic distinction
-//! (the agent expects host data passthrough on first read for caches,
-//! but a clean tree for workspaces) is enforced by AgentFS's overlay
-//! materialization mode.
+//! `Workspace` and `OverlayBackedCache` both get an upper layer that's
+//! discarded at teardown, but their read semantics differ: a workspace
+//! sees an initially-clean tree that only surfaces lower content on
+//! demand, while an overlay-backed cache passes pre-existing host data
+//! through on first read.  The classifier distinguishes them via the
+//! distinct `workspace_roots` / `overlay_paths` fields (see
+//! `agentfs_core::vfs::FsCore::classify_path`).
 
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
@@ -123,12 +124,21 @@ impl PathPolicyBuilder {
             workspace_roots.push(ws);
         }
         workspace_roots.extend(self.extra_workspaces);
-        // `--overlay` paths are CoW-shaped per the table above.
-        workspace_roots.extend(self.overlays);
+
+        // `--overlay` paths carry the distinct spec §5.2 "overlay-backed
+        // cache" semantics: reads passthrough to host, writes copy-up into
+        // the session upper and are discarded at teardown.  Route them to
+        // the dedicated `overlay_paths` field so the classifier returns
+        // `OverlayBackedCache` (not `Workspace`) for them.
+        let mut overlay_paths = self.overlays;
         if self.include_platform_caches {
             for cache in platform_default_caches() {
-                if !workspace_roots.iter().any(|w| w == &cache) {
-                    workspace_roots.push(cache);
+                // De-dupe against workspace_roots (a workspace-covered path
+                // stays a workspace) and against explicit overlays.
+                if !workspace_roots.iter().any(|w| w == &cache)
+                    && !overlay_paths.iter().any(|o| o == &cache)
+                {
+                    overlay_paths.push(cache);
                 }
             }
         }
@@ -145,6 +155,7 @@ impl PathPolicyBuilder {
         PathPolicyConfig {
             workspace_roots,
             writable_carveouts: self.carveouts,
+            overlay_paths,
             blacklisted_paths,
             default_outside_policy: self.default_outside_policy,
         }
@@ -292,6 +303,7 @@ mod tests {
             .build();
         assert!(p.workspace_roots.is_empty());
         assert!(p.writable_carveouts.is_empty());
+        assert!(p.overlay_paths.is_empty());
         assert!(p.blacklisted_paths.is_empty());
         assert_eq!(p.default_outside_policy, OutsideWorkspacePolicy::ReadOnly);
     }
@@ -320,8 +332,11 @@ mod tests {
             .include_platform_sensitive_paths(false)
             .build();
         assert_eq!(p.writable_carveouts.len(), 1);
-        // overlay is workspace-shaped (CoW).
-        assert!(p.workspace_roots.iter().any(|w| w.to_string_lossy().contains("over")));
+        // overlay has distinct spec §5.2 semantics (reads passthrough to
+        // host, writes copy-up into session upper) so it lands in the
+        // dedicated `overlay_paths` field, NOT in `workspace_roots`.
+        assert!(p.overlay_paths.iter().any(|o| o.to_string_lossy().contains("over")));
+        assert!(!p.workspace_roots.iter().any(|w| w.to_string_lossy().contains("over")));
         assert_eq!(p.blacklisted_paths.len(), 1);
     }
 
@@ -332,6 +347,7 @@ mod tests {
             .include_platform_sensitive_paths(false)
             .build();
         assert!(p.workspace_roots.is_empty());
+        assert!(p.overlay_paths.is_empty());
         assert!(p.blacklisted_paths.is_empty());
     }
 

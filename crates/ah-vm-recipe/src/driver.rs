@@ -11,6 +11,7 @@
 //! hooks (`finalize_as_image`, `image_digest`, `suspend_to_image`)
 //! that backends supply default-`NotAvailable` implementations of.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -18,19 +19,20 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ah_vm::{
-    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmMount,
-    VmMountMode, VmOrchestrator,
+    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmImageSize, VmInfo,
+    VmMount, VmMountMode, VmOrchestrator,
 };
 use anyhow::Context as _;
 
 use crate::cache::{
-    CacheInputs, CacheKey, ImageCache, compute_cache_key, compute_per_stage_cache_keys,
+    CacheInputs, CacheKey, CacheStageScope, ImageCache, compute_cache_key_for_scope,
+    compute_per_stage_cache_keys_for_scope,
 };
 use crate::docker::{
     DockerBuildOptions, build_devcontainer_image, materialize_stage_share_context,
 };
 use crate::expr::{Context as ExprContext, Expr};
-use crate::schema::{BaseFlavor, BaseKind, Recipe, StageShare};
+use crate::schema::{BaseFlavor, BaseKind, Recipe, Stage, StageShare};
 
 /// Build-time options.
 #[derive(Clone, Debug, Default)]
@@ -58,6 +60,22 @@ pub struct BuildOptions {
     /// exists. The VM id is inserted between `args_before_vm_id` and
     /// `args_after_vm_id`.
     pub cleanup_watchdog: Option<BuildVmCleanupWatchdogCommand>,
+
+    /// Which part of the recipe IR this build materializes.
+    pub target: BuildTarget,
+}
+
+/// Recipe IR target materialized by a build.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BuildTarget {
+    /// Materialize only Layer 3 project-image stages. Legacy `[[stage]]`
+    /// recipes are treated as Layer 3 by the schema.
+    #[default]
+    Layer3ProjectImage,
+
+    /// Materialize the full stage graph. This remains available for tests and
+    /// transitional callers that already derive a one-stage Layer-4 recipe.
+    FullGraph,
 }
 
 /// Command template for a build-VM crash cleanup watchdog.
@@ -139,12 +157,22 @@ pub struct BuildOutcome {
     pub image_name: String,
     /// The recipe's cache key.
     pub cache_key: CacheKey,
+    /// Backend identifier that produced or supplied the image.
+    pub backend: String,
+    /// Host CPU architecture used by the cache key.
+    pub arch: String,
+    /// Parent base image reference.
+    pub base_image: String,
+    /// Parent base image digest or alias fallback used by the cache key.
+    pub base_image_digest: String,
+    /// Provider-reported image size metadata, when available.
+    pub image_size: Option<VmImageSize>,
     /// `true` when the cache contained an image for this key.
     pub cache_hit: bool,
     /// Per-stage outcomes.
     pub stages: Vec<StageOutcome>,
     /// SC22 C1e: the chain of per-stage cache keys, in the same order
-    /// as `recipe.stages` after `only_if` filtering. `key[N]` =
+    /// as `recipe.execution_stages()` after `only_if` filtering. `key[N]` =
     /// `sha256(recipe-meta || base-image-digest || hash(stages 0..=N))`.
     /// Surfaced so a future per-stage cache (and the
     /// `--from-stage X` selective-invalidation reporting) can pin
@@ -163,6 +191,8 @@ struct BuildReport {
     arch: String,
     base_image: String,
     base_image_digest: String,
+    image_actual_size_bytes: Option<u64>,
+    image_logical_size_bytes: Option<u64>,
     failure: Option<String>,
     stages: Vec<StageReport>,
 }
@@ -222,6 +252,11 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         ah_self_digest: &str,
     ) -> anyhow::Result<BuildOutcome> {
         recipe.validate().map_err(|e| anyhow::anyhow!("invalid recipe: {e}"))?;
+        if recipe_crosses_host_os(&self.platform, &recipe.base.family) {
+            recipe
+                .validate_cross_os_portability()
+                .map_err(|e| anyhow::anyhow!("invalid cross-OS recipe: {e}"))?;
+        }
 
         // 1. Resolve base image alias → digest.  For devcontainer
         // recipes we historically used the image string verbatim
@@ -271,12 +306,13 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             backend: &self.backend_id,
             expr_context: &expr_context,
         };
-        let cache_key = compute_cache_key(&cache_inputs)?;
+        let cache_scope = cache_scope_for_build_target(opts.target);
+        let cache_key = compute_cache_key_for_scope(&cache_inputs, cache_scope)?;
         // SC22 C1e: per-stage cache key chain. Cheap (sha256 of the
         // recipe metadata + cumulative per-stage hash); always
         // computed so it can flow through `BuildOutcome` even on
         // cache-hit fast paths.
-        let stage_cache_keys = compute_per_stage_cache_keys(&cache_inputs)?;
+        let stage_cache_keys = compute_per_stage_cache_keys_for_scope(&cache_inputs, cache_scope)?;
 
         let cache_key_lock = if !opts.no_cache && opts.from_stage.is_none() {
             self.cache.as_ref().map(|cache| cache.lock_key(&cache_key)).transpose()?
@@ -295,6 +331,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         if !opts.no_cache && opts.from_stage.is_none() {
             if let Some(cache) = &self.cache {
                 if let Some(image_name) = cache.get(&cache_key)? {
+                    let image_size = self.image_size_for(&image_name);
                     self.write_cache_hit_report(
                         &cache_key,
                         &BuildReport {
@@ -307,6 +344,9 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                             arch: self.arch.clone(),
                             base_image: recipe.base.image.clone(),
                             base_image_digest: base_digest.clone(),
+                            image_actual_size_bytes: image_size.and_then(|size| size.actual_bytes),
+                            image_logical_size_bytes: image_size
+                                .and_then(|size| size.logical_bytes),
                             failure: None,
                             stages: Vec::new(),
                         },
@@ -314,6 +354,11 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                     return Ok(BuildOutcome {
                         image_name,
                         cache_key,
+                        backend: self.backend_id.clone(),
+                        arch: self.arch.clone(),
+                        base_image: recipe.base.image.clone(),
+                        base_image_digest: base_digest,
+                        image_size,
                         cache_hit: true,
                         stages: Vec::new(),
                         stage_cache_keys,
@@ -336,6 +381,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                 &opts,
                 cache_key,
                 stage_cache_keys,
+                base_digest,
             );
         }
 
@@ -375,7 +421,8 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         let mut mounts: Vec<OwnedMount> = Vec::new();
         let mut seen_shares: std::collections::BTreeMap<String, (String, VmMountMode)> =
             std::collections::BTreeMap::new();
-        for stage in &recipe.stages {
+        let execution_stages = selected_stages_for_build_target(recipe, opts.target);
+        for stage in &execution_stages {
             for share in &stage.shares {
                 let mode = vm_mount_mode_for_stage_share(&stage.name, share)?;
                 if let Some((existing_host, existing_mode)) = seen_shares.get(&share.tag) {
@@ -465,10 +512,10 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         let from_stage_idx = opts
             .from_stage
             .as_ref()
-            .and_then(|n| recipe.stages.iter().position(|s| &s.name == n));
+            .and_then(|n| execution_stages.iter().position(|s| &s.name == n));
 
         let mut build_failed = false;
-        for (idx, stage) in recipe.stages.iter().enumerate() {
+        for (idx, stage) in execution_stages.iter().enumerate() {
             // only_if gate
             let survives = match stage.only_if.as_deref() {
                 None => true,
@@ -514,7 +561,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             }
 
             for hf in &stage.host_files {
-                let src = match resolve_env_path(&hf.source) {
+                let src = match resolve_stage_host_file_source(&hf.source, &recipe_root) {
                     Some(p) => p,
                     None => {
                         if hf.optional {
@@ -601,17 +648,17 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                 }
             }
 
-            // Scp the script + execute.
-            let script_path = recipe_root.join(&stage.script);
-            let dest_script = format!("{tempdir}/script.sh");
-            self.orch
-                .copy_to_vm(&vm_id, &script_path, &dest_script)
-                .map_err(|e| anyhow::anyhow!("stage '{}': scp script: {e}", stage.name))?;
-            let _ = self.orch.exec(
+            // Scp the stage action scripts + execute the effective
+            // idempotence contract. Legacy stages keep the historical
+            // `/tmp/.../script.sh` path so existing diagnostics and tests
+            // remain stable.
+            let stage_scripts = materialize_stage_action_scripts(
+                self.orch.as_ref(),
                 &vm_id,
-                &["chmod", "+x", dest_script.as_str()],
-                &ExecOptions::default(),
-            );
+                &recipe_root,
+                stage,
+                &tempdir,
+            )?;
 
             let user = stage
                 .user
@@ -625,7 +672,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                 cwd: Some(cwd.as_str()),
                 env: env_borrowed,
                 user: Some(user.as_str()),
-                timeout: Some(Duration::from_secs(stage.timeout_secs)),
+                timeout: stage_exec_timeout(stage.timeout_secs),
             };
 
             // SC22 C1e: per-stage cache invalidation marker. The
@@ -657,10 +704,14 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             }
 
             let started = Instant::now();
-            let outcome = self
-                .orch
-                .exec(&vm_id, &[dest_script.as_str()], &exec_opts)
-                .map_err(|e| anyhow::anyhow!("stage '{}': exec: {e}", stage.name))?;
+            let outcome = run_stage_idempotence_contract(
+                self.orch.as_ref(),
+                &vm_id,
+                stage,
+                &stage_scripts,
+                &exec_opts,
+            )
+            .map_err(|e| anyhow::anyhow!("stage '{}': exec: {e}", stage.name))?;
             let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
 
             // Surface stage stdout/stderr — both on failure (always
@@ -722,7 +773,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                         .shutdown
                         .finalize_user
                         .clone()
-                        .or_else(|| recipe.stages.iter().rev().find_map(|s| s.user.clone()))
+                        .or_else(|| execution_stages.iter().rev().find_map(|s| s.user.clone()))
                         .unwrap_or_else(|| platform_default_user(&self.platform).to_string());
                     let env_map: std::collections::HashMap<&str, &str> =
                         std::collections::HashMap::new();
@@ -770,6 +821,8 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                     arch: self.arch.clone(),
                     base_image: recipe.base.image.clone(),
                     base_image_digest: base_digest.clone(),
+                    image_actual_size_bytes: None,
+                    image_logical_size_bytes: None,
                     failure: Some(failure.clone()),
                     stages: stage_reports.clone(),
                 },
@@ -797,6 +850,8 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                     arch: self.arch.clone(),
                     base_image: recipe.base.image.clone(),
                     base_image_digest: base_digest.clone(),
+                    image_actual_size_bytes: None,
+                    image_logical_size_bytes: None,
                     failure: Some(
                         "build failed: see stage outcomes (last stage exit code != 0)".to_string(),
                     ),
@@ -837,6 +892,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             let _ = cache.put(&cache_key, &image_name);
         }
 
+        let image_size = self.image_size_for(&image_name);
         self.write_build_report(
             &cache_key,
             &BuildReport {
@@ -848,7 +904,9 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                 backend: self.backend_id.clone(),
                 arch: self.arch.clone(),
                 base_image: recipe.base.image.clone(),
-                base_image_digest: base_digest,
+                base_image_digest: base_digest.clone(),
+                image_actual_size_bytes: image_size.and_then(|size| size.actual_bytes),
+                image_logical_size_bytes: image_size.and_then(|size| size.logical_bytes),
                 failure: None,
                 stages: stage_reports,
             },
@@ -856,6 +914,11 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         Ok(BuildOutcome {
             image_name,
             cache_key,
+            backend: self.backend_id.clone(),
+            arch: self.arch.clone(),
+            base_image: recipe.base.image.clone(),
+            base_image_digest: base_digest,
+            image_size,
             cache_hit: false,
             stages: stage_outcomes,
             stage_cache_keys,
@@ -949,6 +1012,21 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         let latest_path = self.work_dir.join("build-report.json");
         let _ = write_report_file(&latest_path, &bytes);
     }
+
+    fn image_size_for(&self, image_name: &str) -> Option<VmImageSize> {
+        match self.orch.image_size(image_name) {
+            Ok(size) if !size.is_empty() => Some(size),
+            Ok(_) | Err(VmError::NotAvailable(_)) | Err(VmError::NotFound(_)) => None,
+            Err(error) => {
+                tracing::debug!(
+                    image = image_name,
+                    error = %error,
+                    "image size lookup failed"
+                );
+                None
+            }
+        }
+    }
 }
 
 fn write_report_file(path: &Path, bytes: &[u8]) -> bool {
@@ -985,6 +1063,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         opts: &BuildOptions,
         cache_key: CacheKey,
         stage_cache_keys: Vec<(usize, CacheKey)>,
+        base_image_digest: String,
     ) -> anyhow::Result<BuildOutcome> {
         let tag = opts
             .tag_override
@@ -1009,8 +1088,9 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             no_cache: opts.no_cache,
         };
 
+        let scoped_recipe = recipe_for_build_target(recipe, opts.target);
         let started = Instant::now();
-        let outcome = build_devcontainer_image(recipe, &recipe_root, &full_tag, &dc_opts)
+        let outcome = build_devcontainer_image(&scoped_recipe, &recipe_root, &full_tag, &dc_opts)
             .map_err(|e| anyhow::anyhow!("devcontainer build: {e}"))?;
         let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
 
@@ -1062,13 +1142,57 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             }
         }
 
+        let image_size = if outcome.build_skipped {
+            None
+        } else {
+            devcontainer_image_size(&full_tag)
+        };
         Ok(BuildOutcome {
             image_name: full_tag,
             cache_key,
+            backend: "docker".to_string(),
+            arch: self.arch.clone(),
+            base_image: recipe.base.image.clone(),
+            base_image_digest,
+            image_size,
             cache_hit: false,
             stages,
             stage_cache_keys,
         })
+    }
+}
+
+fn cache_scope_for_build_target(target: BuildTarget) -> CacheStageScope {
+    match target {
+        BuildTarget::Layer3ProjectImage => CacheStageScope::Layer3,
+        BuildTarget::FullGraph => CacheStageScope::FullGraph,
+    }
+}
+
+fn selected_stages_for_build_target(recipe: &Recipe, target: BuildTarget) -> Vec<&Stage> {
+    match target {
+        BuildTarget::Layer3ProjectImage => recipe.layer3_stages().iter().collect(),
+        BuildTarget::FullGraph => recipe.execution_stages(),
+    }
+}
+
+fn recipe_for_build_target(recipe: &Recipe, target: BuildTarget) -> Recipe {
+    match target {
+        BuildTarget::FullGraph => recipe.clone(),
+        BuildTarget::Layer3ProjectImage if !recipe.has_explicit_stage_groups() => recipe.clone(),
+        BuildTarget::Layer3ProjectImage => {
+            let mut scoped = recipe.clone();
+            scoped.layer4 = Default::default();
+            scoped
+        }
+    }
+}
+
+fn devcontainer_image_size(image_name: &str) -> Option<VmImageSize> {
+    let docker = ah_vm::backends::docker::DockerOrchestrator::detect()?;
+    match docker.image_size(image_name) {
+        Ok(size) if !size.is_empty() => Some(size),
+        _ => None,
     }
 }
 
@@ -1125,6 +1249,13 @@ fn platform_default_user(platform: &str) -> &'static str {
     match platform {
         "macos" => "admin",
         _ => "agent",
+    }
+}
+
+fn stage_exec_timeout(timeout_secs: u64) -> Option<Duration> {
+    match timeout_secs {
+        0 => None,
+        secs => Some(Duration::from_secs(secs)),
     }
 }
 
@@ -1186,6 +1317,123 @@ fn run_image_capture_hygiene<O: VmOrchestrator + ?Sized>(
     Ok(())
 }
 
+#[derive(Clone, Debug)]
+struct MaterializedStageScripts {
+    check: Option<String>,
+    repair: String,
+    verify: Option<String>,
+}
+
+fn materialize_stage_action_scripts<O: VmOrchestrator + ?Sized>(
+    orch: &O,
+    vm_id: &VmId,
+    recipe_root: &Path,
+    stage: &Stage,
+    tempdir: &str,
+) -> anyhow::Result<MaterializedStageScripts> {
+    if !stage.has_explicit_idempotence() {
+        let dest_script = format!("{tempdir}/script.sh");
+        copy_stage_action_script(orch, vm_id, recipe_root, &stage.script, &dest_script)
+            .map_err(|e| anyhow::anyhow!("stage '{}': scp script: {e}", stage.name))?;
+        return Ok(MaterializedStageScripts {
+            check: None,
+            repair: dest_script,
+            verify: None,
+        });
+    }
+
+    let check = stage.check_script().map(|script| {
+        let dest = format!("{tempdir}/check.sh");
+        copy_stage_action_script(orch, vm_id, recipe_root, script, &dest)
+            .map(|()| dest)
+            .map_err(|e| anyhow::anyhow!("stage '{}': scp check script: {e}", stage.name))
+    });
+    let repair = {
+        let dest = format!("{tempdir}/repair.sh");
+        copy_stage_action_script(orch, vm_id, recipe_root, stage.repair_script(), &dest)
+            .map(|()| dest)
+            .map_err(|e| anyhow::anyhow!("stage '{}': scp repair script: {e}", stage.name))?
+    };
+    let verify = stage.verify_script().map(|script| {
+        let dest = format!("{tempdir}/verify.sh");
+        copy_stage_action_script(orch, vm_id, recipe_root, script, &dest)
+            .map(|()| dest)
+            .map_err(|e| anyhow::anyhow!("stage '{}': scp verify script: {e}", stage.name))
+    });
+
+    Ok(MaterializedStageScripts {
+        check: check.transpose()?,
+        repair,
+        verify: verify.transpose()?,
+    })
+}
+
+fn copy_stage_action_script<O: VmOrchestrator + ?Sized>(
+    orch: &O,
+    vm_id: &VmId,
+    recipe_root: &Path,
+    script: &str,
+    dest_script: &str,
+) -> anyhow::Result<()> {
+    let script_path = recipe_root.join(script);
+    orch.copy_to_vm(vm_id, &script_path, dest_script)?;
+    let _ = orch.exec(
+        vm_id,
+        &["chmod", "+x", dest_script],
+        &ExecOptions::default(),
+    );
+    Ok(())
+}
+
+fn run_stage_idempotence_contract<O: VmOrchestrator + ?Sized>(
+    orch: &O,
+    vm_id: &VmId,
+    stage: &Stage,
+    scripts: &MaterializedStageScripts,
+    exec_opts: &ExecOptions<'_>,
+) -> Result<ExecResult, VmError> {
+    if !stage.has_explicit_idempotence() {
+        return orch.exec(vm_id, &[scripts.repair.as_str()], exec_opts);
+    }
+
+    let mut combined = ExecResult {
+        exit_code: 0,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+    };
+
+    let mut needs_repair = true;
+    if let Some(check) = &scripts.check {
+        let check_result = orch.exec(vm_id, &[check.as_str()], exec_opts)?;
+        needs_repair = check_result.exit_code != 0;
+        append_exec_result(&mut combined, check_result);
+    }
+
+    if needs_repair {
+        let repair_result = orch.exec(vm_id, &[scripts.repair.as_str()], exec_opts)?;
+        let repair_exit = repair_result.exit_code;
+        append_exec_result(&mut combined, repair_result);
+        if repair_exit != 0 {
+            combined.exit_code = repair_exit;
+            return Ok(combined);
+        }
+    }
+
+    if let Some(verify) = &scripts.verify {
+        let verify_result = orch.exec(vm_id, &[verify.as_str()], exec_opts)?;
+        let verify_exit = verify_result.exit_code;
+        append_exec_result(&mut combined, verify_result);
+        combined.exit_code = verify_exit;
+    }
+
+    Ok(combined)
+}
+
+fn append_exec_result(combined: &mut ExecResult, result: ExecResult) {
+    combined.stdout.extend(result.stdout);
+    combined.stderr.extend(result.stderr);
+}
+
 fn vm_mount_mode_for_stage_share(
     stage_name: &str,
     share: &StageShare,
@@ -1221,6 +1469,19 @@ fn host_platform() -> &'static str {
     }
 }
 
+fn recipe_crosses_host_os(host_platform: &str, base_family: &str) -> bool {
+    let guest_platform = if base_family.starts_with("macos-") {
+        Some("macos")
+    } else if base_family.starts_with("linux-") {
+        Some("linux")
+    } else if base_family.starts_with("windows-") {
+        Some("windows")
+    } else {
+        None
+    };
+    guest_platform.is_some_and(|guest| guest != host_platform)
+}
+
 fn resolve_env_path(src: &str) -> Option<PathBuf> {
     let mut out = String::with_capacity(src.len());
     let bytes = src.as_bytes();
@@ -1248,6 +1509,15 @@ fn resolve_env_path(src: &str) -> Option<PathBuf> {
         }
     }
     Some(PathBuf::from(out))
+}
+
+fn resolve_stage_host_file_source(src: &str, recipe_root: &Path) -> Option<PathBuf> {
+    let path = resolve_env_path(src)?;
+    if path.is_relative() {
+        Some(recipe_root.join(path))
+    } else {
+        Some(path)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1301,6 +1571,7 @@ pub struct MockOrchestrator {
     inner: ah_vm::mock::MockVmOrchestrator,
     extra_calls: Mutex<Vec<String>>,
     next_image_digest: Mutex<Option<String>>,
+    missing_images: Mutex<BTreeSet<String>>,
     graceful_stop_timeouts_remaining: Mutex<usize>,
     graceful_stop_timeout_secs: Mutex<Vec<Option<u64>>>,
     stage_exec_timeout_secs: Mutex<Vec<Option<u64>>>,
@@ -1321,6 +1592,7 @@ impl MockOrchestrator {
             inner: ah_vm::mock::MockVmOrchestrator::new(),
             extra_calls: Mutex::new(Vec::new()),
             next_image_digest: Mutex::new(Some("sha256:mock-base-image".to_string())),
+            missing_images: Mutex::new(BTreeSet::new()),
             graceful_stop_timeouts_remaining: Mutex::new(0),
             graceful_stop_timeout_secs: Mutex::new(Vec::new()),
             stage_exec_timeout_secs: Mutex::new(Vec::new()),
@@ -1332,6 +1604,11 @@ impl MockOrchestrator {
     /// Set the digest returned by `image_digest`.
     pub fn set_image_digest(&self, digest: &str) {
         *self.next_image_digest.lock().unwrap() = Some(digest.to_string());
+    }
+
+    /// Make `image_digest` report a missing provider image for `image`.
+    pub fn mark_image_missing(&self, image: &str) {
+        self.missing_images.lock().unwrap().insert(image.to_string());
     }
 
     /// Make the next N graceful stop calls return [`VmError::Timeout`].
@@ -1502,6 +1779,9 @@ impl VmOrchestrator for MockOrchestrator {
     }
     fn image_digest(&self, image: &str) -> Result<String, VmError> {
         self.extra_calls.lock().unwrap().push(format!("image_digest:{image}"));
+        if self.missing_images.lock().unwrap().contains(image) {
+            return Err(VmError::NotFound(image.to_string()));
+        }
         Ok(self
             .next_image_digest
             .lock()
@@ -1515,6 +1795,13 @@ impl VmOrchestrator for MockOrchestrator {
     }
     fn image_created_at(&self, image: &str) -> Result<chrono::DateTime<chrono::Utc>, VmError> {
         self.inner.image_created_at(image)
+    }
+    fn image_size(&self, image: &str) -> Result<VmImageSize, VmError> {
+        self.extra_calls.lock().unwrap().push(format!("image_size:{image}"));
+        Ok(VmImageSize {
+            actual_bytes: Some(4096),
+            logical_bytes: Some(8192),
+        })
     }
 }
 
@@ -1679,6 +1966,320 @@ tags = ["latest"]
         );
     }
 
+    // The assertion compares the argument passed to `copy_to_vm` against a
+    // path built with `PathBuf::join`, which yields OS-native separators.
+    // The recipe TOML supplies the relative source as `scripts/dev-vm/...`
+    // with forward slashes; on Linux/macOS that literal survives the join
+    // and matches the expected form, but Windows PathBuf preserves whatever
+    // separator style each component came in with, producing a mixed
+    // `<tmp>\scripts/dev-vm/...` that trips the string equality check even
+    // though the underlying file resolves correctly. Gate to the platforms
+    // where the assertion is authoritative; the resolver itself continues
+    // to run on Windows.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn driver_resolves_relative_stage_host_files_from_recipe_root() {
+        let log_path = test_log_path("stage-host-files-recipe-root");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(
+            &root.join("stages").join("bootstrap.sh"),
+            "#!/bin/sh\necho bootstrap\n",
+        );
+        let helper_rel = Path::new("scripts")
+            .join("dev-vm")
+            .join("stages")
+            .join("agent-harbor-project-common.sh");
+        let helper_abs = root.join(&helper_rel);
+        write(&helper_abs, "#!/bin/sh\n");
+
+        let recipe_toml = r#"
+[recipe]
+name = "demo"
+description = "demo"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+image = "ah-linux-nixos-base"
+family = "linux-nixos-24.11"
+
+[[stage]]
+name = "bootstrap"
+script = "stages/bootstrap.sh"
+user = "agent"
+
+[[stage.host_file]]
+source = "scripts/dev-vm/stages/agent-harbor-project-common.sh"
+dest = "/tmp/ah-vm-build/helpers/project-common.sh"
+mode = "0644"
+
+[output]
+tags = ["latest"]
+"#;
+        let recipe = Recipe::from_str(recipe_toml).unwrap();
+        let mock = Arc::new(MockOrchestrator::new());
+        let cache_dir = tempfile::tempdir().unwrap();
+        let work_dir = tempfile::tempdir().unwrap();
+        let driver: RecipeDriver<MockOrchestrator> =
+            RecipeDriver::new(mock.clone(), work_dir.path().to_path_buf())
+                .with_cache(ImageCache::open_at(cache_dir.path().to_path_buf()).unwrap());
+
+        driver
+            .build(
+                &recipe,
+                recipe_toml.as_bytes(),
+                root.to_path_buf(),
+                BuildOptions::default(),
+                "sha256:test-ah",
+            )
+            .expect("build");
+
+        let copy_calls = mock.inner.calls_for("copy_to_vm");
+        write(
+            &log_path,
+            &format!(
+                "recipe_root={}\nhelper_abs={}\ncopy_calls={copy_calls:#?}\n",
+                root.display(),
+                helper_abs.display()
+            ),
+        );
+        let host_file_copy = copy_calls
+            .iter()
+            .find(|call| {
+                call.args.get(2).is_some_and(|guest_path| {
+                    guest_path == "/tmp/ah-vm-build/helpers/project-common.sh"
+                })
+            })
+            .expect("host_file copy_to_vm call");
+        assert_eq!(
+            host_file_copy.args.get(1).map(String::as_str),
+            Some(helper_abs.to_string_lossy().as_ref()),
+            "relative stage.host_file sources must be copied from recipe_root, not the process cwd; diagnostic log: {}",
+            log_path.display()
+        );
+        assert!(
+            Path::new(&host_file_copy.args[1]).is_absolute(),
+            "copy_to_vm should receive an absolute recipe-root path for relative host_file sources; diagnostic log: {}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn driver_executes_explicit_layer_stage_graph_in_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for script in [
+            "l3-check.sh",
+            "l3-repair.sh",
+            "l3-verify.sh",
+            "l4-check.sh",
+            "l4-repair.sh",
+            "l4-verify.sh",
+        ] {
+            write(&root.join("stages").join(script), "#!/bin/sh\nexit 0\n");
+        }
+
+        let recipe_toml = r#"
+[recipe]
+name = "demo"
+description = "demo"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+image = "ah-linux-nixos-base"
+family = "linux-nixos-24.11"
+
+[[layer3.stage]]
+name = "project-image"
+script = "stages/l3-repair.sh"
+user = "agent"
+
+[layer3.stage.idempotence.check]
+script = "stages/l3-check.sh"
+
+[layer3.stage.idempotence.repair]
+script = "stages/l3-repair.sh"
+
+[layer3.stage.idempotence.verify]
+script = "stages/l3-verify.sh"
+
+[[layer4.stage]]
+name = "starting-point"
+script = "stages/l4-repair.sh"
+user = "agent"
+
+[layer4.stage.idempotence.check]
+script = "stages/l4-check.sh"
+
+[layer4.stage.idempotence.repair]
+script = "stages/l4-repair.sh"
+
+[layer4.stage.idempotence.verify]
+script = "stages/l4-verify.sh"
+
+[output]
+tags = ["latest"]
+"#;
+        let recipe = Recipe::from_str(recipe_toml).unwrap();
+        let mock = Arc::new(MockOrchestrator::new());
+        let driver: RecipeDriver<MockOrchestrator> = RecipeDriver::new(
+            mock.clone(),
+            tempfile::tempdir().unwrap().path().to_path_buf(),
+        )
+        .with_cache(
+            ImageCache::open_at(tempfile::tempdir().unwrap().path().to_path_buf()).unwrap(),
+        );
+
+        let outcome = driver
+            .build(
+                &recipe,
+                recipe_toml.as_bytes(),
+                root.to_path_buf(),
+                BuildOptions {
+                    target: BuildTarget::FullGraph,
+                    ..BuildOptions::default()
+                },
+                "sha256:test-ah",
+            )
+            .expect("build");
+        assert_eq!(
+            outcome.stages.iter().map(|stage| stage.name.as_str()).collect::<Vec<_>>(),
+            vec!["project-image", "starting-point"]
+        );
+
+        let stage_execs = mock
+            .inner
+            .calls_for("exec")
+            .into_iter()
+            .filter_map(|call| call.args.get(1).cloned())
+            .filter(|arg| {
+                arg.ends_with("/check.sh")
+                    || arg.ends_with("/repair.sh")
+                    || arg.ends_with("/verify.sh")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            stage_execs,
+            vec![
+                "/tmp/ah-vm-build-project-image/check.sh",
+                "/tmp/ah-vm-build-project-image/verify.sh",
+                "/tmp/ah-vm-build-starting-point/check.sh",
+                "/tmp/ah-vm-build-starting-point/verify.sh",
+            ],
+            "successful check should skip repair while preserving Layer-3 then Layer-4 order"
+        );
+    }
+
+    #[test]
+    fn idempotence_contract_repairs_after_failed_check_and_then_verifies() {
+        let recipe = Recipe::from_str(
+            r#"
+[recipe]
+name = "demo"
+description = "demo"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+image = "ah-linux-nixos-base"
+family = "linux-nixos-24.11"
+
+[[layer3.stage]]
+name = "project-image"
+script = "stages/repair.sh"
+user = "agent"
+
+[layer3.stage.idempotence.check]
+script = "stages/check.sh"
+
+[layer3.stage.idempotence.repair]
+script = "stages/repair.sh"
+
+[layer3.stage.idempotence.verify]
+script = "stages/verify.sh"
+
+[output]
+tags = ["latest"]
+"#,
+        )
+        .expect("recipe parses");
+        let stage = recipe.layer3_stages().first().expect("stage").clone();
+
+        let mock = MockOrchestrator::new();
+        let vm_id = mock
+            .create_vm(&VmCreateOptions {
+                name: Some("idempotence-test"),
+                image: "base",
+                cpus: None,
+                memory_mb: None,
+                disk_gb: None,
+                mounts: Vec::new(),
+                ssh_user: None,
+                cloud_init: None,
+            })
+            .expect("create vm");
+        mock.start_vm(&vm_id).expect("start vm");
+        mock.inner.clear_calls();
+        mock.inner.push_exec_response(ExecResult {
+            exit_code: 1,
+            stdout: b"check\n".to_vec(),
+            stderr: Vec::new(),
+        });
+        mock.inner.push_exec_response(ExecResult {
+            exit_code: 0,
+            stdout: b"repair\n".to_vec(),
+            stderr: Vec::new(),
+        });
+        mock.inner.push_exec_response(ExecResult {
+            exit_code: 0,
+            stdout: b"verify\n".to_vec(),
+            stderr: Vec::new(),
+        });
+
+        let scripts = MaterializedStageScripts {
+            check: Some("/tmp/ah-vm-build-project-image/check.sh".to_string()),
+            repair: "/tmp/ah-vm-build-project-image/repair.sh".to_string(),
+            verify: Some("/tmp/ah-vm-build-project-image/verify.sh".to_string()),
+        };
+
+        let result = run_stage_idempotence_contract(
+            &mock,
+            &vm_id,
+            &stage,
+            &scripts,
+            &ExecOptions::default(),
+        )
+        .expect("run idempotence contract");
+
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(
+            String::from_utf8(result.stdout).unwrap(),
+            "check\nrepair\nverify\n"
+        );
+        let stage_execs = mock
+            .inner
+            .calls_for("exec")
+            .into_iter()
+            .map(|call| call.args[1].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            stage_execs,
+            vec![
+                "/tmp/ah-vm-build-project-image/check.sh",
+                "/tmp/ah-vm-build-project-image/repair.sh",
+                "/tmp/ah-vm-build-project-image/verify.sh",
+            ],
+            "failed check must run repair before verify"
+        );
+    }
+
+    // The watchdog fixture is a shell script (`#!/bin/sh`) that the driver
+    // invokes directly to record its VM id. Windows cannot execute a shell
+    // script without a bundled interpreter (no chmod +x, no shebang
+    // dispatch), so the recorder never writes its args file and the
+    // assertion times out on an empty read. Gate to platforms where the
+    // fixture can execute; the watchdog product code itself is
+    // OS-agnostic and covered on those platforms.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn driver_arms_external_cleanup_watchdog_for_build_vm() {
         let log_path = test_log_path("build-vm-cleanup-watchdog");
@@ -1780,19 +2381,22 @@ tags = ["latest"]
             args_after_vm_id: Vec::new(),
         };
         let vm_id = "temporary-build-vm".to_string();
-        command.spawn_for_vm(&vm_id).expect("watchdog should spawn");
+        let watchdog_pid = command.spawn_for_vm(&vm_id).expect("watchdog should spawn");
 
         let mut child_pgid = String::new();
         for _ in 0..50 {
             if let Ok(contents) = std::fs::read_to_string(&pgid_file) {
-                child_pgid = contents;
-                break;
+                if !contents.trim().is_empty() {
+                    child_pgid = contents;
+                    break;
+                }
             }
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(
             !child_pgid.trim().is_empty(),
-            "watchdog did not record its process group"
+            "watchdog pid {watchdog_pid} did not record its process group in {}",
+            pgid_file.display()
         );
         let parent_pgid_output = Command::new("ps")
             .args(["-o", "pgid=", "-p", &std::process::id().to_string()])
@@ -1872,9 +2476,8 @@ graceful_timeout_secs = 137
         );
     }
 
-    #[test]
-    fn driver_passes_stage_timeout_to_stage_exec() {
-        let log_path = test_log_path("recipe-stage-timeout");
+    fn assert_stage_exec_timeout(timeout_secs: Option<u64>, expected: Option<u64>, log_name: &str) {
+        let log_path = test_log_path(log_name);
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         write(&root.join("first.sh"), "#!/bin/sh\necho first\n");
@@ -1887,11 +2490,14 @@ graceful_timeout_secs = 137
         .with_cache(
             ImageCache::open_at(tempfile::tempdir().unwrap().path().to_path_buf()).unwrap(),
         );
-        let recipe_toml = r#"
+        let timeout_toml =
+            timeout_secs.map_or_else(String::new, |secs| format!("timeout_secs = {secs}\n"));
+        let recipe_toml = format!(
+            r#"
 [recipe]
 name = "demo"
 description = "demo"
-output_image_pattern = "ah-{family}-{project}"
+output_image_pattern = "ah-{{family}}-{{project}}"
 
 [base]
 image = "ah-linux-nixos-base"
@@ -1901,15 +2507,16 @@ family = "linux-nixos-24.11"
 name = "first"
 script = "first.sh"
 user = "agent"
-timeout_secs = 23
+{timeout_toml}
 
 [output]
 tags = ["latest"]
-"#;
+"#
+        );
 
         driver
             .build(
-                &Recipe::from_str(recipe_toml).unwrap(),
+                &Recipe::from_str(&recipe_toml).unwrap(),
                 recipe_toml.as_bytes(),
                 root.to_path_buf(),
                 BuildOptions::default(),
@@ -1924,10 +2531,25 @@ tags = ["latest"]
         );
         assert_eq!(
             observed,
-            vec![Some(23)],
+            vec![expected],
             "recipe [[stage]].timeout_secs must reach the VM backend for lifecycle cleanup enforcement; diagnostic log: {}",
             log_path.display()
         );
+    }
+
+    #[test]
+    fn driver_passes_default_stage_timeout_to_stage_exec() {
+        assert_stage_exec_timeout(None, Some(1800), "recipe-stage-timeout-default");
+    }
+
+    #[test]
+    fn driver_passes_nonzero_stage_timeout_to_stage_exec() {
+        assert_stage_exec_timeout(Some(23), Some(23), "recipe-stage-timeout-nonzero");
+    }
+
+    #[test]
+    fn driver_maps_zero_stage_timeout_to_unbounded_stage_exec() {
+        assert_stage_exec_timeout(Some(0), None, "recipe-stage-timeout-zero");
     }
 
     #[test]

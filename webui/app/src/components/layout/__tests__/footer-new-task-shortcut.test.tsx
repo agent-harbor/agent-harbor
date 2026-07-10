@@ -24,7 +24,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, cleanup, fireEvent } from '@solidjs/testing-library';
+import { render, cleanup, fireEvent, screen } from '@solidjs/testing-library';
 import { MemoryRouter, Route } from '@solidjs/router';
 import { Footer } from '../Footer';
 import { DraftContext } from '~/contexts/DraftContext';
@@ -146,5 +146,19 @@ describe('Footer keyboard shortcuts', () => {
     fireEvent.keyDown(textarea, { key: 'n', ctrlKey: true });
 
     expect(createDraft).not.toHaveBeenCalled();
+  });
+
+  it('keeps verbose shortcut hints off phone-width layouts', () => {
+    const createDraft = vi.fn();
+    renderFooter(createDraft, { platform: 'Linux x86_64' });
+
+    const newTaskButton = screen.getByRole('button', { name: 'New draft task (Ctrl+N)' });
+    const shortcutPrefix = newTaskButton.querySelector('span');
+    const shortcutToolbar = screen.getByRole('toolbar', { name: 'Keyboard shortcuts' });
+
+    expect(shortcutPrefix?.className).toContain('hidden');
+    expect(shortcutPrefix?.className).toContain('sm:inline');
+    expect(shortcutToolbar.className).toContain('hidden');
+    expect(shortcutToolbar.className).toContain('sm:flex');
   });
 });

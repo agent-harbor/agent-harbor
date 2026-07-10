@@ -520,15 +520,36 @@ pub struct AcpAgentSession {
     /// so an unset redirect leaves today's behavior unchanged.
     command_redirect: Arc<std::sync::Mutex<CommandRedirect>>,
 
-    /// SSH-Remote-Sessions per-command allowlist file (M12). When `Some`, this
-    /// session's agent runs in command-trace *allowlist mode*: the same path is
-    /// exported to the agent as `AH_CMDTRACE_ALLOWLIST_FILE` so its command-trace
-    /// shim rewrite-routes ONLY the declared tool commands the client appends
-    /// here (from the agent's `session/update` `tool_call`), leaving the agent's
-    /// internal helper execs local. Set for self-exec agents that also fork many
-    /// helpers (claude-agent-acp) under a remote session; `None` otherwise, so
-    /// local sessions and always-route agents (codex) are unaffected.
-    allowlist_file: Arc<Option<PathBuf>>,
+    /// SSH-Remote-Sessions per-command allowlist SERVICE (M20). When `Some`, this
+    /// session owns an in-process, server-owned allowlist: a small unix-socket
+    /// `CommandTraceServer` (bound to `AH_CMDTRACE_ALLOWLIST_SOCKET`, exported to
+    /// the agent) answers the agent shim's atomic `AllowlistMatchConsume` RPCs with
+    /// consume-on-match. The ACP client (this process) is an in-process writer of
+    /// the SAME shared allowlist: it inserts each declared tool command (learned
+    /// from `session/update` `tool_call`) BEFORE the agent self-execs it. Holding
+    /// the service here keeps its socket server task alive for the session (dropped
+    /// on session teardown). `None` when allowlist mode is off or the service could
+    /// not be started (routing then fails safe to Local, matching the shim's
+    /// no-match-runs-local semantics). This is the SOLE allowlist transport (the
+    /// legacy `AH_CMDTRACE_ALLOWLIST_FILE` file transport was retired in M20).
+    /// @spec specs/Public/Proxy-Driven-Command-Routing.md
+    allowlist_service: Arc<Option<AllowlistService>>,
+}
+
+/// The session-owned allowlist service: the shared authoritative allowlist plus
+/// a shutdown guard that stops the socket server task when the session (and all
+/// its clones) drop. See [`AcpAgentSession::allowlist_service`].
+struct AllowlistService {
+    /// The authoritative allowlist, shared with the socket server task. The ACP
+    /// client inserts into this in-process; the shim consumes from it via RPC.
+    allowlist: ah_command_trace_server::SharedAllowlist,
+    /// Dropping this sender signals the `CommandTraceServer::run` task to stop
+    /// (its shutdown receiver observes the closed channel), tearing down the
+    /// socket when the session ends.
+    _shutdown: tokio::sync::oneshot::Sender<()>,
+    /// Keeps the socket's temp directory alive for the session (a short path,
+    /// avoiding the unix-socket path-length limit); removed on drop.
+    _dir: tempfile::TempDir,
 }
 
 impl AcpAgentSession {
@@ -580,7 +601,7 @@ impl AcpAgentSession {
             ended: Arc::new(Mutex::new(false)),
             shared_process: None,
             command_redirect,
-            allowlist_file: Arc::new(None),
+            allowlist_service: Arc::new(None),
         })
     }
 
@@ -646,7 +667,7 @@ impl AcpAgentSession {
             ended: Arc::new(Mutex::new(false)),
             shared_process: Some(shared_process),
             command_redirect,
-            allowlist_file: Arc::new(None),
+            allowlist_service: Arc::new(None),
         })
     }
 
@@ -763,15 +784,14 @@ impl AcpAgentSession {
             "Spawning ACP agent subprocess"
         );
 
-        // SSH-Remote-Sessions per-command allowlist (M12): for a self-exec agent
-        // that also forks many internal helpers (claude-agent-acp) under a remote
-        // session, we cannot route ALL of its execs to the remote (its helpers
-        // must stay local or ACP init breaks). Instead we hand the agent's
-        // command-trace shim a per-command allowlist file: it rewrite-routes ONLY
-        // the tool commands we append here (learned from the agent's
-        // `session/update` `tool_call`), leaving helpers local. Create the (empty)
-        // file now and export its path to the agent as `AH_CMDTRACE_ALLOWLIST_FILE`
-        // so its shim consults it; the client-side writer lives in
+        // SSH-Remote-Sessions per-command allowlist (M12/M20): for a self-exec
+        // agent that also forks many internal helpers (claude-agent-acp) under a
+        // remote session, we cannot route ALL of its execs to the remote (its
+        // helpers must stay local or ACP init breaks). Instead we stand up a
+        // server-owned per-command allowlist and export its socket to the agent as
+        // `AH_CMDTRACE_ALLOWLIST_SOCKET`: the shim rewrite-routes ONLY the tool
+        // commands we insert here (learned from the agent's `session/update`
+        // `tool_call`), leaving helpers local. The client-side writer lives in
         // `process_agent_line_static`. Gated on a real remote session so local
         // behavior is byte-for-byte unchanged.
         let mut agent_env_vars = self.config.agent_env_vars.clone();
@@ -791,45 +811,67 @@ impl AcpAgentSession {
         if remote_session
             && crate::agent_init::agent_uses_command_allowlist(&self.config.agent_command.binary)
         {
-            let path = std::env::temp_dir().join(format!(
-                "ah-cmdtrace-allowlist-{}-{}.list",
-                std::process::id(),
-                self.entry.session_id()
-            ));
-            // Truncate/create so a stale file from a crashed prior run cannot
-            // pre-authorize an unrelated command.
-            let _ = std::fs::write(&path, b"");
-            agent_env_vars.retain(|(k, _)| k != "AH_CMDTRACE_ALLOWLIST_FILE");
-            agent_env_vars.push((
-                "AH_CMDTRACE_ALLOWLIST_FILE".to_string(),
-                path.display().to_string(),
-            ));
             let real_shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
             agent_env_vars.retain(|(k, _)| k != "AH_CMDTRACE_REAL_SHELL");
             agent_env_vars.push(("AH_CMDTRACE_REAL_SHELL".to_string(), real_shell));
-            match write_claude_remote_bash_hook(&std::env::temp_dir(), self.entry.session_id()) {
-                Ok(hook_path) => {
+            // The Claude Code `PreToolUse` Bash hook is Claude-SPECIFIC: it does
+            // the primary rewrite of Claude's Bash tool (run through a persistent
+            // shell). Other allowlist-class agents (qwen-code) self-exec
+            // `bash -c <cmd>` directly, which the command-trace shim's exec hooks
+            // catch via the allowlist alone, so we do NOT write an irrelevant
+            // Claude hook for them (qwen would ignore the `_meta.claudeCode`
+            // field regardless). @spec specs/Public/SSH-Remote-Sessions.md §4.5
+            if crate::agent_init::agent_uses_claude_bash_hook(&self.config.agent_command.binary) {
+                match write_claude_remote_bash_hook(&std::env::temp_dir(), self.entry.session_id())
+                {
+                    Ok(hook_path) => {
+                        debug!(
+                            session_id = %self.entry.session_id(),
+                            hook_path = %hook_path.display(),
+                            "Enabled ACP agent Claude remote Bash hook"
+                        );
+                        claude_remote_bash_hook = Some(hook_path);
+                    }
+                    Err(err) => {
+                        warn!(
+                            session_id = %self.entry.session_id(),
+                            error = %err,
+                            "Failed to create ACP agent Claude remote Bash hook"
+                        );
+                    }
+                }
+            }
+            // M20: stand up the server-owned allowlist SERVICE — the SOLE
+            // allowlist transport (consume-on-match). Bind a small unix-socket
+            // CommandTraceServer holding a shared Allowlist, export its path to
+            // the agent as `AH_CMDTRACE_ALLOWLIST_SOCKET`, and keep the shared
+            // handle so the ACP client can insert declared tool commands
+            // in-process while the agent's shim consumes via RPC.
+            match self.start_allowlist_service().await {
+                Ok((socket_path, service)) => {
+                    agent_env_vars.retain(|(k, _)| k != "AH_CMDTRACE_ALLOWLIST_SOCKET");
+                    agent_env_vars.push((
+                        "AH_CMDTRACE_ALLOWLIST_SOCKET".to_string(),
+                        socket_path.display().to_string(),
+                    ));
                     debug!(
                         session_id = %self.entry.session_id(),
-                        hook_path = %hook_path.display(),
-                        "Enabled ACP agent Claude remote Bash hook"
+                        allowlist_socket = %socket_path.display(),
+                        "Enabled ACP agent command allowlist service (consume-on-match)"
                     );
-                    claude_remote_bash_hook = Some(hook_path);
+                    self.allowlist_service = Arc::new(Some(service));
                 }
                 Err(err) => {
+                    // No file fallback: routing then fails safe to Local (the
+                    // shim runs every exec locally when no allowlist socket is
+                    // configured), which is preferable to losing hermeticity.
                     warn!(
                         session_id = %self.entry.session_id(),
                         error = %err,
-                        "Failed to create ACP agent Claude remote Bash hook"
+                        "Failed to start allowlist service; commands run local (no routing)"
                     );
                 }
             }
-            debug!(
-                session_id = %self.entry.session_id(),
-                allowlist_file = %path.display(),
-                "Enabled ACP agent command allowlist"
-            );
-            self.allowlist_file = Arc::new(Some(path));
         }
 
         let mut init_config = AgentInitConfig::new()
@@ -1118,7 +1160,7 @@ impl AcpAgentSession {
                     &self.entry,
                     &self.agent_process,
                     &init_end_turn,
-                    &self.allowlist_file,
+                    &self.allowlist_service,
                 )
                 .await;
             }
@@ -1462,7 +1504,7 @@ impl AcpAgentSession {
         let workspace_dir = self.config.workspace_dir.clone();
         let shared_stdout_receiver = self.shared_stdout_receiver.clone();
         let entry = self.entry.clone();
-        let allowlist_file = self.allowlist_file.clone();
+        let allowlist_service = self.allowlist_service.clone();
         // In shared mode, we don't have direct access to agent stdin.
         // Terminal/create responses are handled by the access point's message routing.
         let agent_process: Arc<Mutex<Option<AgentProcessHandle>>> = Arc::new(Mutex::new(None));
@@ -1503,7 +1545,7 @@ impl AcpAgentSession {
                     &entry,
                     &agent_process,
                     &end_turn_received,
-                    &allowlist_file,
+                    &allowlist_service,
                 )
                 .await;
             }
@@ -1516,14 +1558,14 @@ impl AcpAgentSession {
             {
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
                 loop {
-                    let count = terminal_executor.lock().await.active_count().await;
+                    let count = terminal_executor.lock().await.running_count().await;
                     if count == 0 {
                         break;
                     }
                     if tokio::time::Instant::now() >= deadline {
                         warn!(
                             session_id = %session_id,
-                            active_commands = count,
+                            running_commands = count,
                             "Timed out waiting for sandbox commands to finish before session end"
                         );
                         break;
@@ -1584,7 +1626,7 @@ impl AcpAgentSession {
         let agent_process = self.agent_process.clone();
         let workspace_dir = self.config.workspace_dir.clone();
         let entry = self.entry.clone();
-        let allowlist_file = self.allowlist_file.clone();
+        let allowlist_service = self.allowlist_service.clone();
 
         // Track whether the agent was intentionally killed after receiving an EndTurn
         // prompt response. On Unix, SIGKILL causes ExitStatus::code() to return None,
@@ -1620,7 +1662,7 @@ impl AcpAgentSession {
                     &entry,
                     &agent_process,
                     &end_turn_received,
-                    &allowlist_file,
+                    &allowlist_service,
                 )
                 .await;
             }
@@ -1656,14 +1698,14 @@ impl AcpAgentSession {
             {
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
                 loop {
-                    let count = terminal_executor.lock().await.active_count().await;
+                    let count = terminal_executor.lock().await.running_count().await;
                     if count == 0 {
                         break;
                     }
                     if tokio::time::Instant::now() >= deadline {
                         warn!(
                             session_id = %session_id,
-                            active_commands = count,
+                            running_commands = count,
                             "Timed out waiting for sandbox commands to finish before session end"
                         );
                         break;
@@ -1729,17 +1771,87 @@ impl AcpAgentSession {
         });
     }
 
+    /// Stand up the session's server-owned allowlist service (M20 step 2).
+    ///
+    /// Binds a small unix-socket [`CommandTraceServer`](ah_command_trace_server::CommandTraceServer)
+    /// holding a fresh shared [`Allowlist`](ah_cmdtrace_allowlist::Allowlist).
+    /// The server answers the agent shim's atomic `AllowlistMatchConsume` RPCs
+    /// (consume-on-match) and `AllowlistInsert` writes; this process also holds
+    /// the same shared handle to insert declared tool commands in-process. The
+    /// socket lives in a short-lived temp dir (kept in the returned service to
+    /// dodge the unix-socket path-length limit). Returns the socket path (to
+    /// export as `AH_CMDTRACE_ALLOWLIST_SOCKET`) and the service handle (to keep
+    /// the server task alive for the session).
+    async fn start_allowlist_service(&self) -> Result<(PathBuf, AllowlistService)> {
+        use ah_command_trace_server::CommandTraceServer;
+
+        let dir = tempfile::Builder::new()
+            .prefix("ah-cmdtrace-allowlist-")
+            .tempdir()
+            .context("create allowlist socket temp dir")?;
+        let socket_path = dir.path().join("allowlist.sock");
+
+        let allowlist: ah_command_trace_server::SharedAllowlist = Arc::new(std::sync::Mutex::new(
+            ah_cmdtrace_allowlist::Allowlist::new(),
+        ));
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+
+        let mut server =
+            CommandTraceServer::new(&socket_path).with_allowlist(Arc::clone(&allowlist));
+        // The allowlist ops are answered by the server's authority; non-allowlist
+        // requests are not expected on this socket, so the handler is a no-op.
+        let handler = move |_req: ah_command_trace_proto::Request| async move {
+            None::<ah_command_trace_proto::Response>
+        };
+        tokio::spawn(async move {
+            if let Err(err) = server.run(handler, shutdown_rx).await {
+                warn!(error = %err, "allowlist service socket server exited with error");
+            }
+        });
+
+        // Wait until the socket is bound so the entry is routable before the
+        // agent starts exec'ing. Bounded so a bind failure falls back to the
+        // file transport instead of hanging session startup.
+        let mut bound = false;
+        for _ in 0..100 {
+            if socket_path.exists() {
+                bound = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        if !bound {
+            anyhow::bail!(
+                "allowlist service socket {} did not bind within timeout",
+                socket_path.display()
+            );
+        }
+
+        Ok((
+            socket_path,
+            AllowlistService {
+                allowlist,
+                _shutdown: shutdown_tx,
+                _dir: dir,
+            },
+        ))
+    }
+
     /// If `line` is a `session/update` `tool_call` / `tool_call_update` carrying
-    /// a shell command, append that command string to the per-command allowlist
-    /// `path` so the agent's command-trace shim will rewrite-route it to the
-    /// remote command-exec service (see the `allowlist_file` field). Extracts the
-    /// command from either `params.update.rawInput.command` (the structured tool
-    /// input) or `params.update.title` (which the claude-agent-acp Bash tool sets
-    /// verbatim to the command). Best-effort and idempotent: a command already
-    /// present is not re-appended, so repeated `tool_call_update`s for the same
-    /// tool-use don't bloat the file. Fails open (never blocks message
-    /// processing).
-    fn maybe_append_allowlisted_command(path: &std::path::Path, line: &str) {
+    /// a shell command, insert that command string into the server-owned
+    /// per-command allowlist `authority` so the agent's command-trace shim will
+    /// rewrite-route it to the remote command-exec service (see the
+    /// `allowlist_service` field). Extracts the command from either
+    /// `params.update.rawInput.command` (the structured tool input) or
+    /// `params.update.title` (which the claude-agent-acp Bash tool sets verbatim to
+    /// the command). Best-effort and idempotent: a command already present is not
+    /// re-inserted, so repeated `tool_call_update`s for the same tool-use don't
+    /// grow the set. Fails open (never blocks message processing).
+    fn maybe_append_allowlisted_command(
+        authority: Option<&ah_command_trace_server::SharedAllowlist>,
+        line: &str,
+    ) {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             return;
         };
@@ -1784,20 +1896,21 @@ impl AcpAgentSession {
         if cmd == "Terminal" {
             return;
         }
-        // Idempotency: skip if this exact command is already allowlisted.
-        if let Ok(existing) = std::fs::read_to_string(path) {
-            if existing.lines().any(|l| l == cmd) {
-                return;
+        // Insert into the server-owned allowlist authority IN-PROCESS (M20, sole
+        // transport). This is the same shared `Allowlist` the socket server hands
+        // to the agent shim's `AllowlistMatchConsume` RPCs, so the entry is
+        // authoritative and consumed exactly once on the tool command's exec.
+        // Insert is idempotent by signature (repeated `tool_call_update`s for the
+        // same tool-use don't grow the set).
+        if let Some(authority) = authority {
+            if let Ok(mut list) = authority.lock() {
+                if list.insert(ah_cmdtrace_allowlist::AllowlistEntry::new(cmd)) {
+                    debug!(
+                        command_len = cmd.len(),
+                        "Inserted ACP agent command into allowlist service"
+                    );
+                }
             }
-        }
-        use std::io::Write as _;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(f, "{cmd}");
-            debug!(
-                allowlist_file = %path.display(),
-                command_len = cmd.len(),
-                "Appended ACP agent command to allowlist"
-            );
         }
     }
 
@@ -1819,6 +1932,64 @@ impl AcpAgentSession {
                 .map(|s| s.to_string())
         };
         id_for_kind("allow_once").or_else(|| id_for_kind("allow_always"))
+    }
+
+    /// Build the auto-answer for a Grok `_x.ai/ask_user_question` request.
+    ///
+    /// Grok surfaces its genuine `ask_user_question` tool over an ACP extension
+    /// request (method `_x.ai/ask_user_question`, an inbound JSON-RPC request
+    /// carrying an `id`) EVEN under `--always-approve` (which only auto-approves
+    /// tool-execution permission prompts, not questions). The request params are:
+    ///
+    /// ```json
+    /// { "sessionId": "…", "toolCallId": "…", "mode": "default",
+    ///   "questions": [ { "question": "…", "multiSelect": false,
+    ///                    "options": [ { "label": "…", "description": "…" } ] } ] }
+    /// ```
+    ///
+    /// The accepted response (reverse-engineered from Grok 0.2.82's deserializer)
+    /// is a tagged outcome — the answering variant is `accepted` and it requires
+    /// an `answers` MAP (object) whose values are the chosen option labels:
+    ///
+    /// ```json
+    /// { "outcome": "accepted", "answers": { "<question>": "<option label>" } }
+    /// ```
+    ///
+    /// (Other outcomes Grok accepts: `chat_about_this`, `skip_interview`,
+    /// `cancelled`.) The map key is not validated by Grok — it maps answers back
+    /// to questions by position/tool-call id — so we key by the question text for
+    /// readability. We auto-select the FIRST option of each question, which is
+    /// Grok's recommended-option convention (the recommended option is placed
+    /// first, labelled "… (Recommended)").
+    ///
+    /// Returns `None` when the request carries no answerable questions/options.
+    fn build_question_answer(val: &Value) -> Option<Value> {
+        let questions = val.pointer("/params/questions").and_then(|q| q.as_array())?;
+        let mut answers = serde_json::Map::new();
+        for (idx, question) in questions.iter().enumerate() {
+            let options = question.get("options").and_then(|o| o.as_array());
+            let Some(label) = options
+                .and_then(|opts| opts.first())
+                .and_then(|opt| opt.get("label").and_then(|l| l.as_str()))
+            else {
+                continue;
+            };
+            // Key by the question text when present (readability only — Grok does
+            // not validate the key); fall back to a positional key.
+            let key = question
+                .get("question")
+                .and_then(|q| q.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("question_{idx}"));
+            answers.insert(key, Value::String(label.to_string()));
+        }
+        if answers.is_empty() {
+            return None;
+        }
+        Some(serde_json::json!({
+            "outcome": "accepted",
+            "answers": Value::Object(answers),
+        }))
     }
 
     /// Process a line from agent stdout (static version for spawn).
@@ -1845,7 +2016,7 @@ impl AcpAgentSession {
         entry: &UnifiedSessionEntry,
         agent_process: &Arc<Mutex<Option<AgentProcessHandle>>>,
         end_turn_received: &Arc<AtomicBool>,
-        allowlist_file: &Arc<Option<PathBuf>>,
+        allowlist_service: &Arc<Option<AllowlistService>>,
     ) {
         // SSH-Remote-Sessions per-command allowlist (M12): when this session runs
         // a self-exec agent under allowlist mode, learn the declared tool command
@@ -1855,10 +2026,12 @@ impl AcpAgentSession {
         // service; its internal helper execs stay local. The `tool_call`
         // notification is emitted when the tool-use content block starts streaming
         // — well before the embedded CLI runs the command — so the entry is in
-        // place in time. No-op when `allowlist_file` is `None` (local sessions /
+        // place in time. Populates the authoritative allowlist service (M20, sole
+        // transport). No-op when it is not configured (local sessions /
         // always-route agents), keeping their behavior unchanged.
-        if let Some(path) = allowlist_file.as_ref() {
-            Self::maybe_append_allowlisted_command(path, line);
+        let allowlist_authority = allowlist_service.as_ref().as_ref().map(|s| &s.allowlist);
+        if allowlist_authority.is_some() {
+            Self::maybe_append_allowlisted_command(allowlist_authority, line);
         }
 
         // Parse method for logging and later processing
@@ -2098,10 +2271,12 @@ impl AcpAgentSession {
                             .await;
                         }
 
-                        // Cleanup
+                        // The ACP terminal lifecycle keeps a completed terminal
+                        // valid until the agent explicitly calls
+                        // terminal/release. Retain the handle so later
+                        // terminal/output and terminal/wait_for_exit requests
+                        // can still observe the final output and exit status.
                         drop(executor);
-                        let mut executor = executor_clone.lock().await;
-                        executor.release(&execution_id).await;
                     });
                 }
                 Err(err) => {
@@ -2443,6 +2618,63 @@ impl AcpAgentSession {
                 }
             }
 
+            // Handle grok's agent-initiated question tool (`_x.ai/ask_user_question`).
+            //
+            // Grok Build surfaces its genuine `ask_user_question` tool over ACP as
+            // a CUSTOM JSON-RPC request (`_x.ai/ask_user_question`), NOT as
+            // `session/request_permission` — verified first-hand against grok
+            // 0.2.82. It BLOCKS on the client's response; `--always-approve`
+            // auto-approves tool *execution* but does NOT self-answer questions.
+            // Without a client answer grok fails the tool with "Client returned an
+            // invalid response to user question" and the turn never reaches the
+            // post-answer tool call.
+            //
+            // Response schema and answer construction: see
+            // [`Self::build_question_answer`]. We auto-select the FIRST offered
+            // option (grok places the recommended option first, matching the
+            // scenario/capability convention). This mirrors the auto-approval
+            // policy used for `session/request_permission` above: a real
+            // interactive TUI would prompt the user.
+            if method == "_x.ai/ask_user_question" {
+                *state.lock().await = SessionState::WaitingForInput;
+
+                if let Some(request_id) = &original_request_id {
+                    // Fall back to an empty-but-`accepted` outcome if the request
+                    // somehow carries no answerable options, so grok still unblocks
+                    // rather than failing the tool.
+                    let outcome = Self::build_question_answer(&val).unwrap_or_else(|| {
+                        serde_json::json!({
+                            "outcome": "accepted",
+                            "answers": serde_json::Map::new(),
+                        })
+                    });
+                    let response = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "result": outcome,
+                    });
+
+                    use futures::SinkExt;
+                    let mut process_guard = agent_process.lock().await;
+                    if let Some(process) = process_guard.as_mut() {
+                        if let Err(err) = process.stdin_writer.send(response.to_string()).await {
+                            error!(
+                                session_id = %session_id,
+                                error = %err,
+                                "Failed to send ask_user_question answer to agent"
+                            );
+                        } else {
+                            debug!(
+                                session_id = %session_id,
+                                "Sent auto-answer to grok ask_user_question"
+                            );
+                            *state.lock().await = SessionState::Active;
+                        }
+                    }
+                    drop(process_guard);
+                }
+            }
+
             // Handle terminal/output requests - return terminal output and completion status.
             // The output is captured by TerminalCommandExecutor via an output buffer
             // that is populated in real-time as the command runs.
@@ -2683,6 +2915,7 @@ impl AcpAgentSession {
                 "fs/write_text_file",
                 "fs/read_text_file",
                 "session/request_permission",
+                "_x.ai/ask_user_question",
                 "terminal/create",
                 "terminal/output",
                 "terminal/wait_for_exit",
@@ -3628,6 +3861,10 @@ done
         tokio::process::ChildStdout,
     ) {
         let mut child = Command::new("cat")
+            .env_remove("AH_CMDTRACE_LOG")
+            .env_remove("AH_CMDTRACE_SOCKET")
+            .env_remove("DYLD_INSERT_LIBRARIES")
+            .env_remove("LD_PRELOAD")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -3653,8 +3890,10 @@ done
         match read {
             Ok(Ok(n)) if n > 0 => {
                 let text = String::from_utf8_lossy(&buf[..n]);
-                let line = text.lines().next()?;
-                serde_json::from_str(line).ok()
+                text.lines().find_map(|line| {
+                    let value: Value = serde_json::from_str(line).ok()?;
+                    (value.get("jsonrpc").and_then(Value::as_str) == Some("2.0")).then_some(value)
+                })
             }
             _ => None,
         }
@@ -3666,7 +3905,7 @@ done
     fn dispatch_test_entry(session_id: &str) -> UnifiedSessionEntry {
         UnifiedSessionEntry::builder(session_id)
             .workspace_dir(None)
-            .session_socket_dir(std::env::temp_dir().join("ah-acp-dispatch-tests"))
+            .session_socket_dir(dispatch_test_socket_dir(session_id))
             .sandbox_config(None)
             .max_backlog(0)
             .max_events(0)
@@ -3674,6 +3913,32 @@ done
             .pty_rows(40)
             .initial_state(SessionState::Active)
             .build()
+    }
+
+    fn dispatch_test_socket_dir(session_id: &str) -> PathBuf {
+        #[cfg(unix)]
+        let dir = PathBuf::from(format!("/tmp/ah-acp-{}-{session_id}", std::process::id()));
+
+        #[cfg(not(unix))]
+        let dir = std::env::temp_dir().join(format!("ah-acp-{}-{session_id}", std::process::id()));
+
+        std::fs::create_dir_all(&dir).expect("create ACP dispatch test socket dir");
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dispatch_test_socket_dir_fits_unix_socket_path_budget() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = dispatch_test_socket_dir("budget");
+        let sample_socket = dir.join(format!("{}.sock", "0".repeat(36)));
+
+        assert!(
+            sample_socket.as_os_str().as_bytes().len() < 100,
+            "ACP dispatch tests must not depend on long TMPDIR-backed Unix socket paths: {}",
+            sample_socket.display()
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3951,7 +4216,9 @@ done
         assert_eq!(create_reply["id"], json!(1));
         let term_id = create_reply["result"]["terminalId"]
             .as_str()
-            .expect("terminalId in create reply")
+            .unwrap_or_else(|| {
+                panic!("terminal/create reply must include result.terminalId string, got: {create_reply}")
+            })
             .to_string();
 
         // 2) terminal/output — must reply (output + optional exit status).
@@ -3966,6 +4233,11 @@ done
         let output_reply = read_reply_json(&mut stdout).await.expect("output reply");
         assert_eq!(output_reply["id"], json!(2));
         assert!(output_reply["result"].get("output").is_some());
+
+        // Wait until the command has finished and the completion monitor has
+        // had time to emit its events. This proves completion does not make the
+        // terminal id unusable before the agent explicitly releases it.
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
 
         // 3) terminal/wait_for_exit — must reply with flattened exit status.
         let wait = json!({

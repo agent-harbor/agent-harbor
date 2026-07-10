@@ -30,6 +30,8 @@ use browser_credentials_migration::firefox::FirefoxCookieStore;
 use browser_credentials_migration::{CookieReader, CookieWriter};
 use ci_skip_tracker::skip_void;
 
+const PLAYWRIGHT_PROFILE_SCRIPT_TIMEOUT: Duration = Duration::from_secs(90);
+
 // ---------------------------------------------------------------------------
 // Test harness paths
 // ---------------------------------------------------------------------------
@@ -514,7 +516,7 @@ fn populate_profile(browser: &str, profile_dir: &Path, server_url: &str) -> bool
         server_url,
     ]);
     command.current_dir(repo_root());
-    let output = match command_output_with_timeout(command, Duration::from_secs(20)) {
+    let output = match command_output_with_timeout(command, PLAYWRIGHT_PROFILE_SCRIPT_TIMEOUT) {
         Ok(output) => output,
         Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
             eprintln!("populate-profile.ts timed out for {browser}: {err}");
@@ -548,7 +550,7 @@ fn verify_profile(browser: &str, profile_dir: &Path, server_url: &str) -> Option
         server_url,
     ]);
     command.current_dir(repo_root());
-    let output = match command_output_with_timeout(command, Duration::from_secs(20)) {
+    let output = match command_output_with_timeout(command, PLAYWRIGHT_PROFILE_SCRIPT_TIMEOUT) {
         Ok(output) => output,
         Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
             eprintln!("verify-profile.ts timed out for {browser}: {err}");
@@ -569,6 +571,15 @@ fn verify_profile(browser: &str, profile_dir: &Path, server_url: &str) -> Option
     // Parse the last line of stdout as JSON (earlier lines may be debug output)
     let json_line = stdout.lines().last()?;
     serde_json::from_str(json_line).ok()
+}
+
+#[test]
+fn playwright_profile_script_timeout_covers_helper_startup_budget() {
+    assert!(
+        PLAYWRIGHT_PROFILE_SCRIPT_TIMEOUT >= Duration::from_secs(90),
+        "the Rust wrapper timeout must cover the Playwright helpers' 60s \
+         browser launch budget plus page/cookie work under full-suite load"
+    );
 }
 
 #[derive(Debug, serde::Deserialize)]

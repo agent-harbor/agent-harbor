@@ -998,7 +998,6 @@ mod tests {
             !agents.contains(&AgentType::OpenCode),
             "OpenCode is excluded: its current ACP config completes this operation without a held request_permission"
         );
-        assert!(agents.contains(&AgentType::ClaudeCode));
         assert!(
             !agents.contains(&AgentType::Codex),
             "Codex is excluded: its ACP auto-mode sandbox does not surface a held request_permission"

@@ -754,6 +754,40 @@ When a custom backend is configured for tests, the MITM routes only recognized
 LLM inference endpoints to that backend and forwards non-LLM or unknown
 provider traffic to the original upstream.
 
+#### Provider routing policy (normative): connect-redirect + CA injection, never base-URL override
+
+For **every** agent, the production monitoring path is transparent capture:
+the command-trace/interpose shim redirects the agent's outbound `connect(2)`
+for provider socket addresses to Agent Harbor's loopback TLS MITM, and the
+agent trusts the MITM leaf via **process-scoped CA/trust injection**
+(`NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, or the runtime's equivalent). The
+agent is otherwise unmodified: it keeps targeting its **normal production
+provider host** (e.g. grok Build's `api.x.ai` / `cli-chat-proxy.grok.com`,
+cursor's `api2.cursor.sh`) and runs its normal auth/bootstrap/service flows.
+We change only the agent's certificate-trust handling to accept our MITM cert —
+nothing else.
+
+Setting the agent's **native LLM base-URL override** (`ANTHROPIC_BASE_URL`,
+`OPENAI_BASE_URL`, `GOOGLE_GEMINI_BASE_URL`, `CURSOR_API_ENDPOINT`,
+`GROK_*_BASE_URL`, `--llm-api`, …) is **NOT** the production path and is
+discouraged: official overrides **alter third-party agent behavior** — clients
+skip auth/bootstrap flows, switch provider modes, or disable normal service
+traffic when pointed at a custom endpoint (and some, like grok 0.2.82 and
+cursor, silently ignore the override and dial their real endpoint anyway). The
+override path exists only as a simple, deterministic **fallback** for
+credential-free local tests; it is a documented non-goal as a production
+mechanism.
+
+**Hermetic tests MUST use the connect-redirect + CA-injection path** (routing
+recognized inference endpoints to a local backend) and **MUST NOT reach
+production providers.** An agent that reaches a real provider host — or that
+hangs waiting on a real endpoint because an override was silently ignored — is
+a mis-wired cell, not a load problem: it means the transparent MITM path was
+not engaged. The mechanism, per-runtime trust-injection knobs, and per-agent
+transport selection are specified in
+[LLM-Request-Capture.md](LLM-Request-Capture.md) (§Non-goals, §Transparent
+interpose/MITM path, §Process-Scoped Trust Injection).
+
 Monitoring disabled means the agent should still launch and behave like the
 underlying third-party CLI, but features that depend on traffic observation or
 tool-boundary notifications must be reported as unavailable rather than

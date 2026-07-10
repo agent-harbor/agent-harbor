@@ -12,8 +12,8 @@
     "install-browsers": "node ../../node_modules/playwright/cli.js install",
     "lint": "eslint tests --ext .ts,.js",
     "lint:fix": "eslint tests --ext .ts,.js --fix",
-    "format": "prettier --write tests/**/*.{ts}",
-    "format:check": "prettier --check tests/**/*.{ts}"
+    "format": "prettier --write \"tests/**/*.ts\"",
+    "format:check": "prettier --check \"tests/**/*.ts\""
   },
   "keywords": [
     "e2e",

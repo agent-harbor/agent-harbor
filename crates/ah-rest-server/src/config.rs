@@ -10,6 +10,7 @@
 //!
 //! Configuration is loaded in that order, with later sources overriding earlier ones.
 
+use ah_config_types::starting_point::StartingPointConfig;
 use ah_core::EventStoragePolicy;
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::PathBuf};
@@ -177,6 +178,10 @@ pub struct ServerConfig {
 
     /// Execution environment configuration
     pub execution: ExecutionConfig,
+
+    /// Session starting-point subsystem configuration, including tracked refs
+    /// kept warm by the daemon/server branch-maintenance loop.
+    pub starting_point: Option<StartingPointConfig>,
 
     /// Enable serving the WebUI static assets alongside the API.
     ///
@@ -572,6 +577,7 @@ impl Default for ServerConfig {
             rate_limit: RateLimitConfig::default(),
             acp: AcpConfig::default(),
             execution: ExecutionConfig::default(),
+            starting_point: None,
             enable_webui: false,
             deployment_mode,
             platform: PlatformConfig::default(),
@@ -854,6 +860,9 @@ pub struct TomlConfig {
     #[serde(default)]
     pub execution: TomlExecutionConfig,
 
+    #[serde(default, rename = "starting-point")]
+    pub starting_point: Option<StartingPointConfig>,
+
     #[serde(default)]
     pub acp: TomlAcpConfig,
 
@@ -1115,6 +1124,13 @@ impl ServerConfig {
             config.execution.default_llm_provider_url = Some(url.clone());
         }
 
+        if let Some(starting_point) = &toml.starting_point {
+            match config.starting_point.as_mut() {
+                Some(existing) => existing.merge(starting_point),
+                None => config.starting_point = Some(starting_point.clone()),
+            }
+        }
+
         // Merge ACP config
         if let Some(enabled) = toml.acp.enabled {
             config.acp.enabled = enabled;
@@ -1226,6 +1242,65 @@ mod toml_tests {
 
         assert_eq!(merged.bind_addr.port(), 8080);
         assert_eq!(merged.database_path, "/var/lib/ah/db.sqlite");
+    }
+
+    #[test]
+    fn test_load_toml_starting_point_local_vm_image_launcher_config() {
+        let toml_str = r#"
+            [starting-point.local-vm-image-launcher]
+            enabled = true
+            qemu-base-dir = "/srv/agent-harbor/qemu"
+        "#;
+
+        let toml_config: TomlConfig = toml::from_str(toml_str).unwrap();
+        let base_config = ServerConfig::default();
+        let merged = base_config.merge_toml(&toml_config);
+        let starting_point =
+            merged.starting_point.as_ref().expect("starting-point config should be loaded");
+
+        assert!(starting_point.local_vm_image_launcher_enabled());
+        assert_eq!(
+            starting_point.local_vm_image_launcher_qemu_base_dir(),
+            Some(PathBuf::from("/srv/agent-harbor/qemu").as_path())
+        );
+    }
+
+    #[test]
+    fn test_load_toml_starting_point_local_vm_image_launcher_merges_partial_config() {
+        let toml_str = r#"
+            [starting-point.local-vm-image-launcher]
+            enabled = true
+        "#;
+
+        let toml_config: TomlConfig = toml::from_str(toml_str).unwrap();
+        let base_config = ServerConfig {
+            starting_point: Some(StartingPointConfig {
+                mode: Some("dirty".to_string()),
+                build_command: Some("just build".to_string()),
+                local_vm_image_launcher: Some(
+                    ah_config_types::starting_point::LocalVmImageLauncherConfig {
+                        enabled: Some(false),
+                        qemu_base_dir: Some(PathBuf::from("/srv/agent-harbor/qemu")),
+                    },
+                ),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let merged = base_config.merge_toml(&toml_config);
+        let starting_point = merged
+            .starting_point
+            .as_ref()
+            .expect("starting-point config should remain loaded");
+
+        assert_eq!(starting_point.effective_mode(), "dirty");
+        assert_eq!(starting_point.effective_build_command(), Some("just build"));
+        assert!(starting_point.local_vm_image_launcher_enabled());
+        assert_eq!(
+            starting_point.local_vm_image_launcher_qemu_base_dir(),
+            Some(PathBuf::from("/srv/agent-harbor/qemu").as_path())
+        );
     }
 
     #[test]

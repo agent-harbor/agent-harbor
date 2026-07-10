@@ -19,16 +19,26 @@
 
 #![allow(clippy::disallowed_methods)] // CLI commands intentionally print to stdout
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ah_domain_types::starting_point::{
+    ProviderNativeArtifactRef, StartingPointArchitecture, StartingPointArtifactKind,
+    StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind,
+};
+use ah_local_db::{
+    Database, RecordLayer3ProjectImageArtifactParams,
+    RecordLayer4BranchStartingPointArtifactParams, StartingPointRecord, StartingPointStore,
+    TenantContext,
+};
 use ah_vm::VmOrchestrator;
 use ah_vm_recipe::{
-    BaseKind, BuildOptions, BuildVmCleanupWatchdogCommand, HostFileCacheKeyMode, Recipe,
-    RecipeDriver, Retention, Stage, StageEnv, StageHostFile,
+    BaseKind, BuildOptions, BuildOutcome, BuildTarget, BuildVmCleanupWatchdogCommand,
+    HostFileCacheKeyMode, Recipe, RecipeDriver, Retention, Stage, StageEnv, StageGroup,
+    StageHostFile, StageIdempotence,
 };
 use anyhow::{Context as _, Result, bail};
 use clap::Args;
@@ -45,6 +55,8 @@ const STARTING_POINT_DELTA_DIR: &str = "target/ah-vm-starting-point/workspace-de
 const STARTING_POINT_DELTA_DEST: &str = "/tmp/ah-vm-build/workspace-delta/dirty.json";
 const STARTING_POINT_BUNDLE_LOCK_TIMEOUT: Duration = Duration::from_secs(120);
 const STARTING_POINT_BUNDLE_LOCK_POLL: Duration = Duration::from_millis(100);
+const STARTING_POINT_DB_URL_ENV: &str = "AH_STARTING_POINT_DB_URL";
+const LOCAL_VM_TARGET_SSH_USER_METADATA_KEY: &str = "targetSshUser";
 
 // ---------------------------------------------------------------------------
 // Args
@@ -238,6 +250,10 @@ pub struct VmStartingPointArgs {
     #[arg(long)]
     pub backend: Option<String>,
 
+    /// Ignore existing Layer-4 ancestors and derive from the Layer-3 project image.
+    #[arg(long)]
+    pub rebuild: bool,
+
     /// Print what would be done; do not actually invoke the build.
     #[arg(long)]
     pub dry_run: bool,
@@ -422,11 +438,32 @@ pub fn run_vm_build<O: VmOrchestrator + ?Sized>(
         tag_override: args.tag.clone(),
         verbose: false,
         cleanup_watchdog,
+        target: BuildTarget::Layer3ProjectImage,
     };
 
     let ah_digest = self_digest().unwrap_or_else(|_| "unknown".to_string());
 
-    let outcome = driver.build(&recipe, &recipe_bytes, recipe_root, opts, &ah_digest)?;
+    let build_started = Instant::now();
+    let outcome = driver.build(
+        &recipe,
+        &recipe_bytes,
+        recipe_root.clone(),
+        opts,
+        &ah_digest,
+    )?;
+    let build_duration = build_started.elapsed();
+    if let Err(error) = record_layer3_project_image_artifact_from_build(
+        &recipe,
+        &recipe_root,
+        &outcome,
+        build_duration,
+    ) {
+        tracing::warn!(
+            image = %outcome.image_name,
+            error = %error,
+            "failed to record Layer-3 project image artifact"
+        );
+    }
 
     if json {
         let stages: Vec<_> = outcome
@@ -445,6 +482,7 @@ pub fn run_vm_build<O: VmOrchestrator + ?Sized>(
             "image": outcome.image_name,
             "cache_key": outcome.cache_key,
             "cache_hit": outcome.cache_hit,
+            "image_size": image_size_json(&outcome),
             "status": if outcome.cache_hit { "cache-hit" } else { "built" },
             "stages": stages,
         }))? + "\n");
@@ -456,11 +494,17 @@ pub fn run_vm_build<O: VmOrchestrator + ?Sized>(
             "cache hit: image {} (key {})\n",
             outcome.image_name, outcome.cache_key
         ));
+        if let Some(size_line) = image_size_line(&outcome) {
+            out.push_str(&format!("  image size: {size_line}\n"));
+        }
     } else {
         out.push_str(&format!(
             "built image: {} (key {})\n",
             outcome.image_name, outcome.cache_key
         ));
+        if let Some(size_line) = image_size_line(&outcome) {
+            out.push_str(&format!("  image size: {size_line}\n"));
+        }
         for stage in &outcome.stages {
             if stage.skipped {
                 out.push_str(&format!(
@@ -476,6 +520,637 @@ pub fn run_vm_build<O: VmOrchestrator + ?Sized>(
         }
     }
     Ok(out)
+}
+
+fn image_size_json(outcome: &BuildOutcome) -> serde_json::Value {
+    match outcome.image_size {
+        Some(size) => serde_json::json!({
+            "actual_bytes": size.actual_bytes,
+            "logical_bytes": size.logical_bytes,
+        }),
+        None => serde_json::Value::Null,
+    }
+}
+
+fn image_size_line(outcome: &BuildOutcome) -> Option<String> {
+    let size = outcome.image_size?;
+    match (size.actual_bytes, size.logical_bytes) {
+        (Some(actual), Some(logical)) => Some(format!(
+            "actual={} logical={}",
+            human_bytes(actual),
+            human_bytes(logical)
+        )),
+        (Some(actual), None) => Some(format!("actual={}", human_bytes(actual))),
+        (None, Some(logical)) => Some(format!("logical={}", human_bytes(logical))),
+        (None, None) => None,
+    }
+}
+
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} {}", UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+fn record_layer3_project_image_artifact_from_build(
+    recipe: &Recipe,
+    recipe_root: &Path,
+    outcome: &BuildOutcome,
+    build_duration: Duration,
+) -> Result<()> {
+    if !layer3_artifact_recording_enabled() {
+        return Ok(());
+    }
+
+    let size_bytes = outcome
+        .image_size
+        .and_then(|size| size.logical_bytes.or(size.actual_bytes))
+        .unwrap_or(0);
+    let artifact_kind = match recipe.base.kind {
+        BaseKind::Devcontainer => StartingPointArtifactKind::OciImage,
+        BaseKind::Vm => StartingPointArtifactKind::LocalVmImage,
+    };
+    let provider = match recipe.base.kind {
+        BaseKind::Devcontainer => "oci".to_string(),
+        BaseKind::Vm => outcome.backend.clone(),
+    };
+    let environment_kind = match recipe.base.kind {
+        BaseKind::Devcontainer => StartingPointExecutionEnvironmentKind::Devcontainer,
+        BaseKind::Vm => StartingPointExecutionEnvironmentKind::LocalVm,
+    };
+    let resolved_source_commit =
+        resolve_git_commit(recipe_root, "HEAD").unwrap_or_else(|| "unknown".to_string());
+    let source_ref = resolve_git_source_ref(recipe_root);
+    let repo_url = starting_point_repo_url(recipe_root);
+    let params = RecordLayer3ProjectImageArtifactParams {
+        repo_url,
+        resolved_source_commit,
+        source_ref,
+        recipe_cache_key: outcome.cache_key.clone(),
+        recipe_name: recipe.recipe.name.clone(),
+        parent_base_image: outcome.base_image.clone(),
+        parent_base_image_digest: outcome.base_image_digest.clone(),
+        artifact_kind,
+        provider,
+        provider_reference: outcome.image_name.clone(),
+        execution_environment: StartingPointExecutionEnvironment {
+            kind: environment_kind,
+            name: outcome.backend.clone(),
+        },
+        architecture: StartingPointArchitecture {
+            os: os_from_recipe_family(&recipe.base.family).to_string(),
+            arch: outcome.arch.clone(),
+            variant: None,
+        },
+        size_bytes,
+        actual_size_bytes: outcome.image_size.and_then(|size| size.actual_bytes),
+        logical_size_bytes: outcome.image_size.and_then(|size| size.logical_bytes),
+        build_duration,
+        created_at: chrono::Utc::now(),
+    };
+
+    record_layer3_project_image_artifact_blocking(params)
+}
+
+fn layer3_artifact_recording_enabled() -> bool {
+    if std::env::var("AH_LAYER3_ARTIFACT_RECORDING")
+        .map(|value| matches!(value.as_str(), "0" | "false" | "off"))
+        .unwrap_or(false)
+    {
+        return false;
+    }
+
+    #[cfg(test)]
+    {
+        std::env::var_os("AH_TEST_ENABLE_LAYER3_ARTIFACT_RECORDING").is_some()
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+async fn open_starting_point_database() -> Result<Database> {
+    if let Ok(url) = std::env::var(STARTING_POINT_DB_URL_ENV) {
+        return Database::open(&url, &Default::default()).await.with_context(|| {
+            format!("open starting-point database from {STARTING_POINT_DB_URL_ENV}")
+        });
+    }
+    Database::open_default().await.context("open local state database")
+}
+
+fn record_layer3_project_image_artifact_blocking(
+    params: RecordLayer3ProjectImageArtifactParams,
+) -> Result<()> {
+    let handle = std::thread::Builder::new()
+        .name("ah-layer3-artifact-recorder".to_string())
+        .spawn(move || -> Result<()> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("build Layer-3 artifact recorder runtime")?;
+            runtime.block_on(async move {
+                let db = open_starting_point_database().await?;
+                let tenant = TenantContext::default();
+                let store = StartingPointStore::new(db.pool(), &tenant);
+                store
+                    .record_layer3_project_image_artifact(&params)
+                    .await
+                    .context("record Layer-3 project image artifact")?;
+                Ok(())
+            })
+        })
+        .context("spawn Layer-3 artifact recorder thread")?;
+    handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("Layer-3 artifact recorder thread panicked"))?
+}
+
+fn resolve_git_source_ref(workdir: &Path) -> Option<String> {
+    git_stdout(workdir, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .map(|branch| format!("refs/heads/{branch}"))
+        .or_else(|| git_stdout(workdir, &["rev-parse", "--symbolic-full-name", "HEAD"]))
+        .filter(|value| value != "HEAD")
+}
+
+fn os_from_recipe_family(family: &str) -> &'static str {
+    if family.starts_with("linux-") {
+        "linux"
+    } else if family.starts_with("macos-") {
+        "macos"
+    } else if family.starts_with("windows-") {
+        "windows"
+    } else {
+        std::env::consts::OS
+    }
+}
+
+fn artifact_kind_for_recipe(recipe: &Recipe) -> StartingPointArtifactKind {
+    match recipe.base.kind {
+        BaseKind::Devcontainer => StartingPointArtifactKind::OciImage,
+        BaseKind::Vm => StartingPointArtifactKind::LocalVmImage,
+    }
+}
+
+fn artifact_provider_for_recipe(recipe: &Recipe, backend: &str) -> String {
+    match recipe.base.kind {
+        BaseKind::Devcontainer => "oci".to_string(),
+        BaseKind::Vm => backend.to_string(),
+    }
+}
+
+fn layer4_provider_metadata(
+    recipe: &Recipe,
+    artifact_kind: StartingPointArtifactKind,
+) -> BTreeMap<String, String> {
+    if artifact_kind != StartingPointArtifactKind::LocalVmImage {
+        return BTreeMap::new();
+    }
+
+    recipe
+        .base
+        .ssh_user
+        .as_deref()
+        .map(str::trim)
+        .filter(|user| !user.is_empty())
+        .map(|user| {
+            BTreeMap::from([(
+                LOCAL_VM_TARGET_SSH_USER_METADATA_KEY.to_string(),
+                user.to_string(),
+            )])
+        })
+        .unwrap_or_default()
+}
+
+fn execution_environment_for_recipe(
+    recipe: &Recipe,
+    backend: &str,
+) -> StartingPointExecutionEnvironment {
+    let kind = match recipe.base.kind {
+        BaseKind::Devcontainer => StartingPointExecutionEnvironmentKind::Devcontainer,
+        BaseKind::Vm => StartingPointExecutionEnvironmentKind::LocalVm,
+    };
+    StartingPointExecutionEnvironment {
+        kind,
+        name: backend.to_string(),
+    }
+}
+
+fn architecture_for_recipe(recipe: &Recipe, arch: &str) -> StartingPointArchitecture {
+    StartingPointArchitecture {
+        os: os_from_recipe_family(&recipe.base.family).to_string(),
+        arch: arch.to_string(),
+        variant: None,
+    }
+}
+
+fn starting_point_repo_url(recipe_root: &Path) -> String {
+    git_stdout(recipe_root, &["config", "--get", "remote.origin.url"])
+        .unwrap_or_else(|| starting_point_path_repo_url(recipe_root))
+}
+
+fn starting_point_path_repo_url(recipe_root: &Path) -> String {
+    recipe_root
+        .canonicalize()
+        .unwrap_or_else(|_| recipe_root.to_path_buf())
+        .display()
+        .to_string()
+}
+
+fn push_unique_repo_alias(aliases: &mut Vec<String>, alias: String) {
+    if alias.trim().is_empty() || aliases.iter().any(|existing| existing == &alias) {
+        return;
+    }
+    aliases.push(alias);
+}
+
+fn starting_point_repo_url_aliases(recipe_root: &Path) -> Vec<String> {
+    let mut aliases = Vec::new();
+    push_unique_repo_alias(&mut aliases, starting_point_repo_url(recipe_root));
+    push_unique_repo_alias(&mut aliases, starting_point_path_repo_url(recipe_root));
+    push_unique_repo_alias(&mut aliases, recipe_root.display().to_string());
+    push_unique_repo_alias(&mut aliases, ".".to_string());
+    aliases
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Layer4ParentCandidate {
+    record_id: String,
+    artifact_identity: String,
+    parent_artifact_identity: Option<String>,
+    provider_reference: String,
+    resolved_source_commit: String,
+    recipe_cache_key: Option<String>,
+    created_at: String,
+}
+
+fn select_best_layer4_ancestor<F>(
+    target_commit: &str,
+    candidates: &[Layer4ParentCandidate],
+    mut ancestor_distance: F,
+) -> Option<Layer4ParentCandidate>
+where
+    F: FnMut(&str, &str) -> Option<usize>,
+{
+    candidates
+        .iter()
+        .filter_map(|candidate| {
+            ancestor_distance(&candidate.resolved_source_commit, target_commit)
+                .map(|distance| (distance, candidate))
+        })
+        .min_by(|(left_distance, left), (right_distance, right)| {
+            left_distance
+                .cmp(right_distance)
+                .then_with(|| right.created_at.cmp(&left.created_at))
+                .then_with(|| left.artifact_identity.cmp(&right.artifact_identity))
+        })
+        .map(|(_, candidate)| candidate.clone())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layer4ParentKind {
+    Layer4Ancestor,
+    Layer3ProjectImage,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Layer4ParentDecision {
+    kind: Layer4ParentKind,
+    record_id: Option<String>,
+    artifact_identity: String,
+    parent_artifact_identity: Option<String>,
+    provider_reference: String,
+    resolved_source_commit: String,
+    recipe_cache_key: Option<String>,
+    reason: String,
+}
+
+fn layer4_parent_kind_label(kind: Layer4ParentKind) -> &'static str {
+    match kind {
+        Layer4ParentKind::Layer4Ancestor => "layer4-ancestor",
+        Layer4ParentKind::Layer3ProjectImage => "layer3-project-image",
+    }
+}
+
+fn layer4_parent_provider_image_available<O: VmOrchestrator + ?Sized>(
+    orch: &O,
+    parent: &Layer4ParentDecision,
+) -> Result<bool> {
+    if parent.kind != Layer4ParentKind::Layer4Ancestor {
+        return Ok(true);
+    }
+    match orch.image_digest(&parent.provider_reference) {
+        Ok(_) => Ok(true),
+        Err(ah_vm::VmError::NotFound(_)) => Ok(false),
+        Err(ah_vm::VmError::NotAvailable(_)) => Ok(true),
+        Err(error) => Err(anyhow::anyhow!(
+            "probe Layer-4 starting-point parent image '{}': {error}",
+            parent.provider_reference
+        )),
+    }
+}
+
+fn starting_point_record_layer(record: &StartingPointRecord) -> Option<u8> {
+    serde_json::from_str::<serde_json::Value>(&record.storage_json)
+        .ok()
+        .and_then(|value| value.get("layer").and_then(|layer| layer.as_u64()))
+        .and_then(|layer| u8::try_from(layer).ok())
+        .or_else(|| {
+            record
+                .provider_artifact_ref_json
+                .as_deref()
+                .and_then(|json| serde_json::from_str::<ProviderNativeArtifactRef>(json).ok())
+                .and_then(|artifact_ref| artifact_ref.metadata.get("layer").cloned())
+                .and_then(|layer| layer.parse::<u8>().ok())
+        })
+}
+
+fn provider_reference_from_record(record: &StartingPointRecord) -> Option<String> {
+    record
+        .provider_artifact_ref_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<ProviderNativeArtifactRef>(json).ok())
+        .map(|artifact_ref| artifact_ref.reference)
+        .or_else(|| {
+            serde_json::from_str::<serde_json::Value>(&record.storage_json)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("reference")
+                        .and_then(|reference| reference.as_str())
+                        .map(str::to_string)
+                })
+        })
+}
+
+fn record_matches_artifact_selectors(
+    record: &StartingPointRecord,
+    artifact_kind: StartingPointArtifactKind,
+    environment: &StartingPointExecutionEnvironment,
+    architecture: &StartingPointArchitecture,
+) -> bool {
+    if record.artifact_kind.as_deref() != Some(artifact_kind.as_str()) {
+        return false;
+    }
+    let record_environment = record
+        .execution_environment_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<StartingPointExecutionEnvironment>(json).ok());
+    if record_environment.as_ref() != Some(environment) {
+        return false;
+    }
+    let record_architecture = record
+        .architecture_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<StartingPointArchitecture>(json).ok());
+    record_architecture.as_ref() == Some(architecture)
+}
+
+fn layer4_candidate_from_record(
+    record: &StartingPointRecord,
+    artifact_kind: StartingPointArtifactKind,
+    environment: &StartingPointExecutionEnvironment,
+    architecture: &StartingPointArchitecture,
+) -> Option<Layer4ParentCandidate> {
+    if record.status != "active"
+        || record.kind != "clean-build"
+        || starting_point_record_layer(record) != Some(4)
+        || !record_matches_artifact_selectors(record, artifact_kind, environment, architecture)
+    {
+        return None;
+    }
+    Some(Layer4ParentCandidate {
+        record_id: record.id.clone(),
+        artifact_identity: record.artifact_identity.clone()?,
+        parent_artifact_identity: record.parent_artifact_identity.clone(),
+        provider_reference: provider_reference_from_record(record)?,
+        resolved_source_commit: record
+            .resolved_source_commit
+            .clone()
+            .unwrap_or_else(|| record.base_commit.clone()),
+        recipe_cache_key: record.recipe_cache_key.clone(),
+        created_at: record.artifact_created_at.clone().unwrap_or_else(|| record.created_at.clone()),
+    })
+}
+
+fn layer3_parent_decision_from_record(
+    record: &StartingPointRecord,
+) -> Option<Layer4ParentDecision> {
+    if record.status != "active" || starting_point_record_layer(record) != Some(3) {
+        return None;
+    }
+    Some(Layer4ParentDecision {
+        kind: Layer4ParentKind::Layer3ProjectImage,
+        record_id: Some(record.id.clone()),
+        artifact_identity: record.artifact_identity.clone()?,
+        parent_artifact_identity: record.parent_artifact_identity.clone(),
+        provider_reference: provider_reference_from_record(record)?,
+        resolved_source_commit: record
+            .resolved_source_commit
+            .clone()
+            .unwrap_or_else(|| record.base_commit.clone()),
+        recipe_cache_key: record.recipe_cache_key.clone(),
+        reason: "no reusable Layer-4 ancestor selected".to_string(),
+    })
+}
+
+fn git_ancestor_distance(workdir: &Path, ancestor: &str, descendant: &str) -> Option<usize> {
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(workdir)
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .status()
+        .ok()?;
+    if !status.success() {
+        return None;
+    }
+    git_stdout(
+        workdir,
+        &["rev-list", "--count", &format!("{ancestor}..{descendant}")],
+    )
+    .and_then(|value| value.parse::<usize>().ok())
+}
+
+fn layer4_artifact_store_enabled() -> bool {
+    if std::env::var("AH_LAYER4_ARTIFACT_RECORDING")
+        .map(|value| matches!(value.as_str(), "0" | "false" | "off"))
+        .unwrap_or(false)
+    {
+        return false;
+    }
+
+    #[cfg(test)]
+    {
+        std::env::var_os("AH_TEST_ENABLE_LAYER4_ARTIFACT_RECORDING").is_some()
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+fn find_layer4_ancestor_parent_blocking(
+    repo_urls: Vec<String>,
+    target_commit: String,
+    git_workdir: PathBuf,
+    artifact_kind: StartingPointArtifactKind,
+    environment: StartingPointExecutionEnvironment,
+    architecture: StartingPointArchitecture,
+) -> Result<Option<Layer4ParentDecision>> {
+    let handle =
+        std::thread::Builder::new()
+            .name("ah-layer4-parent-selector".to_string())
+            .spawn(move || -> Result<Option<Layer4ParentDecision>> {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .context("build Layer-4 parent selector runtime")?;
+                runtime.block_on(async move {
+                    let db = open_starting_point_database().await?;
+                    let tenant = TenantContext::default();
+                    let store = StartingPointStore::new(db.pool(), &tenant);
+                    let mut records = Vec::new();
+                    let mut seen = BTreeSet::new();
+                    for repo_url in repo_urls {
+                        for record in store.list_by_repo(&repo_url).await.with_context(|| {
+                            format!("list starting-point artifacts for {repo_url}")
+                        })? {
+                            if seen.insert(record.id.clone()) {
+                                records.push(record);
+                            }
+                        }
+                    }
+                    let candidates = records
+                        .iter()
+                        .filter_map(|record| {
+                            layer4_candidate_from_record(
+                                record,
+                                artifact_kind,
+                                &environment,
+                                &architecture,
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    Ok(select_best_layer4_ancestor(
+                        &target_commit,
+                        &candidates,
+                        |ancestor, descendant| {
+                            git_ancestor_distance(&git_workdir, ancestor, descendant)
+                        },
+                    )
+                    .map(|candidate| Layer4ParentDecision {
+                        kind: Layer4ParentKind::Layer4Ancestor,
+                        record_id: Some(candidate.record_id),
+                        artifact_identity: candidate.artifact_identity,
+                        parent_artifact_identity: candidate.parent_artifact_identity,
+                        provider_reference: candidate.provider_reference,
+                        resolved_source_commit: candidate.resolved_source_commit,
+                        recipe_cache_key: candidate.recipe_cache_key,
+                        reason: "nearest reusable Layer-4 ancestor".to_string(),
+                    }))
+                })
+            })
+            .context("spawn Layer-4 parent selector thread")?;
+    handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("Layer-4 parent selector thread panicked"))?
+}
+
+fn find_layer3_parent_blocking(
+    repo_urls: Vec<String>,
+    resolved_commit: String,
+    recipe_cache_key: String,
+    artifact_kind: StartingPointArtifactKind,
+    environment: StartingPointExecutionEnvironment,
+    architecture: StartingPointArchitecture,
+) -> Result<Option<Layer4ParentDecision>> {
+    let handle = std::thread::Builder::new()
+        .name("ah-layer3-parent-selector".to_string())
+        .spawn(move || -> Result<Option<Layer4ParentDecision>> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("build Layer-3 parent selector runtime")?;
+            runtime.block_on(async move {
+                let db = open_starting_point_database().await?;
+                let tenant = TenantContext::default();
+                let store = StartingPointStore::new(db.pool(), &tenant);
+                let mut records = Vec::new();
+                let mut seen = BTreeSet::new();
+                for repo_url in repo_urls {
+                    for record in store
+                        .find_by_commit(
+                            &repo_url,
+                            &resolved_commit,
+                            &ah_local_db::StartingPointFilter {
+                                kind: Some("clean-build".to_string()),
+                                limit: Some(100),
+                            },
+                        )
+                        .await
+                        .with_context(|| {
+                            format!("find Layer-3 project image artifacts for {repo_url} by commit")
+                        })?
+                    {
+                        if seen.insert(record.id.clone()) {
+                            records.push(record);
+                        }
+                    }
+                }
+                Ok(records.into_iter().find_map(|record| {
+                    if record.recipe_cache_key.as_deref() != Some(recipe_cache_key.as_str())
+                        || !record_matches_artifact_selectors(
+                            &record,
+                            artifact_kind,
+                            &environment,
+                            &architecture,
+                        )
+                    {
+                        return None;
+                    }
+                    layer3_parent_decision_from_record(&record)
+                }))
+            })
+        })
+        .context("spawn Layer-3 parent selector thread")?;
+    handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("Layer-3 parent selector thread panicked"))?
+}
+
+fn record_layer4_branch_starting_point_artifact_blocking(
+    params: RecordLayer4BranchStartingPointArtifactParams,
+) -> Result<StartingPointRecord> {
+    let handle = std::thread::Builder::new()
+        .name("ah-layer4-artifact-recorder".to_string())
+        .spawn(move || -> Result<StartingPointRecord> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("build Layer-4 artifact recorder runtime")?;
+            runtime.block_on(async move {
+                let db = open_starting_point_database().await?;
+                let tenant = TenantContext::default();
+                let store = StartingPointStore::new(db.pool(), &tenant);
+                store
+                    .record_layer4_branch_starting_point_artifact(&params)
+                    .await
+                    .context("record Layer-4 branch starting-point artifact")
+            })
+        })
+        .context("spawn Layer-4 artifact recorder thread")?;
+    handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("Layer-4 artifact recorder thread panicked"))?
 }
 
 fn vm_recipe_cleanup_watchdog_command(
@@ -1494,6 +2169,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
                 "resolved_ref": materialized_ref,
                 "sha": sha_output,
                 "tag": dry_run_tag_suffix,
+                "rebuild": args.rebuild,
                 "materialization_key": dry_run_materialization_key,
                 "stage": AGENT_HARBOR_STARTING_POINT_STAGE_SCRIPT,
                 "env": {
@@ -1546,6 +2222,46 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
             workdir.display()
         )
     })?;
+    let repo_url = starting_point_repo_url(&recipe_root);
+    let repo_url_aliases = starting_point_repo_url_aliases(&recipe_root);
+    let artifact_kind = artifact_kind_for_recipe(&recipe);
+    let provider = artifact_provider_for_recipe(&recipe, orch.id());
+    let execution_environment = execution_environment_for_recipe(&recipe, orch.id());
+    let architecture = architecture_for_recipe(&recipe, std::env::consts::ARCH);
+
+    let mut layer4_parent = if args.rebuild || !layer4_artifact_store_enabled() {
+        None
+    } else {
+        match find_layer4_ancestor_parent_blocking(
+            repo_url_aliases.clone(),
+            resolved_commit.clone(),
+            workdir.clone(),
+            artifact_kind,
+            execution_environment.clone(),
+            architecture.clone(),
+        ) {
+            Ok(parent) => parent,
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "failed to query Layer-4 starting-point ancestors; falling back to Layer-3"
+                );
+                None
+            }
+        }
+    };
+    if let Some(parent) = layer4_parent.take() {
+        if layer4_parent_provider_image_available(orch.as_ref(), &parent)? {
+            layer4_parent = Some(parent);
+        } else {
+            tracing::warn!(
+                record_id = ?parent.record_id,
+                image = %parent.provider_reference,
+                "Layer-4 starting-point artifact record is stale in the selected backend; ignoring it"
+            );
+        }
+    }
+
     let mut starting_point_host_files =
         prepare_starting_point_git_bundles(&recipe_root, &resolved_commit, &sha_output)?;
     if mode == "dirty" {
@@ -1555,31 +2271,162 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
             &resolved_commit,
         )?);
     }
+    if let Some(existing_layer4) = layer4_parent.as_ref().filter(|parent| {
+        parent.kind == Layer4ParentKind::Layer4Ancestor
+            && parent.resolved_source_commit == resolved_commit
+    }) {
+        let exact_materialization_key = existing_layer4
+            .recipe_cache_key
+            .as_ref()
+            .zip(existing_layer4.parent_artifact_identity.as_ref())
+            .and_then(|(cache_key, parent_artifact_identity)| {
+                let computed =
+                    starting_point_materialization_key(StartingPointMaterializationKeyInput {
+                        recipe_bytes: &recipe_bytes,
+                        recipe: &recipe,
+                        recipe_root: &recipe_root,
+                        mode,
+                        target_ref: &resolved_commit,
+                        sha_output: &sha_output,
+                        layer3_fingerprint: Some(parent_artifact_identity),
+                        ah_digest: &ah_digest,
+                        additional_host_files: &starting_point_host_files,
+                    });
+                (computed == *cache_key).then_some(computed)
+            });
+        if let Some(existing_cache_key) = exact_materialization_key {
+            let existing_tag_suffix =
+                starting_point_tag_suffix(mode, &sha_output, &existing_cache_key);
+            if json {
+                return Ok(serde_json::to_string_pretty(&serde_json::json!({
+                    "command": "ah vm starting-point",
+                    "dry_run": false,
+                    "mode": mode,
+                    "ref": target_ref,
+                    "resolved_ref": resolved_commit,
+                    "sha": sha_output,
+                    "tag": existing_tag_suffix,
+                    "materialization_key": existing_cache_key.clone(),
+                    "parent_layer": {
+                        "kind": layer4_parent_kind_label(existing_layer4.kind),
+                        "record_id": existing_layer4.record_id.clone(),
+                        "artifact_identity": existing_layer4.artifact_identity.clone(),
+                        "parent_artifact_identity": existing_layer4.parent_artifact_identity.clone(),
+                        "image": existing_layer4.provider_reference.clone(),
+                        "resolved_source_commit": existing_layer4.resolved_source_commit.clone(),
+                        "recipe_cache_key": existing_layer4.recipe_cache_key.clone(),
+                        "reason": "Layer-4 artifact already matches requested commit and materialization key",
+                    },
+                    "layer3": {
+                        "status": "skipped",
+                        "reason": "Layer-4 artifact already matches requested commit and materialization key",
+                        "parent_artifact_identity": existing_layer4.parent_artifact_identity.clone(),
+                    },
+                    "build": {
+                        "image": existing_layer4.provider_reference.clone(),
+                        "cache_key": existing_cache_key.clone(),
+                        "cache_hit": true,
+                        "status": "cache-hit",
+                        "stages": [],
+                    },
+                    "artifact": {
+                        "id": existing_layer4.record_id.clone(),
+                        "artifact_identity": existing_layer4.artifact_identity.clone(),
+                        "parent_artifact_identity": existing_layer4.parent_artifact_identity.clone(),
+                        "resolved_source_commit": existing_layer4.resolved_source_commit.clone(),
+                        "recipe_cache_key": existing_layer4.recipe_cache_key.clone(),
+                    },
+                    "retention": {
+                        "deleted_count": 0,
+                        "deleted": [],
+                        "failure_count": 0,
+                        "failures": [],
+                    },
+                }))? + "\n");
+            }
+            return Ok(format!(
+                "ah vm starting-point: mode={mode} ref={target_ref} sha={sha_output}\n\
+                 cache hit: image {}\n",
+                existing_layer4.provider_reference
+            ));
+        }
+        layer4_parent = None;
+    }
 
-    // 4. Ensure the Layer-3 project image exists. This is intentionally
-    // a normal recipe build/cache lookup against the original recipe.
-    let layer3_args = VmBuildArgs {
-        recipe: Some(recipe_path.clone()),
-        backend: args.backend.clone(),
-        tag: None,
-        cache_from: None,
-        from_stage: None,
-        no_cache: false,
-        rebuild: false,
-        keep_on_failure: false,
-        auto: true,
+    // 4. Select the parent image. Prefer the nearest reusable clean Layer-4
+    // ancestor unless --rebuild forces the historical Layer-3 parent path.
+    let (layer3_build, parent_layer) = match layer4_parent {
+        Some(parent) => {
+            let layer3_build = serde_json::json!({
+                "status": "skipped",
+                "reason": parent.reason.clone(),
+                "parent_artifact_identity": parent.artifact_identity.clone(),
+            });
+            (layer3_build, parent)
+        }
+        None => {
+            let layer3_args = VmBuildArgs {
+                recipe: Some(recipe_path.clone()),
+                backend: args.backend.clone(),
+                tag: None,
+                cache_from: None,
+                from_stage: None,
+                no_cache: false,
+                rebuild: false,
+                keep_on_failure: false,
+                auto: true,
+            };
+            let layer3_out = run_vm_build(orch.clone(), &layer3_args, start_dir, true)?;
+            let layer3_build: serde_json::Value = serde_json::from_str(layer3_out.trim())
+                .context("parse Layer-3 build JSON output")?;
+            let layer3_image = layer3_build["image"]
+                .as_str()
+                .context("Layer-3 build JSON did not include image")?
+                .to_string();
+            let layer3_fingerprint = layer3_build["cache_key"]
+                .as_str()
+                .or_else(|| layer3_build["image"].as_str())
+                .unwrap_or(&layer3_image)
+                .to_string();
+            let mut parent_layer = if layer4_artifact_store_enabled() {
+                find_layer3_parent_blocking(
+                    repo_url_aliases.clone(),
+                    resolved_commit.clone(),
+                    layer3_fingerprint.clone(),
+                    artifact_kind,
+                    execution_environment.clone(),
+                    architecture.clone(),
+                )
+                .unwrap_or_else(|error| {
+                    tracing::warn!(
+                        error = %error,
+                        "failed to query Layer-3 project image artifact; using deterministic fallback parent identity"
+                    );
+                    None
+                })
+            } else {
+                None
+            }
+            .unwrap_or_else(|| Layer4ParentDecision {
+                kind: Layer4ParentKind::Layer3ProjectImage,
+                record_id: None,
+                artifact_identity: format!("sp-artifact-unrecorded-layer3-{layer3_fingerprint}"),
+                parent_artifact_identity: None,
+                provider_reference: layer3_image,
+                resolved_source_commit: resolved_commit.clone(),
+                recipe_cache_key: Some(layer3_fingerprint),
+                reason: if args.rebuild {
+                    "forced Layer-3 parent by --rebuild".to_string()
+                } else {
+                    "no reusable Layer-4 ancestor found".to_string()
+                },
+            });
+            if args.rebuild {
+                parent_layer.reason = "forced Layer-3 parent by --rebuild".to_string();
+            }
+            (layer3_build, parent_layer)
+        }
     };
-    let layer3_out = run_vm_build(orch.clone(), &layer3_args, start_dir, true)?;
-    let layer3_build: serde_json::Value =
-        serde_json::from_str(layer3_out.trim()).context("parse Layer-3 build JSON output")?;
-    let layer3_image = layer3_build["image"]
-        .as_str()
-        .context("Layer-3 build JSON did not include image")?
-        .to_string();
-    let layer3_fingerprint = layer3_build["cache_key"]
-        .as_str()
-        .or_else(|| layer3_build["image"].as_str())
-        .unwrap_or(&layer3_image);
     let materialization_key =
         starting_point_materialization_key(StartingPointMaterializationKeyInput {
             recipe_bytes: &recipe_bytes,
@@ -1588,7 +2435,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
             mode,
             target_ref: &resolved_commit,
             sha_output: &sha_output,
-            layer3_fingerprint: Some(layer3_fingerprint),
+            layer3_fingerprint: Some(&parent_layer.artifact_identity),
             ah_digest: &ah_digest,
             additional_host_files: &starting_point_host_files,
         });
@@ -1599,7 +2446,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
     // the starting-point stage must run on top of the already-primed
     // project image.
     let mut sp_recipe = recipe.clone();
-    sp_recipe.base.image = layer3_image.clone();
+    sp_recipe.base.image = parent_layer.provider_reference.clone();
     if sp_recipe.base.kind == BaseKind::Vm
         && !sp_recipe.recipe.output_image_pattern.contains("{tag}")
     {
@@ -1608,6 +2455,8 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
     }
     sp_recipe.output.tags = vec![tag_suffix.clone()];
     sp_recipe.output.produce_running_variant = false;
+    sp_recipe.layer3 = StageGroup::default();
+    sp_recipe.layer4 = StageGroup::default();
     sp_recipe.stages = vec![derived_starting_point_stage_with_host_files(
         &recipe,
         mode,
@@ -1622,6 +2471,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
     let cleanup_watchdog = vm_recipe_cleanup_watchdog_command(orch.id());
     let driver = RecipeDriver::new(orch.clone(), work_dir);
     let ah_digest = self_digest().unwrap_or_else(|_| "unknown".to_string());
+    let sp_build_started = Instant::now();
     let sp_outcome = driver.build(
         &sp_recipe,
         &sp_recipe_bytes,
@@ -1633,11 +2483,52 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
             tag_override: Some(tag_suffix.clone()),
             verbose: false,
             cleanup_watchdog,
+            target: BuildTarget::FullGraph,
         },
         &ah_digest,
     )?;
+    let sp_build_duration = sp_build_started.elapsed();
     let sp_image = sp_outcome.image_name.clone();
     let sp_cache_key = sp_outcome.cache_key.clone();
+    let layer4_record = if layer4_artifact_store_enabled() {
+        let size_bytes = sp_outcome
+            .image_size
+            .and_then(|size| size.logical_bytes.or(size.actual_bytes))
+            .unwrap_or(0);
+        let source_ref = if args.r#ref.is_some() {
+            Some(target_ref.clone())
+        } else {
+            resolve_git_source_ref(&workdir).or_else(|| Some("HEAD".to_string()))
+        };
+        let provider_metadata = layer4_provider_metadata(&recipe, artifact_kind);
+        let params = RecordLayer4BranchStartingPointArtifactParams {
+            repo_url: repo_url.clone(),
+            resolved_source_commit: resolved_commit.clone(),
+            source_ref,
+            recipe_cache_key: materialization_key.clone(),
+            recipe_name: recipe.recipe.name.clone(),
+            mode: mode.to_string(),
+            parent_artifact_identity: parent_layer.artifact_identity.clone(),
+            artifact_kind,
+            provider: provider.clone(),
+            provider_reference: sp_image.clone(),
+            provider_metadata,
+            execution_environment: execution_environment.clone(),
+            architecture: architecture.clone(),
+            size_bytes,
+            actual_size_bytes: sp_outcome.image_size.and_then(|size| size.actual_bytes),
+            logical_size_bytes: sp_outcome.image_size.and_then(|size| size.logical_bytes),
+            build_duration: sp_build_duration,
+            created_at: chrono::Utc::now(),
+        };
+        Some(
+            record_layer4_branch_starting_point_artifact_blocking(params).with_context(|| {
+                format!("record Layer-4 artifact for finalized image {sp_image}")
+            })?,
+        )
+    } else {
+        None
+    };
     let retention = apply_starting_point_retention(
         orch.as_ref(),
         &sp_image,
@@ -1667,8 +2558,25 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
             "sha": sha_output,
             "tag": tag_suffix,
             "materialization_key": materialization_key,
+            "parent_layer": {
+                "kind": layer4_parent_kind_label(parent_layer.kind),
+                "record_id": parent_layer.record_id,
+                "artifact_identity": parent_layer.artifact_identity,
+                "parent_artifact_identity": parent_layer.parent_artifact_identity,
+                "image": parent_layer.provider_reference,
+                "resolved_source_commit": parent_layer.resolved_source_commit,
+                "recipe_cache_key": parent_layer.recipe_cache_key,
+                "reason": parent_layer.reason,
+            },
             "layer3": layer3_build,
             "build": starting_point_build,
+            "artifact": layer4_record.as_ref().map(|record| serde_json::json!({
+                "id": record.id,
+                "artifact_identity": record.artifact_identity,
+                "parent_artifact_identity": record.parent_artifact_identity,
+                "resolved_source_commit": record.resolved_source_commit,
+                "recipe_cache_key": record.recipe_cache_key,
+            })),
             "retention": {
                 "deleted_count": retention.deleted.len(),
                 "deleted": retention.deleted,
@@ -1688,10 +2596,10 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
         };
         Ok(format!(
             "ah vm starting-point: mode={mode} ref={target_ref} sha={sha_output}\n\
-             layer3 image: {layer3_image}\n\
+             parent image: {}\n\
              starting-point image: {}\n\
              {}",
-            sp_image, retention_line
+            parent_layer.provider_reference, sp_image, retention_line
         ))
     }
 }
@@ -2322,6 +3230,7 @@ fn derived_starting_point_stage_with_host_files(
         name: "agent-harbor-starting-point".to_string(),
         script: AGENT_HARBOR_STARTING_POINT_STAGE_SCRIPT.to_string(),
         user: Some("agent".to_string()),
+        idempotence: StageIdempotence::default(),
         only_if: None,
         timeout_secs: 3600,
         cache_key_inputs: vec![
@@ -2338,7 +3247,11 @@ fn derived_starting_point_stage_with_host_files(
 }
 
 fn recipe_stage_env_value(recipe: &Recipe, key: &str) -> Option<String> {
-    recipe.stages.iter().find_map(|stage| stage.env.0.get(key)).cloned()
+    recipe
+        .execution_stages()
+        .into_iter()
+        .find_map(|stage| stage.env.0.get(key))
+        .cloned()
 }
 
 fn derived_starting_point_stage_env(
@@ -2377,12 +3290,23 @@ fn derived_starting_point_stage_env(
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+// The tests below drive Linux-VM orchestration through QEMU/KVM, docker,
+// and libvirt backends; they require system binaries that don't ship on
+// Windows and produce panic-only failures there (mostly the mock
+// orchestrator asserting on unix-style path shapes). Gate to
+// linux+macos until a Windows-appropriate mock lands.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
+    use ah_vm::backends::qemu_kvm::QemuKvmOrchestrator;
+    use ah_vm::{ExecOptions, VmCreateOptions, VmError, VmOrchestrator};
     use ah_vm_recipe::MockOrchestrator;
     use std::ffi::OsString;
     use std::io::Write;
+    use std::time::Duration;
+
+    const LIVE_QEMU_IMAGE_ENV: &str = "AH_TEST_LOCAL_VM_IMAGE";
+    const LEGACY_LIVE_QEMU_IMAGE_ENV: &str = "AH_TEST_QEMU_IMAGE";
 
     fn write_file(p: &Path, content: &str) {
         if let Some(parent) = p.parent() {
@@ -2438,6 +3362,7 @@ output_image_pattern = "ah-{family}-{project}"
 kind = "vm"
 image = "ah-linux-nixos-base"
 family = "linux-nixos-24.11"
+ssh_user = "agent"
 
 [[stage]]
 name = "bootstrap"
@@ -2453,12 +3378,43 @@ AH_STARTING_POINT_VERIFY_COMMAND = "true"
 tags = ["latest"]
 "#;
 
+    const LINUX_DEVCONTAINER_RECIPE: &str = r#"
+[recipe]
+name = "demo"
+description = "demo linux devcontainer"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+kind = "devcontainer"
+image = "alpine:latest"
+family = "linux-alpine"
+
+[[stage]]
+name = "bootstrap"
+script = "bootstrap.sh"
+user = "root"
+
+[stage.env]
+AH_PROJECT_BUILD_ROOT = "/workspaces/demo"
+AH_STARTING_POINT_BUILD_COMMAND = "true"
+AH_STARTING_POINT_VERIFY_COMMAND = "true"
+
+[output]
+tags = ["latest"]
+"#;
+
     struct EnvVarGuard {
         key: &'static str,
         old: Option<OsString>,
     }
 
     impl EnvVarGuard {
+        fn set_str(key: &'static str, value: &str) -> Self {
+            let old = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, old }
+        }
+
         fn set_path(key: &'static str, value: &Path) -> Self {
             let old = std::env::var_os(key);
             std::env::set_var(key, value);
@@ -2479,6 +3435,396 @@ tags = ["latest"]
                 None => std::env::remove_var(self.key),
             }
         }
+    }
+
+    fn write_m66_log(name: &str, body: impl AsRef<str>) -> PathBuf {
+        let dir = PathBuf::from("target/test-logs/ah-cli-vm-recipe");
+        std::fs::create_dir_all(&dir).expect("create M66 recipe test log dir");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time before epoch")
+            .as_nanos();
+        let path = dir.join(format!("{name}-{}-{nanos}.log", std::process::id()));
+        std::fs::write(&path, body.as_ref()).expect("write M66 recipe test log");
+        path
+    }
+
+    fn append_m66_log(log_path: &Path, line: impl AsRef<str>) {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(log_path)
+            .unwrap_or_else(|error| panic!("open {} for append: {error}", log_path.display()));
+        writeln!(file, "{}", line.as_ref())
+            .unwrap_or_else(|error| panic!("append {}: {error}", log_path.display()));
+    }
+
+    fn m66_log_context(log_path: &Path) -> String {
+        let bytes = std::fs::metadata(log_path).map(|metadata| metadata.len()).unwrap_or(0);
+        format!("log={} ({bytes} bytes)", log_path.display())
+    }
+
+    const LIVE_QEMU_IMAGE_SKIP_REASON: &str = "live Linux QEMU starting-point validation requires \
+         AH_TEST_LOCAL_VM_IMAGE or AH_TEST_QEMU_IMAGE to point at a cloud-init-capable QCOW2 image";
+
+    fn live_qemu_image_path(log_path: &Path) -> Result<Option<PathBuf>> {
+        let image_env = std::env::var_os(LIVE_QEMU_IMAGE_ENV)
+            .map(|value| (LIVE_QEMU_IMAGE_ENV, value))
+            .or_else(|| {
+                std::env::var_os(LEGACY_LIVE_QEMU_IMAGE_ENV)
+                    .map(|value| (LEGACY_LIVE_QEMU_IMAGE_ENV, value))
+            });
+        let Some((env_name, raw)) = image_env else {
+            append_m66_log(
+                log_path,
+                format!(
+                    "SKIP: {LIVE_QEMU_IMAGE_SKIP_REASON}; {}",
+                    m66_log_context(log_path)
+                ),
+            );
+            return Ok(None);
+        };
+        let path = PathBuf::from(raw);
+        if !path.is_file() {
+            bail!(
+                "{env_name} must point at an existing QCOW2 image file, got {}; {}",
+                path.display(),
+                m66_log_context(log_path)
+            );
+        }
+        let canonical = path.canonicalize().with_context(|| {
+            format!(
+                "canonicalize {env_name}={}; {}",
+                path.display(),
+                m66_log_context(log_path)
+            )
+        })?;
+        append_m66_log(log_path, format!("{env_name}={}", canonical.display()));
+        Ok(Some(canonical))
+    }
+
+    struct ScopedQemuState {
+        orchestrator: Arc<QemuKvmOrchestrator>,
+        _temp_root: tempfile::TempDir,
+        log_path: PathBuf,
+    }
+
+    impl ScopedQemuState {
+        fn new(log_path: &Path) -> Result<Self> {
+            let temp_root = tempfile::Builder::new()
+                .prefix("ah-cli-live-qemu-starting-points-")
+                .tempdir()
+                .with_context(|| {
+                    format!("create scoped QEMU root; {}", m66_log_context(log_path))
+                })?;
+            let qemu_base_dir = temp_root.path().join("qemu-state");
+            let orchestrator = Arc::new(
+                QemuKvmOrchestrator::with_base_dir(qemu_base_dir.clone()).with_context(|| {
+                    format!(
+                        "construct scoped QEMU/KVM orchestrator at {}; {}",
+                        qemu_base_dir.display(),
+                        m66_log_context(log_path)
+                    )
+                })?,
+            );
+            if !orchestrator.is_available() {
+                bail!(
+                    "live Linux QEMU starting-point validation requires working QEMU/KVM \
+                     with /dev/kvm access; {}",
+                    m66_log_context(log_path)
+                );
+            }
+            append_m66_log(
+                log_path,
+                format!("qemu_base_dir={}", qemu_base_dir.display()),
+            );
+            Ok(Self {
+                orchestrator,
+                _temp_root: temp_root,
+                log_path: log_path.to_path_buf(),
+            })
+        }
+
+        fn assert_no_vms(&self, label: &str) -> Result<()> {
+            let vms = self
+                .orchestrator
+                .list_vms()
+                .with_context(|| format!("list scoped QEMU VMs at {label}"))?;
+            append_m66_log(&self.log_path, format!("{label}_vms={vms:?}"));
+            assert!(
+                vms.is_empty(),
+                "scoped QEMU VMs should be empty at {label}, got {vms:?}; {}",
+                m66_log_context(&self.log_path)
+            );
+            Ok(())
+        }
+    }
+
+    impl Drop for ScopedQemuState {
+        fn drop(&mut self) {
+            if let Ok(vms) = self.orchestrator.list_vms() {
+                for vm in vms {
+                    let _ = self.orchestrator.delete_vm(&vm.id, true);
+                }
+            }
+        }
+    }
+
+    fn prepare_image_backed_starting_point_project(
+        root: &Path,
+        recipe_relative_path: &str,
+        recipe: &str,
+    ) -> String {
+        write_file(&root.join(recipe_relative_path), recipe);
+        let bootstrap = if recipe.contains("kind = \"devcontainer\"") {
+            "#!/bin/sh\n\
+             addgroup -S agent 2>/dev/null || true\n\
+             adduser -S -D -h /home/agent -G agent agent 2>/dev/null || true\n\
+             mkdir -p /home/agent /workspaces/demo\n\
+             chown -R agent:agent /home/agent /workspaces\n"
+        } else {
+            "#!/bin/sh\necho bootstrap\n"
+        };
+        write_file(&root.join("bootstrap.sh"), bootstrap);
+        write_file(
+            &root
+                .join("scripts")
+                .join("dev-vm")
+                .join("stages")
+                .join("agent-harbor-starting-point.sh"),
+            "#!/bin/sh\necho starting-point\n",
+        );
+        write_file(
+            &root
+                .join("scripts")
+                .join("dev-vm")
+                .join("stages")
+                .join("agent-harbor-project-common.sh"),
+            "#!/bin/sh\n",
+        );
+        write_file(&root.join("README.md"), "demo\n");
+        run_git_for_test(root, &["init", "--quiet"]);
+        run_git_for_test(root, &["config", "user.email", "ah-test@example.invalid"]);
+        run_git_for_test(root, &["config", "user.name", "ah-test"]);
+        run_git_for_test(root, &["config", "commit.gpgSign", "false"]);
+        run_git_for_test(root, &["add", "."]);
+        run_git_for_test(root, &["commit", "--quiet", "-m", "init"]);
+        run_git_for_test(root, &["rev-parse", "HEAD"])
+    }
+
+    fn prepare_live_qemu_starting_point_project(root: &Path, base_image: &Path) -> String {
+        let recipe = format!(
+            r#"
+[recipe]
+name = "m66-live-qemu"
+description = "M66 live Linux QEMU starting-point validation fixture"
+output_image_pattern = "ah-{{family}}-{{project}}-{{tag}}"
+
+[base]
+kind = "vm"
+image = "{}"
+family = "linux-nixos-24.11"
+ssh_user = "agent"
+cpus = 2
+memory_mb = 2048
+
+[[stage]]
+name = "bootstrap"
+script = "scripts/live-qemu/bootstrap.sh"
+user = "agent"
+timeout_secs = 300
+
+[stage.env]
+AH_PROJECT_SOURCE_ROOT = "/mnt/workspaces"
+AH_PROJECT_BUILD_ROOT = "/home/agent/m66-live-qemu"
+AH_STARTING_POINT_BUILD_COMMAND = ""
+AH_STARTING_POINT_VERIFY_COMMAND = ""
+
+[[stage.share]]
+host = "."
+tag = "workspaces"
+mode = "ro"
+
+[output]
+tags = ["latest"]
+retention = {{ keep_count = 1 }}
+
+[shutdown]
+graceful_timeout_secs = 120
+"#,
+            base_image.display()
+        );
+        write_file(&root.join(".ah").join("vm-recipe-linux.toml"), &recipe);
+        write_file(
+            &root.join("scripts").join("live-qemu").join("bootstrap.sh"),
+            r#"#!/bin/sh
+set -eu
+
+source_root="${AH_PROJECT_SOURCE_ROOT:-/mnt/workspaces}"
+build_root="${AH_PROJECT_BUILD_ROOT:-$HOME/m66-live-qemu}"
+
+rm -rf "$build_root"
+mkdir -p "$(dirname "$build_root")"
+mkdir -p "$build_root"
+cp -a "$source_root"/. "$build_root"/
+git -C "$build_root" config --global --add safe.directory "$build_root" 2>/dev/null || true
+printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m66-layer3-bootstrap"
+"#,
+        );
+        write_file(
+            &root
+                .join("scripts")
+                .join("dev-vm")
+                .join("stages")
+                .join("agent-harbor-starting-point.sh"),
+            include_str!("../../../../scripts/dev-vm/stages/agent-harbor-starting-point.sh"),
+        );
+        write_file(
+            &root
+                .join("scripts")
+                .join("dev-vm")
+                .join("stages")
+                .join("agent-harbor-project-common.sh"),
+            include_str!("../../../../scripts/dev-vm/stages/agent-harbor-project-common.sh"),
+        );
+        write_file(&root.join("README.md"), "parent\n");
+        run_git_for_test(root, &["init", "--quiet"]);
+        run_git_for_test(root, &["config", "user.email", "ah-test@example.invalid"]);
+        run_git_for_test(root, &["config", "user.name", "ah-test"]);
+        run_git_for_test(root, &["config", "commit.gpgSign", "false"]);
+        run_git_for_test(root, &["add", "."]);
+        run_git_for_test(root, &["commit", "--quiet", "-m", "parent"]);
+        run_git_for_test(root, &["rev-parse", "HEAD"])
+    }
+
+    fn commit_live_qemu_child(root: &Path) -> String {
+        write_file(&root.join("README.md"), "child\n");
+        write_file(
+            &root.join("src").join("child.txt"),
+            "child materialization\n",
+        );
+        run_git_for_test(root, &["add", "README.md", "src/child.txt"]);
+        run_git_for_test(root, &["commit", "--quiet", "-m", "child"]);
+        run_git_for_test(root, &["rev-parse", "HEAD"])
+    }
+
+    fn image_digest_must_exist(
+        orchestrator: &QemuKvmOrchestrator,
+        image: &str,
+        log_path: &Path,
+    ) -> Result<String> {
+        let digest = orchestrator.image_digest(image).with_context(|| {
+            format!("image {image} should exist; {}", m66_log_context(log_path))
+        })?;
+        append_m66_log(log_path, format!("image_digest {image} {digest}"));
+        Ok(digest)
+    }
+
+    fn assert_image_missing(orchestrator: &QemuKvmOrchestrator, image: &str, log_path: &Path) {
+        match orchestrator.image_digest(image) {
+            Err(VmError::NotFound(_)) => {
+                append_m66_log(log_path, format!("image_missing {image}"));
+            }
+            Ok(digest) => panic!(
+                "image {image} should have been removed by retention, but still exists with digest {digest}; {}",
+                m66_log_context(log_path)
+            ),
+            Err(error) => panic!(
+                "image {image} should report NotFound after retention, got {error}; {}",
+                m66_log_context(log_path)
+            ),
+        }
+    }
+
+    fn launch_qemu_image_and_assert_checkout(
+        orchestrator: &QemuKvmOrchestrator,
+        image: &str,
+        expected_commit: &str,
+        expected_readme: &str,
+        log_path: &Path,
+    ) -> Result<()> {
+        let vm_name = format!("ah-m66-live-qemu-launch-{}", uuid::Uuid::new_v4().simple());
+        let vm_id = orchestrator
+            .create_vm(&VmCreateOptions {
+                name: Some(vm_name.as_str()),
+                image,
+                cpus: Some(2),
+                memory_mb: Some(2048),
+                disk_gb: None,
+                mounts: Vec::new(),
+                ssh_user: Some("agent"),
+                cloud_init: None,
+            })
+            .with_context(|| {
+                format!(
+                    "create verification VM from image {image}; {}",
+                    m66_log_context(log_path)
+                )
+            })?;
+        append_m66_log(log_path, format!("launch_vm_id={vm_id} image={image}"));
+        let cleanup = scopeguard::guard(vm_id.clone(), |vm_id| {
+            let _ = orchestrator.delete_vm(&vm_id, true);
+        });
+
+        orchestrator.start_vm(&vm_id).with_context(|| {
+            format!(
+                "start verification VM {vm_id}; {}",
+                m66_log_context(log_path)
+            )
+        })?;
+        let check = format!(
+            "set -eu; \
+             test \"$(git -C /home/agent/m66-live-qemu rev-parse HEAD)\" = \"{expected_commit}\"; \
+             test \"$(cat /home/agent/m66-live-qemu/README.md)\" = \"{expected_readme}\""
+        );
+        let result = orchestrator
+            .exec(
+                &vm_id,
+                &["/bin/sh", "-lc", check.as_str()],
+                &ExecOptions {
+                    cwd: None,
+                    env: std::collections::HashMap::new(),
+                    user: Some("agent"),
+                    timeout: Some(Duration::from_secs(60)),
+                },
+            )
+            .with_context(|| {
+                format!(
+                    "verify checkout in launched image {image}; {}",
+                    m66_log_context(log_path)
+                )
+            })?;
+        append_m66_log(
+            log_path,
+            format!(
+                "launch_verify_exit={} stdout={} stderr={}",
+                result.exit_code,
+                String::from_utf8_lossy(&result.stdout).trim(),
+                String::from_utf8_lossy(&result.stderr).trim()
+            ),
+        );
+        assert_eq!(
+            result.exit_code,
+            0,
+            "launched image checkout verification failed; {}",
+            m66_log_context(log_path)
+        );
+        orchestrator
+            .stop_vm(&vm_id, false)
+            .or_else(|_| orchestrator.stop_vm(&vm_id, true))
+            .with_context(|| {
+                format!(
+                    "stop verification VM {vm_id} from image {image}; {}",
+                    m66_log_context(log_path)
+                )
+            })?;
+        orchestrator.delete_vm(&vm_id, true).with_context(|| {
+            format!(
+                "delete verification VM {vm_id} from image {image}; {}",
+                m66_log_context(log_path)
+            )
+        })?;
+        scopeguard::ScopeGuard::into_inner(cleanup);
+        Ok(())
     }
 
     #[test]
@@ -2502,10 +3848,38 @@ tags = ["latest"]
         assert_eq!(found, root.join(".ah").join("vm-recipe.toml"));
     }
 
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn open_starting_point_database_uses_explicit_db_url() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ah_home = tempfile::tempdir().unwrap();
+        let explicit_db_path = tmp.path().join("rest-bridge.sqlite");
+        let explicit_db_url = format!("sqlite:{}", explicit_db_path.display());
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _db_url = EnvVarGuard::set_str(STARTING_POINT_DB_URL_ENV, &explicit_db_url);
+
+        let db = open_starting_point_database()
+            .await
+            .expect("open explicit starting-point database");
+        drop(db);
+
+        assert!(
+            explicit_db_path.exists(),
+            "explicit starting-point DB should be opened at {}",
+            explicit_db_path.display()
+        );
+        assert!(
+            !ah_home.path().join("state.db").exists(),
+            "explicit DB URL must not fall back to AH_HOME/state.db"
+        );
+    }
+
     #[test]
+    #[serial_test::serial(vm_recipe_cache_env)]
     fn run_vm_build_against_mock_succeeds() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
+        let _cache_env = EnvVarGuard::set_path("XDG_CACHE_HOME", &root.join("cache"));
         write_file(&root.join(".ah").join("vm-recipe.toml"), SIMPLE_RECIPE);
         // With the canonical `.ah/vm-recipe.toml` layout, `script =
         // "first.sh"` resolves against the project root (the parent
@@ -2532,9 +3906,11 @@ tags = ["latest"]
     }
 
     #[test]
+    #[serial_test::serial(vm_recipe_cache_env)]
     fn run_vm_build_json_reports_image_cache_key_and_stages() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
+        let _cache_env = EnvVarGuard::set_path("XDG_CACHE_HOME", &root.join("cache"));
         write_file(&root.join(".ah").join("vm-recipe.toml"), SIMPLE_RECIPE);
         write_file(&root.join("first.sh"), "#!/bin/sh\necho first\n");
 
@@ -2558,8 +3934,84 @@ tags = ["latest"]
         assert_eq!(parsed["cache_hit"], false);
         assert!(parsed["image"].as_str().unwrap().contains("demo"));
         assert!(parsed["cache_key"].as_str().unwrap().len() >= 32);
+        assert_eq!(parsed["image_size"]["actual_bytes"], 4096);
+        assert_eq!(parsed["image_size"]["logical_bytes"], 8192);
         assert_eq!(parsed["stages"][0]["name"], "first");
         assert_eq!(parsed["stages"][0]["exit_code"], 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn run_vm_build_records_layer3_artifact_in_starting_point_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let ah_home = tempfile::tempdir().unwrap();
+        let log_path =
+            root.join("run_vm_build_records_layer3_artifact_in_starting_point_store.log");
+        write_file(&root.join(".ah").join("vm-recipe.toml"), SIMPLE_RECIPE);
+        write_file(&root.join("first.sh"), "#!/bin/sh\necho first\n");
+        write_file(
+            &log_path,
+            &format!("ah_home={}\n", ah_home.path().display()),
+        );
+
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _recording = EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER3_ARTIFACT_RECORDING", "1");
+        let _recording_enabled = EnvVarGuard::remove("AH_LAYER3_ARTIFACT_RECORDING");
+
+        let mock = Arc::new(MockOrchestrator::new());
+        let args = VmBuildArgs {
+            recipe: Some(root.join(".ah").join("vm-recipe.toml")),
+            backend: None,
+            tag: None,
+            cache_from: None,
+            from_stage: None,
+            no_cache: true,
+            rebuild: false,
+            keep_on_failure: false,
+            auto: true,
+        };
+        let out = run_vm_build(mock, &args, Some(root), false).expect("build");
+        assert!(
+            out.contains("built image:"),
+            "got: {out}; log={}",
+            log_path.display()
+        );
+
+        let db = ah_local_db::Database::open_default().await.expect("open isolated AH database");
+        let tenant = ah_local_db::TenantContext::default();
+        let store = ah_local_db::StartingPointStore::new(db.pool(), &tenant);
+        let records = store
+            .find_by_commit(
+                &root.display().to_string(),
+                "unknown",
+                &ah_local_db::StartingPointFilter {
+                    kind: Some("clean-build".to_string()),
+                    limit: Some(10),
+                },
+            )
+            .await
+            .expect("find recorded Layer-3 artifact");
+
+        assert_eq!(records.len(), 1, "log={}", log_path.display());
+        let record = &records[0];
+        assert_eq!(record.artifact_kind.as_deref(), Some("local-vm-image"));
+        assert!(
+            record.recipe_cache_key.as_deref().is_some_and(|key| key.len() >= 32),
+            "recorded artifact must carry the recipe cache key; log={}",
+            log_path.display()
+        );
+        assert_eq!(record.artifact_size_bytes, Some(8192));
+        let artifact_json: serde_json::Value =
+            serde_json::from_str(record.artifact_json.as_deref().expect("artifact JSON"))
+                .expect("artifact JSON parses");
+        let expected_recipe = Recipe::from_str(SIMPLE_RECIPE).expect("recipe fixture parses");
+        assert_eq!(artifact_json["actual_size_bytes"], 4096);
+        assert_eq!(artifact_json["logical_size_bytes"], 8192);
+        assert_eq!(
+            artifact_json["provider_native_artifact_ref"]["metadata"]["parent_base_image"],
+            expected_recipe.base.image.as_str()
+        );
     }
 
     #[test]
@@ -2603,6 +4055,7 @@ tags = ["latest"]
             dirty: true,
             r#ref: None,
             backend: Some("docker".to_string()),
+            rebuild: false,
             dry_run: true,
         };
         let mock = Arc::new(MockOrchestrator::new());
@@ -2985,6 +4438,7 @@ tags = ["latest"]
             dirty: true,
             r#ref: None,
             backend: None,
+            rebuild: false,
             dry_run: false,
         };
         let mock = Arc::new(MockOrchestrator::new());
@@ -3057,6 +4511,7 @@ tags = ["latest"]
             dirty: false,
             r#ref: None,
             backend: None,
+            rebuild: false,
             dry_run: false,
         };
         let mock = Arc::new(MockOrchestrator::new());
@@ -3112,6 +4567,1222 @@ tags = ["latest"]
         );
     }
 
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn e2e_image_backed_starting_points_qemu() {
+        use ah_domain_types::starting_point::{
+            StartingPointArtifactKind, StartingPointExecutionEnvironment,
+            StartingPointExecutionEnvironmentKind,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let ah_home = tempfile::tempdir().unwrap();
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _cache_env = EnvVarGuard::set_path("XDG_CACHE_HOME", &root.join("cache"));
+        let _layer3_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER3_ARTIFACT_RECORDING", "1");
+        let _layer4_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER4_ARTIFACT_RECORDING", "1");
+        let _layer3_recording_enabled = EnvVarGuard::remove("AH_LAYER3_ARTIFACT_RECORDING");
+        let _layer4_recording_enabled = EnvVarGuard::remove("AH_LAYER4_ARTIFACT_RECORDING");
+        let commit = prepare_image_backed_starting_point_project(
+            root,
+            ".ah/vm-recipe-linux.toml",
+            LINUX_VM_RECIPE,
+        );
+        let log_path = write_m66_log(
+            "e2e_image_backed_starting_points_qemu",
+            format!(
+                "root={}\nah_home={}\ncommit={commit}\n",
+                root.display(),
+                ah_home.path().display()
+            ),
+        );
+
+        let args = VmStartingPointArgs {
+            from_recipe: Some(root.join(".ah").join("vm-recipe-linux.toml")),
+            clean: true,
+            dirty: false,
+            r#ref: None,
+            backend: Some("qemu".to_string()),
+            rebuild: false,
+            dry_run: false,
+        };
+        let mock = Arc::new(MockOrchestrator::new());
+
+        let first = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("first QEMU-style Layer-4 starting point");
+        let first: serde_json::Value = serde_json::from_str(&first).expect("valid first JSON");
+        assert_eq!(first["mode"], "clean", "log={}", log_path.display());
+        assert_eq!(
+            first["layer3"]["status"],
+            "built",
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            first["build"]["status"],
+            "built",
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(first["parent_layer"]["kind"], "layer3-project-image");
+        assert_eq!(first["resolved_ref"], commit);
+        let first_artifact_identity = first["artifact"]["artifact_identity"]
+            .as_str()
+            .expect("first artifact identity")
+            .to_string();
+
+        let calls_after_first = mock.calls();
+        assert_eq!(
+            calls_after_first.iter().filter(|call| call.as_str() == "create_vm").count(),
+            2,
+            "first run should build Layer-3 and Layer-4 exactly once; calls={calls_after_first:?}; log={}",
+            log_path.display()
+        );
+
+        let repeated = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("repeat QEMU-style Layer-4 starting point");
+        let repeated: serde_json::Value =
+            serde_json::from_str(&repeated).expect("valid repeated JSON");
+        assert_eq!(repeated["build"]["status"], "cache-hit");
+        assert_eq!(repeated["build"]["cache_hit"], true);
+        assert_eq!(
+            repeated["layer3"]["status"],
+            "skipped",
+            "exact Layer-4 cache hit must avoid rebuilding the Layer-3 parent; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            repeated["artifact"]["artifact_identity"],
+            first_artifact_identity
+        );
+        assert_eq!(
+            repeated["retention"]["deleted_count"],
+            0,
+            "no-work cache hit should not run retention deletion; log={}",
+            log_path.display()
+        );
+        let calls_after_repeat = mock.calls();
+        assert_eq!(
+            calls_after_repeat.iter().filter(|call| call.as_str() == "create_vm").count(),
+            2,
+            "repeat launch must reuse the exact Layer-4 artifact without creating another VM; calls={calls_after_repeat:?}; log={}",
+            log_path.display()
+        );
+
+        let db = ah_local_db::Database::open_default().await.expect("open isolated AH database");
+        let tenant = ah_local_db::TenantContext::default();
+        let store = ah_local_db::StartingPointStore::new(db.pool(), &tenant);
+        let records = store
+            .find_by_commit(
+                &root.display().to_string(),
+                &commit,
+                &ah_local_db::StartingPointFilter {
+                    kind: Some("clean-build".to_string()),
+                    limit: Some(20),
+                },
+            )
+            .await
+            .expect("find QEMU image-backed artifacts");
+        let layer4 = records
+            .iter()
+            .find(|record| starting_point_record_layer(record) == Some(4))
+            .expect("Layer-4 record should be persisted");
+        assert_eq!(
+            layer4.artifact_kind.as_deref(),
+            Some(StartingPointArtifactKind::LocalVmImage.as_str()),
+            "QEMU-style recipe must persist a local VM image artifact; log={}",
+            log_path.display()
+        );
+        let environment: StartingPointExecutionEnvironment = serde_json::from_str(
+            layer4
+                .execution_environment_json
+                .as_deref()
+                .expect("execution environment JSON"),
+        )
+        .expect("parse execution environment");
+        assert_eq!(
+            environment.kind,
+            StartingPointExecutionEnvironmentKind::LocalVm,
+            "QEMU-style recipe must be visible as a local VM artifact; log={}",
+            log_path.display()
+        );
+        assert_eq!(environment.name, "mock");
+        let provider_ref: ProviderNativeArtifactRef = serde_json::from_str(
+            layer4.provider_artifact_ref_json.as_deref().expect("provider ref JSON"),
+        )
+        .expect("parse provider ref");
+        assert_eq!(provider_ref.provider, "mock");
+        assert_eq!(
+            provider_ref
+                .metadata
+                .get(LOCAL_VM_TARGET_SSH_USER_METADATA_KEY)
+                .map(String::as_str),
+            Some("agent"),
+            "QEMU-style recipe must persist the recipe SSH user for live local-VM bootstrap; log={}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn live_qemu_layer3_layer4_build_reuse_launch_and_cleanup() -> Result<()> {
+        let tmp = tempfile::tempdir().expect("create live QEMU starting-point fixture dir");
+        let root = tmp.path();
+        let ah_home = tempfile::tempdir().expect("create isolated AH_HOME");
+        let log_path = write_m66_log(
+            "live_qemu_layer3_layer4_build_reuse_launch_and_cleanup",
+            format!(
+                "root={}\nah_home={}\n",
+                root.display(),
+                ah_home.path().display()
+            ),
+        );
+        let Some(base_image) = live_qemu_image_path(&log_path)? else {
+            ci_skip_tracker::skip!(LIVE_QEMU_IMAGE_SKIP_REASON);
+        };
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _cache_env = EnvVarGuard::set_path("XDG_CACHE_HOME", &root.join("cache"));
+        let _layer3_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER3_ARTIFACT_RECORDING", "1");
+        let _layer4_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER4_ARTIFACT_RECORDING", "1");
+        let _layer3_recording_enabled = EnvVarGuard::remove("AH_LAYER3_ARTIFACT_RECORDING");
+        let _layer4_recording_enabled = EnvVarGuard::remove("AH_LAYER4_ARTIFACT_RECORDING");
+        let qemu = ScopedQemuState::new(&log_path)?;
+
+        let parent_commit = prepare_live_qemu_starting_point_project(root, &base_image);
+        append_m66_log(&log_path, format!("parent_commit={parent_commit}"));
+        let args = VmStartingPointArgs {
+            from_recipe: Some(root.join(".ah").join("vm-recipe-linux.toml")),
+            clean: true,
+            dirty: false,
+            r#ref: None,
+            backend: Some("qemu".to_string()),
+            rebuild: false,
+            dry_run: false,
+        };
+
+        let first = run_vm_starting_point(qemu.orchestrator.clone(), &args, Some(root), true)
+            .with_context(|| {
+                format!(
+                    "first live QEMU Layer-4 build; {}",
+                    m66_log_context(&log_path)
+                )
+            })?;
+        append_m66_log(&log_path, format!("first_json={first}"));
+        let first: serde_json::Value = serde_json::from_str(&first)
+            .with_context(|| format!("parse first JSON; {}", m66_log_context(&log_path)))?;
+        assert_eq!(first["mode"], "clean", "{}", m66_log_context(&log_path));
+        assert_eq!(
+            first["resolved_ref"],
+            parent_commit,
+            "{}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            first["parent_layer"]["kind"],
+            "layer3-project-image",
+            "{}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            first["layer3"]["status"],
+            "built",
+            "{}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            first["build"]["status"],
+            "built",
+            "{}",
+            m66_log_context(&log_path)
+        );
+        let layer3_image = first["layer3"]["image"].as_str().expect("Layer-3 image").to_string();
+        let first_image =
+            first["build"]["image"].as_str().expect("first Layer-4 image").to_string();
+        let first_artifact_identity = first["artifact"]["artifact_identity"]
+            .as_str()
+            .expect("first artifact identity")
+            .to_string();
+        image_digest_must_exist(&qemu.orchestrator, &layer3_image, &log_path)?;
+        image_digest_must_exist(&qemu.orchestrator, &first_image, &log_path)?;
+        qemu.assert_no_vms("after_first_layer4_build")?;
+
+        let repeated = run_vm_starting_point(qemu.orchestrator.clone(), &args, Some(root), true)
+            .with_context(|| {
+                format!(
+                    "repeat live QEMU Layer-4 exact-cache query; {}",
+                    m66_log_context(&log_path)
+                )
+            })?;
+        append_m66_log(&log_path, format!("repeated_json={repeated}"));
+        let repeated: serde_json::Value = serde_json::from_str(&repeated)
+            .with_context(|| format!("parse repeated JSON; {}", m66_log_context(&log_path)))?;
+        assert_eq!(
+            repeated["build"]["status"],
+            "cache-hit",
+            "{}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            repeated["layer3"]["status"],
+            "skipped",
+            "exact Layer-4 reuse must not rebuild Layer-3; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            repeated["artifact"]["artifact_identity"],
+            first_artifact_identity,
+            "{}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            repeated["retention"]["deleted_count"],
+            0,
+            "exact cache reuse must not run retention deletion; {}",
+            m66_log_context(&log_path)
+        );
+        qemu.assert_no_vms("after_exact_layer4_reuse")?;
+
+        let child_commit = commit_live_qemu_child(root);
+        append_m66_log(&log_path, format!("child_commit={child_commit}"));
+        let child = run_vm_starting_point(qemu.orchestrator.clone(), &args, Some(root), true)
+            .with_context(|| {
+                format!(
+                    "child live QEMU Layer-4 incremental build; {}",
+                    m66_log_context(&log_path)
+                )
+            })?;
+        append_m66_log(&log_path, format!("child_json={child}"));
+        let child: serde_json::Value = serde_json::from_str(&child)
+            .with_context(|| format!("parse child JSON; {}", m66_log_context(&log_path)))?;
+        assert_eq!(
+            child["resolved_ref"],
+            child_commit,
+            "{}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            child["parent_layer"]["kind"],
+            "layer4-ancestor",
+            "{}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            child["parent_layer"]["image"],
+            first_image,
+            "child build must reuse the previous Layer-4 image as parent; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            child["layer3"]["status"],
+            "skipped",
+            "child build from Layer-4 ancestor must not rebuild Layer-3; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            child["build"]["status"],
+            "built",
+            "{}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            child["artifact"]["parent_artifact_identity"],
+            first_artifact_identity,
+            "{}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            child["retention"]["deleted_count"],
+            1,
+            "keep_count=1 must remove the previous Layer-4 image after child build; {}",
+            m66_log_context(&log_path)
+        );
+        let child_image =
+            child["build"]["image"].as_str().expect("child Layer-4 image").to_string();
+        assert_image_missing(&qemu.orchestrator, &first_image, &log_path);
+        image_digest_must_exist(&qemu.orchestrator, &layer3_image, &log_path)?;
+        image_digest_must_exist(&qemu.orchestrator, &child_image, &log_path)?;
+        qemu.assert_no_vms("after_child_layer4_build")?;
+
+        launch_qemu_image_and_assert_checkout(
+            &qemu.orchestrator,
+            &child_image,
+            &child_commit,
+            "child",
+            &log_path,
+        )?;
+        qemu.assert_no_vms("after_child_image_launch_cleanup")?;
+
+        qemu.orchestrator.delete_image(&child_image).with_context(|| {
+            format!("delete child Layer-4 image; {}", m66_log_context(&log_path))
+        })?;
+        qemu.orchestrator
+            .delete_image(&layer3_image)
+            .with_context(|| format!("delete Layer-3 image; {}", m66_log_context(&log_path)))?;
+        let remaining_images = qemu.orchestrator.list_images().with_context(|| {
+            format!(
+                "list images after explicit cleanup; {}",
+                m66_log_context(&log_path)
+            )
+        })?;
+        append_m66_log(&log_path, format!("remaining_images={remaining_images:?}"));
+        assert!(
+            remaining_images.is_empty(),
+            "explicit image cleanup should leave the scoped QEMU image store empty, got {remaining_images:?}; {}",
+            m66_log_context(&log_path)
+        );
+        append_m66_log(&log_path, "PASSED");
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn run_vm_starting_point_same_commit_stale_layer4_key_rebuilds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let ah_home = tempfile::tempdir().unwrap();
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _cache_env = EnvVarGuard::set_path("XDG_CACHE_HOME", &root.join("cache"));
+        let _layer3_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER3_ARTIFACT_RECORDING", "1");
+        let _layer4_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER4_ARTIFACT_RECORDING", "1");
+        let _layer3_recording_enabled = EnvVarGuard::remove("AH_LAYER3_ARTIFACT_RECORDING");
+        let _layer4_recording_enabled = EnvVarGuard::remove("AH_LAYER4_ARTIFACT_RECORDING");
+        let commit = prepare_image_backed_starting_point_project(
+            root,
+            ".ah/vm-recipe-linux.toml",
+            LINUX_VM_RECIPE,
+        );
+        let log_path = write_m66_log(
+            "run_vm_starting_point_same_commit_stale_layer4_key_rebuilds",
+            format!(
+                "root={}\nah_home={}\ncommit={commit}\n",
+                root.display(),
+                ah_home.path().display()
+            ),
+        );
+        let args = VmStartingPointArgs {
+            from_recipe: Some(root.join(".ah").join("vm-recipe-linux.toml")),
+            clean: true,
+            dirty: false,
+            r#ref: None,
+            backend: Some("qemu".to_string()),
+            rebuild: false,
+            dry_run: false,
+        };
+        let mock = Arc::new(MockOrchestrator::new());
+
+        let first = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("first Layer-4 starting point");
+        let first: serde_json::Value = serde_json::from_str(&first).expect("valid first JSON");
+        let first_materialization_key = first["materialization_key"]
+            .as_str()
+            .expect("first materialization key")
+            .to_string();
+        let first_artifact_identity = first["artifact"]["artifact_identity"]
+            .as_str()
+            .expect("first artifact identity")
+            .to_string();
+        let first_image = first["build"]["image"].as_str().expect("first image").to_string();
+        let first_create_count =
+            mock.calls().iter().filter(|call| call.as_str() == "create_vm").count();
+        assert_eq!(first_create_count, 2, "log={}", log_path.display());
+
+        write_file(
+            &root
+                .join("scripts")
+                .join("dev-vm")
+                .join("stages")
+                .join("agent-harbor-starting-point.sh"),
+            "#!/bin/sh\necho updated starting-point materialization\n",
+        );
+
+        let second = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("same-commit stale Layer-4 starting point should rebuild");
+        let second: serde_json::Value = serde_json::from_str(&second).expect("valid second JSON");
+        assert_eq!(second["resolved_ref"], commit);
+        assert_ne!(
+            second["materialization_key"],
+            first_materialization_key,
+            "helper changes at the same commit must change the materialization key; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            second["parent_layer"]["kind"],
+            "layer3-project-image",
+            "a stale same-commit Layer-4 image must not become the rebuild parent; log={}",
+            log_path.display()
+        );
+        assert_ne!(
+            second["parent_layer"]["image"],
+            first_image,
+            "stale same-commit Layer-4 image must not become the derived recipe base; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            second["build"]["status"],
+            "built",
+            "same-commit stale Layer-4 record must not be returned as a no-work cache hit; log={}",
+            log_path.display()
+        );
+        assert_eq!(second["build"]["cache_hit"], false);
+        assert_ne!(
+            second["artifact"]["artifact_identity"],
+            first_artifact_identity,
+            "rebuild must record a fresh Layer-4 artifact; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            second["artifact"]["parent_artifact_identity"],
+            second["parent_layer"]["artifact_identity"],
+            "rebuilt Layer-4 artifact must point at the selected Layer-3 parent; log={}",
+            log_path.display()
+        );
+
+        let calls_after_second = mock.calls();
+        assert!(
+            calls_after_second.iter().filter(|call| call.as_str() == "create_vm").count()
+                > first_create_count,
+            "stale same-commit record must invoke the builder again; calls={calls_after_second:?}; log={}",
+            log_path.display()
+        );
+        assert!(
+            calls_after_second
+                .iter()
+                .any(|call| call == &format!("image_digest:{first_image}")),
+            "stale same-commit Layer-4 image availability should be probed before rejecting it; calls={calls_after_second:?}; log={}",
+            log_path.display()
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn run_vm_starting_point_stale_layer4_ancestor_falls_back_to_layer3() {
+        use ah_domain_types::starting_point::{
+            StartingPointArchitecture, StartingPointArtifactKind,
+            StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let ah_home = tempfile::tempdir().unwrap();
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _cache_env = EnvVarGuard::set_path("XDG_CACHE_HOME", &root.join("cache"));
+        let _layer3_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER3_ARTIFACT_RECORDING", "1");
+        let _layer4_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER4_ARTIFACT_RECORDING", "1");
+        let _layer3_recording_enabled = EnvVarGuard::remove("AH_LAYER3_ARTIFACT_RECORDING");
+        let _layer4_recording_enabled = EnvVarGuard::remove("AH_LAYER4_ARTIFACT_RECORDING");
+        let parent_commit = prepare_image_backed_starting_point_project(
+            root,
+            ".ah/vm-recipe-linux.toml",
+            LINUX_VM_RECIPE,
+        );
+        let log_path = write_m66_log(
+            "run_vm_starting_point_stale_layer4_ancestor_falls_back_to_layer3",
+            format!(
+                "root={}\nah_home={}\nparent_commit={parent_commit}\n",
+                root.display(),
+                ah_home.path().display()
+            ),
+        );
+
+        let db = ah_local_db::Database::open_default().await.expect("open isolated AH database");
+        let tenant = ah_local_db::TenantContext::default();
+        let store = ah_local_db::StartingPointStore::new(db.pool(), &tenant);
+        let stale_record = store
+            .record_layer4_branch_starting_point_artifact(
+                &ah_local_db::RecordLayer4BranchStartingPointArtifactParams {
+                    repo_url: root.canonicalize().unwrap().display().to_string(),
+                    resolved_source_commit: parent_commit.clone(),
+                    source_ref: Some("refs/heads/master".to_string()),
+                    recipe_cache_key: "stale-parent-cache-key".to_string(),
+                    recipe_name: "demo".to_string(),
+                    mode: "clean".to_string(),
+                    parent_artifact_identity: "sp-artifact-sha256-layer3-stale".to_string(),
+                    artifact_kind: StartingPointArtifactKind::LocalVmImage,
+                    provider: "mock".to_string(),
+                    provider_reference: "stale-layer4-ancestor-image".to_string(),
+                    provider_metadata: Default::default(),
+                    execution_environment: StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::LocalVm,
+                        name: "mock".to_string(),
+                    },
+                    architecture: StartingPointArchitecture {
+                        os: "linux".to_string(),
+                        arch: std::env::consts::ARCH.to_string(),
+                        variant: None,
+                    },
+                    size_bytes: 8192,
+                    actual_size_bytes: Some(4096),
+                    logical_size_bytes: Some(8192),
+                    build_duration: Duration::from_millis(100),
+                    created_at: chrono::Utc::now(),
+                },
+            )
+            .await
+            .expect("seed stale Layer-4 ancestor artifact");
+
+        write_file(&root.join("README.md"), "child\n");
+        run_git_for_test(root, &["add", "README.md"]);
+        run_git_for_test(root, &["commit", "--quiet", "-m", "child"]);
+        let child_commit = run_git_for_test(root, &["rev-parse", "HEAD"]);
+        append_m66_log(&log_path, format!("child_commit={child_commit}"));
+
+        let args = VmStartingPointArgs {
+            from_recipe: Some(root.join(".ah").join("vm-recipe-linux.toml")),
+            clean: true,
+            dirty: false,
+            r#ref: None,
+            backend: Some("qemu".to_string()),
+            rebuild: false,
+            dry_run: false,
+        };
+        let mock = Arc::new(MockOrchestrator::new());
+        mock.mark_image_missing("stale-layer4-ancestor-image");
+
+        let out = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("stale Layer-4 ancestor should be ignored");
+        let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+
+        assert_eq!(parsed["resolved_ref"], child_commit);
+        assert_eq!(
+            parsed["parent_layer"]["kind"],
+            "layer3-project-image",
+            "missing Layer-4 ancestors must not be used as build parents; record={:?}; {}",
+            stale_record.id,
+            m66_log_context(&log_path)
+        );
+        assert_ne!(
+            parsed["parent_layer"]["image"],
+            "stale-layer4-ancestor-image",
+            "stale provider image must not become the derived recipe base; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(parsed["layer3"]["status"], "built");
+        assert_eq!(parsed["build"]["status"], "built");
+
+        let calls = mock.calls();
+        assert!(
+            calls.iter().any(|call| call == "image_digest:stale-layer4-ancestor-image"),
+            "stale ancestor availability must be probed; calls={calls:?}; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            calls.iter().filter(|call| call.as_str() == "create_vm").count(),
+            2,
+            "fallback should build Layer-3 and Layer-4 instead of deriving from the stale ancestor; calls={calls:?}; {}",
+            m66_log_context(&log_path)
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn run_vm_starting_point_prefers_canonical_repo_artifact_over_legacy_dot_alias() {
+        use ah_domain_types::starting_point::{
+            StartingPointArchitecture, StartingPointArtifactKind,
+            StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let ah_home = tempfile::tempdir().unwrap();
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _cache_env = EnvVarGuard::set_path("XDG_CACHE_HOME", &root.join("cache"));
+        let _layer3_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER3_ARTIFACT_RECORDING", "1");
+        let _layer4_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER4_ARTIFACT_RECORDING", "1");
+        let _layer3_recording_enabled = EnvVarGuard::remove("AH_LAYER3_ARTIFACT_RECORDING");
+        let _layer4_recording_enabled = EnvVarGuard::remove("AH_LAYER4_ARTIFACT_RECORDING");
+        let parent_commit = prepare_image_backed_starting_point_project(
+            root,
+            ".ah/vm-recipe-linux.toml",
+            LINUX_VM_RECIPE,
+        );
+        let canonical_repo = root.canonicalize().unwrap().display().to_string();
+        let log_path = write_m66_log(
+            "run_vm_starting_point_prefers_canonical_repo_artifact_over_legacy_dot_alias",
+            format!(
+                "root={}\nah_home={}\nparent_commit={parent_commit}\ncanonical_repo={canonical_repo}\n",
+                root.display(),
+                ah_home.path().display()
+            ),
+        );
+
+        let db = ah_local_db::Database::open_default().await.expect("open isolated AH database");
+        let tenant = ah_local_db::TenantContext::default();
+        let store = ah_local_db::StartingPointStore::new(db.pool(), &tenant);
+        let environment = StartingPointExecutionEnvironment {
+            kind: StartingPointExecutionEnvironmentKind::LocalVm,
+            name: "mock".to_string(),
+        };
+        let architecture = StartingPointArchitecture {
+            os: "linux".to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            variant: None,
+        };
+        store
+            .record_layer4_branch_starting_point_artifact(
+                &ah_local_db::RecordLayer4BranchStartingPointArtifactParams {
+                    repo_url: ".".to_string(),
+                    resolved_source_commit: parent_commit.clone(),
+                    source_ref: Some("refs/heads/master".to_string()),
+                    recipe_cache_key: "legacy-dot-parent".to_string(),
+                    recipe_name: "demo".to_string(),
+                    mode: "clean".to_string(),
+                    parent_artifact_identity: "sp-artifact-sha256-layer3-legacy".to_string(),
+                    artifact_kind: StartingPointArtifactKind::LocalVmImage,
+                    provider: "mock".to_string(),
+                    provider_reference: "legacy-dot-layer4-image".to_string(),
+                    provider_metadata: Default::default(),
+                    execution_environment: environment.clone(),
+                    architecture: architecture.clone(),
+                    size_bytes: 8192,
+                    actual_size_bytes: Some(4096),
+                    logical_size_bytes: Some(8192),
+                    build_duration: Duration::from_millis(100),
+                    created_at: chrono::Utc::now() - chrono::Duration::minutes(5),
+                },
+            )
+            .await
+            .expect("seed legacy dot Layer-4 artifact");
+        let canonical_record = store
+            .record_layer4_branch_starting_point_artifact(
+                &ah_local_db::RecordLayer4BranchStartingPointArtifactParams {
+                    repo_url: canonical_repo,
+                    resolved_source_commit: parent_commit.clone(),
+                    source_ref: Some("refs/heads/master".to_string()),
+                    recipe_cache_key: "canonical-parent".to_string(),
+                    recipe_name: "demo".to_string(),
+                    mode: "clean".to_string(),
+                    parent_artifact_identity: "sp-artifact-sha256-layer3-canonical".to_string(),
+                    artifact_kind: StartingPointArtifactKind::LocalVmImage,
+                    provider: "mock".to_string(),
+                    provider_reference: "canonical-layer4-image".to_string(),
+                    provider_metadata: Default::default(),
+                    execution_environment: environment,
+                    architecture,
+                    size_bytes: 16384,
+                    actual_size_bytes: Some(8192),
+                    logical_size_bytes: Some(16384),
+                    build_duration: Duration::from_millis(100),
+                    created_at: chrono::Utc::now(),
+                },
+            )
+            .await
+            .expect("seed canonical Layer-4 artifact");
+
+        write_file(&root.join("README.md"), "child\n");
+        run_git_for_test(root, &["add", "README.md"]);
+        run_git_for_test(root, &["commit", "--quiet", "-m", "child"]);
+        let child_commit = run_git_for_test(root, &["rev-parse", "HEAD"]);
+        append_m66_log(&log_path, format!("child_commit={child_commit}"));
+
+        let args = VmStartingPointArgs {
+            from_recipe: Some(root.join(".ah").join("vm-recipe-linux.toml")),
+            clean: true,
+            dirty: false,
+            r#ref: None,
+            backend: Some("qemu".to_string()),
+            rebuild: false,
+            dry_run: false,
+        };
+        let mock = Arc::new(MockOrchestrator::new());
+
+        let out = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("child Layer-4 starting point should reuse canonical parent");
+        let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+
+        assert_eq!(
+            parsed["parent_layer"]["image"],
+            "canonical-layer4-image",
+            "canonical repo artifact must be selected over legacy dot alias; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            parsed["parent_layer"]["artifact_identity"],
+            canonical_record.artifact_identity.as_deref().unwrap(),
+            "{}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(parsed["resolved_ref"], child_commit);
+
+        let calls = mock.calls();
+        assert!(
+            calls.iter().any(|call| call == "image_digest:canonical-layer4-image"),
+            "derived build must start from canonical parent image; calls={calls:?}; {}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            !calls.iter().any(|call| call == "image_digest:legacy-dot-layer4-image"),
+            "legacy dot alias must not win over the canonical artifact; calls={calls:?}; {}",
+            m66_log_context(&log_path)
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn e2e_image_backed_starting_points_devcontainer() {
+        use ah_domain_types::starting_point::{
+            ProviderNativeArtifactRef, StartingPointArtifactKind,
+            StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let ah_home = tempfile::tempdir().unwrap();
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _cache_env = EnvVarGuard::set_path("XDG_CACHE_HOME", &root.join("cache"));
+        let _layer3_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER3_ARTIFACT_RECORDING", "1");
+        let _layer4_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER4_ARTIFACT_RECORDING", "1");
+        let _layer3_recording_enabled = EnvVarGuard::remove("AH_LAYER3_ARTIFACT_RECORDING");
+        let _layer4_recording_enabled = EnvVarGuard::remove("AH_LAYER4_ARTIFACT_RECORDING");
+        let commit = prepare_image_backed_starting_point_project(
+            root,
+            ".ah/devcontainer-recipe.toml",
+            LINUX_DEVCONTAINER_RECIPE,
+        );
+        let log_path = write_m66_log(
+            "e2e_image_backed_starting_points_devcontainer",
+            format!(
+                "root={}\nah_home={}\ncommit={commit}\n",
+                root.display(),
+                ah_home.path().display()
+            ),
+        );
+
+        let args = VmStartingPointArgs {
+            from_recipe: Some(root.join(".ah").join("devcontainer-recipe.toml")),
+            clean: true,
+            dirty: false,
+            r#ref: None,
+            backend: Some("docker".to_string()),
+            rebuild: false,
+            dry_run: false,
+        };
+        let mock = Arc::new(MockOrchestrator::new());
+
+        let first = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("first devcontainer Layer-4 starting point");
+        let first: serde_json::Value = serde_json::from_str(&first).expect("valid first JSON");
+        assert_eq!(first["mode"], "clean", "log={}", log_path.display());
+        assert_eq!(
+            first["layer3"]["status"],
+            "built",
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            first["build"]["status"],
+            "built",
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(first["parent_layer"]["kind"], "layer3-project-image");
+        assert_eq!(first["resolved_ref"], commit);
+        let first_artifact_identity = first["artifact"]["artifact_identity"]
+            .as_str()
+            .expect("first artifact identity")
+            .to_string();
+        let first_artifact_id =
+            first["artifact"]["id"].as_str().expect("first artifact id").to_string();
+        let first_materialization_key = first["materialization_key"]
+            .as_str()
+            .expect("first materialization key")
+            .to_string();
+
+        let repeated = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("repeat devcontainer Layer-4 starting point");
+        let repeated: serde_json::Value =
+            serde_json::from_str(&repeated).expect("valid repeated JSON");
+        assert_eq!(repeated["build"]["status"], "cache-hit");
+        assert_eq!(repeated["build"]["cache_hit"], true);
+        assert_eq!(repeated["layer3"]["status"], "skipped");
+        assert_eq!(
+            repeated["artifact"]["artifact_identity"],
+            first_artifact_identity
+        );
+        assert_eq!(
+            repeated["artifact"]["id"],
+            first_artifact_id,
+            "repeat devcontainer launch must reuse the exact Layer-4 artifact record; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            repeated["materialization_key"],
+            first_materialization_key,
+            "exact devcontainer cache hit must report the original materialization key; log={}",
+            log_path.display()
+        );
+        assert!(
+            repeated["build"]["stages"].as_array().expect("cache-hit stages").is_empty(),
+            "exact devcontainer cache hit must not execute Docker build stages; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            repeated["parent_layer"]["reason"],
+            "Layer-4 artifact already matches requested commit and materialization key",
+            "repeat devcontainer launch must use the exact Layer-4 no-work path; log={}",
+            log_path.display()
+        );
+
+        let db = ah_local_db::Database::open_default().await.expect("open isolated AH database");
+        let tenant = ah_local_db::TenantContext::default();
+        let store = ah_local_db::StartingPointStore::new(db.pool(), &tenant);
+        let records = store
+            .find_by_commit(
+                &root.display().to_string(),
+                &commit,
+                &ah_local_db::StartingPointFilter {
+                    kind: Some("clean-build".to_string()),
+                    limit: Some(20),
+                },
+            )
+            .await
+            .expect("find devcontainer image-backed artifacts");
+        let layer4 = records
+            .iter()
+            .find(|record| starting_point_record_layer(record) == Some(4))
+            .expect("Layer-4 devcontainer record should be persisted");
+        assert_eq!(
+            layer4.artifact_kind.as_deref(),
+            Some(StartingPointArtifactKind::OciImage.as_str()),
+            "devcontainer recipe must persist an OCI image artifact; log={}",
+            log_path.display()
+        );
+        let environment: StartingPointExecutionEnvironment = serde_json::from_str(
+            layer4
+                .execution_environment_json
+                .as_deref()
+                .expect("execution environment JSON"),
+        )
+        .expect("parse execution environment");
+        assert_eq!(
+            environment.kind,
+            StartingPointExecutionEnvironmentKind::Devcontainer,
+            "devcontainer recipe must be visible as a devcontainer artifact; log={}",
+            log_path.display()
+        );
+        assert_eq!(environment.name, "mock");
+        let provider_ref: ProviderNativeArtifactRef = serde_json::from_str(
+            layer4.provider_artifact_ref_json.as_deref().expect("provider ref JSON"),
+        )
+        .expect("parse provider ref");
+        assert_eq!(provider_ref.provider, "oci");
+        assert_eq!(
+            provider_ref.metadata.get("layer").map(String::as_str),
+            Some("4")
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_layer4_builder_uses_existing_ancestor_for_incremental_build() {
+        use ah_domain_types::starting_point::{
+            StartingPointArchitecture, StartingPointArtifactKind,
+            StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let ah_home = tempfile::tempdir().unwrap();
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _cache_env = EnvVarGuard::set_path("XDG_CACHE_HOME", &root.join("cache"));
+        let _layer4_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER4_ARTIFACT_RECORDING", "1");
+        let _layer4_recording_enabled = EnvVarGuard::remove("AH_LAYER4_ARTIFACT_RECORDING");
+        let log_path =
+            root.join("test_layer4_builder_uses_existing_ancestor_for_incremental_build.log");
+
+        write_file(
+            &root.join(".ah").join("vm-recipe-linux.toml"),
+            LINUX_VM_RECIPE,
+        );
+        write_file(&root.join("bootstrap.sh"), "#!/bin/sh\necho bootstrap\n");
+        write_file(
+            &root
+                .join("scripts")
+                .join("dev-vm")
+                .join("stages")
+                .join("agent-harbor-starting-point.sh"),
+            "#!/bin/sh\necho starting-point\n",
+        );
+        write_file(
+            &root
+                .join("scripts")
+                .join("dev-vm")
+                .join("stages")
+                .join("agent-harbor-project-common.sh"),
+            "#!/bin/sh\n",
+        );
+        write_file(&root.join("README.md"), "parent\n");
+        run_git_for_test(root, &["init", "--quiet"]);
+        run_git_for_test(root, &["config", "user.email", "ah-test@example.invalid"]);
+        run_git_for_test(root, &["config", "user.name", "ah-test"]);
+        run_git_for_test(root, &["add", "."]);
+        run_git_for_test(root, &["commit", "--quiet", "-m", "parent"]);
+        let parent_commit = run_git_for_test(root, &["rev-parse", "HEAD"]);
+
+        let db = ah_local_db::Database::open_default().await.expect("open isolated AH database");
+        let tenant = ah_local_db::TenantContext::default();
+        let store = ah_local_db::StartingPointStore::new(db.pool(), &tenant);
+        let parent_record = store
+            .record_layer4_branch_starting_point_artifact(
+                &ah_local_db::RecordLayer4BranchStartingPointArtifactParams {
+                    repo_url: root.display().to_string(),
+                    resolved_source_commit: parent_commit.clone(),
+                    source_ref: Some("refs/heads/master".to_string()),
+                    recipe_cache_key: "parent-layer4-materialization".to_string(),
+                    recipe_name: "demo".to_string(),
+                    mode: "clean".to_string(),
+                    parent_artifact_identity: "sp-artifact-sha256-layer3-parent".to_string(),
+                    artifact_kind: StartingPointArtifactKind::LocalVmImage,
+                    provider: "mock".to_string(),
+                    provider_reference: "ah-parent-layer4-image".to_string(),
+                    provider_metadata: Default::default(),
+                    execution_environment: StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::LocalVm,
+                        name: "mock".to_string(),
+                    },
+                    architecture: StartingPointArchitecture {
+                        os: "linux".to_string(),
+                        arch: std::env::consts::ARCH.to_string(),
+                        variant: None,
+                    },
+                    size_bytes: 8192,
+                    actual_size_bytes: Some(4096),
+                    logical_size_bytes: Some(8192),
+                    build_duration: Duration::from_millis(100),
+                    created_at: chrono::Utc::now(),
+                },
+            )
+            .await
+            .expect("seed parent Layer-4 artifact");
+
+        write_file(&root.join("README.md"), "child\n");
+        run_git_for_test(root, &["add", "README.md"]);
+        run_git_for_test(root, &["commit", "--quiet", "-m", "child"]);
+        let child_commit = run_git_for_test(root, &["rev-parse", "HEAD"]);
+        std::fs::write(
+            &log_path,
+            format!(
+                "parent_commit={parent_commit}\nchild_commit={child_commit}\nparent_artifact={:?}\n",
+                parent_record.artifact_identity
+            ),
+        )
+        .unwrap();
+
+        let args = VmStartingPointArgs {
+            from_recipe: Some(root.join(".ah").join("vm-recipe-linux.toml")),
+            clean: true,
+            dirty: false,
+            r#ref: None,
+            backend: None,
+            rebuild: false,
+            dry_run: false,
+        };
+        let mock = Arc::new(MockOrchestrator::new());
+
+        let out = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("incremental Layer-4 starting point");
+        let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+
+        assert_eq!(parsed["parent_layer"]["kind"], "layer4-ancestor");
+        assert_eq!(parsed["parent_layer"]["image"], "ah-parent-layer4-image");
+        assert_eq!(
+            parsed["parent_layer"]["artifact_identity"],
+            parent_record.artifact_identity.as_deref().unwrap()
+        );
+        assert_eq!(parsed["layer3"]["status"], "skipped");
+        assert_eq!(parsed["resolved_ref"], child_commit);
+        assert_eq!(
+            parsed["artifact"]["parent_artifact_identity"],
+            parent_record.artifact_identity.as_deref().unwrap(),
+            "new Layer-4 artifact must point at the selected parent; log={}",
+            log_path.display()
+        );
+
+        let calls = mock.calls();
+        let create_count = calls.iter().filter(|call| call.as_str() == "create_vm").count();
+        assert_eq!(
+            create_count,
+            1,
+            "incremental build should materialize only the child Layer-4 image; calls={calls:?}; log={}",
+            log_path.display()
+        );
+        assert!(
+            calls.iter().any(|call| call == "image_digest:ah-parent-layer4-image"),
+            "derived build must start from the cached Layer-4 ancestor; calls={calls:?}; log={}",
+            log_path.display()
+        );
+        assert!(
+            !calls.iter().any(|call| call == "image_digest:ah-linux-nixos-base"),
+            "Layer-3 base image should not be rebuilt when a Layer-4 ancestor is reusable; calls={calls:?}; log={}",
+            log_path.display()
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_layer4_builder_rebuild_forces_layer3_parent_selection() {
+        use ah_domain_types::starting_point::{
+            StartingPointArchitecture, StartingPointArtifactKind,
+            StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let ah_home = tempfile::tempdir().unwrap();
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _cache_env = EnvVarGuard::set_path("XDG_CACHE_HOME", &root.join("cache"));
+        let _layer3_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER3_ARTIFACT_RECORDING", "1");
+        let _layer4_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER4_ARTIFACT_RECORDING", "1");
+        let _layer3_recording_enabled = EnvVarGuard::remove("AH_LAYER3_ARTIFACT_RECORDING");
+        let _layer4_recording_enabled = EnvVarGuard::remove("AH_LAYER4_ARTIFACT_RECORDING");
+        let log_path = root.join("test_layer4_builder_rebuild_forces_layer3_parent_selection.log");
+
+        write_file(
+            &root.join(".ah").join("vm-recipe-linux.toml"),
+            LINUX_VM_RECIPE,
+        );
+        write_file(&root.join("bootstrap.sh"), "#!/bin/sh\necho bootstrap\n");
+        write_file(
+            &root
+                .join("scripts")
+                .join("dev-vm")
+                .join("stages")
+                .join("agent-harbor-starting-point.sh"),
+            "#!/bin/sh\necho starting-point\n",
+        );
+        write_file(
+            &root
+                .join("scripts")
+                .join("dev-vm")
+                .join("stages")
+                .join("agent-harbor-project-common.sh"),
+            "#!/bin/sh\n",
+        );
+        write_file(&root.join("README.md"), "rebuild parent\n");
+        run_git_for_test(root, &["init", "--quiet"]);
+        run_git_for_test(root, &["config", "user.email", "ah-test@example.invalid"]);
+        run_git_for_test(root, &["config", "user.name", "ah-test"]);
+        run_git_for_test(root, &["add", "."]);
+        run_git_for_test(root, &["commit", "--quiet", "-m", "rebuild-parent"]);
+        let commit = run_git_for_test(root, &["rev-parse", "HEAD"]);
+
+        let db = ah_local_db::Database::open_default().await.expect("open isolated AH database");
+        let tenant = ah_local_db::TenantContext::default();
+        let store = ah_local_db::StartingPointStore::new(db.pool(), &tenant);
+        let ignored_layer4 = store
+            .record_layer4_branch_starting_point_artifact(
+                &ah_local_db::RecordLayer4BranchStartingPointArtifactParams {
+                    repo_url: root.display().to_string(),
+                    resolved_source_commit: commit.clone(),
+                    source_ref: Some("refs/heads/master".to_string()),
+                    recipe_cache_key: "ignored-layer4-materialization".to_string(),
+                    recipe_name: "demo".to_string(),
+                    mode: "clean".to_string(),
+                    parent_artifact_identity: "sp-artifact-sha256-layer3-parent".to_string(),
+                    artifact_kind: StartingPointArtifactKind::LocalVmImage,
+                    provider: "mock".to_string(),
+                    provider_reference: "ah-ignored-layer4-image".to_string(),
+                    provider_metadata: Default::default(),
+                    execution_environment: StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::LocalVm,
+                        name: "mock".to_string(),
+                    },
+                    architecture: StartingPointArchitecture {
+                        os: "linux".to_string(),
+                        arch: std::env::consts::ARCH.to_string(),
+                        variant: None,
+                    },
+                    size_bytes: 8192,
+                    actual_size_bytes: Some(4096),
+                    logical_size_bytes: Some(8192),
+                    build_duration: Duration::from_millis(100),
+                    created_at: chrono::Utc::now(),
+                },
+            )
+            .await
+            .expect("seed ignored Layer-4 artifact");
+        std::fs::write(
+            &log_path,
+            format!(
+                "commit={commit}\nignored_layer4_artifact={:?}\n",
+                ignored_layer4.artifact_identity
+            ),
+        )
+        .unwrap();
+
+        let args = VmStartingPointArgs {
+            from_recipe: Some(root.join(".ah").join("vm-recipe-linux.toml")),
+            clean: true,
+            dirty: false,
+            r#ref: None,
+            backend: None,
+            rebuild: true,
+            dry_run: false,
+        };
+        let mock = Arc::new(MockOrchestrator::new());
+
+        let out = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("rebuild Layer-4 starting point");
+        let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+
+        assert_eq!(parsed["parent_layer"]["kind"], "layer3-project-image");
+        assert_eq!(
+            parsed["parent_layer"]["reason"],
+            "forced Layer-3 parent by --rebuild"
+        );
+        let selected_parent = parsed["parent_layer"]["artifact_identity"]
+            .as_str()
+            .expect("selected parent artifact identity");
+        assert_ne!(
+            selected_parent,
+            ignored_layer4.artifact_identity.as_deref().unwrap(),
+            "--rebuild must ignore reusable Layer-4 ancestors; log={}",
+            log_path.display()
+        );
+        assert_eq!(parsed["layer3"]["status"], "built");
+        assert_eq!(parsed["resolved_ref"], commit);
+        assert_eq!(
+            parsed["artifact"]["parent_artifact_identity"],
+            selected_parent,
+            "new Layer-4 artifact must point at the forced Layer-3 parent; log={}",
+            log_path.display()
+        );
+
+        let calls = mock.calls();
+        let create_count = calls.iter().filter(|call| call.as_str() == "create_vm").count();
+        assert_eq!(
+            create_count,
+            2,
+            "--rebuild should build both Layer-3 and Layer-4 images; calls={calls:?}; log={}",
+            log_path.display()
+        );
+        assert!(
+            calls.iter().any(|call| call == "image_digest:ah-linux-nixos-base"),
+            "--rebuild should derive Layer-3 from the recipe base image; calls={calls:?}; log={}",
+            log_path.display()
+        );
+        assert!(
+            !calls.iter().any(|call| call == "image_digest:ah-ignored-layer4-image"),
+            "--rebuild must not derive from the cached Layer-4 image; calls={calls:?}; log={}",
+            log_path.display()
+        );
+    }
+
     #[test]
     fn run_vm_starting_point_clean_macos_vm_recipe_still_fails_closed() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3124,6 +5795,7 @@ tags = ["latest"]
             dirty: false,
             r#ref: None,
             backend: None,
+            rebuild: false,
             dry_run: false,
         };
         let mock = Arc::new(MockOrchestrator::new());

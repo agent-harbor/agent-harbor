@@ -206,8 +206,12 @@ async fn test_tool_profiles_grok_mapping() {
         .map_tool_call(AgentSoftware::Grok, "writeFile", &write_args)
         .expect("writeFile should map to write");
     assert_eq!(write_call.name, "write");
+    // Grok 0.2.82 renamed the write tool's path arg from `filePath` to
+    // `file_path`; keep the assertion aligned so a regression in the
+    // mapping surfaces here rather than during matrix runs (where it
+    // manifests as `serialization error: missing field \`code\``).
     assert_eq!(
-        write_call.args["filePath"],
+        write_call.args["file_path"],
         serde_yaml::Value::String("test.txt".to_string())
     );
     assert_eq!(
@@ -216,7 +220,11 @@ async fn test_tool_profiles_grok_mapping() {
     );
     assert!(
         !write_call.args.contains_key("path"),
-        "Grok write parser rejects `path`; use native `filePath`"
+        "Grok write parser rejects `path`; use native `file_path`"
+    );
+    assert!(
+        !write_call.args.contains_key("filePath"),
+        "Grok >=0.2.82 write parser rejects camelCase `filePath`; use native `file_path`"
     );
 
     let shell_args = vec![("cmd", "cargo test"), ("description", "Run tests")]

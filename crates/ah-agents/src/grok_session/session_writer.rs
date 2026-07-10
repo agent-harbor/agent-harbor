@@ -949,8 +949,19 @@ mod tests {
     fn test_grok_storage_pattern_encoding() {
         let writer = GrokSessionWriter::new();
         let pattern = writer.storage_pattern(Path::new("/home/user/project"));
-        assert!(pattern.to_string_lossy().contains("sessions/"));
-        assert!(pattern.to_string_lossy().contains("%2Fhome%2Fuser%2Fproject"));
+        // Windows PathBuf uses `\` as the separator, so the raw substring
+        // `"sessions/"` doesn't appear literally. Normalize to `/` before
+        // asserting on the URL-encoded storage layout — the layout is
+        // conceptually POSIX, we just want to check it's structurally right.
+        let normalized = pattern.to_string_lossy().replace('\\', "/");
+        assert!(
+            normalized.contains("sessions/"),
+            "expected sessions/ in {normalized}"
+        );
+        assert!(
+            normalized.contains("%2Fhome%2Fuser%2Fproject"),
+            "expected encoded cwd in {normalized}"
+        );
         assert!(pattern.ends_with("chat_history.jsonl"));
     }
 

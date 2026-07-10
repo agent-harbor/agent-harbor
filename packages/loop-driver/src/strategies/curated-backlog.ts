@@ -16,7 +16,9 @@
  *      commit SHA if available
  *   5. Wait for the session to complete
  *   6. Verify cheaply: `git log` shows new commits + backlog file has a new
- *      1.X entry. If verification fails, log a warning but continue.
+ *      1.X entry. In in-place dogfooding mode, a missing commit is allowed
+ *      only when the backlog advances; a no-commit/no-backlog-entry pass is
+ *      treated as blocked so the outer restart loop cannot spin forever.
  *
  * Outer restart signal:
  *   When `inner_max_iterations` is reached without draining section 5, the
@@ -41,7 +43,7 @@ import type {
   StrategyResult,
   CustomLoopConfig,
 } from '../types.js';
-import { parseAcpCmd, buildExecutionModeFields } from './utils.js';
+import { buildAgentSettingsFields, parseAcpCmd, buildExecutionModeFields } from './utils.js';
 import { renderCuratedBacklogPrompt } from '../prompts/curated-backlog-prompt.js';
 import { appendProcessObservation, computeMetrics, type TranscriptEvent } from '../meta-review.js';
 import {
@@ -52,6 +54,16 @@ import {
 import { renderSynthesizerPrompt } from '../prompts/synthesizer-prompt.js';
 
 const execFileAsync = promisify(execFile);
+const TERMINAL_SESSION_STATUSES = new Set(['completed', 'failed', 'cancelled', 'stopped']);
+const ACTIVE_SESSION_STATUSES = new Set([
+  'queued',
+  'provisioning',
+  'running',
+  'pausing',
+  'paused',
+  'resuming',
+  'stopping',
+]);
 
 // =============================================================================
 // Backlog File Schema
@@ -123,6 +135,7 @@ export class CuratedBacklogStrategy implements ExecutionStrategy {
       : path.join(config.workspace, '.ah/backlog.md');
     const backlogRelPath = overridePath ?? '.ah/backlog.md';
     const maxIterations = customConfig?.maxIterations ?? config.maxIterations;
+    const requiredContextRelPaths = await this.requiredContextRelPaths(config.workspace);
 
     // Build the task-associated context files list once per dispatcher run.
     // This advertises the loop-driver-owned files that the user (and the
@@ -246,6 +259,7 @@ export class CuratedBacklogStrategy implements ExecutionStrategy {
           dispatchPrompt = renderCuratedBacklogPrompt({
             userPrompt: config.prompt,
             backlogRelPath,
+            requiredContextRelPaths,
             nextIterationId,
             pickedItem: picked,
             recentIterationNumbers: backlog.recentIterationNumbers,
@@ -255,6 +269,7 @@ export class CuratedBacklogStrategy implements ExecutionStrategy {
         dispatchPrompt = renderCuratedBacklogPrompt({
           userPrompt: config.prompt,
           backlogRelPath,
+          requiredContextRelPaths,
           nextIterationId,
           pickedItem: picked,
           recentIterationNumbers: backlog.recentIterationNumbers,
@@ -292,6 +307,24 @@ export class CuratedBacklogStrategy implements ExecutionStrategy {
       }
 
       if (!sessionResult.success) {
+        if (
+          this.isRecoverableSessionBoundary(sessionResult.finalStatus) &&
+          !context.isCancelled()
+        ) {
+          const msg =
+            `[curated-backlog] Iteration ${nextIterationId} session ended with recoverable ` +
+            `status '${sessionResult.finalStatus}'; requesting an outer restart so a fresh ` +
+            `agent session can resume from ${backlogRelPath}.`;
+          log(msg);
+          await transitionTo('paused', msg, 'CONTINUE_DEVELOPMENT');
+          return {
+            success: true,
+            decision: 'CONTINUE_DEVELOPMENT',
+            summary: msg,
+            completedMilestones: [],
+          };
+        }
+
         await transitionTo('failed', sessionResult.error ?? 'Dispatched session failed');
         return {
           success: false,
@@ -307,7 +340,21 @@ export class CuratedBacklogStrategy implements ExecutionStrategy {
       const backlogAfter = await this.parseBacklog(backlogPath);
       const newEntryAppended = backlogAfter.highestIterationNumber > backlog.highestIterationNumber;
 
-      if (!movedHead) {
+      if (!movedHead && !newEntryAppended) {
+        const msg =
+          `[curated-backlog] Iteration ${nextIterationId} produced no new commit and did not ` +
+          `append a 1.X entry to ${backlogRelPath}; stopping before outer restart to avoid ` +
+          `spinning on a no-progress session.`;
+        log(msg);
+        await transitionTo('failed', msg, 'BLOCKED');
+        return {
+          success: false,
+          decision: 'BLOCKED',
+          summary: msg,
+          completedMilestones: [],
+        };
+      }
+      if (!movedHead && config.workingCopyMode !== 'in_place') {
         const msg =
           `[curated-backlog] Iteration ${nextIterationId} produced no new commit on ` +
           `${path.basename(config.workspace)}; stopping before outer restart to avoid continuing ` +
@@ -320,6 +367,12 @@ export class CuratedBacklogStrategy implements ExecutionStrategy {
           summary: msg,
           completedMilestones: [],
         };
+      }
+      if (!movedHead) {
+        log(
+          `[curated-backlog] Iteration ${nextIterationId} did not create a commit; continuing ` +
+            `because workingCopyMode=in_place allows dogfooding on an intentionally dirty workspace.`,
+        );
       }
       if (!newEntryAppended) {
         log(
@@ -485,7 +538,7 @@ Leverage: high (unblocks the rest of the campaign).
     // a `===` rule line followed by a numbered uppercase heading — a bare
     // `===` rule on its own (e.g. immediately under a heading we just
     // matched) is body content, not a section break.
-    const sectionBreakLookahead = String.raw`(?=^(?:#+\s+(?:Section|Iterations|Mission|Status|Picker|Notes)\b|=={3,}\n\s*\d+\.\s+[A-Z]|\d+\.\s+[A-Z][A-Z /]*$)|$(?![\s\S]))`;
+    const sectionBreakLookahead = String.raw`(?=^(?:#\s+|#+\s+(?:Section|Iterations|Mission|Status|Picker|Notes)\b|=={3,}\n\s*\d+\.\s+[A-Z]|\d+\.\s+[A-Z][A-Z /]*$)|$(?![\s\S]))`;
 
     // Section 0 / Mission — heading with "Section 0", "Mission",
     // or a plain "0. MISSION" line. Accepts an optional `===` rule line
@@ -504,7 +557,7 @@ Leverage: high (unblocks the rest of the campaign).
     // heading (consumed as part of the heading match, not body).
     const section5Match = text.match(
       new RegExp(
-        String.raw`^(?:#+\s+[^\n]*?Section\s*5[^\n]*|5\.\s+NEXT\s+STEPS[^\n]*|5\.\s+OPEN[^\n]*)\n(?:=={3,}\n)?([\s\S]*?)${sectionBreakLookahead}`,
+        String.raw`^(?:#+\s+[^\n]*?(?:Section\s*5|Open\s+Items)[^\n]*|5\.\s+NEXT\s+STEPS[^\n]*|5\.\s+OPEN[^\n]*)\n(?:=={3,}\n)?([\s\S]*?)${sectionBreakLookahead}`,
         'im',
       ),
     );
@@ -554,7 +607,33 @@ Leverage: high (unblocks the rest of the campaign).
         workedExampleSha: shaMatch?.[1] ?? undefined,
       });
     }
+
+    // Campaign backlogs maintained by issue-fixing agents often use a simple
+    // numbered form under `# Open Items`, e.g. `1. Fix task/session visibility`.
+    // Treat those as dispatchable items too. This parser operates only on the
+    // captured Open Items section, so `1.12` iteration entries elsewhere in the
+    // file are not in scope; `\d+\. ` also avoids decimal item ids like `5.1`.
+    const numberedItemRegex =
+      /^(?:[-*]\s*)?(\d+)\.\s+(.+?)$([\s\S]*?)(?=^(?:[-*]\s*)?\d+\.\s+|$(?![\s\S]))/gm;
+    while ((m = numberedItemRegex.exec(body)) !== null) {
+      const id = m[1]!;
+      const title = m[2]!.trim();
+      const itemBody = m[3]!.trim();
+      if (/\b(CLOSED|DONE|RESOLVED)\b/i.test(title)) continue;
+      const shaMatch = itemBody.match(/worked[- ]example[\s\S]*?\b([0-9a-f]{7,40})\b/i);
+      items.push({
+        id,
+        title,
+        body: itemBody,
+        workedExampleSha: shaMatch?.[1] ?? undefined,
+      });
+    }
+
     return items;
+  }
+
+  private isRecoverableSessionBoundary(finalStatus: string | undefined): boolean {
+    return finalStatus === 'stopped';
   }
 
   // ===========================================================================
@@ -681,8 +760,8 @@ Leverage: high (unblocks the rest of the campaign).
     const { spawn } = await import('node:child_process');
 
     const sessionId = `direct-codex-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
-    context.setActiveSessionId(sessionId);
-    context.addSessionId(sessionId);
+    await context.setActiveSessionId(sessionId);
+    await context.addSessionId(sessionId);
 
     emit({
       type: 'session_start',
@@ -711,7 +790,7 @@ Leverage: high (unblocks the rest of the campaign).
       '--cd',
       config.workspace,
     ];
-    if (config.model && config.model !== 'opencode/grok-code') {
+    if (config.model) {
       args.push('-m', config.model);
     }
     args.push(dispatchPrompt);
@@ -782,7 +861,7 @@ Leverage: high (unblocks the rest of the campaign).
           log(`[direct-codex] stderr: ${stderrBuf.slice(0, 500)}`);
         }
 
-        context.setActiveSessionId(null);
+        await context.setActiveSessionId(null);
         emit({
           type: 'session_end',
           loopId: context.state.loopId,
@@ -854,8 +933,8 @@ Leverage: high (unblocks the rest of the campaign).
     const { spawn } = await import('node:child_process');
 
     const sessionId = `direct-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
-    context.setActiveSessionId(sessionId);
-    context.addSessionId(sessionId);
+    await context.setActiveSessionId(sessionId);
+    await context.addSessionId(sessionId);
 
     emit({
       type: 'session_start',
@@ -886,7 +965,7 @@ Leverage: high (unblocks the rest of the campaign).
       '--include-partial-messages',
       '--no-session-persistence',
     ];
-    if (config.model && config.model !== 'opencode/grok-code') {
+    if (config.model) {
       args.push('--model', config.model);
     }
     args.push(dispatchPrompt);
@@ -966,7 +1045,7 @@ Leverage: high (unblocks the rest of the campaign).
           log(`[direct] stderr: ${stderrBuf.slice(0, 500)}`);
         }
 
-        context.setActiveSessionId(null);
+        await context.setActiveSessionId(null);
         emit({
           type: 'session_end',
           loopId: context.state.loopId,
@@ -1036,72 +1115,104 @@ Leverage: high (unblocks the rest of the campaign).
   }> {
     const { config, apiClient, recorder, emit } = context;
 
-    const taskRequest = {
-      prompt: dispatchPrompt,
-      repo: { mode: 'none' as const },
-      runtime: { type: 'local' as const },
-      agents: [
-        {
-          type: config.agentType,
-          version: 'latest',
-          settings: { model: config.model },
-          ...(config.acpAgentCmd ? { acpStdioLaunchCommand: parseAcpCmd(config.acpAgentCmd) } : {}),
-        },
-      ],
-      workspace_path: config.workspace,
-      ...buildExecutionModeFields({
-        workingCopyMode: config.workingCopyMode,
-        noSandbox: config.noSandbox,
-      }),
-      output: {
-        format: 'stream-json' as const,
-        flavor: 'ah' as const,
-        nonInteractive: true,
-      },
-      ...(config.llmProvider
-        ? {
-            llmProvider: {
-              ...config.llmProvider,
-              apiKey: config.llmProvider.apiKey.startsWith('test-key-')
-                ? 'test-key-implementation'
-                : config.llmProvider.apiKey,
-            },
-          }
-        : {}),
-      ...(config.parentSessionId ? { parentSessionId: config.parentSessionId } : {}),
-      // Forward the loop-driver-managed context files so the daemon's
-      // /api/v1/tasks/{id}/context-files endpoints expose them to the
-      // UI and the user.
-      ...(contextFiles.length > 0 ? { taskContextFiles: contextFiles } : {}),
-      labels: {
-        'loop-driver': 'true',
-        'loop-id': context.state.loopId,
-        role: 'implementation',
-        iteration: String(context.state.iteration),
-        strategy: 'CUSTOM',
-        'custom-loop': 'curated_backlog',
-      },
+    const agentRequest = {
+      type: config.agentType,
+      version: 'latest',
+      ...buildAgentSettingsFields(config.model),
+      ...(config.acpAgentCmd ? { acpStdioLaunchCommand: parseAcpCmd(config.acpAgentCmd) } : {}),
     };
+    const labels = {
+      'loop-driver': 'true',
+      'loop-id': context.state.loopId,
+      role: 'implementation',
+      iteration: String(context.state.iteration),
+      strategy: 'CUSTOM',
+      'custom-loop': 'curated_backlog',
+    };
+    let sessionId: string | undefined;
 
-    if (recorder) {
-      await recorder.recordApiRequest({ method: 'POST', url: '/tasks', body: taskRequest });
-    }
-    const response = await apiClient.createTask(taskRequest);
-    if (recorder) {
-      await recorder.recordApiResponse({
-        method: 'POST',
-        url: '/tasks',
-        status: 200,
-        body: response,
-      });
+    if (config.taskId) {
+      const subSessionRequest = {
+        role: 'implementation',
+        prompt: dispatchPrompt,
+        agent: agentRequest,
+        ...(config.parentSessionId ? { parentSessionIds: [config.parentSessionId] } : {}),
+        labels,
+        metadata: {
+          loopId: context.state.loopId,
+          iteration: context.state.iteration,
+          strategy: 'CUSTOM',
+          customLoop: 'curated_backlog',
+        },
+      };
+      const url = `/tasks/${config.taskId}/sub-sessions`;
+      if (recorder) {
+        await recorder.recordApiRequest({ method: 'POST', url, body: subSessionRequest });
+      }
+      const response = await apiClient.spawnSubSession(config.taskId, subSessionRequest);
+      if (recorder) {
+        await recorder.recordApiResponse({
+          method: 'POST',
+          url,
+          status: 201,
+          body: response,
+        });
+      }
+      sessionId = response.id;
+    } else {
+      const taskRequest = {
+        prompt: dispatchPrompt,
+        repo: { mode: 'none' as const },
+        runtime: { type: 'local' as const },
+        agents: [agentRequest],
+        workspace_path: config.workspace,
+        ...buildExecutionModeFields({
+          workingCopyMode: config.workingCopyMode,
+          noSandbox: config.noSandbox,
+        }),
+        output: {
+          format: 'stream-json' as const,
+          flavor: 'ah' as const,
+          nonInteractive: true,
+        },
+        ...(config.llmProvider
+          ? {
+              llmProvider: {
+                ...config.llmProvider,
+                apiKey: config.llmProvider.apiKey.startsWith('test-key-')
+                  ? 'test-key-implementation'
+                  : config.llmProvider.apiKey,
+              },
+            }
+          : {}),
+        ...(config.parentSessionId ? { parentSessionId: config.parentSessionId } : {}),
+        // Forward the loop-driver-managed context files so the daemon's
+        // /api/v1/tasks/{id}/context-files endpoints expose them to the
+        // UI and the user.
+        ...(contextFiles.length > 0 ? { taskContextFiles: contextFiles } : {}),
+        labels,
+      };
+
+      if (recorder) {
+        await recorder.recordApiRequest({ method: 'POST', url: '/tasks', body: taskRequest });
+      }
+      const response = await apiClient.createTask(taskRequest);
+      if (recorder) {
+        await recorder.recordApiResponse({
+          method: 'POST',
+          url: '/tasks',
+          status: 200,
+          body: response,
+        });
+      }
+      sessionId = response.session_ids[0];
     }
 
-    const sessionId = response.session_ids[0];
     if (!sessionId) {
-      return { success: false, error: 'No session ID returned from task creation' };
+      return { success: false, error: 'No session ID returned from dispatched session creation' };
     }
-    context.setActiveSessionId(sessionId);
-    context.addSessionId(sessionId);
+    await context.setActiveSessionId(sessionId);
+    await context.addSessionId(sessionId);
 
     emit({
       type: 'session_start',
@@ -1123,11 +1234,15 @@ Leverage: high (unblocks the rest of the campaign).
     }
 
     const eventsUrl = apiClient.getSessionEventsUrl(sessionId);
-    const events = await collectSessionEvents(eventsUrl, config.sessionTimeoutMs);
-    const statusEvents = events.filter(e => e.type === 'status');
-    const finalStatus = statusEvents[statusEvents.length - 1]?.status ?? 'unknown';
+    const { events, finalStatus } = await collectSessionEventsWithStatusFallback({
+      eventsUrl,
+      sessionId,
+      timeoutMs: config.sessionTimeoutMs,
+      getSession: apiClient.getSession,
+      log: message => context.log(`[curated-backlog] ${message}`),
+    });
 
-    context.setActiveSessionId(null);
+    await context.setActiveSessionId(null);
     emit({
       type: 'session_end',
       loopId: context.state.loopId,
@@ -1228,7 +1343,7 @@ Leverage: high (unblocks the rest of the campaign).
           {
             type: config.agentType,
             version: 'latest',
-            settings: { model: config.model },
+            ...buildAgentSettingsFields(config.model),
             ...(config.acpAgentCmd
               ? { acpStdioLaunchCommand: parseAcpCmd(config.acpAgentCmd) }
               : {}),
@@ -1280,8 +1395,8 @@ Leverage: high (unblocks the rest of the campaign).
         log('[curated-backlog] Synthesizer: no session ID returned, skipping');
         return;
       }
-      context.setActiveSessionId(sessionId);
-      context.addSessionId(sessionId);
+      await context.setActiveSessionId(sessionId);
+      await context.addSessionId(sessionId);
 
       emit({
         type: 'session_start',
@@ -1303,7 +1418,7 @@ Leverage: high (unblocks the rest of the campaign).
       const statusEvents = events.filter(e => e.type === 'status');
       const finalStatus = statusEvents[statusEvents.length - 1]?.status ?? 'unknown';
 
-      context.setActiveSessionId(null);
+      await context.setActiveSessionId(null);
       emit({
         type: 'session_end',
         loopId: context.state.loopId,
@@ -1593,6 +1708,83 @@ Leverage: high (unblocks the rest of the campaign).
 
     return files;
   }
+
+  async requiredContextRelPaths(workspace: string): Promise<string[]> {
+    const relPaths = ['.ah/issue-fixing-campaign-context.md'];
+    const existing: string[] = [];
+    for (const relPath of relPaths) {
+      try {
+        await fs.access(path.join(workspace, relPath));
+        existing.push(relPath);
+      } catch {
+        // Optional campaign-specific context; absence is normal for generic loops.
+      }
+    }
+    return existing;
+  }
+}
+
+export async function collectSessionEventsWithStatusFallback(args: {
+  eventsUrl: string;
+  sessionId: string;
+  timeoutMs: number;
+  getSession: (id: string) => Promise<{ status: string }>;
+  collectEvents?: (eventsUrl: string, timeoutMs?: number) => Promise<unknown[]>;
+  log?: (message: string) => void;
+}): Promise<{ events: unknown[]; finalStatus: string }> {
+  const collectEvents = args.collectEvents ?? collectSessionEvents;
+
+  for (;;) {
+    try {
+      const events = await collectEvents(args.eventsUrl, args.timeoutMs);
+      return {
+        events,
+        finalStatus: finalStatusFromEvents(events),
+      };
+    } catch (error) {
+      if (!isEventCollectionTimeout(error)) {
+        throw error;
+      }
+
+      const session = await args.getSession(args.sessionId);
+      const status = session.status;
+      if (TERMINAL_SESSION_STATUSES.has(status)) {
+        args.log?.(
+          `event stream timed out after ${args.timeoutMs}ms but REST reports session ` +
+            `${args.sessionId} is ${status}; using REST terminal status`,
+        );
+        return { events: [], finalStatus: status };
+      }
+
+      if (ACTIVE_SESSION_STATUSES.has(status)) {
+        args.log?.(
+          `event stream timed out after ${args.timeoutMs}ms while session ` +
+            `${args.sessionId} is ${status}; continuing to wait`,
+        );
+        continue;
+      }
+
+      args.log?.(
+        `event stream timed out after ${args.timeoutMs}ms and REST reports session ` +
+          `${args.sessionId} status ${status}; treating status as final`,
+      );
+      return { events: [], finalStatus: status || 'unknown' };
+    }
+  }
+}
+
+function finalStatusFromEvents(events: unknown[]): string {
+  const statusEvents = events.filter(
+    (event): event is { type: string; status?: string } =>
+      typeof event === 'object' &&
+      event !== null &&
+      (event as { type?: unknown }).type === 'status',
+  );
+  return statusEvents[statusEvents.length - 1]?.status ?? 'unknown';
+}
+
+function isEventCollectionTimeout(error: unknown): boolean {
+  return error instanceof Error && error.message.includes('Event collection timed out');
 }
 
 export function createCuratedBacklogStrategy(): CuratedBacklogStrategy {

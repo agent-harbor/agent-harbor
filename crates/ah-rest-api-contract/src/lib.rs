@@ -107,6 +107,8 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionAgentQuestionOption,
             SessionAgentQuestionEvent,
             SessionEvent,
+            StartingPointSelection,
+            StartingPointSelectionKind,
             HostResult,
             DeliveryInfo,
             LogEntry,

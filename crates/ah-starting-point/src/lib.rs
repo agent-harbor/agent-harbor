@@ -34,8 +34,11 @@
 //! and in-memory AgentFS without pulling in the REST server or CLI.
 
 pub mod auto_select;
+pub mod branch_maintenance;
+pub mod cloud_image_adapter;
 pub mod cost;
 pub mod host_fs;
+pub mod local_image_adapter;
 pub mod provider;
 pub mod stub_provider;
 pub mod vm_provider;
@@ -43,7 +46,27 @@ pub mod vm_provider;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
+pub use cloud_image_adapter::{
+    CLOUD_IMAGE_REPLICAS_METADATA_KEY, CloudImageAdapter, CloudImageAdapterOptions,
+    CloudImageArtifact, CloudImageConsistencyPolicy, CloudImageCostMetadata,
+    CloudImageCreateRequest, CloudImageCreateResult, CloudImageCreationFlow,
+    CloudImageDeleteOutcome, CloudImageIntent, CloudImageIntentStatus, CloudImageIntentStore,
+    CloudImageLaunchRequest, CloudImageNativeKind, CloudImageOperationStatus, CloudImageOperations,
+    CloudImageOrphanPolicy, CloudImageProviderCapabilities, CloudImageQuota,
+    CloudImageReconcileReport, CloudImageRegionScope, CloudImageReplicaState,
+    CloudImageReplicaStatus, CloudImageResolveRequest, CloudImageSource,
+    cloud_vm_create_mapping_request, cloud_vm_delete_mapping_request,
+    cloud_vm_resolve_mapping_request, decode_cloud_image_replicas_metadata,
+    encode_cloud_image_replicas_metadata, supported_cloud_image_provider_capabilities,
+};
 pub use host_fs::HostFsStartingPointProvider;
+pub use local_image_adapter::{
+    CommandBackedImageAdapter, ImageAdapterReconcileOptions, ImageAdapterReconcileReport,
+    ImageArtifactSize, ImageCommandOutput, ImageCommandRunner, ImageCreateRequest,
+    ImageDeleteOutcome, ImageFinalizeRequest, LimaImageAdapter, LocalImageArtifact,
+    OciImageAdapter, PendingLocalImage, Qcow2ImageAdapter, StartingPointImageAdapter,
+    SystemImageCommandRunner, TartImageAdapter,
+};
 pub use provider::StartingPointProvider;
 pub use stub_provider::StubFsSnapshotProvider;
 pub use vm_provider::{

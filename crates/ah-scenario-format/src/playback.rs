@@ -5,9 +5,10 @@ use crate::{
     Result, ScenarioError,
     model::{
         AgentEditsData, AgentFileReadsData, AgentPermissionRequestData, AgentPlanData,
-        AgentQuestionData, AssertionData, ChannelInboundData, ErrorData, PresenceChangeData,
-        ResponseElement, Scenario, SetModeData, SetModelData, TimelineEvent, ToolUseData,
-        UserInputEntry, extract_prompt_from_input_content, extract_text_from_content_block,
+        AgentQuestionData, AssertionData, ChannelInboundData, EnterModeData, ErrorData,
+        PresenceChangeData, ResponseElement, Scenario, SetModeData, SetModelData, TimelineEvent,
+        ToolUseData, UserInputEntry, extract_prompt_from_input_content,
+        extract_text_from_content_block,
     },
 };
 use serde_yaml::Value;
@@ -128,6 +129,15 @@ pub enum PlaybackEventKind {
     PlanUpdate(AgentPlanData),
     ModeChange(SetModeData),
     ModelChange(SetModelData),
+    /// A native mode-transition event (Agent-Capability-Model CM0). Carries the
+    /// event payload plus whether it was authored as `enterPlanMode` sugar so a
+    /// consumer can resolve the agent-restricted native entry via
+    /// [`EnterModeData::dispatch`] during playback.
+    EnterMode {
+        data: EnterModeData,
+        is_plan_sugar: bool,
+        meta: Option<serde_yaml::Value>,
+    },
     Cancel,
     AgentFileReads {
         data: AgentFileReadsData,
@@ -227,6 +237,23 @@ impl TimelineBuilder {
             }
             TimelineEvent::SetMode { set_mode, .. } => {
                 self.push_event(PlaybackEventKind::ModeChange(set_mode.clone()));
+            }
+            TimelineEvent::EnterPlanMode {
+                enter_plan_mode,
+                meta,
+            } => {
+                self.push_event(PlaybackEventKind::EnterMode {
+                    data: enter_plan_mode.clone(),
+                    is_plan_sugar: true,
+                    meta: meta.clone(),
+                });
+            }
+            TimelineEvent::EnterMode { enter_mode, meta } => {
+                self.push_event(PlaybackEventKind::EnterMode {
+                    data: enter_mode.clone(),
+                    is_plan_sugar: false,
+                    meta: meta.clone(),
+                });
             }
             TimelineEvent::SetModel { set_model, .. } => {
                 self.push_event(PlaybackEventKind::ModelChange(set_model.clone()));

@@ -27,9 +27,16 @@
 use std::path::PathBuf;
 
 use ah_domain_types::OperatingSystem;
+use ah_domain_types::starting_point::StartingPointMode;
 use ah_remote_exec::{AuthMethod, RemoteHost, SshConfig};
 use ah_remote_session::ServerMode;
 use anyhow::{Context, Result, bail};
+
+/// Hidden recorder env var carrying structured remote starting-point metadata.
+///
+/// The payload intentionally records only mode/selector behavior, not remote
+/// targets, usernames, keys, passwords, or any other auth material.
+pub const AH_RECORD_REMOTE_STARTING_POINT_ENV: &str = "AH_RECORD_REMOTE_STARTING_POINT";
 
 /// CLI flags for `ah task --remote`.
 ///
@@ -119,6 +126,95 @@ pub fn winrm_not_yet_implemented_error() -> RemoteTransportError {
     RemoteTransportError::WinrmNotYetImplemented
 }
 
+/// A managed starting-point selector supplied on a remote session command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteStartingPointSelector {
+    /// `--starting-point MODE|ID`.
+    StartingPoint(StartingPointMode),
+    /// `--from-snapshot ID`.
+    FromSnapshot(String),
+}
+
+impl std::fmt::Display for RemoteStartingPointSelector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StartingPoint(mode) => {
+                write!(f, "--starting-point {}", starting_point_label(mode))
+            }
+            Self::FromSnapshot(id) => write!(f, "--from-snapshot {id}"),
+        }
+    }
+}
+
+/// Typed remote starting-point boundary errors.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum RemoteStartingPointError {
+    /// The default remote backend operates on the existing remote workdir and
+    /// has no managed starting-point provider.
+    #[error(
+        "remote in-place mode uses the existing remote workdir and does not \
+         support managed starting-point selectors (got {selector}); omit the \
+         selector, or use local/VM/devcontainer managed starting points"
+    )]
+    InPlaceManagedSelector {
+        /// The unsupported selector.
+        selector: RemoteStartingPointSelector,
+    },
+
+    /// The overlay backend can eventually support remote snapshots, but that
+    /// provider wiring is not present yet.
+    #[error(
+        "remote AgentFS/sandbox starting-point selectors are not wired yet \
+         (got {selector} in {mode} mode); omit the selector for now or use \
+         local/VM/devcontainer managed starting points until remote AgentFS \
+         provider support is wired"
+    )]
+    AgentfsSelectorDeferred {
+        /// The unsupported selector.
+        selector: RemoteStartingPointSelector,
+        /// User-selected remote mode (`agentfs` or `sandbox`).
+        mode: String,
+    },
+}
+
+/// Structured metadata recorded in the AHR `session_metadata` payload for
+/// remote sessions.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RemoteStartingPointMetadata {
+    /// Transport flavor, without host/auth details.
+    pub transport: String,
+    /// User-selected remote mode (`in-place`, `agentfs`, or `sandbox`).
+    pub mode: String,
+    /// Daemon backend mode (`in-place` or `agentfs`).
+    pub server_mode: String,
+    /// Sandbox profile name when `--sandbox <profile>` selected sandbox mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox_profile: Option<String>,
+    /// Managed starting-point selector behavior for this remote session.
+    pub starting_point: RemoteStartingPointBehaviorMetadata,
+}
+
+impl RemoteStartingPointMetadata {
+    /// Serialize this metadata as the hidden recorder env payload.
+    pub fn to_record_env_value(&self) -> Result<String> {
+        serde_json::to_string(self).context("serialize remote starting-point metadata")
+    }
+}
+
+/// Metadata for the managed starting-point boundary on a remote session.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RemoteStartingPointBehaviorMetadata {
+    /// Whether a managed starting-point provider was selected. Currently `false`
+    /// for all accepted remote modes.
+    pub managed: bool,
+    /// Original selector, when one was accepted. Currently `None` because all
+    /// explicit remote selectors are rejected/deferred.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+    /// Stable behavior label.
+    pub behavior: String,
+}
+
 /// The transport flavour used to reach the remote host.
 ///
 /// `ah ssh` selects [`RemoteTransport::Ssh`] (Linux/macOS, OpenSSH); `ah winrm`
@@ -134,6 +230,37 @@ pub enum RemoteTransport {
     /// not yet executable — actually opening a WinRM session returns a documented
     /// not-yet-implemented error (full Windows execution lands in M6).
     Winrm,
+}
+
+fn transport_label(transport: RemoteTransport) -> &'static str {
+    match transport {
+        RemoteTransport::Ssh => "ssh",
+        RemoteTransport::Winrm => "winrm",
+    }
+}
+
+fn server_mode_label(server_mode: ServerMode) -> &'static str {
+    match server_mode {
+        ServerMode::InPlace => "in-place",
+        ServerMode::Agentfs => "agentfs",
+    }
+}
+
+fn selected_mode_label(mode: &ResolvedRemoteMode) -> &'static str {
+    if mode.sandbox_profile.is_some() {
+        "sandbox"
+    } else {
+        server_mode_label(mode.server_mode)
+    }
+}
+
+fn starting_point_label(mode: &StartingPointMode) -> String {
+    match mode {
+        StartingPointMode::Auto => "auto".to_string(),
+        StartingPointMode::Clean => "clean".to_string(),
+        StartingPointMode::Dirty => "dirty".to_string(),
+        StartingPointMode::Specific(id) => id.as_str().to_owned(),
+    }
 }
 
 /// Server-backend mode knobs shared by `ah ssh` / `ah winrm`
@@ -276,6 +403,71 @@ pub fn resolve_remote_session(
         target,
         mode,
     }))
+}
+
+/// Return the explicit managed remote selector, if the user supplied one.
+///
+/// `--from-snapshot` conflicts with `--starting-point` at the clap layer and is
+/// still treated as highest priority here for programmatic callers.
+pub fn remote_starting_point_selector(
+    from_snapshot: &Option<String>,
+    starting_point: &Option<StartingPointMode>,
+) -> Option<RemoteStartingPointSelector> {
+    from_snapshot
+        .as_ref()
+        .map(|id| RemoteStartingPointSelector::FromSnapshot(id.clone()))
+        .or_else(|| {
+            starting_point
+                .as_ref()
+                .map(|mode| RemoteStartingPointSelector::StartingPoint(mode.clone()))
+        })
+}
+
+/// Validate and describe remote starting-point behavior for a resolved session.
+///
+/// This is intentionally shared by `ah ssh`, `ah winrm`, and `ah task --remote`:
+/// all three entry points resolve to [`ResolvedRemoteSession`] before this
+/// boundary is applied, so in-place and AgentFS/sandbox selector behavior cannot
+/// diverge between surfaces.
+pub fn validate_remote_starting_point_behavior(
+    session: &ResolvedRemoteSession,
+    from_snapshot: &Option<String>,
+    starting_point: &Option<StartingPointMode>,
+) -> std::result::Result<RemoteStartingPointMetadata, RemoteStartingPointError> {
+    let selector = remote_starting_point_selector(from_snapshot, starting_point);
+    match (session.mode.server_mode, selector) {
+        (ServerMode::InPlace, Some(selector)) => {
+            Err(RemoteStartingPointError::InPlaceManagedSelector { selector })
+        }
+        (ServerMode::Agentfs, Some(selector)) => {
+            Err(RemoteStartingPointError::AgentfsSelectorDeferred {
+                selector,
+                mode: selected_mode_label(&session.mode).to_string(),
+            })
+        }
+        (ServerMode::InPlace, None) => Ok(RemoteStartingPointMetadata {
+            transport: transport_label(session.transport).to_string(),
+            mode: selected_mode_label(&session.mode).to_string(),
+            server_mode: server_mode_label(session.mode.server_mode).to_string(),
+            sandbox_profile: session.mode.sandbox_profile.clone(),
+            starting_point: RemoteStartingPointBehaviorMetadata {
+                managed: false,
+                selector: None,
+                behavior: "existing-remote-workdir".to_string(),
+            },
+        }),
+        (ServerMode::Agentfs, None) => Ok(RemoteStartingPointMetadata {
+            transport: transport_label(session.transport).to_string(),
+            mode: selected_mode_label(&session.mode).to_string(),
+            server_mode: server_mode_label(session.mode.server_mode).to_string(),
+            sandbox_profile: session.mode.sandbox_profile.clone(),
+            starting_point: RemoteStartingPointBehaviorMetadata {
+                managed: false,
+                selector: None,
+                behavior: "overlay-no-managed-starting-point".to_string(),
+            },
+        }),
+    }
 }
 
 /// Default config-schema values for a remote target (mirrors the flags), used

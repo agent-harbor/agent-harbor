@@ -40,7 +40,16 @@
  * - https://developer.mozilla.org/en-US/docs/Web/Accessibility/ARIA/Roles/feed_role
  */
 
-import { createSignal, createEffect, createMemo, onCleanup, For, Show, type JSX } from 'solid-js';
+import {
+  createSignal,
+  createEffect,
+  createMemo,
+  onCleanup,
+  For,
+  Show,
+  type Accessor,
+  type JSX,
+} from 'solid-js';
 
 import { useActivityTimeline, type SSEConnectionState } from '../../hooks/useActivityTimeline.js';
 import type { SessionEventSubscriber } from '../../lib/sse-manager.js';
@@ -81,6 +90,7 @@ import { AgentQuestionCard } from './cards/AgentQuestionCard.js';
 import { HeroCardVM } from '../../viewmodel/hero-card-vm.js';
 import {
   DelegationActivityCard,
+  displayOrchestrationKind,
   OrchestrationActivityCard,
   SubAgentActivityCard,
 } from './HarnessActivityCards.js';
@@ -96,7 +106,7 @@ export interface ActivityTimelineProps {
   /** Session ID to subscribe to for SSE events */
   sessionId: string;
   /** Initial REST-provided events to render before live SSE events arrive */
-  initialEvents?: SessionEvent[];
+  initialEvents?: SessionEvent[] | Accessor<SessionEvent[]>;
   /** Host-provided SSE subscription bridge. */
   subscribeToSessionEvents?: SessionEventSubscriber;
   /** Callback when an event card is selected */
@@ -123,8 +133,12 @@ export interface ActivityTimelineProps {
  * Props for the ActivityTimelineView component (pure presentational).
  */
 export interface ActivityTimelineViewProps {
+  /** Session ID represented by this timeline, exposed for automation diagnostics. */
+  sessionId?: string;
   /** The timeline ViewModel instance */
   timeline: ActivityTimelineVM;
+  /** Monotonic signal used when the stable ViewModel instance mutates. */
+  updateTrigger?: number;
   /** Whether the connection is loading */
   isLoading: boolean;
   /** Current connection state */
@@ -168,7 +182,7 @@ export interface ActivityTimelineViewProps {
 // =============================================================================
 
 /** Default threshold for enabling virtual scrolling */
-const DEFAULT_VIRTUAL_SCROLL_THRESHOLD = 50;
+const DEFAULT_VIRTUAL_SCROLL_THRESHOLD = 200;
 
 /** Estimated height of an activity card in pixels */
 const ESTIMATED_CARD_HEIGHT = 120;
@@ -257,7 +271,8 @@ function getCardSummary(card: ActivityCardType): string {
     case 'orchestration': {
       const kind = (content['kind'] as string) ?? '';
       const description = (content['description'] as string) ?? '';
-      return `Orchestration ${kind}: ${description}`;
+      const label = displayOrchestrationKind(kind);
+      return description ? `${label}: ${description}` : label;
     }
     case 'agent-question': {
       const prompt = (content['prompt'] as string) ?? 'Agent question';
@@ -546,7 +561,14 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
   });
 
   // Card count for focus management
-  const cardCount = createMemo(() => props.timeline.cards.length);
+  const cardCount = createMemo(() => {
+    void props.updateTrigger;
+    return props.timeline.cards.length;
+  });
+  const isTimelineEmpty = createMemo(() => {
+    void props.updateTrigger;
+    return props.timeline.isEmpty;
+  });
 
   // Focus management for keyboard navigation
   const focusManager = useFocusManagement({
@@ -615,9 +637,25 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
     containerRef: scrollContainerRef,
   });
 
+  let isProgrammaticAutoScroll = false;
+  let programmaticAutoScrollReset: ReturnType<typeof setTimeout> | null = null;
+
+  const clearProgrammaticAutoScrollReset = () => {
+    if (programmaticAutoScrollReset !== null) {
+      clearTimeout(programmaticAutoScrollReset);
+      programmaticAutoScrollReset = null;
+    }
+  };
+
+  onCleanup(clearProgrammaticAutoScrollReset);
+
   // Handle scroll events
   const handleScroll = (e: Event) => {
     const target = e.target as HTMLDivElement;
+    virtualScroll.updateVisibleRange();
+    if (isProgrammaticAutoScroll) {
+      return;
+    }
     props.onScroll(target.scrollTop, target.scrollHeight, target.clientHeight);
   };
 
@@ -629,6 +667,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
 
   // Announce new cards when they appear
   createEffect(() => {
+    void props.updateTrigger;
     const cards = props.timeline.cards;
     const currentCount = cards.length;
 
@@ -648,8 +687,13 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
   // Auto-scroll to bottom when auto-following and new cards arrive.
   // This effect watches the card count and, when auto-follow is active,
   // smoothly scrolls the container to ensure the latest event is visible.
+  let previousAutoScrollCardCount = props.timeline.cards.length;
   createEffect(() => {
+    void props.updateTrigger;
     const currentCount = props.timeline.cards.length;
+    const virtualizedTotalHeight = shouldVirtualScroll() ? virtualScroll.totalHeight() : 0;
+    const addedCardCount = Math.max(0, currentCount - previousAutoScrollCardCount);
+    previousAutoScrollCardCount = currentCount;
     // Only auto-scroll when auto-follow is active and there are cards
     if (!props.isAutoFollowPaused && currentCount > 0) {
       const container = scrollContainerRef();
@@ -658,15 +702,30 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
         // with the new card before we scroll to the bottom.
         // Guard against environments where scrollTo is not available (e.g., jsdom in tests).
         requestAnimationFrame(() => {
+          isProgrammaticAutoScroll = true;
+          clearProgrammaticAutoScrollReset();
+          const behavior: ScrollBehavior =
+            prefersReducedMotion() || addedCardCount > 1 || virtualizedTotalHeight > 0
+              ? 'auto'
+              : 'smooth';
           if (typeof container.scrollTo === 'function') {
             container.scrollTo({
               top: container.scrollHeight,
-              behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+              behavior,
             });
           } else {
             // Fallback: directly set scrollTop when scrollTo is unavailable
             container.scrollTop = container.scrollHeight;
           }
+          virtualScroll.updateVisibleRange();
+          programmaticAutoScrollReset = setTimeout(
+            () => {
+              virtualScroll.updateVisibleRange();
+              isProgrammaticAutoScroll = false;
+              programmaticAutoScrollReset = null;
+            },
+            behavior === 'smooth' ? 500 : 1000,
+          );
         });
       }
     }
@@ -674,6 +733,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
 
   // Get cards to render (all cards or visible range based on virtual scrolling)
   const cardsToRender = createMemo(() => {
+    void props.updateTrigger;
     const cards = props.timeline.cards;
     if (!shouldVirtualScroll()) {
       return cards.map((card, index) => ({ card, index }));
@@ -697,6 +757,10 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
         'reduce-motion': prefersReducedMotion(),
       }}
       data-testid="activity-timeline"
+      data-session-id={props.sessionId ?? ''}
+      data-card-count={cardCount()}
+      data-connection-state={props.connectionState}
+      data-loading={String(props.isLoading)}
     >
       {/* Screen reader live region for announcements */}
       <div
@@ -715,7 +779,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
       </Show>
 
       {/* Loading overlay */}
-      <Show when={props.isLoading}>
+      <Show when={props.isLoading && isTimelineEmpty()}>
         <LoadingIndicator />
       </Show>
 
@@ -748,7 +812,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
         data-testid="activity-timeline-scroll-container"
       >
         {/* Empty state */}
-        <Show when={props.timeline.isEmpty && !props.isLoading}>
+        <Show when={isTimelineEmpty() && !props.isLoading}>
           <div
             class="flex items-center justify-center h-full text-muted"
             role="status"
@@ -932,7 +996,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
 
       {/* Auto-follow paused indicator -- subtle top-right badge shown when
           the user has scrolled away from the bottom of the timeline. */}
-      <Show when={props.isAutoFollowPaused && !props.timeline.isEmpty}>
+      <Show when={props.isAutoFollowPaused && !isTimelineEmpty()}>
         <div
           class={`
             absolute top-2 left-1/2 -translate-x-1/2 z-10
@@ -955,7 +1019,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
       {/* Jump to latest button (shown when auto-follow is paused).
           Positioned at bottom-center of the timeline container.
           Shows unseen event count when new events arrived while paused. */}
-      <Show when={props.isAutoFollowPaused && !props.timeline.isEmpty}>
+      <Show when={props.isAutoFollowPaused && !isTimelineEmpty()}>
         <button
           onClick={props.onJumpToLatest}
           class={`
@@ -1011,7 +1075,10 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
   const { timeline, isLoading, error, connectionState, updateTrigger } = useActivityTimeline(
     () => props.sessionId,
     {
-      initialEvents: () => props.initialEvents ?? [],
+      initialEvents: () => {
+        const configured = props.initialEvents;
+        return typeof configured === 'function' ? configured() : (configured ?? []);
+      },
       autoSubscribe: true,
       subscribeToSessionEvents: props.subscribeToSessionEvents,
       onError: err => {
@@ -1273,7 +1340,9 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
     <div class="flex flex-col h-full">
       <div class="flex-1 min-h-0">
         <ActivityTimelineView
+          sessionId={props.sessionId}
           timeline={timeline()}
+          updateTrigger={updateTrigger()}
           isLoading={isLoading()}
           connectionState={connectionState()}
           error={error()}

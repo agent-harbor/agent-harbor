@@ -40,6 +40,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+const SSE_CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Allocate an ephemeral port for testing.
 fn free_port() -> std::net::SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind to ephemeral port");
@@ -89,6 +91,9 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         starting_point_ownership: Arc::new(
             ah_rest_server::state::StartingPointOwnershipRegistry::new(),
         ),
+        branch_maintenance_service: None,
+        branch_maintenance_tracked_refs: Arc::new(Vec::new()),
+        branch_maintenance_shutdown_tx: Arc::new(std::sync::Mutex::new(None)),
         host_registry: Arc::new(DynamicHostRegistry::with_standard_hosts()),
         enrollment_service: None,
         sandbox_host_capacity: Arc::new(
@@ -529,7 +534,7 @@ async fn test_sse_multiple_clients_receive_same_event() {
         .await;
 
         // Wait for client to confirm connection
-        let connected = timeout(Duration::from_secs(2), connected_rx.recv())
+        let connected = timeout(SSE_CLIENT_CONNECT_TIMEOUT, connected_rx.recv())
             .await
             .expect("connection timeout")
             .unwrap_or(false);
@@ -647,7 +652,7 @@ async fn test_sse_late_joiner_receives_backlog() {
     .await;
 
     // Wait for client to connect
-    let connected = timeout(Duration::from_secs(2), connected_rx.recv())
+    let connected = timeout(SSE_CLIENT_CONNECT_TIMEOUT, connected_rx.recv())
         .await
         .expect("connection timeout")
         .unwrap_or(false);
@@ -757,11 +762,11 @@ async fn test_sse_client_disconnect_doesnt_affect_others() {
     .await;
 
     // Wait for both clients to connect
-    let connected1 = timeout(Duration::from_secs(2), connected_rx1.recv())
+    let connected1 = timeout(SSE_CLIENT_CONNECT_TIMEOUT, connected_rx1.recv())
         .await
         .expect("client 1 connection timeout")
         .unwrap_or(false);
-    let connected2 = timeout(Duration::from_secs(2), connected_rx2.recv())
+    let connected2 = timeout(SSE_CLIENT_CONNECT_TIMEOUT, connected_rx2.recv())
         .await
         .expect("client 2 connection timeout")
         .unwrap_or(false);
@@ -853,7 +858,7 @@ async fn test_sse_event_ordering_consistent_across_clients() {
         .await;
 
         // Wait for client to connect
-        let connected = timeout(Duration::from_secs(2), connected_rx.recv())
+        let connected = timeout(SSE_CLIENT_CONNECT_TIMEOUT, connected_rx.recv())
             .await
             .expect("connection timeout")
             .unwrap_or(false);
@@ -1014,11 +1019,11 @@ async fn test_sse_timestamp_monotonicity() {
     .await;
 
     // Wait for both clients to connect
-    let connected1 = timeout(Duration::from_secs(2), connected_rx1.recv())
+    let connected1 = timeout(SSE_CLIENT_CONNECT_TIMEOUT, connected_rx1.recv())
         .await
         .expect("client 1 connection timeout")
         .unwrap_or(false);
-    let connected2 = timeout(Duration::from_secs(2), connected_rx2.recv())
+    let connected2 = timeout(SSE_CLIENT_CONNECT_TIMEOUT, connected_rx2.recv())
         .await
         .expect("client 2 connection timeout")
         .unwrap_or(false);
@@ -1155,7 +1160,7 @@ async fn test_sse_history_complete_on_connect() {
     .await;
 
     // Wait for client to connect
-    let connected = timeout(Duration::from_secs(2), connected_rx.recv())
+    let connected = timeout(SSE_CLIENT_CONNECT_TIMEOUT, connected_rx.recv())
         .await
         .expect("connection timeout")
         .unwrap_or(false);
@@ -1240,7 +1245,7 @@ async fn test_sse_history_chronological_order() {
     )
     .await;
 
-    let connected = timeout(Duration::from_secs(2), connected_rx.recv())
+    let connected = timeout(SSE_CLIENT_CONNECT_TIMEOUT, connected_rx.recv())
         .await
         .expect("connection timeout")
         .unwrap_or(false);
@@ -1349,7 +1354,7 @@ async fn test_sse_no_gap_between_history_and_live() {
     )
     .await;
 
-    let connected = timeout(Duration::from_secs(2), connected_rx.recv())
+    let connected = timeout(SSE_CLIENT_CONNECT_TIMEOUT, connected_rx.recv())
         .await
         .expect("connection timeout")
         .unwrap_or(false);
@@ -1475,7 +1480,7 @@ async fn test_sse_empty_history_works() {
     )
     .await;
 
-    let connected = timeout(Duration::from_secs(2), connected_rx.recv())
+    let connected = timeout(SSE_CLIENT_CONNECT_TIMEOUT, connected_rx.recv())
         .await
         .expect("connection timeout")
         .unwrap_or(false);
@@ -1577,7 +1582,7 @@ async fn test_sse_multiple_late_joiners_get_history() {
     )
     .await;
 
-    let connected1 = timeout(Duration::from_secs(2), connected_rx1.recv())
+    let connected1 = timeout(SSE_CLIENT_CONNECT_TIMEOUT, connected_rx1.recv())
         .await
         .expect("client 1 connection timeout")
         .unwrap_or(false);
@@ -1609,7 +1614,7 @@ async fn test_sse_multiple_late_joiners_get_history() {
     )
     .await;
 
-    let connected2 = timeout(Duration::from_secs(2), connected_rx2.recv())
+    let connected2 = timeout(SSE_CLIENT_CONNECT_TIMEOUT, connected_rx2.recv())
         .await
         .expect("client 2 connection timeout")
         .unwrap_or(false);

@@ -44,7 +44,7 @@ use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
     AgentChoice, CreateTaskRequest, LlmApiStyle, LlmProviderConfig, OutputConfig,
     OutputFlavorConfig, OutputFormatConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
-    SessionEvent as ApiSessionEvent, SessionStatus, SessionToolStatus,
+    SessionEvent as ApiSessionEvent, SessionStatus, SessionToolStatus, SessionUserInputEvent,
 };
 use ah_rest_client::RestClient;
 use ah_rest_client::auth::AuthConfig;
@@ -56,7 +56,7 @@ use anyhow::{Context, Result};
 use futures::StreamExt;
 use llm_api_proxy::scenario::tool_profiles::ToolProfiles;
 use rusqlite::{Connection, OpenFlags};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -131,6 +131,8 @@ edition = "2021"
 regex = "1.10"
 unicode-segmentation = "1.10"
 thiserror = "1.0"
+
+[workspace]
 "#,
     )?;
     std::fs::write(
@@ -1326,6 +1328,98 @@ fn parse_opencode_sqlite_session_db(db_path: &Path) -> Result<Vec<SessionFileEve
     Ok(events)
 }
 
+fn parse_latest_opencode_session_events(
+    native_home_dir: &Path,
+    config_name: &str,
+) -> Result<Option<Vec<SessionFileEvent>>> {
+    // OpenCode 1.1.x: $AH_HOME/agents/opencode/.local/share/opencode/storage/session/**/*.json
+    // OpenCode 1.2.x: $AH_HOME/agents/opencode/.local/share/opencode/*.db
+    let opencode_data = native_home_dir.join(".local/share/opencode");
+    let opencode_storage = native_home_dir.join(".local/share/opencode/storage");
+    let session_dir = opencode_storage.join("session");
+    let session_files = find_files_with_extensions(&session_dir, &["json"]);
+    let db_files = find_files_with_suffix(&opencode_data, ".db");
+    tracing::info!(
+        "[{}] Found {} OpenCode JSON session file(s) under {} and {} SQLite DB(s) under {}",
+        config_name,
+        session_files.len(),
+        session_dir.display(),
+        db_files.len(),
+        opencode_data.display()
+    );
+
+    if let Some(latest) = session_files.into_iter().max_by_key(|p| {
+        std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+    }) {
+        tracing::info!(
+            "[{}] Parsing OpenCode session file: {}",
+            config_name,
+            latest.display()
+        );
+        let oc_session_id =
+            latest.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+        return parse_opencode_session_files(&opencode_storage, &oc_session_id).map(Some);
+    }
+
+    if let Some(latest_db) = db_files.into_iter().max_by_key(|p| {
+        std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+    }) {
+        tracing::info!(
+            "[{}] Parsing OpenCode SQLite session DB: {}",
+            config_name,
+            latest_db.display()
+        );
+        return parse_opencode_sqlite_session_db(&latest_db).map(Some);
+    }
+
+    tracing::warn!(
+        "[{}] No OpenCode session files found under {} or {}",
+        config_name,
+        session_dir.display(),
+        opencode_data.display()
+    );
+    Ok(None)
+}
+
+async fn wait_for_opencode_native_tool_evidence(
+    native_home_dir: &Path,
+    config_name: &str,
+    scenario_name: &str,
+    expected: &[String],
+    timeout: Duration,
+) -> Result<Vec<SessionFileEvent>> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_events = Vec::new();
+    let mut last_tools = Vec::new();
+
+    loop {
+        if let Some(events) = parse_latest_opencode_session_events(native_home_dir, config_name)? {
+            last_tools = extract_session_file_tool_names(&events);
+            last_events = events;
+            if tool_evidence_satisfied(config_name, scenario_name, expected, &last_tools) {
+                return Ok(last_events);
+            }
+        }
+
+        if tokio::time::Instant::now() >= deadline {
+            tracing::warn!(
+                "[{}] Timed out waiting for native OpenCode tool evidence for {}: expected={:?}, observed={:?}",
+                config_name,
+                scenario_name,
+                expected,
+                last_tools
+            );
+            return Ok(last_events);
+        }
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // AHR event extraction helpers
 // ---------------------------------------------------------------------------
@@ -1342,6 +1436,14 @@ fn extract_ahr_tool_use_names(ahr_events: &[ApiSessionEvent]) -> Vec<String> {
 }
 
 fn extract_ahr_user_message_evidence(ahr_events: &[ApiSessionEvent]) -> Vec<String> {
+    let user_input_messages = ahr_events
+        .iter()
+        .filter_map(|event| match event {
+            ApiSessionEvent::UserInput(ui) => String::from_utf8(ui.content.clone()).ok(),
+            _ => None,
+        })
+        .collect::<HashSet<_>>();
+
     let mut messages = Vec::new();
     for event in ahr_events {
         match event {
@@ -1364,7 +1466,9 @@ fn extract_ahr_user_message_evidence(ahr_events: &[ApiSessionEvent]) -> Vec<Stri
                     continue;
                 };
                 if let Some(message) = args.get("message").and_then(|value| value.as_str()) {
-                    messages.push(message.to_string());
+                    if !user_input_messages.contains(message) {
+                        messages.push(message.to_string());
+                    }
                 }
             }
             _ => {}
@@ -1402,6 +1506,35 @@ fn extract_session_file_user_messages(events: &[SessionFileEvent]) -> Vec<String
             _ => None,
         })
         .collect()
+}
+
+/// Normalize user message content before comparing native session files to AHR.
+///
+/// Some Grok Build execution paths persist agent-injected metadata as user-role
+/// messages. Grok Build currently writes a synthetic `<user_info>` preamble with
+/// OS, shell, and workspace details before the actual prompt. Depending on
+/// where the recorder observes the prompt stream, the same synthetic preamble
+/// may appear in the native session file, in AHR, or in both. The raw native
+/// parser remains observable; only the agreement comparison normalizes this
+/// agent-injected metadata.
+fn normalize_user_messages_for_ahr_agreement(
+    software: AgentSoftware,
+    messages: Vec<String>,
+) -> Vec<String> {
+    messages
+        .into_iter()
+        .filter(|content| !(software == AgentSoftware::Grok && is_grok_user_info_preamble(content)))
+        .collect()
+}
+
+fn is_grok_user_info_preamble(content: &str) -> bool {
+    let trimmed = content.trim();
+    trimmed.starts_with("<user_info>")
+        && trimmed.ends_with("</user_info>")
+        && trimmed.contains("OS Version:")
+        && trimmed.contains("Shell:")
+        && trimmed.contains("Workspace Path:")
+        && trimmed.contains("Today's date:")
 }
 
 /// Check if `needle` is a subsequence of `haystack`.
@@ -1497,6 +1630,67 @@ fn assert_expected_tool_evidence(
     }
 }
 
+fn tool_evidence_satisfied(
+    agent_name: &str,
+    scenario_name: &str,
+    expected: &[String],
+    observed: &[String],
+) -> bool {
+    if observed.len() < expected.len() {
+        return false;
+    }
+    if agent_name == "opencode" && scenario_name == "opencode_all_events.yaml" {
+        is_tool_sequence_exact(expected, observed)
+    } else {
+        is_tool_sequence_covered(expected, observed)
+    }
+}
+
+fn read_ahr_events(events_ahr: &Path, agent_name: &str) -> Result<Vec<ApiSessionEvent>> {
+    ah_rest_server::ahr_events::reconstruct_session_events(events_ahr).with_context(|| {
+        format!(
+            "[{}] Failed to reconstruct AHR events from {}",
+            agent_name,
+            events_ahr.display()
+        )
+    })
+}
+
+async fn wait_for_ahr_tool_evidence(
+    events_ahr: &Path,
+    agent_name: &str,
+    scenario_name: &str,
+    expected: &[String],
+    timeout: Duration,
+) -> Result<Vec<ApiSessionEvent>> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_events = Vec::new();
+    let mut last_tools = Vec::new();
+
+    loop {
+        if events_ahr.exists() {
+            last_events = read_ahr_events(events_ahr, agent_name)?;
+            last_tools = extract_ahr_tool_use_names(&last_events);
+            if tool_evidence_satisfied(agent_name, scenario_name, expected, &last_tools) {
+                return Ok(last_events);
+            }
+        }
+
+        if tokio::time::Instant::now() >= deadline {
+            tracing::warn!(
+                "[{}] Timed out waiting for AHR tool evidence for {}: expected={:?}, observed={:?}",
+                agent_name,
+                scenario_name,
+                expected,
+                last_tools
+            );
+            return Ok(last_events);
+        }
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 fn agreement_api_key_for(config: &AgreementTestConfig) -> String {
     let scenario_path = scenarios_dir().join(config.scenario);
     let is_multi_role = Scenario::from_file(&scenario_path)
@@ -1527,6 +1721,25 @@ struct AgreementTestConfig {
     api_style: LlmApiStyle,
     /// Agent type for the proxy's --agent-type flag.
     proxy_agent_type: AgentType,
+}
+
+impl AgreementTestConfig {
+    fn sse_terminal_timeout(&self) -> Duration {
+        match self.software {
+            // Grok can spend several minutes draining the real-agent tool
+            // sequence and publishing terminal status under full-suite load;
+            // the AHR/session-file agreement must wait for that terminal
+            // evidence rather than accepting a prefix of the run.
+            AgentSoftware::Grok => Duration::from_secs(360),
+            // Codex and OpenCode can require one extra
+            // completion/terminal-status turn after the scripted tool
+            // sequence. Under the workspace-wide suite that pushed the
+            // real-agent process beyond the generic 120s agreement budget even
+            // though the proxy had already served the end of the scenario.
+            AgentSoftware::Codex | AgentSoftware::Opencode => Duration::from_secs(240),
+            _ => Duration::from_secs(120),
+        }
+    }
 }
 
 /// Run the session file / AHR agreement test for a single agent.
@@ -1623,6 +1836,10 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         (
             "XDG_STATE_HOME".to_string(),
             xdg_state_home.to_string_lossy().to_string(),
+        ),
+        (
+            "AH_PRESERVE_NATIVE_SESSION_FILES".to_string(),
+            "1".to_string(),
         ),
     ];
 
@@ -1748,10 +1965,10 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         session_id
     );
 
-    // --- Phase 4: Collect SSE events (120s timeout for real agents) ---
+    // --- Phase 4: Collect SSE events until a terminal status is observed. ---
 
     let collected =
-        collect_events_until_complete(&client, &session_id, Duration::from_secs(120)).await?;
+        collect_events_until_complete(&client, &session_id, config.sse_terminal_timeout()).await?;
     let events = collected.events;
     // Budget rationale: SSE has already reported a terminal session_end
     // event by the time we reach this point. The REST view is fed by the
@@ -1804,14 +2021,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         );
     }
 
-    let ahr_events = ah_rest_server::ahr_events::reconstruct_session_events(&events_ahr)
-        .with_context(|| {
-            format!(
-                "[{}] Failed to reconstruct AHR events from {}",
-                config.name,
-                events_ahr.display()
-            )
-        })?;
+    let mut ahr_events = read_ahr_events(&events_ahr, config.name)?;
 
     tracing::info!(
         "[{}] Reconstructed {} AHR events",
@@ -1819,7 +2029,26 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         ahr_events.len()
     );
 
-    let ahr_tool_names = extract_ahr_tool_use_names(&ahr_events);
+    let mut ahr_tool_names = extract_ahr_tool_use_names(&ahr_events);
+    if config.software == AgentSoftware::Opencode
+        && !expected_native_tool_names.is_empty()
+        && !tool_evidence_satisfied(
+            config.name,
+            config.scenario,
+            &expected_native_tool_names,
+            &ahr_tool_names,
+        )
+    {
+        ahr_events = wait_for_ahr_tool_evidence(
+            &events_ahr,
+            config.name,
+            config.scenario,
+            &expected_native_tool_names,
+            Duration::from_secs(10),
+        )
+        .await?;
+        ahr_tool_names = extract_ahr_tool_use_names(&ahr_events);
+    }
     tracing::info!("[{}] AHR tool-use names: {:?}", config.name, ahr_tool_names);
 
     // --- Phase 6: Find and parse native session file ---
@@ -1884,56 +2113,28 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
             }
         }
         AgentSoftware::Opencode => {
-            // OpenCode 1.1.x: $AH_HOME/agents/opencode/.local/share/opencode/storage/session/**/*.json
-            // OpenCode 1.2.x: $AH_HOME/agents/opencode/.local/share/opencode/*.db
-            let opencode_data = native_home_dir.join(".local/share/opencode");
-            let opencode_storage = native_home_dir.join(".local/share/opencode/storage");
-            let session_dir = opencode_storage.join("session");
-            let session_files = find_files_with_extensions(&session_dir, &["json"]);
-            let db_files = find_files_with_suffix(&opencode_data, ".db");
-            tracing::info!(
-                "[{}] Found {} OpenCode JSON session file(s) under {} and {} SQLite DB(s) under {}",
-                config.name,
-                session_files.len(),
-                session_dir.display(),
-                db_files.len(),
-                opencode_data.display()
-            );
-            if let Some(latest) = session_files.into_iter().max_by_key(|p| {
-                std::fs::metadata(p)
-                    .and_then(|m| m.modified())
-                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
-            }) {
-                tracing::info!(
-                    "[{}] Parsing OpenCode session file: {}",
-                    config.name,
-                    latest.display()
-                );
-                // Extract session ID from filename (e.g. ses_abc123.json -> ses_abc123)
-                let oc_session_id =
-                    latest.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
-                let parsed = parse_opencode_session_files(&opencode_storage, &oc_session_id)?;
-                (parsed, true)
-            } else if let Some(latest_db) = db_files.into_iter().max_by_key(|p| {
-                std::fs::metadata(p)
-                    .and_then(|m| m.modified())
-                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
-            }) {
-                tracing::info!(
-                    "[{}] Parsing OpenCode SQLite session DB: {}",
-                    config.name,
-                    latest_db.display()
-                );
-                let parsed = parse_opencode_sqlite_session_db(&latest_db)?;
-                (parsed, true)
-            } else {
-                tracing::warn!(
-                    "[{}] No OpenCode session files found under {} or {}",
-                    config.name,
-                    session_dir.display(),
-                    opencode_data.display()
-                );
-                (Vec::new(), false)
+            match parse_latest_opencode_session_events(&native_home_dir, config.name)? {
+                Some(parsed)
+                    if !expected_native_tool_names.is_empty()
+                        && !tool_evidence_satisfied(
+                            config.name,
+                            config.scenario,
+                            &expected_native_tool_names,
+                            &extract_session_file_tool_names(&parsed),
+                        ) =>
+                {
+                    let parsed = wait_for_opencode_native_tool_evidence(
+                        &native_home_dir,
+                        config.name,
+                        config.scenario,
+                        &expected_native_tool_names,
+                        Duration::from_secs(10),
+                    )
+                    .await?;
+                    (parsed, true)
+                }
+                Some(parsed) => (parsed, true),
+                None => (Vec::new(), false),
             }
         }
         AgentSoftware::Grok => {
@@ -2048,14 +2249,20 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         );
 
         // 7b. Verify user messages from the session file are present in AHR events.
-        let session_user_msgs = extract_session_file_user_messages(&session_file_events);
+        let session_user_msgs = normalize_user_messages_for_ahr_agreement(
+            config.software,
+            extract_session_file_user_messages(&session_file_events),
+        );
         assert!(
             !session_user_msgs.is_empty(),
             "[{}] Native session file produced zero user messages; cannot verify AHR agreement",
             config.name,
         );
 
-        let ahr_user_msgs = extract_ahr_user_message_evidence(&ahr_events);
+        let ahr_user_msgs = normalize_user_messages_for_ahr_agreement(
+            config.software,
+            extract_ahr_user_message_evidence(&ahr_events),
+        );
 
         tracing::info!(
             "[{}] Session file user messages: {} | AHR user messages: {}",
@@ -2391,7 +2598,7 @@ fn codex_session_parsing_merges_parent_and_sub_agent_rollouts() {
 }
 
 #[test]
-fn codex_all_events_sub_agent_tools_use_inherited_session_cursor() {
+fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
     let scenario_path = scenarios_dir().join("codex_all_events.yaml");
     let scenario = Scenario::from_file(&scenario_path).expect("parse Codex all-events scenario");
 
@@ -2414,28 +2621,105 @@ fn codex_all_events_sub_agent_tools_use_inherited_session_cursor() {
                 .then_some((tagged.role.as_deref(), tool_call_id.to_string()))
         })
         .collect::<Vec<_>>();
+    let scripted_tool_steps = scenario
+        .timeline
+        .iter()
+        .enumerate()
+        .filter_map(|(index, tagged)| {
+            let TimelineEvent::AgentToolUse { agent_tool_use, .. } = &tagged.event else {
+                return None;
+            };
+            let tool_call_id = agent_tool_use.tool_call_id.as_deref()?;
+            matches!(
+                tool_call_id,
+                "codex-task-tests"
+                    | "codex-sub-read-validate"
+                    | "codex-sub-write-tests"
+                    | "codex-sub-run-tests"
+                    | "codex-wait-tests"
+                    | "codex-close-tests"
+            )
+            .then_some((index, tagged.role.as_deref(), tool_call_id.to_string()))
+        })
+        .collect::<Vec<_>>();
+    let wait_tool = scenario.timeline.iter().find_map(|tagged| {
+        let TimelineEvent::AgentToolUse { agent_tool_use, .. } = &tagged.event else {
+            return None;
+        };
+        (agent_tool_use.tool_call_id.as_deref() == Some("codex-wait-tests"))
+            .then_some(agent_tool_use)
+    });
+    let close_tool = scenario.timeline.iter().find_map(|tagged| {
+        let TimelineEvent::AgentToolUse { agent_tool_use, .. } = &tagged.event else {
+            return None;
+        };
+        (agent_tool_use.tool_call_id.as_deref() == Some("codex-close-tests"))
+            .then_some(agent_tool_use)
+    });
 
     write_test_log(
-        "codex_all_events_sub_agent_tools_use_inherited_session_cursor",
+        "codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits",
         &format!(
             "codex_sub_agent_prompt_marker={codex_sub_agent_prompt_marker:?}\n\
-             sub_agent_tool_steps={sub_agent_tool_steps:?}"
+             sub_agent_tool_steps={sub_agent_tool_steps:?}\n\
+             scripted_tool_steps={scripted_tool_steps:?}\n\
+             wait_tool={wait_tool:?}\n\
+             close_tool={close_tool:?}"
         ),
     );
 
     assert_eq!(
         codex_sub_agent_prompt_marker,
-        Some("__codex_sub_agent_role_disabled__"),
-        "Codex task sub-agent prompts must stay on the inherited Responses session"
+        Some("You are a sub-agent. Create unit tests"),
+        "Codex task sub-agent prompts must route to the sub-agent scenario cursor"
     );
     assert_eq!(
         sub_agent_tool_steps,
         vec![
-            (Some("main_agent"), "codex-sub-read-validate".to_string()),
-            (Some("main_agent"), "codex-sub-write-tests".to_string()),
-            (Some("main_agent"), "codex-sub-run-tests".to_string()),
+            (Some("sub_agent"), "codex-sub-read-validate".to_string()),
+            (Some("sub_agent"), "codex-sub-write-tests".to_string()),
+            (Some("sub_agent"), "codex-sub-run-tests".to_string()),
         ],
-        "Codex sub-agent tool calls must remain visible to the inherited main_agent session"
+        "Codex sub-agent tool calls must remain on the sub-agent cursor"
+    );
+    let scripted_tool_roles = scripted_tool_steps
+        .iter()
+        .map(|(_, role, tool_call_id)| (*role, tool_call_id.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        scripted_tool_roles,
+        vec![
+            (Some("main_agent"), "codex-task-tests"),
+            (Some("main_agent"), "codex-wait-tests"),
+            (Some("sub_agent"), "codex-sub-read-validate"),
+            (Some("sub_agent"), "codex-sub-write-tests"),
+            (Some("sub_agent"), "codex-sub-run-tests"),
+            (Some("main_agent"), "codex-close-tests"),
+        ],
+        "Parent Codex waits and closes the child while the sub-agent's scripted tool work runs"
+    );
+    let wait_tool = wait_tool.expect("codex-wait-tests tool use should exist");
+    assert_eq!(wait_tool.tool_name, "wait_agent");
+    assert_eq!(
+        wait_tool.args.get("targets"),
+        Some(&serde_yaml::Value::Sequence(vec![
+            serde_yaml::Value::String("${spawn_agent_id:codex-task-tests}".to_string())
+        ])),
+        "wait_agent must target the dynamic id returned by codex-task-tests"
+    );
+    assert_eq!(
+        wait_tool.args.get("timeout_ms").and_then(|value| value.as_i64()),
+        Some(30000),
+        "wait_agent should allow the child session enough time to finish"
+    );
+    let close_tool = close_tool.expect("codex-close-tests tool use should exist");
+    assert_eq!(close_tool.tool_name, "close_agent");
+    assert_eq!(
+        close_tool.args.get("target"),
+        Some(&serde_yaml::Value::String(
+            "${spawn_agent_id:codex-task-tests}".to_string()
+        )),
+        "close_agent must target the dynamic id returned by codex-task-tests"
     );
 }
 
@@ -2543,6 +2827,57 @@ fn codex_agreement_workspace_matches_all_events_scenario() {
 }
 
 #[test]
+fn text_processor_agreement_workspace_is_cargo_standalone_when_nested() {
+    let nested_root =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("test-workspaces");
+    std::fs::create_dir_all(&nested_root).expect("create nested workspace root");
+    let temp_dir = tempfile::TempDir::new_in(&nested_root).expect("create nested temp dir");
+    let workspace = temp_dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("create workspace");
+    init_git_repo(&workspace, AgentSoftware::Opencode).expect("seed text processor workspace");
+
+    let cargo_toml =
+        std::fs::read_to_string(workspace.join("Cargo.toml")).expect("read seeded Cargo.toml");
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let metadata_output = Command::new(cargo)
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .current_dir(&workspace)
+        .output()
+        .expect("run cargo metadata");
+
+    write_test_log(
+        "text_processor_agreement_workspace_is_cargo_standalone_when_nested",
+        &format!("Cargo.toml=\n{cargo_toml}\n\ncargo metadata={metadata_output:?}"),
+    );
+
+    assert!(
+        cargo_toml.contains("\n[workspace]\n"),
+        "text-processor seed must declare its own workspace boundary so nested \
+         scenario runs do not resolve the parent Agent Harbor workspace"
+    );
+    assert!(
+        metadata_output.status.success(),
+        "nested text-processor seed must be cargo-resolvable; stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&metadata_output.stdout),
+        String::from_utf8_lossy(&metadata_output.stderr)
+    );
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&metadata_output.stdout).expect("parse cargo metadata");
+    let package_names = metadata
+        .get("packages")
+        .and_then(|packages| packages.as_array())
+        .expect("metadata packages")
+        .iter()
+        .filter_map(|package| package.get("name").and_then(|name| name.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        package_names,
+        vec!["text-processor"],
+        "cargo metadata should resolve only the seeded scenario crate"
+    );
+}
+
+#[test]
 fn ahr_user_message_evidence_includes_spawn_agent_message() {
     let events = vec![ApiSessionEvent::ToolUse(
         ah_rest_api_contract::SessionToolUseEvent {
@@ -2562,6 +2897,105 @@ fn ahr_user_message_evidence_includes_spawn_agent_message() {
     );
 
     assert_eq!(messages, vec!["Create tests in a sub-agent"]);
+}
+
+#[test]
+fn ahr_user_message_evidence_does_not_duplicate_spawn_message_captured_as_user_input() {
+    let sub_agent_prompt = "Create tests in a sub-agent";
+    let events = vec![
+        ApiSessionEvent::ToolUse(ah_rest_api_contract::SessionToolUseEvent {
+            tool_name: b"spawn_agent".to_vec(),
+            tool_args: br#"{"message":"Create tests in a sub-agent","fork_context":true}"#.to_vec(),
+            tool_execution_id: b"task-1".to_vec(),
+            status: SessionToolStatus::Completed,
+            timestamp: 1,
+        }),
+        ApiSessionEvent::UserInput(SessionUserInputEvent {
+            content: sub_agent_prompt.as_bytes().to_vec(),
+            input_type: b"text".to_vec(),
+            user_id: None,
+            user_name: None,
+            timestamp: 2,
+        }),
+    ];
+
+    let messages = extract_ahr_user_message_evidence(&events);
+
+    write_test_log(
+        "ahr_user_message_evidence_does_not_duplicate_spawn_message_captured_as_user_input",
+        &format!("messages={messages:?}"),
+    );
+
+    assert_eq!(messages, vec![sub_agent_prompt]);
+}
+
+#[test]
+fn grok_ahr_agreement_ignores_synthetic_user_info_preamble() {
+    let user_info = "<user_info>\n\
+OS Version: linux\n\
+Shell: /run/current-system/sw/bin/zsh\n\
+Workspace Path: /tmp/workspace\n\
+Today's date: 2026-07-08\n\
+Note: Prefer using relative paths over absolute paths as tool call args when possible.\n\
+</user_info>";
+    let prompt = "<user_query>\nCreate validation helpers\n</user_query>";
+    let events = vec![
+        SessionFileEvent::new(
+            "grok-user-info".to_string(),
+            SessionEntryType::UserMessage {
+                content: user_info.to_string(),
+            },
+            0,
+            ah_core::observed_events::AgentType::Grok,
+        ),
+        SessionFileEvent::new(
+            "grok-user-query".to_string(),
+            SessionEntryType::UserMessage {
+                content: prompt.to_string(),
+            },
+            1,
+            ah_core::observed_events::AgentType::Grok,
+        ),
+    ];
+
+    let ahr_events = vec![
+        ApiSessionEvent::UserInput(SessionUserInputEvent {
+            content: user_info.as_bytes().to_vec(),
+            input_type: b"text".to_vec(),
+            user_id: None,
+            user_name: None,
+            timestamp: 0,
+        }),
+        ApiSessionEvent::UserInput(SessionUserInputEvent {
+            content: prompt.as_bytes().to_vec(),
+            input_type: b"text".to_vec(),
+            user_id: None,
+            user_name: None,
+            timestamp: 1,
+        }),
+    ];
+
+    let raw_messages = extract_session_file_user_messages(&events);
+    let native_agreement_messages =
+        normalize_user_messages_for_ahr_agreement(AgentSoftware::Grok, raw_messages.clone());
+    let ahr_raw_messages = extract_ahr_user_message_evidence(&ahr_events);
+    let ahr_agreement_messages =
+        normalize_user_messages_for_ahr_agreement(AgentSoftware::Grok, ahr_raw_messages.clone());
+
+    write_test_log(
+        "grok_ahr_agreement_ignores_synthetic_user_info_preamble",
+        &format!(
+            "native_raw={raw_messages:?}\n\
+             native_agreement={native_agreement_messages:?}\n\
+             ahr_raw={ahr_raw_messages:?}\n\
+             ahr_agreement={ahr_agreement_messages:?}"
+        ),
+    );
+
+    assert_eq!(raw_messages, vec![user_info, prompt]);
+    assert_eq!(ahr_raw_messages, vec![user_info, prompt]);
+    assert_eq!(native_agreement_messages, vec![prompt]);
+    assert_eq!(ahr_agreement_messages, vec![prompt]);
 }
 
 #[test]
@@ -2760,6 +3194,35 @@ fn multi_role_agreement_scenarios_use_main_agent_api_key() {
     assert_eq!(codex_key, "test-key-main_agent");
     assert_eq!(opencode_key, "test-agreement-opencode");
     assert_eq!(grok_key, "test-agreement-grok");
+}
+
+#[test]
+fn slow_agreement_agents_use_extended_terminal_timeout() {
+    let grok = AgreementTestConfig {
+        name: "grok",
+        scenario: "grok_all_events.yaml",
+        software: AgentSoftware::Grok,
+        api_style: LlmApiStyle::OpenAi,
+        proxy_agent_type: AgentType::Grok,
+    };
+    let codex = AgreementTestConfig {
+        name: "codex",
+        scenario: "codex_all_events.yaml",
+        software: AgentSoftware::Codex,
+        api_style: LlmApiStyle::OpenAi,
+        proxy_agent_type: AgentType::Codex,
+    };
+    let opencode = AgreementTestConfig {
+        name: "opencode",
+        scenario: "opencode_all_events.yaml",
+        software: AgentSoftware::Opencode,
+        api_style: LlmApiStyle::OpenAi,
+        proxy_agent_type: AgentType::OpenCode,
+    };
+
+    assert_eq!(grok.sse_terminal_timeout(), Duration::from_secs(360));
+    assert_eq!(codex.sse_terminal_timeout(), Duration::from_secs(240));
+    assert_eq!(opencode.sse_terminal_timeout(), Duration::from_secs(240));
 }
 
 #[test]

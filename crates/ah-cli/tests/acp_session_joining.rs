@@ -810,6 +810,34 @@ struct ClientConnectionResult {
     workspace: PathBuf,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JoinerBacklogExpectation {
+    AnyBacklog,
+    ToolCallsAndPlan,
+}
+
+impl JoinerBacklogExpectation {
+    fn is_satisfied(
+        self,
+        notification_count: usize,
+        tool_call_count: usize,
+        has_plan: bool,
+    ) -> bool {
+        match self {
+            Self::AnyBacklog => notification_count >= 3,
+            Self::ToolCallsAndPlan => notification_count >= 3 && tool_call_count > 0 && has_plan,
+        }
+    }
+}
+
+#[test]
+fn plan_backlog_expectation_requires_tool_call_and_plan() {
+    assert!(JoinerBacklogExpectation::AnyBacklog.is_satisfied(3, 0, false));
+    assert!(!JoinerBacklogExpectation::ToolCallsAndPlan.is_satisfied(3, 1, false));
+    assert!(!JoinerBacklogExpectation::ToolCallsAndPlan.is_satisfied(3, 0, true));
+    assert!(JoinerBacklogExpectation::ToolCallsAndPlan.is_satisfied(3, 1, true));
+}
+
 /// Run a client that creates a new session and optionally sends a prompt
 async fn run_session_creator(
     stdin: tokio::process::ChildStdin,
@@ -929,6 +957,46 @@ async fn run_session_joiner(
     session_id: acp::SessionId,
     wait_for_updates: bool,
 ) -> Result<ClientConnectionResult> {
+    run_session_joiner_with_expectation(
+        stdin,
+        stdout,
+        log_file,
+        log_path,
+        session_id,
+        wait_for_updates,
+        JoinerBacklogExpectation::AnyBacklog,
+    )
+    .await
+}
+
+async fn run_session_joiner_waiting_for_plan(
+    stdin: tokio::process::ChildStdin,
+    stdout: tokio::process::ChildStdout,
+    log_file: File,
+    log_path: PathBuf,
+    session_id: acp::SessionId,
+) -> Result<ClientConnectionResult> {
+    run_session_joiner_with_expectation(
+        stdin,
+        stdout,
+        log_file,
+        log_path,
+        session_id,
+        true,
+        JoinerBacklogExpectation::ToolCallsAndPlan,
+    )
+    .await
+}
+
+async fn run_session_joiner_with_expectation(
+    stdin: tokio::process::ChildStdin,
+    stdout: tokio::process::ChildStdout,
+    log_file: File,
+    log_path: PathBuf,
+    session_id: acp::SessionId,
+    wait_for_updates: bool,
+    expectation: JoinerBacklogExpectation,
+) -> Result<ClientConnectionResult> {
     #[allow(deprecated)]
     let ws_path = tempfile::tempdir()?.into_path();
     let ws_path_for_result = ws_path.clone();
@@ -982,27 +1050,35 @@ async fn run_session_joiner(
                 while Instant::now() < deadline {
                     sleep(Duration::from_millis(100)).await;
                     let notification_count = client_clone.notification_count();
+                    let tool_call_count = client_clone.tool_call_count();
+                    let has_plan = client_clone.has_plan();
 
                     if last_status_log.elapsed() > Duration::from_secs(2) {
                         debug!(
-                            "Session joiner waiting: notifications={}",
-                            notification_count
+                            "Session joiner waiting for {:?}: notifications={}, tool_calls={}, plan={}",
+                            expectation, notification_count, tool_call_count, has_plan
                         );
                         last_status_log = Instant::now();
                     }
 
-                    // Stop early if we've received substantial backlog
-                    if notification_count >= 3 {
+                    if expectation.is_satisfied(notification_count, tool_call_count, has_plan) {
                         // Give a moment for any remaining messages
                         sleep(Duration::from_millis(200)).await;
                         break;
                     }
                 }
 
-                if client_clone.notification_count() < 3 {
+                if !expectation.is_satisfied(
+                    client_clone.notification_count(),
+                    client_clone.tool_call_count(),
+                    client_clone.has_plan(),
+                ) {
                     debug!(
-                        "Session joiner timed out waiting for backlog: notifications={}",
-                        client_clone.notification_count()
+                        "Session joiner timed out waiting for {:?}: notifications={}, tool_calls={}, plan={}",
+                        expectation,
+                        client_clone.notification_count(),
+                        client_clone.tool_call_count(),
+                        client_clone.has_plan()
                     );
                 }
             }
@@ -1623,13 +1699,12 @@ async fn session_state_consistency() -> Result<()> {
 
     let result2 = tokio::time::timeout(
         Duration::from_secs(15),
-        run_session_joiner(
+        run_session_joiner_waiting_for_plan(
             stdin2,
             stdout2,
             log2,
             log_path2.clone(),
             session_id.clone(),
-            true,
         ),
     )
     .await
@@ -1654,13 +1729,12 @@ async fn session_state_consistency() -> Result<()> {
 
     let result3 = tokio::time::timeout(
         Duration::from_secs(15),
-        run_session_joiner(
+        run_session_joiner_waiting_for_plan(
             stdin3,
             stdout3,
             log3,
             log_path3.clone(),
             session_id.clone(),
-            true,
         ),
     )
     .await

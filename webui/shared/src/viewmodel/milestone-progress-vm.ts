@@ -144,8 +144,15 @@ export class MilestoneProgressVM {
 
   /** The primary milestone file (first in the list), or null. */
   private get primaryFile(): MilestoneFileProgress | null {
-    if (!this.data || this.data.files.length === 0) return null;
-    return this.data.files[0] ?? null;
+    return this.files[0] ?? null;
+  }
+
+  private get displayFiles(): MilestoneFileProgress[] {
+    const files = (this.data?.files ?? []).filter(file => file.summary.totalMilestones > 0);
+    const activeFiles = files.filter(
+      file => file.summary.completedMilestones < file.summary.totalMilestones,
+    );
+    return activeFiles.length > 0 ? activeFiles : files;
   }
 
   /** Overall progress percentage (0-100). */
@@ -214,6 +221,6 @@ export class MilestoneProgressVM {
 
   /** All milestone files (for multi-file scenarios). */
   get files(): MilestoneFileProgress[] {
-    return this.data?.files ?? [];
+    return this.displayFiles;
   }
 }

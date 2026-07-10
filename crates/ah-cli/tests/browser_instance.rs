@@ -1,6 +1,11 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// Every test in this file wires up unix-only APIs (std::os::unix,
+// PermissionsExt, UnixStream, tokio::net::UnixStream); nothing here
+// runs on Windows in practice, so gate the whole test target on unix
+// to keep the Windows workspace build green.
+#![cfg(unix)]
 #![allow(clippy::disallowed_methods)] // tests write compact diagnostics and logs
 
 use std::fs::{self, OpenOptions};
@@ -1080,6 +1085,45 @@ fn e2e_browser_eval_returns_serialised_value() {
     assert_eq!(envelope["result"]["kind"], "json");
     assert_eq!(envelope["result"]["value"]["title"], "Eval Title");
     assert_eq!(envelope["result"]["payload"]["value"]["heading"], "Quota");
+}
+
+#[test]
+fn e2e_browser_eval_new_profile_startup_is_bounded() {
+    use std::time::{Duration, Instant};
+
+    let env = TestEnv::new("e2e_browser_eval_new_profile_startup_is_bounded");
+    env.create_profile("fresh", &["https://example.test".to_string()]);
+    let page = data_url(r#"<!doctype html><title>Fresh Eval</title><body><h1>Ready</h1></body>"#);
+
+    let started = Instant::now();
+    let output = env.output(
+        "eval-new-profile",
+        &[
+            "browser",
+            "eval",
+            "--new",
+            "--profile",
+            "fresh",
+            "--url",
+            &page,
+            "--js",
+            r#"() => ({ title: document.title, heading: document.querySelector("h1").textContent })"#,
+            "--timeout",
+            "5",
+            "--json",
+        ],
+    );
+    let elapsed = started.elapsed();
+
+    env.assert_success("eval new profile", &output);
+    assert!(
+        elapsed < Duration::from_secs(15),
+        "fresh browser eval should be bounded by the command timeout; log={} elapsed={elapsed:?}",
+        env.log_path.display()
+    );
+    let envelope = env.parse_json_stdout(&output);
+    assert_eq!(envelope["result"]["value"]["title"], "Fresh Eval");
+    assert_eq!(envelope["result"]["value"]["heading"], "Ready");
 }
 
 #[test]

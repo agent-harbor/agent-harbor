@@ -17,7 +17,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { createRoot, createSignal } from 'solid-js';
+import { createRenderEffect, createRoot, createSignal } from 'solid-js';
 
 import { useVirtualScroll, useSimpleVirtualScroll } from '../useVirtualScroll';
 
@@ -159,6 +159,34 @@ describe('M13: useVirtualScroll Hook', () => {
       // With overscan of 3, start should be 5 - 3 = 2
       expect(range.start).toBeGreaterThanOrEqual(0);
       expect(range.start).toBeLessThanOrEqual(5);
+
+      dispose();
+    });
+  });
+
+  it('clamps to the tail when scrollTop exceeds the current estimated total height', () => {
+    createRoot(dispose => {
+      const [itemCount] = createSignal(50);
+      const [containerRef, setContainerRef] = createSignal<HTMLElement | undefined>(undefined);
+
+      const mockContainer = createMockContainer({
+        scrollTop: 10000,
+        clientHeight: 500,
+      });
+
+      const virtualScroll = useVirtualScroll({
+        itemCount,
+        estimatedItemHeight: 100,
+        overscan: 3,
+        containerRef,
+      });
+
+      setContainerRef(mockContainer);
+      virtualScroll.updateVisibleRange();
+
+      const range = virtualScroll.visibleRange();
+      expect(range.end).toBe(49);
+      expect(range.start).toBeGreaterThanOrEqual(40);
 
       dispose();
     });
@@ -333,11 +361,111 @@ describe('M13: useVirtualScroll Hook', () => {
     });
   });
 
-  it('defers resize observer range updates to animation frame', async () => {
-    let queuedFrame: FrameRequestCallback | undefined;
+  it('makes initial measured heights reactive for virtual item offsets', async () => {
+    let disposeRoot: (() => void) | undefined;
+    const observedOffsets: number[] = [];
+
+    createRoot(dispose => {
+      disposeRoot = dispose;
+      const [itemCount] = createSignal(3);
+      const [containerRef] = createSignal<HTMLElement | undefined>(undefined);
+
+      const virtualScroll = useVirtualScroll({
+        itemCount,
+        estimatedItemHeight: 120,
+        overscan: 2,
+        containerRef,
+      });
+
+      createRenderEffect(() => {
+        observedOffsets.push(virtualScroll.getItemOffset(1));
+      });
+
+      expect(observedOffsets).toEqual([120]);
+      expect(virtualScroll.totalHeight()).toBe(360);
+
+      const element = document.createElement('div');
+      Object.defineProperty(element, 'getBoundingClientRect', {
+        value: () => ({ height: 176 }),
+      });
+
+      virtualScroll.registerItem(0, element);
+
+      expect(virtualScroll.getItemOffset(1)).toBe(176);
+      expect(virtualScroll.getItemOffset(2)).toBe(352);
+      expect(virtualScroll.getItemOffset(2) + virtualScroll.getItemHeight(2)).toBe(
+        virtualScroll.totalHeight(),
+      );
+      expect(virtualScroll.totalHeight()).toBe(528);
+    });
+
+    await Promise.resolve();
+    expect(observedOffsets.at(-1)).toBe(176);
+    expect(observedOffsets.length).toBeGreaterThan(1);
+    disposeRoot?.();
+  });
+
+  it('schedules a range refresh after initial item measurement', async () => {
+    const queuedFrames: FrameRequestCallback[] = [];
     const requestAnimationFrameMock = vi.fn((callback: FrameRequestCallback) => {
-      queuedFrame = callback;
-      return 42;
+      queuedFrames.push(callback);
+      return queuedFrames.length;
+    });
+    vi.stubGlobal('requestAnimationFrame', requestAnimationFrameMock);
+    vi.stubGlobal('cancelAnimationFrame', vi.fn());
+
+    let disposeRoot: (() => void) | undefined;
+    let virtualScroll: ReturnType<typeof useVirtualScroll> | undefined;
+
+    createRoot(dispose => {
+      disposeRoot = dispose;
+      const [itemCount] = createSignal(10);
+      const mockContainer = createMockContainer({
+        scrollTop: 250,
+        clientHeight: 100,
+      });
+      const [containerRef] = createSignal<HTMLElement | undefined>(mockContainer);
+
+      virtualScroll = useVirtualScroll({
+        itemCount,
+        estimatedItemHeight: 100,
+        overscan: 0,
+        containerRef,
+      });
+
+      virtualScroll.updateVisibleRange();
+      expect(virtualScroll.visibleRange().start).toBe(2);
+
+      let measurement = 0;
+      const element = document.createElement('div');
+      Object.defineProperty(element, 'getBoundingClientRect', {
+        value: () => {
+          measurement += 1;
+          return { height: measurement === 1 ? 0 : 300 };
+        },
+      });
+
+      virtualScroll.registerItem(0, element);
+      expect(requestAnimationFrameMock).toHaveBeenCalledTimes(1);
+      expect(virtualScroll.visibleRange().start).toBe(2);
+    });
+
+    await Promise.resolve();
+
+    queuedFrames.shift()?.(100);
+    expect(requestAnimationFrameMock).toHaveBeenCalledTimes(2);
+    expect(virtualScroll!.visibleRange().start).toBe(2);
+
+    queuedFrames.shift()?.(200);
+    expect(virtualScroll!.visibleRange().start).toBe(0);
+    disposeRoot?.();
+  });
+
+  it('defers resize observer range updates to animation frame', async () => {
+    const queuedFrames: FrameRequestCallback[] = [];
+    const requestAnimationFrameMock = vi.fn((callback: FrameRequestCallback) => {
+      queuedFrames.push(callback);
+      return queuedFrames.length;
     });
     const cancelAnimationFrameMock = vi.fn();
     vi.stubGlobal('requestAnimationFrame', requestAnimationFrameMock);
@@ -369,7 +497,7 @@ describe('M13: useVirtualScroll Hook', () => {
 
       element = document.createElement('div');
       Object.defineProperty(element, 'getBoundingClientRect', {
-        value: () => ({ height: 100 }),
+        value: () => ({ height: 0 }),
       });
     });
 
@@ -394,10 +522,13 @@ describe('M13: useVirtualScroll Hook', () => {
       observer.callback([resizeEntry], observer as unknown as ResizeObserver);
       observer.callback([resizeEntry], observer as unknown as ResizeObserver);
 
-      expect(requestAnimationFrameMock).toHaveBeenCalledTimes(1);
+      expect(requestAnimationFrameMock).toHaveBeenCalledTimes(2);
       expect(virtualScroll!.visibleRange().start).toBe(2);
 
-      queuedFrame?.(100);
+      queuedFrames.shift()?.(100);
+      expect(virtualScroll!.visibleRange().start).toBe(2);
+
+      queuedFrames.shift()?.(200);
       expect(virtualScroll!.visibleRange().start).toBe(0);
       expect(cancelAnimationFrameMock).not.toHaveBeenCalled();
     } finally {

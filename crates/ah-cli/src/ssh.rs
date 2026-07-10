@@ -26,6 +26,7 @@
 use std::path::PathBuf;
 
 use ah_domain_types::OperatingSystem;
+use ah_domain_types::starting_point::StartingPointMode;
 use anyhow::Result;
 
 use crate::remote::{RemoteModeArgs, RemoteTaskArgs, RemoteTransport};
@@ -93,6 +94,26 @@ pub struct SshArgs {
     #[arg(long = "branch", value_name = "BRANCH")]
     pub branch: Option<String>,
 
+    /// Starting point mode or ID for workspace provisioning.
+    ///
+    /// Remote in-place mode uses the existing remote workdir and rejects this
+    /// managed selector. Remote AgentFS/sandbox selectors are parsed but
+    /// explicitly deferred until remote provider support is wired.
+    #[arg(long = "starting-point", value_name = "MODE|ID")]
+    pub starting_point: Option<StartingPointMode>,
+
+    /// Launch from a specific filesystem snapshot ID.
+    ///
+    /// This is parsed for parity with `ah task`, but remote in-place mode
+    /// rejects it and remote AgentFS/sandbox mode returns a typed deferred error
+    /// until remote provider support is wired.
+    #[arg(
+        long = "from-snapshot",
+        value_name = "ID",
+        conflicts_with = "starting_point"
+    )]
+    pub from_snapshot: Option<String>,
+
     /// Trailing prompt words (after `--`), joined into the task prompt when
     /// neither `--prompt` nor `--prompt-file` is given.
     #[arg(last = true, value_name = "PROMPT")]
@@ -137,6 +158,8 @@ impl SshArgs {
             prompt,
             prompt_file: self.prompt_file.clone(),
             agents: self.agents.clone(),
+            starting_point: self.starting_point.clone(),
+            from_snapshot: self.from_snapshot.clone(),
             remote: self.to_remote_task_args(transport),
             ..TaskCreateArgs::default()
         }
@@ -167,7 +190,7 @@ impl SshArgs {
         fs_snapshots: crate::tui::FsSnapshotsType,
     ) -> Result<()> {
         let args = self.to_task_create_args(transport);
-        args.run(global_config, repo_override, fs_snapshots).await
+        args.run(global_config, repo_override, fs_snapshots, false).await
     }
 }
 

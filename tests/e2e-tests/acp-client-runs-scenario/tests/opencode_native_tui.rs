@@ -235,8 +235,8 @@ async fn test_opencode_native_tui_e2e() -> Result<()> {
 
 /// Test that verifies OpenCode creates session files in the expected location.
 ///
-/// OpenCode stores session data in:
-/// `~/.local/share/opencode/sessions/<session-id>.json`
+/// Current OpenCode stores session data in a SQLite database under:
+/// `~/.local/share/opencode/opencode.db`
 ///
 /// This test verifies:
 /// - Session directory structure exists after agent starts
@@ -266,11 +266,11 @@ async fn test_opencode_native_tui_session_file() -> Result<()> {
         "opencode-local required; install via nix develop or comparable"
     );
 
-    // OpenCode session directory
+    // OpenCode data root
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    let sessions_dir = PathBuf::from(&home).join(".local/share/opencode/sessions");
+    let sessions_dir = PathBuf::from(&home).join(".local/share/opencode");
 
-    info!("OpenCode sessions directory: {}", sessions_dir.display());
+    info!("OpenCode data root: {}", sessions_dir.display());
 
     // Note: We can't easily verify session file creation without running the full
     // E2E test, because OpenCode creates the session file dynamically.

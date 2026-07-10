@@ -12,6 +12,9 @@
 //! isolated branch from the start, enabling easier PR creation and task tracking.
 
 use crate::tui::FsSnapshotsType;
+use ah_core::starting_point_selector::{
+    StartingPointSelectorMode, selector_mode, selector_repository,
+};
 use ah_domain_types::WorkspacePrepareOutput;
 use ah_domain_types::starting_point::StorageBackend;
 use ah_fs_snapshots::{FsSnapshotProvider, WorkingCopyMode};
@@ -214,7 +217,12 @@ impl WorkspacePrepareArgs {
             self.fs_snapshots
         );
 
-        if self.from_snapshot.is_some() && self.working_copy == WorkingCopyMode::InPlace {
+        if self.working_copy == WorkingCopyMode::InPlace
+            && self
+                .from_snapshot
+                .as_deref()
+                .is_some_and(from_snapshot_requires_restored_workspace)
+        {
             anyhow::bail!(
                 "--from-snapshot cannot be combined with --working-copy in-place; \
                  use --working-copy worktree or an isolated CoW mode"
@@ -282,64 +290,69 @@ impl WorkspacePrepareArgs {
         );
 
         if let Some(ref selector) = self.from_snapshot {
-            let record = resolve_starting_point_record(selector, &repo_path).await?;
-            let snapshot = snapshot_ref_from_record(&record)?;
-            let provider = provider_for_snapshot_kind(&snapshot.provider)?;
-            let branch_mode =
-                branch_mode_for_snapshot(snapshot.provider.clone(), self.working_copy);
+            if let Some(record) = resolve_starting_point_record(selector, &repo_path).await? {
+                let snapshot = snapshot_ref_from_record(&record)?;
+                let provider = provider_for_snapshot_kind(&snapshot.provider)?;
+                let branch_mode =
+                    branch_mode_for_snapshot(snapshot.provider.clone(), self.working_copy);
 
-            if branch_mode != self.working_copy {
-                #[allow(clippy::disallowed_methods)]
-                {
-                    eprintln!(
-                        "warning: starting point '{}' was created by Git; restoring with worktree mode",
-                        record.id
-                    );
-                }
-            }
-
-            let workspace = provider.branch_from_snapshot(&snapshot, branch_mode).map_err(|e| {
-                anyhow::anyhow!("Failed to restore starting point '{}': {}", record.id, e)
-            })?;
-
-            let task_branch = if let Some(ref task_id) = self.task_id {
-                tracing::info!(
-                    task_id = %task_id,
-                    workspace_path = %workspace.exec_path.display(),
-                    base_branch = ?self.base_branch,
-                    "Creating task branch in restored starting-point workspace"
-                );
-                if !matches!(
-                    workspace.provider,
-                    ah_fs_snapshots::SnapshotProviderKind::Git
-                ) {
-                    normalize_cloned_linked_worktree_gitdir(&workspace.exec_path)?;
-                }
-                match ensure_task_branch(&workspace.exec_path, task_id, self.base_branch.as_deref())
-                {
-                    Ok(()) => Some(task_id.clone()),
-                    Err(e) => {
-                        tracing::error!(
-                            error = %e,
-                            task_id = %task_id,
-                            "Failed to create task branch"
+                if branch_mode != self.working_copy {
+                    #[allow(clippy::disallowed_methods)]
+                    {
+                        eprintln!(
+                            "warning: starting point '{}' was created by Git; restoring with worktree mode",
+                            record.id
                         );
-                        return Err(e);
                     }
                 }
-            } else {
-                None
-            };
 
-            emit_workspace_prepare_output(
-                self.json,
-                &workspace.exec_path,
-                branch_mode.as_str(),
-                &format!("{:?}", workspace.provider).to_lowercase(),
-                Some(&workspace.cleanup_token),
-                task_branch.as_deref(),
-            )?;
-            return Ok(());
+                let workspace =
+                    provider.branch_from_snapshot(&snapshot, branch_mode).map_err(|e| {
+                        anyhow::anyhow!("Failed to restore starting point '{}': {}", record.id, e)
+                    })?;
+
+                let task_branch = if let Some(ref task_id) = self.task_id {
+                    tracing::info!(
+                        task_id = %task_id,
+                        workspace_path = %workspace.exec_path.display(),
+                        base_branch = ?self.base_branch,
+                        "Creating task branch in restored starting-point workspace"
+                    );
+                    if !matches!(
+                        workspace.provider,
+                        ah_fs_snapshots::SnapshotProviderKind::Git
+                    ) {
+                        normalize_cloned_linked_worktree_gitdir(&workspace.exec_path)?;
+                    }
+                    match ensure_task_branch(
+                        &workspace.exec_path,
+                        task_id,
+                        self.base_branch.as_deref(),
+                    ) {
+                        Ok(()) => Some(task_id.clone()),
+                        Err(e) => {
+                            tracing::error!(
+                                error = %e,
+                                task_id = %task_id,
+                                "Failed to create task branch"
+                            );
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                emit_workspace_prepare_output(
+                    self.json,
+                    &workspace.exec_path,
+                    branch_mode.as_str(),
+                    &format!("{:?}", workspace.provider).to_lowercase(),
+                    Some(&workspace.cleanup_token),
+                    task_branch.as_deref(),
+                )?;
+                return Ok(());
+            }
         }
 
         let (effective_fs_snapshots, diagnostic) = resolve_workspace_prepare_fs_snapshots(
@@ -648,20 +661,53 @@ fn emit_workspace_prepare_output(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkspaceStartingPointSelector {
+    mode: Option<StartingPointSelectorMode>,
+    repository_path: PathBuf,
+}
+
+fn workspace_starting_point_selector(
+    selector: &str,
+    repo_path: &Path,
+) -> WorkspaceStartingPointSelector {
+    WorkspaceStartingPointSelector {
+        mode: selector_mode(selector),
+        repository_path: selector_repository(selector)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| repo_path.to_path_buf()),
+    }
+}
+
+fn from_snapshot_requires_restored_workspace(selector: &str) -> bool {
+    selector_mode(selector) != Some(StartingPointSelectorMode::Auto)
+}
+
 async fn resolve_starting_point_record(
     selector: &str,
     repo_path: &Path,
-) -> anyhow::Result<StartingPointRecord> {
+) -> anyhow::Result<Option<StartingPointRecord>> {
+    let resolved_selector = workspace_starting_point_selector(selector, repo_path);
+    if resolved_selector.mode == Some(StartingPointSelectorMode::Auto) {
+        tracing::info!(
+            selector,
+            repository_path = %resolved_selector.repository_path.display(),
+            "Explicit auto starting-point selector uses default workspace preparation"
+        );
+        return Ok(None);
+    }
+
     let db = Database::open_default()
         .await
         .context("Failed to open starting-point database")?;
     let tenant = TenantContext::default();
     let store = StartingPointStore::new(db.pool(), &tenant);
 
-    match selector {
-        "clean" => {
-            let repo_url = canonical_repo_url(repo_path)?;
-            let commit = resolve_head_commit(repo_path)?;
+    match resolved_selector.mode {
+        Some(StartingPointSelectorMode::Auto) => Ok(None),
+        Some(StartingPointSelectorMode::Clean) => {
+            let repo_url = canonical_repo_url(&resolved_selector.repository_path)?;
+            let commit = resolve_head_commit(&resolved_selector.repository_path)?;
             let mut records = store
                 .find_by_commit(
                     &repo_url,
@@ -673,7 +719,7 @@ async fn resolve_starting_point_record(
                 )
                 .await
                 .context("Failed to query clean starting points")?;
-            records.pop().ok_or_else(|| {
+            records.pop().map(Some).ok_or_else(|| {
                 anyhow::anyhow!(
                     "No clean-build starting point found for {} at {}; create one with \
                      `ah starting-points create {}` before using --from-snapshot clean",
@@ -683,26 +729,31 @@ async fn resolve_starting_point_record(
                 )
             })
         }
-        "dirty" => {
-            let repo_url = canonical_repo_url(repo_path)?;
+        Some(StartingPointSelectorMode::Dirty) => {
+            let repo_url = canonical_repo_url(&resolved_selector.repository_path)?;
             let records = store
                 .list_by_repo(&repo_url)
                 .await
                 .context("Failed to query dirty starting points")?;
-            records.into_iter().find(|record| record.kind == "dirty").ok_or_else(|| {
-                anyhow::anyhow!(
-                    "No dirty starting point found for {}; capture one with \
+            records
+                .into_iter()
+                .find(|record| record.kind == "dirty")
+                .map(Some)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "No dirty starting point found for {}; capture one with \
                          `ah starting-points capture {}` before using --from-snapshot dirty",
-                    repo_url,
-                    repo_url
-                )
-            })
+                        repo_url,
+                        repo_url
+                    )
+                })
         }
-        id => store
-            .get(id)
+        None => store
+            .get(selector)
             .await
-            .with_context(|| format!("Failed to query starting point '{id}'"))?
-            .ok_or_else(|| anyhow::anyhow!("Starting point '{id}' not found")),
+            .with_context(|| format!("Failed to query starting point '{selector}'"))?
+            .map(Some)
+            .ok_or_else(|| anyhow::anyhow!("Starting point '{selector}' not found")),
     }
 }
 
@@ -980,9 +1031,15 @@ fn normalize_cloned_linked_worktree_gitdir(workspace: &Path) -> anyhow::Result<(
             local_gitdir.display()
         )
     })?;
+    // Paths that come from `Path::canonicalize` on Windows carry a `\\?\`
+    // verbatim-length prefix. Git's Windows implementation reads these
+    // metadata files as literal strings and does not always strip that
+    // prefix on lookup, which breaks `git rev-parse --git-dir` from the
+    // rehomed workspace. Emit stripped paths so the metadata is drop-in
+    // compatible with git.
     fs::write(
         local_gitdir.join("commondir"),
-        format!("{}\n", common_dir.display()),
+        format!("{}\n", strip_verbatim_prefix(&common_dir).display()),
     )
     .with_context(|| {
         format!(
@@ -992,7 +1049,7 @@ fn normalize_cloned_linked_worktree_gitdir(workspace: &Path) -> anyhow::Result<(
     })?;
     fs::write(
         local_gitdir.join("gitdir"),
-        format!("{}\n", git_file.display()),
+        format!("{}\n", strip_verbatim_prefix(&git_file).display()),
     )
     .with_context(|| {
         format!(
@@ -1000,10 +1057,33 @@ fn normalize_cloned_linked_worktree_gitdir(workspace: &Path) -> anyhow::Result<(
             local_gitdir.join("gitdir").display()
         )
     })?;
-    fs::write(&git_file, format!("gitdir: {}\n", local_gitdir.display()))
-        .with_context(|| format!("failed to rewrite {}", git_file.display()))?;
+    fs::write(
+        &git_file,
+        format!(
+            "gitdir: {}\n",
+            strip_verbatim_prefix(&local_gitdir).display()
+        ),
+    )
+    .with_context(|| format!("failed to rewrite {}", git_file.display()))?;
 
     Ok(())
+}
+
+/// Strip the Windows `\\?\` verbatim-length prefix (and its `UNC\` sub-form)
+/// so paths written into git metadata files remain readable by both git and
+/// downstream shell tools. On non-Windows platforms this is the identity.
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.as_os_str().to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
 }
 
 fn resolve_gitdir_path(workspace: &Path, raw_gitdir: &str) -> anyhow::Result<PathBuf> {
@@ -1266,6 +1346,7 @@ mod tests {
     use super::*;
     use crate::common_agent_flags::CommonAgentFlags;
     use clap::{CommandFactory, Parser};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     /// Thin clap wrapper used by the default-parsing tests so we exercise the
     /// exact same clap definitions the binary uses (mirrors how
@@ -1275,6 +1356,121 @@ mod tests {
     struct CommonAgentFlagsHarness {
         #[command(flatten)]
         common: CommonAgentFlags,
+    }
+
+    fn create_test_log(test_name: &str) -> PathBuf {
+        let log_dir = std::env::temp_dir().join("agent-harbor-test-logs/ah-cli-workspace");
+        fs::create_dir_all(&log_dir).expect("create workspace test log directory");
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time after epoch")
+            .as_nanos();
+        let path = log_dir.join(format!(
+            "{test_name}-{}-{timestamp}.log",
+            std::process::id()
+        ));
+        fs::write(&path, format!("test={test_name}\n")).expect("write workspace test log");
+        path
+    }
+
+    #[test]
+    fn workspace_starting_point_selector_decodes_encoded_modes() {
+        let log_path = create_test_log("workspace-starting-point-selector-decodes-encoded-modes");
+        let default_repo = Path::new("/workspace/current");
+
+        let auto = workspace_starting_point_selector("auto:/workspace/repo", default_repo);
+        assert_eq!(
+            auto.mode,
+            Some(StartingPointSelectorMode::Auto),
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            auto.repository_path,
+            PathBuf::from("/workspace/repo"),
+            "log={}",
+            log_path.display()
+        );
+
+        let clean = workspace_starting_point_selector("clean:/workspace/repo", default_repo);
+        assert_eq!(
+            clean.mode,
+            Some(StartingPointSelectorMode::Clean),
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            clean.repository_path,
+            PathBuf::from("/workspace/repo"),
+            "log={}",
+            log_path.display()
+        );
+
+        let dirty = workspace_starting_point_selector("dirty", default_repo);
+        assert_eq!(
+            dirty.mode,
+            Some(StartingPointSelectorMode::Dirty),
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            dirty.repository_path,
+            PathBuf::from(default_repo),
+            "log={}",
+            log_path.display()
+        );
+
+        let specific = workspace_starting_point_selector("sp-specific", default_repo);
+        assert_eq!(specific.mode, None, "log={}", log_path.display());
+        assert_eq!(
+            specific.repository_path,
+            PathBuf::from(default_repo),
+            "log={}",
+            log_path.display()
+        );
+
+        fs::write(
+            &log_path,
+            b"auto=auto:/workspace/repo\nclean=clean:/workspace/repo\ndirty=dirty\nspecific=sp-specific\n",
+        )
+        .expect("write workspace selector test result log");
+    }
+
+    #[test]
+    fn workspace_prepare_in_place_guard_allows_explicit_auto_only() {
+        let log_path = create_test_log("workspace-prepare-in-place-guard-auto-only");
+
+        assert!(
+            !from_snapshot_requires_restored_workspace("auto:/workspace/repo"),
+            "explicit auto should preserve default in-place preparation; log={}",
+            log_path.display()
+        );
+        assert!(
+            !from_snapshot_requires_restored_workspace("auto"),
+            "legacy bare auto should preserve default in-place preparation; log={}",
+            log_path.display()
+        );
+        assert!(
+            from_snapshot_requires_restored_workspace("clean:/workspace/repo"),
+            "clean selector requires a restored workspace; log={}",
+            log_path.display()
+        );
+        assert!(
+            from_snapshot_requires_restored_workspace("dirty"),
+            "dirty selector requires a restored workspace; log={}",
+            log_path.display()
+        );
+        assert!(
+            from_snapshot_requires_restored_workspace("sp-specific"),
+            "specific IDs require a restored workspace; log={}",
+            log_path.display()
+        );
+
+        fs::write(
+            &log_path,
+            b"auto=false\nlegacy_auto=false\nclean=true\ndirty=true\nspecific=true\n",
+        )
+        .expect("write workspace in-place guard test result log");
     }
 
     /// Return the clap-declared default-value string for the given long flag

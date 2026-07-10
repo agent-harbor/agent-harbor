@@ -1004,6 +1004,12 @@ impl RestClient {
         self.get(&url).await
     }
 
+    /// Get a specific session together with its lifecycle liveness state.
+    pub async fn get_session_view(&self, session_id: &str) -> RestClientResult<SessionView> {
+        let url = format!("/api/v1/sessions/{}", session_id);
+        self.get(&url).await
+    }
+
     /// Stop a session
     pub async fn stop_session(
         &self,

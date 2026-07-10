@@ -58,6 +58,44 @@ impl Drop for EnvGuard {
     }
 }
 
+struct DaemonTestNamespace {
+    _ah_home_guard: EnvGuard,
+    _pid_file_guard: EnvGuard,
+    _control_sock_guard: EnvGuard,
+    _socket_dir_guard: EnvGuard,
+    _webui_pid_file_guard: EnvGuard,
+    pid_file: PathBuf,
+}
+
+impl DaemonTestNamespace {
+    fn install(root: &Path) -> Result<Self> {
+        let ah_home = root.join("ah-home");
+        let socket_dir = root.join("sockets");
+        let control_sock = root.join("agentharbor").join("daemon.sock");
+        let pid_file = ah_home.join("server.pid");
+        let webui_pid_file = ah_home.join("webui.pid");
+
+        fs::create_dir_all(&ah_home).context("create isolated AH_HOME")?;
+        fs::create_dir_all(&socket_dir).context("create isolated AH_SOCKET_DIR")?;
+        if let Some(parent) = control_sock.parent() {
+            fs::create_dir_all(parent).context("create isolated daemon socket dir")?;
+        }
+
+        Ok(Self {
+            _ah_home_guard: EnvGuard::set("AH_HOME", ah_home.into()),
+            _pid_file_guard: EnvGuard::set("AH_DAEMON_PID_FILE", pid_file.clone().into()),
+            _control_sock_guard: EnvGuard::set("AH_DAEMON_CONTROL_SOCK", control_sock.into()),
+            _socket_dir_guard: EnvGuard::set("AH_SOCKET_DIR", socket_dir.into()),
+            _webui_pid_file_guard: EnvGuard::set("AH_WEBUI_PID_FILE", webui_pid_file.into()),
+            pid_file,
+        })
+    }
+
+    fn pid_file(&self) -> &Path {
+        &self.pid_file
+    }
+}
+
 /// SIGKILLs any successor daemon whose PID was published to one of the
 /// test's owned PID files.  Without this, every `activate_installed_version`
 /// call would leak a long-running `ah daemon serve --upgrade-from …`
@@ -154,17 +192,14 @@ async fn e2e_linux_local_installed_version_real_acp_adapters_survive_activation(
         "AH_PACKAGE_SOURCE_ROOT",
         temp.path().join("empty-package-source").into(),
     );
-    // Redirect the successor daemons' PID file off the user's real
-    // `$XDG_STATE_HOME/agent-harbor/daemon.pid` onto a tempdir-owned path so:
-    //   1. parallel test runs do not clobber a developer-owned daemon.
-    //   2. the reaper below can SIGTERM+SIGKILL the spawned successor at end
-    //      of test, instead of leaking it as a 200 MB orphan.
-    let ah_home_dir = temp.path().join("ah-home");
-    fs::create_dir_all(&ah_home_dir).context("create AH_HOME")?;
-    let _ah_home_guard = EnvGuard::set("AH_HOME", ah_home_dir.clone().into());
-    let pid_file_path = ah_home_dir.join("daemon.pid");
+    // Redirect the successor daemons' full discovery namespace off both the
+    // developer defaults and the suite-level `run-test-suite.sh` overrides.
+    // `AH_DAEMON_PID_FILE` has higher precedence than `AH_HOME`, so the PID file
+    // must be overridden explicitly for the reaper to watch the file that the
+    // successor actually publishes.
+    let daemon_namespace = DaemonTestNamespace::install(temp.path())?;
     let mut daemon_reaper = DaemonReaper::new();
-    daemon_reaper.watch(pid_file_path);
+    daemon_reaper.watch(daemon_namespace.pid_file().to_path_buf());
 
     activate_installed_version(&ah_bin, &activation_store, &root_n)
         .await
@@ -471,4 +506,34 @@ fn shell_quote(value: &str) -> String {
 
 fn shell_quote_path(path: &Path) -> String {
     shell_quote(&path.to_string_lossy())
+}
+
+#[test]
+#[serial]
+fn daemon_namespace_overrides_inherited_suite_pid_file() -> Result<()> {
+    let temp = TempDir::new().context("create test tempdir")?;
+    let inherited_pid_file = temp.path().join("suite-ah-home").join("server.pid");
+    let _inherited_pid_guard =
+        EnvGuard::set("AH_DAEMON_PID_FILE", inherited_pid_file.clone().into());
+
+    let namespace = DaemonTestNamespace::install(temp.path())?;
+    let actual_pid_file =
+        PathBuf::from(std::env::var_os("AH_DAEMON_PID_FILE").context("AH_DAEMON_PID_FILE set")?);
+
+    assert_ne!(
+        actual_pid_file, inherited_pid_file,
+        "the test namespace must not inherit the suite-level daemon PID file"
+    );
+    assert_eq!(actual_pid_file, namespace.pid_file());
+    assert_eq!(
+        actual_pid_file.file_name().and_then(|name| name.to_str()),
+        Some("server.pid")
+    );
+    assert!(
+        actual_pid_file.parent().is_some_and(Path::is_dir),
+        "daemon PID file parent should exist: {}",
+        actual_pid_file.display()
+    );
+
+    Ok(())
 }

@@ -19,7 +19,9 @@
 /// Version 14: Added recordings_index table for Dev-VM-Sessions M3 AHR streaming.
 /// Version 15: Added vm_provisioning_attempts + vm_lifecycle_events tables
 ///             for Cloud-VM-Adapters CV14 (lifecycle persistence + crash recovery).
-pub const SCHEMA_VERSION: u32 = 15;
+/// Version 16: Added cloud_image_intents table for tenant-scoped cloud image
+///             create/delete reconciliation.
+pub const SCHEMA_VERSION: u32 = 16;
 
 // Table names
 pub const TABLE_SCHEMA_MIGRATIONS: &str = "schema_migrations";
@@ -98,6 +100,9 @@ pub mod sessions {
     pub const ENDED_AT: &str = "ended_at";
     pub const AGENT_CONFIG: &str = "agent_config";
     pub const RUNTIME_CONFIG: &str = "runtime_config";
+    pub const STARTING_POINT_SELECTION_KIND: &str = "starting_point_selection_kind";
+    pub const STARTING_POINT_ARTIFACT_IDENTITY: &str = "starting_point_artifact_identity";
+    pub const STARTING_POINT_FALLBACK_REASON: &str = "starting_point_fallback_reason";
 }
 
 // Column names for tasks table - first-class user entity

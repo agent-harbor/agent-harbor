@@ -142,6 +142,15 @@ Used to stop stale SSE clients once the sweep settles.")
   "Return SESSION id."
   (agent-harbor-sidebar--get "id" session))
 
+(defun agent-harbor-sidebar--failure-status-p (status)
+  "Return non-nil when STATUS is a failure-like terminal state."
+  (member status '("failed" "cancelled" "stopped")))
+
+(defun agent-harbor-sidebar--terminal-status-p (status)
+  "Return non-nil when STATUS is terminal."
+  (or (equal status "completed")
+      (agent-harbor-sidebar--failure-status-p status)))
+
 (defun agent-harbor-sidebar--task-status (task)
   "Return TASK status string."
   (let* ((task-id (agent-harbor-sidebar--task-id task))
@@ -151,12 +160,14 @@ Used to stop stale SSE clients once the sweep settles.")
                             (agent-harbor-sidebar--latest-event-status-for-task task-id)))
          (task-status (or (agent-harbor-sidebar--get "status" task) "unknown")))
     (cond
-     (event-status event-status)
-     ((cl-some (lambda (status) (member status '("failed" "cancelled" "stopped")))
+     ((agent-harbor-sidebar--failure-status-p event-status) event-status)
+     ((cl-some #'agent-harbor-sidebar--failure-status-p
                session-statuses)
       (car (cl-remove-if-not
-            (lambda (status) (member status '("failed" "cancelled" "stopped")))
+            #'agent-harbor-sidebar--failure-status-p
             session-statuses)))
+     ((agent-harbor-sidebar--terminal-status-p task-status) task-status)
+     (event-status event-status)
      ((cl-some (lambda (status) (member status '("running" "provisioning")))
                session-statuses)
       "running")
@@ -313,14 +324,75 @@ to the first line to keep the buffer write well-formed."
   (when-let ((task-id (agent-harbor-sidebar--selected-task-id)))
     (agent-harbor-sidebar--task-sessions-for task-id)))
 
+(defun agent-harbor-sidebar--session-role (session)
+  "Return SESSION role string when present."
+  (agent-harbor-sidebar--get "role" session))
+
+(defun agent-harbor-sidebar--startup-session-p (session)
+  "Return non-nil when SESSION is a non-executable startup anchor."
+  (equal (agent-harbor-sidebar--session-role session) "startup"))
+
+(defun agent-harbor-sidebar--normalized-session-role (session)
+  "Return SESSION role normalized for priority comparisons."
+  (let ((role (agent-harbor-sidebar--session-role session)))
+    (if (stringp role)
+        (downcase (replace-regexp-in-string "[-. ]" "_" role))
+      "")))
+
+(defun agent-harbor-sidebar--session-role-priority (session)
+  "Return automatic stream-selection priority for SESSION role."
+  (let ((role (agent-harbor-sidebar--normalized-session-role session)))
+    (cond
+     ((member role '("implementation" "implementer")) 1)
+     ((member role '("manager" "manager_agent")) 2)
+     ((equal role "coordinator") 3)
+     ((or (equal role "reviewer") (string-prefix-p "reviewer_" role)) 4)
+     ((equal role "supervisor") 5)
+     (t 100))))
+
+(defun agent-harbor-sidebar--preferred-role-session (sessions &optional predicate)
+  "Return best SESSION by role among SESSIONS satisfying PREDICATE."
+  (let ((best nil)
+        (best-priority nil))
+    (dolist (session sessions best)
+      (when (or (null predicate) (funcall predicate session))
+        (let ((priority (agent-harbor-sidebar--session-role-priority session)))
+          (when (or (null best) (< priority best-priority))
+            (setq best session)
+            (setq best-priority priority)))))))
+
+(defun agent-harbor-sidebar--session-has-timeline-p (session)
+  "Return non-nil when SESSION has cached timeline history or events."
+  (when-let ((session-id (agent-harbor-sidebar--session-id session)))
+    (or (gethash session-id agent-harbor-sidebar--session-events)
+        (> (or (gethash session-id agent-harbor-sidebar--session-history-counts) 0) 0))))
+
 (defun agent-harbor-sidebar--selected-session-id ()
   "Return selected session id for the selected task."
   (when-let ((sessions (agent-harbor-sidebar--selected-sessions)))
-    (let ((session-ids (mapcar #'agent-harbor-sidebar--session-id sessions)))
+    (let* ((session-ids (mapcar #'agent-harbor-sidebar--session-id sessions))
+           (non-startup-sessions
+            (cl-remove-if #'agent-harbor-sidebar--startup-session-p sessions)))
       (or (and (member agent-harbor-sidebar--selected-stream-session-id session-ids)
                agent-harbor-sidebar--selected-stream-session-id)
           (agent-harbor-sidebar--session-id
            (or (cl-find-if (lambda (session)
+                             (and (member (agent-harbor-sidebar--session-status session)
+                                          '("running" "queued"))
+                                  (agent-harbor-sidebar--session-has-timeline-p session)))
+                           non-startup-sessions)
+               (cl-find-if (lambda (session)
+                             (member (agent-harbor-sidebar--session-status session)
+                                     '("running" "queued")))
+                           non-startup-sessions)
+               (agent-harbor-sidebar--preferred-role-session
+                non-startup-sessions
+                #'agent-harbor-sidebar--session-has-timeline-p)
+               (cl-find-if #'agent-harbor-sidebar--session-has-timeline-p
+                           non-startup-sessions)
+               (agent-harbor-sidebar--preferred-role-session non-startup-sessions)
+               (car (last non-startup-sessions))
+               (cl-find-if (lambda (session)
                              (member (agent-harbor-sidebar--session-status session)
                                      '("running" "queued")))
                            sessions)

@@ -290,6 +290,63 @@ fn create_evidence_dir(root: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
+fn create_test_log(test_name: &str) -> Result<(File, PathBuf)> {
+    let dir = repo_root()?.join("target").join("test-logs").join("unified-e2e");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{test_name}-{}.log", Uuid::new_v4()));
+    let file =
+        File::create(&path).with_context(|| format!("create test log {}", path.display()))?;
+    Ok((file, path))
+}
+
+fn create_browser_tmpdir() -> Result<tempfile::TempDir> {
+    #[cfg(unix)]
+    {
+        tempfile::Builder::new()
+            .prefix("ah-m16-browser.")
+            .tempdir_in("/tmp")
+            .context("create short Playwright browser temp directory")
+    }
+
+    #[cfg(not(unix))]
+    {
+        tempfile::Builder::new()
+            .prefix("ah-m16-browser.")
+            .tempdir()
+            .context("create Playwright browser temp directory")
+    }
+}
+
+#[test]
+fn browser_journey_tmpdir_uses_short_unix_root() -> Result<()> {
+    let (mut log, log_path) = create_test_log("browser_journey_tmpdir_uses_short_unix_root")?;
+    let browser_tmpdir = create_browser_tmpdir()?;
+    writeln!(log, "test_log={}", log_path.display())?;
+    writeln!(log, "browser_tmpdir={}", browser_tmpdir.path().display())?;
+
+    #[cfg(unix)]
+    {
+        if !browser_tmpdir.path().starts_with("/tmp") {
+            bail!(
+                "browser tmpdir should use /tmp on Unix, got {}; test log: {}",
+                browser_tmpdir.path().display(),
+                log_path.display()
+            );
+        }
+
+        let len = browser_tmpdir.path().to_string_lossy().len();
+        if len >= 80 {
+            bail!(
+                "browser tmpdir should stay short enough for Chromium startup, got length {len} at {}; test log: {}",
+                browser_tmpdir.path().display(),
+                log_path.display()
+            );
+        }
+    }
+
+    Ok(())
+}
+
 fn seed_workspace(workspace: &Path) -> Result<()> {
     fs::create_dir_all(workspace.join("src"))?;
     fs::create_dir_all(workspace.join(".ah/memory"))?;
@@ -678,9 +735,15 @@ async fn run_browser_journey(
     session_id: &str,
     feedback_id: &str,
 ) -> Result<()> {
+    let browser_tmpdir = create_browser_tmpdir()?;
+    fs::write(
+        evidence_dir.join("browser-tmpdir.txt"),
+        format!("{}\n", browser_tmpdir.path().display()),
+    )?;
     let output = tokio::process::Command::new("node")
         .arg(root.join("tests/unified-e2e/scripts/complete-rest-task-details-full-surface.mjs"))
         .current_dir(root)
+        .env("TMPDIR", browser_tmpdir.path())
         .env("AH_M16_EVIDENCE_DIR", evidence_dir)
         .env("AH_M16_WEBUI_BASE_URL", webui_base_url)
         .env("AH_M16_TASK_ID", task_id)

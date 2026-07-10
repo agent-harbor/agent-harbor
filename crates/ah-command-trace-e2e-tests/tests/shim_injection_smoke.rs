@@ -94,6 +94,7 @@ where
                     Request::CommandChunk(_) => None,
                     Request::CommandEnd(_) => None,
                     Request::FileWrite(_) => None,
+                    Request::AllowlistInsert(_) | Request::AllowlistMatchConsume(_) => None,
                 }
             }
         };

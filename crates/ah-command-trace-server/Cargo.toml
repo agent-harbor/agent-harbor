@@ -13,6 +13,7 @@ repository.workspace = true
 
 # Anti-halting diagnostic crates
 ah-background-proc = { path = "../ah-background-proc" }
+ah-cmdtrace-allowlist = { workspace = true }
 ah-command-trace-proto = { workspace = true }
 ah-hang-diag = { path = "../ah-hang-diag" }
 ah-ipc = { workspace = true }

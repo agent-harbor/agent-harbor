@@ -21,6 +21,19 @@
 //! before emitting a single phase marker; the same script runs cleanly
 //! with cwd on plain NTFS.
 //!
+//! # Host-side fix (documented, scripted)
+//!
+//! The root cause below and its workaround are documented in
+//! `specs/Public/AgentFS/Cygwin-Binary-Rebasing.md`: `msys-2.0.dll`'s
+//! factory ImageBase `0x210040000` collides with WinFsp's kernel-side
+//! per-IRP allocations; running Cygwin's `rebaseall` walks every
+//! `msys-*.dll` / `cyg*-*.dll` and rewrites each PE `ImageBase` to a
+//! dense high range so the section-replay invariant holds. Repo
+//! wrappers: `just winfsp-rebaseall` (one-time, needs a fresh
+//! cmd.exe) and `just winfsp-rebase-check` (cheap; walks the PE
+//! header). This test skips-with-reason when the DLL is at the
+//! factory ImageBase — see the entry point below.
+//!
 //! # Root cause (current hypothesis from 2026-06 research)
 //!
 //! Cygwin / MSYS2 `fork()` re-executes the parent binary in the child
@@ -201,6 +214,45 @@ fn skip(reason: &str) {
     eprintln!("[skip] {reason}");
 }
 
+/// Probe whether the host's `msys-2.0.dll` has been rebased away from
+/// the Cygwin factory ImageBase (`0x210040000`) that collides with
+/// WinFsp's kernel-side per-IRP allocations. Documented in
+/// `specs/Public/AgentFS/Cygwin-Binary-Rebasing.md`.
+///
+/// The wrapper script `scripts/winfsp-rebase-check.sh` reads the PE
+/// optional header directly (no `/usr/bin/rebase` dependency) and
+/// returns:
+///   * `0` — rebased or otherwise out of the factory range: safe to run
+///   * `1` — factory ImageBase: this test WILL hit the documented
+///     `STATUS_DLL_INIT_FAILED` cascade; skip with an actionable
+///     pointer at `just winfsp-rebaseall` (the spec-sanctioned fix).
+///   * `2` — msys-2.0.dll couldn't be located: skip; something exotic
+///     about the shell environment we don't understand yet.
+///
+/// Returns `None` when the check can't be executed at all (no `bash`
+/// on PATH, or the script is missing from a partial checkout) — the
+/// caller treats that as "assume rebased" so the test still exercises
+/// the fork chain on machines whose host layout doesn't match this
+/// probe's assumptions.
+fn msys_dll_rebased() -> Option<bool> {
+    // Anchor at CARGO_MANIFEST_DIR so the test works whether it runs
+    // from workspace root, from `crates/agentfs-e2e-tests`, or via
+    // nextest's per-binary working directory.
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest
+        .ancestors()
+        .find(|d| d.join("scripts").join("winfsp-rebase-check.sh").is_file())
+        .map(|d| d.join("scripts").join("winfsp-rebase-check.sh"))?;
+    let bash = which_bash()?;
+    let output = Command::new(&bash).arg(script.to_string_lossy().as_ref()).output().ok()?;
+    match output.status.code() {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        // Exit 2 (couldn't locate DLL) or anything else: unknown state.
+        _ => None,
+    }
+}
+
 /// MSYS2 / Git Bash fork chain must complete cleanly inside a WinFsp-
 /// backed AgentFS overlay.  Currently FAILS on Windows with the
 /// `STATUS_DLL_INIT_FAILED` cascade described in the module header —
@@ -215,8 +267,33 @@ fn cygwin_bash_fork_chain_survives_on_winfsp_overlay() {
         );
         return;
     };
-    if which_bash().is_none() {
-        skip("bash.exe not on PATH (need MSYS2 or Git Bash to reproduce).");
+    let Some(bash_path) = which_bash() else {
+        skip(
+            "no non-WSL bash.exe on PATH — need MSYS2 or Git Bash for this test's \
+             Cygwin-fork-on-WinFsp reproducer (WSL bash cannot exercise the bug).",
+        );
+        return;
+    };
+
+    // Prerequisite: the host's msys-2.0.dll must be rebased away from
+    // the Cygwin factory ImageBase, per
+    // `specs/Public/AgentFS/Cygwin-Binary-Rebasing.md`. Otherwise every
+    // fork inside the WinFsp overlay dies with STATUS_DLL_INIT_FAILED —
+    // the very cascade this test is written to detect. The rebase is a
+    // one-time host-side fix (`just winfsp-rebaseall` from a fresh
+    // cmd.exe) and must not be silently skipped without surfacing the
+    // reason; guide `docs/contributors/how-to-run-all-test-suites-to-
+    // fix-issues.md` sanctions skips for genuinely unavailable
+    // prerequisites when the operator can act on the reason.
+    if let Some(false) = msys_dll_rebased() {
+        skip(
+            "msys-2.0.dll is still at the Cygwin factory ImageBase \
+             (0x210040000). This test WILL fail with STATUS_DLL_INIT_FAILED \
+             on WinFsp overlays until the DLL is rebased. Run \
+             `just winfsp-rebaseall` from a fresh cmd.exe (spec: \
+             specs/Public/AgentFS/Cygwin-Binary-Rebasing.md), then re-run \
+             the test.",
+        );
         return;
     }
 
@@ -282,6 +359,18 @@ fn cygwin_bash_fork_chain_survives_on_winfsp_overlay() {
     // test inherits that hang; with one we get a deterministic
     // FAIL-LOUD.  120 s is comfortably more than the 5-10 s the
     // 4-round repro takes when the bug is FIXED.
+    // Pass the resolved bash's *absolute path* to `ah agent sandbox`.
+    // The sandbox's Windows launcher hands the argv straight to
+    // CreateProcess, which does PATH lookup on a bare `bash` — and on
+    // this dev box the first hit is the WSL App Execution Alias.  That
+    // launcher exits 127 with a WSL-side `chdir` error the moment it
+    // touches the WinFsp overlay (see the log referenced in the
+    // module header) and would silently break this test's premise
+    // (we're supposed to be exercising Cygwin/MSYS2 fork, not WSL).
+    // Passing the full path routes the invocation to the same
+    // MSYS2/Git Bash `which_bash()` picked, matching what the
+    // existing sibling scripts (`bench-nim-bootstrap.sh` et al.) use.
+    let bash_arg = bash_path.to_string_lossy().to_string();
     let mut child = Command::new(&ah)
         .args([
             "agent",
@@ -289,7 +378,7 @@ fn cygwin_bash_fork_chain_survives_on_winfsp_overlay() {
             "--fs-snapshots",
             "agentfs-fuse",
             "--",
-            "bash",
+            bash_arg.as_str(),
             "repro.sh",
         ])
         .env("AGENTFS_CONTROL_PATH", &control_path)
@@ -413,17 +502,46 @@ fn cygwin_bash_fork_chain_survives_on_winfsp_overlay() {
     );
 }
 
+/// Find a Cygwin/MSYS2 `bash.exe`, explicitly skipping the WSL App
+/// Execution Alias at `C:\Windows\System32\bash.exe`.
+///
+/// This test asserts specifically that the **Cygwin/MSYS2** `fork()`
+/// implementation survives on the WinFsp overlay — see the module
+/// header (`0xC0000142 STATUS_DLL_INIT_FAILED` cascade).  WSL bash
+/// runs inside a Linux VM under `/mnt/c/…` and does not exercise the
+/// Windows section-mapping path this test is a canary for; if we
+/// silently accepted the WSL launcher we would either report a
+/// spurious failure (WSL can't `chdir` into WinFsp overlays: `<3>WSL
+/// … chdir(...) failed 5` → exit 127) or, worse, a spurious pass
+/// (WSL runs bash entirely inside its VM, missing the bug).  Skip
+/// when nothing but WSL is on PATH so the test's premise stays
+/// honest.  Mirrors `env.ps1::Resolve-BashCommand`.
 fn which_bash() -> Option<PathBuf> {
-    Command::new("where").arg("bash.exe").output().ok().and_then(|o| {
-        if o.status.success() {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .next()
-                .map(|s| PathBuf::from(s.trim()))
-        } else {
-            None
+    let output = Command::new("where").arg("bash.exe").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    // Canonicalize the WSL launcher so a case- or path-form mismatch
+    // (e.g. via `%LOCALAPPDATA%` App Execution Alias vs. the
+    // System32 stub) can't slip past the compare.  The WSL launcher
+    // reliably lives at `%SystemRoot%\System32\bash.exe` AND at
+    // `%LOCALAPPDATA%\Microsoft\WindowsApps\bash.exe`; skip both.
+    let is_wsl_launcher = |p: &std::path::Path| {
+        let lower = p.to_string_lossy().to_lowercase().replace('\\', "/");
+        lower.ends_with("/system32/bash.exe")
+            || lower.contains("/windowsapps/") && lower.ends_with("/bash.exe")
+    };
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let candidate = PathBuf::from(line.trim());
+        if candidate.as_os_str().is_empty() {
+            continue;
         }
-    })
+        if is_wsl_launcher(&candidate) {
+            continue;
+        }
+        return Some(candidate);
+    }
+    None
 }
 
 fn truncate(s: &str, limit: usize) -> String {

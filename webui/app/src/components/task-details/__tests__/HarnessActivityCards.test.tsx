@@ -242,7 +242,7 @@ describe('OrchestrationActivityCard', () => {
     cleanup();
   });
 
-  it('renders each kind with correct icon', () => {
+  it('renders each kind with a readable header label', () => {
     render(() => (
       <OrchestrationActivityCard
         kind="session_created"
@@ -251,9 +251,11 @@ describe('OrchestrationActivityCard', () => {
       />
     ));
 
+    const activityCard = screen.getByTestId('activity-card');
     const card = screen.getByTestId('orchestration-card');
     expect(card).toBeTruthy();
-    expect(card.textContent).toContain('session_created');
+    expect(activityCard.textContent).toContain('Harbor');
+    expect(activityCard.textContent).toContain('session created');
   });
 
   it('shows description', () => {
@@ -281,6 +283,85 @@ describe('OrchestrationActivityCard', () => {
 
     const card = screen.getByTestId('orchestration-card');
     expect(card.textContent).toContain('sess-target-xyz');
+  });
+
+  it('wraps long session metadata and target ids in narrow timeline panels', () => {
+    const longDescription =
+      '[session-file:agent] Filesystem sandboxing is danger-full-access and the prompt contains realistic agent-generated session metadata.';
+    const longTarget = '6fb7eb43-9d43-4a89-8483-f76831f0d646';
+
+    render(() => (
+      <OrchestrationActivityCard
+        kind="session_metadata"
+        targetSessionId={longTarget}
+        description={longDescription}
+        timestamp="12:02:00"
+      />
+    ));
+
+    const activityCard = screen.getByTestId('activity-card');
+    const card = screen.getByTestId('orchestration-card');
+    const kind = screen.getByText('session metadata');
+    const description = screen.getByText(longDescription);
+    const target = screen.getByText(longTarget);
+
+    expect(activityCard.textContent).toContain('session metadata');
+    expect(card.className).toContain('min-w-0');
+    expect(kind.className).toContain('break-words');
+    expect(description.className).toContain('break-words');
+    expect(target.className).toContain('break-all');
+  });
+
+  it('uses readable labels for dogfood log and tool timeline events', () => {
+    render(() => (
+      <OrchestrationActivityCard
+        kind="session_log_info"
+        description="[session-file:agent] Still compiling test binaries"
+        timestamp="12:02:00"
+      />
+    ));
+
+    const activityCard = screen.getByTestId('activity-card');
+    expect(activityCard.textContent).toContain('session log');
+    expect(activityCard.textContent).not.toContain('session_log_info');
+    expect(screen.getByText('Harbor')).toBeTruthy();
+    expect(screen.getByText('session log')).toBeTruthy();
+
+    cleanup();
+
+    render(() => (
+      <OrchestrationActivityCard
+        kind="tool_started"
+        description="Tool started: exec_command"
+        timestamp="12:03:00"
+      />
+    ));
+
+    const toolCard = screen.getByTestId('activity-card');
+    expect(toolCard.textContent).toContain('tool started');
+    expect(toolCard.textContent).not.toContain('tool_started');
+  });
+
+  it('preserves multiline session log output in a preformatted block', () => {
+    const message = [
+      'Agent process output:',
+      'stderr tail (last 8192 bytes):',
+      'AH_DIAGNOSTIC_TAIL_STDERR_MARKER account-model-smoke',
+      'Error: Failed to parse initialize response as JSON',
+    ].join('\n');
+
+    render(() => (
+      <OrchestrationActivityCard
+        kind="session_log_error"
+        description={message}
+        timestamp="12:02:00"
+      />
+    ));
+
+    const logMessage = screen.getByTestId('session-log-message');
+    expect(logMessage.tagName).toBe('PRE');
+    expect(logMessage.className).toContain('whitespace-pre-wrap');
+    expect(logMessage.textContent).toBe(message);
   });
 
   it('does not show target section when no targetSessionId', () => {
@@ -325,16 +406,18 @@ describe('OrchestrationActivityCard', () => {
     ];
 
     for (const kind of kinds) {
+      const readableKind = kind.replace(/_/g, ' ');
       render(() => (
         <OrchestrationActivityCard
           kind={kind}
-          description={`Testing ${kind}`}
+          description={`Testing ${readableKind}`}
           timestamp="12:05:00"
         />
       ));
 
-      const card = screen.getByTestId('orchestration-card');
-      expect(card.textContent).toContain(kind);
+      const card = screen.getByTestId('activity-card');
+      expect(card.textContent).toContain(readableKind);
+      expect(card.textContent).not.toContain(kind);
       cleanup();
     }
   });

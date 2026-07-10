@@ -184,8 +184,12 @@ fn build_tool_input(
     questions: &[ShapedQuestion],
 ) -> JsonValue {
     match agent {
-        // Claude `AskUserQuestion`.
-        QuestionAgent::Claude => {
+        // Claude `AskUserQuestion` and Qwen `ask_user_question` share the SAME
+        // shape: `{ questions: [{ question, header, multiSelect, options:[{label,
+        // description[, preview]}] }] }`. Qwen (captured from qwen-code 0.14.5) has
+        // no per-option `preview`, but `preview` is only emitted for Claude
+        // (`keep_preview`), so the shaped options already omit it for Qwen.
+        QuestionAgent::Claude | QuestionAgent::Qwen => {
             let qs: Vec<JsonValue> = questions
                 .iter()
                 .map(|q| {
@@ -214,12 +218,18 @@ fn build_tool_input(
                 .collect();
             json!({ "questions": qs })
         }
-        // Gemini `ask_user`.
+        // Gemini `ask_user`. Field names + required fields are pinned to the
+        // captured schema (agent-requests/gemini-cli/<version>/tools.json): each
+        // question REQUIRES `question`, `header`, and `type` (enum
+        // choice|text|yesno; NOT `kind`), and every option REQUIRES both `label`
+        // and `description`. Emitting `kind` (the earlier bug) left the
+        // required `type` field absent, so gemini-cli's AskUserTool never
+        // rendered its interactive picker.
         QuestionAgent::Gemini => {
             let qs: Vec<JsonValue> = questions
                 .iter()
                 .map(|q| {
-                    let kind = match q.kind {
+                    let question_type = match q.kind {
                         QuestionKind::FreeForm => "text",
                         QuestionKind::Confirmation => "yesno",
                         QuestionKind::SingleChoice | QuestionKind::MultiChoice => "choice",
@@ -230,18 +240,20 @@ fn build_tool_input(
                         .map(|o| {
                             let mut m = Map::new();
                             m.insert("label".into(), json!(o.label));
-                            if let Some(d) = &o.description {
-                                m.insert("description".into(), json!(d));
-                            }
+                            // `description` is required per option; default to
+                            // an empty string when the abstract option omits it.
+                            m.insert(
+                                "description".into(),
+                                json!(o.description.clone().unwrap_or_default()),
+                            );
                             JsonValue::Object(m)
                         })
                         .collect();
                     let mut m = Map::new();
                     m.insert("question".into(), json!(q.prompt));
-                    m.insert("kind".into(), json!(kind));
-                    if let Some(h) = &q.header {
-                        m.insert("header".into(), json!(h));
-                    }
+                    m.insert("type".into(), json!(question_type));
+                    // `header` is required; default to an empty string.
+                    m.insert("header".into(), json!(q.header.clone().unwrap_or_default()));
                     m.insert(
                         "multiSelect".into(),
                         json!(q.kind == QuestionKind::MultiChoice),
@@ -279,19 +291,51 @@ fn build_tool_input(
                 .collect();
             json!({ "questions": qs })
         }
-        // Cline `ask_followup_question` — single question, bare-string options.
-        QuestionAgent::Cline => {
-            let q = questions.first();
-            let options: Vec<JsonValue> = q
-                .map(|q| q.options.iter().map(|o| json!(o.label)).collect())
-                .unwrap_or_default();
-            json!({
-                "question": q.map(|q| q.prompt.clone()).unwrap_or_default(),
-                "options": options,
-            })
+        // Grok `ask_user_question` — verified first-hand against grok 0.2.82's
+        // live `AskUserQuestionInput` JSON Schema (the tool grok declares over
+        // its Responses backend). Each question REQUIRES `question` and
+        // `options`, and every option is an OBJECT that REQUIRES both `label`
+        // and `description` (optional `preview`); the multi-select flag is
+        // `multi_select` (snake_case, nullable). Emitting `options` as bare
+        // strings (or the `multiple` key) makes grok's adapter reject the tool
+        // call with `invalid type: string …, expected struct QuestionOption`, so
+        // the question never surfaces. This is the Claude-family shape with
+        // grok's snake_case flag name.
+        QuestionAgent::Grok => {
+            let qs: Vec<JsonValue> = questions
+                .iter()
+                .map(|q| {
+                    let options: Vec<JsonValue> = q
+                        .options
+                        .iter()
+                        .map(|o| {
+                            let mut m = Map::new();
+                            m.insert("label".into(), json!(o.label));
+                            // `description` is required per grok's schema;
+                            // default to an empty string when the abstract
+                            // option omits it.
+                            m.insert(
+                                "description".into(),
+                                json!(o.description.clone().unwrap_or_default()),
+                            );
+                            if let Some(p) = &o.preview {
+                                m.insert("preview".into(), json!(p));
+                            }
+                            JsonValue::Object(m)
+                        })
+                        .collect();
+                    json!({
+                        "question": q.prompt,
+                        "header": q.header.clone().unwrap_or_default(),
+                        "multi_select": q.kind == QuestionKind::MultiChoice,
+                        "options": options,
+                    })
+                })
+                .collect();
+            json!({ "questions": qs })
         }
-        // Grok `ask_user_question` — questions with choice options.
-        QuestionAgent::Grok | QuestionAgent::OpenCode => {
+        // OpenCode `ask_user_question` — questions with string-label options.
+        QuestionAgent::OpenCode => {
             let qs: Vec<JsonValue> = questions
                 .iter()
                 .map(|q| {
@@ -307,7 +351,8 @@ fn build_tool_input(
                 .collect();
             json!({ "questions": qs })
         }
-        // Goose/Continue/Aider have no QuestionTool mechanism (handled by classify).
+        // Goose (elicitation) + the no-genuine-tool agents (Copilot/Cursor/Amp)
+        // have no QuestionTool mechanism to shape here (gated earlier by classify).
         _ => JsonValue::Null,
     }
 }

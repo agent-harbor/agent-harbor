@@ -59,6 +59,8 @@ fn winrm_args(target: &str, key: Option<&str>) -> WinrmArgs {
             prompt: None,
             prompt_file: None,
             branch: None,
+            starting_point: None,
+            from_snapshot: None,
             prompt_words: Vec::new(),
         },
     }

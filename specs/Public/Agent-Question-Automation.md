@@ -390,6 +390,18 @@ bespoke one.
 
 ## Fixture-Grounded Capability Registry & Validity (no substitution)
 
+> **This registry is the question facet of a broader mode-aware capability model.** The
+> per-agent, version-aware question capability described here is one facet of the general
+> [`Agent-Capability-Model.md`](Agent-Capability-Model.md), which keys capability on
+> `(agent, version, mode)` — because planning mode is orthogonal to asking questions (a
+> tool like Codex `request_user_input` is available only in a specific mode) — and also
+> describes newer modes/tools (`/goal`, `/loop`) and how to ENTER each mode. The plan is
+> to fold this section's `AgentMode`/`classify` surface into that model's mode axis. The
+> capability model's **`enterPlanMode` scenario event (CM0)** — a mode-transition event
+> carrying agent-restriction metadata so one scenario serves many agents — is what lets
+> **M12/M14** drive a real agent (e.g. Codex) into the mode where it renders its
+> native-TUI question, without duplicating scenario files per agent.
+
 The earlier "Per-Agent Mapping & Capability Degradation" model was **wrong in two ways** that
 this section corrects:
 

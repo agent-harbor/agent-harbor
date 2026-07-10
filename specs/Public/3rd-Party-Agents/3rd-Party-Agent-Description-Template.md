@@ -1,5 +1,17 @@
 This template defines the information we collect for each agentic coding tool supported by Agent Harbor. Usually this can be obtained from `--help` screens and the tool's documentation.
 
+> **Authoritative supported set.** The canonical list of agents Agent Harbor
+> ships a native launcher for is the `AgentSoftware` enum
+> (`crates/ah-domain-types/src/agent.rs`) — the variants whose
+> `has_direct_launcher()` is true: **Codex, Claude, GitHub Copilot CLI, Gemini,
+> OpenCode, Qwen Code, Cursor CLI, Goose, Grok, Amp** (plus the cloud/ACP
+> variants). Editor-extension-only or unshipped tools (Cline, Continue, Aider,
+> Windsurf, Kilo/Roo, Crush, Groq) are studied for reference but are NOT part of
+> the supported set and must NOT be added to the capability model or the
+> question-automation matrices. When introducing a **new** supported agent you
+> add its `AgentSoftware` variant first, then satisfy the obligations in
+> §"Agent-Question Automation & Capability-Model Obligations" below.
+
 We'll aim to collect the following information for all agent types supported by Agent Harbor:
 
 - Codex CLI
@@ -139,3 +151,83 @@ Notes:
 ### Known issues and quirks
 
 Platform limitations, rate limits, stability notes, experimental features, and any other gotchas relevant to AH integration.
+
+### Agent-Question Automation & Capability-Model Obligations
+
+When a new agent joins the **authoritative supported set** (a new
+`AgentSoftware` variant with a native launcher), it must be wired into the
+agent-question automation and capability model. These are hard obligations, not
+optional extras — CI enforces most of them. See
+[Agent-Question-Automation.md](../Agent-Question-Automation.md) and
+[Agent-Capability-Model.md](../Agent-Capability-Model.md).
+
+1. **`QuestionAgent` variant + `AgentSoftware` mapping.** Add a matching
+   `QuestionAgent` variant in
+   `crates/ah-scenario-format/src/agent_question/capabilities.rs`, wire it into
+   `ALL`, `label`, `from_name`, `fixture_key`, and `software_key`. Every
+   `QuestionAgent` MUST map (via `software_key`) to a native-launcher
+   `AgentSoftware` variant — asserted by
+   `test_capability_registry_matches_captured_fixtures_full_supported_set`.
+
+2. **Version-aware capability descriptor.** Add one or more `AgentCapability`
+   REGISTRY entries recording, per version scope: the genuine agent-initiated
+   question tool name (or `None` for an approval-gate-only agent — NEVER invent
+   one), the supported question kinds, `plan_mode_only`, `max_questions`, option
+   descriptions/header limits, the answer transport, which transports the
+   round-trip is actually `surfaced_over`, and whether the agent's only consent
+   mechanism is a `request_permission` approval gate. Model honestly: if the
+   agent has no structured question tool, mark it `ApprovalGateOnly` — the
+   validity gate (`classify`) then returns `Invalid` rather than substituting the
+   approval gate for a question.
+
+3. **Captured request fixtures.** Capture real `agent-requests/{key}/{version}/`
+   fixtures (`tools.json`, or `request.json` where the agent has no separate
+   tools artifact) for each tested version. The drift check
+   (`crates/llm-api-proxy/tests/capability_registry_fixtures.rs`) fails if the
+   registry's claim about the genuine question tool disagrees with the capture —
+   so a fixture must accompany any claimed tool, and a captured tool the registry
+   omits also fails. Absent fixtures are treated as "tracked, uncaptured"
+   (consistent, not a pass); do not hand-fake tool declarations.
+
+4. **Native-TUI recognizer verdict.** Give the agent an explicit verdict in
+   `crates/ah-scenario-format/src/agent_question/tui.rs` + the
+   `test_native_tui_recognizer_per_supported_agent` table, exactly one of:
+   - **StructuredChoice** — a real `recognize_<agent>` that detects the on-screen
+     question (prompt, options, selection cursor) from a faithfully-rendered /
+     captured golden screen and computes the answer keystrokes. Recognizers MUST
+     be screen-size-adaptive (see the `ADAPTIVE_SIZES` matrix; no fixed 80×24).
+   - **ApprovalPromptOnly** — no structured question tool, but a genuine on-screen
+     y/n approval / free-form consent prompt, recognized via the documented
+     `recognize_approval_prompt` fallback heuristic. A real per-agent golden is
+     tracked/pending.
+   - **NoNativeTuiSurface** — the agent asks only over a tool result / schema-form
+     (no scrapeable TUI layout); `recognize` returns `None`. Never fake a
+     recognizer to avoid a `None`.
+
+5. **Golden screen (for StructuredChoice agents).** Add a real captured (or
+   faithfully source-derived, cited) golden under
+   `crates/ah-scenario-format/tests/golden-screens/` and reference it in that
+   folder's `README.md`.
+
+6. **Mode-entry mechanism (if the agent has modes).** If a facet is mode-gated
+   (e.g. a Plan/goal/loop mode, or a question tool only available in a mode),
+   record the native entry mechanism (`cli_flag` / `slash_command` / `key_chord`
+   / `acp_set_mode`) in the mode-aware model (`resolve_mode_entry`; CM1's
+   `(agent, version, mode)` table) so `ah session <feature>` can drive it and
+   report a capability-derived message when unsupported. Do NOT substitute one
+   mechanism for another.
+
+7. **Real-agent E2E matrix entry.** Add the agent to
+   `tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs` so it
+   asks a genuine question in its native TUI (mock ONLY the LLM; the real agent
+   binary runs), the M12 pipe parks it, and it is answered via BOTH the human
+   path and the Manager path (with an assembled-prompt golden). A binary
+   unavailable on the host is a tracked skip (`ci_skip_tracker`); an agent with
+   genuinely no question surface is marked unsupported via the model — never
+   silently omitted.
+
+8. **Capability-model upkeep.** New agent versions are picked up by the automated
+   upkeep workflow (CM3): version detection → automated tests + fixture capture →
+   an agent-drafted capability-model update PR, gated on the fixture-validation
+   test and the affected matrices passing plus human review. Keep the model's
+   TBD/unknown markings honest so the workflow has a clear signal to resolve.

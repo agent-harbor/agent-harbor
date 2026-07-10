@@ -69,6 +69,7 @@ mod macos {
         allow_signal_same_group: bool,
         deny_apple_events: bool,
         deny_mach_lookup: bool,
+        allow_mach_lookup_names: Vec<String>,
         allow_process_fork: bool,
         /// Paths to explicitly deny reading (applied AFTER allows for precedence).
         /// Use this to blacklist sensitive directories like ~/.ssh when allow_read("/") is set.
@@ -99,6 +100,7 @@ mod macos {
                 allow_signal_same_group: false,
                 deny_apple_events: false,
                 deny_mach_lookup: false,
+                allow_mach_lookup_names: Vec::new(),
                 allow_process_fork: false,
                 deny_read_subpaths: Vec::new(),
                 // Enabled by default - GNU coreutils and many tools need this for basic operation
@@ -168,6 +170,10 @@ mod macos {
         /// Allow network (by default network is denied to align with egress-off-by-default)
         pub fn allow_network(mut self) -> Self {
             self.deny_network = false;
+            // `deny mach-lookup` hardening blocks macOS DNS resolution unless the
+            // resolver service remains reachable. Keep this tied to explicit
+            // network enablement so network-isolated profiles stay fully offline.
+            self.allow_mach_lookup_names.push("com.apple.mDNSResponder".to_string());
             self
         }
 
@@ -255,6 +261,10 @@ mod macos {
                 lines.push(format!("(allow file-write* (literal \"{}\"))", sock));
             }
 
+            if !self.deny_network {
+                lines.push("(allow network*)".to_string());
+            }
+
             // Explicit deny rules for sensitive paths (applied AFTER allows for precedence).
             // In SBPL, the last matching rule wins, so these deny rules override broader allows.
             for p in self.deny_read_subpaths {
@@ -285,6 +295,9 @@ mod macos {
 
             if self.deny_mach_lookup {
                 lines.push("(deny mach-lookup)".to_string());
+            }
+            for name in self.allow_mach_lookup_names {
+                lines.push(format!("(allow mach-lookup (global-name \"{}\"))", name));
             }
 
             if self.allow_process_fork {
@@ -383,3 +396,45 @@ mod macos {
 }
 
 pub use macos::*;
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::SbplBuilder;
+
+    #[test]
+    fn network_enabled_profile_allows_dns_mach_lookup_after_hardening_deny() {
+        let profile = SbplBuilder::new().deny_mach_lookup().allow_network().build();
+
+        let deny = profile
+            .find("(deny mach-lookup)")
+            .expect("hardened profile should still deny generic Mach lookup");
+        let allow = profile
+            .find("(allow mach-lookup (global-name \"com.apple.mDNSResponder\"))")
+            .expect("network-enabled profiles must permit DNS resolver lookup");
+
+        assert!(
+            deny < allow,
+            "SBPL uses last matching rule precedence, so DNS allow must follow the broad deny"
+        );
+        assert!(
+            !profile.contains("(deny network*)"),
+            "explicitly network-enabled profiles must not deny network operations"
+        );
+        assert!(
+            profile.contains("(allow network*)"),
+            "explicitly network-enabled profiles must allow network operations despite deny default"
+        );
+    }
+
+    #[test]
+    fn network_disabled_profile_keeps_dns_mach_lookup_denied() {
+        let profile = SbplBuilder::new().deny_mach_lookup().build();
+
+        assert!(profile.contains("(deny network*)"));
+        assert!(profile.contains("(deny mach-lookup)"));
+        assert!(
+            !profile.contains("com.apple.mDNSResponder"),
+            "network-isolated profiles must not allow resolver service lookup"
+        );
+    }
+}

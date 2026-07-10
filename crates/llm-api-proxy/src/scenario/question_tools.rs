@@ -58,8 +58,8 @@ pub struct QuestionTool {
 /// deliberately absent (their question flows are policy gates / plain assistant
 /// text / TUI-only), so there is nothing to track here for them.
 ///
-/// An agent listed here does not require a fixture to *exist* yet (Gemini and
-/// Cline are not in the corpus); [`present_question_tools`] reports which of
+/// An agent listed here does not require a fixture to *exist* yet (Cline is not
+/// in the corpus); [`present_question_tools`] reports which of
 /// these are actually captured, so absence is explicit rather than silent.
 pub const TRACKED_QUESTION_TOOLS: &[QuestionTool] = &[
     QuestionTool {
@@ -93,9 +93,9 @@ pub fn question_tool_for_agent(agent: &str) -> Option<&'static QuestionTool> {
 /// definitions (the JSON array stored in `tools.json`, i.e. the output of
 /// [`canonical_tool_definitions`](super::canonical_tool_definitions)).
 ///
-/// Handles both tool-array shapes via [`DeclaredTools::tool_entry_name`], so it
-/// works whether the fixture used the Anthropic/Responses `name` shape or the
-/// chat-completions `function.name` shape. Returns the tool entry as it appears
+/// Handles supported tool-array shapes via [`DeclaredTools::tool_entry_name`],
+/// so it works whether the fixture used the Anthropic/Responses `name` shape or
+/// the chat-completions/Gemini `function.name` shape. Returns the tool entry as it appears
 /// in the fixture (already canonicalized) — the value whose change *is* the
 /// schema change we want to surface. `None` when the tool is not present.
 pub fn extract_question_tool<'a>(
@@ -106,6 +106,17 @@ pub fn extract_question_tool<'a>(
         .as_array()?
         .iter()
         .find(|tool| DeclaredTools::tool_entry_name(tool) == Some(tool_name))
+}
+
+/// Extract the JSON schema payload from a tracked question-tool entry.
+///
+/// Covers the schema locations used by the captured agent request fixtures:
+/// Anthropic/Responses-style `input_schema`, top-level `parameters`, and
+/// OpenAI/Gemini function tools under `function.parameters`.
+pub fn extract_question_tool_schema(tool: &JsonValue) -> Option<&JsonValue> {
+    tool.get("input_schema")
+        .or_else(|| tool.get("parameters"))
+        .or_else(|| tool.get("function").and_then(|f| f.get("parameters")))
 }
 
 /// Whether a fixture's tool definitions contain the given tracked question tool.
@@ -119,7 +130,7 @@ pub fn fixture_declares_question_tool(tool_definitions: &JsonValue, tool_name: &
 /// Walks every version directory for each tracked agent and reports the first
 /// fixture that declares the agent's question tool. This is how the M2 check
 /// distinguishes "tracked and captured" from "tracked but not yet in the corpus"
-/// (Gemini/Cline) — absence is surfaced, not swallowed.
+/// (currently Cline) — absence is surfaced, not swallowed.
 pub fn present_question_tools(base_dir: &std::path::Path) -> Vec<QuestionToolPresence> {
     TRACKED_QUESTION_TOOLS
         .iter()
@@ -224,15 +235,20 @@ mod tests {
         ));
         assert_eq!(
             extract_question_tool(&anthropic, "AskUserQuestion")
-                .and_then(|t| t.get("input_schema")),
+                .and_then(extract_question_tool_schema),
             Some(&json!({"type": "object"}))
         );
 
         // Chat-completions `function.name` shape.
         let chat = json!([
-            {"type": "function", "function": {"name": "request_user_input", "parameters": {}}},
+            {"type": "function", "function": {"name": "request_user_input", "parameters": {"type": "object"}}},
         ]);
         assert!(fixture_declares_question_tool(&chat, "request_user_input"));
+        assert_eq!(
+            extract_question_tool(&chat, "request_user_input")
+                .and_then(extract_question_tool_schema),
+            Some(&json!({"type": "object"}))
+        );
         assert!(!fixture_declares_question_tool(&chat, "AskUserQuestion"));
     }
 }

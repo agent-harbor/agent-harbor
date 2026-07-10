@@ -195,6 +195,52 @@ fn unknown_docker_payloads_are_discovered_from_copy_to_root() {
     );
 }
 
+#[test]
+fn known_platform_and_interpose_payloads_map_to_documented_components() {
+    assert_known_component(
+        "agentfs-interpose-shim-portable",
+        "nix/packages.nix",
+        "macOS/Linux interpose shims and sandbox tools",
+    );
+    assert_known_component(
+        "libagentfs_interpose_shim.so",
+        "packaging/nfpm/agent-harbor-fs.yaml",
+        "macOS/Linux interpose shims and sandbox tools",
+    );
+    assert_known_component(
+        "ah-billing",
+        "nix/packages.nix",
+        "`ah-rest-server`, `ah-admin-api`, `ah-access-pointd`, `ah-billing`",
+    );
+}
+
+#[test]
+fn test_only_harness_and_config_builder_payloads_are_explicitly_out_of_scope() {
+    for component in [
+        "ah-m0-hosted-cell-check",
+        "ah-m8-faults-check",
+        "ah-m16-redteam-check",
+        "formats.toml",
+    ] {
+        assert!(
+            matches!(
+                classify_component(component, "nix/packages.nix"),
+                ComponentClassification::ExplicitlyStatelessOrOutOfScope(_)
+            ),
+            "{component} should have an explicit out-of-scope reason rather than being silently unknown"
+        );
+    }
+}
+
+fn assert_known_component(component: &str, source: &str, expected_canonical: &str) {
+    match classify_component(component, source) {
+        ComponentClassification::KnownRequirement(requirement) => {
+            assert_eq!(requirement.canonical, expected_canonical);
+        }
+        other => panic!("{component} should be known; got {other:?}"),
+    }
+}
+
 fn assert_inventory_contains_unknown(
     inventory: &BTreeSet<InventoryItem>,
     channel: &str,
@@ -807,11 +853,11 @@ fn stateless_or_out_of_scope_reason(component: &str, _source: &str) -> Option<&'
         "ah-m16-redteam-check" => {
             "Hosted-cell M16 red-team release-gate harness; built only so NixOS VM tests can run adversarial hosted-cell checks. It is exposed as a top-level Nix package for test machines and is not a shipped runtime payload"
         }
+        "formats.toml" => {
+            "Nix TOML format generator helper; it emits module configuration data and is not an Agent Harbor executable, service, hook, or installable runtime payload"
+        }
         "writetext" => {
             "Nix text-file builder helper; generated service config is not an executable payload"
-        }
-        "formats.toml" => {
-            "Nix module TOML formatter helper; generated service config is covered by the owning service component"
         }
         "cacert" => {
             "third-party certificate authority bundle is data-only container support, not an Agent Harbor process or hook"
@@ -866,12 +912,13 @@ fn requirement_for(component: &str) -> Option<ComponentRequirement> {
             canonical: "`ah_sandbox_interpose_shim.dll`",
             aliases: &["`ah_sandbox_interpose_shim.dll`"],
         },
-        "sandbox-tools" | "agentfs-interpose-shim" | "libagentfs_interpose_shim.so" => {
-            ComponentRequirement {
-                canonical: "macOS/Linux interpose shims and sandbox tools",
-                aliases: &["interpose shims", "sandbox tools"],
-            }
-        }
+        "sandbox-tools"
+        | "agentfs-interpose-shim"
+        | "agentfs-interpose-shim-binary"
+        | "libagentfs_interpose_shim.so" => ComponentRequirement {
+            canonical: "macOS/Linux interpose shims and sandbox tools",
+            aliases: &["interpose shims", "sandbox tools"],
+        },
         "ah-fs-snapshots-daemon"
         | "ah-fs-snapshot-daemon-binary"
         | "ah-fs-snapshots-daemon-musl" => ComponentRequirement {
@@ -944,7 +991,8 @@ fn requirement_for(component: &str) -> Option<ComponentRequirement> {
         | "ah-admin-api-binary"
         | "ah-access-pointd"
         | "ah-platform-access-point"
-        | "ah-billing" => ComponentRequirement {
+        | "ah-billing"
+        | "ah-billing-binary" => ComponentRequirement {
             canonical: "`ah-rest-server`, `ah-admin-api`, `ah-access-pointd`, `ah-billing`",
             aliases: &[
                 "`ah-rest-server`",

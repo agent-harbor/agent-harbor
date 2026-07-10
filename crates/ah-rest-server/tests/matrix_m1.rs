@@ -516,7 +516,8 @@ async fn matrix_m1_since_token_persisted() {
     supervisor2.start_all().await.expect("start_all (restart)");
 
     // Push a fresh message that mentions the bot.
-    dendrite
+    let prev_seen_count = dispatcher.seen().len();
+    let post_restart_event_id = dendrite
         .send_message(
             &room_id,
             &alice_token,
@@ -525,9 +526,10 @@ async fn matrix_m1_since_token_persisted() {
         .await
         .expect("alice sends after-restart message");
 
-    // Wait for either (a) the persisted token to advance OR (b) the
-    // dispatcher to see the new event.
-    let prev_seen_count = dispatcher.seen().len();
+    // Wait for both (a) the persisted token to advance and (b) the dispatcher
+    // to see the exact new event. The dispatcher can process the event before
+    // this loop starts, so assert by event id rather than by a post-send count
+    // delta.
     let deadline2 = std::time::Instant::now() + Duration::from_secs(10);
     let mut advanced = false;
     let mut saw_post_restart = false;
@@ -546,7 +548,10 @@ async fn matrix_m1_since_token_persisted() {
         if !token.is_empty() && token != token_at_stop {
             advanced = true;
         }
-        if dispatcher.seen().len() > prev_seen_count {
+        let seen = dispatcher.seen();
+        if seen.len() > prev_seen_count
+            && seen.iter().any(|(_, ev)| ev.event_id == post_restart_event_id)
+        {
             saw_post_restart = true;
         }
         if advanced && saw_post_restart {

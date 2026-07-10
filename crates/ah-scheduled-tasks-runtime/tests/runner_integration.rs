@@ -512,6 +512,22 @@ async fn runner_continues_after_dispatch_error() {
 
     clock.advance(ChronoDuration::seconds(3));
     wait_until(StdDuration::from_secs(5), || dispatcher.count() >= 2).await;
+    wait_until_async(StdDuration::from_secs(5), || {
+        let store = store.clone();
+        let task_a_id = task_a.id.clone();
+        let task_b_id = task_b.id.clone();
+        async move {
+            let Ok(a_runs) = store.list_runs(TENANT_A, &task_a_id, 5).await else {
+                return false;
+            };
+            let Ok(b_runs) = store.list_runs(TENANT_A, &task_b_id, 5).await else {
+                return false;
+            };
+            a_runs.first().is_some_and(|run| run.state == RunState::Failed)
+                && b_runs.first().is_some_and(|run| run.state == RunState::Succeeded)
+        }
+    })
+    .await;
 
     // Both tasks must have been dispatched (one failed, one succeeded);
     // the failed run row must be Failed, the succeeded one Succeeded.

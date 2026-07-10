@@ -119,6 +119,23 @@ impl VmOrchestrator for DigitalOceanOrchestrator {
         }
         Ok(out)
     }
+    fn delete_image(&self, image: &str) -> Result<(), VmError> {
+        let url = format!("{}/images/{image}", self.endpoint);
+        let resp = self
+            .auth(self.http.delete(&url))
+            .send()
+            .map_err(|e| VmError::OperationFailed(format!("do delete image: {e}")))?;
+        let status = resp.status();
+        if status.as_u16() == 404 {
+            return Err(VmError::NotFound(image.to_string()));
+        }
+        if !status.is_success() {
+            return Err(VmError::OperationFailed(format!(
+                "do DELETE /v2/images/{image} HTTP {status}"
+            )));
+        }
+        Ok(())
+    }
     fn create_vm(&self, opts: &VmCreateOptions) -> Result<VmId, VmError> {
         let payload = crate::aws::stub_bootstrap(opts);
         self.create_vm_with_bootstrap(opts, &payload, &std::collections::BTreeMap::new())
@@ -218,6 +235,51 @@ impl VmOrchestrator for DigitalOceanOrchestrator {
     }
     fn ssh_endpoint(&self, _vm: &VmId) -> Result<SshEndpoint, VmError> {
         Err(VmError::NotAvailable(self.id()))
+    }
+    fn image_digest(&self, image: &str) -> Result<String, VmError> {
+        let url = format!("{}/images/{image}", self.endpoint);
+        let resp = self
+            .auth(self.http.get(&url))
+            .send()
+            .map_err(|e| VmError::OperationFailed(format!("do get image: {e}")))?;
+        let status = resp.status();
+        if status.as_u16() == 404 {
+            return Err(VmError::NotFound(image.to_string()));
+        }
+        if !status.is_success() {
+            return Err(VmError::OperationFailed(format!(
+                "do GET /v2/images/{image} HTTP {status}"
+            )));
+        }
+        let body: serde_json::Value = resp
+            .json()
+            .map_err(|e| VmError::OperationFailed(format!("decode image: {e}")))?;
+        let Some(image_body) = body.get("image").and_then(|value| value.as_object()) else {
+            return Err(VmError::OperationFailed(format!(
+                "do GET /v2/images/{image} returned no image object"
+            )));
+        };
+        let resolved_id = provider_id_to_string(image_body.get("id")).ok_or_else(|| {
+            VmError::OperationFailed(format!("do GET /v2/images/{image} returned no image id"))
+        })?;
+        if resolved_id != image {
+            return Err(VmError::OperationFailed(format!(
+                "do GET /v2/images/{image} returned different image id '{resolved_id}'"
+            )));
+        }
+        if let Some(image_type) = image_body.get("type").and_then(|value| value.as_str()) {
+            if image_type != "custom" {
+                return Err(VmError::OperationFailed(format!(
+                    "do image '{image}' has type '{image_type}', not custom"
+                )));
+            }
+        }
+        Ok(image_body
+            .get("checksum")
+            .and_then(|value| value.as_str())
+            .filter(|checksum| !checksum.is_empty())
+            .map(str::to_string)
+            .unwrap_or(resolved_id))
     }
 }
 
@@ -344,6 +406,23 @@ impl CloudOrchestrator for DigitalOceanOrchestrator {
         Ok(out)
     }
 
+    /// DigitalOcean custom images are account-scoped image records. GC may
+    /// pass the configured droplet region from durable metadata, but any other
+    /// explicit scope is refused before calling the global
+    /// `DELETE /v2/images/{id}` API.
+    fn delete_image_in_region(&self, image: &str, region: Option<&str>) -> Result<(), VmError> {
+        let requested_region = region.map(str::trim).filter(|region| !region.is_empty());
+        if let Some(region) = requested_region {
+            if region != self.region {
+                return Err(VmError::OperationFailed(format!(
+                    "do image deletion for '{image}' requested scope '{region}', but orchestrator region is '{}'",
+                    self.region
+                )));
+            }
+        }
+        self.delete_image(image)
+    }
+
     /// Reconciler inventory: `GET /droplets?tag_name=<ah-owner-encoded>`.
     /// DigitalOcean's droplet-list supports a SERVER-SIDE `tag_name` filter
     /// that takes a single tag string. M2 encoded the durable-lease tags as
@@ -430,6 +509,13 @@ fn do_status_to_vmstate(status: &str) -> VmState {
     }
 }
 
+fn provider_id_to_string(value: Option<&serde_json::Value>) -> Option<String> {
+    value
+        .and_then(|value| value.as_u64().map(|id| id.to_string()))
+        .or_else(|| value.and_then(|value| value.as_str().map(str::to_string)))
+        .filter(|id| !id.is_empty())
+}
+
 /// Minimal percent-encoding for a query-string value (DO `tag_name` may
 /// contain `:`). Encodes everything outside the unreserved set.
 fn urlencode(s: &str) -> String {
@@ -462,6 +548,162 @@ mod tests {
         let orch = make_orch("http://localhost:0");
         assert_eq!(orch.region(), "nyc3");
         assert_eq!(orch.id(), "digitalocean");
+    }
+
+    #[test]
+    fn image_digest_gets_custom_image_with_bearer_auth() {
+        let server = MockServer::start();
+        server.route(Method::Get, "/images/314159", |_| {
+            CannedResponse::ok_json(serde_json::json!({
+                "image": {
+                    "id": 314159,
+                    "name": "agent-harbor-base-x86_64-2026.06.10",
+                    "type": "custom",
+                    "checksum": "sha256:abc123"
+                }
+            }))
+        });
+
+        let orch = make_orch(&server.base_url);
+        let digest = orch.image_digest("314159").expect("resolve image digest");
+
+        assert_eq!(digest, "sha256:abc123");
+        let captured = server.captured();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].method, Method::Get);
+        assert_eq!(captured[0].uri, "/images/314159");
+        assert_eq!(
+            captured[0].headers.get("authorization").map(String::as_str),
+            Some("Bearer TESTTOKEN")
+        );
+    }
+
+    #[test]
+    fn image_digest_falls_back_to_id_without_checksum() {
+        let server = MockServer::start();
+        server.route(Method::Get, "/images/314159", |_| {
+            CannedResponse::ok_json(serde_json::json!({
+                "image": {
+                    "id": 314159,
+                    "name": "agent-harbor-base-x86_64-2026.06.10",
+                    "type": "custom"
+                }
+            }))
+        });
+
+        let orch = make_orch(&server.base_url);
+        let digest = orch.image_digest("314159").expect("resolve image digest");
+
+        assert_eq!(digest, "314159");
+    }
+
+    #[test]
+    fn image_digest_rejects_non_custom_image_type() {
+        let server = MockServer::start();
+        server.route(Method::Get, "/images/314159", |_| {
+            CannedResponse::ok_json(serde_json::json!({
+                "image": {
+                    "id": 314159,
+                    "name": "ubuntu-24-04-x64",
+                    "type": "distribution"
+                }
+            }))
+        });
+
+        let orch = make_orch(&server.base_url);
+        let err = orch
+            .image_digest("314159")
+            .expect_err("non-custom image must not resolve as custom");
+
+        assert!(format!("{err}").contains("not custom"));
+    }
+
+    #[test]
+    fn image_digest_maps_404_to_not_found() {
+        let server = MockServer::start();
+        server.route(Method::Get, "/images/314159", |_| CannedResponse {
+            status: 404,
+            body: String::new(),
+            content_type: "application/json",
+        });
+
+        let orch = make_orch(&server.base_url);
+        let err = orch
+            .image_digest("314159")
+            .expect_err("missing custom image should be NotFound");
+
+        assert!(matches!(err, VmError::NotFound(image) if image == "314159"));
+    }
+
+    #[test]
+    fn delete_image_deletes_custom_image_with_bearer_auth() {
+        let server = MockServer::start();
+        server.route(Method::Delete, "/images/314159", |_| CannedResponse {
+            status: 204,
+            body: String::new(),
+            content_type: "application/json",
+        });
+
+        let orch = make_orch(&server.base_url);
+        orch.delete_image("314159").expect("delete custom image");
+
+        let captured = server.captured();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].method, Method::Delete);
+        assert_eq!(captured[0].uri, "/images/314159");
+        assert_eq!(
+            captured[0].headers.get("authorization").map(String::as_str),
+            Some("Bearer TESTTOKEN")
+        );
+    }
+
+    #[test]
+    fn delete_image_maps_404_to_not_found() {
+        let server = MockServer::start();
+        server.route(Method::Delete, "/images/314159", |_| CannedResponse {
+            status: 404,
+            body: String::new(),
+            content_type: "application/json",
+        });
+
+        let orch = make_orch(&server.base_url);
+        let err = orch
+            .delete_image("314159")
+            .expect_err("missing custom image should be NotFound");
+
+        assert!(matches!(err, VmError::NotFound(image) if image == "314159"));
+        let captured = server.captured();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].method, Method::Delete);
+        assert_eq!(captured[0].uri, "/images/314159");
+        assert_eq!(
+            captured[0].headers.get("authorization").map(String::as_str),
+            Some("Bearer TESTTOKEN")
+        );
+    }
+
+    #[test]
+    fn delete_image_in_region_allows_configured_region_only() {
+        let server = MockServer::start();
+        server.route(Method::Delete, "/images/314159", |_| CannedResponse {
+            status: 204,
+            body: String::new(),
+            content_type: "application/json",
+        });
+
+        let orch = make_orch(&server.base_url);
+        orch.delete_image_in_region("314159", Some("nyc3"))
+            .expect("configured region scope should be allowed");
+        let err = orch
+            .delete_image_in_region("314159", Some("sfo3"))
+            .expect_err("unrelated region scope should fail closed");
+
+        assert!(format!("{err}").contains("requested scope 'sfo3'"));
+        assert_eq!(
+            server.captured().len(),
+            1,
+            "unrelated scope must not call DELETE"
+        );
     }
 
     /// S7-cloud synthetic-id: a create response without `droplet.id` must yield

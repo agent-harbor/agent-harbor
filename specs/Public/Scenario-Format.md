@@ -531,6 +531,37 @@ actual work the agent does in response to LLM instructions.
   - `modeId`: The ID of the mode to switch to (e.g., 'ask', 'architect', 'code')
   - Maps to ACP `session/set_mode` method call (see [session modes](../../resources/acp-specs/docs/protocol/session-modes.mdx#setting-the-current-mode))
 
+- `enterMode` / `enterPlanMode`: Drive the agent into a mode via that agent's OWN
+  **native** mechanism (slash command / launch flag / key chord / ACP set_mode),
+  as opposed to `setMode` which always maps to the ACP `session/set_mode` call.
+  This is the Agent-Capability-Model **CM0** event and it carries
+  **agent-restriction metadata** so ONE scenario can serve MANY agents without
+  per-agent duplication (see
+  [Agent Capability Model](Agent-Capability-Model.md#mode-events)). Fields (all
+  optional; on the payload map):
+  - `modeId`: the target mode id (e.g. `plan`). For `enterPlanMode` this defaults
+    to `plan` (the event is sugar for `enterMode { modeId: plan, requiresMode: plan }`).
+  - `agents`: an allow-list of agent names/binaries; only these agents execute the
+    event. Mutually exclusive with `exceptAgents`.
+  - `exceptAgents`: a deny-list; every agent EXCEPT these executes the event.
+  - `requiresMode`: a capability predicate; only agents whose `(agent, version)`
+    resolves — against the capability model — to genuinely offering this mode
+    execute the event. Defaults to `plan` for `enterPlanMode`.
+  - **Skip-vs-fail semantics** during playback: an agent that does not match the
+    restriction, or that genuinely LACKS the mode, SKIPS the event as a benign
+    recorded no-op (NOT an error). An agent that should offer the mode (the
+    capability model gates a facet on it) but has no known native entry mechanism
+    is an explicit HARD FAILURE carrying the capability reason. In the native-TUI
+    recorder path the resolved native entry (e.g. Codex's Plan-mode entry) is
+    injected into the recorder PTY before the scripted turn.
+
+  ```yaml
+  # Only Codex enters Plan mode (via its native mechanism) before the question;
+  # any other agent, or an agent lacking plan mode, skips this as a no-op.
+  - enterPlanMode:
+      agents: [codex]
+  ```
+
 - `setModel`: User switches the LLM model during the session. Fields:
   - `modelId`: The ID of the model to switch to
   - **UNSTABLE**: Requires `unstable: true` in the ACP configuration. The ACP spec marks `session/set_model` as unstable and subject to removal/change (see [schema.unstable set_model](../../resources/acp-specs/docs/protocol/schema.unstable.mdx#session-set_model)).
@@ -599,7 +630,7 @@ Simulated user interactions that drive the scenario forward.
   - `target`: optional `tui|webui|cli` (defaults to all)
     This is the **only** way to send ACP `session/prompt` messages; the runner converts each entry to a `session/prompt` call in relativeTime order. Can run concurrently with agent events.
 
-  Response assertions for the _first_ prompt after a boundary belong on `sessionStart.expectedPromptResponse` (see below); per-entry `expectedResponse` covers subsequent prompts.
+  Response assertions for the first prompt after a boundary belong on `sessionStart.expectedPromptResponse` (see below); per-entry `expectedResponse` covers subsequent prompts.
 
 - `userEdits`: Simulate user editing files. Fields:
   - `patch`: Path to unified diff or patch file relative to the scenario folder.

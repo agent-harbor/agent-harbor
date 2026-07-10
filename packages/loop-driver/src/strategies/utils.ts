@@ -22,6 +22,21 @@ export function parseAcpCmd(cmd: string): { binary: string; args: string[] } {
 }
 
 /**
+ * Build optional agent settings for task requests.
+ *
+ * Omitting the model is semantically different from passing a placeholder:
+ * launcher agents such as Codex use their native configured default when the
+ * REST request has no `settings.model`, while a present value is forwarded as
+ * an explicit `--model` selection.
+ */
+export function buildAgentSettingsFields(model?: string): {
+  settings?: Record<string, unknown>;
+} {
+  const trimmed = model?.trim();
+  return trimmed ? { settings: { model: trimmed } } : {};
+}
+
+/**
  * Execution-mode inputs shared by every strategy's `createTaskRequest`.
  */
 export interface ExecutionModeConfig {

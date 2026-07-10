@@ -17,6 +17,7 @@ use futures::stream;
 use llm_api_proxy::mitm::{
     MitmCapture, MitmRoute, TlsMitmConfig, TlsMitmProxy, generate_ca, write_ca_to_dir,
 };
+use llm_api_proxy::notification_socket::QuestionEventData;
 use llm_api_proxy::notification_socket::{
     ExpectedEventRequest, NotificationSocketServer, SubAgentBoundaryData,
 };
@@ -592,6 +593,28 @@ enum Commands {
         #[arg(long = "inherit-child-stdio")]
         inherit_child_stdio: bool,
 
+        /// Strip `AH_CMDTRACE_SKIP_REWRITE` from the launched child's environment.
+        /// Emitted by `ah agent start` ONLY for the native-TUI single-wrapper-hop
+        /// case (this proxy launches the agent directly): the skip-guard keeps the
+        /// proxy's launch of the agent from being re-routed to the remote
+        /// command-exec service, while the agent's OWN tool commands must still be
+        /// rewritten — so the guard is stripped from the agent child here. NOT set
+        /// for the ACP two-hop chain (proxy → acp-client → agent), where the guard
+        /// must survive to the acp-client and `spawn_and_initialize` strips it at
+        /// the final hop. @spec specs/Public/SSH-Remote-Sessions.md §4.5
+        #[arg(long = "strip-cmdtrace-skip-guard")]
+        strip_cmdtrace_skip_guard: bool,
+
+        /// Own an in-process server-owned per-command allowlist and populate it
+        /// from the model's `tool_use` in the MITM response path (the happens-
+        /// before handshake), exporting `AH_CMDTRACE_ALLOWLIST_SOCKET` to the agent
+        /// so its command-trace shim routes ONLY its declared tool command to the
+        /// remote (retiring route-everything for the native path). Emitted by
+        /// `ah agent start` for native agents whose launch machinery must run local
+        /// (currently gemini). @spec specs/Public/Proxy-Driven-Command-Routing.md
+        #[arg(long = "populate-command-allowlist")]
+        populate_command_allowlist: bool,
+
         /// Outbound Secret Shielding mode (off|on|strict). When not `off`, the
         /// MITM tokenizes known secret values on the request path and rehydrates
         /// placeholders on the response path. Defaults to `off`.
@@ -760,6 +783,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             inject_curl_ca,
             inject_codex_ca,
             inherit_child_stdio,
+            strip_cmdtrace_skip_guard,
+            populate_command_allowlist,
             secret_shield_mode,
             shield_secret,
             shield_from,
@@ -783,6 +808,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 inject_curl_ca,
                 inject_codex_ca,
                 inherit_child_stdio,
+                strip_cmdtrace_skip_guard,
+                populate_command_allowlist,
                 SecretShieldingCliArgs {
                     mode: secret_shield_mode,
                     secrets: shield_secret,
@@ -952,6 +979,8 @@ async fn run_raw_tls_mitm_launch(
     inject_curl_ca: bool,
     inject_codex_ca: bool,
     inherit_child_stdio: bool,
+    strip_cmdtrace_skip_guard: bool,
+    populate_command_allowlist: bool,
     secret_shielding: SecretShieldingCliArgs,
     command: Vec<String>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
@@ -1085,6 +1114,42 @@ async fn run_raw_tls_mitm_launch(
         ),
         None => (None, None),
     };
+    // Native SSH-Remote-Sessions routing (Proxy-Driven-Command-Routing, M20
+    // steps 3-4): when the launcher requests proxy-sourced command routing
+    // (`--populate-command-allowlist`, emitted by `ah agent start` for native
+    // agents whose launch machinery must run local — currently gemini), stand up
+    // an in-process server-owned per-command allowlist THIS proxy owns. The MITM
+    // response path inserts the model's declared tool command(s) into it (the
+    // happens-before handshake, before the response reaches the agent); the
+    // agent's command-trace shim consumes matches from the SAME shared allowlist
+    // over `AH_CMDTRACE_ALLOWLIST_SOCKET`, so its runtime relaunch + launch helpers
+    // run LOCAL and only its declared tool command routes to the remote
+    // command-exec service. This RETIRES route-everything for that agent. When the
+    // flag is absent (the ACP chain, or a native agent still on route-everything)
+    // this stays `None` and the MITM insert is a no-op — no behavior change.
+    // @spec specs/Public/Proxy-Driven-Command-Routing.md
+    let allowlist_service = if populate_command_allowlist {
+        match start_native_allowlist_service().await {
+            Ok(service) => {
+                tracing::info!(
+                    socket = %service.socket_path.display(),
+                    "native command-routing allowlist service bound (proxy-sourced population)"
+                );
+                Some(service)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to start native allowlist service; agent falls back to route-everything"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let allowlist_handle = allowlist_service.as_ref().map(|service| service.allowlist.clone());
+
     let proxy = TlsMitmProxy::bind(TlsMitmConfig {
         listen_addr: SocketAddr::new(bind_host, 0),
         ca_cert_path: ca_cert_path.clone(),
@@ -1098,6 +1163,7 @@ async fn run_raw_tls_mitm_launch(
         response_rehydrator,
         shield_event_tx: None,
         pattern_event_tx: None,
+        allowlist: allowlist_handle,
         plaintext_dir: Some(plaintext_dir.clone()),
         task_tracker: Some(mitm_connection_tracker.clone()),
     })
@@ -1155,7 +1221,29 @@ async fn run_raw_tls_mitm_launch(
         }
     }
 
-    let mut child = tokio::process::Command::new(&command[0]);
+    // SBI-M4b gate: if the agent binary is LD_PRELOAD-immune (static /
+    // static-pie / Go — no `PT_INTERP`, so the command-trace shim `.so` never
+    // loads into it and cannot interpose its OWN `execve` of its shell tool)
+    // AND remote command routing is active (`AH_REMOTE_COMMAND_EXEC_SOCKET`) AND
+    // allowlist mode is on (this proxy owns/exports `AH_CMDTRACE_ALLOWLIST_SOCKET`),
+    // route the agent through the `ah agent static-supervise` ptrace
+    // execve-supervisor instead of launching it directly. The supervisor becomes
+    // the PTY child, forks the agent as a traced child (inheriting THIS process's
+    // stdio, which is already the recorder PTY — so NO `--pty-slave-fd`/setsid),
+    // and rewrites the agent's tool-command `execve` into the SAME `ah agent
+    // record --passthrough … -- realprog args` the shim would have produced.
+    //
+    // Otherwise (dynamic agent, or no remote/allowlist context) the launch is
+    // UNCHANGED — dynamically-linked agents keep the byte-identical LD_PRELOAD
+    // path and never enter the supervisor. @spec
+    // specs/Public/Static-Binary-Command-Interception.md (SBI-M4b)
+    // Retain the ORIGINAL agent program for the LD_PRELOAD skip-count heuristic
+    // below: even when we wrap the launch in `ah agent static-supervise`, that
+    // count must describe the REAL agent binary, not `ah`.
+    let original_agent_program = command[0].clone();
+    let effective_command = maybe_wrap_static_supervise(command, allowlist_service.is_some());
+    let mut child = tokio::process::Command::new(&effective_command[0]);
+    let command = &effective_command;
     let stdout = if inherit_child_stdio {
         Stdio::inherit()
     } else {
@@ -1173,8 +1261,41 @@ async fn run_raw_tls_mitm_launch(
         .stderr(stderr)
         .env("AH_RAW_TLS_MITM_CA_CERT", &ca_cert_path)
         .env("AH_RAW_TLS_MITM_OUT_DIR", &out_dir);
+    if strip_cmdtrace_skip_guard {
+        // NATIVE-TUI request capture (single wrapper hop: this proxy launches the
+        // AGENT directly, NO intermediate `ah tui acp-client`). The command-trace
+        // passthrough skip-guard (`AH_CMDTRACE_SKIP_REWRITE`) is set on THIS proxy
+        // process so the shim does not rewrite/re-route the proxy's launch of the
+        // agent — the agent must run LOCALLY here (under the MITM connect-redirect)
+        // rather than being routed to the remote command-exec service (which would
+        // strip the redirect env and let a Node agent's connect escape to the real
+        // provider, e.g. qwen → aliyun). It must NOT be inherited by the agent:
+        // the agent's OWN launched tool commands DO need to be rewritten so they
+        // forward to the remote over SSH-Remote-Sessions. Strip it from the agent
+        // child here — the exact analog of
+        // `ah_agents::agent_init::spawn_and_initialize`'s env_remove on the ACP
+        // wrapper's launch of the agent.
+        //
+        // NOT done for the ACP two-hop chain (proxy → acp-client → agent): there
+        // the skip-guard must SURVIVE to the acp-client (so the proxy's launch of
+        // the acp-client is not re-routed) and `spawn_and_initialize` strips it at
+        // the final hop. So this is opt-in via `--strip-cmdtrace-skip-guard`,
+        // emitted only for native (non-Acp) agents by
+        // `wrap_command_with_transparent_request_capture`.
+        // @spec specs/Public/SSH-Remote-Sessions.md §4.5
+        child.env_remove("AH_CMDTRACE_SKIP_REWRITE");
+    }
     for assignment in expand_child_env_templates(&child_env_templates, mitm_addr)? {
         child.env(assignment.0, assignment.1);
+    }
+    // Export the proxy-owned allowlist socket so the agent's command-trace shim
+    // runs in allowlist mode (consume-on-match) against the SAME allowlist the
+    // MITM populates from the model's tool_use — retiring route-everything for the
+    // native path. Present only when the native allowlist service is owned
+    // (native, `--strip-cmdtrace-skip-guard`). @spec
+    // specs/Public/Proxy-Driven-Command-Routing.md
+    if let Some(service) = allowlist_service.as_ref() {
+        child.env("AH_CMDTRACE_ALLOWLIST_SOCKET", &service.socket_path);
     }
     // AH_CMDTRACE_SOCKET / AH_CMDTRACE_LOG are propagated from the recorder
     // through this wrapper so the agent's shim can report CommandStart/Chunk
@@ -1199,7 +1320,7 @@ async fn run_raw_tls_mitm_launch(
         child.env(
             HIDE_PRELOAD_SKIP_COUNT_ENV,
             native_hide_preload_skip_count_override
-                .unwrap_or_else(|| native_hide_preload_skip_count(&command[0]))
+                .unwrap_or_else(|| native_hide_preload_skip_count(&original_agent_program))
                 .to_string(),
         );
     }
@@ -1283,6 +1404,82 @@ fn expand_child_env_templates(
         assignments.push((key.to_string(), expanded));
     }
     Ok(assignments)
+}
+
+/// Owns the proxy's in-process server-owned per-command allowlist for the native
+/// SSH-Remote-Sessions path (Proxy-Driven-Command-Routing). Holds the shared
+/// [`Allowlist`](ah_cmdtrace_allowlist::Allowlist) (the MITM response path inserts
+/// declared tool commands into it; the agent's shim consumes matches from it over
+/// the socket), the socket path exported to the agent as
+/// `AH_CMDTRACE_ALLOWLIST_SOCKET`, and the resources that keep the socket server
+/// alive for the agent's lifetime (the shutdown sender and the temp dir holding
+/// the short socket path). @spec specs/Public/Proxy-Driven-Command-Routing.md
+struct NativeAllowlistService {
+    /// The authoritative allowlist, shared with the socket server and the MITM.
+    allowlist: ah_command_trace_server::SharedAllowlist,
+    /// The unix-socket path exported to the agent as `AH_CMDTRACE_ALLOWLIST_SOCKET`.
+    socket_path: PathBuf,
+    /// Dropping this stops the [`CommandTraceServer`](ah_command_trace_server::CommandTraceServer)
+    /// accept loop when the wrapper returns.
+    _shutdown: tokio::sync::oneshot::Sender<()>,
+    /// Keeps the (short) socket directory alive; dropped on wrapper exit.
+    _dir: tempfile::TempDir,
+}
+
+/// Bind an in-process [`CommandTraceServer`](ah_command_trace_server::CommandTraceServer)
+/// with a fresh server-owned allowlist and return a [`NativeAllowlistService`]
+/// once the socket is routable. Mirrors the ACP client's
+/// `start_allowlist_service` (crates/ah-agents/src/acp_session.rs): the same
+/// shared `Allowlist` answers the agent shim's atomic `AllowlistMatchConsume`
+/// RPCs (consume-on-match) and this process's in-process `insert`s from the MITM.
+/// The socket lives in a short-lived temp dir to dodge the unix-socket path-length
+/// limit. Bounded bind wait so a bind failure falls back to route-everything
+/// rather than hanging launch.
+async fn start_native_allowlist_service()
+-> Result<NativeAllowlistService, Box<dyn std::error::Error>> {
+    use ah_command_trace_server::CommandTraceServer;
+
+    let dir = tempfile::Builder::new().prefix("ah-cmdtrace-allowlist-").tempdir()?;
+    let socket_path = dir.path().join("allowlist.sock");
+
+    let allowlist: ah_command_trace_server::SharedAllowlist =
+        Arc::new(Mutex::new(ah_cmdtrace_allowlist::Allowlist::new()));
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let mut server = CommandTraceServer::new(&socket_path).with_allowlist(Arc::clone(&allowlist));
+    // The allowlist ops are answered by the server's own authority; no other
+    // request is expected on this socket, so the user handler is a no-op.
+    let handler = move |_req: ah_command_trace_proto::Request| async move {
+        None::<ah_command_trace_proto::Response>
+    };
+    tokio::spawn(async move {
+        if let Err(err) = server.run(handler, shutdown_rx).await {
+            tracing::warn!(error = %err, "native allowlist socket server exited with error");
+        }
+    });
+
+    let mut bound = false;
+    for _ in 0..200 {
+        if socket_path.exists() {
+            bound = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    if !bound {
+        return Err(format!(
+            "native allowlist socket {} did not bind within timeout",
+            socket_path.display()
+        )
+        .into());
+    }
+
+    Ok(NativeAllowlistService {
+        allowlist,
+        socket_path,
+        _shutdown: shutdown_tx,
+        _dir: dir,
+    })
 }
 
 enum Redirector {
@@ -1462,6 +1659,75 @@ fn append_ca_bundle_if_readable(
     Ok(())
 }
 
+/// SBI-M4b: decide whether to wrap the agent launch in the `ah agent
+/// static-supervise` ptrace execve-supervisor and, if so, produce the wrapped
+/// command.
+///
+/// Wraps IFF ALL hold:
+///   * the agent binary (`command[0]`, resolved on `PATH` if bare) is
+///     LD_PRELOAD-immune — no `PT_INTERP` (static / static-pie / Go);
+///   * remote command routing is active (`AH_REMOTE_COMMAND_EXEC_SOCKET` set in
+///     this wrapper's env — the agent would otherwise inherit it);
+///   * allowlist mode is on (`allowlist_mode`, i.e. this proxy owns/exports
+///     `AH_CMDTRACE_ALLOWLIST_SOCKET`), OR the socket is already in the env.
+///
+/// When wrapped, the result is
+/// `[<ah>, agent, static-supervise, --, <orig command…>]`, where `<ah>` is
+/// resolved from `AH_CMDTRACE_AH_PATH` (the recorder threads the launcher's own
+/// `ah` path here) or `AH_CLI_BIN`, falling back to a bare `ah`. NO
+/// `--pty-slave-fd`: this wrapper already inherited the recorder PTY as its
+/// stdio, so the supervisor inherits it too and must NOT `setsid` (job control).
+///
+/// Otherwise the command is returned UNCHANGED — dynamically-linked agents keep
+/// the byte-identical `LD_PRELOAD` path and never enter the supervisor.
+fn maybe_wrap_static_supervise(command: Vec<String>, allowlist_mode: bool) -> Vec<String> {
+    if command.is_empty() {
+        return command;
+    }
+
+    // Gate 2: remote command routing must be active.
+    let remote_routing =
+        std::env::var_os("AH_REMOTE_COMMAND_EXEC_SOCKET").is_some_and(|v| !v.is_empty());
+    // Gate 3: allowlist mode (owned this run, or already present in the env).
+    let allowlist = allowlist_mode
+        || std::env::var_os("AH_CMDTRACE_ALLOWLIST_SOCKET").is_some_and(|v| !v.is_empty());
+    if !remote_routing || !allowlist {
+        return command;
+    }
+
+    // Gate 1: the agent binary must be LD_PRELOAD-immune (no PT_INTERP). Resolve
+    // a bare program name on PATH so the ELF sniff reads the real file.
+    let program_path = std::env::var_os("PATH")
+        .and_then(|path_var| resolve_program_on_path_var(&command[0], &path_var))
+        .unwrap_or_else(|| command[0].clone());
+    if !ah_static_inject::is_ld_preload_immune_resolving_wrappers(std::path::Path::new(
+        &program_path,
+    )) {
+        return command; // dynamic agent → UNCHANGED direct launch
+    }
+
+    let ah_bin = std::env::var("AH_CMDTRACE_AH_PATH")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var("AH_CLI_BIN").ok().filter(|v| !v.trim().is_empty()))
+        .unwrap_or_else(|| "ah".to_string());
+
+    tracing::info!(
+        agent = %command[0],
+        ah = %ah_bin,
+        "SBI-M4b: agent is LD_PRELOAD-immune under remote+allowlist routing — \
+         wrapping launch in `ah agent static-supervise` (ptrace execve-supervisor)"
+    );
+
+    let mut wrapped = Vec::with_capacity(command.len() + 4);
+    wrapped.push(ah_bin);
+    wrapped.push("agent".to_string());
+    wrapped.push("static-supervise".to_string());
+    wrapped.push("--".to_string());
+    wrapped.extend(command);
+    wrapped
+}
+
 fn native_hide_preload_skip_count(program: &str) -> usize {
     native_hide_preload_skip_count_with_path_var(program, std::env::var_os("PATH").as_deref())
 }
@@ -1618,6 +1884,7 @@ async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std
         response_rehydrator: None,
         shield_event_tx: None,
         pattern_event_tx: None,
+        allowlist: None,
         plaintext_dir: None,
         task_tracker: None,
     })
@@ -2116,6 +2383,15 @@ async fn run_proxy_server(
         cursor_state,
     );
 
+    // Mount the amp RivetKit / thread-actor backend so that an amp-cli pointed
+    // at AMP_URL=<this proxy> reaches its native "Approval Required" flow. The
+    // amp routes live under /api/* and /actors/* (namespaced away from the
+    // proxy's /v1/*, /responses, cursor, and gemini routes) and carry their own
+    // state, so this is a plain merge that does not disturb the host router.
+    // The marker/framelog paths are taken from the same env vars the standalone
+    // POC backend uses, so the native-TUI recorder harness can drive it.
+    let app = maybe_add_amp_backend(app);
+
     // Bind to address. Port 0 requests dynamic allocation from the OS.
     let bind_host: IpAddr = host.parse::<IpAddr>().map_err(|e| {
         std::io::Error::new(
@@ -2255,6 +2531,7 @@ async fn run_test_server(
 
     // Create Axum router for HTTP endpoints
     let proxy_for_chat = proxy.clone();
+    let proxy_for_chat_compat = proxy.clone();
     let proxy_for_responses = proxy.clone();
     let proxy_for_responses_ws = proxy.clone();
     let proxy_for_responses_ws_alias = proxy.clone();
@@ -2263,6 +2540,7 @@ async fn run_test_server(
     let proxy_for_gemini = proxy.clone();
     let proxy_for_models = proxy.clone();
     let event_tx_chat = notification_event_tx.clone();
+    let event_tx_chat_compat = notification_event_tx.clone();
     let event_tx_responses = notification_event_tx.clone();
     let event_tx_messages = notification_event_tx.clone();
     let event_tx_gemini = notification_event_tx.clone();
@@ -2278,6 +2556,25 @@ async fn run_test_server(
                         headers,
                         body,
                         event_tx_chat.clone(),
+                        false,
+                        None,
+                    )
+                }),
+            )
+            // Alibaba DashScope's OpenAI-compatible endpoint (used by qwen-code's
+            // default `coding[-intl].dashscope.aliyuncs.com/compatible-mode/v1`
+            // base) posts chat completions to `/compatible-mode/v1/chat/completions`
+            // rather than the bare `/v1/chat/completions`. Alias it to the same
+            // handler so a connect-redirected qwen agent that keeps dialing its
+            // REAL provider host reaches the scripted scenario backend.
+            .route(
+                "/compatible-mode/v1/chat/completions",
+                post(move |headers: HeaderMap, body| {
+                    handle_chat_completion(
+                        proxy_for_chat_compat.clone(),
+                        headers,
+                        body,
+                        event_tx_chat_compat.clone(),
                         false,
                         None,
                     )
@@ -2385,6 +2682,15 @@ async fn run_test_server(
             .layer(CorsLayer::permissive()),
         cursor_state,
     );
+
+    // Mount the amp RivetKit / thread-actor backend so that an amp-cli pointed
+    // at AMP_URL=<this proxy> reaches its native "Approval Required" flow. The
+    // amp routes live under /api/* and /actors/* (namespaced away from the
+    // proxy's /v1/*, /responses, cursor, and gemini routes) and carry their own
+    // state, so this is a plain merge that does not disturb the host router.
+    // The marker/framelog paths are taken from the same env vars the standalone
+    // POC backend uses, so the native-TUI recorder harness can drive it.
+    let app = maybe_add_amp_backend(app);
 
     // Bind to address. Port 0 requests dynamic allocation from the OS.
     let bind_host: IpAddr = host.parse::<IpAddr>().map_err(|e| {
@@ -2551,6 +2857,31 @@ data: [DONE]\n\n"
     }
 }
 
+/// Mount the amp RivetKit / thread-actor protocol backend onto the proxy router.
+///
+/// Reuses the shared `amp_poc_backend::amp_proto` server core (the exact code
+/// the standalone `amp-poc-backend` POC serves) so an amp-cli pointed at
+/// `AMP_URL=<proxy>` reaches its native "Approval Required" flow: HTTP bootstrap
+/// (`/api/internal`, `/api/thread-actors`, `/actors/metadata`), the BARE-framed
+/// userActor engine WS, and the thread-actor JSON-RPC WS that drives the
+/// tool_lease → approval → executor_tool_result round-trip.
+///
+/// Marker/framelog paths come from the same env vars the POC binary reads
+/// (`AMP_POC_MARKER`, `AMP_POC_FRAMELOG`), so the native-TUI recorder harness
+/// can point real amp at the proxy and observe the leased tool land its marker.
+fn maybe_add_amp_backend(app: Router) -> Router {
+    let config = amp_poc_backend::amp_proto::AmpProtoConfig {
+        marker: std::env::var_os("AMP_POC_MARKER").map(PathBuf::from),
+        framelog: std::env::var_os("AMP_POC_FRAMELOG").map(PathBuf::from),
+    };
+    let state = amp_poc_backend::amp_proto::AmpState::new(config);
+    tracing::info!(
+        thread_id = state.thread_id(),
+        "amp protocol backend mounted (/api/*, /actors/*)"
+    );
+    amp_poc_backend::amp_proto::merge_amp_routes(app, state)
+}
+
 fn add_cursor_routes(app: Router, state: CursorMockState) -> Router {
     let run_state = state.clone();
     let run_unary_state = state.clone();
@@ -2697,6 +3028,70 @@ async fn handle_cursor_run_sse(
     cursor_connect_stream_response(rx)
 }
 
+/// A single Cursor tool invocation resolved from a scenario tool call: either the
+/// in-process `write_file` tool or the self-exec'd `shell` tool. Both flow through
+/// the SAME `ExecServerMessage`/`ExecClientMessage` exchange and bookkeeping; the
+/// only differences are the server-frame encoding (`write_args` vs `shell_args`),
+/// whether a filesystem path is asserted, and the synthesized tool-result text.
+enum CursorToolDispatch {
+    Write(llm_api_proxy::cursor_proto::CursorWriteCommand),
+    Shell(llm_api_proxy::cursor_proto::CursorShellCommand),
+}
+
+impl CursorToolDispatch {
+    fn from_tool_call(tool_call: &serde_json::Value, exec_id: u32) -> Option<Self> {
+        if let Some(command) =
+            llm_api_proxy::cursor_proto::cursor_write_from_openai_tool_call(tool_call, exec_id)
+        {
+            return Some(Self::Write(command));
+        }
+        llm_api_proxy::cursor_proto::cursor_shell_from_openai_tool_call(tool_call, exec_id)
+            .map(Self::Shell)
+    }
+
+    /// A `CursorWriteCommand`-shaped record used only for pending-tool tracking and
+    /// expected-event broadcasting (both keyed by `exec_id`). For the shell arm the
+    /// `path` field is empty and `tool_name` is `shell`.
+    fn bookkeeping(&self) -> llm_api_proxy::cursor_proto::CursorWriteCommand {
+        match self {
+            Self::Write(command) => command.clone(),
+            Self::Shell(command) => llm_api_proxy::cursor_proto::CursorWriteCommand {
+                exec_id: command.exec_id,
+                tool_call_id: command.tool_call_id.clone(),
+                tool_name: "shell".to_string(),
+                path: String::new(),
+                file_text: String::new(),
+                expected_args: command.expected_args.clone(),
+            },
+        }
+    }
+
+    fn encode_server_frame(&self) -> Vec<u8> {
+        match self {
+            Self::Write(command) => {
+                llm_api_proxy::cursor_proto::encode_agent_write_command(command)
+            }
+            Self::Shell(command) => {
+                llm_api_proxy::cursor_proto::encode_agent_shell_command(command)
+            }
+        }
+    }
+
+    fn tool_result_content(&self) -> String {
+        match self {
+            Self::Write(command) => format!("Created {}", command.path),
+            Self::Shell(_) => "Command completed".to_string(),
+        }
+    }
+
+    fn kind_label(&self) -> &'static str {
+        match self {
+            Self::Write(_) => "write",
+            Self::Shell(_) => "shell",
+        }
+    }
+}
+
 async fn drive_cursor_run_sse(
     state: CursorMockState,
     request_id: String,
@@ -2739,48 +3134,63 @@ async fn drive_cursor_run_sse(
 
         let mut advanced_after_tool = false;
         for tool_call in tool_calls {
-            let Some(command) = llm_api_proxy::cursor_proto::cursor_write_from_openai_tool_call(
-                &tool_call, exec_id,
-            ) else {
+            // A scenario tool call maps either to Cursor's in-process `write_file`
+            // tool (`write_args`) or to its `shell` tool (`shell_args`). The shell
+            // arm is what lets the native launch route the effect to the remote FS:
+            // the real cursor-agent self-execs the command, so the command-trace
+            // shim rewrites that exec to the remote command-exec daemon.
+            let dispatch = CursorToolDispatch::from_tool_call(&tool_call, exec_id);
+            let Some(dispatch) = dispatch else {
                 tracing::warn!("Cursor mock cannot translate tool call: {}", tool_call);
                 continue;
             };
 
-            state.insert_pending_tool(&request_id, &command, event_index).await;
-            broadcast_cursor_expected_event(&request_id, &command, event_index, &state.event_tx);
-            send_cursor_message(
-                tx,
-                llm_api_proxy::cursor_proto::encode_agent_write_command(&command),
-            )
-            .await?;
+            let bookkeeping = dispatch.bookkeeping();
+            state.insert_pending_tool(&request_id, &bookkeeping, event_index).await;
+            broadcast_cursor_expected_event(
+                &request_id,
+                &bookkeeping,
+                event_index,
+                &state.event_tx,
+            );
+            send_cursor_message(tx, dispatch.encode_server_frame()).await?;
 
             let Some(result) = state
-                .wait_for_write_result(&request_id, command.exec_id, Duration::from_secs(30))
+                .wait_for_write_result(&request_id, bookkeeping.exec_id, Duration::from_secs(30))
                 .await
             else {
                 return Err(format!(
-                    "Timed out waiting for Cursor write result id={}",
-                    command.exec_id
+                    "Timed out waiting for Cursor tool result id={}",
+                    bookkeeping.exec_id
                 ));
             };
 
             let result_path = result.status.success_path().unwrap_or("");
-            if !result.status.is_success()
-                || !llm_api_proxy::cursor_proto::cursor_paths_match(&command.path, result_path)
-            {
+            let path_ok = match &dispatch {
+                CursorToolDispatch::Write(command) => {
+                    llm_api_proxy::cursor_proto::cursor_paths_match(&command.path, result_path)
+                }
+                // The shell tool has no path to match; a successful exit is enough.
+                CursorToolDispatch::Shell(_) => true,
+            };
+            if !result.status.is_success() || !path_ok {
                 return Err(format!(
-                    "Cursor write result did not complete expected path: id={} expected={} actual={} status={:?}",
-                    command.exec_id, command.path, result_path, result.status
+                    "Cursor tool result did not complete: id={} kind={} expected_path={} actual={} status={:?}",
+                    bookkeeping.exec_id,
+                    dispatch.kind_label(),
+                    bookkeeping.path,
+                    result_path,
+                    result.status
                 ));
             }
-            state.remove_pending_tool(&request_id, command.exec_id).await;
+            state.remove_pending_tool(&request_id, bookkeeping.exec_id).await;
 
             let tool_result_payload = serde_json::json!({
                 "model": "gpt-4o",
                 "messages": [{
                     "role": "tool",
-                    "tool_call_id": command.tool_call_id,
-                    "content": format!("Created {}", command.path),
+                    "tool_call_id": bookkeeping.tool_call_id,
+                    "content": dispatch.tool_result_content(),
                 }],
             });
             response = match cursor_proxy_openai_request(
@@ -3152,10 +3562,51 @@ fn gemini_generate_content_to_openai_chat(
         }
     }
 
-    serde_json::json!({
+    // Translate Gemini's native tool declarations
+    // (`tools[].functionDeclarations[]`) into the OpenAI `tools[].function`
+    // shape. gemini-cli sends its full tool catalog on every turn; carrying it
+    // through means the scenario player sees a non-empty `tools` array, which is
+    // what drives the request-archive capture (and version-drift detection) in
+    // `handle_scenario_request`. Without this the payload is `{model, messages}`
+    // only and gemini's tools are never recorded into the cross-version corpus.
+    let openai_tools: Vec<serde_json::Value> = body
+        .get("tools")
+        .and_then(|tools| tools.as_array())
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| tool.get("functionDeclarations").and_then(|d| d.as_array()))
+                .flatten()
+                .map(|decl| {
+                    let mut function = serde_json::Map::new();
+                    if let Some(name) = decl.get("name") {
+                        function.insert("name".to_string(), name.clone());
+                    }
+                    if let Some(description) = decl.get("description") {
+                        function.insert("description".to_string(), description.clone());
+                    }
+                    if let Some(parameters) =
+                        decl.get("parameters").or_else(|| decl.get("parametersJsonSchema"))
+                    {
+                        function.insert("parameters".to_string(), parameters.clone());
+                    }
+                    serde_json::json!({
+                        "type": "function",
+                        "function": serde_json::Value::Object(function),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut payload = serde_json::json!({
         "model": model,
         "messages": messages,
-    })
+    });
+    if !openai_tools.is_empty() {
+        payload["tools"] = serde_json::Value::Array(openai_tools);
+    }
+    payload
 }
 
 fn openai_chat_response_to_gemini_payload(payload: &serde_json::Value) -> serde_json::Value {
@@ -4086,6 +4537,26 @@ async fn handle_list_models(
 /// the response and broadcasts them as expected events.
 ///
 /// See: https://platform.openai.com/docs/api-reference/responses-streaming
+fn openai_responses_failed_event(error_message: String, model: Option<&str>) -> serde_json::Value {
+    serde_json::json!({
+        "type": "response.failed",
+        "sequence_number": 0,
+        "response": {
+            "id": format!("resp_{}", uuid::Uuid::new_v4()),
+            "object": "response",
+            "created_at": chrono::Utc::now().timestamp(),
+            "model": model.filter(|value| !value.is_empty()).unwrap_or("gpt-4o"),
+            "status": "failed",
+            "output": [],
+            "error": {
+                "code": "server_error",
+                "message": error_message,
+                "type": "internal_error"
+            }
+        }
+    })
+}
+
 async fn handle_openai_responses(
     proxy: std::sync::Arc<tokio::sync::RwLock<LlmApiProxy>>,
     headers: HeaderMap,
@@ -4147,17 +4618,17 @@ async fn handle_openai_responses(
         }
         Err(e) => {
             tracing::error!("Proxy error: {}", e);
-            // Return error in OpenAI Responses API format
-            let error_event = serde_json::json!({
-                "type": "response.failed",
-                "response": {
-                    "status": "failed",
-                    "error": {
-                        "message": format!("Proxy error: {}", e),
-                        "type": "internal_error"
-                    }
-                }
-            });
+            // Return error in OpenAI Responses API format.
+            //
+            // `response.failed` carries the same response metadata envelope as
+            // other Responses lifecycle events. Strict clients deserialize that
+            // full envelope before surfacing the proxy error, so a skeletal
+            // `{status,error}` response masks the real failure as a JSON shape
+            // error (e.g. `missing field created_at`).
+            let error_event = openai_responses_failed_event(
+                format!("Proxy error: {}", e),
+                request_payload_for_events.get("model").and_then(|value| value.as_str()),
+            );
             // Return as SSE event stream
             use axum::http::header;
             Response::builder()
@@ -5238,6 +5709,7 @@ fn extract_and_broadcast_openai_responses_sse_events(
             serde_json::from_str(args_str).unwrap_or(serde_json::json!({"input": args_str}));
 
         let event = ExpectedEvent::new(id, event_index as usize, name, args, ApiFormat::OpenAi);
+        maybe_broadcast_question_event(tx, session_id, &event.tool_name, &event.id, &event.args);
         let event_data = ExpectedEventData::from_expected_event(&event, session_id);
 
         if let Err(e) = llm_api_proxy::notification_socket::send_expected_event(tx, event_data) {
@@ -5285,6 +5757,13 @@ fn extract_and_broadcast_openai_responses_events(
                 serde_json::from_str(args_str).unwrap_or(serde_json::json!({}));
 
             let event = ExpectedEvent::new(id, event_index as usize, name, args, ApiFormat::OpenAi);
+            maybe_broadcast_question_event(
+                tx,
+                session_id,
+                &event.tool_name,
+                &event.id,
+                &event.args,
+            );
             let event_data = ExpectedEventData::from_expected_event(&event, session_id);
 
             if let Err(e) = llm_api_proxy::notification_socket::send_expected_event(tx, event_data)
@@ -5319,6 +5798,13 @@ fn extract_and_broadcast_openai_responses_events(
                             args,
                             ApiFormat::OpenAi,
                         );
+                        maybe_broadcast_question_event(
+                            tx,
+                            session_id,
+                            &event.tool_name,
+                            &event.id,
+                            &event.args,
+                        );
                         let event_data = ExpectedEventData::from_expected_event(&event, session_id);
 
                         if let Err(e) =
@@ -5330,6 +5816,141 @@ fn extract_and_broadcast_openai_responses_events(
                     }
                 }
             }
+        }
+    }
+}
+
+/// Whether `tool_name` is a genuine agent-initiated question tool whose call the
+/// proxy should surface upfront (the earliest signal) to the native-TUI question
+/// pipe. Mirrors the registry's genuine question tools.
+fn is_question_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "request_user_input"
+            | "AskUserQuestion"
+            | "ask_user"
+            | "ask_followup_question"
+            | "ask_question"
+            | "ask_user_question"
+            | "question"
+    )
+}
+
+/// Parse a genuine question tool call (`name` + input `args`) into a
+/// [`QuestionEventData`] carrying the authoritative question content the native-
+/// TUI pipe parks on. Returns `None` when the tool is not a question tool or no
+/// prompt can be extracted.
+///
+/// The supported tools share a `{ "questions": [ { prompt/question, options }, … ] }`
+/// shape (Codex `request_user_input`, Claude `AskUserQuestion`, Gemini
+/// `ask_user`, …); Cline's `ask_followup_question` places the fields at the top
+/// level. The first question is surfaced (the native TUI renders one park at a
+/// time). Options may be objects (`{ id?, label, description? }`) or bare strings
+/// (Cline); both normalize to `{ id?, label, description? }`.
+fn question_event_from_tool_call(
+    session_id: &str,
+    tool_name: &str,
+    tool_use_id: &str,
+    args: &serde_json::Value,
+) -> Option<QuestionEventData> {
+    use llm_api_proxy::notification_socket::question_kinds;
+
+    if !is_question_tool(tool_name) {
+        return None;
+    }
+
+    // The first question (top-level fields for Cline; `questions[0]` otherwise).
+    let question = args
+        .get("questions")
+        .and_then(|q| q.as_array())
+        .and_then(|a| a.first())
+        .unwrap_or(args);
+
+    let prompt = question
+        .get("prompt")
+        .or_else(|| question.get("question"))
+        .or_else(|| question.get("header"))
+        .and_then(|v| v.as_str())?
+        .to_string();
+
+    let multi_select = question
+        .get("multiSelect")
+        .or_else(|| question.get("multi_select"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let options_in = question.get("options").and_then(|o| o.as_array());
+
+    let kind = match &options_in {
+        Some(opts) if !opts.is_empty() => {
+            if multi_select {
+                question_kinds::MULTI_CHOICE
+            } else {
+                question_kinds::SINGLE_CHOICE
+            }
+        }
+        _ => question_kinds::FREE_FORM,
+    };
+
+    let options: Vec<serde_json::Value> = options_in
+        .map(|opts| {
+            opts.iter()
+                .filter_map(|opt| {
+                    if let Some(label) = opt.as_str() {
+                        // Cline-style bare-string option.
+                        Some(serde_json::json!({ "label": label }))
+                    } else {
+                        let label = opt.get("label").and_then(|v| v.as_str())?;
+                        let mut obj = serde_json::Map::new();
+                        obj.insert("label".to_string(), serde_json::json!(label));
+                        if let Some(id) = opt.get("id").and_then(|v| v.as_str()) {
+                            obj.insert("id".to_string(), serde_json::json!(id));
+                        }
+                        if let Some(desc) = opt.get("description").and_then(|v| v.as_str()) {
+                            obj.insert("description".to_string(), serde_json::json!(desc));
+                        }
+                        Some(serde_json::Value::Object(obj))
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let options_json = serde_json::to_vec(&serde_json::Value::Array(options)).unwrap_or_default();
+
+    Some(QuestionEventData {
+        session_id: session_id.as_bytes().to_vec(),
+        tool_name: tool_name.as_bytes().to_vec(),
+        tool_use_id: tool_use_id.as_bytes().to_vec(),
+        kind,
+        prompt: prompt.into_bytes(),
+        options_json,
+        received_at_ns: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0),
+    })
+}
+
+/// Emit the authoritative question notification for a tool call, if it is a
+/// genuine question tool. Called at every response-tool-use broadcast site so
+/// the native-TUI pipe learns the question content from the proxy upfront.
+fn maybe_broadcast_question_event(
+    tx: &Arc<broadcast::Sender<ExpectedEventRequest>>,
+    session_id: &str,
+    tool_name: &str,
+    tool_use_id: &str,
+    args: &serde_json::Value,
+) {
+    if let Some(question) = question_event_from_tool_call(session_id, tool_name, tool_use_id, args)
+    {
+        tracing::debug!(
+            tool_name,
+            tool_use_id,
+            "Broadcasting authoritative question content from proxy upfront signal"
+        );
+        if let Err(e) = llm_api_proxy::notification_socket::send_question_event(tx, question) {
+            tracing::warn!("Failed to broadcast question event: {:?}", e);
         }
     }
 }
@@ -5361,6 +5982,7 @@ fn extract_and_broadcast_anthropic_events(
         let args = block.get("input").cloned().unwrap_or(serde_json::json!({}));
 
         let event = ExpectedEvent::new(id, event_index as usize, name, args, ApiFormat::Anthropic);
+        maybe_broadcast_question_event(tx, session_id, &event.tool_name, &event.id, &event.args);
         let event_data = ExpectedEventData::from_expected_event(&event, session_id);
 
         if let Err(e) = llm_api_proxy::notification_socket::send_expected_event(tx, event_data) {
@@ -5646,6 +6268,53 @@ mod tests {
     use tokio_tungstenite::tungstenite::Message as WsMessage;
 
     #[test]
+    fn question_event_from_codex_request_user_input() {
+        use llm_api_proxy::notification_socket::question_kinds;
+        let args = serde_json::json!({
+            "questions": [{
+                "prompt": "Which auth method?",
+                "options": [
+                    { "id": "jwt", "label": "JWT (Recommended)", "description": "Stateless" },
+                    { "id": "cookies", "label": "Session cookies" }
+                ]
+            }]
+        });
+        let q = question_event_from_tool_call("sess", "request_user_input", "auth_method", &args)
+            .expect("question extracted");
+        assert_eq!(q.prompt_str().unwrap(), "Which auth method?");
+        assert_eq!(q.kind, question_kinds::SINGLE_CHOICE);
+        assert_eq!(q.tool_use_id_str().unwrap(), "auth_method");
+        let options: Vec<serde_json::Value> = serde_json::from_slice(&q.options_json).unwrap();
+        assert_eq!(options.len(), 2);
+        assert_eq!(options[0]["label"], "JWT (Recommended)");
+        assert_eq!(options[0]["description"], "Stateless");
+        assert_eq!(options[0]["id"], "jwt");
+    }
+
+    #[test]
+    fn question_event_ignores_non_question_tools() {
+        let args = serde_json::json!({ "command": "ls" });
+        assert!(question_event_from_tool_call("s", "exec_command", "id", &args).is_none());
+    }
+
+    #[test]
+    fn question_event_bare_string_options_and_multi_select() {
+        use llm_api_proxy::notification_socket::question_kinds;
+        // Cline-style top-level fields with bare-string options.
+        let args = serde_json::json!({
+            "question": "Pick languages",
+            "multiSelect": true,
+            "options": ["Rust", "TypeScript"]
+        });
+        let q = question_event_from_tool_call("s", "ask_followup_question", "q1", &args)
+            .expect("question extracted");
+        assert_eq!(q.kind, question_kinds::MULTI_CHOICE);
+        let options: Vec<serde_json::Value> = serde_json::from_slice(&q.options_json).unwrap();
+        assert_eq!(options[0]["label"], "Rust");
+        assert_eq!(options[1]["label"], "TypeScript");
+    }
+
+    #[test]
     fn parse_mitm_routes_accepts_optional_custom_backend() {
         let routes = parse_mitm_routes(vec![
             "api.openai.com=https://api.openai.com,backend=http://127.0.0.1:18081".to_string(),
@@ -5693,6 +6362,41 @@ mod tests {
             )
             .await,
             "standalone proxy launches should not wait forever for an optional subscriber"
+        );
+    }
+
+    #[test]
+    fn openai_responses_failed_event_is_strict_client_parseable() {
+        let event = openai_responses_failed_event(
+            "Proxy error: scenario failed".to_string(),
+            Some("grok-build"),
+        );
+
+        serde_json::from_value::<async_openai::types::responses::ResponseEvent>(event.clone())
+            .expect("strict Responses clients should parse proxy-generated failure events");
+        assert_eq!(
+            event.get("type").and_then(|value| value.as_str()),
+            Some("response.failed")
+        );
+        assert_eq!(
+            event.get("sequence_number").and_then(|value| value.as_u64()),
+            Some(0)
+        );
+        let response = event.get("response").expect("failed event should include response");
+        assert!(
+            response.get("created_at").and_then(|value| value.as_i64()).is_some(),
+            "response.failed must carry lifecycle response metadata"
+        );
+        assert_eq!(
+            response.get("model").and_then(|value| value.as_str()),
+            Some("grok-build")
+        );
+        assert_eq!(
+            response
+                .get("error")
+                .and_then(|error| error.get("code"))
+                .and_then(|value| value.as_str()),
+            Some("server_error")
         );
     }
 
@@ -6814,6 +7518,41 @@ timeline:
         assert_eq!(String::from_utf8_lossy(&event.session_id), "codex-session");
         assert!(event.may_modify_fs);
         assert!(rx.try_recv().is_err(), "expected exactly one event");
+    }
+
+    #[test]
+    fn gemini_request_conversion_translates_function_declarations_to_openai_tools() {
+        // gemini-cli sends its tool catalog as `tools[].functionDeclarations[]`.
+        // The converter must surface these as OpenAI `tools[].function` so the
+        // scenario player's request-archive capture (which reads `tools`) fires
+        // and records gemini's cross-version tool set.
+        let body = serde_json::json!({
+            "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+            "tools": [{
+                "functionDeclarations": [
+                    {
+                        "name": "run_shell_command",
+                        "description": "Run a shell command",
+                        "parameters": { "type": "object", "properties": {} }
+                    },
+                    {
+                        "name": "ask_user",
+                        "description": "Ask the user a question",
+                        "parameters": { "type": "object", "properties": {} }
+                    }
+                ]
+            }]
+        });
+
+        let converted = gemini_generate_content_to_openai_chat(&body, "gemini-test");
+        let tools = converted["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 2);
+        let names: Vec<&str> =
+            tools.iter().filter_map(|t| t["function"]["name"].as_str()).collect();
+        assert!(names.contains(&"run_shell_command"));
+        assert!(names.contains(&"ask_user"));
+        assert_eq!(tools[0]["type"], "function");
+        assert!(tools[0]["function"]["parameters"].is_object());
     }
 
     #[test]

@@ -37,6 +37,9 @@ pub const OPENCODE_TEST_MODEL_ID: &str = "test-proxy/test-model";
 /// Grok Build model ID accepted by the Grok ACP `session/set_model` request.
 pub const GROK_TEST_MODEL_ID: &str = "grok-composer-2.5-fast";
 
+/// Deterministic primary OpenCode mode used by ACP `session/set_mode` tests.
+pub const OPENCODE_TEST_MODE_ID: &str = "code";
+
 /// Environment variables that keep OpenCode hermetic in tests.
 pub fn opencode_test_env(config_path: &Path) -> Vec<(String, String)> {
     vec![
@@ -54,6 +57,14 @@ pub fn opencode_test_env(config_path: &Path) -> Vec<(String, String)> {
         ),
         (
             "OPENCODE_DISABLE_DEFAULT_PLUGINS".to_string(),
+            "true".to_string(),
+        ),
+        // Suppress opencode's self-update check so no "Update Available" dialog
+        // intercepts the TUI on a fresh HOME (captured first-hand under a PTY: the
+        // update dialog parked the composer and dropped the injected prompt). Belt-
+        // and-suspenders with the config `autoupdate: false`.
+        (
+            "OPENCODE_DISABLE_AUTOUPDATE".to_string(),
             "true".to_string(),
         ),
     ]
@@ -156,6 +167,13 @@ pub fn generate_opencode_config(
                 }
             }
         },
+        "agent": {
+            OPENCODE_TEST_MODE_ID: {
+                "mode": "primary",
+                "model": OPENCODE_TEST_MODEL_ID,
+                "description": "Deterministic code mode for Agent Harbor ACP integration tests"
+            }
+        },
         "model": OPENCODE_TEST_MODEL_ID,
         "small_model": OPENCODE_TEST_MODEL_ID,
         "lsp": false,
@@ -212,6 +230,14 @@ pub struct ConfigOptions {
 
     /// API style to use (default: OpenAI)
     pub api_style: ApiStyle,
+
+    /// Gate tool execution behind OpenCode's on-screen approval prompt
+    /// (`permission: { bash/edit/webfetch: "ask" }`), so opencode renders its
+    /// "△ Permission required" dialog before running a gated tool. Default `false`
+    /// (ACP paths let the protocol handle permissions). Set `true` for the native-
+    /// TUI RA-OpenCode consent round-trip, where the on-screen approval IS the
+    /// consent surface AH's recorder pipe must recognize + answer.
+    pub gate_permissions: bool,
 }
 
 impl Default for ConfigOptions {
@@ -224,6 +250,7 @@ impl Default for ConfigOptions {
             context_limit: 128000,
             output_limit: 4096,
             api_style: ApiStyle::default(),
+            gate_permissions: false,
         }
     }
 }
@@ -273,6 +300,13 @@ impl ConfigOptions {
     /// Set the API style (OpenAI or Anthropic)
     pub fn with_api_style(mut self, api_style: ApiStyle) -> Self {
         self.api_style = api_style;
+        self
+    }
+
+    /// Gate tool execution behind OpenCode's on-screen approval prompt (used by the
+    /// RA-OpenCode native-TUI consent round-trip).
+    pub fn with_gate_permissions(mut self, gate: bool) -> Self {
+        self.gate_permissions = gate;
         self
     }
 }
@@ -328,8 +362,13 @@ pub fn generate_opencode_config_with_options(
         ),
     };
 
-    let config = json!({
+    let mut config = json!({
         "$schema": "https://opencode.ai/config.json",
+        // Disable opencode's self-update check so no "Update Available" dialog
+        // intercepts the TUI/prompt on a fresh HOME (captured first-hand: the update
+        // dialog parked the composer and dropped the injected prompt). Harmless for
+        // ACP paths.
+        "autoupdate": false,
         "provider": {
             OPENCODE_TEST_PROVIDER_ID: {
                 "name": "Test LLM Proxy",
@@ -350,11 +389,29 @@ pub fn generate_opencode_config_with_options(
                 }
             }
         },
+        "agent": {
+            OPENCODE_TEST_MODE_ID: {
+                "mode": "primary",
+                "model": OPENCODE_TEST_MODEL_ID,
+                "description": "Deterministic code mode for Agent Harbor ACP integration tests"
+            }
+        },
         "model": OPENCODE_TEST_MODEL_ID,
         "small_model": OPENCODE_TEST_MODEL_ID,
         "lsp": false,
         "disabled_providers": ["anthropic", "openai", "google"]
     });
+
+    // RA-OpenCode consent round-trip: gate tool execution so opencode renders its
+    // "△ Permission required" approval dialog before running the mock-scripted
+    // tool. `ask` = prompt the user; the recorder pipe recognizes + answers it.
+    if options.gate_permissions {
+        config["permission"] = json!({
+            "bash": "ask",
+            "edit": "ask",
+            "webfetch": "ask",
+        });
+    }
 
     // Write configuration as pretty-printed JSONC
     let config_str =
@@ -387,6 +444,18 @@ mod tests {
         );
     }
 
+    fn assert_opencode_code_mode_configured(parsed: &serde_json::Value) {
+        let code_mode = &parsed["agent"][OPENCODE_TEST_MODE_ID];
+        assert_eq!(
+            code_mode["mode"], "primary",
+            "OpenCode ACP tests must configure `{OPENCODE_TEST_MODE_ID}` as a primary mode"
+        );
+        assert_eq!(
+            code_mode["model"], OPENCODE_TEST_MODEL_ID,
+            "OpenCode test mode must use the hermetic proxy-backed model"
+        );
+    }
+
     /// Tests generating basic opencode config with port and session ID.
     #[test]
     fn test_generate_opencode_config() -> Result<()> {
@@ -404,6 +473,7 @@ mod tests {
         assert_eq!(parsed["model"], OPENCODE_TEST_MODEL_ID);
         assert_eq!(parsed["small_model"], OPENCODE_TEST_MODEL_ID);
         assert_opencode_lsp_disabled(&parsed);
+        assert_opencode_code_mode_configured(&parsed);
         assert_eq!(
             parsed["provider"]["test-proxy"]["options"]["baseURL"],
             "http://localhost:18081/v1"
@@ -461,6 +531,7 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&content)?;
 
         assert_opencode_lsp_disabled(&parsed);
+        assert_opencode_code_mode_configured(&parsed);
         assert_eq!(
             parsed["provider"]["test-proxy"]["options"]["baseURL"],
             "http://localhost:19999/v1"
@@ -503,6 +574,43 @@ mod tests {
         assert_eq!(options.context_limit, 128000);
         assert_eq!(options.output_limit, 4096);
         assert_eq!(options.api_style, ApiStyle::OpenAi); // Default
+        assert!(!options.gate_permissions); // Default: ungated (ACP handles perms)
+    }
+
+    /// RA-OpenCode: `gate_permissions` emits a `permission` block so opencode
+    /// renders its on-screen approval dialog before running a gated tool, and every
+    /// config disables the self-update check (autoupdate off).
+    #[test]
+    fn test_generate_opencode_config_gate_permissions() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+
+        // Default (ungated): no `permission` block, autoupdate still disabled.
+        let ungated = generate_opencode_config_with_options(
+            temp_dir.path(),
+            &ConfigOptions::new().with_session_id("ungated"),
+        )?;
+        let ungated: serde_json::Value = serde_json::from_str(&fs::read_to_string(&ungated)?)?;
+        assert!(
+            ungated.get("permission").is_none(),
+            "ungated config must not gate tools (ACP handles permissions)"
+        );
+        assert_eq!(
+            ungated.get("autoupdate").and_then(serde_json::Value::as_bool),
+            Some(false),
+            "every hermetic config disables opencode's self-update check"
+        );
+
+        // Gated: `permission.bash == ask` so the approval dialog renders.
+        let gated = generate_opencode_config_with_options(
+            temp_dir.path(),
+            &ConfigOptions::new().with_session_id("gated").with_gate_permissions(true),
+        )?;
+        let gated: serde_json::Value = serde_json::from_str(&fs::read_to_string(&gated)?)?;
+        assert_eq!(
+            gated["permission"]["bash"], "ask",
+            "gated config must set bash permission to `ask` so opencode prompts"
+        );
+        Ok(())
     }
 
     /// Tests OpenAI API style uses correct npm package and /v1 suffix.

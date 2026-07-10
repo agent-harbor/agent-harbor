@@ -35,10 +35,32 @@ use tempfile::TempDir;
 #[cfg(target_os = "linux")]
 use tracing::info;
 
+fn test_socket_tempdir() -> TempDir {
+    #[cfg(unix)]
+    {
+        let temp_dir = tempfile::Builder::new()
+            .prefix("ahsi-")
+            .tempdir_in("/tmp")
+            .expect("Failed to create short socket temp dir");
+        let example_socket = temp_dir.path().join("00000000-0000-0000-0000-000000000000.sock");
+        assert!(
+            example_socket.to_string_lossy().len() < 100,
+            "test socket path must fit Unix sun_path: {}",
+            example_socket.display()
+        );
+        temp_dir
+    }
+
+    #[cfg(not(unix))]
+    {
+        TempDir::new().expect("Failed to create temp dir")
+    }
+}
+
 /// Test that TerminalCommandExecutor correctly reports sandbox state.
 #[tokio::test]
 async fn test_terminal_executor_sandbox_state_reporting() {
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_dir = test_socket_tempdir();
     let session_socket_dir = temp_dir.path().to_path_buf();
 
     // Without sandbox config
@@ -79,7 +101,7 @@ async fn test_terminal_executor_sandbox_state_reporting() {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_backward_compatibility_no_sandbox() {
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_dir = test_socket_tempdir();
     let session_socket_dir = temp_dir.path().to_path_buf();
 
     let config = TerminalExecConfig {
@@ -128,7 +150,7 @@ async fn test_backward_compatibility_no_sandbox() {
 /// in the E2E tests below.
 #[tokio::test]
 async fn test_sandbox_config_passthrough() {
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_dir = test_socket_tempdir();
     let session_socket_dir = temp_dir.path().to_path_buf();
 
     let mut sandbox_config = stable_test_sandbox_config();
@@ -191,7 +213,7 @@ async fn test_sandboxed_terminal_network_isolation() {
         return;
     }
 
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_dir = test_socket_tempdir();
     let session_socket_dir = temp_dir.path().to_path_buf();
 
     // Create sandbox config with network DISABLED
@@ -273,7 +295,7 @@ async fn test_terminal_executor_sandbox_enforcement() {
         return;
     }
 
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_dir = test_socket_tempdir();
     let session_socket_dir = temp_dir.path().to_path_buf();
 
     let mut sandbox_config = stable_test_sandbox_config();
@@ -352,7 +374,7 @@ async fn test_sandboxed_terminal_with_network_enabled() {
         return;
     }
 
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_dir = test_socket_tempdir();
     let session_socket_dir = temp_dir.path().to_path_buf();
 
     // Create sandbox config with network ENABLED
@@ -470,7 +492,7 @@ async fn test_sandbox_kvm_config_passthrough() {
         return;
     }
 
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_dir = test_socket_tempdir();
     let session_socket_dir = temp_dir.path().to_path_buf();
 
     // Test 1: Verify configuration with KVM disabled (default)

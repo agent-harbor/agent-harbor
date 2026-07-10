@@ -7,7 +7,7 @@
 // This file contains server functions that fetch data from the API server during SSR
 
 import { cache } from '@solidjs/router';
-import { DraftTask, Session } from './api.js';
+import { DraftTask, Session, TaskResponse } from './api.js';
 import { resolveServerApiTarget } from './api-target';
 
 // Simple logger that respects quiet mode for testing
@@ -29,6 +29,13 @@ export interface SessionsResponse {
   items: Session[];
   nextPage?: string; // Optional next page cursor
   total?: number; // Total number of sessions
+}
+
+// Response format matching ah-rest-api-contract LongHorizonTaskListResponse.
+export interface TasksResponse {
+  tasks: TaskResponse[];
+  nextPage?: string;
+  total?: number;
 }
 
 /**
@@ -147,6 +154,55 @@ export async function getSessions(params?: {
     // Return empty result on error to prevent SSR failure
     return {
       items: [],
+      total: 0,
+    };
+  }
+}
+
+/**
+ * Fetch logical tasks from the API server during SSR.
+ */
+export async function getTasks(params?: {
+  status?: string;
+  loopType?: string;
+  workspacePath?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<TasksResponse> {
+  'use server';
+
+  try {
+    const queryParams = new URLSearchParams();
+    if (params?.status) queryParams.append('status', params.status);
+    if (params?.loopType) queryParams.append('loop_type', params.loopType);
+    if (params?.workspacePath) queryParams.append('workspace_path', params.workspacePath);
+    if (params?.limit != null) queryParams.append('limit', params.limit.toString());
+    if (params?.offset != null) queryParams.append('offset', params.offset.toString());
+
+    const url = `${API_BASE_URL}/api/v1/tasks${queryParams.toString() ? `?${queryParams.toString()}` : ''}`;
+
+    logger.log(`[SSR] Fetching tasks from: ${url}`);
+
+    const response = await fetch(url, {
+      headers: {
+        Accept: 'application/json',
+      },
+    });
+
+    if (!response.ok) {
+      console.error(`[SSR] Failed to fetch tasks: ${response.status} ${response.statusText}`);
+      throw new Error(`Failed to fetch tasks: ${response.statusText}`);
+    }
+
+    const data = await response.json();
+    const tasks = Array.isArray(data.tasks) ? data.tasks : [];
+    logger.log(`[SSR] Fetched ${tasks.length} tasks`);
+
+    return { tasks, total: data.total, nextPage: data.next_page };
+  } catch (error) {
+    console.error('[SSR] Error fetching tasks:', error);
+    return {
+      tasks: [],
       total: 0,
     };
   }

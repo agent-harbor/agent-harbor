@@ -1,6 +1,12 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// Every test in this file wires up unix-only APIs (std::os::unix,
+// PermissionsExt, UnixStream, tokio::net::UnixStream); nothing here
+// runs on Windows in practice, so gate the whole test target on unix
+// to keep the Windows workspace build green.
+#![cfg(unix)]
+
 //! M9 verification tests for the `ah server enrollment-agent` control
 //! socket protocol.
 //!
@@ -18,10 +24,20 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use tempfile::tempdir;
+use tempfile::{TempDir, tempdir};
 
 fn ah_bin() -> PathBuf {
     PathBuf::from(assert_cmd::cargo::cargo_bin!("ah"))
+}
+
+fn socket_safe_runtime_tempdir() -> TempDir {
+    // The test runner's TMPDIR can be nested deeply below `.agent-harbor`.
+    // Keep Unix-domain socket fixtures under a short root so the daemon
+    // exercises the control protocol instead of failing before bind(2).
+    tempfile::Builder::new()
+        .prefix("ah-enroll-runtime-")
+        .tempdir_in("/tmp")
+        .expect("create socket-safe runtime tempdir")
 }
 
 struct DaemonGuard {
@@ -195,7 +211,7 @@ fn status_entries(socket: &Path) -> Vec<Value> {
 #[test]
 fn control_socket_reload_picks_up_new_entries() {
     let xdg_state = tempdir().expect("tempdir");
-    let xdg_runtime = tempdir().expect("tempdir");
+    let xdg_runtime = socket_safe_runtime_tempdir();
 
     let daemon = DaemonGuard::spawn(xdg_state.path(), xdg_runtime.path());
 
@@ -263,7 +279,7 @@ fn control_socket_reload_picks_up_new_entries() {
 #[test]
 fn control_socket_rejects_unauthenticated_pokes() {
     let xdg_state = tempdir().expect("tempdir");
-    let xdg_runtime = tempdir().expect("tempdir");
+    let xdg_runtime = socket_safe_runtime_tempdir();
 
     let daemon = DaemonGuard::spawn(xdg_state.path(), xdg_runtime.path());
 

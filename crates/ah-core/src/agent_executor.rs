@@ -12,9 +12,15 @@ use anyhow::Result;
 use chrono::{Datelike, Utc};
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::task::JoinHandle;
-use tracing::{error, info};
+use tracing::{error, info, warn};
+
+const AGENT_PROCESS_OUTPUT_TAIL_BYTES: usize = 8192;
+const AGENT_PROCESS_OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Configuration for agent execution
 #[derive(Debug, Clone)]
@@ -25,6 +31,150 @@ pub struct AgentExecutionConfig {
     pub mcp_config_path: Option<String>,
     /// Whether recording is disabled (e.g., when fs-snapshots is set to disable)
     pub recording_disabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentProcessOutcome {
+    pub success: bool,
+    pub exit_code: Option<i32>,
+    pub error: Option<String>,
+    pub stdout_tail: Option<String>,
+    pub stderr_tail: Option<String>,
+}
+
+impl AgentProcessOutcome {
+    pub fn success(exit_code: Option<i32>) -> Self {
+        Self {
+            success: true,
+            exit_code,
+            error: None,
+            stdout_tail: None,
+            stderr_tail: None,
+        }
+    }
+
+    pub fn failure(exit_code: Option<i32>, error: impl Into<String>) -> Self {
+        Self {
+            success: false,
+            exit_code,
+            error: Some(error.into()),
+            stdout_tail: None,
+            stderr_tail: None,
+        }
+    }
+
+    pub fn with_output_tails(
+        mut self,
+        stdout_tail: Option<String>,
+        stderr_tail: Option<String>,
+    ) -> Self {
+        self.stdout_tail = stdout_tail;
+        self.stderr_tail = stderr_tail;
+        self
+    }
+
+    pub fn description(&self) -> String {
+        match (&self.error, self.exit_code) {
+            (Some(error), Some(code)) => format!("{error} (exit code {code})"),
+            (Some(error), None) => error.clone(),
+            (None, Some(code)) => format!("process exited with code {code}"),
+            (None, None) => "process exited without an exit code".to_string(),
+        }
+    }
+
+    pub fn output_tail_summary(&self) -> Option<String> {
+        let mut sections = Vec::new();
+        if let Some(stdout) = non_empty_output_tail(self.stdout_tail.as_deref()) {
+            sections.push(format!(
+                "stdout tail (last {AGENT_PROCESS_OUTPUT_TAIL_BYTES} bytes):\n{stdout}"
+            ));
+        }
+        if let Some(stderr) = non_empty_output_tail(self.stderr_tail.as_deref()) {
+            sections.push(format!(
+                "stderr tail (last {AGENT_PROCESS_OUTPUT_TAIL_BYTES} bytes):\n{stderr}"
+            ));
+        }
+        (!sections.is_empty()).then(|| sections.join("\n\n"))
+    }
+}
+
+fn non_empty_output_tail(tail: Option<&str>) -> Option<&str> {
+    tail.map(str::trim).filter(|tail| !tail.is_empty())
+}
+
+fn append_output_tail(tail: &mut Vec<u8>, chunk: &[u8], limit: usize) {
+    if limit == 0 || chunk.is_empty() {
+        return;
+    }
+
+    if chunk.len() >= limit {
+        tail.clear();
+        tail.extend_from_slice(&chunk[chunk.len() - limit..]);
+        return;
+    }
+
+    let overflow = tail.len().saturating_add(chunk.len()).saturating_sub(limit);
+    if overflow > 0 {
+        tail.drain(0..overflow);
+    }
+    tail.extend_from_slice(chunk);
+}
+
+async fn capture_output_tail<R>(mut reader: R) -> Vec<u8>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut tail = Vec::new();
+    let mut buffer = [0_u8; 4096];
+
+    loop {
+        match reader.read(&mut buffer).await {
+            Ok(0) => break,
+            Ok(read) => {
+                append_output_tail(&mut tail, &buffer[..read], AGENT_PROCESS_OUTPUT_TAIL_BYTES)
+            }
+            Err(err) => {
+                warn!(error = %err, "Failed to read agent process output tail");
+                break;
+            }
+        }
+    }
+
+    tail
+}
+
+async fn collect_output_tail(
+    handle: Option<JoinHandle<Vec<u8>>>,
+    stream_name: &'static str,
+) -> Option<String> {
+    let mut handle = handle?;
+
+    tokio::select! {
+        result = &mut handle => match result {
+            Ok(bytes) => output_tail_to_string(bytes),
+            Err(err) => {
+                warn!(stream = stream_name, error = %err, "Agent process output tail task failed");
+                None
+            }
+        },
+        _ = tokio::time::sleep(AGENT_PROCESS_OUTPUT_DRAIN_TIMEOUT) => {
+            handle.abort();
+            warn!(
+                stream = stream_name,
+                timeout_ms = AGENT_PROCESS_OUTPUT_DRAIN_TIMEOUT.as_millis(),
+                "Timed out draining agent process output tail"
+            );
+            None
+        }
+    }
+}
+
+fn output_tail_to_string(bytes: Vec<u8>) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let output = String::from_utf8_lossy(&bytes).trim_end_matches(['\r', '\n']).to_string();
+    (!output.trim().is_empty()).then_some(output)
 }
 
 /// Agent executor for spawning and managing agent processes
@@ -52,6 +202,37 @@ fn env_override<'a>(env_vars: &'a [(String, String)], key: &str) -> Option<&'a s
         .iter()
         .rev()
         .find_map(|(name, value)| (name == key && !value.is_empty()).then_some(value.as_str()))
+}
+
+fn recorder_metadata_args_from_env(env_vars: &[(String, String)]) -> Vec<String> {
+    const RECORDER_METADATA_ENV_TO_ARG: &[(&str, &str)] = &[
+        ("AH_RECORD_TASK_PROMPT", "--task-prompt"),
+        ("AH_RECORD_WORKSPACE_PROVIDER", "--workspace-provider"),
+        ("AH_RECORD_REMOTE_STARTING_POINT", "--remote-starting-point"),
+    ];
+
+    let mut args = Vec::new();
+    for (env_key, arg_name) in RECORDER_METADATA_ENV_TO_ARG {
+        if let Some(value) = env_vars.iter().rev().find_map(|(name, value)| {
+            let value = value.trim();
+            (name == env_key && !value.is_empty()).then(|| value.to_string())
+        }) {
+            args.push((*arg_name).to_string());
+            args.push(value);
+        }
+    }
+    args
+}
+
+fn insert_outer_recorder_metadata_args(args: &mut Vec<String>, env_vars: &[(String, String)]) {
+    let metadata_args = recorder_metadata_args_from_env(env_vars);
+    if metadata_args.is_empty() {
+        return;
+    }
+
+    if let Some(separator) = args.iter().position(|arg| arg == "--") {
+        args.splice(separator..separator, metadata_args);
+    }
 }
 
 fn recording_path_from_agent_env(
@@ -381,15 +562,21 @@ impl AgentExecutor {
             }
         }
 
-        // Add either --from-snapshot or prompt based on whether we have a cached snapshot
-        if let Some(snapshot_id) = &snapshot_id {
+        // Add either --from-snapshot or prompt based on whether we have a cached snapshot.
+        // In-place launches intentionally run in the current working tree; passing
+        // --from-snapshot would force the lower-level agent wrapper to materialize
+        // an isolated workspace and, for launcher commands, would also omit the
+        // initial prompt.
+        if let Some(snapshot_id) =
+            snapshot_id.as_ref().filter(|_| working_copy_mode != WorkingCopyMode::InPlace)
+        {
             agent_args.push("--from-snapshot".to_string());
             agent_args.push(snapshot_id.clone());
-        } else if has_launcher || is_acp_type {
-            // Launcher and acp client commands take prompt as a positional argument
+        } else if has_launcher {
+            // Direct launcher commands take prompt as a positional argument.
             agent_args.push(prompt.to_string());
         } else {
-            // ah agent start takes --prompt as a named flag
+            // `ah agent start` and `ah acp client` take --prompt as a named flag.
             agent_args.push("--prompt".to_string());
             agent_args.push(prompt.to_string());
         }
@@ -663,6 +850,10 @@ impl AgentExecutor {
         // Environment variables (passed via --agent-flags as KEY=VALUE)
         if let Some(env_vars) = params.environment_variables() {
             if !env_vars.is_empty() {
+                if params.record() {
+                    insert_outer_recorder_metadata_args(&mut agent_args, env_vars);
+                }
+
                 // Add environment variables as agent flags
                 for (key, value) in env_vars {
                     // Use --agent-flags to pass environment variables
@@ -823,7 +1014,7 @@ impl AgentExecutor {
         snapshot_id: Option<String>,
         task_manager_socket_path: Option<std::path::PathBuf>,
         session_socket_path: Option<std::path::PathBuf>,
-    ) -> Result<JoinHandle<()>> {
+    ) -> Result<JoinHandle<AgentProcessOutcome>> {
         // Delegate to the new method with empty environment variables, extra args, and headless=false
         self.spawn_agent_process_with_env(
             session_id,
@@ -871,7 +1062,7 @@ impl AgentExecutor {
         env_vars: Vec<(String, String)>,
         extra_cli_args: Vec<String>,
         headless: bool,
-    ) -> Result<JoinHandle<()>> {
+    ) -> Result<JoinHandle<AgentProcessOutcome>> {
         let session_id = session_id.to_string();
         let agent_type = agent_type.to_string();
         let model = model.to_string();
@@ -917,7 +1108,7 @@ impl AgentExecutor {
                     Ok(args) => args,
                     Err(e) => {
                         error!("Failed to get agent command: {}", e);
-                        return;
+                        return AgentProcessOutcome::failure(None, e);
                     }
                 }
             };
@@ -959,20 +1150,23 @@ impl AgentExecutor {
 
             if command_args.is_empty() {
                 error!("Empty command arguments for session {}", session_id);
-                return;
+                return AgentProcessOutcome::failure(None, "empty command arguments");
             }
 
             let mut cmd = Command::new(&command_args[0]);
             cmd.args(&command_args[1..]);
-            // `kill_on_drop(true)` reaps the *direct* child if the surrounding
-            // future is cancelled.  On Windows that is not enough: the
-            // top-level `ah agent record …` we just spawned typically execs a
-            // grandchild agent (claude, codex, opencode, mock-agent, …).
-            // `kill_on_drop` calls TerminateProcess on the direct child only,
-            // so grandchildren are orphaned and nextest flags them as a LEAK.
-            // The drop guard below adds a Windows tree-kill via
-            // `taskkill /T /F` so the whole subtree is reaped.
+            cmd.stdout(Stdio::piped());
+            cmd.stderr(Stdio::piped());
+            // `kill_on_drop(true)` reaps the direct child if the surrounding
+            // future is cancelled. The top-level `ah agent record ...` process
+            // can spawn a grandchild agent or shell, so the drop guard below
+            // also reaps the launched subtree.
             cmd.kill_on_drop(true);
+
+            #[cfg(unix)]
+            {
+                cmd.process_group(0);
+            }
 
             // Set additional environment variables for the spawned process
             for (key, value) in env_vars {
@@ -982,33 +1176,36 @@ impl AgentExecutor {
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {
+                    let message = e.to_string();
                     error!(
                         "Failed to spawn agent process for session {}: {}",
-                        session_id, e
+                        session_id, message
                     );
-                    return;
+                    return AgentProcessOutcome::failure(None, message);
                 }
             };
 
             let pid = child.id();
+            let stdout_tail =
+                child.stdout.take().map(|stdout| tokio::spawn(capture_output_tail(stdout)));
+            let stderr_tail =
+                child.stderr.take().map(|stderr| tokio::spawn(capture_output_tail(stderr)));
 
-            // RAII guard that tree-kills the spawned subtree on Windows if
-            // this task is dropped (e.g. when its JoinHandle is aborted in
-            // `stop_task` / `cancel_task` / test cleanup).  Without this,
-            // grandchildren keep running after the test "completes" and
-            // nextest reports a LEAK on Windows.
-            //
-            // The guard is a no-op when no PID is known (spawn returned a
-            // Child without a PID) or when the process has already exited
-            // (in which case taskkill simply prints a benign error).  On
-            // Unix `kill_on_drop` already handles the subtree via process
-            // groups, so the guard is intentionally Windows-only.
+            // RAII guard that tree-kills the spawned subtree if this task is
+            // dropped, e.g. when `stop_task` or `cancel_task` aborts the
+            // JoinHandle. On Unix, the child is launched into its own process
+            // group so a negative PID targets the whole group.
             struct TreeKillGuard {
                 pid: Option<u32>,
+                armed: bool,
             }
 
             impl Drop for TreeKillGuard {
                 fn drop(&mut self) {
+                    if !self.armed {
+                        return;
+                    }
+
                     #[cfg(windows)]
                     if let Some(pid) = self.pid {
                         let _ = std::process::Command::new("taskkill")
@@ -1018,33 +1215,61 @@ impl AgentExecutor {
                             .stderr(std::process::Stdio::null())
                             .status();
                     }
-                    #[cfg(not(windows))]
-                    let _ = self.pid;
+
+                    #[cfg(unix)]
+                    if let Some(pid) = self.pid.and_then(|pid| i32::try_from(pid).ok()) {
+                        // SAFETY: killing a process group by id does not touch
+                        // memory and is the standard Unix process-control API.
+                        unsafe {
+                            libc::kill(-pid, libc::SIGKILL);
+                        }
+                    }
                 }
             }
 
-            let _guard = TreeKillGuard { pid };
+            impl TreeKillGuard {
+                fn disarm(&mut self) {
+                    self.armed = false;
+                }
+            }
 
-            match child.wait().await {
+            let mut guard = TreeKillGuard { pid, armed: true };
+
+            let wait_result = child.wait().await;
+            guard.disarm();
+            let stdout_tail = collect_output_tail(stdout_tail, "stdout").await;
+            let stderr_tail = collect_output_tail(stderr_tail, "stderr").await;
+
+            match wait_result {
                 Ok(status) => {
                     if status.success() {
                         info!(
                             "Agent process completed successfully for session {}",
                             session_id
                         );
+                        AgentProcessOutcome::success(status.code())
+                            .with_output_tails(stdout_tail, stderr_tail)
                     } else {
                         error!(
                             "Agent process failed with exit code {:?} for session {}",
                             status.code(),
                             session_id
                         );
+                        AgentProcessOutcome::failure(
+                            status.code(),
+                            format!("agent process exited unsuccessfully: {status}"),
+                        )
+                        .with_output_tails(stdout_tail, stderr_tail)
                     }
                 }
                 Err(e) => {
+                    let message = e.to_string();
                     error!(
                         "Failed to wait for agent process for session {}: {}",
-                        session_id, e
+                        session_id, message
                     );
+                    AgentProcessOutcome::failure(None, message)
+                        .with_output_tails(stdout_tail, stderr_tail)
                 }
             }
         });
@@ -1057,9 +1282,8 @@ impl AgentExecutor {
 mod tests {
     use super::*;
     use ah_rest_api_contract::{SandboxConfig, SandboxLimits, SandboxMode};
-    use std::sync::Mutex;
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     struct RestoreEnv {
         key: &'static str,
@@ -1091,7 +1315,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use tempfile::TempDir;
 
-        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let _env_guard = ENV_LOCK.blocking_lock();
         let temp = TempDir::new().expect("tempdir");
         let bin_dir = temp.path().join("bin");
         fs::create_dir_all(&bin_dir).expect("create bin dir");
@@ -1155,6 +1379,218 @@ mod tests {
         ah_path
     }
 
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn spawned_agent_failure_captures_stdout_and_stderr_tails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env_guard = ENV_LOCK.lock().await;
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let ah_path = temp.path().join("ah");
+        std::fs::write(
+            &ah_path,
+            b"#!/bin/sh\n\
+              printf 'visible stdout diagnostic\\n'\n\
+              printf 'codex account model error\\n' >&2\n\
+              exit 7\n",
+        )
+        .expect("write fake ah");
+        let mut perms = std::fs::metadata(&ah_path).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&ah_path, perms).expect("chmod fake ah");
+        let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
+
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+        let handle = executor
+            .spawn_agent_process_with_env(
+                "sess-output-tail",
+                "codex",
+                "gpt-5.5",
+                "prompt",
+                WorkingCopyMode::InPlace,
+                Some(temp.path()),
+                None,
+                None,
+                None,
+                Vec::new(),
+                Vec::new(),
+                true,
+            )
+            .await
+            .expect("spawn fake agent process");
+
+        let outcome = handle.await.expect("agent process task should finish");
+
+        assert!(!outcome.success);
+        assert_eq!(outcome.exit_code, Some(7));
+        assert!(
+            outcome
+                .stdout_tail
+                .as_deref()
+                .is_some_and(|tail| tail.contains("visible stdout diagnostic")),
+            "stdout tail should contain fake agent diagnostic: {outcome:?}"
+        );
+        assert!(
+            outcome
+                .stderr_tail
+                .as_deref()
+                .is_some_and(|tail| tail.contains("codex account model error")),
+            "stderr tail should contain fake agent diagnostic: {outcome:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_place_snapshot_launch_passes_prompt_instead_of_from_snapshot() {
+        let _env_guard = ENV_LOCK.blocking_lock();
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let ah_path = create_fake_ah(&temp);
+        let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
+
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+
+        let args = executor
+            .get_agent_command(
+                "sess",
+                "codex",
+                "gpt-5.5",
+                "dogfood prompt",
+                WorkingCopyMode::InPlace,
+                Some("disable"),
+                None,
+                Some("dirty:/repo".to_string()),
+                true,
+                false,
+                None,
+                None,
+                false,
+            )
+            .expect("command args");
+
+        let expected_ah = ah_path.to_string_lossy().to_string();
+        assert_eq!(args.first().map(String::as_str), Some(expected_ah.as_str()));
+        assert!(
+            !args.iter().any(|arg| arg == "--from-snapshot"),
+            "in-place launch must not pass --from-snapshot; args={args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "dogfood prompt"),
+            "launcher command must receive the prompt as positional input; args={args:?}"
+        );
+        assert!(
+            args.windows(2).any(|window| window == ["--working-copy", "in-place"]),
+            "in-place launch must pass --working-copy in-place; args={args:?}"
+        );
+    }
+
+    #[test]
+    fn acp_launch_passes_prompt_as_flag_before_bridge_command() {
+        use crate::task_manager::TaskLaunchParams;
+        use ah_domain_types::{
+            AcpLaunchCommand, AgentChoice, AgentOutputConfig, AgentSoftware, AgentSoftwareBuild,
+            AgentUiStyle, OutputFormat,
+        };
+
+        let _env_guard = ENV_LOCK.blocking_lock();
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let ah_path = create_fake_ah(&temp);
+        let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
+
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+
+        let params = TaskLaunchParams::builder()
+            .repository("https://github.com/test/repo".to_string())
+            .branch("main".to_string())
+            .working_copy_mode(WorkingCopyMode::InPlace)
+            .description("implement the task".to_string())
+            .agents(vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "test-model".to_string(),
+                count: 1,
+                settings: std::collections::HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: Some(AcpLaunchCommand {
+                    binary: "mock-agent".into(),
+                    args: vec!["--scenario".to_string(), "scenario.yaml".to_string()],
+                }),
+            }])
+            .agent_type(AgentSoftware::Codex)
+            .task_id("test-task-id".to_string())
+            .record(true)
+            .output_config(AgentOutputConfig {
+                output_format: OutputFormat::Text,
+                agent_ui_style: AgentUiStyle::Ah,
+                non_interactive: false,
+            })
+            .build()
+            .expect("params build");
+
+        let model = params.models()[0].clone();
+        let session_socket = temp.path().join("session.sock");
+        let args = executor
+            .get_agent_command_with_options(
+                &params,
+                &model,
+                AgentCommandContext {
+                    session_id: "sess",
+                    cwd: Some(temp.path()),
+                    snapshot_id: None,
+                    task_manager_socket_path: Some("/tmp/task-manager.sock"),
+                    session_socket_path: Some(&session_socket),
+                },
+            )
+            .expect("command args");
+
+        let separator = args.iter().position(|arg| arg == "--").expect("record command separator");
+        let inner = &args[separator + 1..];
+
+        assert!(
+            inner.len() >= 4
+                && Path::new(&inner[0]).file_stem().and_then(|s| s.to_str()) == Some("ah")
+                && inner[1] == "acp"
+                && inner[2] == "client"
+                && inner[3] == "--no-sandbox",
+            "expected recorded ACP bridge command, got args={args:?}"
+        );
+
+        let prompt_flag = inner
+            .iter()
+            .position(|arg| arg == "--prompt")
+            .expect("ACP command should pass prompt as a named flag");
+        assert_eq!(
+            inner.get(prompt_flag + 1).map(String::as_str),
+            Some("implement the task")
+        );
+
+        let bridge_flag = inner
+            .iter()
+            .position(|arg| arg == "--acp-agent-cmd")
+            .expect("ACP command should include bridge launch command");
+        assert!(
+            prompt_flag < bridge_flag,
+            "prompt flag should precede --acp-agent-cmd so the task text cannot be parsed as the bridge command; inner={inner:?}"
+        );
+        assert_eq!(
+            inner.get(bridge_flag + 1).map(String::as_str),
+            Some("mock-agent --scenario scenario.yaml")
+        );
+    }
+
     fn assert_arg_count(args: &[String], arg: &str, expected: usize) {
         assert_eq!(
             args.iter().filter(|value| value.as_str() == arg).count(),
@@ -1206,7 +1642,7 @@ mod tests {
 
     #[test]
     fn recording_command_includes_session_socket_once_for_native_agents() {
-        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
         let ah_path = create_fake_ah(&temp);
         let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
@@ -1248,7 +1684,7 @@ mod tests {
 
     #[test]
     fn recording_command_disables_inner_recorder_for_direct_launchers() {
-        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
         let ah_path = create_fake_ah(&temp);
         let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
@@ -1312,7 +1748,7 @@ mod tests {
         use crate::task_manager::TaskLaunchParams;
         use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 
-        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
         let ah_path = create_fake_ah(&temp);
         let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
@@ -1380,7 +1816,7 @@ mod tests {
 
     #[test]
     fn grok_launcher_command_uses_direct_launcher_shape() {
-        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
         let ah_path = create_fake_ah(&temp);
         let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
@@ -1430,7 +1866,7 @@ mod tests {
 
     #[test]
     fn empty_model_omits_model_flag() {
-        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
         let ah_path = create_fake_ah(&temp);
         let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
@@ -1467,7 +1903,7 @@ mod tests {
 
     #[test]
     fn recording_command_disables_inner_recorder_for_grok_launcher() {
-        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
         let ah_path = create_fake_ah(&temp);
         let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
@@ -1518,8 +1954,106 @@ mod tests {
     }
 
     #[test]
+    fn recorded_command_passes_recorder_metadata_before_separator_from_launch_env() {
+        let _env_guard = ENV_LOCK.blocking_lock();
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let ah_path = create_fake_ah(&temp);
+        let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
+
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+        let model = ah_domain_types::AgentChoice {
+            agent: ah_domain_types::AgentSoftwareBuild {
+                software: ah_domain_types::AgentSoftware::Codex,
+                version: "latest".to_string(),
+            },
+            model: "gpt-5".to_string(),
+            count: 1,
+            settings: Default::default(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+        };
+        let remote_starting_point =
+            r#"{"mode":"agentfs","starting_point":{"kind":"mode","mode":"clean"}}"#;
+        let params = crate::task_manager::TaskLaunchParams::builder()
+            .starting_point(crate::task_manager::StartingPoint::RepositoryBranch {
+                repository: temp.path().to_string_lossy().to_string(),
+                branch: "main".to_string(),
+            })
+            .working_copy_mode(WorkingCopyMode::InPlace)
+            .description("Record remote session metadata".to_string())
+            .agents(vec![model.clone()])
+            .task_id("task-remote-metadata".to_string())
+            .record(true)
+            .record_output(false)
+            .headless(true)
+            .environment_variables(vec![
+                (
+                    "AH_RECORD_REMOTE_STARTING_POINT".to_string(),
+                    remote_starting_point.to_string(),
+                ),
+                (
+                    "AH_RECORD_TASK_PROMPT".to_string(),
+                    "  Remote task label  ".to_string(),
+                ),
+                (
+                    "AH_RECORD_WORKSPACE_PROVIDER".to_string(),
+                    "  remote-ssh  ".to_string(),
+                ),
+                ("AGENT_ONLY_ENV".to_string(), "agent-value".to_string()),
+            ])
+            .build()
+            .expect("task launch params");
+
+        let args = executor
+            .get_agent_command_with_options(
+                &params,
+                &model,
+                AgentCommandContext {
+                    session_id: "sess-remote-metadata",
+                    cwd: Some(temp.path()),
+                    snapshot_id: None,
+                    task_manager_socket_path: Some("/tmp/task-manager.sock"),
+                    session_socket_path: None,
+                },
+            )
+            .expect("command args");
+
+        let separator = args.iter().position(|arg| arg == "--").expect("record command separator");
+        let outer = &args[..separator];
+        let inner = &args[separator + 1..];
+
+        assert!(
+            outer
+                .windows(2)
+                .any(|w| w[0] == "--remote-starting-point" && w[1] == remote_starting_point),
+            "remote starting-point metadata must be passed to the outer recorder before --; args={args:?}"
+        );
+        assert!(
+            outer.windows(2).any(|w| w == ["--task-prompt", "Remote task label"]),
+            "task prompt metadata should be trimmed and passed to the outer recorder; args={args:?}"
+        );
+        assert!(
+            outer.windows(2).any(|w| w == ["--workspace-provider", "remote-ssh"]),
+            "workspace provider metadata should be trimmed and passed to the outer recorder; args={args:?}"
+        );
+        assert!(
+            inner.windows(2).any(|w| w[0] == "--agent-flags"
+                && w[1] == format!("AH_RECORD_REMOTE_STARTING_POINT={remote_starting_point}")),
+            "existing inner agent env forwarding should remain intact; args={args:?}"
+        );
+        assert!(
+            inner.windows(2).any(|w| w == ["--agent-flags", "AGENT_ONLY_ENV=agent-value"]),
+            "non-recorder env vars must still be forwarded as inner agent flags; args={args:?}"
+        );
+    }
+
+    #[test]
     fn recording_command_includes_session_socket_once_for_acp_agents() {
-        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
         let ah_path = create_fake_ah(&temp);
         let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
@@ -1552,6 +2086,101 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "--passthrough"));
         assert_arg_count(&args, "--session-socket", 1);
         assert_arg_count(&args, "--task-manager-socket", 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn aborting_spawned_agent_handle_kills_grandchildren() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env_guard = ENV_LOCK.lock().await;
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let ah_path = temp.path().join("ah");
+        let child_pid_file = temp.path().join("grandchild.pid");
+        std::fs::write(
+            &ah_path,
+            b"#!/bin/sh\n\
+              (while :; do sleep 1; done) &\n\
+              echo $! > \"$AH_TEST_CHILD_PID_FILE\"\n\
+              while :; do sleep 1; done\n",
+        )
+        .expect("write fake ah");
+        let mut perms = std::fs::metadata(&ah_path).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&ah_path, perms).expect("chmod fake ah");
+        let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
+
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+        let handle = executor
+            .spawn_agent_process_with_env(
+                "sess-grandchild-kill",
+                "codex",
+                "gpt-5.5",
+                "prompt",
+                WorkingCopyMode::InPlace,
+                Some(temp.path()),
+                None,
+                None,
+                None,
+                vec![(
+                    "AH_TEST_CHILD_PID_FILE".to_string(),
+                    child_pid_file.to_string_lossy().to_string(),
+                )],
+                Vec::new(),
+                true,
+            )
+            .await
+            .expect("spawn fake agent process");
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !child_pid_file.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "fake agent did not report its grandchild pid"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let child_pid: i32 = std::fs::read_to_string(&child_pid_file)
+            .expect("read grandchild pid")
+            .trim()
+            .parse()
+            .expect("parse grandchild pid");
+
+        handle.abort();
+        let _ = handle.await;
+
+        let killed = wait_until_process_exits(child_pid, std::time::Duration::from_secs(2)).await;
+        if !killed {
+            // SAFETY: this is test cleanup for a known child PID written by the
+            // fake launcher.
+            unsafe {
+                libc::kill(child_pid, libc::SIGKILL);
+            }
+        }
+        assert!(
+            killed,
+            "aborting the agent executor handle must kill the launched process group"
+        );
+    }
+
+    #[cfg(unix)]
+    async fn wait_until_process_exits(pid: i32, timeout: std::time::Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            // SAFETY: signal 0 only probes process existence.
+            let alive = unsafe { libc::kill(pid, 0) == 0 };
+            if !alive {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 
     /// Test that `resolve_exe_path` returns the canonical path for a valid file.

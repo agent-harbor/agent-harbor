@@ -2129,7 +2129,7 @@ stackable_hooks::hook! {
                     // FileDispositionInformation delete can release the
                     // physical backstore file before the daemon removes
                     // the overlay name.
-                    deferred_unlink_via_daemon("CloseHandle", &r.original_path);
+                    deferred_unlink_via_daemon("CloseHandle", &r.original_path, r.kind);
                 }
             }
         }
@@ -2236,19 +2236,54 @@ pub(super) fn resolve_unknown_handle_via_daemon(handle: HANDLE) -> bool {
     }
 }
 
-/// Shared deferred-unlink dispatcher used by both `CloseHandle`
+/// Shared deferred-delete dispatcher used by both `CloseHandle`
 /// (here) and `NtClose` (in `nt_hooks.rs`).  Routes the daemon-side
-/// `Request::Unlink(original_path)` and emits a structured log
-/// line.  We deliberately don't propagate a daemon error to the
-/// caller — the caller asked us to close a HANDLE; refusing to
-/// close it would leak the kernel-side HANDLE and break the
-/// caller's contract.  The daemon error is visible via
-/// AGENTFS_INTERPOSE_LOG.
-pub(super) fn deferred_unlink_via_daemon(api: &'static str, original_path: &std::ffi::OsStr) {
+/// POSIX `remove()` request — which the daemon implements as
+/// "`unlink` first, and on `IsADirectory` fall back to `rmdir`"
+/// (see `Request::Remove` in `crates/agentfs-daemon/src/daemon.rs`).
+/// Emits a structured log line.  We deliberately don't propagate a
+/// daemon error to the caller — the caller asked us to close a
+/// HANDLE; refusing to close it would leak the kernel-side HANDLE
+/// and break the caller's contract.  The daemon error is visible
+/// via `AGENTFS_INTERPOSE_LOG`.
+///
+/// **Fix, 2026-07-09** — this used to hard-code `Request::unlink`,
+/// which the daemon's file-only `unlink` handler rejects with
+/// `IsADirectory` (→ Win32 error 5, `ERROR_ACCESS_DENIED`) for
+/// directory HANDLEs.  Every directory that Cygwin/MSYS `rm -rf`
+/// or Windows Explorer's shell delete opened, marked
+/// delete-on-close via `FileDispositionInformation`, and then
+/// closed silently stayed in the overlay.  `rm -rf` reported
+/// "Directory not empty" on the enclosing dir once its readdir
+/// still saw those undeletable subtrees — the exact
+/// bench-nim `ah_remove_nested_git_dir dist/checksums` failure.
+/// The shim's `HandleMap` records every workspace HANDLE as
+/// `HandleKind::File` today (`CreateFileW`/`NtCreateFile` at
+/// lines 553/658 don't discriminate dir vs file at open time,
+/// even for opens with `FILE_FLAG_BACKUP_SEMANTICS` / the
+/// `FILE_DIRECTORY_FILE` disposition), so we can't dispatch on
+/// `kind` at close-site.  Route through the daemon's own POSIX
+/// `remove()` request instead — it handles the dir fallback
+/// authoritatively.  The `kind` parameter is preserved on the
+/// public signature for future telemetry / dispatch splits
+/// without touching call sites again.
+pub(super) fn deferred_unlink_via_daemon(
+    api: &'static str,
+    original_path: &std::ffi::OsStr,
+    _kind: super::handle_map::HandleKind,
+) {
     let path = original_path.to_string_lossy().into_owned();
-    let request = Request::unlink(path.clone());
+    let request = Request::remove(path.clone());
     match send_daemon_request(request) {
-        Some(Ok(Response::Unlink(_))) => {
+        // The daemon answers `Request::Remove` with either
+        // `Response::Remove` (fresh POSIX-style responder path) or
+        // `Response::Unlink` (legacy fallback for daemons compiled
+        // before the remove-splitting refactor).  Accept both to
+        // keep the shim compatible across daemon versions the same
+        // sandbox session might see (e.g. after a hot upgrade).
+        Some(Ok(Response::Remove(_)))
+        | Some(Ok(Response::Unlink(_)))
+        | Some(Ok(Response::Rmdir(_))) => {
             log_hook_str(
                 api,
                 None,

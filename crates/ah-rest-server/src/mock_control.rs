@@ -15,12 +15,15 @@
 //! replacing the previous O(T×S) linear search.
 
 use ah_domain_types::DraftTask;
+use ah_local_db::DEFAULT_TENANT_ID;
 use ah_rest_api_contract::*;
 use axum::{
     Router,
-    extract::{Query, State},
-    http::StatusCode,
-    response::Json,
+    body::{Body, to_bytes},
+    extract::{Query, Request, State},
+    http::{HeaderMap, Method, StatusCode, Uri, header},
+    middleware::Next,
+    response::{IntoResponse, Json, Response as AxumResponse},
     routing::{delete, get, post},
 };
 use dashmap::DashMap;
@@ -322,6 +325,7 @@ pub struct CapturedRequest {
 pub struct ExpectRequestBody {
     pub tenant_id: String,
     pub project_id: Option<String>,
+    pub method: Option<String>,
     pub url_pattern: String,
     pub response: MockResponseConfig,
 }
@@ -384,6 +388,198 @@ pub struct RequestsResponse {
     pub requests: Vec<CapturedRequest>,
 }
 
+struct MatchedMockResponse {
+    status: u16,
+    body: serde_json::Value,
+    headers: HashMap<String, String>,
+}
+
+const MOCK_EXPECTATION_BODY_LIMIT_BYTES: usize = 1024 * 1024;
+
+/// Middleware that lets the mock-control `expectRequest` API override regular
+/// API routes.
+///
+/// This is mounted only by the mock server. It keeps the mock-control API useful
+/// for browser/CLI-driven tests where Playwright `page.route` interception is
+/// not available, while falling through to the real mock handlers whenever no
+/// expectation matches.
+pub async fn mock_expectation_middleware(
+    State(state): State<MockControlState>,
+    req: Request,
+    next: Next,
+) -> AxumResponse {
+    if !req.uri().path().starts_with("/api/v1/") {
+        return next.run(req).await;
+    }
+
+    let (parts, body) = req.into_parts();
+    let body_bytes = match to_bytes(body, MOCK_EXPECTATION_BODY_LIMIT_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("failed to read mock-observed request body: {err}"),
+            )
+                .into_response();
+        }
+    };
+    let method = parts.method.clone();
+    let uri = parts.uri.clone();
+    let headers = headers_to_hash_map(&parts.headers);
+    let body_text = if body_bytes.is_empty() {
+        None
+    } else {
+        Some(String::from_utf8_lossy(&body_bytes).to_string())
+    };
+    let observed = CapturedRequest {
+        method: method.to_string(),
+        url: uri_path_and_query(&uri),
+        headers,
+        body: body_text,
+        timestamp: chrono::Utc::now(),
+    };
+    let tenant_candidates = tenant_key_candidates_from_uri(&uri);
+
+    if let Some(response) = match_mock_expectation(&state, &tenant_candidates, &method, &observed) {
+        return mock_response_into_axum(response);
+    }
+
+    let request = Request::from_parts(parts, Body::from(body_bytes));
+    next.run(request).await
+}
+
+fn match_mock_expectation(
+    state: &MockControlState,
+    tenant_candidates: &[TenantKey],
+    method: &Method,
+    observed: &CapturedRequest,
+) -> Option<MatchedMockResponse> {
+    for key in tenant_candidates {
+        let Some(mut tenant) = state.get_tenant_mut(key) else {
+            continue;
+        };
+        if let Some(index) = tenant
+            .expectations
+            .iter()
+            .position(|expectation| expectation_matches(expectation, method, &observed.url))
+        {
+            let (status, body, headers) = {
+                let expectation = &mut tenant.expectations[index];
+                expectation.times_matched += 1;
+                (
+                    expectation.response.status,
+                    expectation.response.body.clone(),
+                    expectation.response.headers.clone(),
+                )
+            };
+            tenant.capture_request(observed.clone());
+            return Some(MatchedMockResponse {
+                status,
+                body,
+                headers,
+            });
+        }
+    }
+
+    for key in tenant_candidates {
+        if let Some(mut tenant) = state.get_tenant_mut(key) {
+            tenant.capture_request(observed.clone());
+            return None;
+        }
+    }
+
+    if let Some(key) = tenant_candidates.first() {
+        let mut tenant = state.get_or_create_tenant(key.clone());
+        tenant.capture_request(observed.clone());
+    }
+    None
+}
+
+fn expectation_matches(expectation: &Expectation, method: &Method, url: &str) -> bool {
+    let method_matches = expectation
+        .matcher
+        .method
+        .as_deref()
+        .map(|expected| expected.eq_ignore_ascii_case(method.as_str()))
+        .unwrap_or(true);
+    method_matches && url.contains(&expectation.matcher.url_pattern)
+}
+
+fn mock_response_into_axum(response: MatchedMockResponse) -> AxumResponse {
+    let status = StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut builder = AxumResponse::builder().status(status);
+    let mut has_content_type = false;
+    let mut content_type = None;
+    for (name, value) in response.headers {
+        if name.eq_ignore_ascii_case(header::CONTENT_TYPE.as_str()) {
+            has_content_type = true;
+            content_type = Some(value.clone());
+        }
+        builder = builder.header(name, value);
+    }
+    if !has_content_type {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+    }
+    let body = if has_content_type
+        && !content_type
+            .as_deref()
+            .is_some_and(|value| value.to_ascii_lowercase().contains("json"))
+    {
+        response
+            .body
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| response.body.to_string())
+    } else {
+        response.body.to_string()
+    };
+    builder.body(Body::from(body)).unwrap_or_else(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to build mock response: {err}"),
+        )
+            .into_response()
+    })
+}
+
+fn headers_to_hash_map(headers: &HeaderMap) -> HashMap<String, String> {
+    headers
+        .iter()
+        .filter_map(|(name, value)| {
+            value.to_str().ok().map(|value| (name.as_str().to_string(), value.to_string()))
+        })
+        .collect()
+}
+
+fn uri_path_and_query(uri: &Uri) -> String {
+    uri.path_and_query()
+        .map(|path_and_query| path_and_query.as_str().to_string())
+        .unwrap_or_else(|| uri.path().to_string())
+}
+
+fn tenant_key_candidates_from_uri(uri: &Uri) -> Vec<TenantKey> {
+    let mut tenant_id = None;
+    let mut project_id = None;
+    if let Some(query) = uri.query() {
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            match key.as_ref() {
+                "tenant_id" if !value.is_empty() => tenant_id = Some(value.into_owned()),
+                "project_id" if !value.is_empty() => project_id = Some(value.into_owned()),
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(tenant_id) = tenant_id {
+        return vec![TenantKey::new(tenant_id, project_id)];
+    }
+
+    vec![
+        TenantKey::new(DEFAULT_TENANT_ID.to_string(), None),
+        TenantKey::new("default".to_string(), None),
+    ]
+}
+
 // API Handlers
 
 /// Handler for creating mock expectations.
@@ -401,7 +597,7 @@ async fn expect_request(
     tenant.expectations.push(Expectation {
         id: expectation_id.clone(),
         matcher: RequestMatcher {
-            method: None,
+            method: body.method,
             url_pattern: body.url_pattern,
         },
         response: MockResponse {
@@ -521,8 +717,28 @@ pub fn mock_control_router() -> Router<MockControlState> {
 mod tests {
     use super::*;
     use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+    use axum::body::{Body, to_bytes};
+    use axum::routing::get;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{fs, path::PathBuf};
     use tokio::sync::broadcast;
+    use tower::ServiceExt;
+
+    fn test_log_path(test_name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-logs")
+            .join("mock-control");
+        fs::create_dir_all(&dir).expect("create mock-control test log dir");
+        let path = dir.join(format!(
+            "{}-{}-{}.log",
+            test_name,
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        fs::write(&path, format!("test={test_name}\n")).expect("write mock-control test log");
+        path
+    }
 
     /// Helper to create a test Session with minimal required fields.
     fn make_test_session(
@@ -576,6 +792,8 @@ mod tests {
             forked_from: None,
             agentfs_branch_id: None,
             base_snapshot: None,
+            starting_point_selection: None,
+            starting_point_fallback_reason: None,
             head_snapshot: None,
             links: ah_rest_api_contract::SessionLinks {
                 self_link: format!("/api/v1/sessions/{}", session_id),
@@ -735,5 +953,152 @@ mod tests {
         for session_id in &session_ids {
             assert!(state.get_session_by_id(session_id).is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn expectation_overlay_serves_registered_api_response_and_captures_request() {
+        let log_path = test_log_path(
+            "expectation_overlay_serves_registered_api_response_and_captures_request",
+        );
+        let state = MockControlState::new();
+        let tenant_key = TenantKey::new(DEFAULT_TENANT_ID.to_string(), None);
+        {
+            let mut tenant = state.get_or_create_tenant(tenant_key.clone());
+            tenant.expectations.push(Expectation {
+                id: "expect-starting-point-gc".to_string(),
+                matcher: RequestMatcher {
+                    method: Some("GET".to_string()),
+                    url_pattern: "/api/v1/starting-points/gc/status".to_string(),
+                },
+                response: MockResponse {
+                    status: 200,
+                    body: serde_json::json!({
+                        "activeImageArtifactCount": 2,
+                        "status": "from-expectation"
+                    }),
+                    headers: HashMap::new(),
+                },
+                times_matched: 0,
+            });
+            let mut event_headers = HashMap::new();
+            event_headers.insert("Content-Type".to_string(), "text/event-stream".to_string());
+            tenant.expectations.push(Expectation {
+                id: "expect-session-events".to_string(),
+                matcher: RequestMatcher {
+                    method: Some("GET".to_string()),
+                    url_pattern: "/api/v1/sessions/session-1/events".to_string(),
+                },
+                response: MockResponse {
+                    status: 200,
+                    body: serde_json::Value::String(String::new()),
+                    headers: event_headers,
+                },
+                times_matched: 0,
+            });
+        }
+
+        let app = Router::new()
+            .route(
+                "/api/v1/starting-points/gc/status",
+                get(|| async { Json(serde_json::json!({ "status": "fallback" })) }),
+            )
+            .route(
+                "/api/v1/sessions/session-1/events",
+                get(|| async { "fallback" }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                mock_expectation_middleware,
+            ));
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/starting-points/gc/status")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "log={}",
+            log_path.display()
+        );
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.expect("body");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(
+            json["status"],
+            "from-expectation",
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            json["activeImageArtifactCount"],
+            2,
+            "log={}",
+            log_path.display()
+        );
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/sessions/session-1/events")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/event-stream"),
+            "log={}",
+            log_path.display()
+        );
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.expect("body");
+        assert!(body.is_empty(), "log={}", log_path.display());
+
+        let tenant = state.get_tenant(&tenant_key).expect("tenant");
+        assert_eq!(
+            tenant.expectations[0].times_matched,
+            1,
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            tenant.expectations[1].times_matched,
+            1,
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            tenant.captured_requests.len(),
+            2,
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            tenant.captured_requests[0].url,
+            "/api/v1/starting-points/gc/status",
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            tenant.captured_requests[1].url,
+            "/api/v1/sessions/session-1/events",
+            "log={}",
+            log_path.display()
+        );
     }
 }

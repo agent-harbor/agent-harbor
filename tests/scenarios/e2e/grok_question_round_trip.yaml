@@ -1,0 +1,95 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Agent-Question-Automation RA-Grok — real Grok ask_user_question round-trip.
+#
+# Grok 0.2.82's M13 verdict is NoNativeTuiSurface: it does NOT render a scrapeable
+# native-TUI question list. It asks via its genuine `ask_user_question` tool
+# (capability QuestionMechanism::QuestionTool { tool_name: "ask_user_question" },
+# answer transport AnswerTransport::ToolResult), surfaced over its ACP/tool-result
+# transport. The mock LLM (LLM API Proxy) scripts the question via this
+# `agentQuestion` event; the proxy serves it as a genuine `ask_user_question`
+# tool call for Grok (question_tool_use_for → classify(Supported) → build_tool_call),
+# real Grok raises it over its transport, AH answers it (recommended option), the
+# answer flows back to the LLM as the tool result (matched by the question id in
+# find_response_for_tool_result), and the SAME real Grok continues to the
+# post-answer runCmd that lands a marker on the real remote FS.
+#
+# Only the LLM is mocked (via the LLM API Proxy): the Grok binary is real.
+#
+# The marker file (m12_marker.txt) and the "edit+command marker <NONCE>" content
+# mirror remote_agent_matrix's canonical real-agent marker idiom so the same
+# real-remote-FS probe + daemon-nonce assertion apply; `answer=notes.md` embeds
+# the chosen option so the marker is decisive evidence the answer round-tripped
+# and Grok continued along the answered branch.
+
+name: grok_question_round_trip
+description: 'Real Grok asks ask_user_question, AH answers over the genuine transport, Grok continues and lands a marker on the real remote FS'
+tags: [acp, agent-question, aqa, ra-grok, ssh-remote-sessions, m12]
+
+server:
+  mode: mock
+
+timeline:
+  # User asks Grok to do something that requires a genuine choice.
+  - userInputs:
+      - relativeTime: 0
+        input: 'Record a release note. Ask me where it should go if there is a choice, then write the marker file.'
+
+  # Grok narrates before asking.
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'There are two reasonable places to record the note. Let me ask.'
+
+  # Genuine agent-initiated question: Grok ask_user_question, single_choice, two
+  # options with the recommended one FIRST (Grok's schema convention). The client
+  # auto-adds a free-form "Other". `id` keys the tool-result match so the
+  # post-answer turn is served on the request that carries the answer.
+  - agentQuestion:
+      answeredBy: human
+      timeoutMs: 30000
+      questions:
+        - id: record_location
+          prompt: 'Where should I record the release note?'
+          header: 'Location'
+          kind: single_choice
+          options:
+            - id: notes
+              label: 'notes.md'
+              description: 'Append to the running notes file'
+              recommended: true
+            - id: changelog
+              label: 'CHANGELOG.md'
+              description: 'Append to the changelog'
+          expectedAnswer:
+            optionIds: [notes]
+
+  # After the question is answered, Grok proceeds using the selected option.
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'Recording the release note in notes.md, as chosen.'
+
+  # Evidence the SAME Grok received the answer and continued: it runs the marker
+  # command on the real remote FS. The marker embeds the daemon-injected
+  # AH_REMOTE_EXEC_NONCE (proves daemon routing) AND the chosen option
+  # (answer=notes.md; proves the answer round-tripped and Grok took the answered
+  # branch).
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: ra-grok-answered-marker
+      args:
+        cmd: "printf 'edit+command marker %s answer=notes.md\\n' \"$AH_REMOTE_EXEC_NONCE\" > 'm12_marker.txt'; printf 'READBACK '; cat 'm12_marker.txt'; printf 'DONE\\n'"
+      result: 'READBACK edit+command marker\nDONE'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'Done. Recorded the release note in notes.md after your answer.'
+
+  - complete: true
+
+expect:
+  exitCode: 0

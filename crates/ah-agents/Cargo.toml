@@ -45,6 +45,8 @@ rust-proxy-tests = []
 [dependencies]
 ah-domain-types = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
+ah-rest-api-contract = { workspace = true }
+ah-scenario-format = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"
 chrono = "0.4"
@@ -67,6 +69,7 @@ toml = { workspace = true }
 tracing = { workspace = true }
 ureq = "2.9"
 uuid = { workspace = true }
+vt100 = { workspace = true }
 which = "6.0"
 
 # Additional dependencies for agent management
@@ -76,6 +79,9 @@ optional = true
 
 [dependencies.ah-acp-bridge]
 path = "../ah-acp-bridge"
+
+[dependencies.ah-cmdtrace-allowlist]
+path = "../ah-cmdtrace-allowlist"
 
 [dependencies.ah-command-trace-proto]
 path = "../ah-command-trace-proto"
@@ -113,6 +119,11 @@ path = "../ah-recorder"
 
 [dependencies.ah-running-agent]
 path = "../ah-running-agent"
+
+# SBI-M4b: LD_PRELOAD-immunity ELF sniff to gate the ptrace execve-supervisor
+# for static-pie agents spawned through the PTY seam.
+[dependencies.ah-static-inject]
+path = "../ah-static-inject"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 secret-service = { version = "3.0", features = ["rt-tokio-crypto-rust"] }

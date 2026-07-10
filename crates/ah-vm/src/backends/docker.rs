@@ -38,8 +38,8 @@ use std::process::Command;
 use serde::Deserialize;
 
 use crate::{
-    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmOrchestrator,
-    VmState,
+    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmImageSize, VmInfo,
+    VmOrchestrator, VmState,
 };
 
 /// Docker / Podman / nerdctl `VmOrchestrator` backend.
@@ -428,6 +428,27 @@ impl VmOrchestrator for DockerOrchestrator {
             .map_err(|e| VmError::OperationFailed(format!("parsing created timestamp: {e}")))?;
         Ok(parsed.with_timezone(&chrono::Utc))
     }
+
+    fn image_size(&self, image: &str) -> Result<VmImageSize, VmError> {
+        let raw = self.run_ok(&["inspect", "--format", "{{.Size}} {{.VirtualSize}}", image])?;
+        let mut parts = raw.split_whitespace();
+        let size = VmImageSize {
+            actual_bytes: parse_docker_size_field(parts.next()),
+            logical_bytes: parse_docker_size_field(parts.next()),
+        };
+        if size.is_empty() {
+            return Err(VmError::NotAvailable("docker:image_size"));
+        }
+        Ok(size)
+    }
+}
+
+fn parse_docker_size_field(raw: Option<&str>) -> Option<u64> {
+    let raw = raw?;
+    if raw.is_empty() || raw == "<no" || raw == "<no value>" {
+        return None;
+    }
+    raw.parse::<u64>().ok()
 }
 
 #[cfg(test)]

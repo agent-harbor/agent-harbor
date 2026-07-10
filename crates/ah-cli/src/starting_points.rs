@@ -25,18 +25,27 @@
 
 use std::path::Path;
 
+use ah_config_types::starting_point::TrackedRefConfig;
 use ah_domain_types::fs_snapshots::{SnapshotProviderKind, WorkingCopyMode};
 use ah_domain_types::starting_point::{
     BuildConfig, StartingPoint, StartingPointKind, StorageStats,
 };
 use ah_fs_snapshots_traits::PreparedWorkspace;
 use ah_local_db::{
-    CreateStartingPointParams, Database, StartingPointRecord, StartingPointStore, TenantContext,
+    CreateStartingPointArtifactParams, CreateStartingPointParams, Database, StartingPointRecord,
+    StartingPointStore, TenantContext,
 };
-use ah_starting_point::StartingPointProvider;
+use ah_starting_point::{
+    StartingPointProvider,
+    branch_maintenance::{BranchMaintenanceRefresh, BranchMaintenanceStatus, RefreshTrigger},
+};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use clap::{Args, Subcommand};
+use serde::{Deserialize, Serialize};
+
+use crate::config::Config;
+use crate::rest_cli::{RestTargetArgs, print_json};
 
 /// Parse cost weights from a "time:space:predictability" string.
 ///
@@ -112,6 +121,8 @@ pub enum StartingPointsCommands {
     Capture(CaptureArgs),
     /// Show cache status and statistics
     Status(StatusArgs),
+    /// Inspect or trigger tracked-ref branch maintenance
+    BranchMaintenance(BranchMaintenanceArgs),
 }
 
 /// Arguments for `ah starting-points list`.
@@ -215,9 +226,70 @@ pub struct StatusArgs {
     pub json: bool,
 }
 
+/// Arguments for `ah starting-points branch-maintenance`.
+#[derive(Debug, Clone, Args)]
+pub struct BranchMaintenanceArgs {
+    #[command(subcommand)]
+    pub command: BranchMaintenanceCommands,
+}
+
+/// Available branch-maintenance subcommands.
+#[derive(Debug, Clone, Subcommand)]
+pub enum BranchMaintenanceCommands {
+    /// Show configured tracked refs and in-process maintenance status
+    Status(BranchMaintenanceStatusArgs),
+    /// Trigger a refresh pass for configured tracked refs
+    Refresh(BranchMaintenanceRefreshArgs),
+}
+
+/// Arguments for `ah starting-points branch-maintenance status`.
+#[derive(Debug, Clone, Args)]
+pub struct BranchMaintenanceStatusArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+
+    /// Output in JSON format
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `ah starting-points branch-maintenance refresh`.
+#[derive(Debug, Clone, Args)]
+pub struct BranchMaintenanceRefreshArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+
+    /// Treat the refresh as a webhook-triggered pass instead of manual.
+    #[arg(long)]
+    pub webhook: bool,
+
+    /// Output in JSON format
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BranchMaintenanceStatusResponse {
+    configured_tracked_refs: Vec<TrackedRefConfig>,
+    statuses: Vec<BranchMaintenanceStatus>,
+    count: usize,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct BranchMaintenanceRefreshResponse {
+    refreshes: Vec<BranchMaintenanceRefresh>,
+    count: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct BranchMaintenanceTriggerRequest {
+    trigger: Option<RefreshTrigger>,
+}
+
 impl StartingPointsArgs {
     /// Dispatch to the appropriate subcommand.
-    pub async fn run(self) -> Result<()> {
+    pub async fn run(self, config: &Config) -> Result<()> {
         match self.command {
             StartingPointsCommands::List(args) => args.run().await,
             StartingPointsCommands::Show(args) => args.run().await,
@@ -225,6 +297,7 @@ impl StartingPointsArgs {
             StartingPointsCommands::Delete(args) => args.run().await,
             StartingPointsCommands::Capture(args) => args.run().await,
             StartingPointsCommands::Status(args) => args.run().await,
+            StartingPointsCommands::BranchMaintenance(args) => args.run(config).await,
         }
     }
 }
@@ -584,7 +657,10 @@ impl StatusArgs {
     pub async fn run(&self) -> Result<()> {
         let git_provider = ah_fs_snapshots::GitProvider::default();
         let provider = ah_starting_point::HostFsStartingPointProvider::new(Box::new(git_provider));
-        self.run_with_provider(&provider).await
+        let db = Database::open_default().await.context("Failed to open database")?;
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        self.run_with_provider_and_store(&provider, &store).await
     }
 
     /// Execute the status command against the given provider.
@@ -615,6 +691,120 @@ impl StatusArgs {
 
         Ok(())
     }
+
+    /// Execute status against a provider and DB store, adding image-backed
+    /// artifact size and cloud-cost telemetry from persisted records.
+    pub async fn run_with_provider_and_store(
+        &self,
+        provider: &dyn StartingPointProvider,
+        store: &StartingPointStore<'_>,
+    ) -> Result<()> {
+        let stats = provider
+            .storage_stats()
+            .await
+            .context("Failed to retrieve storage statistics")?;
+        let records = store
+            .list_all()
+            .await
+            .context("Failed to retrieve starting-point artifact records")?;
+        let image_sizes = ImageArtifactSizeSummary::from_records(&records);
+        let warnings = generate_warnings(&stats);
+
+        if self.json {
+            let output =
+                format_status_json_with_image_sizes(&stats, &warnings, Some(&image_sizes))?;
+            println!("{output}");
+        } else {
+            let output = format_status_text_with_image_sizes(&stats, &warnings, Some(&image_sizes));
+            print!("{output}");
+        }
+
+        Ok(())
+    }
+}
+
+impl BranchMaintenanceArgs {
+    pub async fn run(self, config: &Config) -> Result<()> {
+        match self.command {
+            BranchMaintenanceCommands::Status(args) => args.run(config).await,
+            BranchMaintenanceCommands::Refresh(args) => args.run(config).await,
+        }
+    }
+}
+
+impl BranchMaintenanceStatusArgs {
+    pub async fn run(self, config: &Config) -> Result<()> {
+        let target = self.rest.client_or_observe_local_daemon(config).await?;
+        let response: BranchMaintenanceStatusResponse =
+            target.get_json("/api/v1/starting-points/branch-maintenance/status").await?;
+
+        if self.json {
+            print_json(&response)?;
+        } else {
+            println!("Branch maintenance");
+            println!("  tracked refs: {}", response.configured_tracked_refs.len());
+            println!("  in-process statuses: {}", response.count);
+            println!("  server: {}", target.base_url());
+            for tracked_ref in response.configured_tracked_refs {
+                println!(
+                    "  - {} {} ({})",
+                    tracked_ref.project, tracked_ref.ref_name, tracked_ref.repo_url
+                );
+            }
+            for status in response.statuses {
+                let result = status.last_result.as_ref();
+                let outcome = result
+                    .map(|result| format!("{:?}", result.outcome))
+                    .unwrap_or_else(|| "Never refreshed".to_string());
+                println!("    status {} => {}", status.key, outcome);
+            }
+        }
+
+        Ok(())
+    }
+}
+
+impl BranchMaintenanceRefreshArgs {
+    pub async fn run(self, config: &Config) -> Result<()> {
+        let target = self.rest.client_or_observe_local_daemon(config).await?;
+        let path = if self.webhook {
+            "/api/v1/starting-points/branch-maintenance/webhook"
+        } else {
+            "/api/v1/starting-points/branch-maintenance/refresh"
+        };
+        let request = BranchMaintenanceTriggerRequest {
+            trigger: (!self.webhook).then_some(RefreshTrigger::Manual),
+        };
+        let response: BranchMaintenanceRefreshResponse = target.post_json(path, &request).await?;
+
+        if self.json {
+            print_json(&response)?;
+        } else {
+            print_branch_maintenance_refresh_text(&response.refreshes);
+        }
+
+        Ok(())
+    }
+}
+
+fn print_branch_maintenance_refresh_text(refreshes: &[BranchMaintenanceRefresh]) {
+    println!("Branch maintenance refreshes: {}", refreshes.len());
+    for refresh in refreshes {
+        let result = refresh.status.last_result.as_ref();
+        let outcome = result
+            .map(|result| format!("{:?}", result.outcome))
+            .unwrap_or_else(|| "Unknown".to_string());
+        let message = result
+            .map(|result| result.message.as_str())
+            .unwrap_or("refresh did not report a result");
+        println!(
+            "  - {} => {} ({})",
+            refresh.key,
+            outcome,
+            refresh.resolved_source_commit.as_deref().unwrap_or("unresolved")
+        );
+        println!("    {message}");
+    }
 }
 
 async fn persist_created_starting_points(created: &[StartingPoint]) -> Result<()> {
@@ -638,6 +828,7 @@ async fn persist_created_starting_points(created: &[StartingPoint]) -> Result<()
             disk_usage_bytes: i64::try_from(sp.disk_usage_bytes).unwrap_or(i64::MAX),
             creation_duration_ms: i64::try_from(sp.creation_duration.as_millis())
                 .unwrap_or(i64::MAX),
+            artifact: artifact_params(sp)?,
         };
         store
             .insert(&params)
@@ -646,6 +837,38 @@ async fn persist_created_starting_points(created: &[StartingPoint]) -> Result<()
     }
 
     Ok(())
+}
+
+fn artifact_params(sp: &StartingPoint) -> Result<Option<CreateStartingPointArtifactParams>> {
+    let Some(artifact) = sp.artifact_or_derived() else {
+        return Ok(None);
+    };
+
+    let provider_artifact_ref_json = serde_json::to_string(&artifact.provider_native_artifact_ref)
+        .context("Failed to serialize starting-point artifact provider reference")?;
+
+    Ok(Some(CreateStartingPointArtifactParams {
+        artifact_json: serde_json::to_string(&artifact)
+            .context("Failed to serialize starting-point artifact metadata")?,
+        artifact_kind: artifact.kind.as_str().to_string(),
+        artifact_identity: artifact.id.as_str().to_string(),
+        parent_artifact_identity: artifact.parent_layer.as_ref().map(|id| id.as_str().to_string()),
+        recipe_cache_key: artifact.recipe_cache_key.clone(),
+        resolved_source_commit: artifact.resolved_source_commit.clone(),
+        source_ref: artifact.source_ref.clone(),
+        execution_environment_json: serde_json::to_string(&artifact.execution_environment)
+            .context("Failed to serialize starting-point artifact execution environment")?,
+        architecture_json: serde_json::to_string(&artifact.architecture)
+            .context("Failed to serialize starting-point artifact architecture")?,
+        provider_artifact_ref_json,
+        artifact_size_bytes: i64::try_from(artifact.size_bytes).unwrap_or(i64::MAX),
+        artifact_build_duration_ms: i64::try_from(artifact.build_duration.as_millis())
+            .unwrap_or(i64::MAX),
+        artifact_created_at: artifact.created_at.to_rfc3339(),
+        artifact_last_used_at: artifact.last_used_at.map(|used_at| used_at.to_rfc3339()),
+        artifact_use_count: i64::try_from(artifact.use_count).unwrap_or(i64::MAX),
+        retention_class: artifact.retention_class.as_str().to_string(),
+    }))
 }
 
 fn starting_point_kind_string(kind: StartingPointKind) -> &'static str {
@@ -738,6 +961,7 @@ pub fn format_json(records: &[StartingPointRecord]) -> Result<String> {
     let items: Vec<serde_json::Value> = records
         .iter()
         .map(|r| {
+            let artifact = record_artifact_json(r);
             serde_json::json!({
                 "id": r.id,
                 "kind": r.kind,
@@ -747,6 +971,7 @@ pub fn format_json(records: &[StartingPointRecord]) -> Result<String> {
                 "creation_duration_ms": r.creation_duration_ms,
                 "created_at": r.created_at,
                 "age": format_age(&r.created_at),
+                "artifact": artifact,
             })
         })
         .collect();
@@ -825,6 +1050,7 @@ pub fn format_show_json(r: &StartingPointRecord) -> serde_json::Value {
         "creation_duration_ms": r.creation_duration_ms,
         "storage": serde_json::from_str::<serde_json::Value>(&r.storage_json)
             .unwrap_or(serde_json::Value::String(r.storage_json.clone())),
+        "artifact": record_artifact_json(r),
         "status": r.status,
         "has_patch": r.working_copy_patch.is_some(),
         "updated_at": r.updated_at,
@@ -894,7 +1120,105 @@ pub fn format_create_json(sp: &StartingPoint) -> serde_json::Value {
         "created_at": sp.created_at.to_rfc3339(),
         "disk_usage_bytes": sp.disk_usage_bytes,
         "creation_duration_ms": sp.creation_duration.as_millis() as u64,
+        "artifact": sp.artifact_or_derived(),
     })
+}
+
+fn record_artifact_json(r: &StartingPointRecord) -> serde_json::Value {
+    let Some(json) = r.artifact_json.as_deref() else {
+        return serde_json::Value::Null;
+    };
+
+    let Ok(mut artifact) = serde_json::from_str::<serde_json::Value>(json) else {
+        return serde_json::Value::Null;
+    };
+
+    if let serde_json::Value::Object(fields) = &mut artifact {
+        overlay_string(fields, "id", r.artifact_identity.as_deref());
+        overlay_string(fields, "kind", r.artifact_kind.as_deref());
+        overlay_string(
+            fields,
+            "parent_layer",
+            r.parent_artifact_identity.as_deref(),
+        );
+        overlay_string(fields, "recipe_cache_key", r.recipe_cache_key.as_deref());
+        overlay_string(
+            fields,
+            "resolved_source_commit",
+            r.resolved_source_commit.as_deref(),
+        );
+        overlay_string(fields, "source_ref", r.source_ref.as_deref());
+        overlay_json(
+            fields,
+            "execution_environment",
+            r.execution_environment_json.as_deref(),
+        );
+        overlay_json(fields, "architecture", r.architecture_json.as_deref());
+        overlay_json(
+            fields,
+            "provider_native_artifact_ref",
+            r.provider_artifact_ref_json.as_deref(),
+        );
+        overlay_i64(fields, "size_bytes", r.artifact_size_bytes);
+        overlay_i64(fields, "build_duration", r.artifact_build_duration_ms);
+        overlay_string(fields, "created_at", r.artifact_created_at.as_deref());
+        overlay_string(fields, "last_used_at", r.artifact_last_used_at.as_deref());
+        overlay_i64(fields, "use_count", r.artifact_use_count);
+        overlay_string(fields, "retention_class", r.retention_class.as_deref());
+    }
+
+    artifact
+}
+
+fn overlay_string(
+    fields: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    value: Option<&str>,
+) {
+    match value {
+        Some(value) => {
+            fields.insert(
+                key.to_string(),
+                serde_json::Value::String(value.to_string()),
+            );
+        }
+        None => {
+            fields.remove(key);
+        }
+    }
+}
+
+fn overlay_json(
+    fields: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    value: Option<&str>,
+) {
+    match value.and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok()) {
+        Some(value) => {
+            fields.insert(key.to_string(), value);
+        }
+        None => {
+            fields.remove(key);
+        }
+    }
+}
+
+fn overlay_i64(
+    fields: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    value: Option<i64>,
+) {
+    match value {
+        Some(value) => {
+            fields.insert(
+                key.to_string(),
+                serde_json::Value::Number(serde_json::Number::from(value)),
+            );
+        }
+        None => {
+            fields.remove(key);
+        }
+    }
 }
 
 /// Format a `StartingPoint` (from the provider layer) as human-readable text
@@ -1002,12 +1326,24 @@ pub fn generate_warnings(stats: &StorageStats) -> Vec<String> {
 /// When the cache is empty, a short "No starting points in cache." message
 /// is returned instead of the full table.
 pub fn format_status_text(stats: &StorageStats, warnings: &[String]) -> String {
+    format_status_text_with_image_sizes(stats, warnings, None)
+}
+
+/// Render storage statistics, warnings, and optional image artifact telemetry
+/// as a human-readable text block.
+pub fn format_status_text_with_image_sizes(
+    stats: &StorageStats,
+    warnings: &[String],
+    image_sizes: Option<&ImageArtifactSizeSummary>,
+) -> String {
     let mut out = String::new();
 
     out.push_str("Starting Points Cache Status\n");
     out.push_str("=============================\n\n");
 
-    if stats.starting_point_count == 0 {
+    let image_sizes = image_sizes.filter(|summary| summary.artifact_count > 0);
+
+    if stats.starting_point_count == 0 && image_sizes.is_none() {
         out.push_str("  No starting points in cache.\n");
         return out;
     }
@@ -1023,6 +1359,29 @@ pub fn format_status_text(stats: &StorageStats, warnings: &[String]) -> String {
 
     if let Some(oldest) = &stats.oldest_age {
         out.push_str(&format!("  Oldest entry:   {}\n", format_timedelta(oldest)));
+    }
+
+    if let Some(image_sizes) = image_sizes {
+        out.push_str("\nImage Artifacts:\n");
+        out.push_str(&format!(
+            "  Artifacts:      {}\n",
+            image_sizes.artifact_count
+        ));
+        out.push_str(&format!(
+            "  Logical size:   {}\n",
+            format_bytes(image_sizes.logical_size_bytes)
+        ));
+        out.push_str(&format!(
+            "  Actual size:    {}\n",
+            format_bytes(image_sizes.actual_size_bytes)
+        ));
+        if let Some(cost) = image_sizes.cloud_storage_cost_micros {
+            let currency = image_sizes.cloud_storage_cost_currency.as_deref().unwrap_or("units");
+            out.push_str(&format!(
+                "  Cloud storage:  {} micros/month ({currency})\n",
+                cost
+            ));
+        }
     }
 
     // Per-repository breakdown.
@@ -1054,6 +1413,16 @@ pub fn format_status_text(stats: &StorageStats, warnings: &[String]) -> String {
 /// The output is a single JSON object containing numeric and human-readable
 /// fields for all metrics, plus a `warnings` array.
 pub fn format_status_json(stats: &StorageStats, warnings: &[String]) -> Result<String> {
+    format_status_json_with_image_sizes(stats, warnings, None)
+}
+
+/// Render storage statistics, warnings, and optional image artifact telemetry
+/// as a pretty-printed JSON string.
+pub fn format_status_json_with_image_sizes(
+    stats: &StorageStats,
+    warnings: &[String],
+    image_sizes: Option<&ImageArtifactSizeSummary>,
+) -> Result<String> {
     let oldest_age_str = stats.oldest_age.as_ref().map(format_timedelta);
 
     let per_repo: Vec<serde_json::Value> = stats
@@ -1069,16 +1438,76 @@ pub fn format_status_json(stats: &StorageStats, warnings: &[String]) -> Result<S
         })
         .collect();
 
+    let image_artifacts = image_sizes.map(|summary| {
+        serde_json::json!({
+            "artifact_count": summary.artifact_count,
+            "logical_size_bytes": summary.logical_size_bytes,
+            "logical_size_human": format_bytes(summary.logical_size_bytes),
+            "actual_size_bytes": summary.actual_size_bytes,
+            "actual_size_human": format_bytes(summary.actual_size_bytes),
+            "cloud_storage_cost_micros": summary.cloud_storage_cost_micros,
+            "cloud_storage_cost_currency": summary.cloud_storage_cost_currency,
+        })
+    });
+
     let output = serde_json::json!({
         "total_size_bytes": stats.total_size_bytes,
         "total_size_human": format_bytes(stats.total_size_bytes),
         "starting_point_count": stats.starting_point_count,
         "oldest_age": oldest_age_str,
         "per_repo": per_repo,
+        "image_artifacts": image_artifacts,
         "warnings": warnings,
     });
 
     serde_json::to_string_pretty(&output).context("Failed to serialize status as JSON")
+}
+
+/// Aggregate image-backed artifact size/cost telemetry for status output.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ImageArtifactSizeSummary {
+    pub artifact_count: u64,
+    pub logical_size_bytes: u64,
+    pub actual_size_bytes: u64,
+    pub cloud_storage_cost_micros: Option<u64>,
+    pub cloud_storage_cost_currency: Option<String>,
+}
+
+impl ImageArtifactSizeSummary {
+    pub fn from_records(records: &[StartingPointRecord]) -> Self {
+        let mut summary = Self::default();
+        for record in records {
+            let Some(artifact) = starting_point_record_artifact(record) else {
+                continue;
+            };
+            if artifact.kind
+                == ah_domain_types::starting_point::StartingPointArtifactKind::FilesystemSnapshot
+            {
+                continue;
+            }
+
+            summary.artifact_count += 1;
+            summary.logical_size_bytes +=
+                artifact.logical_size_bytes.unwrap_or(artifact.size_bytes);
+            summary.actual_size_bytes += artifact.actual_size_bytes.unwrap_or(artifact.size_bytes);
+            if let Some(cost) = artifact.cloud_storage_cost {
+                if let Some(value) = cost.estimated_monthly_storage_cost_micros {
+                    summary.cloud_storage_cost_micros =
+                        Some(summary.cloud_storage_cost_micros.unwrap_or(0) + value);
+                }
+                if summary.cloud_storage_cost_currency.is_none() {
+                    summary.cloud_storage_cost_currency = cost.currency;
+                }
+            }
+        }
+        summary
+    }
+}
+
+fn starting_point_record_artifact(
+    record: &StartingPointRecord,
+) -> Option<ah_domain_types::starting_point::StartingPointArtifact> {
+    record.artifact_json.as_deref().and_then(|json| serde_json::from_str(json).ok())
 }
 
 /// Format a byte count as a human-readable size string using binary prefixes

@@ -28,16 +28,45 @@ use ah_bot_manager::{CreateChannelParams, CreateOrgInstallParams};
 use ah_domain_types::executor_features::{
     FeatureDescriptor, FeatureHealth, FeatureName, FeatureScope,
 };
-use ah_local_db::{DEFAULT_TENANT_ID, ExecutorFeaturesStore};
+use ah_local_db::{DEFAULT_TENANT_ID, ExecutorFeaturesStore, TenantContext, TenantId};
 use ah_rest_server::{
     DeploymentMode, Server, ServerConfig, mock_dependencies::MockServerDependencies,
     state::AppState,
 };
+use jsonwebtoken::{EncodingKey, Header, encode};
 use reqwest::Client;
+use serde::Serialize;
 use serial_test::serial;
 use tokio::task::JoinHandle;
 
 const TEST_CHANNEL_TYPE: &str = "ampa-test-ui";
+const TEST_JWT_SECRET: &str = "test-secret-key-for-jwt-signing-do-not-use-in-production";
+
+#[derive(Debug, Serialize)]
+struct Claims {
+    sub: String,
+    exp: usize,
+    tenant_id: Option<String>,
+    project_id: Option<String>,
+    roles: Vec<String>,
+}
+
+fn create_jwt_token(tenant_id: &str) -> String {
+    let claims = Claims {
+        sub: "placement-info-test-user".to_string(),
+        exp: (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp() as usize,
+        tenant_id: Some(tenant_id.to_string()),
+        project_id: None,
+        roles: vec!["user".to_string()],
+    };
+
+    encode(
+        &Header::default(),
+        &claims,
+        &EncodingKey::from_secret(TEST_JWT_SECRET.as_bytes()),
+    )
+    .expect("encode JWT")
+}
 
 fn descriptor_for(
     name: &str,
@@ -129,16 +158,29 @@ where
     F: FnOnce(AppState) -> Fut,
     Fut: std::future::Future<Output = i64>,
 {
+    spawn_test_server_with_config(
+        ServerConfig {
+            deployment_mode: DeploymentMode::SingleUser,
+            enable_cors: true,
+            ..Default::default()
+        },
+        seed,
+    )
+    .await
+}
+
+async fn spawn_test_server_with_config<F, Fut>(
+    mut config: ServerConfig,
+    seed: F,
+) -> (String, JoinHandle<()>, i64)
+where
+    F: FnOnce(AppState) -> Fut,
+    Fut: std::future::Future<Output = i64>,
+{
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     let addr = listener.local_addr().expect("port");
     drop(listener);
-
-    let config = ServerConfig {
-        bind_addr: addr,
-        deployment_mode: DeploymentMode::SingleUser,
-        enable_cors: true,
-        ..Default::default()
-    };
+    config.bind_addr = addr;
 
     let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
     let state = deps.into_state();
@@ -537,6 +579,124 @@ async fn placement_info_rest_endpoint_unregistered_channel_200() {
         candidates.len(),
         1,
         "identity-filter: every executor matches"
+    );
+
+    handle.abort();
+}
+
+#[tokio::test]
+#[serial(api_test)]
+async fn placement_info_rest_endpoint_is_tenant_scoped_in_multi_tenant_mode() {
+    let tenant_a = "123e4567-e89b-12d3-a456-426614174000";
+    let tenant_b = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+    let (base_url, handle, install_id) = spawn_test_server_with_config(
+        ServerConfig {
+            deployment_mode: DeploymentMode::MultiTenant,
+            jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+            enable_cors: true,
+            ..Default::default()
+        },
+        |state| async move {
+            let efs = ExecutorFeaturesStore::new(state.db.pool());
+            efs.replace_features(
+                "tenant-a-executor-with-browser",
+                &[descriptor_for(
+                    "browser.automation",
+                    "1.5.0",
+                    vec![],
+                    FeatureScope::SystemWide,
+                    FeatureHealth::Available,
+                )],
+            )
+            .await
+            .expect("replace features");
+            state.ampa_manifest_store.register(make_browser_automation_manifest());
+
+            let tenant = TenantContext::new(TenantId::new(tenant_a).expect("valid tenant A"));
+            let channel = state
+                .channel_store
+                .create(
+                    &tenant,
+                    &CreateChannelParams {
+                        channel_type: TEST_CHANNEL_TYPE.to_string(),
+                        chat_id: None,
+                        token: Some("tenant-a-token".to_string()),
+                        agent: None,
+                        workspace_path: None,
+                        model: None,
+                        config: std::collections::HashMap::new(),
+                        purpose: None,
+                        transport: None,
+                        production: false,
+                        id: None,
+                    },
+                )
+                .await
+                .expect("create tenant A channel row");
+            let install = state
+                .chat_org_installs
+                .create(CreateOrgInstallParams {
+                    channel_id: channel.record.id.clone(),
+                    channel_type: TEST_CHANNEL_TYPE.to_string(),
+                    platform_org_id: "tenant-a-org".to_string(),
+                    platform_base_url: None,
+                    access_token_enc: b"tenant-a-token".to_vec(),
+                    tenant_id: tenant_a.to_string(),
+                    installed_by_ah_user_id: "tenant-a-installer".to_string(),
+                    install_metadata: None,
+                    enterprise_id: None,
+                })
+                .await
+                .expect("create tenant A install row");
+            install.id
+        },
+    )
+    .await;
+
+    let client = Client::new();
+    let token_a = create_jwt_token(tenant_a);
+    let owner_response = client
+        .get(format!(
+            "{}/api/v1/chat-installs/{}/placement-info",
+            base_url, install_id
+        ))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .expect("tenant A request");
+    assert_eq!(owner_response.status().as_u16(), 200);
+    let owner_body: serde_json::Value = owner_response.json().await.expect("tenant A json body");
+    assert_eq!(
+        owner_body.get("channel_type").and_then(|v| v.as_str()),
+        Some(TEST_CHANNEL_TYPE)
+    );
+
+    let token_b = create_jwt_token(tenant_b);
+    let attacker_response = client
+        .get(format!(
+            "{}/api/v1/chat-installs/{}/placement-info",
+            base_url, install_id
+        ))
+        .bearer_auth(&token_b)
+        .send()
+        .await
+        .expect("tenant B request");
+    let attacker_status = attacker_response.status().as_u16();
+    let attacker_body: serde_json::Value =
+        attacker_response.json().await.expect("tenant B json body");
+    assert_eq!(
+        attacker_status, 404,
+        "tenant B must not read tenant A placement metadata: {attacker_body}"
+    );
+    assert_eq!(
+        attacker_body.get("error").and_then(|v| v.as_str()),
+        Some("install_not_found")
+    );
+    assert!(
+        attacker_body.get("channel_type").is_none()
+            && attacker_body.get("required_features").is_none()
+            && attacker_body.get("candidates").is_none(),
+        "denied response must not expose placement metadata: {attacker_body}"
     );
 
     handle.abort();

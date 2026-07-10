@@ -6,6 +6,7 @@ use anyhow::Result;
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use tokio::process::Command;
 use tokio::time::{Duration, timeout};
@@ -19,6 +20,89 @@ pub struct ModelInfo {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+}
+
+fn extract_models_from_session_result(result: &Value) -> Vec<ModelInfo> {
+    let mut models = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(arr) = result
+        .get("models")
+        .and_then(|models_block| models_block.get("availableModels"))
+        .and_then(|v| v.as_array())
+    {
+        for m in arr {
+            let Some(model_id) = m.get("modelId").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            push_model_info(
+                &mut models,
+                &mut seen,
+                model_id,
+                m.get("name").and_then(|v| v.as_str()),
+                m.get("description").and_then(|v| v.as_str()),
+            );
+        }
+    }
+
+    if models.is_empty() {
+        extract_models_from_config_options(result, &mut models, &mut seen);
+    }
+
+    models
+}
+
+fn extract_models_from_config_options(
+    result: &Value,
+    models: &mut Vec<ModelInfo>,
+    seen: &mut HashSet<String>,
+) {
+    let Some(options) = result.get("configOptions").and_then(|v| v.as_array()) else {
+        return;
+    };
+
+    for option in options {
+        if option.get("id").and_then(|v| v.as_str()) != Some("model") {
+            continue;
+        }
+
+        if let Some(arr) = option.get("options").and_then(|v| v.as_array()) {
+            for entry in arr {
+                let Some(model_id) = entry.get("value").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                push_model_info(
+                    models,
+                    seen,
+                    model_id,
+                    entry.get("name").and_then(|v| v.as_str()),
+                    entry.get("description").and_then(|v| v.as_str()),
+                );
+            }
+        }
+
+        if let Some(current) = option.get("currentValue").and_then(|v| v.as_str()) {
+            push_model_info(models, seen, current, None, None);
+        }
+    }
+}
+
+fn push_model_info(
+    models: &mut Vec<ModelInfo>,
+    seen: &mut HashSet<String>,
+    model_id: &str,
+    name: Option<&str>,
+    description: Option<&str>,
+) {
+    if !seen.insert(model_id.to_string()) {
+        return;
+    }
+
+    models.push(ModelInfo {
+        model_id: model_id.to_string(),
+        name: name.unwrap_or(model_id).to_string(),
+        description: description.map(str::to_string),
+    });
 }
 
 pub async fn probe_agent_models(
@@ -221,46 +305,6 @@ async fn probe_agent_models_inner(
     Ok((models, agent_name))
 }
 
-fn extract_models_from_session_result(result: &Value) -> Vec<ModelInfo> {
-    if let Some(arr) = result
-        .get("models")
-        .and_then(|models| models.get("availableModels"))
-        .and_then(|v| v.as_array())
-    {
-        return arr.iter().filter_map(model_info_from_acp_model).collect();
-    }
-
-    result
-        .get("configOptions")
-        .and_then(|v| v.as_array())
-        .into_iter()
-        .flatten()
-        .find(|option| option.get("id").and_then(|v| v.as_str()) == Some("model"))
-        .and_then(|option| option.get("options").and_then(|v| v.as_array()))
-        .into_iter()
-        .flatten()
-        .filter_map(model_info_from_config_option)
-        .collect()
-}
-
-fn model_info_from_acp_model(value: &Value) -> Option<ModelInfo> {
-    let model_id = value.get("modelId").and_then(|v| v.as_str())?;
-    Some(ModelInfo {
-        model_id: model_id.to_string(),
-        name: value.get("name").and_then(|v| v.as_str()).unwrap_or(model_id).to_string(),
-        description: value.get("description").and_then(|v| v.as_str()).map(str::to_string),
-    })
-}
-
-fn model_info_from_config_option(value: &Value) -> Option<ModelInfo> {
-    let model_id = value.get("value").and_then(|v| v.as_str())?;
-    Some(ModelInfo {
-        model_id: model_id.to_string(),
-        name: value.get("name").and_then(|v| v.as_str()).unwrap_or(model_id).to_string(),
-        description: value.get("description").and_then(|v| v.as_str()).map(str::to_string),
-    })
-}
-
 /// Ensure the probe child process is terminated before returning.
 /// Uses a timeout to prevent hanging if the process doesn't respond to SIGKILL.
 async fn shutdown_probe_child(child: &mut tokio::process::Child) {
@@ -277,45 +321,62 @@ async fn shutdown_probe_child(child: &mut tokio::process::Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
-    fn extracts_models_from_acp_models_state() {
+    fn extracts_models_from_standard_acp_model_state() {
         let result = json!({
             "models": {
-                "currentModelId": "provider/model-a",
                 "availableModels": [
                     {
-                        "modelId": "provider/model-a",
-                        "name": "Model A",
-                        "description": "Primary model"
+                        "modelId": "provider/fast",
+                        "name": "Fast",
+                        "description": "Fast model"
+                    },
+                    {
+                        "modelId": "provider/slow"
                     }
-                ]
+                ],
+                "currentModelId": "provider/fast"
             }
         });
 
         let models = extract_models_from_session_result(&result);
 
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0].model_id, "provider/model-a");
-        assert_eq!(models[0].name, "Model A");
-        assert_eq!(models[0].description.as_deref(), Some("Primary model"));
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].model_id, "provider/fast");
+        assert_eq!(models[0].name, "Fast");
+        assert_eq!(models[0].description.as_deref(), Some("Fast model"));
+        assert_eq!(models[1].model_id, "provider/slow");
+        assert_eq!(models[1].name, "provider/slow");
+        assert_eq!(models[1].description, None);
     }
 
     #[test]
     fn extracts_models_from_opencode_config_options() {
         let result = json!({
+            "sessionId": "ses_test",
             "configOptions": [
                 {
                     "id": "mode",
-                    "options": [{"value": "build", "name": "build"}]
+                    "name": "Session Mode",
+                    "options": [
+                        {"value": "build", "name": "build"}
+                    ]
                 },
                 {
                     "id": "model",
+                    "name": "Model",
                     "currentValue": "test-proxy/test-model",
                     "options": [
                         {
+                            "value": "opencode/big-pickle",
+                            "name": "OpenCode Zen/Big Pickle"
+                        },
+                        {
                             "value": "test-proxy/test-model",
-                            "name": "Test Provider/test-model"
+                            "name": "Test Proxy/test-model",
+                            "description": "Hermetic model"
                         }
                     ]
                 }
@@ -324,9 +385,12 @@ mod tests {
 
         let models = extract_models_from_session_result(&result);
 
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0].model_id, "test-proxy/test-model");
-        assert_eq!(models[0].name, "Test Provider/test-model");
-        assert_eq!(models[0].description, None);
+        assert_eq!(
+            models.iter().map(|m| m.model_id.as_str()).collect::<Vec<_>>(),
+            vec!["opencode/big-pickle", "test-proxy/test-model"]
+        );
+        assert_eq!(models[0].name, "OpenCode Zen/Big Pickle");
+        assert_eq!(models[1].name, "Test Proxy/test-model");
+        assert_eq!(models[1].description.as_deref(), Some("Hermetic model"));
     }
 }

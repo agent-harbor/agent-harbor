@@ -1,0 +1,105 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Agent-Question-Automation M12 — Native-TUI genuine-question E2E scenario.
+#
+# The native-TUI analogue of `agent_question_request_user_input.yaml` (which
+# drove the question over ACP). Here a REAL Codex runs in its NATIVE TERMINAL UI
+# (not ACP), pointed at the mock LLM proxy. The scripted LLM emits a genuine
+# `request_user_input` single_choice question (Plan mode) so the real Codex
+# renders the selection list ON ITS TERMINAL, which the M12 native-TUI pipe
+# detects from the emulated vt100 screen, parks, answers by injecting the
+# selection keystrokes into the PTY, confirms, and the SAME real Codex continues.
+#
+# Only the LLM is mocked; the Codex binary and its terminal rendering are real.
+
+name: Native TUI request_user_input Question E2E
+description: Real Codex (native TUI, Plan mode) renders a genuine single_choice request_user_input question; the M12 pipe detects, parks, answers via injected keystrokes, and the same real agent continues
+tags: [e2e, live, agent-question, aqa, m12, native-tui]
+
+acp:
+  capabilities:
+    loadSession: true
+
+repo:
+  files:
+    - path: notes.md
+      contents: "project notes\n"
+
+timeline:
+  # User asks the agent to make a decision that requires a genuine question.
+  - userInputs:
+      - relativeTime: 0
+        input: 'Add authentication to the API — pick the approach you think is best and ask me if unsure'
+        expectedResponse:
+          sessionId: 'aqa-m12-native-ruinput-001'
+          stopReason: end_turn
+
+  - sessionStart:
+      sessionId: 'aqa-m12-native-ruinput-001'
+
+  # Agent-Capability-Model CM0: drive the agent into the mode where
+  # `request_user_input` is available BEFORE the scripted question turn. The
+  # event is agent-restricted to codex (an agent that lacks the mode, or is not
+  # codex, skips this as a benign no-op). During native-TUI playback the harness
+  # resolves this against the capability model to Codex's real native entry — the
+  # launch-time config override `-c features.default_mode_request_user_input=true`
+  # (codex-cli 0.128.0 has no `/plan` slash command) — and applies it on the
+  # codex command line when spawning the agent under `ah agent record`.
+  - enterPlanMode:
+      agents: [codex]
+
+  # Genuine agent-initiated question: single_choice, 2 options each with a
+  # description; the client auto-adds a free-form "Other". Shaped by the proxy
+  # into a real Codex `request_user_input` function-call rendered on the terminal.
+  - agentQuestion:
+      answeredBy: human
+      timeoutMs: 30000
+      questions:
+        - id: auth_method
+          prompt: 'Which authentication method should I implement?'
+          header: 'Auth'
+          kind: single_choice
+          options:
+            - id: jwt
+              label: 'JWT'
+              description: 'Stateless bearer tokens'
+              recommended: true
+            - id: session
+              label: 'Sessions'
+              description: 'Server-side session store'
+          expectedAnswer:
+            optionIds: [jwt]
+
+  # After the question is answered, the agent proceeds using the selected option.
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'Thanks — implementing JWT authentication.'
+
+  # Evidence the agent received the answer and continued.
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: aqa-m12-followup-1
+      args:
+        command: 'echo "Implementing JWT authentication" >> notes.md && cat notes.md'
+        description: 'Record the chosen approach'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 100
+            content: "project notes\nImplementing JWT authentication\n"
+          - type: completion
+            timeMs: 200
+            exitCode: 0
+      result: "project notes\nImplementing JWT authentication\n"
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'Done. I implemented JWT authentication as chosen.'
+
+expect:
+  stopReason: end_turn

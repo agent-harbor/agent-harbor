@@ -20,6 +20,7 @@ use std::fs;
 use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::io::Write as _;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -41,6 +42,7 @@ use ah_rest_api_contract::{FilterQuery, Session, SessionStatus};
 use ah_rest_client::{RestClient, auth::AuthConfig};
 
 use crate::agent::start::HomeIsolationMode;
+use crate::agent_launchers::REVIEW_ACCEPTED_REPORT_FILE_ENV;
 
 const DEFAULT_REVIEWERS: &[&str] = &[
     "goal-adherence",
@@ -66,6 +68,7 @@ const SECURITY_SUITE_REVIEWERS: &[&str] = &[
 const FILE_LIST_PROMPT_LIMIT: usize = 20_000;
 const REVIEWER_PROCESS_TERM_GRACE_SECONDS: u64 = 5;
 const REVIEW_RECORDING_DAEMON_PUBLICATION_GRACE: Duration = Duration::from_secs(2);
+const REVIEW_RECORDING_DAEMON_TERM_GRACE: Duration = Duration::from_secs(5);
 const REVIEW_RECORDING_AH_BIN_ENV: &str = "AH_BIN";
 #[cfg(windows)]
 const REVIEW_RECORDING_AH_BINARY_NAME: &str = "ah.exe";
@@ -631,8 +634,8 @@ impl ReviewInvocation {
 
         if self.common.dry_run {
             let per_reviewer_accounts = resolve_per_reviewer_accounts(
+                subject.kind,
                 &self.common,
-                self.mode,
                 &reviewers,
                 chrono::Utc::now(),
             )
@@ -657,13 +660,15 @@ impl ReviewInvocation {
                         execution.working_copy.as_str()
                     );
                 }
+                let account_override =
+                    per_reviewer_accounts.get(reviewer_index).and_then(|opt| opt.as_deref());
                 let args = build_launcher_args_with_account(
                     &self.common,
                     &run.prompt_file,
                     dry_run_repo_root,
                     dry_run_working_copy,
                     &[],
-                    per_reviewer_accounts[reviewer_index].as_deref(),
+                    account_override,
                 )?;
                 println!("{}: {}", run.reviewer, format_command_for_display(&args));
                 println!("  prompt: {}", run.prompt_file.display());
@@ -1071,9 +1076,13 @@ impl ReviewInvocation {
         // selection module). For every other strategy this returns a
         // vector of `None` so each per-reviewer launcher resolves its
         // own account via the existing M9 single-account path.
-        let per_reviewer_accounts =
-            resolve_per_reviewer_accounts(&self.common, self.mode, reviewers, chrono::Utc::now())
-                .await?;
+        let per_reviewer_accounts = resolve_per_reviewer_accounts(
+            subject.kind,
+            &self.common,
+            reviewers,
+            chrono::Utc::now(),
+        )
+        .await?;
         for (reviewer_index, reviewer) in reviewers.iter().enumerate() {
             let workspace =
                 prepare_review_workspace(&self.common, repo_root, reviewer, working_copy).await?;
@@ -1172,7 +1181,7 @@ impl ReviewInvocation {
                     run_dir,
                     reviewer,
                     Some(workspace.provider.as_str()),
-                );
+                )?;
             let command = build_review_shell_command(
                 &args,
                 self.common.agent,
@@ -1739,7 +1748,7 @@ impl Drop for ReviewRecordingDaemonGuard {
         let current_pid = std::process::id();
         match review_recording_daemon_pid_for_shutdown(&self.pid_file_path, current_pid) {
             Ok(Some(pid)) => {
-                if let Err(error) = terminate_review_recording_daemon_process(pid) {
+                if let Err(error) = terminate_review_recording_daemon_process_for_cleanup(pid) {
                     tracing::warn!(
                         pid,
                         pid_file = %self.pid_file_path.display(),
@@ -1884,6 +1893,35 @@ fn terminate_review_recording_daemon_process(pid: u32) -> anyhow::Result<()> {
         anyhow::bail!(
             "restarting incompatible review recording daemons is not supported on this platform"
         )
+    }
+}
+
+fn terminate_review_recording_daemon_process_for_cleanup(pid: u32) -> anyhow::Result<()> {
+    terminate_review_recording_daemon_process(pid)?;
+    wait_for_review_recording_daemon_to_exit_blocking(pid, REVIEW_RECORDING_DAEMON_TERM_GRACE);
+
+    #[cfg(unix)]
+    if crate::daemon::is_pid_alive(pid) {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        if rc != 0 {
+            let error = std::io::Error::last_os_error();
+            if !matches!(error.raw_os_error(), Some(libc::ESRCH)) {
+                return Err(error).context("kill(SIGKILL) failed");
+            }
+        }
+        wait_for_review_recording_daemon_to_exit_blocking(pid, REVIEW_RECORDING_DAEMON_TERM_GRACE);
+    }
+
+    Ok(())
+}
+
+fn wait_for_review_recording_daemon_to_exit_blocking(pid: u32, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if !crate::daemon::is_pid_alive(pid) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -2037,7 +2075,8 @@ fn review_recording_daemon_reviewer_env_for_reviewer_with_workspace_provider(
     run_dir: &Path,
     reviewer: &str,
     workspace_provider: Option<&str>,
-) -> Vec<(OsString, OsString)> {
+) -> anyhow::Result<Vec<(OsString, OsString)>> {
+    let paths = review_recording_daemon_paths(run_dir);
     let mut env = review_recording_daemon_reviewer_env(run_dir);
     env.push((
         OsString::from("AH_RECORD_TASK_PROMPT"),
@@ -2050,8 +2089,11 @@ fn review_recording_daemon_reviewer_env_for_reviewer_with_workspace_provider(
             OsString::from("AH_RECORD_WORKSPACE_PROVIDER"),
             OsString::from(workspace_provider),
         ));
+        if review_workspace_provider_requires_vm_launch_urls(workspace_provider) {
+            env.extend(review_recording_vm_launch_env(&paths.pid_file_path)?);
+        }
     }
-    env
+    Ok(env)
 }
 
 fn review_recording_daemon_reviewer_env_for_output_with_workspace_provider(
@@ -2065,13 +2107,92 @@ fn review_recording_daemon_reviewer_env_for_output_with_workspace_provider(
             output_file.display()
         )
     })?;
-    Ok(
-        review_recording_daemon_reviewer_env_for_reviewer_with_workspace_provider(
-            run_dir,
-            reviewer,
-            workspace_provider,
-        ),
+    review_recording_daemon_reviewer_env_for_reviewer_with_workspace_provider(
+        run_dir,
+        reviewer,
+        workspace_provider,
     )
+}
+
+fn review_workspace_provider_requires_vm_launch_urls(workspace_provider: &str) -> bool {
+    matches!(
+        workspace_provider.trim(),
+        "remote-vm" | "remote-devcontainer"
+    )
+}
+
+fn review_recording_vm_launch_env(
+    pid_file_path: &Path,
+) -> anyhow::Result<Vec<(OsString, OsString)>> {
+    let pid_file = crate::daemon::read_pid_file(pid_file_path).with_context(|| {
+        format!(
+            "reading review recording daemon PID file {}",
+            pid_file_path.display()
+        )
+    })?;
+    validate_review_recording_daemon_pid_file(&pid_file, pid_file_path)?;
+
+    let rest = pid_file.rest.as_ref().expect("validated review recording daemon REST endpoint");
+    let fleet = pid_file
+        .fleet
+        .as_ref()
+        .expect("validated review recording daemon fleet endpoint");
+
+    Ok(vec![
+        (
+            OsString::from("AH_VM_SESSION_LAUNCH_URL"),
+            OsString::from(local_review_endpoint_url("http", pid_file_path, rest)?),
+        ),
+        (
+            OsString::from("AH_FLEET_URL"),
+            OsString::from(local_review_endpoint_url("https", pid_file_path, fleet)?),
+        ),
+    ])
+}
+
+fn local_review_endpoint_url(
+    scheme: &str,
+    pid_file_path: &Path,
+    endpoint: &crate::daemon::RestEndpoint,
+) -> anyhow::Result<String> {
+    if endpoint.port == 0 {
+        anyhow::bail!(
+            "local daemon PID file {} advertises an invalid endpoint: host='{}' port={}",
+            pid_file_path.display(),
+            endpoint.host,
+            endpoint.port
+        );
+    }
+
+    let host = endpoint.host.as_str();
+    if host.trim() != host || host.is_empty() {
+        anyhow::bail!(
+            "local daemon PID file {} advertises an invalid endpoint host '{}'",
+            pid_file_path.display(),
+            endpoint.host
+        );
+    }
+
+    let ip: IpAddr = host.parse().map_err(|_| {
+        anyhow::anyhow!(
+            "local daemon PID file {} advertises an invalid endpoint host '{}'; expected an IP address",
+            pid_file_path.display(),
+            endpoint.host
+        )
+    })?;
+    if !(ip.is_loopback() || ip.is_unspecified()) {
+        anyhow::bail!(
+            "local daemon PID file {} advertises non-local endpoint host '{}'; expected a loopback or unspecified IP address",
+            pid_file_path.display(),
+            endpoint.host
+        );
+    }
+
+    let host_for_url = match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
+    };
+    Ok(format!("{scheme}://{host_for_url}:{}", endpoint.port))
 }
 
 fn apply_review_recording_daemon_reviewer_env(
@@ -2382,9 +2503,10 @@ fn build_launcher_args(
 /// 1. `--account NAME` (explicit single account) → every reviewer pinned
 ///    to NAME, regardless of how many active accounts the registry has.
 ///    Back-compat with the pre-`Auto` behaviour.
-/// 2. Effective strategy = `Auto` (from `--accounts-strategy` or
-///    `accounts.toml`) AND the registry has 2+ active accounts for
-///    `common.agent` → call `select_assignments` with
+/// 2. Effective strategy = `Auto` (from `--accounts-strategy`,
+///    configured credentials strategy, or the `review codebase` default)
+///    AND the registry has 2+ active accounts for `common.agent` → call
+///    `select_assignments` with
 ///    `slots_needed = reviewers.len()`. The policy fans the reviewers
 ///    out across accounts in score order (which, with no telemetry
 ///    adapter wired, reduces to round-robin + concurrency cap).
@@ -2393,11 +2515,11 @@ fn build_launcher_args(
 ///
 /// Registry load failures are logged but do not fail the campaign;
 /// the function returns all `None`s and per-launcher resolution takes
-/// over. This keeps the multi-slot fan-out opt-in via configuration
-/// without making the registry a hard dependency of every review run.
+/// over. This keeps the registry from becoming a hard dependency of
+/// every review run.
 async fn resolve_per_reviewer_accounts(
-    common: &ReviewCommonArgs,
     mode: ReviewSubjectKind,
+    common: &ReviewCommonArgs,
     reviewers: &[String],
     now: chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<Vec<Option<String>>> {
@@ -2417,17 +2539,8 @@ async fn resolve_per_reviewer_accounts(
             return Ok(vec![None; reviewers.len()]);
         }
     };
-    if let Some(strategy_override) = common.accounts_strategy {
-        credentials_config.selection_strategy = strategy_override;
-    } else if matches!(mode, ReviewSubjectKind::Codebase)
-        && credentials_config.selection_strategy == ah_credentials::SelectionStrategy::Default
-    {
-        // Codebase review fans out over many independent reviewer slots by
-        // default. Preserve explicit config choices such as RoundRobin or
-        // HighestLimit, but turn the omitted/default strategy into Auto so
-        // large campaigns do not pile every reviewer onto one account.
-        credentials_config.selection_strategy = ah_credentials::SelectionStrategy::Auto;
-    }
+    credentials_config.selection_strategy =
+        effective_review_account_strategy(mode, common, credentials_config.selection_strategy);
 
     // Rule 3a: only Auto triggers the multi-slot fan-out path. Other
     // strategies (Default / RoundRobin / HighestLimit) are designed
@@ -2476,6 +2589,24 @@ async fn resolve_per_reviewer_accounts(
         "Resolved per-reviewer accounts via SelectionStrategy::Auto fan-out"
     );
     Ok(result)
+}
+
+fn effective_review_account_strategy(
+    mode: ReviewSubjectKind,
+    common: &ReviewCommonArgs,
+    configured_strategy: ah_credentials::SelectionStrategy,
+) -> ah_credentials::SelectionStrategy {
+    if let Some(strategy_override) = common.accounts_strategy {
+        return strategy_override;
+    }
+
+    if matches!(mode, ReviewSubjectKind::Codebase)
+        && configured_strategy == ah_credentials::SelectionStrategy::Default
+    {
+        return ah_credentials::SelectionStrategy::Auto;
+    }
+
+    configured_strategy
 }
 
 /// Pure helper: given the agent and the *already-loaded* active accounts,
@@ -3013,13 +3144,12 @@ async fn wait_for_parallel_reviewers(plans: &[ParallelReviewerRun]) -> anyhow::R
                 continue;
             }
 
-            // Gate-then-nudge for the parallel/tmux path. The wrapper
-            // script has already killed the original reviewer process by
-            // the time we get here (it polls the report file and SIGTERMs
-            // the agent once the JSON stabilizes), but the driver below
-            // re-launches `ah <agent>` against the same workspace +
-            // prompt-file with the nudge text appended, which is the
-            // simpler scope-C strategy preferred over converting the
+            // Gate-then-nudge for the parallel/tmux path. The recorded
+            // launcher exits once its review-specific child wrapper accepts a
+            // stable report and cleans up the no-record agent descendants.
+            // The driver below re-launches `ah <agent>` against the same
+            // workspace + prompt-file with the nudge text appended, which is
+            // the simpler scope-C strategy preferred over converting the
             // reviewer to a long-lived ACP session.
             let mut driver = LocalReviewerGateDriver::new(LocalReviewerGateDriverParams {
                 reviewer: plan.reviewer.clone(),
@@ -3159,18 +3289,33 @@ async fn run_prepared_reviewers_directly(plans: &[ParallelReviewerRun]) -> anyho
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
         apply_review_recording_daemon_reviewer_env(&mut command, plan.agent, &plan.recording_env);
-        let status =
-            run_reviewer_process(&mut command, &plan.reviewer, &plan.recording_env).await?;
+        let status = run_reviewer_process_with_cancellation_policy(
+            &mut command,
+            &plan.reviewer,
+            &plan.recording_env,
+            reviewer_cancellation_policy_for_plan(plan),
+        )
+        .await?;
         let status_code = status.status_code();
         fs::write(&plan.status_file, format!("{status_code}\n")).with_context(|| {
             format!("failed to write status file {}", plan.status_file.display())
         })?;
 
         if !status.success() {
-            anyhow::bail!(
-                "{} reviewer exited with status {}",
-                plan.reviewer,
-                status.display_code()
+            let can_validate_stopped_remote_report =
+                status.session_termination_status().is_some() && plan.output_file.exists();
+            if !can_validate_stopped_remote_report {
+                anyhow::bail!(
+                    "{} reviewer exited with status {}",
+                    plan.reviewer,
+                    status.display_code()
+                );
+            }
+            tracing::warn!(
+                reviewer = %plan.reviewer,
+                status = %status.display_code(),
+                report = %plan.output_file.display(),
+                "remote reviewer launcher exited non-zero after session termination; validating collected report without nudging"
             );
         }
 
@@ -3181,25 +3326,27 @@ async fn run_prepared_reviewers_directly(plans: &[ParallelReviewerRun]) -> anyho
         // reuses `plan.args` (the same `ah <agent>` invocation) so the
         // relaunch sees the same sandbox, VM/devcontainer, home-isolation,
         // and filesystem snapshot settings as the initial launch.
-        let mut driver = LocalReviewerGateDriver::new(LocalReviewerGateDriverParams {
-            reviewer: plan.reviewer.clone(),
-            output_file: plan.output_file.clone(),
-            original_prompt_file: plan.prompt_file.clone(),
-            launcher_args: plan.args.clone(),
-            cwd: plan.workspace.exec_path.clone(),
-            base_commit: plan.workspace.base_commit.clone(),
-            remote_patch_file: plan.remote_patch_file.clone(),
-            agent: plan.agent,
-            recording_env: plan.recording_env.clone(),
-        });
-        let outcome = run_reviewer_schema_gate(&plan.output_file, &mut driver).await?;
-        if let ReviewerGateOutcome::InfrastructureFailure { last_error } = outcome {
-            anyhow::bail!(
-                "{} reviewer exhausted nudge budget ({} retries) without producing a valid report at {}: {last_error}",
-                plan.reviewer,
-                REVIEWER_NUDGE_BUDGET,
-                plan.output_file.display()
-            );
+        if status.session_termination_status().is_none() {
+            let mut driver = LocalReviewerGateDriver::new(LocalReviewerGateDriverParams {
+                reviewer: plan.reviewer.clone(),
+                output_file: plan.output_file.clone(),
+                original_prompt_file: plan.prompt_file.clone(),
+                launcher_args: plan.args.clone(),
+                cwd: plan.workspace.exec_path.clone(),
+                base_commit: plan.workspace.base_commit.clone(),
+                remote_patch_file: plan.remote_patch_file.clone(),
+                agent: plan.agent,
+                recording_env: plan.recording_env.clone(),
+            });
+            let outcome = run_reviewer_schema_gate(&plan.output_file, &mut driver).await?;
+            if let ReviewerGateOutcome::InfrastructureFailure { last_error } = outcome {
+                anyhow::bail!(
+                    "{} reviewer exhausted nudge budget ({} retries) without producing a valid report at {}: {last_error}",
+                    plan.reviewer,
+                    REVIEWER_NUDGE_BUDGET,
+                    plan.output_file.display()
+                );
+            }
         }
         let report = read_review_report(&plan.output_file).with_context(|| {
             format!(
@@ -3238,16 +3385,26 @@ async fn run_prepared_reviewers_directly(plans: &[ParallelReviewerRun]) -> anyho
 #[derive(Debug)]
 enum ReviewerProcessStatus {
     Exited(ExitStatus),
+    ExitedAfterSessionTermination {
+        exit_status: ExitStatus,
+        session_status: SessionStatus,
+    },
 }
 
 impl ReviewerProcessStatus {
     fn success(&self) -> bool {
-        matches!(self, Self::Exited(status) if status.success())
+        match self {
+            Self::Exited(status) => status.success(),
+            Self::ExitedAfterSessionTermination { exit_status, .. } => exit_status.success(),
+        }
     }
 
     fn status_code(&self) -> i32 {
         match self {
             Self::Exited(status) => status.code().unwrap_or(1),
+            Self::ExitedAfterSessionTermination { exit_status, .. } => {
+                exit_status.code().unwrap_or(1)
+            }
         }
     }
 
@@ -3256,14 +3413,45 @@ impl ReviewerProcessStatus {
             Self::Exited(status) => {
                 status.code().map_or_else(|| "signal".to_string(), |code| code.to_string())
             }
+            Self::ExitedAfterSessionTermination { exit_status, .. } => {
+                exit_status.code().map_or_else(|| "signal".to_string(), |code| code.to_string())
+            }
         }
     }
+
+    fn session_termination_status(&self) -> Option<&SessionStatus> {
+        match self {
+            Self::Exited(_) => None,
+            Self::ExitedAfterSessionTermination { session_status, .. } => Some(session_status),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReviewerCancellationPolicy {
+    TerminateProcessTree,
+    AwaitProcessExit,
 }
 
 async fn run_reviewer_process(
     command: &mut Command,
     reviewer: &str,
     recording_env: &[(OsString, OsString)],
+) -> anyhow::Result<ReviewerProcessStatus> {
+    run_reviewer_process_with_cancellation_policy(
+        command,
+        reviewer,
+        recording_env,
+        ReviewerCancellationPolicy::TerminateProcessTree,
+    )
+    .await
+}
+
+async fn run_reviewer_process_with_cancellation_policy(
+    command: &mut Command,
+    reviewer: &str,
+    recording_env: &[(OsString, OsString)],
+    cancellation_policy: ReviewerCancellationPolicy,
 ) -> anyhow::Result<ReviewerProcessStatus> {
     let mut shutdown_signals = ReviewerShutdownSignals::new()
         .with_context(|| format!("failed to listen for {reviewer} reviewer shutdown signals"))?;
@@ -3286,15 +3474,31 @@ async fn run_reviewer_process(
             status.with_context(|| format!("failed to wait for {reviewer} reviewer"))?
         }
         status = cancellation_monitor.wait_for_cancelled() => {
-            #[cfg(unix)]
-            terminate_reviewer_child(&mut child, process_group_id).await;
-            #[cfg(not(unix))]
-            terminate_reviewer_child(&mut child).await;
-            await_reviewer_output(output_tasks).await;
-            anyhow::bail!(
-                "{reviewer} reviewer cancelled through review session status {}",
-                status
-            );
+            match cancellation_policy {
+                ReviewerCancellationPolicy::TerminateProcessTree => {
+                    #[cfg(unix)]
+                    terminate_reviewer_child(&mut child, process_group_id).await;
+                    #[cfg(not(unix))]
+                    terminate_reviewer_child(&mut child).await;
+                    await_reviewer_output(output_tasks).await;
+                    anyhow::bail!(
+                        "{reviewer} reviewer cancelled through review session status {}",
+                        status
+                    );
+                }
+                ReviewerCancellationPolicy::AwaitProcessExit => {
+                    let exit_status = child.wait()
+                        .await
+                        .with_context(|| format!("failed to wait for {reviewer} reviewer after session status {status}"))?;
+                    await_reviewer_output(output_tasks).await;
+                    #[cfg(unix)]
+                    cleanup_reviewer_process_group_after_exit(process_group_id).await;
+                    return Ok(ReviewerProcessStatus::ExitedAfterSessionTermination {
+                        exit_status,
+                        session_status: status,
+                    });
+                }
+            }
         }
         interrupt = shutdown_signals.wait() => {
             let signal_name = match interrupt {
@@ -3640,7 +3844,8 @@ fn archive_review_reports(plans: &[ParallelReviewerRun]) -> anyhow::Result<()> {
                 plan.output_file.display()
             )
         })?;
-        write_owner_only_file(&plan.archived_output_file, &report).with_context(|| {
+        let archived_report = enrich_archived_review_report(&report, plan)?;
+        write_owner_only_file(&plan.archived_output_file, &archived_report).with_context(|| {
             format!(
                 "failed to archive review report {} to {}",
                 plan.output_file.display(),
@@ -3649,6 +3854,60 @@ fn archive_review_reports(plans: &[ParallelReviewerRun]) -> anyhow::Result<()> {
         })?;
     }
     Ok(())
+}
+
+fn enrich_archived_review_report(
+    report: &[u8],
+    plan: &ParallelReviewerRun,
+) -> anyhow::Result<Vec<u8>> {
+    let Ok(mut value) = serde_json::from_slice::<Value>(report) else {
+        return Ok(report.to_vec());
+    };
+    let Some(object) = value.as_object_mut() else {
+        return Ok(report.to_vec());
+    };
+
+    let mut changed = false;
+    if let Some(task_branch) = non_empty(plan.workspace.task_branch.as_deref()) {
+        changed |= set_json_string_if_missing_or_null(object, "branch", task_branch);
+    }
+    if json_field_missing_or_null(object, "commit") {
+        if let Some(head_commit) = read_workspace_head(&plan.workspace.exec_path) {
+            changed |= set_json_string_if_missing_or_null(object, "commit", &head_commit);
+        }
+    }
+    if let Some(base_commit) = non_empty(plan.workspace.base_commit.as_deref()) {
+        changed |= set_json_string_if_missing_or_null(object, "baseCommit", base_commit);
+    }
+
+    if changed {
+        serde_json::to_vec_pretty(&value).context("failed to serialize enriched review report")
+    } else {
+        Ok(report.to_vec())
+    }
+}
+
+fn set_json_string_if_missing_or_null(
+    object: &mut serde_json::Map<String, Value>,
+    key: &str,
+    value: &str,
+) -> bool {
+    if !json_field_missing_or_null(object, key) {
+        return false;
+    }
+    object.insert(key.to_string(), Value::String(value.to_string()));
+    true
+}
+
+fn json_field_missing_or_null(object: &serde_json::Map<String, Value>, key: &str) -> bool {
+    object.get(key).is_none_or(Value::is_null)
+}
+
+fn non_empty(value: Option<&str>) -> Option<&str> {
+    value.and_then(|value| {
+        let value = value.trim();
+        if value.is_empty() { None } else { Some(value) }
+    })
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -5132,63 +5391,8 @@ fn build_review_shell_script(
     let status_tmp = status_file.with_extension("status.tmp");
     format!(
         r#"cd {cwd}
-collect_review_process_tree() {{
-  root_pid="$1"
-  seen="$root_pid"
-  frontier="$root_pid"
-  while [ -n "$frontier" ]; do
-    next_frontier=
-    for parent_pid in $frontier; do
-      children=$(pgrep -P "$parent_pid" 2>/dev/null || true)
-      for child_pid in $children; do
-        case " $seen " in
-          *" $child_pid "*) ;;
-          *)
-            seen="$seen $child_pid"
-            next_frontier="$next_frontier $child_pid"
-            ;;
-        esac
-      done
-    done
-    frontier="$next_frontier"
-  done
-  printf '%s\n' $seen
-}}
-terminate_review_process_tree() {{
-  root_pid="$1"
-  tracked=$(collect_review_process_tree "$root_pid" | tr '\n' ' ')
-  for pid in $tracked; do
-    kill "$pid" 2>/dev/null || true
-  done
-  cleanup_start=$(date +%s)
-  cleanup_timeout_seconds={cleanup_timeout_seconds}
-  while :; do
-    fresh=$(collect_review_process_tree "$root_pid" | tr '\n' ' ')
-    tracked="$tracked $fresh"
-    survivors=
-    for pid in $tracked; do
-      case " $survivors " in
-        *" $pid "*) continue ;;
-      esac
-      if kill -0 "$pid" 2>/dev/null; then
-        survivors="$survivors $pid"
-      fi
-    done
-    if [ -z "$survivors" ]; then
-      break
-    fi
-    now=$(date +%s)
-    if [ $((now - cleanup_start)) -ge "$cleanup_timeout_seconds" ]; then
-      for pid in $survivors; do
-        kill -KILL "$pid" 2>/dev/null || true
-      done
-      break
-    fi
-    sleep 1
-  done
-  wait "$root_pid" 2>/dev/null || true
-}}
-{env_prelude}{command} &
+{env_prelude}export {report_env}={output_file}
+{command} &
 review_pid=$!
 status=
 while kill -0 "$review_pid" 2>/dev/null; do
@@ -5197,8 +5401,8 @@ while kill -0 "$review_pid" 2>/dev/null; do
     sleep 5
     report_size_after=$(wc -c < {output_file} 2>/dev/null || printf '0')
     if [ "$report_size_before" = "$report_size_after" ] && [ "$report_size_after" -gt 0 ]; then
-      terminate_review_process_tree "$review_pid"
-      status=0
+      wait "$review_pid"
+      status=$?
       break
     fi
   else
@@ -5211,14 +5415,15 @@ if [ -z "$status" ]; then
 fi
 printf '%s\n' "$status" > {status_tmp}
 mv {status_tmp} {status_file}
+unset {report_env}
 cd {return_cwd}
 echo 'ah review finished with status' "$status"
 exec ${{SHELL:-sh}}"#,
         cwd = shell_escape(&cwd.display().to_string()),
         env_prelude = env_prelude,
+        report_env = REVIEW_ACCEPTED_REPORT_FILE_ENV,
         command = command,
         output_file = shell_escape(&output_file.display().to_string()),
-        cleanup_timeout_seconds = REVIEWER_PROCESS_TERM_GRACE_SECONDS,
         status_tmp = shell_escape(&status_tmp.display().to_string()),
         status_file = shell_escape(&status_file.display().to_string()),
         return_cwd = shell_escape(&return_cwd.display().to_string()),
@@ -5641,6 +5846,14 @@ struct ParallelReviewerRun {
     recording_env: Vec<(OsString, OsString)>,
 }
 
+fn reviewer_cancellation_policy_for_plan(plan: &ParallelReviewerRun) -> ReviewerCancellationPolicy {
+    if plan.remote_patch_file.is_some() {
+        ReviewerCancellationPolicy::AwaitProcessExit
+    } else {
+        ReviewerCancellationPolicy::TerminateProcessTree
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct ReviewReport {
     #[allow(dead_code)]
@@ -5943,6 +6156,14 @@ fn claimed_fix_paths(report: &ReviewReport) -> Vec<String> {
     claimed_paths
 }
 
+/// Coerce a claimed fix path to the forward-slash form `git diff --name-only`
+/// emits on every platform, so comparisons against the changed-paths set are
+/// not tripped by a purely cosmetic separator mismatch when a report authored
+/// on Windows arrives with backslash separators.
+fn normalize_claimed_path_for_comparison(claimed: &str) -> String {
+    claimed.replace('\\', "/")
+}
+
 fn missing_claimed_fix_paths(
     workspace: &Path,
     base: &str,
@@ -5961,15 +6182,19 @@ fn missing_claimed_fix_paths(
 
     let mut missing: Vec<String> = Vec::new();
     for claimed in &claimed_paths {
-        if changed.contains(claimed) {
+        let comparison_key = normalize_claimed_path_for_comparison(claimed);
+        if changed.contains(&comparison_key) {
             continue;
         }
-        match claimed_path_inside_changed_submodule(workspace, base, claimed, &changed)? {
+        match claimed_path_inside_changed_submodule(workspace, base, &comparison_key, &changed)? {
             SubmodulePathStatus::PresentInSubmoduleDiff => continue,
             SubmodulePathStatus::NotASubmodulePath => {}
             SubmodulePathStatus::SubmoduleUnchanged
             | SubmodulePathStatus::MissingFromSubmoduleDiff => {}
         }
+        // Preserve the reviewer's own spelling in the error message so the
+        // guidance quoted back is a byte-for-byte match of what they wrote —
+        // helpful when debugging a hallucination.
         missing.push(claimed.clone());
     }
     Ok(missing)
@@ -6027,9 +6252,10 @@ enum SubmodulePathStatus {
 /// If `claimed` is `<sub>/<rest>` for some `<sub>` that appears in the
 /// superproject's changed-path set as a submodule pointer bump, recurse into
 /// `<workspace>/<sub>` with `git ls-tree <superbase>` to recover the
-/// submodule's base SHA and `git ls-tree HEAD` to recover its current SHA,
-/// then verify `<rest>` shows up in the submodule's `<subbase>..<subhead>`
-/// diff. This is the submodule-aware branch of the hallucination guard.
+/// submodule's base SHA, confirms the current superproject gitlink moved, and
+/// then verifies `<rest>` shows up in the checked-out submodule's
+/// `<subbase>..HEAD` diff. This is the submodule-aware branch of the
+/// hallucination guard.
 fn claimed_path_inside_changed_submodule(
     workspace: &Path,
     superbase: &str,
@@ -6075,15 +6301,26 @@ fn claimed_path_inside_changed_submodule(
         // is nudged.
         return Ok(SubmodulePathStatus::MissingFromSubmoduleDiff);
     }
-    let sub_range = format!("{subbase}..{subhead}");
+    let checked_out_subhead = match read_git_head(&sub_root)? {
+        Some(sha) => sha,
+        None => return Ok(SubmodulePathStatus::MissingFromSubmoduleDiff),
+    };
+    if checked_out_subhead != subhead {
+        // The committed superproject gitlink and the checked-out submodule
+        // disagree. Keep the guard strict: validate only the exact submodule
+        // commit the superproject records.
+        return Ok(SubmodulePathStatus::MissingFromSubmoduleDiff);
+    }
+
+    let sub_range = format!("{subbase}..HEAD");
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(&sub_root)
-        .args(["log", "--pretty=", "--name-only", &sub_range])
+        .args(["diff", "--name-only", &sub_range])
         .output()
         .with_context(|| {
             format!(
-                "failed to run `git log --name-only {sub_range}` inside submodule {}",
+                "failed to run `git diff --name-only {sub_range}` inside submodule {}",
                 sub_root.display()
             )
         })?;
@@ -6100,6 +6337,24 @@ fn claimed_path_inside_changed_submodule(
         Ok(SubmodulePathStatus::PresentInSubmoduleDiff)
     } else {
         Ok(SubmodulePathStatus::MissingFromSubmoduleDiff)
+    }
+}
+
+fn read_git_head(repo: &Path) -> anyhow::Result<Option<String>> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .with_context(|| format!("failed to run `git rev-parse HEAD` in {}", repo.display()))?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if sha.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(sha))
     }
 }
 
@@ -6669,8 +6924,18 @@ impl ReviewerGateDriver for LocalReviewerGateDriver {
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
         apply_review_recording_daemon_reviewer_env(&mut command, self.agent, &self.recording_env);
-        let status =
-            run_reviewer_process(&mut command, &self.reviewer, &self.recording_env).await?;
+        let cancellation_policy = if self.remote_patch_file.is_some() {
+            ReviewerCancellationPolicy::AwaitProcessExit
+        } else {
+            ReviewerCancellationPolicy::TerminateProcessTree
+        };
+        let status = run_reviewer_process_with_cancellation_policy(
+            &mut command,
+            &self.reviewer,
+            &self.recording_env,
+            cancellation_policy,
+        )
+        .await?;
         if !status.success() {
             anyhow::bail!(
                 "{} reviewer follow-up exited with status {}",
@@ -6821,6 +7086,8 @@ mod tests {
             forked_from: None,
             agentfs_branch_id: None,
             base_snapshot: None,
+            starting_point_selection: None,
+            starting_point_fallback_reason: None,
             head_snapshot: None,
             links: ah_rest_api_contract::SessionLinks {
                 self_link: format!("/api/v1/sessions/{id}"),
@@ -6934,17 +7201,31 @@ mod tests {
             OsString::from("AH_DAEMON_CONTROL_SOCK"),
             OsString::from("/tmp/test-daemon.sock")
         )));
+        // Values derived through `Path::join` (AH_SOCKET_DIR, AH_HOME,
+        // AH_DAEMON_DB_PATH) use the host's native separator. Recompute the
+        // expected OS-strings via the same PathBuf::join semantics the
+        // production helper uses so the assertion checks the derivation shape
+        // rather than a Unix-specific separator literal.
+        let expected_socket_dir = PathBuf::from("/tmp/test-sockets/task-manager.sock")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let expected_home = PathBuf::from("/tmp/test-server.pid")
+            .parent()
+            .unwrap()
+            .join("review-recording-daemon");
+        let expected_db = expected_home.join("daemon.sqlite");
         assert!(opts.spawn_env.contains(&(
             OsString::from("AH_SOCKET_DIR"),
-            OsString::from("/tmp/test-sockets")
+            expected_socket_dir.into_os_string()
         )));
-        assert!(opts.spawn_env.contains(&(
-            OsString::from("AH_HOME"),
-            OsString::from("/tmp/review-recording-daemon")
-        )));
+        assert!(
+            opts.spawn_env
+                .contains(&(OsString::from("AH_HOME"), expected_home.into_os_string()))
+        );
         assert!(opts.spawn_env.contains(&(
             OsString::from("AH_DAEMON_DB_PATH"),
-            OsString::from("/tmp/review-recording-daemon/daemon.sqlite")
+            expected_db.into_os_string()
         )));
 
         let args: Vec<&OsStr> = opts.spawn_args.iter().map(OsString::as_os_str).collect();
@@ -7080,6 +7361,70 @@ mod tests {
                 )
             ),
             None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_recording_daemon_cleanup_escalates_when_sigterm_is_ignored() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ready_file = dir.path().join("daemon-ready");
+        let log_file = write_test_log(
+            "review-recording-daemon-sigkill-escalation",
+            "verifies private review daemon cleanup escalates when the daemon ignores SIGTERM\n",
+        );
+        let mut child = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "trap '' TERM; printf ready > \"$1\"; while :; do sleep 1; done",
+                "review-daemon-fixture",
+            ])
+            .arg(&ready_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap_or_else(|err| {
+                panic!(
+                    "spawn SIGTERM-ignoring daemon fixture: {err}; {}",
+                    log_failure_hint(&log_file)
+                )
+            });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready_file.exists() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "daemon fixture did not signal readiness; {}",
+                    log_failure_hint(&log_file)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        terminate_review_recording_daemon_process_for_cleanup(child.id()).unwrap_or_else(|err| {
+            let _ = child.kill();
+            panic!(
+                "cleanup should escalate to SIGKILL: {err:#}; {}",
+                log_failure_hint(&log_file)
+            )
+        });
+        let status = child.wait().unwrap_or_else(|err| {
+            panic!(
+                "wait for killed daemon fixture: {err}; {}",
+                log_failure_hint(&log_file)
+            )
+        });
+
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGKILL),
+            "SIGTERM-ignoring private daemon must be killed; status={status:?}; {}",
+            log_failure_hint(&log_file)
         );
     }
 
@@ -7239,7 +7584,13 @@ mod tests {
                 &run_dir,
                 "security-execution-boundaries",
                 None,
-            );
+            )
+            .unwrap_or_else(|err| {
+                panic!(
+                    "recording env should be built without remote daemon URLs: {err:#}; {}",
+                    log_failure_hint(&log)
+                )
+            });
         let task_prompt = recording_env
             .iter()
             .find(|(key, _)| key == OsStr::new("AH_RECORD_TASK_PROMPT"))
@@ -7273,13 +7624,21 @@ mod tests {
         let temp = tempfile::tempdir().expect("temp dir");
         let run_dir = temp.path().join("target/ah-review/run-123");
         fs::create_dir_all(&run_dir).expect("create run dir");
+        let paths = review_recording_daemon_paths(&run_dir);
+        write_review_recording_daemon_pid(&paths.pid_file_path, std::process::id());
 
         let recording_env =
             review_recording_daemon_reviewer_env_for_reviewer_with_workspace_provider(
                 &run_dir,
                 "security-execution-boundaries",
                 Some(" remote-vm "),
-            );
+            )
+            .unwrap_or_else(|err| {
+                panic!(
+                    "remote recording env should resolve private daemon URLs: {err:#}; {}",
+                    log_failure_hint(&log)
+                )
+            });
         let provider = recording_env
             .iter()
             .find(|(key, _)| key == OsStr::new("AH_RECORD_WORKSPACE_PROVIDER"))
@@ -7297,6 +7656,136 @@ mod tests {
             "workspace provider should be trimmed and forwarded to the recorder; {}",
             log_failure_hint(&log)
         );
+    }
+
+    #[test]
+    fn remote_review_recording_env_exports_vm_launch_urls() {
+        let log = write_test_log(
+            "remote-review-recording-vm-launch-env",
+            "verifies VM/devcontainer reviewers launch against the private review daemon\n",
+        );
+        let temp = tempfile::tempdir().expect("temp dir");
+        let run_dir = temp.path().join("target/ah-review/run-123");
+        let paths = review_recording_daemon_paths(&run_dir);
+        write_review_recording_daemon_pid(&paths.pid_file_path, std::process::id());
+
+        let recording_env =
+            review_recording_daemon_reviewer_env_for_reviewer_with_workspace_provider(
+                &run_dir,
+                "security-lifecycle",
+                Some("remote-vm"),
+            )
+            .unwrap_or_else(|err| {
+                panic!(
+                    "remote recording env should include VM launch URLs: {err:#}; {}",
+                    log_failure_hint(&log)
+                )
+            });
+
+        assert!(
+            recording_env.contains(&(
+                OsString::from("AH_VM_SESSION_LAUNCH_URL"),
+                OsString::from("http://127.0.0.1:3001")
+            )),
+            "remote review env must pin VM launch to the private review daemon REST endpoint; {}",
+            log_failure_hint(&log)
+        );
+        assert!(
+            recording_env.contains(&(
+                OsString::from("AH_FLEET_URL"),
+                OsString::from("https://127.0.0.1:3002")
+            )),
+            "remote review env must pin VM fleet callbacks to the private review daemon fleet endpoint; {}",
+            log_failure_hint(&log)
+        );
+
+        let prelude = review_shell_env_export_prelude(&recording_env);
+        assert!(
+            prelude.contains("export AH_VM_SESSION_LAUNCH_URL='http://127.0.0.1:3001'\n"),
+            "shell wrapper must export the VM launch URL override; {}",
+            log_failure_hint(&log)
+        );
+        assert!(
+            prelude.contains("export AH_FLEET_URL='https://127.0.0.1:3002'\n"),
+            "shell wrapper must export the fleet URL override; {}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[test]
+    fn remote_review_recording_env_requires_private_daemon_pid_file() {
+        let log = write_test_log(
+            "remote-review-recording-requires-daemon-pid",
+            "verifies remote reviewers fail early without the private recording daemon endpoint\n",
+        );
+        let temp = tempfile::tempdir().expect("temp dir");
+        let run_dir = temp.path().join("target/ah-review/run-123");
+        fs::create_dir_all(&run_dir).expect("create run dir");
+
+        let err = review_recording_daemon_reviewer_env_for_reviewer_with_workspace_provider(
+            &run_dir,
+            "security-lifecycle",
+            Some("remote-devcontainer"),
+        )
+        .expect_err("remote review env must require the private daemon PID file");
+
+        assert!(
+            format!("{err:#}").contains("reading review recording daemon PID file"),
+            "error should identify the missing private daemon endpoint handoff: {err:#}; {}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[test]
+    fn review_recording_vm_launch_url_rejects_non_local_pid_endpoints() {
+        let log = write_test_log(
+            "remote-review-recording-rejects-nonlocal-endpoints",
+            "verifies review PID-file endpoint URLs only accept local IP hints\n",
+        );
+        let pid_path = PathBuf::from("/tmp/test-server.pid");
+        let cases = [
+            (
+                "non-local IP",
+                crate::daemon::RestEndpoint {
+                    host: "192.0.2.10".to_string(),
+                    port: 3001,
+                },
+                "non-local endpoint host",
+            ),
+            (
+                "hostname",
+                crate::daemon::RestEndpoint {
+                    host: "localhost".to_string(),
+                    port: 3001,
+                },
+                "expected an IP address",
+            ),
+            (
+                "whitespace host",
+                crate::daemon::RestEndpoint {
+                    host: " 127.0.0.1".to_string(),
+                    port: 3001,
+                },
+                "invalid endpoint host",
+            ),
+            (
+                "zero port",
+                crate::daemon::RestEndpoint {
+                    host: "127.0.0.1".to_string(),
+                    port: 0,
+                },
+                "invalid endpoint",
+            ),
+        ];
+
+        for (label, endpoint, expected) in cases {
+            let err = local_review_endpoint_url("http", &pid_path, &endpoint).unwrap_err();
+            assert!(
+                format!("{err:#}").contains(expected),
+                "{label} should be rejected with {expected:?}: {err:#}; {}",
+                log_failure_hint(&log)
+            );
+        }
     }
 
     #[test]
@@ -7826,6 +8315,18 @@ mod tests {
             fragment.contains("Use the repository's\n  `just` targets")
                 || fragment.contains("Use the repository's `just` targets"),
             "project review fragment must require repository just targets"
+        );
+        assert!(
+            fragment.contains("test-rust-package-focused")
+                && fragment.contains("do not spawn Agent Harbor helper binaries"),
+            "project review fragment must steer pure crate reviews to the focused \
+             package target that does not cold-build the helper-binary set"
+        );
+        assert!(
+            fragment.contains("Use `just test-rust-package <crate> ...`")
+                && fragment.contains("prebuilt helper binaries"),
+            "project review fragment must reserve the heavier package target for \
+             tests that need prebuilt helper binaries"
         );
     }
 
@@ -8533,7 +9034,7 @@ mod tests {
     }
 
     #[test]
-    fn review_shell_command_exits_after_stable_report_file() {
+    fn review_shell_command_waits_for_launcher_after_stable_report_file() {
         let recording_env = vec![
             (
                 OsString::from(REVIEW_RECORDING_AH_BIN_ENV),
@@ -8563,12 +9064,108 @@ mod tests {
         assert!(!command.contains("timeout_seconds=1800"));
         assert!(!command.contains("timed out after"));
         assert!(command.contains("report_size_before=$(wc -c <"));
-        assert!(command.contains("terminate_review_process_tree \"$review_pid\""));
-        assert!(command.contains("collect_review_process_tree()"));
-        assert!(command.contains("fresh=$(collect_review_process_tree \"$root_pid\""));
-        assert!(command.contains("cleanup_timeout_seconds=5"));
-        assert!(command.contains("kill -KILL \"$pid\""));
+        assert!(command.contains("export AH_REVIEW_ACCEPTED_REPORT_FILE="));
+        assert!(command.contains("wait \"$review_pid\"\n      status=$?"));
+        assert!(!command.contains("terminate_review_process_tree \"$review_pid\""));
         assert!(command.contains("ah-review-security.json"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn review_shell_script_accepts_stable_report_without_killing_recorded_launcher() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let output_file = dir.path().join("ah-review-security.json");
+        let status_file = dir.path().join("ah-review-security.status");
+        let child_pid_file = dir.path().join("reviewer-grandchild.pid");
+        let log_file = dir.path().join(format!(
+            "review-shell-stable-report-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        fs::write(
+            &log_file,
+            "starting stable-report shell wrapper regression\n",
+        )
+        .expect("write log");
+
+        let reviewed_child = format!(
+            "sleep 30 & child=$!; printf '%s\\n' \"$child\" > {}; wait \"$child\"",
+            shell_escape(&child_pid_file.display().to_string())
+        );
+        let reviewed_child = format!("sh -c {}", shell_escape(&reviewed_child));
+        let recorded_launcher_wrapper =
+            crate::agent_launchers::build_review_accepted_report_wrapper_script(
+                &reviewed_child,
+                &output_file,
+            );
+        let command = format!("sh -lc {}", shell_escape(&recorded_launcher_wrapper));
+        let script = build_review_shell_script(
+            &command,
+            dir.path(),
+            &output_file,
+            &status_file,
+            dir.path(),
+            "",
+        );
+
+        let log = fs::OpenOptions::new().append(true).open(&log_file).expect("open log");
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .env("SHELL", "true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log.try_clone().expect("clone stdout log")))
+            .stderr(Stdio::from(log))
+            .spawn()
+            .expect("run shell script");
+
+        let child_pid_text = wait_for_text_file(&child_pid_file, Duration::from_secs(5))
+            .await
+            .unwrap_or_else(|| {
+                panic!(
+                    "reviewer child pid file was not written; {}",
+                    log_failure_hint(&log_file)
+                )
+            });
+        let child_pid: libc::pid_t = child_pid_text.trim().parse().unwrap_or_else(|err| {
+            panic!(
+                "reviewer child pid should parse: {err}; {}",
+                log_failure_hint(&log_file)
+            )
+        });
+
+        fs::write(
+            &output_file,
+            r#"{"reviewer":"security","verdict":"pass","blocking_issues":[]}"#,
+        )
+        .expect("write stable report");
+
+        let status = tokio::time::timeout(Duration::from_secs(15), child.wait())
+            .await
+            .unwrap_or_else(|_| {
+                let _ = child.start_kill();
+                panic!(
+                    "stable-report wrapper did not exit; {}",
+                    log_failure_hint(&log_file)
+                )
+            })
+            .expect("wait shell script");
+
+        assert!(
+            status.success(),
+            "outer review shell should exit cleanly; {}",
+            log_failure_hint(&log_file)
+        );
+        assert_eq!(
+            fs::read_to_string(&status_file).expect("status").trim(),
+            "0",
+            "accepted stable report must produce status 0; {}",
+            log_failure_hint(&log_file)
+        );
+        assert!(
+            !process_is_live(child_pid),
+            "stable report cleanup must terminate child process {child_pid}; {}",
+            log_failure_hint(&log_file)
+        );
     }
 
     #[test]
@@ -8798,6 +9395,149 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn remote_reviewer_process_stop_can_await_launcher_output_collection() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let finished_file = dir.path().join("remote-reviewer-launcher-finished");
+        let log_file = dir.path().join(format!(
+            "reviewer-process-stopped-awaits-launcher-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        fs::write(
+            &log_file,
+            "starting stopped remote reviewer launcher regression\n",
+        )
+        .expect("write log");
+
+        let reviewer = "security-lifecycle";
+        let (port, server) = spawn_review_session_status_server(vec![review_session_for_status(
+            "stopped-reviewer",
+            reviewer,
+            SessionStatus::Stopped,
+            42,
+        )])
+        .await;
+        let pid_file = dir.path().join("daemon.pid");
+        crate::daemon::write_pid_file_atomic(
+            &pid_file,
+            &crate::daemon::DaemonPidFile {
+                pid: std::process::id(),
+                version: "test".to_string(),
+                started_at: "2026-06-26T00:00:00Z".to_string(),
+                control_sock: dir.path().join("daemon.sock"),
+                rest: Some(crate::daemon::RestEndpoint {
+                    host: "127.0.0.1".to_string(),
+                    port,
+                }),
+                fleet: None,
+                acp_sock: None,
+                task_manager_sock: None,
+            },
+        )
+        .expect("write fake daemon pid file");
+        let recording_env = vec![(
+            OsString::from("AH_DAEMON_PID_FILE"),
+            pid_file.into_os_string(),
+        )];
+
+        let script = format!(
+            "sleep 2; printf finished > {}",
+            shell_escape(&finished_file.display().to_string())
+        );
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        let status = run_reviewer_process_with_cancellation_policy(
+            &mut command,
+            reviewer,
+            &recording_env,
+            ReviewerCancellationPolicy::AwaitProcessExit,
+        )
+        .await
+        .expect("stopped remote launcher should be allowed to exit");
+        server.abort();
+
+        assert!(
+            status.success(),
+            "launcher should exit successfully after observed stop; {}",
+            log_failure_hint(&log_file)
+        );
+        assert_eq!(
+            status.session_termination_status(),
+            Some(&SessionStatus::Stopped),
+            "status should record that the process exit followed a REST stop"
+        );
+        assert_eq!(
+            fs::read_to_string(&finished_file).expect("launcher finished marker"),
+            "finished",
+            "remote output collection launcher must not be killed before it can finish; {}",
+            log_failure_hint(&log_file)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(review_process_sigint)]
+    async fn reviewer_process_sigint_cleans_up_child_process_tree() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let child_pid_file = dir.path().join("sigint-reviewer-child.pid");
+        let log_file = dir.path().join(format!(
+            "reviewer-process-sigint-cleanup-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        fs::write(&log_file, "starting SIGINT reviewer cleanup regression\n").expect("write log");
+
+        let script = format!(
+            "sleep 30 & child=$!; printf '%s\\n' \"$child\" > {}; kill -INT {}; wait \"$child\"",
+            shell_escape(&child_pid_file.display().to_string()),
+            std::process::id()
+        );
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        let err = run_reviewer_process(&mut command, "process-tree-sigint", &[])
+            .await
+            .expect_err("SIGINT should interrupt the reviewer process");
+        assert!(
+            err.to_string().contains("interrupted by SIGINT"),
+            "unexpected interrupt error: {err:#}"
+        );
+
+        let child_pid_text = fs::read_to_string(&child_pid_file).unwrap_or_else(|err| {
+            let size = fs::metadata(&log_file).map(|m| m.len()).unwrap_or(0);
+            panic!(
+                "child pid file was not written: {err}. full log: {} ({} bytes)",
+                log_file.display(),
+                size
+            );
+        });
+        let child_pid: libc::pid_t = child_pid_text.trim().parse().expect("child pid should parse");
+
+        for _ in 0..50 {
+            if !process_is_live(child_pid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let _ = unsafe { libc::kill(child_pid, libc::SIGKILL) };
+        let size = fs::metadata(&log_file).map(|m| m.len()).unwrap_or(0);
+        panic!(
+            "SIGINT-interrupted reviewer child process {child_pid} survived cleanup. full log: {} ({} bytes)",
+            log_file.display(),
+            size
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     #[serial_test::serial(review_process_sigterm)]
     async fn reviewer_process_sigterm_cleans_up_child_process_tree() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -8949,6 +9689,21 @@ mod tests {
     }
 
     #[cfg(unix)]
+    async fn wait_for_text_file(path: &Path, timeout: Duration) -> Option<String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match fs::read_to_string(path) {
+                Ok(contents) if !contents.trim().is_empty() => return Some(contents),
+                Ok(_) | Err(_) => {}
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    #[cfg(unix)]
     fn process_is_live(pid: libc::pid_t) -> bool {
         let output = std::process::Command::new("ps")
             .args(["-o", "stat=", "-p", &pid.to_string()])
@@ -8991,6 +9746,51 @@ mod tests {
         let run_dir = review_run_dir(&args, Path::new("/workspace/repo"));
 
         assert_eq!(run_dir, PathBuf::from("/tmp/ah-review/run-123"));
+    }
+
+    fn init_review_archive_metadata_repo(repo: &Path) -> String {
+        fs::create_dir_all(repo).expect("repo dir");
+        run_git_sync(repo, &["init", "-q", "-b", "main"]);
+        run_git_sync(
+            repo,
+            &["config", "user.email", "archive-metadata@example.invalid"],
+        );
+        run_git_sync(repo, &["config", "user.name", "Archive Metadata"]);
+        fs::write(repo.join("tracked.txt"), "base\n").expect("write base");
+        run_git_sync(repo, &["add", "tracked.txt"]);
+        run_git_sync(repo, &["commit", "-qm", "initial"]);
+        read_workspace_head(repo).expect("initial HEAD")
+    }
+
+    fn archive_test_plan(
+        reviewer: &str,
+        workspace: &Path,
+        output_file: PathBuf,
+        archived_output_file: PathBuf,
+        task_branch: Option<&str>,
+        base_commit: Option<&str>,
+    ) -> ParallelReviewerRun {
+        ParallelReviewerRun {
+            reviewer: reviewer.to_string(),
+            workspace: PreparedReviewWorkspace {
+                exec_path: workspace.to_path_buf(),
+                cleanup_token: None,
+                working_copy: "worktree".to_string(),
+                provider: "git".to_string(),
+                task_branch: task_branch.map(ToOwned::to_owned),
+                base_commit: base_commit.map(ToOwned::to_owned),
+            },
+            prompt_file: workspace.join(format!("{reviewer}.prompt.md")),
+            archived_prompt_file: workspace.join(format!("{reviewer}.archived.prompt.md")),
+            output_file,
+            archived_output_file,
+            remote_patch_file: None,
+            status_file: workspace.join(format!("ah-review-{reviewer}.status")),
+            agent: AgentSoftware::Codex,
+            args: Vec::new(),
+            command: String::new(),
+            recording_env: Vec::new(),
+        }
     }
 
     /// Regression: when a campaign produces reviewer reports in disposable
@@ -9069,6 +9869,266 @@ mod tests {
                 assert_eq!(fs::read_to_string(&archived).expect("read archived"), *body);
             }
         }
+    }
+
+    #[test]
+    fn archive_review_reports_enriches_null_metadata_from_task_branch_head() {
+        let run_dir = tempfile::tempdir().expect("temp dir");
+        let workspace = run_dir.path().join("workspace");
+        let base_commit = init_review_archive_metadata_repo(&workspace);
+        let task_branch = "ah-review-security-secrets-805744fe";
+        run_git_sync(&workspace, &["checkout", "-qb", task_branch]);
+        fs::write(workspace.join("tracked.txt"), "review fix\n").expect("write fix");
+        run_git_sync(&workspace, &["add", "tracked.txt"]);
+        run_git_sync(
+            &workspace,
+            &["commit", "-qm", "review(security-secrets): fix"],
+        );
+        let head_commit = read_workspace_head(&workspace).expect("review HEAD");
+        assert_ne!(base_commit, head_commit);
+
+        let workspace_run_dir = workspace.join("target/ah-review/run");
+        fs::create_dir_all(&workspace_run_dir).expect("workspace run dir");
+        let output_file = workspace_run_dir.join("ah-review-security-secrets.json");
+        let archived_output_file = run_dir.path().join("reports/ah-review-security-secrets.json");
+        fs::write(
+            &output_file,
+            serde_json::json!({
+                "summary": "ok",
+                "branch": null,
+                "commit": null,
+                "blocking_issues": [],
+                "customReviewerField": {
+                    "nested": true
+                },
+                "verdict": "pass"
+            })
+            .to_string(),
+        )
+        .expect("write source report");
+        #[cfg(unix)]
+        fs::set_permissions(&output_file, fs::Permissions::from_mode(0o644))
+            .expect("make source broad");
+
+        let plan = archive_test_plan(
+            "security-secrets",
+            &workspace,
+            output_file,
+            archived_output_file.clone(),
+            Some(task_branch),
+            Some(&base_commit),
+        );
+
+        archive_review_reports(&[plan]).expect("archive report");
+
+        let archived_text = fs::read_to_string(&archived_output_file).expect("archived report");
+        let log_path = write_test_log(
+            "archive_review_reports_enriches_null_metadata_from_task_branch_head",
+            &format!(
+                "workspace={}\narchive={}\ntask_branch={task_branch}\nbase_commit={base_commit}\nhead_commit={head_commit}\narchived_report={archived_text}\n",
+                workspace.display(),
+                archived_output_file.display()
+            ),
+        );
+        let archived_json: Value = serde_json::from_str(&archived_text).unwrap_or_else(|err| {
+            panic!(
+                "archived report should remain valid JSON: {err}; {}",
+                log_failure_hint(&log_path)
+            )
+        });
+        assert_eq!(
+            archived_json["branch"],
+            serde_json::json!(task_branch),
+            "{}",
+            log_failure_hint(&log_path)
+        );
+        assert_eq!(
+            archived_json["commit"],
+            serde_json::json!(head_commit),
+            "{}",
+            log_failure_hint(&log_path)
+        );
+        assert_eq!(
+            archived_json["baseCommit"],
+            serde_json::json!(base_commit),
+            "{}",
+            log_failure_hint(&log_path)
+        );
+        assert_eq!(
+            archived_json["customReviewerField"]["nested"],
+            serde_json::json!(true),
+            "{}",
+            log_failure_hint(&log_path)
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            mode_bits(&archived_output_file),
+            0o600,
+            "{}",
+            log_failure_hint(&log_path)
+        );
+    }
+
+    #[test]
+    fn archive_review_reports_enriches_commit_without_task_branch() {
+        let run_dir = tempfile::tempdir().expect("temp dir");
+        let workspace = run_dir.path().join("workspace");
+        let base_commit = init_review_archive_metadata_repo(&workspace);
+        fs::write(workspace.join("tracked.txt"), "in-place review fix\n").expect("write fix");
+        run_git_sync(&workspace, &["add", "tracked.txt"]);
+        run_git_sync(&workspace, &["commit", "-qm", "review(security-auth): fix"]);
+        let head_commit = read_workspace_head(&workspace).expect("review HEAD");
+        assert_ne!(base_commit, head_commit);
+
+        let workspace_run_dir = workspace.join("target/ah-review/run");
+        fs::create_dir_all(&workspace_run_dir).expect("workspace run dir");
+        let output_file = workspace_run_dir.join("ah-review-security-auth.json");
+        let archived_output_file = run_dir.path().join("reports/ah-review-security-auth.json");
+        fs::write(
+            &output_file,
+            serde_json::json!({
+                "summary": "ok",
+                "branch": null,
+                "commit": null,
+                "customReviewerField": "retained",
+                "verdict": "pass"
+            })
+            .to_string(),
+        )
+        .expect("write source report");
+
+        let plan = archive_test_plan(
+            "security-auth",
+            &workspace,
+            output_file,
+            archived_output_file.clone(),
+            None,
+            Some(&base_commit),
+        );
+
+        archive_review_reports(&[plan]).expect("archive report");
+
+        let archived_text = fs::read_to_string(&archived_output_file).expect("archived report");
+        let log_path = write_test_log(
+            "archive_review_reports_enriches_commit_without_task_branch",
+            &format!(
+                "workspace={}\narchive={}\nbase_commit={base_commit}\nhead_commit={head_commit}\narchived_report={archived_text}\n",
+                workspace.display(),
+                archived_output_file.display()
+            ),
+        );
+        let archived_json: Value = serde_json::from_str(&archived_text).unwrap_or_else(|err| {
+            panic!(
+                "archived report should remain valid JSON: {err}; {}",
+                log_failure_hint(&log_path)
+            )
+        });
+        assert_eq!(
+            archived_json["branch"],
+            Value::Null,
+            "{}",
+            log_failure_hint(&log_path)
+        );
+        assert_eq!(
+            archived_json["commit"],
+            serde_json::json!(head_commit),
+            "{}",
+            log_failure_hint(&log_path)
+        );
+        assert_eq!(
+            archived_json["baseCommit"],
+            serde_json::json!(base_commit),
+            "{}",
+            log_failure_hint(&log_path)
+        );
+        assert_eq!(
+            archived_json["customReviewerField"],
+            serde_json::json!("retained"),
+            "{}",
+            log_failure_hint(&log_path)
+        );
+    }
+
+    #[test]
+    fn archive_review_reports_preserves_existing_non_null_metadata() {
+        let run_dir = tempfile::tempdir().expect("temp dir");
+        let workspace = run_dir.path().join("workspace");
+        let base_commit = init_review_archive_metadata_repo(&workspace);
+        let task_branch = "ah-review-security-auth-12345678";
+        run_git_sync(&workspace, &["checkout", "-qb", task_branch]);
+        fs::write(workspace.join("tracked.txt"), "review fix\n").expect("write fix");
+        run_git_sync(&workspace, &["add", "tracked.txt"]);
+        run_git_sync(&workspace, &["commit", "-qm", "review(security-auth): fix"]);
+        let head_commit = read_workspace_head(&workspace).expect("review HEAD");
+
+        let workspace_run_dir = workspace.join("target/ah-review/run");
+        fs::create_dir_all(&workspace_run_dir).expect("workspace run dir");
+        let output_file = workspace_run_dir.join("ah-review-security-auth.json");
+        let archived_output_file = run_dir.path().join("reports/ah-review-security-auth.json");
+        fs::write(
+            &output_file,
+            serde_json::json!({
+                "summary": "ok",
+                "branch": "reviewer-explicit-branch",
+                "commit": "reviewer-explicit-commit",
+                "baseCommit": "reviewer-explicit-base",
+                "customReviewerField": "retained",
+                "verdict": "pass"
+            })
+            .to_string(),
+        )
+        .expect("write source report");
+
+        let plan = archive_test_plan(
+            "security-auth",
+            &workspace,
+            output_file,
+            archived_output_file.clone(),
+            Some(task_branch),
+            Some(&base_commit),
+        );
+
+        archive_review_reports(&[plan]).expect("archive report");
+
+        let archived_text = fs::read_to_string(&archived_output_file).expect("archived report");
+        let log_path = write_test_log(
+            "archive_review_reports_preserves_existing_non_null_metadata",
+            &format!(
+                "workspace={}\narchive={}\ntask_branch={task_branch}\nbase_commit={base_commit}\nhead_commit={head_commit}\narchived_report={archived_text}\n",
+                workspace.display(),
+                archived_output_file.display()
+            ),
+        );
+        let archived_json: Value = serde_json::from_str(&archived_text).unwrap_or_else(|err| {
+            panic!(
+                "archived report should remain valid JSON: {err}; {}",
+                log_failure_hint(&log_path)
+            )
+        });
+        assert_eq!(
+            archived_json["branch"],
+            serde_json::json!("reviewer-explicit-branch"),
+            "{}",
+            log_failure_hint(&log_path)
+        );
+        assert_eq!(
+            archived_json["commit"],
+            serde_json::json!("reviewer-explicit-commit"),
+            "{}",
+            log_failure_hint(&log_path)
+        );
+        assert_eq!(
+            archived_json["baseCommit"],
+            serde_json::json!("reviewer-explicit-base"),
+            "{}",
+            log_failure_hint(&log_path)
+        );
+        assert_eq!(
+            archived_json["customReviewerField"],
+            serde_json::json!("retained"),
+            "{}",
+            log_failure_hint(&log_path)
+        );
     }
 
     #[test]
@@ -10839,7 +11899,14 @@ mod tests {
     /// The setup is deliberately self-contained: a bare repo serves as the
     /// submodule's "remote" so `git submodule add <path>` works without
     /// network.
-    fn init_repo_with_submodule_fix(workdir: &Path) -> Option<(PathBuf, String, String)> {
+    fn init_repo_with_submodule_fix(workdir: &Path) -> (PathBuf, String, String) {
+        init_repo_with_named_submodule(workdir, "sub")
+    }
+
+    fn init_repo_with_named_submodule(
+        workdir: &Path,
+        submodule_dir: &str,
+    ) -> (PathBuf, String, String) {
         let sub_remote = workdir.join("sub-remote.git");
         fs::create_dir_all(&sub_remote).expect("sub remote dir");
         // Try to create a bare-ish source repo by initializing a regular
@@ -10868,19 +11935,29 @@ mod tests {
         run_git_sync(&parent, &["add", "README.md"]);
         run_git_sync(&parent, &["commit", "-qm", "parent initial"]);
 
-        // Add the submodule. If this fails (e.g. git refuses file:// URLs
-        // even with protocol.file.allow), bail and let the test treat the
-        // submodule case as skipped.
+        // Add the submodule. Fail loudly if this environment cannot create
+        // file-backed submodules; these tests must exercise the guard instead
+        // of silently skipping the submodule case.
         let sub_url = sub_source.display().to_string();
         let add = std::process::Command::new("git")
             .args(["-c", "protocol.file.allow=always"])
-            .args(["submodule", "add", "--", &sub_url, "sub"])
+            .args(["submodule", "add", "--", &sub_url, submodule_dir])
             .current_dir(&parent)
             .output()
             .expect("run git submodule add");
-        if !add.status.success() {
-            return None;
-        }
+        assert!(
+            add.status.success(),
+            "git submodule add for {submodule_dir} in {} failed\nstdout:\n{}\nstderr:\n{}",
+            parent.display(),
+            String::from_utf8_lossy(&add.stdout),
+            String::from_utf8_lossy(&add.stderr)
+        );
+        let sub_checkout = parent.join(submodule_dir);
+        run_git_sync(
+            &sub_checkout,
+            &["config", "user.email", "sub@example.invalid"],
+        );
+        run_git_sync(&sub_checkout, &["config", "user.name", "Sub"]);
         run_git_sync(&parent, &["commit", "-qm", "parent: add sub submodule"]);
         let base = std::process::Command::new("git")
             .args(["rev-parse", "HEAD"])
@@ -10891,19 +11968,13 @@ mod tests {
 
         // Drop the leftover sub-remote dir; we don't actually need it.
         drop(sub_remote);
-        Some((parent, base, "sub".to_string()))
+        (parent, base, submodule_dir.to_string())
     }
 
     #[test]
     fn hallucination_guard_handles_submodule_pointer_changes() {
         let temp = tempfile::tempdir().expect("temp dir");
-        let Some((parent, base, sub)) = init_repo_with_submodule_fix(temp.path()) else {
-            eprintln!(
-                "skipping hallucination_guard_handles_submodule_pointer_changes: \
-                 `git submodule add` not permitted in this test env"
-            );
-            return;
-        };
+        let (parent, base, sub) = init_repo_with_submodule_fix(temp.path());
 
         // Reviewer makes an edit INSIDE the submodule and commits there,
         // then bumps the parent's submodule pointer.
@@ -10942,13 +12013,7 @@ mod tests {
     #[test]
     fn hallucination_guard_rejects_submodule_claim_when_submodule_pointer_unchanged() {
         let temp = tempfile::tempdir().expect("temp dir");
-        let Some((parent, base, sub)) = init_repo_with_submodule_fix(temp.path()) else {
-            eprintln!(
-                "skipping hallucination_guard_rejects_submodule_claim_when_submodule_pointer_unchanged: \
-                 `git submodule add` not permitted in this test env"
-            );
-            return;
-        };
+        let (parent, base, sub) = init_repo_with_submodule_fix(temp.path());
 
         // Reviewer makes some other commit in the parent (no submodule
         // bump) — e.g. edits README.md. The claim that
@@ -10973,6 +12038,109 @@ mod tests {
         assert!(
             message.contains(&claimed),
             "error must name the missing submodule-internal path: {message}"
+        );
+    }
+
+    fn commit_platform_device_handler_fix(parent: &Path, sub: &str) -> String {
+        let sub_root = parent.join(sub);
+        let relative =
+            Path::new("crates").join("ah-vault-sync").join("src").join("device_handlers.rs");
+        let relative_parent = relative.parent().expect("nested test path has parent");
+        fs::create_dir_all(sub_root.join(relative_parent))
+            .expect("create nested platform crate dir");
+        fs::write(sub_root.join(&relative), "// reviewed device handler\n")
+            .expect("write nested platform file");
+        let relative_str = relative.to_str().expect("test path is utf-8").to_string();
+        run_git_sync(&sub_root, &["add", relative_str.as_str()]);
+        run_git_sync(
+            &sub_root,
+            &[
+                "commit",
+                "-qm",
+                "review(security-access-control): harden device handlers",
+            ],
+        );
+        run_git_sync(parent, &["add", sub]);
+        run_git_sync(
+            parent,
+            &[
+                "commit",
+                "-qm",
+                "review(security-access-control): bump platform pointer",
+            ],
+        );
+        relative_str
+    }
+
+    #[test]
+    fn hallucination_guard_accepts_platform_submodule_internal_path_when_gitlink_changed() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (parent, base, sub) = init_repo_with_named_submodule(temp.path(), "platform");
+
+        let relative_str = commit_platform_device_handler_fix(&parent, &sub);
+        let claimed = format!("{sub}/{relative_str}");
+        let report = make_report_with_paths(&[&claimed]);
+        validate_workspace_changed_paths_for_fixes(
+            "security-access-control",
+            &parent,
+            Some(&base),
+            &report,
+        )
+        .expect("platform submodule-internal claim must pass when the gitlink moved and the file is in the submodule diff");
+    }
+
+    #[test]
+    fn hallucination_guard_rejects_unrelated_platform_submodule_internal_path() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (parent, base, sub) = init_repo_with_named_submodule(temp.path(), "platform");
+
+        let _changed_relative = commit_platform_device_handler_fix(&parent, &sub);
+
+        let claimed = format!("{sub}/crates/ah-vault-sync/src/unrelated_device_handlers.rs");
+        let report = make_report_with_paths(&[&claimed]);
+        let error = validate_workspace_changed_paths_for_fixes(
+            "security-access-control",
+            &parent,
+            Some(&base),
+            &report,
+        )
+        .expect_err(
+            "unrelated platform submodule-internal claim must be rejected even when the gitlink moved",
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains(&claimed),
+            "error must name the unrelated submodule-internal path: {message}"
+        );
+    }
+
+    #[test]
+    fn hallucination_guard_rejects_platform_submodule_internal_path_when_checkout_lags_gitlink() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (parent, base, sub) = init_repo_with_named_submodule(temp.path(), "platform");
+        let subbase = read_submodule_sha(&parent, &base, &sub)
+            .expect("read base platform gitlink")
+            .expect("base platform entry is a gitlink");
+
+        let relative_str = commit_platform_device_handler_fix(&parent, &sub);
+        let sub_root = parent.join(&sub);
+        run_git_sync(&sub_root, &["checkout", "-q", &subbase]);
+
+        let claimed = format!("{sub}/{relative_str}");
+        let report = make_report_with_paths(&[&claimed]);
+        let error = validate_workspace_changed_paths_for_fixes(
+            "security-access-control",
+            &parent,
+            Some(&base),
+            &report,
+        )
+        .expect_err(
+            "platform submodule-internal claim must be rejected when checkout lags the gitlink",
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains(&claimed),
+            "error must name the unverified submodule-internal path: {message}"
         );
     }
 
@@ -11702,6 +12870,59 @@ mod tests {
 
     fn fan_out_now() -> chrono::DateTime<chrono::Utc> {
         chrono::DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z").unwrap().into()
+    }
+
+    #[test]
+    fn codebase_default_account_strategy_is_auto_without_override() {
+        let args = common_args();
+        assert_eq!(
+            effective_review_account_strategy(
+                ReviewSubjectKind::Codebase,
+                &args,
+                ah_credentials::SelectionStrategy::Default,
+            ),
+            ah_credentials::SelectionStrategy::Auto
+        );
+    }
+
+    #[test]
+    fn changes_default_account_strategy_stays_default_without_override() {
+        let args = common_args();
+        assert_eq!(
+            effective_review_account_strategy(
+                ReviewSubjectKind::Changes,
+                &args,
+                ah_credentials::SelectionStrategy::Default,
+            ),
+            ah_credentials::SelectionStrategy::Default
+        );
+    }
+
+    #[test]
+    fn explicit_account_strategy_override_wins_for_codebase() {
+        let mut args = common_args();
+        args.accounts_strategy = Some(ah_credentials::SelectionStrategy::Default);
+        assert_eq!(
+            effective_review_account_strategy(
+                ReviewSubjectKind::Codebase,
+                &args,
+                ah_credentials::SelectionStrategy::Auto,
+            ),
+            ah_credentials::SelectionStrategy::Default
+        );
+    }
+
+    #[test]
+    fn configured_non_default_strategy_wins_for_codebase() {
+        let args = common_args();
+        assert_eq!(
+            effective_review_account_strategy(
+                ReviewSubjectKind::Codebase,
+                &args,
+                ah_credentials::SelectionStrategy::RoundRobin,
+            ),
+            ah_credentials::SelectionStrategy::RoundRobin
+        );
     }
 
     #[test]

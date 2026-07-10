@@ -769,6 +769,7 @@ impl AgentSessionDispatcher for QuicExecuteAgentDispatcher {
             prompt: args.prompt.clone(),
             cwd: args.cwd.as_ref().map(|p| p.display().to_string()),
             model: args.model.clone(),
+            acp_agent_cmd: args.acp_agent_cmd.clone(),
             non_interactive: args.non_interactive,
             fs_snapshots: Some(args.fs_snapshots.as_config_str().to_string()),
             credential_files: Vec::new(),
@@ -856,6 +857,11 @@ pub struct VmSessionLaunchRestRequest<'a> {
     pub cwd: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<&'a str>,
+    /// Optional ACP stdio command for `agent = "acp"` launches. The guest
+    /// executor runs this through `ah tui acp-client` so custom ACP agents
+    /// work the same way inside VM/devcontainer sessions as they do locally.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acp_agent_cmd: Option<&'a str>,
     /// Snapshot provider requested for the executor-side workspace. The
     /// remote daemon interprets `auto` as "try AgentFS inside the guest and
     /// fall back when unavailable".
@@ -993,6 +999,7 @@ mod tests {
             parent_session_id: Some("session-parent"),
             cwd: Some("/home/agent/agent-harbor"),
             model: Some("claude-sonnet-4"),
+            acp_agent_cmd: Some("mock-agent --scenario /fixtures/review.yaml"),
             fs_snapshots: Some("agentfs"),
             owner_rest_base_url: Some("http://127.0.0.1:3001"),
             server_url: "http://127.0.0.1:3001",
@@ -1019,6 +1026,10 @@ mod tests {
         assert_eq!(encoded["cpus"], 6);
         assert_eq!(encoded["memory_mb"], 12_288);
         assert_eq!(encoded["disk_gb"], 96);
+        assert_eq!(
+            encoded["acp_agent_cmd"],
+            "mock-agent --scenario /fixtures/review.yaml"
+        );
         assert_eq!(encoded["runtime_env"]["AH_NIX_DEVSHELL"], "ci");
         assert_eq!(encoded["output_files"][0], "target/ah-review/report.json");
     }

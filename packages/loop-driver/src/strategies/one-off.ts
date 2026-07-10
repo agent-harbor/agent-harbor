@@ -23,7 +23,7 @@
 
 import { collectSessionEvents } from '@agent-harbor/sse-client';
 import type { ExecutionStrategy, StrategyExecutionContext, StrategyResult } from '../types.js';
-import { parseAcpCmd, buildExecutionModeFields } from './utils.js';
+import { buildAgentSettingsFields, parseAcpCmd, buildExecutionModeFields } from './utils.js';
 
 // =============================================================================
 // ONE_OFF Strategy Implementation
@@ -102,8 +102,8 @@ export class OneOffStrategy implements ExecutionStrategy {
         throw new Error('No session ID returned from task creation');
       }
 
-      context.setActiveSessionId(sessionId);
-      context.addSessionId(sessionId);
+      await context.setActiveSessionId(sessionId);
+      await context.addSessionId(sessionId);
 
       emit({
         type: 'session_start',
@@ -134,7 +134,7 @@ export class OneOffStrategy implements ExecutionStrategy {
       const lastStatusEvent = statusEvents[statusEvents.length - 1];
       const finalStatus = lastStatusEvent?.status ?? 'unknown';
 
-      context.setActiveSessionId(null);
+      await context.setActiveSessionId(null);
 
       emit({
         type: 'session_end',
@@ -221,9 +221,7 @@ export class OneOffStrategy implements ExecutionStrategy {
         {
           type: config.agentType,
           version: 'latest',
-          settings: {
-            model: config.model,
-          },
+          ...buildAgentSettingsFields(config.model),
           ...(config.acpAgentCmd
             ? {
                 acpStdioLaunchCommand: parseAcpCmd(config.acpAgentCmd),

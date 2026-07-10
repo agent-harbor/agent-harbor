@@ -29,8 +29,9 @@
 //!
 //! - [`DendriteFixture::start().await`] — spawns the subprocess on a
 //!   dynamic HTTP port; waits for `/_matrix/client/versions` to
-//!   respond (cap 60 s — dendrite's initial DB migration takes a few
-//!   seconds).
+//!   respond (cap [`DENDRITE_READY_TIMEOUT`] — dendrite's initial DB
+//!   migration takes a few seconds, but full-suite CPU contention can
+//!   stretch startup substantially).
 //! - [`DendriteFixture::base_url`] — `http://127.0.0.1:<port>`.
 //! - [`DendriteFixture::server_name`] — `test.local` (constant).
 //! - [`DendriteFixture::create_user`] — registers a new user (open
@@ -74,6 +75,7 @@ pub struct DendriteFixture {
 }
 
 pub const DENDRITE_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DENDRITE_READY_TIMEOUT: Duration = Duration::from_secs(180);
 
 pub fn dendrite_http_client() -> reqwest::Client {
     reqwest::Client::builder()
@@ -84,7 +86,8 @@ pub fn dendrite_http_client() -> reqwest::Client {
 
 impl DendriteFixture {
     /// Spawn dendrite on a dynamic port; return once
-    /// `/_matrix/client/versions` responds (max 60 s wait).
+    /// `/_matrix/client/versions` responds (bounded by
+    /// [`DENDRITE_READY_TIMEOUT`]).
     pub async fn start() -> Self {
         let port = pick_free_port();
         Self::start_on_port(port).await
@@ -192,14 +195,15 @@ impl DendriteFixture {
         // 4. Poll `/_matrix/client/versions` until it responds 200.
         //    dendrite's initial DB migration takes a few seconds, but on a
         //    heavily-loaded host the subprocess + migration is CPU-starved and
-        //    can take much longer; 60 s keeps this readiness wait robust under
+        //    can take much longer; keep this readiness wait robust under
         //    full-workspace contention while still failing loudly if dendrite
         //    never comes up.
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + DENDRITE_READY_TIMEOUT;
         loop {
             if Instant::now() > deadline {
                 panic!(
-                    "dendrite subprocess did not become ready within 60s (HTTP at {})",
+                    "dendrite subprocess did not become ready within {:?} (HTTP at {})",
+                    DENDRITE_READY_TIMEOUT,
                     fixture.base_url(),
                 );
             }
@@ -440,5 +444,20 @@ impl Drop for DendriteFixture {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+#[cfg(test)]
+mod readiness_budget_tests {
+    use super::DENDRITE_READY_TIMEOUT;
+    use std::time::Duration;
+
+    #[test]
+    fn dendrite_readiness_timeout_leaves_nextest_fixture_headroom() {
+        assert!(
+            DENDRITE_READY_TIMEOUT >= Duration::from_secs(180),
+            "Dendrite startup can be CPU-starved by the full Rust suite and \
+             must have enough fixture-level headroom to emit diagnostics"
+        );
     }
 }

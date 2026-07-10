@@ -996,6 +996,34 @@ Optional fields (present only when available):
 
 Response `404 Not Found` when the task does not exist.
 
+#### Stream Task Events
+
+- `GET /api/v1/tasks/{id}/events`
+
+Streams Server-Sent Events for the task's current sessions. The server replays
+historical session events first, ordered by event timestamp, then follows live
+session event broadcasters for sessions known when the stream is opened.
+
+Each SSE frame uses event type `session`; the `data` payload is the public
+session-event JSON shape with task-level attribution fields added:
+
+```json
+{
+  "type": "log",
+  "level": "info",
+  "message": "Running focused test",
+  "timestamp": 1783328483163,
+  "task_id": "01HVZ6K9T1N8S6M3V3Q3F0X5A1",
+  "session_id": "01HVZ6M2..."
+}
+```
+
+The stream accepts the same durable history cursor style as session SSE:
+
+- `after`: skip replay events with cursor ids less than or equal to this value.
+
+Response `404 Not Found` when the task does not exist.
+
 #### Get Task Sessions (DAG)
 
 - `GET /api/v1/tasks/{id}/sessions`

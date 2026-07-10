@@ -53,6 +53,10 @@ use ah_rest_api_contract::{
 
 /// How often the await-enrollment loop polls the presence registry.
 const ENROLLMENT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Short grace period for single-user parent recordings that are being
+/// registered by the local recorder while a VM launch starts.
+const PARENT_SESSION_LOCAL_MATERIAL_WAIT: Duration = Duration::from_secs(1);
+const PARENT_SESSION_LOCAL_MATERIAL_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Default tenant id stamped onto a minted bootstrap token when the
 /// request body doesn't pin one.
@@ -143,6 +147,11 @@ pub struct VmSessionLaunchRequest {
     /// Optional model override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Optional ACP stdio command for `agent = "acp"` launches. The executor
+    /// uses this to bridge arbitrary ACP-compatible agents through
+    /// `ah tui acp-client` inside the VM/container.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_agent_cmd: Option<String>,
     /// Snapshot provider requested for the executor-side workspace. `auto`
     /// lets the executor choose its best in-guest provider, which currently
     /// means trying AgentFS and falling back when the daemon is unavailable.
@@ -352,8 +361,12 @@ pub async fn launch(
     // tenant would then dispatch over the attacker's QUIC channel; a follow-up
     // delete/stop on the attacker's VM session would also drop the legitimate
     // route via `forget_executor_session_route`'s parent fan-out.
-    if let Err(response) =
-        verify_parent_session_ownership(&state, &tenant_id, req.parent_session_id.as_deref()).await
+    if let Err(response) = verify_parent_session_ownership(
+        &state,
+        tenant_ctx.tenant_id().as_str(),
+        req.parent_session_id.as_deref(),
+    )
+    .await
     {
         return response;
     }
@@ -663,7 +676,7 @@ pub async fn launch(
     };
     if vm_session_launch_response_is_terminal(&response) {
         if let Err(detail) =
-            teardown_active_vm_session_launch(&state, &session_id, "terminal VM session response")
+            teardown_terminal_vm_session_launch(&state, &session_id, "terminal VM session response")
                 .await
         {
             warn!(
@@ -694,9 +707,36 @@ pub(crate) async fn teardown_active_vm_session_launch(
     session_id: &str,
     reason: &str,
 ) -> Result<bool, String> {
+    teardown_active_vm_session_launch_with_route_cleanup(state, session_id, reason, true).await
+}
+
+async fn teardown_terminal_vm_session_launch(
+    state: &AppState,
+    session_id: &str,
+    reason: &str,
+) -> Result<bool, String> {
+    teardown_active_vm_session_launch_with_route_cleanup(state, session_id, reason, false).await
+}
+
+async fn teardown_active_vm_session_launch_with_route_cleanup(
+    state: &AppState,
+    session_id: &str,
+    reason: &str,
+    forget_routes: bool,
+) -> Result<bool, String> {
     let spec = state.active_vm_session_launches.lock().await.remove(session_id);
     let expected_executor_id = spec.as_ref().map(|spec| spec.vm_name.clone());
-    forget_executor_session_route(state, session_id, expected_executor_id.as_deref(), reason).await;
+    if forget_routes {
+        forget_executor_session_route(state, session_id, expected_executor_id.as_deref(), reason)
+            .await;
+    } else {
+        tracing::debug!(
+            session_id,
+            expected_executor_id,
+            reason,
+            "preserving executor session route during terminal VM session cleanup"
+        );
+    }
     let Some(spec) = spec else {
         return Ok(false);
     };
@@ -971,6 +1011,8 @@ async fn record_vm_session_state(
                     forked_from: None,
                     agentfs_branch_id: None,
                     base_snapshot: None,
+                    starting_point_selection: None,
+                    starting_point_fallback_reason: None,
                     head_snapshot: None,
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{session_id}"),
@@ -1103,18 +1145,59 @@ async fn verify_parent_session_ownership(
         state.config.deployment_mode,
         crate::config::DeploymentMode::SingleUser
     );
+
+    if parent_session_ownership_visible(state, tenant_id, parent_id, allow_unscoped).await? {
+        return Ok(());
+    }
+
+    if allow_unscoped {
+        let started = Instant::now();
+        let deadline = started + PARENT_SESSION_LOCAL_MATERIAL_WAIT;
+        while Instant::now() < deadline {
+            tokio::time::sleep(PARENT_SESSION_LOCAL_MATERIAL_POLL_INTERVAL).await;
+            if parent_session_ownership_visible(state, tenant_id, parent_id, allow_unscoped).await?
+            {
+                debug!(
+                    parent_session_id = %parent_id,
+                    tenant_id = %tenant_id,
+                    waited_ms = started.elapsed().as_millis(),
+                    "vm-sessions/launch: accepted parent_session_id after local recording material became visible"
+                );
+                return Ok(());
+            }
+        }
+    }
+
+    warn!(
+        parent_session_id = %parent_id,
+        tenant_id = %tenant_id,
+        "vm-sessions/launch: refusing parent_session_id the authenticated tenant does not own"
+    );
+    Err(err(
+        StatusCode::FORBIDDEN,
+        "parent_session_forbidden",
+        "vm-sessions/launch parent_session_id must reference a session owned by the authenticated tenant",
+    ))
+}
+
+async fn parent_session_ownership_visible(
+    state: &AppState,
+    tenant_id: &str,
+    parent_id: &str,
+    allow_unscoped: bool,
+) -> Result<bool, axum::response::Response> {
     match state
         .session_store
         .get_session_for_tenant(parent_id, tenant_id, allow_unscoped)
         .await
     {
-        Ok(Some(_)) => Ok(()),
+        Ok(Some(_)) => Ok(true),
         Ok(None) => {
             if allow_unscoped {
                 if let Ok(tenant_uuid) = TenantId::new(tenant_id) {
                     let tenant_ctx = TenantContext::new(tenant_uuid);
                     match legacy_session_material_exists(state, &tenant_ctx, parent_id).await {
-                        Ok(true) => return Ok(()),
+                        Ok(true) => return Ok(true),
                         Ok(false) => {}
                         Err(error) => {
                             warn!(
@@ -1132,16 +1215,7 @@ async fn verify_parent_session_ownership(
                     }
                 }
             }
-            warn!(
-                parent_session_id = %parent_id,
-                tenant_id = %tenant_id,
-                "vm-sessions/launch: refusing parent_session_id the authenticated tenant does not own"
-            );
-            Err(err(
-                StatusCode::FORBIDDEN,
-                "parent_session_forbidden",
-                "vm-sessions/launch parent_session_id must reference a session owned by the authenticated tenant",
-            ))
+            Ok(false)
         }
         Err(error) => {
             warn!(
@@ -1457,6 +1531,7 @@ fn execute_agent_request_for_launch(
         prompt: req.prompt.clone(),
         cwd: req.cwd.clone(),
         model: req.model.clone(),
+        acp_agent_cmd: req.acp_agent_cmd.clone(),
         non_interactive: true,
         fs_snapshots: req.fs_snapshots.clone(),
         credential_files: req.credential_files.clone(),
@@ -1578,6 +1653,7 @@ mod tests {
             parent_session_id: None,
             cwd: Some("/home/agent/agent-harbor".to_string()),
             model: Some("default".to_string()),
+            acp_agent_cmd: None,
             fs_snapshots: Some("auto".to_string()),
             server_url: "http://127.0.0.1:3001".to_string(),
             owner_rest_base_url: None,
@@ -1781,6 +1857,77 @@ mod tests {
             router.route_session(parent_session_id).await.is_none(),
             "terminal launch teardown must forget the parent route alias"
         );
+    }
+
+    #[tokio::test]
+    async fn terminal_vm_session_cleanup_preserves_parent_route_alias_for_inspection() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock deps");
+        let mut state = deps.into_state();
+        let presence = Arc::new(crate::executor_presence::ExecutorPresenceRegistry::new(
+            crate::executor_presence::PresenceConfig::tight_for_tests(),
+        ));
+        let launcher = crate::vm_session_launcher::StubVmSessionLauncher::new(presence);
+        state.vm_session_launcher = launcher.clone();
+
+        let router = Arc::new(crate::executor_routing::StaticExecutorRouter::new());
+        let client: Arc<dyn crate::executor_routing::ExecutorPullClient> =
+            Arc::new(RouteCleanupStubClient);
+        let session_id = "vm-session-terminal-preserve-route";
+        let parent_session_id = "parent-recording-terminal-preserve-route";
+        let executor_id = "vm-terminal-preserve-route";
+        router.set_executor_route(session_id, executor_id, client.clone()).await;
+        router
+            .set_executor_route_alias(parent_session_id, session_id, executor_id, client)
+            .await;
+        state.executor_session_router =
+            Some(router.clone() as Arc<dyn crate::executor_routing::ExecutorSessionRouter>);
+
+        let mut request = sample_request(Some("review focus"));
+        request.parent_session_id = Some(parent_session_id.to_string());
+        record_vm_session_state(
+            &state,
+            &request,
+            session_id,
+            DEFAULT_TENANT_ID,
+            Some(DEFAULT_PROJECT_ID),
+            VmSessionRecordUpdate::new(
+                SessionStatus::Running,
+                &[],
+                VmSessionRecordMode::InsertOrUpdate,
+            ),
+        )
+        .await;
+        remember_active_vm_session_launch(&state, session_id, sample_launch_spec(executor_id))
+            .await;
+
+        let tore_down =
+            teardown_terminal_vm_session_launch(&state, session_id, "terminal VM session response")
+                .await
+                .expect("teardown should succeed");
+
+        assert!(tore_down, "active launch spec should be torn down");
+        assert_eq!(
+            launcher.recorded_teardown_calls().await,
+            vec![executor_id.to_string()],
+            "terminal cleanup must still tear down the VM/container resource"
+        );
+        match router.route_session(parent_session_id).await {
+            Some(crate::executor_routing::ExecutorRoute::Executor {
+                executor_id: routed_executor_id,
+                executor_session_id,
+                ..
+            }) => {
+                assert_eq!(routed_executor_id, executor_id);
+                assert_eq!(
+                    executor_session_id, session_id,
+                    "parent recording alias must keep forwarding inspection RPCs to the VM child session"
+                );
+            }
+            other => panic!("parent route alias should survive terminal cleanup: {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -2091,6 +2238,30 @@ mod tests {
             prompt.as_deref(),
             Some("full review prompt with generated context"),
             "the remote agent must still receive the full execution prompt"
+        );
+    }
+
+    #[test]
+    fn execute_agent_request_preserves_acp_stdio_command() {
+        let mut request = sample_request(Some("review focus"));
+        request.agent = "acp".to_string();
+        request.acp_agent_cmd =
+            Some("mock-agent --scenario '/workspace/security review.yaml'".to_string());
+
+        let PullRpcRequest::ExecuteAgent {
+            agent,
+            acp_agent_cmd,
+            ..
+        } = execute_agent_request_for_launch(&request, "vm-session-acp")
+        else {
+            panic!("expected ExecuteAgent request");
+        };
+
+        assert_eq!(agent, "acp");
+        assert_eq!(
+            acp_agent_cmd.as_deref(),
+            Some("mock-agent --scenario '/workspace/security review.yaml'"),
+            "VM/devcontainer ACP launches must carry the requested stdio command to the executor"
         );
     }
 

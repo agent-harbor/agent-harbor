@@ -131,6 +131,23 @@ pub enum SystemCommands {
     /// Exit code 0 = all prerequisites satisfied; non-zero = something
     /// to fix.  Each failed check prints an actionable next step.
     CheckFusePassthrough,
+    /// macOS-only: perform the reboot-free `fskitd` reset via the privileged
+    /// daemon (Task-Resource-Management M0).
+    ///
+    /// The root `ah-fs-snapshots-daemon` detects phantom `livefsd`
+    /// registrations + `fskitd` descriptor exhaustion, refuses if a live
+    /// `AgentHarborFS` mount is present, then `killall fskitd`, clears the stale
+    /// `livefsd` registry while it is down, and reclaims the now-unpinned cache
+    /// attachments. Without `--force` it is a no-op unless a reset is warranted.
+    /// This replaces the `scripts/reset-fskitd.sh` escalation for daemon-managed
+    /// hosts.
+    ResetFskitd {
+        /// Reset even if no phantoms/exhaustion are detected. The live-mount
+        /// safety gate still applies (a live `AgentHarborFS` mount always
+        /// refuses the reset).
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 impl SystemCommands {
@@ -158,8 +175,40 @@ impl SystemCommands {
                 block_size,
             } => configure_fskit_backstore(mount_point, capacity_mb, block_size).await,
             SystemCommands::CheckFusePassthrough => check_fuse_passthrough().await,
+            SystemCommands::ResetFskitd { force } => reset_fskitd(force).await,
         }
     }
+}
+
+/// Ask the privileged daemon to perform the reboot-free `fskitd` reset
+/// (Task-Resource-Management M0). Prints the daemon's status message; a refusal
+/// (e.g. a live `AgentHarborFS` mount) or transport failure is surfaced as an
+/// error.
+#[cfg(target_os = "macos")]
+async fn reset_fskitd(force: bool) -> Result<()> {
+    use ah_fs_snapshots_daemon::client::DaemonClient;
+
+    let client = DaemonClient::new();
+    // The client I/O is blocking; run it off the async runtime.
+    let outcome: std::result::Result<String, ah_fs_snapshots_daemon::client::DaemonError> =
+        tokio::task::spawn_blocking(move || client.reset_fskitd(force))
+            .await
+            .map_err(|e| anyhow::anyhow!("fskitd reset task failed to join: {e}"))?;
+
+    match outcome {
+        Ok(message) => {
+            println!("{message}");
+            Ok(())
+        }
+        Err(err) => {
+            anyhow::bail!("fskitd reset failed: {err}");
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn reset_fskitd(_force: bool) -> Result<()> {
+    anyhow::bail!("ah system reset-fskitd is only supported on macOS");
 }
 
 /// Result of one prerequisite check.  `ok` is true when the check passed
@@ -560,15 +609,22 @@ async fn unmount_fskit(
 ) -> Result<()> {
     use agentfs::hdiutil::detach_device;
 
-    // 1. Unmount (force fallback) if mounted.
+    // 1. Unmount CLEANLY if mounted. Never force-unmount an FSKit mount: a
+    //    forced unmount (`umount -f` / `diskutil unmount force`) does not tear
+    //    down the FileProvider-backed volume — it leaves a zombie that stays
+    //    registered in livefsd (blocking the next mount at this path with
+    //    LiveFS error 516) and keeps the device pinned. A clean umount removes
+    //    the registration and releases the device.
     if is_mount_point_mounted(&mount_point).await? {
-        if !run_umount(&mount_point, false).await {
-            println!("Normal unmount failed, trying force unmount...");
-            if !run_umount(&mount_point, true).await {
-                eprintln!("WARNING: Failed to unmount {}", mount_point.display());
-            }
-        } else {
+        if run_umount(&mount_point).await {
             println!("Unmounted {}", mount_point.display());
+        } else {
+            eprintln!(
+                "WARNING: clean unmount of {} failed; refusing to force-unmount \
+                 (would leave a zombie livefsd registration). A fskitd reset may \
+                 be required.",
+                mount_point.display()
+            );
         }
     } else {
         println!("Mount point {} was not mounted", mount_point.display());
@@ -746,14 +802,57 @@ async fn run_mount_with_retry(device: &str, mount_point: &std::path::Path) -> Re
     )
 }
 
+/// Run a CLEAN `umount` (never `-f`). Forcing does not tear down a
+/// FileProvider-backed FSKit volume; it leaves a zombie livefsd registration.
 #[cfg(target_os = "macos")]
-async fn run_umount(mount_point: &std::path::Path, force: bool) -> bool {
+async fn run_umount(mount_point: &std::path::Path) -> bool {
     use tokio::process::Command;
 
-    let mut cmd = Command::new("umount");
-    if force {
-        cmd.arg("-f");
+    Command::new("umount")
+        .arg(mount_point)
+        .output()
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+// The only test here is non-macOS (reset-fskitd is macOS-only, so the
+// unsupported-platform assertion only applies off-macOS); gate the whole module
+// so macOS builds don't trip `-D warnings` on the then-unused helper + imports.
+#[cfg(all(test, not(target_os = "macos")))]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn write_test_log(test_name: &str, body: &str) -> PathBuf {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before UNIX_EPOCH")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "ah-test-system-{test_name}-{}-{now}.log",
+            std::process::id()
+        ));
+        std::fs::write(&path, body).expect("write test log");
+        path
     }
-    cmd.arg(mount_point);
-    cmd.output().await.map(|o| o.status.success()).unwrap_or(false)
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn reset_fskitd_reports_unsupported_platform() {
+        let _log_path = write_test_log(
+            "reset-fskitd-unsupported-platform",
+            "verifies reset-fskitd does not require the macOS daemon client on non-macOS builds\n",
+        );
+
+        let error = reset_fskitd(false)
+            .await
+            .expect_err("non-macOS reset-fskitd should report unsupported platform");
+
+        assert!(
+            error.to_string().contains("only supported on macOS"),
+            "unsupported-platform error should be explicit: {error}"
+        );
+    }
 }

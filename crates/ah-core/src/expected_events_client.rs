@@ -77,9 +77,9 @@ pub enum ExpectedEventRequest {
     SessionEnd(Vec<u8>),
     /// Full LLM API call notification (for comprehensive request tracking).
     ///
-    /// Placeholder variant to keep SSZ union indices aligned with the proxy-side
-    /// `ExpectedEventRequest` enum. The LlmApiCall data is currently unused on
-    /// the client side but must occupy position 2 in the union.
+    /// Must remain SSZ-compatible with the proxy-side `ExpectedEventRequest`
+    /// enum; the recorder consumes this variant into durable AHR `LlmRequest`
+    /// session events.
     LlmApiCall(LlmApiCallData),
     /// Sub-agent boundary notification (start or end of sub-agent context).
     ///
@@ -98,6 +98,72 @@ pub enum ExpectedEventRequest {
     /// carried** — only its neutral placeholder name, counts, direction, and a
     /// non-sensitive reason.
     Shielding(ShieldingEventData),
+    /// An agent-initiated question the proxy extracted from a genuine question
+    /// tool call BEFORE the agent rendered it (the earliest signal).
+    ///
+    /// Mirrors the proxy-side variant so SSZ union indices stay aligned. The
+    /// recorder consumes this to give the native-TUI question pipe the
+    /// authoritative question content (prompt, kind, options, `tool_use_id`) —
+    /// the recognizer then only signals readiness + confirmation.
+    QuestionAsked(QuestionEventData),
+}
+
+/// Kind discriminator for [`QuestionEventData::kind`]. Mirrors the proxy side.
+pub mod question_kinds {
+    /// Free-form text answer.
+    pub const FREE_FORM: u8 = 0;
+    /// Single-choice selection.
+    pub const SINGLE_CHOICE: u8 = 1;
+    /// Multi-choice selection.
+    pub const MULTI_CHOICE: u8 = 2;
+    /// Yes/no confirmation.
+    pub const CONFIRMATION: u8 = 3;
+}
+
+/// The authoritative content of an agent-initiated question extracted by the
+/// proxy from the genuine question tool call.
+///
+/// This mirrors the type in llm-api-proxy for SSZ compatibility. `options_json`
+/// is a JSON-encoded array of `{ id?, label, description? }` objects (empty for
+/// free-form / confirmation).
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct QuestionEventData {
+    /// Session identifier (UTF-8 encoded).
+    pub session_id: Vec<u8>,
+    /// The genuine question tool's name (UTF-8).
+    pub tool_name: Vec<u8>,
+    /// Tool use / question id (UTF-8).
+    pub tool_use_id: Vec<u8>,
+    /// Question kind (see [`question_kinds`]).
+    pub kind: u8,
+    /// The exact prompt text (UTF-8).
+    pub prompt: Vec<u8>,
+    /// JSON-encoded option array. Empty for free-form / confirmation.
+    pub options_json: Vec<u8>,
+    /// Timestamp when the question was extracted (ns since Unix epoch).
+    pub received_at_ns: u64,
+}
+
+impl QuestionEventData {
+    /// Get the session ID as a string.
+    pub fn session_id_str(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.session_id)
+    }
+
+    /// Get the tool name as a string.
+    pub fn tool_name_str(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.tool_name)
+    }
+
+    /// Get the tool use id as a string.
+    pub fn tool_use_id_str(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.tool_use_id)
+    }
+
+    /// Get the prompt as a string.
+    pub fn prompt_str(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.prompt)
+    }
 }
 
 /// Kind discriminator for [`ShieldingEventData`]. Mirrors the proxy side.
@@ -625,6 +691,37 @@ mod tests {
             assert_eq!(got.direction_str(), "none");
         } else {
             panic!("Expected Shielding variant");
+        }
+    }
+
+    /// Test SSZ encoding and decoding of ExpectedEventRequest::QuestionAsked.
+    ///
+    /// Guards the SSZ union-index alignment with the proxy-side enum: a
+    /// `QuestionAsked` payload encoded on the proxy must decode here as the same
+    /// variant (both enums append it as the last variant). The recorder converts
+    /// this into the native-TUI pipe's authoritative question content.
+    #[test]
+    fn test_expected_event_request_question_asked_roundtrip() {
+        let data = QuestionEventData {
+            session_id: b"sess-q".to_vec(),
+            tool_name: b"request_user_input".to_vec(),
+            tool_use_id: b"auth_method".to_vec(),
+            kind: question_kinds::SINGLE_CHOICE,
+            prompt: b"Which auth method?".to_vec(),
+            options_json: br#"[{"label":"JWT (Recommended)","description":"Stateless"}]"#.to_vec(),
+            received_at_ns: 1_706_300_000_000_000_000,
+        };
+        let request = ExpectedEventRequest::QuestionAsked(data.clone());
+        let encoded = request.as_ssz_bytes();
+        let decoded = ExpectedEventRequest::from_ssz_bytes(&encoded).expect("Failed to decode");
+        assert_eq!(decoded, request);
+        if let ExpectedEventRequest::QuestionAsked(got) = decoded {
+            assert_eq!(got, data);
+            assert_eq!(got.tool_name_str().unwrap(), "request_user_input");
+            assert_eq!(got.prompt_str().unwrap(), "Which auth method?");
+            assert_eq!(got.kind, question_kinds::SINGLE_CHOICE);
+        } else {
+            panic!("Expected QuestionAsked variant");
         }
     }
 

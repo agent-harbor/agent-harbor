@@ -275,7 +275,7 @@ function formatSummary(data: DumpData): string {
     lines.push(`- **Workspace**: \`${data.config.workspace}\``);
     lines.push(`- **Prompt**: ${truncate(data.config.prompt, 100)}`);
     lines.push(`- **Agent**: ${data.config.agentType}`);
-    lines.push(`- **Model**: ${data.config.model}`);
+    lines.push(`- **Model**: ${data.config.model ?? '(agent default)'}`);
   }
 
   if (data.loopState) {

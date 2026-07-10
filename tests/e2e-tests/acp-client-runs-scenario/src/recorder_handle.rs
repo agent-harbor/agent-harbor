@@ -14,7 +14,7 @@
 //!     │
 //!     └─► RecorderHandle (ah agent record)
 //!         ├─► PTY master (wrapped agent)
-//!         ├─► IPC socket (snapshot requests, input injection)
+//!         ├─► session socket (input injection via TaskManagerMessage)
 //!         ├─► .ahr output file (recording)
 //!         └─► Task manager socket (event streaming)
 //! ```
@@ -38,25 +38,26 @@
 //!     options,
 //! ).await?;
 //!
-//! // Inject input to the agent via IPC
+//! // Inject input to the agent via the session socket
 //! recorder.inject_input("Create a hello world file\n").await?;
-//!
-//! // Request a snapshot
-//! let snapshot = recorder.request_snapshot("after_prompt").await?;
 //!
 //! // Cleanup
 //! recorder.kill().await?;
 //! ```
 //!
-//! # IPC Protocol
+//! # Session-socket protocol
 //!
-//! The recorder exposes an IPC socket for:
-//! - `InjectInput`: Send input bytes to the agent's PTY
-//! - `RequestSnapshot`: Trigger a snapshot with optional label
-//! - `GetState`: Query current terminal state
-//!
-//! See `specs/Public/ah-agent-record.md` for the full IPC protocol specification.
+//! Input injection speaks the CURRENT `ah agent record` wire protocol: the
+//! recorder binds a **session socket** (`--session-socket <path>`,
+//! `setup_session_socket` in `crates/ah-tui/src/record.rs`) and reads
+//! length-prefixed SSZ [`TaskManagerMessage`] frames from any follower that
+//! connects. To inject keystrokes the handle connects to that socket and writes
+//! a [`TaskManagerMessage::InjectInput`] frame (4-byte little-endian length
+//! prefix + SSZ payload); the recorder forwards the bytes to the wrapped agent's
+//! PTY. The obsolete `--ipc-socket` + JSON inject protocol no longer exists on
+//! the `ah agent record` CLI and has been removed here.
 
+use ah_core::task_manager_wire::TaskManagerMessage;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -85,10 +86,12 @@ pub struct RecorderOptions {
     /// Should be true for automated tests.
     pub headless: bool,
 
-    /// Custom IPC socket path.
+    /// Custom session socket path (passed to `ah agent record --session-socket`).
     ///
-    /// If not set, a temporary socket is created automatically.
-    pub ipc_socket: Option<PathBuf>,
+    /// If not set, a temporary socket path is created automatically. The
+    /// recorder binds this socket and reads length-prefixed SSZ
+    /// [`TaskManagerMessage`] frames from it for input injection.
+    pub session_socket: Option<PathBuf>,
 
     /// Environment variables to pass to the agent.
     pub env_vars: Vec<(String, String)>,
@@ -98,6 +101,29 @@ pub struct RecorderOptions {
 
     /// Terminal size (rows).
     pub rows: Option<u16>,
+
+    /// Agent-software identifier passed to `ah agent record --agent-software`.
+    ///
+    /// Selects the native-TUI question recognizer the recorder's question pipe
+    /// (Agent-Question-Automation M12) uses for this recording. `None` leaves the
+    /// pipe inert.
+    pub agent_software: Option<String>,
+
+    /// Enable the recorder's unattended native-TUI question pipe
+    /// (`--native-tui-auto-answer`): the Manager answers a rendered question by
+    /// injecting the selection keystrokes into the PTY.
+    pub native_tui_auto_answer: bool,
+
+    /// Pass `--no-monitoring` to the recorder, which disables request/command
+    /// monitoring — most importantly the LD_PRELOAD command-trace shim
+    /// (`libah_command_trace_shim`) that is otherwise injected into every agent
+    /// child process. For Bun/Ink agents (amp) the shim both floods the PTY with
+    /// its own INFO logging (corrupting the render the question recognizer reads)
+    /// AND hooks every syscall of the runtime, ballooning the RivetKit bootstrap
+    /// far past the composer-ready settle so the injected prompt is dropped. The
+    /// native-TUI question pipe (`--agent-software` + `--native-tui-auto-answer`)
+    /// is INDEPENDENT of monitoring, so it stays fully functional.
+    pub no_monitoring: bool,
 }
 
 /// Response from a snapshot request.
@@ -134,11 +160,11 @@ pub struct RecorderHandle {
     /// The recorder process.
     process: Child,
 
-    /// IPC socket path for communication.
-    ipc_socket: PathBuf,
+    /// Session socket path for input injection (`--session-socket`).
+    session_socket: PathBuf,
 
-    /// Whether we own the IPC socket (should clean up on drop).
-    owns_ipc_socket: bool,
+    /// Whether we own the session socket (should clean up on drop).
+    owns_session_socket: bool,
 
     /// Task manager socket for event streaming (if configured).
     task_manager_socket: Option<PathBuf>,
@@ -157,8 +183,8 @@ pub struct RecorderHandle {
 impl std::fmt::Debug for RecorderHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RecorderHandle")
-            .field("ipc_socket", &self.ipc_socket)
-            .field("owns_ipc_socket", &self.owns_ipc_socket)
+            .field("session_socket", &self.session_socket)
+            .field("owns_session_socket", &self.owns_session_socket)
             .field("task_manager_socket", &self.task_manager_socket)
             .field("ahr_file", &self.ahr_file)
             .field("pid", &self.process.id())
@@ -192,8 +218,8 @@ impl RecorderHandle {
     ) -> Result<Self> {
         info!("Spawning ah agent record for command: {}", agent_cmd);
 
-        // Determine IPC socket path
-        let (ipc_socket, owns_ipc_socket) = if let Some(ref path) = options.ipc_socket {
+        // Determine session socket path (passed as `--session-socket`).
+        let (session_socket, owns_session_socket) = if let Some(ref path) = options.session_socket {
             (path.clone(), false)
         } else {
             // Create a temporary socket path
@@ -223,7 +249,11 @@ impl RecorderHandle {
             cmd.arg("--task-manager-socket").arg(socket);
         }
 
-        cmd.arg("--ipc-socket").arg(&ipc_socket);
+        // Current `ah agent record` CLI: `--session-socket` binds the socket that
+        // followers (and this handle) connect to for length-prefixed SSZ
+        // `TaskManagerMessage` frames (input injection / resize). The old
+        // `--ipc-socket` + JSON protocol no longer exists.
+        cmd.arg("--session-socket").arg(&session_socket);
 
         if options.headless {
             cmd.arg("--headless");
@@ -235,6 +265,19 @@ impl RecorderHandle {
 
         if let Some(rows) = options.rows {
             cmd.arg("--rows").arg(rows.to_string());
+        }
+
+        // Native-TUI question pipe (Agent-Question-Automation M12): thread the
+        // agent identity so the recorder selects the right recognizer, and enable
+        // unattended auto-answer when requested.
+        if let Some(ref agent_software) = options.agent_software {
+            cmd.arg("--agent-software").arg(agent_software);
+        }
+        if options.native_tui_auto_answer {
+            cmd.arg("--native-tui-auto-answer");
+        }
+        if options.no_monitoring {
+            cmd.arg("--no-monitoring");
         }
 
         // Add environment variables
@@ -253,8 +296,8 @@ impl RecorderHandle {
         cmd.stderr(Stdio::piped());
 
         debug!(
-            "Spawning recorder with IPC socket: {}",
-            ipc_socket.display()
+            "Spawning recorder with session socket: {}",
+            session_socket.display()
         );
 
         let mut process = cmd.spawn().context("Failed to spawn ah agent record")?;
@@ -262,7 +305,7 @@ impl RecorderHandle {
 
         info!(
             pid = pid,
-            ipc_socket = %ipc_socket.display(),
+            session_socket = %session_socket.display(),
             "ah agent record process spawned"
         );
 
@@ -280,13 +323,13 @@ impl RecorderHandle {
             })
         });
 
-        // Wait for IPC socket to be ready
-        Self::wait_for_ipc_socket(&ipc_socket, Duration::from_secs(10)).await?;
+        // Wait for the session socket to be ready
+        Self::wait_for_session_socket(&session_socket, Duration::from_secs(10)).await?;
 
         Ok(Self {
             process,
-            ipc_socket,
-            owns_ipc_socket,
+            session_socket,
+            owns_session_socket,
             task_manager_socket: options.task_manager_socket,
             ahr_file: options.out_file,
             stdin,
@@ -294,35 +337,38 @@ impl RecorderHandle {
         })
     }
 
-    /// Wait for the IPC socket to become available.
+    /// Wait for the session socket to become available.
     ///
     /// Uses a try-connect loop instead of checking filesystem presence, since
     /// Windows named pipes have no filesystem entry to check.
-    async fn wait_for_ipc_socket(socket_path: &Path, timeout_duration: Duration) -> Result<()> {
+    async fn wait_for_session_socket(socket_path: &Path, timeout_duration: Duration) -> Result<()> {
         let start = tokio::time::Instant::now();
 
         loop {
             match ah_ipc::connect(socket_path).await {
                 Ok(_) => {
-                    debug!("IPC socket ready: {}", socket_path.display());
+                    debug!("Session socket ready: {}", socket_path.display());
                     return Ok(());
                 }
                 Err(e) => {
-                    debug!("IPC socket not ready: {}", e);
+                    debug!("Session socket not ready: {}", e);
                 }
             }
 
             if start.elapsed() > timeout_duration {
-                bail!("Timeout waiting for IPC socket: {}", socket_path.display());
+                bail!(
+                    "Timeout waiting for session socket: {}",
+                    socket_path.display()
+                );
             }
 
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
-    /// Get the IPC socket path.
-    pub fn ipc_socket(&self) -> &Path {
-        &self.ipc_socket
+    /// Get the session socket path (`--session-socket`).
+    pub fn session_socket(&self) -> &Path {
+        &self.session_socket
     }
 
     /// Get the task manager socket path (if configured).
@@ -340,9 +386,16 @@ impl RecorderHandle {
         self.process.id()
     }
 
-    /// Inject input to the agent via IPC.
+    /// Inject input to the agent via the session socket.
     ///
-    /// This sends input bytes to the agent's PTY, simulating keyboard input.
+    /// This sends input bytes to the agent's PTY, simulating keyboard input,
+    /// using the CURRENT `ah agent record` wire protocol: a length-prefixed SSZ
+    /// [`TaskManagerMessage::InjectInput`] frame written to the recorder's
+    /// `--session-socket`. The recorder's `setup_session_socket` reader decodes
+    /// the frame and forwards the raw bytes to the wrapped agent's PTY.
+    ///
+    /// The bytes are injected verbatim (no implicit newline): callers append a
+    /// trailing `\n` themselves when they want to simulate the Enter key.
     ///
     /// # Arguments
     ///
@@ -351,79 +404,50 @@ impl RecorderHandle {
     /// # Returns
     ///
     /// * `Ok(())` if the input was sent successfully
-    /// * `Err` if the IPC socket connection fails
+    /// * `Err` if the session socket connection fails
     pub async fn inject_input(&mut self, input: &str) -> Result<()> {
-        debug!("Injecting input via IPC: {:?}", input);
+        debug!("Injecting input via session socket: {:?}", input);
 
-        let mut socket = ah_ipc::connect(&self.ipc_socket)
+        let mut socket = ah_ipc::connect(&self.session_socket)
             .await
-            .context("Failed to connect to IPC socket")?;
+            .context("Failed to connect to session socket")?;
 
-        // Send InjectInput message (simple JSON protocol for now)
-        // A production implementation would use SSZ encoding per ah-agent-record.md spec
-        let message = serde_json::json!({
-            "type": "InjectInput",
-            "data": input
-        });
-
-        let payload = serde_json::to_vec(&message)?;
-        socket.write_all(&payload).await?;
-        socket.write_all(b"\n").await?;
+        // Current protocol: length-prefixed SSZ TaskManagerMessage. The recorder
+        // reads these frames from the session socket (record.rs
+        // `setup_session_socket`) and forwards InjectInput bytes to the PTY.
+        let frame =
+            TaskManagerMessage::InjectInput(input.as_bytes().to_vec()).to_length_prefixed_bytes();
+        socket.write_all(&frame).await.context("write InjectInput frame")?;
         socket.flush().await?;
 
         Ok(())
     }
 
-    /// Request a snapshot via IPC.
+    /// Deliver a human answer (Agent-Question-Automation M14 human path) to the
+    /// currently PARKED native-TUI question, via a length-prefixed SSZ
+    /// [`TaskManagerMessage::DeliverQuestionAnswer`] frame. Unlike [`inject_input`]
+    /// (raw PTY bytes), the recorder routes this to the native-TUI question pipe's
+    /// `deliver_answer` (recognize → drive → confirm), so the answer is the option
+    /// LABEL (e.g. `"JWT"`), not keystrokes, and a `SessionResumed { Human }` is
+    /// emitted when it lands.
     ///
-    /// This triggers the recorder to capture the current terminal state
-    /// and record a snapshot marker in the .ahr file.
-    ///
-    /// # Arguments
-    ///
-    /// * `label` - Optional label for the snapshot (e.g., "before_tool_call")
-    ///
-    /// # Returns
-    ///
-    /// A `SnapshotResponse` with details about the captured state.
-    pub async fn request_snapshot(&mut self, label: &str) -> Result<SnapshotResponse> {
-        debug!("Requesting snapshot via IPC: label={}", label);
-
-        let mut socket = ah_ipc::connect(&self.ipc_socket)
+    /// [`inject_input`]: RecorderHandle::inject_input
+    pub async fn deliver_question_answer(&mut self, answer: &str) -> Result<()> {
+        debug!(
+            "Delivering human question answer via session socket: {:?}",
+            answer
+        );
+        let mut socket = ah_ipc::connect(&self.session_socket)
             .await
-            .context("Failed to connect to IPC socket")?;
-
-        // Send RequestSnapshot message
-        let message = serde_json::json!({
-            "type": "RequestSnapshot",
-            "label": label
-        });
-
-        let payload = serde_json::to_vec(&message)?;
-        socket.write_all(&payload).await?;
-        socket.write_all(b"\n").await?;
+            .context("Failed to connect to session socket")?;
+        let frame = TaskManagerMessage::DeliverQuestionAnswer(answer.as_bytes().to_vec())
+            .to_length_prefixed_bytes();
+        socket.write_all(&frame).await.context("write DeliverQuestionAnswer frame")?;
         socket.flush().await?;
-
-        // Read response
-        let mut reader = BufReader::new(socket);
-        let mut response_line = String::new();
-        reader.read_line(&mut response_line).await?;
-
-        // Parse response (placeholder - real implementation would parse SSZ)
-        let response: serde_json::Value = serde_json::from_str(&response_line)?;
-
-        Ok(SnapshotResponse {
-            byte_offset: response.get("byte_offset").and_then(|v| v.as_u64()).unwrap_or(0),
-            line_number: response.get("line_number").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-            screen_content: response
-                .get("screen_content")
-                .and_then(|v| v.as_str())
-                .map(String::from),
-            timestamp: chrono::Utc::now(),
-        })
+        Ok(())
     }
 
-    /// Send input directly via stdin (fallback if IPC not available).
+    /// Send input directly via stdin (fallback if the session socket is unavailable).
     ///
     /// This is a simpler method that doesn't go through the IPC socket.
     /// Use `inject_input` for more reliable input injection.
@@ -504,10 +528,13 @@ impl Drop for RecorderHandle {
             let _ = self.process.start_kill();
         }
 
-        // Clean up IPC socket if we own it
-        if self.owns_ipc_socket && self.ipc_socket.exists() {
-            debug!("Cleaning up IPC socket: {}", self.ipc_socket.display());
-            let _ = std::fs::remove_file(&self.ipc_socket);
+        // Clean up the session socket if we own it
+        if self.owns_session_socket && self.session_socket.exists() {
+            debug!(
+                "Cleaning up session socket: {}",
+                self.session_socket.display()
+            );
+            let _ = std::fs::remove_file(&self.session_socket);
         }
     }
 }
@@ -561,9 +588,9 @@ impl RecorderBuilder {
         self
     }
 
-    /// Set custom IPC socket path.
-    pub fn ipc_socket(mut self, path: impl Into<PathBuf>) -> Self {
-        self.options.ipc_socket = Some(path.into());
+    /// Set custom session socket path (`--session-socket`).
+    pub fn session_socket(mut self, path: impl Into<PathBuf>) -> Self {
+        self.options.session_socket = Some(path.into());
         self
     }
 
@@ -605,7 +632,7 @@ mod tests {
         assert!(options.out_file.is_none());
         assert!(options.task_manager_socket.is_none());
         assert!(!options.headless);
-        assert!(options.ipc_socket.is_none());
+        assert!(options.session_socket.is_none());
         assert!(options.env_vars.is_empty());
     }
 

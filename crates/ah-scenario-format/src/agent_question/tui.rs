@@ -6,9 +6,10 @@
 //! computes the keystrokes to answer it.
 //!
 //! This is the reusable primitive that makes "automate the answer in each
-//! supported agent" testable for agents that only render their question in the
-//! terminal UI (Aider, and the TUI-driven fallback for any agent). It operates
-//! purely on a captured [`vt100::Screen`] — no live agent is launched.
+//! supported agent" testable for agents that render their question in the
+//! terminal UI (Codex/Claude/Gemini and the Gemini-lineage Qwen; plus the
+//! TUI-driven fallback for any agent). It operates purely on a captured
+//! [`vt100::Screen`] — no live agent is launched.
 //!
 //! Design (spec §Third-Party-Agent TUI Question Model):
 //! - **Detection** recognizes the agent's question layout (prompt, option list,
@@ -139,14 +140,48 @@ pub fn recognize(agent: QuestionAgent, screen: &Screen) -> Option<RecognizedQues
     match agent {
         QuestionAgent::Codex => recognize_codex(&lines),
         QuestionAgent::Claude => recognize_claude(&lines),
-        QuestionAgent::Cline => recognize_cline(&lines),
-        QuestionAgent::Aider => recognize_aider(&lines),
         QuestionAgent::Gemini => recognize_gemini(&lines),
-        // Grok/OpenCode ask structurally; Goose/Continue have no TUI layout.
-        QuestionAgent::Goose
-        | QuestionAgent::Continue
-        | QuestionAgent::OpenCode
-        | QuestionAgent::Grok => None,
+        // Qwen Code is a fork of Gemini CLI, but its genuine question tool is
+        // `ask_user_question`, which renders a BOXED, NUMBERED variant of Claude's
+        // `AskUserQuestion` picker (verified from a real qwen-code 0.14.5 capture:
+        // a `╭─╮` box wrapping `❯ N. Label` rows with per-option description
+        // sub-lines and an auto-added "Type something…" Other, titled
+        // "AskUserQuestion") — NOT Gemini's `●`/`○` radio. Its box border + number
+        // prefixes defeat the plain Claude recognizer, so it has its own.
+        QuestionAgent::Qwen => recognize_qwen(&lines),
+        // Copilot/Cursor/Amp have NO structured multi-option question tool; their
+        // genuine native consent surface is an on-screen approval / free-form
+        // prompt (a tool-approval gate). We recognize that with a GENERIC prompt
+        // heuristic — an honest FALLBACK (see specs/Public/AHR-Event-Fusion.md:
+        // used when the proxy's upfront signal is unavailable), NOT a
+        // per-agent-verified structured recognizer. It returns None on a
+        // structured choice list, so these agents remain "no structured-choice
+        // surface" (M13 verdict) while still being answerable at their y/n prompt.
+        // Amp's genuine native consent surface is a BOXED "Approval Required"
+        // dialog with a VERTICAL option list (`‣ Allow Once` / `Reject with
+        // feedback` / `Allow All …`), captured first-hand from amp-cli
+        // 0.0.1782120930-g64087b driven to its permission `ask` gate under a PTY
+        // (see crates/amp-poc-backend). It is a real structured choice list, so
+        // recognize it as a `Choice` (answerable by option label) rather than the
+        // generic y/n fallback.
+        QuestionAgent::Amp => {
+            recognize_amp_approval(&lines).or_else(|| recognize_approval_prompt(agent, &lines))
+        }
+        QuestionAgent::Copilot | QuestionAgent::Cursor => recognize_approval_prompt(agent, &lines),
+        // OpenCode's genuine agent-initiated question tool (`question`) is dropped
+        // in the tested build, but — like Copilot — its NATIVE TUI renders an
+        // on-screen TOOL-EXECUTION approval prompt before running a gated tool
+        // (permission `ask`). Captured first-hand from opencode 1.14.31 under a PTY:
+        // a boxed "△ Permission required" dialog with a horizontal button row
+        // "Allow once  Allow always  Reject" (default focus on "Allow once", Enter
+        // confirms). We recognize that approval gate as a Confirmation so the M12
+        // recorder pipe can answer it — an honest FALLBACK approval surface (RA-
+        // OpenCode consent round-trip), NOT the structured `question` tool.
+        QuestionAgent::OpenCode => recognize_approval_prompt(agent, &lines),
+        // Grok asks structurally over a tool result (no native-TUI layout to
+        // scrape); Goose elicitation is a schema form, not a TUI list. No
+        // recognizer — honestly None, never a fake.
+        QuestionAgent::Goose | QuestionAgent::Grok => None,
     }
 }
 
@@ -423,7 +458,15 @@ fn recognize_claude(lines: &[String]) -> Option<RecognizedQuestion> {
             selected: focused,
         });
     }
-    if options.is_empty() {
+    // A genuine Claude `AskUserQuestion` always presents at least two options
+    // (the scripted choices plus the client's auto-added "Other"). Requiring ≥2
+    // options rejects Claude's COMPOSER — a single `❯ <text>` input line with no
+    // question above it — which otherwise false-matches as a 1-option "question"
+    // (empty prompt, the echoed user text as the sole option). Without this the
+    // recorder pipe could inject an answer into the composer, and the post-hoc
+    // recognizer would report a bogus `rendered=true` for a run where no real
+    // question was ever asked.
+    if options.len() < 2 {
         return None;
     }
 
@@ -486,59 +529,344 @@ fn recognize_gemini(lines: &[String]) -> Option<RecognizedQuestion> {
     })
 }
 
-/// Cline `ask_followup_question`: a question line and numbered bare-string
-/// options prefixed with a `❯` cursor on the selected one.
-fn recognize_cline(lines: &[String]) -> Option<RecognizedQuestion> {
+/// Qwen Code `ask_user_question`: the Claude `AskUserQuestion` picker rendered
+/// inside a `╭─╮` box, with NUMBERED options (`❯ 1. Label`) and per-option
+/// description sub-lines (verified against real qwen-code 0.14.5). We strip the
+/// box border from each row, parse `❯`-cursor numbered options, and take the
+/// last `?`-terminated line as the prompt. Description sub-lines (indented text
+/// with no `N.` prefix) and the box chrome are ignored. Requires ≥2 options (the
+/// scripted choices plus the auto-added "Type something…" Other) so the composer
+/// and other single-line surfaces never false-match.
+fn recognize_qwen(lines: &[String]) -> Option<RecognizedQuestion> {
+    // Strip the surrounding box border (`│ … │`) so the inner content is exposed.
+    let unboxed: Vec<String> =
+        lines.iter().map(|l| l.trim().trim_matches('│').trim().to_string()).collect();
+
+    let multi_select =
+        unboxed.iter().any(|l| l.contains("Space to select") || l.contains("multiple"));
+
     let mut options = Vec::new();
     let mut prompt = None;
-    for (row, line) in lines.iter().enumerate() {
-        let trimmed = line.trim_start();
-        if let Some((focused, label)) = parse_numbered_option(trimmed, '❯') {
+    for (row, line) in unboxed.iter().enumerate() {
+        if let Some((focused, label)) = parse_numbered_option(line, '\u{276f}') {
             options.push(RecognizedOption {
                 row,
                 label,
                 focused,
                 selected: focused,
             });
-        } else if trimmed.ends_with('?') && prompt.is_none() {
-            prompt = Some(trimmed.to_string());
+        } else if line.ends_with('?') && !is_chrome(line) {
+            prompt = Some(line.clone());
         }
     }
-    if options.is_empty() {
+    if options.len() < 2 {
         return None;
     }
     Some(RecognizedQuestion {
-        agent: QuestionAgent::Cline,
+        agent: QuestionAgent::Qwen,
         prompt: prompt.unwrap_or_default(),
         kind: RecognizedKind::Choice {
             options,
-            multi_select: false,
+            multi_select,
         },
     })
 }
 
-/// Aider `confirm_ask` / `prompt_ask`: a single inline prompt line. Confirmation
-/// carries the `(Y)es/(N)o [Yes]:` suffix; free-form ends with a bare `:`
-/// input field. Faithful to `aider/io.py::confirm_ask`/`prompt_ask`.
-fn recognize_aider(lines: &[String]) -> Option<RecognizedQuestion> {
-    // The prompt is the last non-empty line (Aider prints inline at the cursor).
+/// Generic on-screen approval / free-form prompt heuristic for the
+/// tool-approval-gate agents (Copilot / Cursor / Amp), which have no structured
+/// multi-option question tool. A confirmation prompt carries a `(Y)es/(N)o`
+/// (or `[y/n]`) marker; a free-form input line ends with a bare `:`. This is a
+/// deliberately conservative FALLBACK heuristic — a per-agent real golden
+/// capture is tracked/pending — so it never claims a structured choice list
+/// (returns `None` for those), and it is only consulted when the proxy's upfront
+/// question signal (AHR-Event-Fusion) is unavailable.
+fn recognize_approval_prompt(agent: QuestionAgent, lines: &[String]) -> Option<RecognizedQuestion> {
+    // First, try Copilot's genuine tool-approval layout (captured first-hand from
+    // github-copilot-cli 1.0.40 under a PTY): a boxed dialog whose title asks to
+    // allow/run a tool and whose options are a NUMBERED list with a focus cursor,
+    // e.g.
+    //   ❯ 1. Yes
+    //     2. Yes, and approve <tool> for the rest of the running session
+    //     3. No, and tell Copilot what to do differently (Esc)
+    // (the folder-trust variant uses the same numbered "1. Yes / 3. No (Esc)"
+    // shape). The generic last-line y/N heuristic below never matches this, so
+    // recognize the numbered-Yes approval explicitly. Only Copilot uses this shape.
+    if agent == QuestionAgent::Copilot {
+        if let Some(prompt) = recognize_copilot_numbered_approval(lines) {
+            return Some(RecognizedQuestion {
+                agent,
+                prompt,
+                kind: RecognizedKind::Confirmation,
+            });
+        }
+    }
+
+    // OpenCode's genuine tool-approval layout (captured first-hand from opencode
+    // 1.14.31 under a PTY): a boxed dialog titled "△ Permission required" with a
+    // section label (e.g. "# Shell command") and a HORIZONTAL button row
+    //   Allow once   Allow always   Reject      ⇆ select  enter confirm
+    // (default focus on "Allow once", Enter confirms). This is not a numbered list
+    // and carries no y/N marker, so the generic heuristics below never match it;
+    // recognize the "Permission required" + "Allow …/Reject" button row explicitly.
+    if agent == QuestionAgent::OpenCode {
+        if let Some(prompt) = recognize_opencode_permission_prompt(lines) {
+            return Some(RecognizedQuestion {
+                agent,
+                prompt,
+                kind: RecognizedKind::Confirmation,
+            });
+        }
+    }
+
+    // Generic fallback: the prompt is the last non-empty line (these agents print
+    // inline at cursor). A confirmation prompt carries a `(Y)es/(N)o` (or `[y/n]`)
+    // marker; a free-form input line ends with a bare `:`.
     let line = lines.iter().rev().find(|l| !l.trim().is_empty())?;
     let trimmed = line.trim();
-    if trimmed.contains("(Y)es/(N)o") {
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.contains("(Y)es/(N)o") || lower.contains("[y/n]") || lower.contains("(y/n)") {
         Some(RecognizedQuestion {
-            agent: QuestionAgent::Aider,
+            agent,
             prompt: trimmed.to_string(),
             kind: RecognizedKind::Confirmation,
         })
     } else if trimmed.ends_with(':') {
         Some(RecognizedQuestion {
-            agent: QuestionAgent::Aider,
+            agent,
             prompt: trimmed.to_string(),
             kind: RecognizedKind::FreeForm,
         })
     } else {
         None
     }
+}
+
+/// Recognize GitHub Copilot CLI's numbered tool-approval dialog.
+///
+/// Copilot renders approvals as a numbered option list where the FIRST (focused)
+/// option is an affirmative "Yes"/"Allow" and a later option is a "No" (often
+/// tagged `(Esc)`). We accept the layout when we find a numbered `1.`/`❯ 1.`
+/// affirmative option AND (a numbered "No"/"don't" option OR an approval-intent
+/// prompt line above the options). Returns the prompt line (the dialog title /
+/// the pending action) so the caller can carry it as evidence.
+fn recognize_copilot_numbered_approval(lines: &[String]) -> Option<String> {
+    let numbered = |line: &str| -> Option<(u32, String)> {
+        let t = line.trim_start_matches('❯').trim();
+        let mut chars = t.char_indices();
+        let (_, first) = chars.next()?;
+        if !first.is_ascii_digit() {
+            return None;
+        }
+        let mut idx = 1;
+        for (i, c) in t.char_indices().skip(1) {
+            if c.is_ascii_digit() {
+                idx = i + 1;
+            } else {
+                break;
+            }
+        }
+        let n: u32 = t[..idx].parse().ok()?;
+        let rest = t[idx..].strip_prefix('.').or_else(|| t[idx..].strip_prefix(')'))?;
+        let label = rest.trim().to_string();
+        if label.is_empty() {
+            return None;
+        }
+        Some((n, label))
+    };
+
+    let mut has_affirmative = false;
+    let mut has_negative = false;
+    let mut first_option_line: Option<usize> = None;
+    for (i, line) in lines.iter().enumerate() {
+        if let Some((_, label)) = numbered(line) {
+            let ll = label.to_ascii_lowercase();
+            if ll.starts_with("yes") || ll.starts_with("allow") || ll.starts_with("approve") {
+                has_affirmative = true;
+                first_option_line.get_or_insert(i);
+            }
+            if ll.starts_with("no") || ll.contains("don't") || ll.contains("do not") {
+                has_negative = true;
+            }
+        }
+    }
+    if !has_affirmative {
+        return None;
+    }
+
+    // Find the prompt among the lines ABOVE the first option (the dialog title /
+    // pending action). PREFER a line carrying approval-intent ("Allow …?", "run",
+    // "permission", "trust") — the boxed title — over an incidental line such as
+    // the raw command being run (which also sits directly above the option list).
+    // Fall back to the nearest non-chrome line, then to a generic approval label if
+    // a negative option confirms it is a yes/no approval (not a mid-list selection).
+    if let Some(opt_idx) = first_option_line {
+        let candidates: Vec<String> = lines[..opt_idx]
+            .iter()
+            .rev()
+            .filter_map(|line| {
+                let t = line.trim();
+                if t.is_empty() || is_chrome(t) || numbered(t).is_some() {
+                    return None;
+                }
+                if t.chars().all(|c| "╭╮╰╯│─ ".contains(c)) {
+                    return None;
+                }
+                let cleaned = t.trim_matches(|c| "│╭╮╰╯─ ".contains(c)).trim();
+                if cleaned.is_empty() {
+                    return None;
+                }
+                Some(cleaned.to_string())
+            })
+            .collect();
+        // First choice: a line expressing approval intent (the dialog title).
+        if let Some(intent) = candidates.iter().find(|c| {
+            let l = c.to_ascii_lowercase();
+            l.contains("allow")
+                || l.contains("permission")
+                || l.contains("run ")
+                || l.contains("trust")
+                || l.ends_with('?')
+        }) {
+            return Some(intent.clone());
+        }
+        // Fall back to the nearest such line.
+        if let Some(first) = candidates.into_iter().next() {
+            return Some(first);
+        }
+    }
+    if has_negative {
+        return Some("Copilot tool-approval prompt".to_string());
+    }
+    None
+}
+
+/// Recognize OpenCode's tool-execution permission dialog.
+///
+/// Captured first-hand from opencode 1.14.31 driven under a PTY pointed at a mock
+/// OpenAI-compatible provider (the model called `bash`, which the config gated via
+/// `permission: { bash: "ask" }`). OpenCode renders the approval as a boxed dialog
+/// with a title line "△ Permission required", a section label naming the pending
+/// action (e.g. "# Shell command"), and a HORIZONTAL button row of choices:
+///   Allow once   Allow always   Reject                 ⇆ select  enter confirm
+/// The default focus is on "Allow once" and a bare Enter confirms it (verified by
+/// answering the live dialog: the SAME opencode continued to run the gated bash).
+///
+/// Unlike Copilot's numbered list this carries no `N.` prefixes and no y/N marker,
+/// so it is recognized by the "Permission required" title together with an
+/// affirmative "Allow …" button and a "Reject"/"Deny" button on the same screen.
+/// Returns the pending-action label (the section title, else a generic label) so
+/// the caller can carry it as evidence. The recognizer is width-agnostic: the
+/// button row and title can wrap or be truncated by the emulated geometry, so we
+/// scan for the marker substrings across the whole screen (not a single line).
+fn recognize_opencode_permission_prompt(lines: &[String]) -> Option<String> {
+    let joined = lines.join("\n");
+    let lower = joined.to_ascii_lowercase();
+
+    // The dialog title. OpenCode uses "Permission required" (with a "△" glyph).
+    let has_title = lower.contains("permission required")
+        || lower.contains("permission requested")
+        || lower.contains("requires permission");
+    // The affirmative button ("Allow once" / "Allow always" / "Allow").
+    let has_allow = lower.contains("allow once")
+        || lower.contains("allow always")
+        || lower.contains("allow all")
+        || lower.contains("allow");
+    // A negative button confirms this is an approval gate, not incidental text.
+    let has_reject = lower.contains("reject") || lower.contains("deny");
+
+    // Require the title AND the allow/reject button pair. The title alone is not
+    // enough (it could appear in help text); the button pair alone is not enough
+    // (avoid matching a settings screen). Together they are the approval gate.
+    if !(has_title && has_allow && has_reject) {
+        return None;
+    }
+
+    // Prefer the section label naming the pending action (e.g. "# Shell command",
+    // "# Edit file"), which opencode prints between the title and the buttons.
+    for line in lines {
+        let cleaned = line.trim().trim_matches(|c| "│╭╮╰╯─┃┏┓┗┛━ ".contains(c)).trim();
+        if let Some(rest) = cleaned.strip_prefix('#') {
+            let label = rest.trim();
+            if !label.is_empty() {
+                return Some(label.to_string());
+            }
+        }
+    }
+    Some("Permission required".to_string())
+}
+
+/// Recognize Amp's native "Approval Required" tool-permission dialog.
+///
+/// Captured first-hand from amp-cli 0.0.1782120930-g64087b driven to its
+/// permission `ask` gate (crates/amp-poc-backend). Amp renders a `╭─ Approval
+/// Required ─╮` box containing the tool + command, an optional "Matches …" rule
+/// line, then a VERTICAL option list whose focused row is prefixed with the
+/// triangular-bullet focus marker `‣` (U+2023):
+///
+/// ```text
+/// ╭─ Approval Required ──────────────────────────────╮
+/// │ Bash:                                            │
+/// │   touch /tmp/amp-poc/marker                      │
+/// │ Matches user permissions rule 0: ask Bash        │
+/// │ ‣ Allow Once                                     │
+/// │   Reject with feedback                           │
+/// │   Allow All for This Session                     │
+/// │   Allow All for Every Session                    │
+/// ╰──────────────────────────────────────────────────╯
+/// ```
+///
+/// We require the box title AND at least an "Allow …" option to avoid matching
+/// incidental text, then return the options as a single-select `Choice` (focus
+/// on the `‣` row) so the answer can select "Allow Once" by label.
+fn recognize_amp_approval(lines: &[String]) -> Option<RecognizedQuestion> {
+    // De-chrome each line: strip the box border glyphs / padding so the option
+    // text and the `‣` focus marker are at the front.
+    let cleaned: Vec<String> = lines
+        .iter()
+        .map(|l| l.trim().trim_matches(|c| "│╭╮╰╯─┃┏┓┗┛━".contains(c)).trim().to_string())
+        .collect();
+
+    let has_title = cleaned.iter().any(|l| l.eq_ignore_ascii_case("Approval Required"));
+    if !has_title {
+        return None;
+    }
+
+    // Amp's fixed option labels for a tool-approval gate. The focused row carries
+    // the `‣` (U+2023) marker; unfocused rows are indented plain text.
+    const KNOWN: [&str; 4] = [
+        "Allow Once",
+        "Reject with feedback",
+        "Allow All for This Session",
+        "Allow All for Every Session",
+    ];
+    let is_option = |label: &str| KNOWN.iter().any(|k| label.eq_ignore_ascii_case(k));
+
+    let mut options = Vec::new();
+    for (row, line) in cleaned.iter().enumerate() {
+        let (focused, rest) = strip_cursor(line, '‣');
+        let label = rest.trim().to_string();
+        if is_option(&label) {
+            options.push(RecognizedOption {
+                row,
+                label,
+                focused,
+                selected: focused,
+            });
+        }
+    }
+    // A genuine approval gate presents at least the affirmative + a reject option.
+    if options.len() < 2 || !options.iter().any(|o| o.label.eq_ignore_ascii_case("Allow Once")) {
+        return None;
+    }
+
+    Some(RecognizedQuestion {
+        agent: QuestionAgent::Amp,
+        prompt: "Approval Required".to_string(),
+        kind: RecognizedKind::Choice {
+            options,
+            multi_select: false,
+        },
+    })
 }
 
 // ------------------------------------------------------------------------

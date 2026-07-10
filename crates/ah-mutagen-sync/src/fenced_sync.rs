@@ -962,6 +962,38 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    fn tempdir_outside_git_repo() -> TempDir {
+        #[cfg(unix)]
+        let temp_dir = tempfile::Builder::new()
+            .prefix("ah-mutagen-non-git-")
+            .tempdir_in("/tmp")
+            .expect("Failed to create non-git temp dir");
+
+        #[cfg(not(unix))]
+        let temp_dir = TempDir::new().expect("Failed to create non-git temp dir");
+
+        let is_git_repo = std::process::Command::new("git")
+            .args([
+                "-C",
+                &temp_dir.path().to_string_lossy(),
+                "rev-parse",
+                "--git-dir",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+
+        assert!(
+            !is_git_repo,
+            "non-git provider fixture must not be inside a git worktree: {}",
+            temp_dir.path().display()
+        );
+
+        temp_dir
+    }
+
     // =========================================================================
     // FencedSyncConfig Tests
     // =========================================================================
@@ -1058,7 +1090,7 @@ mod tests {
     /// Verifies that Git detection returns zero score for non-git directories.
     #[test]
     fn test_detect_git_capabilities_not_in_repo() {
-        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let temp_dir = tempdir_outside_git_repo();
         let result = detect_git_capabilities(temp_dir.path());
 
         assert_eq!(result.provider, SnapshotProviderKind::Git);

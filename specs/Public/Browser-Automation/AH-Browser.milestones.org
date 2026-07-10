@@ -370,6 +370,15 @@
     CLI process through this backend so CI does not require a packaged GUI
     Electron bundle.
 
+    =crates/ah-cli/src/browser_playwright_runtime.js= is an opt-in
+    browser-real test backend used only when
+    =AH_BROWSER_SCRIPT_BACKEND=playwright=. It preserves the same
+    =ah browser run-script= CLI envelope while launching Playwright Chromium or
+    Firefox from the test environment. This backend is intended for
+    browser-rendered WebUI assertions that must go through the =ah browser=
+    command surface but cannot rely on Playwright's test-runner route
+    interception.
+
     Resource-limit enforcement is deliberately bounded: artifact output is
     hard-capped at 5 MiB, Electron denies new windows and the browser global
     exposes no multi-page primitive, and the script host checks RSS against

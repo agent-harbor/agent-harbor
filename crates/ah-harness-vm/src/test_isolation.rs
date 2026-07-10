@@ -13,11 +13,10 @@
 //! Running `just test-all` on the macOS host hangs the machine — heavy
 //! parallel cargo builds, FUSE-heavy AgentFS tests, and electron e2e load
 //! collectively exhaust the host's resources. The campaign-level fix is to
-//! never run the suite on the host: instead, clone a NixOS aarch64 guest
-//! (the M34 `nixos-ah-test-guest` image), sync the host's working copy
-//! into it via [`ah_mutagen_sync`](../../ah-mutagen-sync/index.html), exec
-//! the test command, pull JUnit XML back via the same sync channel, and
-//! tear the guest down.
+//! never run the suite on the host: instead, start a local guest VM recipe,
+//! copy the host's working copy into it over an SSH transport that does not
+//! expose a writable host mount, exec the test command, pull JUnit XML back
+//! over SSH, and tear the guest down.
 //!
 //! This module is the Rust-library half of that workflow. The Justfile
 //! target `just test-in-vm` (M36) is the user-facing entry point and
@@ -37,13 +36,11 @@
 //! # Lifecycle stages
 //!
 //! Each stage is a [`TestIsolationStage`] variant so [`VmLifecycleHooks`]
-//! implementations (the real VM driver, the mock harness used in unit
-//! tests) can observe + intercept transitions without coupling to a
-//! concrete VM backend. The orchestrator is intentionally backend-agnostic:
-//! it consumes a [`VmLifecycleHooks`] trait object so the same code drives
-//! Tart-Linux-ARM (Mac host → NixOS guest), libvirt/QEMU
-//! (Linux host → NixOS guest), and an in-memory [`MockLifecycle`] in
-//! tests.
+//! implementations (the real VM driver, the mock harness used in unit tests)
+//! can observe + intercept transitions without coupling to a concrete VM
+//! backend. The orchestrator is intentionally backend-agnostic: it consumes a
+//! [`VmLifecycleHooks`] trait object so the same code drives local QEMU
+//! recipes on Linux and an in-memory [`MockLifecycle`] in tests.
 //!
 //! # Result aggregation
 //!
@@ -70,17 +67,19 @@
 //! milestone **M35**.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use thiserror::Error;
+use tokio::process::Command;
 use tracing::{debug, info, warn};
 
 /// Hard upper bound on resources the harness will request from a VM
 /// backend, regardless of caller-supplied overrides.
 ///
 /// These mirror the defaults baked into the M34 NixOS guest image (8
-/// vCPU / 16 GiB RAM / 100 GiB disk) so the in-process validator + the
+/// vCPU / 16 GiB RAM / 160 GiB disk) so the in-process validator + the
 /// guest's `/etc/profile` env vars (`AH_TEST_GUEST_VCPUS`,
 /// `AH_TEST_GUEST_RAM_GIB`, `AH_TEST_GUEST_DISK_GIB`) cannot disagree.
 ///
@@ -96,7 +95,7 @@ pub const M34_MAX_VCPUS: u32 = 8;
 pub const M34_MAX_RAM_MIB: u32 = 16 * 1024;
 
 /// Maximum guest disk in gibibytes that [`ResourceCaps`] will accept.
-pub const M34_MAX_DISK_GIB: u32 = 100;
+pub const M34_MAX_DISK_GIB: u32 = 160;
 
 /// How the host's filesystem (the AH working copy on the host running
 /// the harness) is exposed to the guest VM.
@@ -268,9 +267,10 @@ impl TestIsolationConfig {
         self
     }
 
-    /// Compute the cargo-test command line the guest will execute. The
-    /// guest is expected to have `cargo-nextest` + the AH devshell
-    /// available on `$PATH` (the M34 image guarantees this).
+    /// Compute the test command line the guest will execute. The guest is
+    /// expected to have `cargo-nextest` + the AH devshell available on `$PATH`
+    /// (the M34 image guarantees this), and the copied workspace supplies the
+    /// shared resource-guard wrapper.
     ///
     /// The output is intentionally a `Vec<String>` so the guest-side
     /// SSH wrapper can pass it straight to `Command::args` without
@@ -278,6 +278,7 @@ impl TestIsolationConfig {
     /// host without spawning a VM.
     pub fn guest_test_command(&self) -> Vec<String> {
         let mut cmd = vec![
+            "scripts/run-test-suite.sh".to_string(),
             "cargo".to_string(),
             "nextest".to_string(),
             "run".to_string(),
@@ -300,7 +301,7 @@ impl TestIsolationConfig {
 /// Successive lifecycle stages of a test-isolation run.
 ///
 /// Mapped one-to-one to the M35 deliverable list: "clone golden →
-/// mutagen-sync source tree → exec test command → collect results →
+/// copy/sync source tree → exec test command → collect results →
 /// tear down". The validator adds a `Validate` pre-stage so the safety
 /// guard can fire *before* any backend resource is consumed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -346,8 +347,8 @@ impl TestIsolationStage {
             TestIsolationStage::Validate => "validate",
             TestIsolationStage::Clone => "clone-golden",
             TestIsolationStage::Boot => "boot-and-wait-ssh",
-            TestIsolationStage::SyncSource => "mutagen-sync-start",
-            TestIsolationStage::AwaitSyncFlush => "mutagen-sync-flush",
+            TestIsolationStage::SyncSource => "source-sync-start",
+            TestIsolationStage::AwaitSyncFlush => "source-sync-flush",
             TestIsolationStage::ExecTests => "exec-tests",
             TestIsolationStage::CollectResults => "collect-junit",
             TestIsolationStage::Teardown => "teardown",
@@ -406,6 +407,11 @@ pub enum TestIsolationError {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+
+    /// The operator interrupted the run. Teardown was attempted before
+    /// returning this error so daemonized VM processes are not left behind.
+    #[error("test-isolation run interrupted before completion; teardown was attempted")]
+    Interrupted,
 }
 
 /// Validated test-isolation plan, produced by
@@ -570,11 +576,10 @@ pub struct TestIsolationOutcome {
     pub host_junit_path: Option<PathBuf>,
 }
 
-/// Backend-agnostic lifecycle hooks the orchestrator calls in stage
-/// order. The real driver implements this against `ah-vm`'s
-/// `VmOrchestrator` + `ah-mutagen-sync`'s `MutagenProject`; the unit
-/// tests in `tests/test_isolation.rs` implement it against an
-/// [`MockLifecycle`] that does no I/O.
+/// Backend-agnostic lifecycle hooks the orchestrator calls in stage order. The
+/// local Linux driver implements this against [`crate::VMInstance`] plus SSH
+/// copy/exec commands; the unit tests in `tests/test_isolation.rs` implement it
+/// against an [`MockLifecycle`] that does no I/O.
 ///
 /// All methods are async + return a boxed dyn error so backend-specific
 /// error types don't leak into [`TestIsolationError`]. The orchestrator
@@ -834,6 +839,45 @@ pub async fn run_test_isolation<H: VmLifecycleHooks>(
     Ok(outcome)
 }
 
+/// Drive a test-isolation run until either it completes or the provided
+/// cancellation future resolves.
+///
+/// This is used by the CLI's Ctrl-C path. Dropping an in-flight stage future
+/// directly can bypass the normal stage-error cleanup branch, so this wrapper
+/// centralises the signal path and explicitly invokes backend teardown before
+/// surfacing [`TestIsolationError::Interrupted`].
+pub async fn run_test_isolation_until_cancelled<H, C>(
+    plan: TestIsolationPlan,
+    hooks: &H,
+    cancellation: C,
+) -> Result<TestIsolationOutcome, TestIsolationError>
+where
+    H: VmLifecycleHooks,
+    C: Future<Output = ()> + Send,
+{
+    tokio::pin!(cancellation);
+    let run_plan = plan.clone();
+
+    tokio::select! {
+        result = run_test_isolation(run_plan, hooks) => result,
+        () = &mut cancellation => {
+            warn!(
+                target: "ah_harness_vm::test_isolation",
+                vm = %plan.vm_name(),
+                "test-isolation run interrupted; attempting teardown"
+            );
+            if let Err(td_err) = hooks.teardown(&plan).await {
+                warn!(
+                    target: "ah_harness_vm::test_isolation",
+                    error = %td_err,
+                    "teardown after interrupted run failed"
+                );
+            }
+            Err(TestIsolationError::Interrupted)
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Mock backend — used by the M35 unit tests + the M36 dry-run smoke test.
 // ---------------------------------------------------------------------------
@@ -846,6 +890,7 @@ pub async fn run_test_isolation<H: VmLifecycleHooks>(
 pub mod mock {
     use super::*;
     use std::sync::Mutex;
+    use tokio::sync::Notify;
 
     /// Records every hook invocation for assertions.
     #[derive(Default)]
@@ -872,6 +917,12 @@ pub mod mock {
         /// orchestrator should still proceed because the actual stall
         /// would be caught at `await_sync_flush`).
         pub simulate_partial_write: bool,
+        /// Optional stage where the mock blocks until `unblock` is notified.
+        pub block_at: Option<TestIsolationStage>,
+        /// Notified after the mock records `block_at` and before it blocks.
+        pub block_started: std::sync::Arc<Notify>,
+        /// Releases a mock blocked at `block_at`.
+        pub unblock: std::sync::Arc<Notify>,
     }
 
     impl MockLifecycle {
@@ -894,11 +945,22 @@ pub mod mock {
                 .to_string(),
                 junit_path: Mutex::new(None),
                 simulate_partial_write: false,
+                block_at: None,
+                block_started: std::sync::Arc::new(Notify::new()),
+                unblock: std::sync::Arc::new(Notify::new()),
             }
         }
 
         fn record(&self, stage: TestIsolationStage) {
             self.recorder.calls.lock().unwrap().push(stage);
+        }
+
+        async fn enter_stage(&self, stage: TestIsolationStage) {
+            self.record(stage);
+            if self.block_at == Some(stage) {
+                self.block_started.notify_one();
+                self.unblock.notified().await;
+            }
         }
 
         fn maybe_fail(
@@ -929,7 +991,7 @@ pub mod mock {
             >,
         > {
             Box::pin(async move {
-                self.record(TestIsolationStage::Clone);
+                self.enter_stage(TestIsolationStage::Clone).await;
                 if let Some(e) = self.maybe_fail(TestIsolationStage::Clone) {
                     Err(e)
                 } else {
@@ -950,7 +1012,7 @@ pub mod mock {
             >,
         > {
             Box::pin(async move {
-                self.record(TestIsolationStage::Boot);
+                self.enter_stage(TestIsolationStage::Boot).await;
                 if let Some(e) = self.maybe_fail(TestIsolationStage::Boot) {
                     Err(e)
                 } else {
@@ -971,7 +1033,7 @@ pub mod mock {
             >,
         > {
             Box::pin(async move {
-                self.record(TestIsolationStage::SyncSource);
+                self.enter_stage(TestIsolationStage::SyncSource).await;
                 if self.simulate_partial_write {
                     // Pretend a partial write happened — but the mock
                     // recovers (matching mutagen's actual behaviour of
@@ -1001,7 +1063,7 @@ pub mod mock {
             >,
         > {
             Box::pin(async move {
-                self.record(TestIsolationStage::AwaitSyncFlush);
+                self.enter_stage(TestIsolationStage::AwaitSyncFlush).await;
                 if let Some(e) = self.maybe_fail(TestIsolationStage::AwaitSyncFlush) {
                     Err(e)
                 } else {
@@ -1022,7 +1084,7 @@ pub mod mock {
             >,
         > {
             Box::pin(async move {
-                self.record(TestIsolationStage::ExecTests);
+                self.enter_stage(TestIsolationStage::ExecTests).await;
                 if let Some(e) = self.maybe_fail(TestIsolationStage::ExecTests) {
                     Err(e)
                 } else {
@@ -1043,7 +1105,7 @@ pub mod mock {
             >,
         > {
             Box::pin(async move {
-                self.record(TestIsolationStage::CollectResults);
+                self.enter_stage(TestIsolationStage::CollectResults).await;
                 if let Some(e) = self.maybe_fail(TestIsolationStage::CollectResults) {
                     return Err(e);
                 }
@@ -1074,13 +1136,1206 @@ pub mod mock {
             >,
         > {
             Box::pin(async move {
-                self.record(TestIsolationStage::Teardown);
+                self.enter_stage(TestIsolationStage::Teardown).await;
                 if let Some(e) = self.maybe_fail(TestIsolationStage::Teardown) {
                     Err(e)
                 } else {
                     Ok(())
                 }
             })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local Linux/QEMU backend — used by `AH_TEST_IN_VM_BACKEND=libvirt`.
+// ---------------------------------------------------------------------------
+
+/// Local QEMU-backed lifecycle adapter for `AH_TEST_IN_VM_BACKEND=libvirt`.
+pub mod local_vm {
+    use super::*;
+    use crate::{VMConfig, VMInstance, shell_escape};
+    use std::net::TcpListener;
+    use std::path::{Path, PathBuf};
+    use tokio::sync::Mutex;
+
+    const AH_TEST_GUEST_PACKAGE: &str = "ah-test-guest";
+    const GENERIC_NIX_UBUNTU_PACKAGE: &str = "ubuntu-2404-vm-with-nix";
+    const PRIMED_NIX_UBUNTU_CI_PACKAGE: &str = "ubuntu-2404-vm-with-nix-ci";
+    const GENERIC_NIX_DEVSHELL: &str = "ci";
+    const NIX_EXPERIMENTAL_FEATURES: &str = "nix-command flakes";
+    const REMOTE_NIX_DAEMON: &str = "/nix/var/nix/profiles/default/bin/nix-daemon";
+    const SSH_CONNECT_TIMEOUT_SECS: u64 = 10;
+
+    /// Configuration for the local QEMU-backed test-isolation lifecycle.
+    ///
+    /// The CLI backend name is still `libvirt` for operator compatibility, but
+    /// the current VM recipes expose direct `bin/run-vm` QEMU launchers. This
+    /// adapter intentionally uses [`VMInstance`] so package build, boot, SSH
+    /// readiness, and idempotent process teardown stay in one implementation.
+    #[derive(Clone, Debug)]
+    pub struct LocalVmLifecycleConfig {
+        /// Flake package to build for the guest VM.
+        pub vm_package: String,
+        /// SSH user provisioned by the VM recipe.
+        pub ssh_username: String,
+        /// Optional fixed host SSH forwarding port. If unset, an available
+        /// localhost port is selected for this run.
+        pub ssh_port: Option<u16>,
+    }
+
+    impl LocalVmLifecycleConfig {
+        /// Build a local-VM config using the current host's default package.
+        pub fn for_host() -> Result<Self, LocalVmLifecycleError> {
+            Ok(Self {
+                vm_package: default_vm_package_for_host()?.to_string(),
+                ssh_username: "agent".to_string(),
+                ssh_port: None,
+            })
+        }
+
+        /// Build a config for an explicit VM recipe package.
+        pub fn with_package(vm_package: impl Into<String>) -> Self {
+            Self {
+                vm_package: vm_package.into(),
+                ssh_username: "agent".to_string(),
+                ssh_port: None,
+            }
+        }
+    }
+
+    /// Error type used before a lifecycle run starts, mostly for host/package
+    /// selection mistakes.
+    #[derive(Debug, Error)]
+    pub enum LocalVmLifecycleError {
+        /// No default package exists for this host platform.
+        #[error(
+            "no default local VM package for {os}/{arch}; set AH_TEST_IN_VM_PACKAGE or pass --vm-package. \
+             See nix/vm-recipes/ah-test-guest/README.md for backend/package selection."
+        )]
+        UnsupportedHost {
+            /// `std::env::consts::OS`
+            os: &'static str,
+            /// `std::env::consts::ARCH`
+            arch: &'static str,
+        },
+    }
+
+    /// Return the package the local backend should use on this host.
+    ///
+    /// `ah-test-guest` currently exists only on `aarch64-linux`; x86_64 Linux
+    /// uses the CI-devshell-primed Ubuntu-with-Nix recipe and runs commands
+    /// through `nix develop`.
+    pub fn default_vm_package_for_host() -> Result<&'static str, LocalVmLifecycleError> {
+        default_vm_package_for_platform(std::env::consts::OS, std::env::consts::ARCH)
+    }
+
+    fn default_vm_package_for_platform(
+        os: &'static str,
+        arch: &'static str,
+    ) -> Result<&'static str, LocalVmLifecycleError> {
+        match (os, arch) {
+            ("linux", "aarch64") => Ok(AH_TEST_GUEST_PACKAGE),
+            ("linux", "x86_64") => Ok(PRIMED_NIX_UBUNTU_CI_PACKAGE),
+            (os, arch) => Err(LocalVmLifecycleError::UnsupportedHost { os, arch }),
+        }
+    }
+
+    /// Local QEMU implementation of the test-isolation lifecycle.
+    pub struct LocalVmLifecycle {
+        config: LocalVmLifecycleConfig,
+        vm: Mutex<Option<VMInstance>>,
+    }
+
+    impl LocalVmLifecycle {
+        /// Construct a lifecycle adapter for the given local VM recipe package.
+        pub fn new(config: LocalVmLifecycleConfig) -> Self {
+            Self {
+                config,
+                vm: Mutex::new(None),
+            }
+        }
+
+        fn is_ubuntu_nix_vm(&self) -> bool {
+            is_ubuntu_nix_vm_package(&self.config.vm_package)
+        }
+
+        async fn ssh_target(&self) -> Result<SshTarget, Box<dyn std::error::Error + Send + Sync>> {
+            let vm = self.vm.lock().await;
+            let vm = vm.as_ref().ok_or_else(|| {
+                Box::new(std::io::Error::other("local VM has not been created"))
+                    as Box<dyn std::error::Error + Send + Sync>
+            })?;
+            Ok(SshTarget {
+                port: vm.ssh_port(),
+                username: vm.ssh_username().to_string(),
+                key_path: vm.ssh_key_path().to_path_buf(),
+            })
+        }
+
+        async fn run_ssh(
+            &self,
+            script: &str,
+            timeout_duration: Duration,
+        ) -> Result<CommandResult, Box<dyn std::error::Error + Send + Sync>> {
+            let target = self.ssh_target().await?;
+            run_ssh_command(&target, script, timeout_duration).await
+        }
+
+        async fn run_ssh_checked(
+            &self,
+            script: &str,
+            timeout_duration: Duration,
+        ) -> Result<CommandResult, Box<dyn std::error::Error + Send + Sync>> {
+            let result = self.run_ssh(script, timeout_duration).await?;
+            if result.status == 0 {
+                Ok(result)
+            } else {
+                Err(Box::new(std::io::Error::other(format!(
+                    "guest command failed with exit code {}: {}",
+                    result.status, result.stderr
+                ))))
+            }
+        }
+
+        async fn wait_for_toolchain(
+            &self,
+            plan: &TestIsolationPlan,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            let timeout_secs =
+                plan.timeout_for(TestIsolationStage::AwaitSyncFlush).as_secs().max(60);
+
+            if self.is_ubuntu_nix_vm() {
+                let ready_script = ubuntu_nix_ready_script(&self.config.vm_package, timeout_secs);
+                self.run_ssh_checked(&ready_script, Duration::from_secs(timeout_secs + 30))
+                    .await?;
+
+                if should_copy_host_devshell_closure(&self.config.vm_package) {
+                    let target = self.ssh_target().await?;
+                    copy_host_devshell_closure_to_guest(
+                        &target,
+                        plan,
+                        Duration::from_secs(timeout_secs),
+                    )
+                    .await?;
+                }
+
+                let probe_script = generic_ubuntu_toolchain_probe_script(plan);
+                self.run_ssh_checked(&probe_script, Duration::from_secs(timeout_secs + 30))
+                    .await?;
+                return Ok(());
+            }
+
+            let script = toolchain_wait_script(&self.config.vm_package, plan, timeout_secs);
+
+            self.run_ssh_checked(&script, Duration::from_secs(timeout_secs + 30))
+                .await
+                .map(|_| ())
+        }
+    }
+
+    impl VmLifecycleHooks for LocalVmLifecycle {
+        fn clone_golden<'a>(
+            &'a self,
+            plan: &'a TestIsolationPlan,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<(), Box<dyn std::error::Error + Send + Sync>>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                let ssh_port = match self.config.ssh_port {
+                    Some(port) => port,
+                    None => pick_available_ssh_port()?,
+                };
+                let vm_name = plan.vm_name().to_string();
+                let config = VMConfig {
+                    name: vm_name.clone(),
+                    vm_package: self.config.vm_package.clone(),
+                    ssh_port,
+                    ssh_username: self.config.ssh_username.clone(),
+                    ssh_key_path: PathBuf::from(format!("result-{vm_name}/ssh-key/id_ed25519")),
+                };
+                let vm = tokio::task::spawn_blocking(move || VMInstance::new(config))
+                    .await
+                    .map_err(|e| {
+                        Box::new(std::io::Error::other(format!("VM build task failed: {e}")))
+                            as Box<dyn std::error::Error + Send + Sync>
+                    })??;
+                *self.vm.lock().await = Some(vm);
+                Ok(())
+            })
+        }
+
+        fn boot_and_wait_ssh<'a>(
+            &'a self,
+            plan: &'a TestIsolationPlan,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<(), Box<dyn std::error::Error + Send + Sync>>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                let mut vm = self.vm.lock().await;
+                let vm = vm.as_mut().ok_or_else(|| {
+                    Box::new(std::io::Error::other("local VM has not been created"))
+                        as Box<dyn std::error::Error + Send + Sync>
+                })?;
+                vm.start().await?;
+                vm.wait_for_ssh(plan.timeout_for(TestIsolationStage::Boot)).await?;
+                Ok(())
+            })
+        }
+
+        fn start_sync<'a>(
+            &'a self,
+            plan: &'a TestIsolationPlan,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<(), Box<dyn std::error::Error + Send + Sync>>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                let target = self.ssh_target().await?;
+                copy_workspace_over_ssh(
+                    &target,
+                    &plan.config().host_workspace,
+                    &plan.config().guest_workspace,
+                    plan.timeout_for(TestIsolationStage::SyncSource),
+                )
+                .await
+            })
+        }
+
+        fn await_sync_flush<'a>(
+            &'a self,
+            plan: &'a TestIsolationPlan,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<(), Box<dyn std::error::Error + Send + Sync>>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move { self.wait_for_toolchain(plan).await })
+        }
+
+        fn exec_tests<'a>(
+            &'a self,
+            plan: &'a TestIsolationPlan,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<i32, Box<dyn std::error::Error + Send + Sync>>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                let timeout_duration = plan.timeout_for(TestIsolationStage::ExecTests);
+                let script = exec_tests_script(&self.config.vm_package, plan);
+                let result = self.run_ssh(&script, timeout_duration).await?;
+                if !result.stdout.trim().is_empty() {
+                    info!(
+                        target: "ah_harness_vm::test_isolation::local_vm",
+                        stdout = %result.stdout,
+                        "guest test command stdout"
+                    );
+                }
+                if !result.stderr.trim().is_empty() {
+                    warn!(
+                        target: "ah_harness_vm::test_isolation::local_vm",
+                        stderr = %result.stderr,
+                        "guest test command stderr"
+                    );
+                }
+                Ok(result.status)
+            })
+        }
+
+        fn collect_results<'a>(
+            &'a self,
+            plan: &'a TestIsolationPlan,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<PathBuf, Box<dyn std::error::Error + Send + Sync>>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                let timeout_duration = plan.timeout_for(TestIsolationStage::CollectResults);
+                let guest_junit = path_for_guest_shell(&plan.config().guest_junit_path);
+                let read_junit_command = if self.is_ubuntu_nix_vm() {
+                    guest_root_bash_command(&format!("cat {guest_junit}"))
+                } else {
+                    format!("cat {guest_junit}")
+                };
+                let result = self.run_ssh_checked(&read_junit_command, timeout_duration).await?;
+                let host_path = plan.config().host_junit_output.clone();
+                if let Some(parent) = host_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&host_path, result.stdout.as_bytes())?;
+                Ok(host_path)
+            })
+        }
+
+        fn teardown<'a>(
+            &'a self,
+            _plan: &'a TestIsolationPlan,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<(), Box<dyn std::error::Error + Send + Sync>>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                let mut vm = self.vm.lock().await;
+                if let Some(vm) = vm.as_mut() {
+                    match vm.stop().await {
+                        Ok(()) | Err(crate::VMError::ProcessNotRunning) => {}
+                        Err(e) => {
+                            return Err(Box::new(e) as Box<dyn std::error::Error + Send + Sync>);
+                        }
+                    }
+                }
+                *vm = None;
+                Ok(())
+            })
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct SshTarget {
+        port: u16,
+        username: String,
+        key_path: PathBuf,
+    }
+
+    #[derive(Debug)]
+    struct CommandResult {
+        status: i32,
+        stdout: String,
+        stderr: String,
+    }
+
+    fn ssh_base_args(target: &SshTarget) -> Vec<String> {
+        vec![
+            "-p".to_string(),
+            target.port.to_string(),
+            "-o".to_string(),
+            "StrictHostKeyChecking=no".to_string(),
+            "-o".to_string(),
+            "UserKnownHostsFile=/dev/null".to_string(),
+            "-o".to_string(),
+            "PasswordAuthentication=no".to_string(),
+            "-o".to_string(),
+            format!("ConnectTimeout={SSH_CONNECT_TIMEOUT_SECS}"),
+            "-i".to_string(),
+            target.key_path.display().to_string(),
+        ]
+    }
+
+    fn ssh_command_args(target: &SshTarget, script: &str) -> Vec<String> {
+        let mut args = ssh_base_args(target);
+        args.push(format!("{}@localhost", target.username));
+        args.push(format!("bash -lc {}", shell_escape(script)));
+        args
+    }
+
+    async fn run_ssh_command(
+        target: &SshTarget,
+        script: &str,
+        timeout_duration: Duration,
+    ) -> Result<CommandResult, Box<dyn std::error::Error + Send + Sync>> {
+        let args = ssh_command_args(target, script);
+
+        let output =
+            tokio::time::timeout(timeout_duration, Command::new("ssh").args(args).output())
+                .await
+                .map_err(|_| {
+                    Box::new(std::io::Error::other(format!(
+                        "ssh command timed out after {timeout_duration:?}"
+                    ))) as Box<dyn std::error::Error + Send + Sync>
+                })??;
+
+        Ok(CommandResult {
+            status: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+
+    async fn copy_host_devshell_closure_to_guest(
+        target: &SshTarget,
+        plan: &TestIsolationPlan,
+        timeout_duration: Duration,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let args = nix_copy_devshell_args(target, plan);
+        let ssh_options = nix_ssh_options(target);
+        let output = tokio::time::timeout(
+            timeout_duration,
+            Command::new("nix").args(&args).env("NIX_SSHOPTS", ssh_options).output(),
+        )
+        .await
+        .map_err(|_| {
+            Box::new(std::io::Error::other(format!(
+                "host-to-guest devshell closure copy timed out after {timeout_duration:?}"
+            ))) as Box<dyn std::error::Error + Send + Sync>
+        })??;
+
+        if !output.status.success() {
+            return Err(Box::new(std::io::Error::other(format!(
+                "host-to-guest devshell closure copy failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ))));
+        }
+
+        Ok(())
+    }
+
+    fn nix_copy_devshell_args(target: &SshTarget, plan: &TestIsolationPlan) -> Vec<String> {
+        vec![
+            "--extra-experimental-features".to_string(),
+            NIX_EXPERIMENTAL_FEATURES.to_string(),
+            "copy".to_string(),
+            "--no-write-lock-file".to_string(),
+            "--substitute-on-destination".to_string(),
+            "--to".to_string(),
+            nix_ssh_store_uri(target),
+            host_devshell_installable(&plan.config().host_workspace),
+        ]
+    }
+
+    fn nix_ssh_store_uri(target: &SshTarget) -> String {
+        format!(
+            "ssh-ng://{}@localhost?ssh-key={}&remote-program={}&compress=true",
+            target.username,
+            store_query_value(&target.key_path.display().to_string()),
+            store_query_value(REMOTE_NIX_DAEMON)
+        )
+    }
+
+    fn nix_ssh_options(target: &SshTarget) -> String {
+        format!(
+            "-p {} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o PasswordAuthentication=no -o ConnectTimeout={SSH_CONNECT_TIMEOUT_SECS}",
+            target.port
+        )
+    }
+
+    fn store_query_value(value: &str) -> String {
+        value
+            .bytes()
+            .map(|byte| match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                    (byte as char).to_string()
+                }
+                _ => format!("%{byte:02X}"),
+            })
+            .collect()
+    }
+
+    async fn copy_workspace_over_ssh(
+        target: &SshTarget,
+        host_workspace: &Path,
+        guest_workspace: &Path,
+        timeout_duration: Duration,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let destination = path_for_guest_shell(guest_workspace);
+        let prepare = format!("set -euo pipefail; rm -rf {destination}; mkdir -p {destination}");
+        let prepare_result = run_ssh_command(target, &prepare, timeout_duration).await?;
+        if prepare_result.status != 0 {
+            return Err(Box::new(std::io::Error::other(format!(
+                "failed to prepare guest workspace: {}",
+                prepare_result.stderr
+            ))));
+        }
+
+        let copy_script = workspace_copy_script(target, host_workspace, guest_workspace);
+        let output = tokio::time::timeout(
+            timeout_duration,
+            Command::new("bash").arg("-lc").arg(copy_script).output(),
+        )
+        .await
+        .map_err(|_| {
+            Box::new(std::io::Error::other(format!(
+                "workspace copy timed out after {timeout_duration:?}"
+            ))) as Box<dyn std::error::Error + Send + Sync>
+        })??;
+
+        if !output.status.success() {
+            return Err(Box::new(std::io::Error::other(format!(
+                "workspace copy into guest failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ))));
+        }
+
+        Ok(())
+    }
+
+    fn workspace_copy_script(
+        target: &SshTarget,
+        host_workspace: &Path,
+        guest_workspace: &Path,
+    ) -> String {
+        let archive_command = git_tracked_archive_command(host_workspace);
+        let destination = path_for_guest_shell(guest_workspace);
+        let remote = shell_escape(&format!("{}@localhost", target.username));
+        let remote_extract = shell_escape(&format!("tar -C {destination} -xf -"));
+        let key_path = shell_escape(&target.key_path.display().to_string());
+
+        format!(
+            r#"
+set -euo pipefail
+{archive_command} | \
+ssh -p {port} \
+  -o StrictHostKeyChecking=no \
+  -o UserKnownHostsFile=/dev/null \
+  -o PasswordAuthentication=no \
+  -o ConnectTimeout={SSH_CONNECT_TIMEOUT_SECS} \
+  -i {key_path} \
+  {remote} \
+  {remote_extract}
+"#,
+            port = target.port,
+        )
+    }
+
+    fn git_tracked_archive_command(host_workspace: &Path) -> String {
+        let host_workspace = shell_escape(&host_workspace.display().to_string());
+        format!(
+            r#"if ! git -C {host_workspace} rev-parse --show-toplevel >/dev/null 2>&1; then
+  echo "host workspace is not a Git worktree: {host_workspace}" >&2
+  exit 125
+fi
+git -C {host_workspace} ls-files -z --cached --recurse-submodules | \
+tar -C {host_workspace} \
+  --null \
+  --files-from - \
+  --ignore-failed-read \
+  -cf -"#
+        )
+    }
+
+    fn pick_available_ssh_port() -> std::io::Result<u16> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let port = listener.local_addr()?.port();
+        drop(listener);
+        Ok(port)
+    }
+
+    fn is_ubuntu_nix_vm_package(vm_package: &str) -> bool {
+        matches!(
+            vm_package,
+            GENERIC_NIX_UBUNTU_PACKAGE | PRIMED_NIX_UBUNTU_CI_PACKAGE
+        )
+    }
+
+    fn should_copy_host_devshell_closure(vm_package: &str) -> bool {
+        vm_package == GENERIC_NIX_UBUNTU_PACKAGE
+    }
+
+    fn toolchain_wait_script(
+        vm_package: &str,
+        plan: &TestIsolationPlan,
+        timeout_secs: u64,
+    ) -> String {
+        let guest_workspace = path_for_guest_shell(&plan.config().guest_workspace);
+        let guest_flake_ref = flake_path_ref(&plan.config().guest_workspace);
+        let toolchain_probe = nix_develop_command(
+            &guest_flake_ref,
+            "sh -lc 'cargo --version >/dev/null && cargo nextest --version >/dev/null && just --version >/dev/null'",
+        );
+
+        if vm_package == AH_TEST_GUEST_PACKAGE {
+            format!(
+                r#"
+set -euo pipefail
+deadline=$((SECONDS + {timeout_secs}))
+while [ ! -f /etc/ah-toolchain-installed ]; do
+  if [ "$SECONDS" -ge "$deadline" ]; then
+    echo "timed out waiting for /etc/ah-toolchain-installed" >&2
+    exit 124
+  fi
+  sleep 5
+done
+cd {guest_workspace}
+cargo --version >/dev/null
+cargo nextest --version >/dev/null
+just --version >/dev/null
+"#,
+            )
+        } else if is_ubuntu_nix_vm_package(vm_package) {
+            format!(
+                r#"
+{ready}
+{probe}
+"#,
+                ready = ubuntu_nix_ready_script(vm_package, timeout_secs),
+                probe = generic_ubuntu_toolchain_probe_script(plan),
+            )
+        } else {
+            format!(
+                r#"
+set -euo pipefail
+deadline=$((SECONDS + {timeout_secs}))
+while true; do
+  if [ -f /etc/profile.d/nix.sh ]; then
+    . /etc/profile.d/nix.sh
+  fi
+  if command -v nix >/dev/null 2>&1; then
+    break
+  fi
+  if [ "$SECONDS" -ge "$deadline" ]; then
+    echo "timed out waiting for Nix in generic Linux VM" >&2
+    exit 124
+  fi
+  sleep 5
+done
+cd {guest_workspace}
+{toolchain_probe}
+"#,
+            )
+        }
+    }
+
+    fn ubuntu_nix_ready_script(vm_package: &str, timeout_secs: u64) -> String {
+        let sudo_preflight = passwordless_sudo_preflight_snippet();
+        let primed_probe = if vm_package == PRIMED_NIX_UBUNTU_CI_PACKAGE {
+            " && test -f /etc/ah-ci-devshell-primed"
+        } else {
+            ""
+        };
+        let root_nix_probe = guest_root_bash_command(&format!(
+            r#"
+set -euo pipefail
+if [ -f /etc/profile.d/nix.sh ]; then
+  . /etc/profile.d/nix.sh
+fi
+command -v nix >/dev/null 2>&1 && test -f /etc/ah-nix-cache-configured{primed_probe}
+"#,
+        ));
+        format!(
+            r#"
+set -euo pipefail
+{sudo_preflight}
+deadline=$((SECONDS + {timeout_secs}))
+while true; do
+  if {root_nix_probe} >/dev/null 2>&1; then
+    break
+  fi
+  if [ "$SECONDS" -ge "$deadline" ]; then
+    echo "timed out waiting for Nix in generic Linux VM" >&2
+    exit 124
+  fi
+  sleep 5
+done
+"#,
+        )
+    }
+
+    fn generic_ubuntu_toolchain_probe_script(plan: &TestIsolationPlan) -> String {
+        let guest_workspace = path_for_guest_shell(&plan.config().guest_workspace);
+        let guest_flake_ref = flake_path_ref_for_shell(&plan.config().guest_workspace);
+        let toolchain_probe = nix_develop_command(
+            &guest_flake_ref,
+            "sh -lc 'cargo --version >/dev/null && cargo nextest --version >/dev/null && just --version >/dev/null'",
+        );
+        guest_root_bash_command(&format!(
+            r#"
+set -euo pipefail
+if [ -f /etc/profile.d/nix.sh ]; then
+  . /etc/profile.d/nix.sh
+fi
+cd {guest_workspace}
+{toolchain_probe}
+"#,
+        ))
+    }
+
+    fn exec_tests_script(vm_package: &str, plan: &TestIsolationPlan) -> String {
+        let guest_workspace = path_for_guest_shell(&plan.config().guest_workspace);
+        let guest_flake_ref = flake_path_ref(&plan.config().guest_workspace);
+        let junit_parent = plan
+            .config()
+            .guest_junit_path
+            .parent()
+            .map(path_for_guest_shell)
+            .unwrap_or_else(|| ".".to_string());
+        let guest_command = shell_words(&plan.config().guest_test_command());
+
+        if vm_package == AH_TEST_GUEST_PACKAGE {
+            format!(
+                r#"
+set -uo pipefail
+cd {guest_workspace}
+mkdir -p {junit_parent}
+export NEXTEST_EXPERIMENTAL_LIBTEST_JSON=1
+{guest_command}
+"#,
+            )
+        } else if is_ubuntu_nix_vm_package(vm_package) {
+            let guest_flake_ref = flake_path_ref_for_shell(&plan.config().guest_workspace);
+            let nix_command = nix_develop_command(&guest_flake_ref, &guest_command);
+            format!(
+                r#"
+	set -uo pipefail
+	if [ -f /etc/profile.d/nix.sh ]; then
+	  . /etc/profile.d/nix.sh
+	fi
+	cd {guest_workspace} || exit 1
+	mkdir -p {junit_parent} || exit 1
+	export SHELL=/bin/bash
+	export NEXTEST_EXPERIMENTAL_LIBTEST_JSON=1
+	{nix_command}
+	"#,
+            )
+        } else {
+            let nix_command = nix_develop_command(&guest_flake_ref, &guest_command);
+            format!(
+                r#"
+set -uo pipefail
+if [ -f /etc/profile.d/nix.sh ]; then
+  . /etc/profile.d/nix.sh
+fi
+cd {guest_workspace}
+mkdir -p {junit_parent}
+export NEXTEST_EXPERIMENTAL_LIBTEST_JSON=1
+{nix_command}
+"#,
+            )
+        }
+    }
+
+    fn passwordless_sudo_preflight_snippet() -> &'static str {
+        r#"if ! sudo -n true >/dev/null 2>&1; then
+  echo "passwordless sudo is required for ubuntu-2404-vm-with-nix test runs" >&2
+  exit 126
+fi"#
+    }
+
+    fn guest_root_bash_command(script: &str) -> String {
+        format!(
+            "sudo -n env HOME=/root USER=root LOGNAME=root bash -lc {}",
+            shell_escape(script)
+        )
+    }
+
+    fn path_for_guest_shell(path: &Path) -> String {
+        shell_escape(&path.display().to_string())
+    }
+
+    fn shell_words(args: &[String]) -> String {
+        args.iter().map(|arg| shell_escape(arg)).collect::<Vec<_>>().join(" ")
+    }
+
+    fn flake_path_ref(path: &Path) -> String {
+        format!("path:{}", path.display())
+    }
+
+    fn flake_path_ref_for_shell(path: &Path) -> String {
+        format!("{}#{}", flake_path_ref(path), GENERIC_NIX_DEVSHELL)
+    }
+
+    fn host_devshell_installable(path: &Path) -> String {
+        format!(
+            "{}#devShells.x86_64-linux.{}",
+            flake_path_ref(path),
+            GENERIC_NIX_DEVSHELL
+        )
+    }
+
+    fn nix_develop_command(flake_ref: &str, command: &str) -> String {
+        format!(
+            "nix --extra-experimental-features {} develop {} -c {command}",
+            shell_escape(NIX_EXPERIMENTAL_FEATURES),
+            shell_escape(flake_ref)
+        )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn default_package_matches_supported_linux_arches() {
+            let package = default_vm_package_for_host();
+            match (std::env::consts::OS, std::env::consts::ARCH) {
+                ("linux", "aarch64") => assert_eq!(package.unwrap(), AH_TEST_GUEST_PACKAGE),
+                ("linux", "x86_64") => {
+                    assert_eq!(package.unwrap(), PRIMED_NIX_UBUNTU_CI_PACKAGE)
+                }
+                _ => assert!(package.is_err()),
+            }
+        }
+
+        #[test]
+        fn x86_64_linux_default_package_is_ci_primed_ubuntu_layer() {
+            assert_eq!(
+                default_vm_package_for_platform("linux", "x86_64").unwrap(),
+                PRIMED_NIX_UBUNTU_CI_PACKAGE
+            );
+        }
+
+        #[test]
+        fn explicit_package_config_preserves_operator_override() {
+            let config = LocalVmLifecycleConfig::with_package("custom-vm-recipe");
+            assert_eq!(config.vm_package, "custom-vm-recipe");
+            assert_eq!(config.ssh_username, "agent");
+            assert!(config.ssh_port.is_none());
+        }
+
+        #[test]
+        fn shell_words_quotes_arguments_for_guest_shell() {
+            let args = vec![
+                "cargo".to_string(),
+                "nextest".to_string(),
+                "weird arg".to_string(),
+                "it's-fine".to_string(),
+            ];
+            assert_eq!(
+                shell_words(&args),
+                "'cargo' 'nextest' 'weird arg' 'it'\\''s-fine'"
+            );
+        }
+
+        #[test]
+        fn ssh_command_args_wraps_script_as_single_remote_command() {
+            let target = SshTarget {
+                port: 4022,
+                username: "agent".to_string(),
+                key_path: PathBuf::from("/tmp/key with spaces"),
+            };
+            let args = ssh_command_args(&target, "printf '%s\\n' ready && echo done");
+            assert_eq!(args[0], "-p");
+            assert_eq!(args[1], "4022");
+            assert_eq!(args[args.len() - 2], "agent@localhost");
+            assert_eq!(
+                args.last().expect("remote command"),
+                "bash -lc 'printf '\\''%s\\n'\\'' ready && echo done'"
+            );
+            assert!(
+                !args.iter().any(|arg| arg == "-lc"),
+                "remote shell command must be one ssh argument so OpenSSH does not join an unquoted script"
+            );
+        }
+
+        #[test]
+        fn workspace_copy_script_uses_git_tracked_archive_with_submodules() {
+            let target = SshTarget {
+                port: 4022,
+                username: "agent".to_string(),
+                key_path: PathBuf::from("/tmp/key with spaces"),
+            };
+            let script = workspace_copy_script(
+                &target,
+                Path::new("/tmp/agent harbor"),
+                Path::new("/home/agent/agent-harbor"),
+            );
+
+            assert!(
+                script.contains(
+                    "git -C '/tmp/agent harbor' ls-files -z --cached --recurse-submodules"
+                ),
+                "copy script must source files from Git, including submodules: {script}"
+            );
+            assert!(
+                script.contains("--null")
+                    && script.contains("--files-from -")
+                    && script.contains("--ignore-failed-read"),
+                "copy script must feed Git's NUL-delimited tracked file list into tar: {script}"
+            );
+            assert!(
+                !script.contains("-cf - .") && !script.contains("--exclude=./target"),
+                "copy script must not tar the whole host workspace with ad-hoc excludes: {script}"
+            );
+        }
+
+        #[test]
+        fn git_tracked_archive_omits_untracked_outputs_and_deleted_files() {
+            let ws = tempfile::tempdir().expect("workspace");
+            assert!(
+                std::process::Command::new("git")
+                    .arg("init")
+                    .arg(ws.path())
+                    .output()
+                    .expect("git init")
+                    .status
+                    .success(),
+                "test requires git init to succeed"
+            );
+            std::fs::create_dir_all(ws.path().join("src")).expect("src dir");
+            std::fs::write(ws.path().join("src/lib.rs"), "pub fn tracked() {}\n")
+                .expect("tracked source");
+            std::fs::write(ws.path().join("deleted.rs"), "pub fn removed() {}\n")
+                .expect("deleted source");
+            std::fs::create_dir_all(ws.path().join("target")).expect("target dir");
+            std::fs::write(ws.path().join("target/build-output"), "large artifact\n")
+                .expect("untracked build output");
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(ws.path())
+                    .args(["add", "src/lib.rs", "deleted.rs"])
+                    .output()
+                    .expect("git add")
+                    .status
+                    .success(),
+                "test requires git add to succeed"
+            );
+            std::fs::remove_file(ws.path().join("deleted.rs")).expect("delete tracked file");
+
+            let archive_command = git_tracked_archive_command(ws.path());
+            let output = std::process::Command::new("bash")
+                .arg("-lc")
+                .arg(format!("{archive_command} 2>/dev/null | tar -tf -"))
+                .output()
+                .expect("list archive");
+            assert!(
+                output.status.success(),
+                "tracked archive listing failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let listing = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                listing.lines().any(|line| line == "src/lib.rs"),
+                "tracked source must be archived; listing was:\n{listing}"
+            );
+            assert!(
+                !listing.lines().any(|line| line == "target/build-output"),
+                "untracked build outputs must not be archived; listing was:\n{listing}"
+            );
+            assert!(
+                !listing.lines().any(|line| line == "deleted.rs"),
+                "deleted tracked files must not be recreated in the guest; listing was:\n{listing}"
+            );
+        }
+
+        #[test]
+        fn unprimed_ubuntu_nix_copy_devshell_args_target_guest_ssh_store_and_ci_shell() {
+            let (_ws, plan) = test_plan_for_guest_scripts();
+            let target = SshTarget {
+                port: 4022,
+                username: "agent".to_string(),
+                key_path: PathBuf::from("/tmp/key with spaces"),
+            };
+
+            assert!(
+                should_copy_host_devshell_closure(GENERIC_NIX_UBUNTU_PACKAGE),
+                "the unprimed Ubuntu package remains available as an explicit debug path"
+            );
+            let args = nix_copy_devshell_args(&target, &plan);
+            let store_uri = nix_ssh_store_uri(&target);
+            assert!(
+                args.windows(2).any(|pair| pair == ["--to".to_string(), store_uri.clone()]),
+                "nix copy must target the guest ssh-ng store: {args:?}"
+            );
+            assert!(
+                args.iter().any(|arg| {
+                    arg == &format!(
+                        "path:{}#devShells.x86_64-linux.ci",
+                        plan.config().host_workspace.display()
+                    )
+                }),
+                "nix copy must copy the host ci devshell closure: {args:?}"
+            );
+            assert!(
+                store_uri.contains("ssh-ng://agent@localhost")
+                    && store_uri.contains("ssh-key=/tmp/key%20with%20spaces")
+                    && store_uri
+                        .contains("remote-program=/nix/var/nix/profiles/default/bin/nix-daemon"),
+                "guest store URI must encode SSH key and remote nix-daemon path: {store_uri}"
+            );
+            assert!(
+                nix_ssh_options(&target).contains("-p 4022"),
+                "NIX_SSHOPTS must carry the forwarded SSH port"
+            );
+        }
+
+        #[test]
+        fn primed_ubuntu_package_bypasses_host_devshell_copy() {
+            assert!(
+                !should_copy_host_devshell_closure(PRIMED_NIX_UBUNTU_CI_PACKAGE),
+                "the default x86_64 primed layer must not run the per-run host nix copy path"
+            );
+            assert!(
+                !should_copy_host_devshell_closure(AH_TEST_GUEST_PACKAGE),
+                "other preloaded test guests must not use the Ubuntu debug copy path"
+            );
+        }
+
+        #[test]
+        fn generic_vm_nix_develop_command_enables_required_features() {
+            assert_eq!(
+                nix_develop_command("path:/home/agent/agent-harbor", "cargo --version"),
+                "nix --extra-experimental-features 'nix-command flakes' develop 'path:/home/agent/agent-harbor' -c cargo --version"
+            );
+        }
+
+        fn test_plan_for_guest_scripts() -> (tempfile::TempDir, TestIsolationPlan) {
+            let ws = tempfile::tempdir().expect("workspace");
+            let plan = TestIsolationPlan::validate(
+                TestIsolationConfig::new(ws.path()).with_crate("ah-vm-recipe"),
+            )
+            .expect("valid plan");
+            (ws, plan)
+        }
+
+        #[test]
+        fn generic_ubuntu_toolchain_probe_runs_nix_as_guest_root() {
+            let (_ws, plan) = test_plan_for_guest_scripts();
+            let script = toolchain_wait_script(GENERIC_NIX_UBUNTU_PACKAGE, &plan, 90);
+
+            assert!(
+                script.contains("sudo -n true"),
+                "generic Ubuntu path must fail fast without passwordless sudo: {script}"
+            );
+            assert!(
+                script.contains("sudo -n env HOME=/root USER=root LOGNAME=root bash -lc"),
+                "generic Ubuntu path must enter a root shell for Nix: {script}"
+            );
+            assert!(
+                script.contains(
+                    "command -v nix >/dev/null 2>&1 && test -f /etc/ah-nix-cache-configured"
+                ),
+                "generic Ubuntu path must probe Nix from the same root context: {script}"
+            );
+            assert!(
+                script.contains("cd '\\''/home/agent/agent-harbor'\\''"),
+                "root-context Nix probe must preserve the guest workspace: {script}"
+            );
+            assert!(
+                script.contains(
+                    "nix --extra-experimental-features '\\''nix-command flakes'\\'' develop '\\''path:/home/agent/agent-harbor#ci'\\''"
+                ),
+                "root-context toolchain probe must use the project CI devshell: {script}"
+            );
+        }
+
+        #[test]
+        fn primed_ubuntu_toolchain_probe_waits_for_ci_devshell_sentinel() {
+            let (_ws, plan) = test_plan_for_guest_scripts();
+            let script = toolchain_wait_script(PRIMED_NIX_UBUNTU_CI_PACKAGE, &plan, 90);
+
+            assert!(
+                script.contains("test -f /etc/ah-ci-devshell-primed"),
+                "primed Ubuntu path must wait for the Layer-3 devshell sentinel: {script}"
+            );
+            assert!(
+                script.contains(
+                    "nix --extra-experimental-features '\\''nix-command flakes'\\'' develop '\\''path:/home/agent/agent-harbor#ci'\\''"
+                ),
+                "primed Ubuntu path must still verify the full CI devshell: {script}"
+            );
+        }
+
+        #[test]
+        fn generic_ubuntu_test_command_runs_nix_develop_as_ssh_user() {
+            let (_ws, plan) = test_plan_for_guest_scripts();
+            let script = exec_tests_script(GENERIC_NIX_UBUNTU_PACKAGE, &plan);
+
+            assert!(
+                !script.contains("sudo -n env HOME=/root USER=root LOGNAME=root bash -lc"),
+                "generic Ubuntu test command must keep crate tests in the SSH user's environment: {script}"
+            );
+            assert!(
+                script.contains("cd '/home/agent/agent-harbor' || exit 1"),
+                "Ubuntu test command must preserve the guest workspace: {script}"
+            );
+            assert!(
+                script.contains("export NEXTEST_EXPERIMENTAL_LIBTEST_JSON=1"),
+                "Ubuntu test command must enable nextest libtest-json output: {script}"
+            );
+            assert!(
+                script.contains("export SHELL=/bin/bash"),
+                "Ubuntu test command must give bash-oriented tests a bash SHELL: {script}"
+            );
+            assert!(
+                script.contains(
+                    "mkdir -p '/home/agent/agent-harbor/target/nextest/default' || exit 1"
+                ),
+                "Ubuntu test command must preserve the configured JUnit parent: {script}"
+            );
+            assert!(
+                script.contains(
+                    "nix --extra-experimental-features 'nix-command flakes' develop 'path:/home/agent/agent-harbor#ci' -c 'scripts/run-test-suite.sh' 'cargo' 'nextest' 'run'"
+                ),
+                "Ubuntu test command must execute cargo nextest through the CI devshell resource wrapper: {script}"
+            );
+        }
+
+        #[test]
+        fn primed_ubuntu_test_command_still_runs_full_ci_devshell() {
+            let (_ws, plan) = test_plan_for_guest_scripts();
+            let script = exec_tests_script(PRIMED_NIX_UBUNTU_CI_PACKAGE, &plan);
+
+            assert!(
+                !script.contains("sudo -n env HOME=/root USER=root LOGNAME=root bash -lc"),
+                "primed Ubuntu test command must keep crate tests in the SSH user's environment: {script}"
+            );
+            assert!(
+                script.contains(
+                    "nix --extra-experimental-features 'nix-command flakes' develop 'path:/home/agent/agent-harbor#ci' -c 'scripts/run-test-suite.sh' 'cargo' 'nextest' 'run'"
+                ),
+                "primed Ubuntu test command must execute cargo nextest through the CI devshell resource wrapper: {script}"
+            );
+            assert!(
+                script.contains("export NEXTEST_EXPERIMENTAL_LIBTEST_JSON=1"),
+                "primed Ubuntu test command must enable nextest libtest-json output: {script}"
+            );
+            assert!(
+                script.contains("export SHELL=/bin/bash"),
+                "primed Ubuntu test command must give bash-oriented tests a bash SHELL: {script}"
+            );
+        }
+
+        #[test]
+        fn ah_test_guest_test_command_stays_in_user_context() {
+            let (_ws, plan) = test_plan_for_guest_scripts();
+            let script = exec_tests_script(AH_TEST_GUEST_PACKAGE, &plan);
+
+            assert!(
+                !script.contains("sudo -n env HOME=/root"),
+                "ah-test-guest command path must not gain the Ubuntu root wrapper: {script}"
+            );
+            assert!(
+                !script.contains("nix --extra-experimental-features"),
+                "ah-test-guest command path must keep using the preinstalled toolchain: {script}"
+            );
+            assert!(
+                script.contains("export NEXTEST_EXPERIMENTAL_LIBTEST_JSON=1"),
+                "ah-test-guest command path must enable nextest libtest-json output: {script}"
+            );
+            assert!(
+                script.contains("'scripts/run-test-suite.sh' 'cargo' 'nextest' 'run'"),
+                "ah-test-guest command path must invoke cargo nextest through the resource wrapper: {script}"
+            );
+        }
+
+        #[test]
+        fn generic_ubuntu_junit_collection_reads_from_guest_root_context() {
+            let command = guest_root_bash_command(
+                "cat '/home/agent/agent-harbor/target/nextest/default/junit.xml'",
+            );
+
+            assert_eq!(
+                command,
+                "sudo -n env HOME=/root USER=root LOGNAME=root bash -lc 'cat '\\''/home/agent/agent-harbor/target/nextest/default/junit.xml'\\'''"
+            );
         }
     }
 }
@@ -1155,6 +2410,10 @@ mod unit_tests {
         let ws = tmp_workspace();
         let config = TestIsolationConfig::new(ws.path());
         let cmd = config.guest_test_command();
+        assert_eq!(
+            cmd.first().map(String::as_str),
+            Some("scripts/run-test-suite.sh")
+        );
         assert!(cmd.iter().any(|s| s == "--workspace"));
         assert!(!cmd.iter().any(|s| s == "-p"));
     }
@@ -1164,6 +2423,10 @@ mod unit_tests {
         let ws = tmp_workspace();
         let config = TestIsolationConfig::new(ws.path()).with_crate("agentfs");
         let cmd = config.guest_test_command();
+        assert_eq!(
+            cmd.first().map(String::as_str),
+            Some("scripts/run-test-suite.sh")
+        );
         assert!(cmd.windows(2).any(|w| w == ["-p", "agentfs"]));
         assert!(!cmd.iter().any(|s| s == "--workspace"));
     }
@@ -1252,6 +2515,23 @@ mod unit_tests {
         ));
         let calls = hooks.recorder.calls.lock().unwrap().clone();
         assert!(calls.contains(&TestIsolationStage::Boot));
+        assert!(calls.contains(&TestIsolationStage::Teardown));
+    }
+
+    #[tokio::test]
+    async fn orchestrator_runs_teardown_after_cancellation() {
+        let ws = tmp_workspace();
+        let config = TestIsolationConfig::new(ws.path());
+        let plan = TestIsolationPlan::validate(config).unwrap();
+        let mut hooks = mock::MockLifecycle::passing();
+        hooks.block_at = Some(TestIsolationStage::AwaitSyncFlush);
+        let cancel = hooks.block_started.notified();
+
+        let err = run_test_isolation_until_cancelled(plan, &hooks, cancel).await.unwrap_err();
+
+        assert!(matches!(err, TestIsolationError::Interrupted));
+        let calls = hooks.recorder.calls.lock().unwrap().clone();
+        assert!(calls.contains(&TestIsolationStage::AwaitSyncFlush));
         assert!(calls.contains(&TestIsolationStage::Teardown));
     }
 

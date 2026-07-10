@@ -444,6 +444,16 @@ impl VmOrchestrator for AwsEc2Orchestrator {
         Ok(())
     }
 
+    fn delete_image(&self, image: &str) -> Result<(), VmError> {
+        match self.call("DeregisterImage", &[("ImageId", image.to_string())]) {
+            Ok(_) => Ok(()),
+            Err(VmError::OperationFailed(message)) if message.contains("InvalidAMIID.NotFound") => {
+                Err(VmError::NotFound(image.to_string()))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     fn get_vm(&self, vm: &VmId) -> Result<VmInfo, VmError> {
         let cache = self.cache.lock().unwrap();
         if let Some(c) = cache.get(vm) {
@@ -549,6 +559,20 @@ impl VmOrchestrator for AwsEc2Orchestrator {
 impl CloudOrchestrator for AwsEc2Orchestrator {
     fn cloud_id(&self) -> &'static str {
         "aws-ec2"
+    }
+
+    fn delete_image_in_region(&self, image: &str, region: Option<&str>) -> Result<(), VmError> {
+        let Some(region) = region.map(str::trim).filter(|region| !region.is_empty()) else {
+            return self.delete_image(image);
+        };
+        if region == self.creds.region {
+            return self.delete_image(image);
+        }
+
+        let mut regional_creds = self.creds.clone();
+        regional_creds.region = region.to_string();
+        let regional = Self::new(regional_creds, self.config.clone())?;
+        regional.delete_image(image)
     }
 
     fn create_vm_with_bootstrap(
@@ -1227,6 +1251,79 @@ mod tests {
         assert!(body.contains("Action=CreateImage"));
         assert!(body.contains("InstanceId=i-source"));
         assert!(body.contains("Name=agent-harbor-base-x86_64-2026.06.10"));
+    }
+
+    #[test]
+    fn delete_image_calls_deregister_image() {
+        let server = MockServer::start();
+        server.route(Method::Post, "/", |_req| {
+            CannedResponse::ok_xml(
+                r#"<?xml version="1.0"?>
+                <DeregisterImageResponse>
+                  <return>true</return>
+                </DeregisterImageResponse>"#,
+            )
+        });
+
+        let orch = orchestrator_for(&server.base_url);
+        orch.delete_image("ami-delete-me").expect("delete image");
+
+        let captured = server.captured();
+        assert_eq!(captured.len(), 1);
+        let body = String::from_utf8_lossy(&captured[0].body).to_string();
+        assert!(body.contains("Action=DeregisterImage"));
+        assert!(body.contains("ImageId=ami-delete-me"));
+        assert!(
+            captured[0]
+                .headers
+                .get("authorization")
+                .map(|s| s.starts_with("AWS4-Test"))
+                .unwrap_or(false)
+        );
+    }
+
+    #[test]
+    fn delete_image_in_region_uses_requested_aws_region() {
+        let server = MockServer::start();
+        server.route(Method::Post, "/", |_req| {
+            CannedResponse::ok_xml(
+                r#"<?xml version="1.0"?>
+                <DeregisterImageResponse>
+                  <return>true</return>
+                </DeregisterImageResponse>"#,
+            )
+        });
+
+        let cfg = AwsEc2Config {
+            endpoint_override: Some(server.base_url.clone()),
+            ..AwsEc2Config::default()
+        };
+        let orch = AwsEc2Orchestrator::new(
+            AwsCredentials {
+                access_key_id: "AKIAFAKEDELETE".to_string(),
+                secret_access_key: "FAKESECRET".to_string(),
+                session_token: None,
+                region: "us-east-1".to_string(),
+            },
+            cfg,
+        )
+        .unwrap();
+        orch.delete_image_in_region("ami-west-replica", Some("us-west-2"))
+            .expect("delete image in requested region");
+
+        let captured = server.captured();
+        assert_eq!(captured.len(), 1);
+        let body = String::from_utf8_lossy(&captured[0].body).to_string();
+        assert!(body.contains("Action=DeregisterImage"));
+        assert!(body.contains("ImageId=ami-west-replica"));
+        let authorization = captured[0]
+            .headers
+            .get("authorization")
+            .expect("signed request should include authorization header");
+        assert!(
+            authorization.contains("/us-west-2/ec2/aws4_request"),
+            "delete should be signed for requested region, got {authorization}"
+        );
     }
 
     #[test]

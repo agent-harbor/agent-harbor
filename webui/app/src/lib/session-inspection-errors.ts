@@ -9,6 +9,7 @@ export type FileInspectionEmptyState = {
 };
 
 const DEFAULT_EMPTY_MESSAGE = 'No files match the current filters';
+const LOADING_MESSAGE = 'Inspecting session files...';
 const REMOTE_WORKSPACE_PENDING_MESSAGE =
   'Workspace inspection will be available when the session workspace is ready.';
 
@@ -19,7 +20,14 @@ function isRemoteWorkspacePending(error: string): boolean {
   );
 }
 
-export function fileInspectionEmptyState(error: string | null): FileInspectionEmptyState {
+export function fileInspectionEmptyState(
+  error: string | null,
+  loading = false,
+): FileInspectionEmptyState {
+  if (!error && loading) {
+    return { message: LOADING_MESSAGE, tone: 'muted' };
+  }
+
   if (!error) {
     return { message: DEFAULT_EMPTY_MESSAGE, tone: 'muted' };
   }

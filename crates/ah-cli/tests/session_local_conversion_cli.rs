@@ -82,13 +82,13 @@ fn session_export_rejects_rest_recording_json_with_guidance() {
 }
 
 #[test]
-fn session_import_placeholder_fails_instead_of_succeeding() {
+fn session_import_missing_native_file_fails_with_file_error() {
     assert_fails_with_guidance(
-        "import-placeholder",
+        "import-missing-native",
         &["session", "import", "/tmp/nonexistent-session.jsonl"],
         &[
-            "native-to-AHR session import is not implemented yet",
-            "session-file inspect",
+            "session file does not exist",
+            "/tmp/nonexistent-session.jsonl",
         ],
     );
 }

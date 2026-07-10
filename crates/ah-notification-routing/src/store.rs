@@ -814,6 +814,84 @@ impl NotificationStore {
         Ok(())
     }
 
+    /// Find the single *live* (non-terminal) notification for a
+    /// `(tenant, correlation_id)` pair, if any.  A level-triggered source
+    /// republishes on every evaluation pass keyed by a stable
+    /// `correlation_id`; this locates the item to update in place (or
+    /// confirms none exists yet, so a fresh one must be created).  Returns
+    /// the most recent live match (newest `created_at` first) so a
+    /// pathological duplicate never re-alerts.
+    pub async fn find_live_by_correlation(
+        &self,
+        tenant_id: &str,
+        correlation_id: &str,
+    ) -> Result<Option<Notification>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT * FROM notifications \
+             WHERE tenant_id = ? AND correlation_id = ? \
+             ORDER BY created_at DESC",
+        )
+        .bind(tenant_id)
+        .bind(correlation_id)
+        .fetch_all(&self.pool)
+        .await?;
+        for r in &rows {
+            let notif = row_to_notification(r)?;
+            if !notif.state.is_terminal() {
+                return Ok(Some(notif));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Update a live notification's `payload` in place (the level-triggered
+    /// "condition-mirrored" update): the item's title/body/extras are
+    /// rewritten to mirror the *current* condition without creating a new
+    /// delivery or re-alerting.  The parent state and existing deliveries
+    /// are left untouched.  No-op on a terminal notification.
+    pub async fn update_notification_payload(
+        &self,
+        tenant_id: &str,
+        id: NotificationId,
+        payload: &NotificationPayload,
+    ) -> Result<(), StoreError> {
+        let payload_blob =
+            serde_json::to_vec(payload).map_err(|e| StoreError::Blob(format!("payload: {e}")))?;
+        sqlx::query(
+            "UPDATE notifications SET payload = ? \
+             WHERE id = ? AND tenant_id = ? \
+             AND state NOT IN ('completed','failed','expired','retracted')",
+        )
+        .bind(&payload_blob)
+        .bind(id.to_string())
+        .bind(tenant_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Transition a notification to [`NotificationState::Retracted`],
+    /// stamping `completed_at`.  Used by the source-initiated
+    /// `retract_by_correlation` path; the caller is responsible for
+    /// superseding the deliveries and calling `Sink::retract`.
+    pub async fn mark_retracted(
+        &self,
+        tenant_id: &str,
+        id: NotificationId,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE notifications \
+             SET state = 'retracted', completed_at = COALESCE(completed_at, ?) \
+             WHERE id = ? AND tenant_id = ?",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(id.to_string())
+        .bind(tenant_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// List every [`Delivery`] row for the supplied notification.
     pub async fn list_deliveries(
         &self,
@@ -947,6 +1025,7 @@ fn notification_kind_as_str(k: NotificationKind) -> &'static str {
         NotificationKind::PrMerged => "PrMerged",
         NotificationKind::ExecutorUnhealthy => "ExecutorUnhealthy",
         NotificationKind::QuotaExceeded => "QuotaExceeded",
+        NotificationKind::ResourceCleanupSuggested => "ResourceCleanupSuggested",
     }
 }
 
@@ -977,6 +1056,7 @@ fn notification_kind_from_str(s: &str) -> Option<NotificationKind> {
         "PrMerged" => NotificationKind::PrMerged,
         "ExecutorUnhealthy" => NotificationKind::ExecutorUnhealthy,
         "QuotaExceeded" => NotificationKind::QuotaExceeded,
+        "ResourceCleanupSuggested" => NotificationKind::ResourceCleanupSuggested,
         _ => return None,
     })
 }

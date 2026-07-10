@@ -35,8 +35,8 @@ use ah_fs_snapshots_traits::{
     SnapshotProviderKind, SnapshotRef, WorkingCopyMode,
 };
 use ah_local_db::{
-    FsSnapshotRecord, FsSnapshotStore, TaskId, TaskLaunchParamsRecord, TaskLaunchParamsStore,
-    TaskStore, TenantContext,
+    FsSnapshotRecord, FsSnapshotStore, RecordingsIndexStore, TaskId, TaskLaunchParamsRecord,
+    TaskLaunchParamsStore, TaskStore, TenantContext,
 };
 use ah_rest_api_contract::*;
 use axum::{
@@ -358,6 +358,7 @@ struct TimelineData {
 struct LoadedSessionEvents {
     events: Vec<SessionEvent>,
     ahr_event_count: usize,
+    ahr_events_path: Option<PathBuf>,
 }
 
 fn parse_timeline_metadata(record: &FsSnapshotRecord) -> TimelineSnapshotMetadata {
@@ -562,6 +563,17 @@ fn event_label(event: &SessionEvent) -> String {
                 prompt.trim().chars().take(80).collect::<String>()
             )
         }
+    }
+}
+
+fn event_timeline_description(event: &SessionEvent) -> Option<String> {
+    match event {
+        SessionEvent::Log(event) => {
+            let message = String::from_utf8_lossy(&event.message);
+            let trimmed = message.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        _ => None,
     }
 }
 
@@ -784,7 +796,8 @@ pub(crate) async fn require_tenant_session(
         )
         .await?
     {
-        return Ok(session);
+        let events = load_session_events(state, session_id).await;
+        return Ok(reconcile_internal_session_with_events(session, events));
     }
 
     if legacy_session_material_exists(state, tenant_ctx, session_id).await? {
@@ -885,6 +898,10 @@ pub(crate) async fn legacy_session_material_exists(
         {
             return Ok(true);
         }
+
+        if recordings_index_material_exists(state, recordings_dir, session_id).await? {
+            return Ok(true);
+        }
     }
 
     let snapshots = state.agentfs_snapshots.list_snapshots_for_tenant(
@@ -897,6 +914,30 @@ pub(crate) async fn legacy_session_material_exists(
         true,
     )?;
     Ok(!snapshots.snapshots.is_empty())
+}
+
+async fn recordings_index_material_exists(
+    state: &AppState,
+    recordings_dir: &FsPath,
+    session_id: &str,
+) -> ServerResult<bool> {
+    if !ahr_events::is_safe_session_id_component(session_id) {
+        return Ok(false);
+    }
+
+    let Some(row) =
+        RecordingsIndexStore::new(state.db.pool())
+            .get(session_id)
+            .await
+            .map_err(|err| {
+                ServerError::Internal(format!("failed to look up recordings_index row: {err}"))
+            })?
+    else {
+        return Ok(false);
+    };
+
+    let expected_events_path = ahr_events::events_ahr_path(recordings_dir, session_id);
+    Ok(row.events_ahr_path == expected_events_path.to_string_lossy())
 }
 
 #[allow(dead_code)]
@@ -929,6 +970,539 @@ fn legacy_internal_session_from_events_with_workspace(
     internal
 }
 
+fn reconcile_internal_session_with_events(
+    mut internal: InternalSession,
+    events: Vec<SessionEvent>,
+) -> InternalSession {
+    if events.is_empty() {
+        reconcile_session_with_live_recorder_process(&mut internal.session);
+        return internal;
+    }
+
+    let summary = legacy_session_summary_from_events(&events);
+    reconcile_session_with_event_summary(&mut internal.session, &summary);
+    reconcile_session_with_live_recorder_process(&mut internal.session);
+    if let Some(started_at) = internal.session.started_at {
+        internal.created_at = internal.created_at.min(started_at);
+    }
+    if let Some(latest_event_at) = summary.latest_event_at {
+        internal.updated_at = internal.updated_at.max(latest_event_at);
+    }
+    internal.events = events;
+    internal
+}
+
+fn reconcile_session_with_event_summary(
+    session: &mut Session,
+    summary: &LegacySessionEventSummary,
+) {
+    if summary.event_count == 0 {
+        return;
+    }
+
+    if let Some(started_at) = summary.started_at {
+        session.started_at =
+            Some(session.started_at.map_or(started_at, |current| current.min(started_at)));
+    }
+    if let Some(status) = summary.status.clone() {
+        session.status = status;
+    }
+    if session_status_is_terminal(&session.status) {
+        session.ended_at = summary.latest_event_at.or(session.ended_at).or(session.started_at);
+    } else {
+        session.ended_at = None;
+    }
+
+    if let Some(agent) = summary.agent.clone() {
+        session.agent = agent;
+    }
+    if session.task.prompt.trim().is_empty() {
+        if let Some(task_prompt) = summary.task_prompt.clone() {
+            session.task.prompt = task_prompt;
+        }
+    }
+    if let Some(workspace_path) = summary.workspace_path.clone() {
+        if session.workspace.mount_path.trim().is_empty()
+            || session.workspace.mount_path == "/tmp/workspace"
+        {
+            session.workspace.mount_path = workspace_path;
+        }
+    }
+    if let Some(workspace_provider) = summary.workspace_provider.clone() {
+        if session.workspace.snapshot_provider.trim().is_empty()
+            || session.workspace.snapshot_provider == "in_place"
+        {
+            session.workspace.snapshot_provider = workspace_provider;
+        }
+    }
+}
+
+fn session_status_is_terminal(status: &SessionStatus) -> bool {
+    matches!(
+        status,
+        SessionStatus::Completed
+            | SessionStatus::Failed
+            | SessionStatus::Cancelled
+            | SessionStatus::Stopped
+    )
+}
+
+fn reconcile_session_with_live_recorder_process(session: &mut Session) {
+    let live_recorder = session_status_is_terminal(&session.status)
+        && session_has_live_agent_record_process(&session.id);
+    reconcile_session_with_live_recorder_flag(session, live_recorder);
+}
+
+fn reconcile_session_with_live_recorder_flag(session: &mut Session, live_recorder: bool) {
+    if !live_recorder || !session_status_is_terminal(&session.status) {
+        return;
+    }
+
+    session.status = SessionStatus::Running;
+    session.ended_at = None;
+}
+
+fn session_has_live_agent_record_process(session_id: &str) -> bool {
+    if session_id.trim().is_empty() || session_id.as_bytes().contains(&0) {
+        return false;
+    }
+
+    session_has_live_agent_record_process_impl(session_id)
+}
+
+fn live_agent_record_out_file(session_id: &str) -> Option<PathBuf> {
+    if session_id.trim().is_empty() || session_id.as_bytes().contains(&0) {
+        return None;
+    }
+
+    live_agent_record_out_file_impl(session_id)
+}
+
+fn live_agent_record_session_ids() -> HashSet<String> {
+    live_agent_record_session_ids_impl()
+}
+
+fn live_codex_session_file_for_session(
+    session_id: &str,
+    workspace_path: &FsPath,
+) -> Option<PathBuf> {
+    if session_id.trim().is_empty() || session_id.as_bytes().contains(&0) {
+        return None;
+    }
+
+    live_codex_session_file_for_session_impl(session_id, workspace_path)
+}
+
+#[cfg(target_os = "linux")]
+fn session_has_live_agent_record_process_impl(session_id: &str) -> bool {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return false;
+    };
+
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(pid_text) = file_name.to_str() else {
+            continue;
+        };
+        if pid_text.parse::<u32>().is_err() {
+            continue;
+        }
+
+        let Ok(bytes) = fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        if bytes.is_empty() {
+            continue;
+        }
+
+        let cmdline = bytes
+            .split(|byte| *byte == 0)
+            .filter(|part| !part.is_empty())
+            .map(|part| String::from_utf8_lossy(part).into_owned())
+            .collect::<Vec<_>>();
+        if agent_record_cmdline_matches_session(&cmdline, session_id) {
+            return true;
+        }
+    }
+
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn live_agent_record_out_file_impl(session_id: &str) -> Option<PathBuf> {
+    for (_, cmdline) in linux_process_cmdlines() {
+        if let Some(out_file) = agent_record_out_file_for_session(&cmdline, session_id) {
+            return Some(out_file);
+        }
+    }
+
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn live_agent_record_session_ids_impl() -> HashSet<String> {
+    linux_process_cmdlines()
+        .into_iter()
+        .filter_map(|(_, cmdline)| agent_record_session_id_arg(&cmdline))
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn live_codex_session_file_for_session_impl(
+    session_id: &str,
+    workspace_path: &FsPath,
+) -> Option<PathBuf> {
+    let recorder_pid = linux_process_cmdlines().into_iter().find_map(|(pid, cmdline)| {
+        agent_record_cmdline_matches_session(&cmdline, session_id).then_some(pid)
+    })?;
+
+    let candidates =
+        linux_descendant_pids_with_depth(recorder_pid)
+            .into_iter()
+            .filter_map(|(pid, depth)| {
+                let env = linux_process_env(pid)?;
+                let pwd = env.get("PWD").map(PathBuf::from);
+                if pwd.as_deref() != Some(workspace_path) {
+                    return None;
+                }
+                if let Some(session_file) = linux_codex_session_file_from_process(pid) {
+                    return Some(LiveCodexSessionCandidate::new(
+                        session_file,
+                        LiveCodexSessionSource::OpenFile,
+                        depth,
+                    ));
+                }
+                let home = env.get("HOME").map(PathBuf::from)?;
+                newest_codex_session_file(&home).map(|path| {
+                    LiveCodexSessionCandidate::new(path, LiveCodexSessionSource::HomeScan, depth)
+                })
+            });
+    select_live_codex_session_file(candidates)
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LiveCodexSessionSource {
+    OpenFile,
+    HomeScan,
+}
+
+#[cfg(target_os = "linux")]
+impl LiveCodexSessionSource {
+    fn rank(self) -> u8 {
+        match self {
+            Self::OpenFile => 0,
+            Self::HomeScan => 1,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct LiveCodexSessionCandidate {
+    path: PathBuf,
+    source: LiveCodexSessionSource,
+    depth: usize,
+    modified: SystemTime,
+}
+
+#[cfg(target_os = "linux")]
+impl LiveCodexSessionCandidate {
+    fn new(path: PathBuf, source: LiveCodexSessionSource, depth: usize) -> Self {
+        let modified = fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        Self {
+            path,
+            source,
+            depth,
+            modified,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn select_live_codex_session_file(
+    candidates: impl IntoIterator<Item = LiveCodexSessionCandidate>,
+) -> Option<PathBuf> {
+    candidates
+        .into_iter()
+        .min_by(|left, right| {
+            left.source
+                .rank()
+                .cmp(&right.source.rank())
+                .then_with(|| left.depth.cmp(&right.depth))
+                .then_with(|| right.modified.cmp(&left.modified))
+        })
+        .map(|candidate| candidate.path)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn session_has_live_agent_record_process_impl(session_id: &str) -> bool {
+    let Ok(output) = Command::new("ps").args(["-axo", "command="]).output() else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+
+    String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+        let args = line.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+        agent_record_cmdline_matches_session(&args, session_id)
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn live_agent_record_out_file_impl(session_id: &str) -> Option<PathBuf> {
+    let Ok(output) = Command::new("ps").args(["-axo", "command="]).output() else {
+        return None;
+    };
+    if !output.status.success() {
+        return None;
+    }
+
+    String::from_utf8_lossy(&output.stdout).lines().find_map(|line| {
+        let args = line.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+        agent_record_out_file_for_session(&args, session_id)
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn live_agent_record_session_ids_impl() -> HashSet<String> {
+    let Ok(output) = Command::new("ps").args(["-axo", "command="]).output() else {
+        return HashSet::new();
+    };
+    if !output.status.success() {
+        return HashSet::new();
+    }
+
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let args = line.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+            agent_record_session_id_arg(&args)
+        })
+        .collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn live_codex_session_file_for_session_impl(
+    _session_id: &str,
+    _workspace_path: &FsPath,
+) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_cmdlines() -> Vec<(u32, Vec<String>)> {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+            let bytes = fs::read(entry.path().join("cmdline")).ok()?;
+            if bytes.is_empty() {
+                return None;
+            }
+            let cmdline = bytes
+                .split(|byte| *byte == 0)
+                .filter(|part| !part.is_empty())
+                .map(|part| String::from_utf8_lossy(part).into_owned())
+                .collect::<Vec<_>>();
+            Some((pid, cmdline))
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn linux_descendant_pids_with_depth(root_pid: u32) -> Vec<(u32, usize)> {
+    let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(parent_pid) = linux_process_parent_pid(pid) else {
+            continue;
+        };
+        children_by_parent.entry(parent_pid).or_default().push(pid);
+    }
+
+    let mut descendants = Vec::new();
+    let mut queue = std::collections::VecDeque::from([(root_pid, 0usize)]);
+    while let Some((parent_pid, parent_depth)) = queue.pop_front() {
+        let Some(children) = children_by_parent.get(&parent_pid) else {
+            continue;
+        };
+        for child in children {
+            let depth = parent_depth + 1;
+            descendants.push((*child, depth));
+            queue.push_back((*child, depth));
+        }
+    }
+    descendants
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_parent_pid(pid: u32) -> Option<u32> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    status.lines().find_map(|line| {
+        line.strip_prefix("PPid:").and_then(|value| value.trim().parse::<u32>().ok())
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_env(pid: u32) -> Option<HashMap<String, String>> {
+    let bytes = fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let mut env = HashMap::new();
+    for item in bytes.split(|byte| *byte == 0).filter(|item| !item.is_empty()) {
+        let text = String::from_utf8_lossy(item);
+        let Some((name, value)) = text.split_once('=') else {
+            continue;
+        };
+        env.insert(name.to_string(), value.to_string());
+    }
+    Some(env)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_codex_session_file_from_process(pid: u32) -> Option<PathBuf> {
+    let entries = fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+    entries
+        .flatten()
+        .filter_map(|entry| fs::read_link(entry.path()).ok())
+        .filter(|path| is_codex_native_session_file(path))
+        .max_by_key(|path| {
+            fs::metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH)
+        })
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn newest_codex_session_file(native_home: &FsPath) -> Option<PathBuf> {
+    let root = native_home.join(".codex").join("sessions");
+    let mut newest: Option<(SystemTime, PathBuf)> = None;
+    collect_codex_session_files(&root, &mut newest);
+    newest.map(|(_, path)| path)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn collect_codex_session_files(dir: &FsPath, newest: &mut Option<(SystemTime, PathBuf)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if metadata.is_dir() {
+            collect_codex_session_files(&path, newest);
+            continue;
+        }
+        if !is_codex_native_session_file(&path) {
+            continue;
+        }
+        let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if newest.as_ref().is_none_or(|(current, _)| modified > *current) {
+            *newest = Some((modified, path));
+        }
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn is_codex_native_session_file(path: &FsPath) -> bool {
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+
+    (file_name.starts_with("rollout-") && file_name.ends_with(".jsonl"))
+        || file_name.ends_with(".rollout.jsonl")
+}
+
+fn agent_record_cmdline_matches_session(args: &[String], session_id: &str) -> bool {
+    args.windows(2).enumerate().any(|(index, pair)| {
+        pair[0] == "agent"
+            && pair[1] == "record"
+            && cmdline_suffix_has_session_id(&args[index + 2..], session_id)
+    })
+}
+
+fn agent_record_out_file_for_session(args: &[String], session_id: &str) -> Option<PathBuf> {
+    args.windows(2).enumerate().find_map(|(index, pair)| {
+        if pair[0] != "agent" || pair[1] != "record" {
+            return None;
+        }
+        let recorder_args = &args[index + 2..];
+        if !cmdline_suffix_has_session_id(recorder_args, session_id) {
+            return None;
+        }
+        recorder_out_file_arg(recorder_args)
+    })
+}
+
+fn agent_record_session_id_arg(args: &[String]) -> Option<String> {
+    args.windows(2).enumerate().find_map(|(index, pair)| {
+        if pair[0] != "agent" || pair[1] != "record" {
+            return None;
+        }
+        recorder_session_id_arg(&args[index + 2..])
+    })
+}
+
+fn recorder_out_file_arg(args: &[String]) -> Option<PathBuf> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--out-file" {
+            return iter.next().map(PathBuf::from);
+        }
+        if let Some(path) = arg.strip_prefix("--out-file=") {
+            return Some(PathBuf::from(path));
+        }
+    }
+    None
+}
+
+fn recorder_session_id_arg(args: &[String]) -> Option<String> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--session-id" {
+            return iter.next().filter(|value| safe_live_recorder_session_id(value)).cloned();
+        }
+        if let Some(value) = arg.strip_prefix("--session-id=") {
+            if safe_live_recorder_session_id(value) {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn safe_live_recorder_session_id(session_id: &str) -> bool {
+    !session_id.trim().is_empty() && !session_id.as_bytes().contains(&0)
+}
+
+fn cmdline_suffix_has_session_id(args: &[String], session_id: &str) -> bool {
+    args.iter().enumerate().any(|(index, arg)| {
+        if arg == "--session-id" {
+            return args.get(index + 1).is_some_and(|value| value == session_id);
+        }
+        arg.strip_prefix("--session-id=").is_some_and(|value| value == session_id)
+    })
+}
+
 fn legacy_internal_session_from_summary(
     tenant_ctx: &TenantContext,
     session_id: &str,
@@ -949,7 +1523,7 @@ fn legacy_internal_session_from_summary(
         None
     };
 
-    InternalSession {
+    let mut internal = InternalSession {
         session: Session {
             id: session_id.to_string(),
             tenant_id: Some(tenant_id_string(tenant_ctx)),
@@ -988,6 +1562,8 @@ fn legacy_internal_session_from_summary(
             forked_from: None,
             agentfs_branch_id: None,
             base_snapshot: None,
+            starting_point_selection: None,
+            starting_point_fallback_reason: None,
             head_snapshot: None,
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{session_id}"),
@@ -1001,7 +1577,9 @@ fn legacy_internal_session_from_summary(
         events: Vec::new(),
         observed_timeline: None,
         fleet_assignment: None,
-    }
+    };
+    reconcile_session_with_live_recorder_process(&mut internal.session);
+    internal
 }
 
 fn session_event_datetime(event: &SessionEvent) -> Option<DateTime<Utc>> {
@@ -1022,28 +1600,62 @@ fn named_header_value(name: &str, value: impl AsRef<str>) -> ServerResult<Header
         .map_err(|err| ServerError::Internal(format!("invalid {name} header value: {err}")))
 }
 
-async fn load_session_events(state: &AppState, session_id: &str) -> Vec<SessionEvent> {
+pub(crate) async fn load_session_events(state: &AppState, session_id: &str) -> Vec<SessionEvent> {
     load_session_events_with_ahr(state, session_id).await.events
 }
 
 async fn load_session_events_with_ahr(state: &AppState, session_id: &str) -> LoadedSessionEvents {
     let sql_events = state.session_store.get_session_events(session_id).await.unwrap_or_default();
-    let ahr_events = load_ahr_session_events(state, session_id).unwrap_or_default();
+    let loaded_ahr = load_ahr_session_events(state, session_id);
+    let ahr_events = loaded_ahr.events;
     let ahr_event_count = ahr_events.len();
     LoadedSessionEvents {
         events: merge_session_event_sources(sql_events, ahr_events),
         ahr_event_count,
+        ahr_events_path: loaded_ahr.path,
     }
 }
 
-fn load_ahr_session_events(state: &AppState, session_id: &str) -> Option<Vec<SessionEvent>> {
-    let recordings_dir = state.config.recordings_dir.as_ref()?;
-    let events_path = ahr_events::events_ahr_path(recordings_dir, session_id);
-    match ahr_events::reconstruct_session_events(&events_path) {
+#[derive(Debug, Clone, Default)]
+struct LoadedAhrEvents {
+    events: Vec<SessionEvent>,
+    path: Option<PathBuf>,
+}
+
+fn load_ahr_session_events(state: &AppState, session_id: &str) -> LoadedAhrEvents {
+    let Some(events_path) = select_ahr_events_path(
+        live_agent_record_out_file(session_id),
+        state.config.recordings_dir.as_deref(),
+        session_id,
+    ) else {
+        return LoadedAhrEvents::default();
+    };
+
+    LoadedAhrEvents {
+        events: load_ahr_session_events_from_path(&events_path, session_id).unwrap_or_default(),
+        path: Some(events_path),
+    }
+}
+
+fn select_ahr_events_path(
+    live_recorder_out_file: Option<PathBuf>,
+    recordings_dir: Option<&FsPath>,
+    session_id: &str,
+) -> Option<PathBuf> {
+    live_recorder_out_file
+        .or_else(|| recordings_dir.map(|dir| ahr_events::events_ahr_path(dir, session_id)))
+}
+
+fn load_ahr_session_events_from_path(
+    events_path: &FsPath,
+    session_id: &str,
+) -> Option<Vec<SessionEvent>> {
+    match ahr_events::reconstruct_session_events(events_path) {
         Ok(events) => Some(events),
         Err(err) => {
             tracing::debug!(
                 session_id = %session_id,
+                path = %events_path.display(),
                 error = %err,
                 "failed to reconstruct AHR session events"
             );
@@ -1207,6 +1819,10 @@ async fn build_timeline_data(
     let internal_session = require_tenant_session(state, tenant_ctx, session_id).await?;
 
     let mut events = load_session_events(state, session_id).await;
+    events.extend(load_live_native_session_log_events(
+        session_id,
+        &internal_session.session,
+    ));
     events.sort_by_key(SessionEvent::timestamp);
 
     let mut snapshots = state
@@ -1317,27 +1933,8 @@ async fn build_timeline_data(
         });
     }
 
-    let mut moments = Vec::new();
-    let mut moment_ids = HashSet::new();
-    for (idx, event) in events.iter().enumerate() {
-        let timestamp = event.timestamp();
-        let event_time = session_event_datetime(event).unwrap_or(base_time);
-        let snapshot = nearest_snapshot_for_event(timestamp, &snapshots);
-        let id = format!("event-{idx}");
-        moment_ids.insert(id.clone());
-        moments.push(SessionMoment {
-            id,
-            ts: relative_seconds(base_time, event_time),
-            label: event_label(event),
-            kind: "event".to_string(),
-            type_: event_kind(event).to_string(),
-            description: None,
-            fs_snapshot_id: snapshot.map(|snapshot| snapshot.id.clone()),
-            snapshot_id: snapshot.map(|snapshot| snapshot.id.clone()),
-            event_index: Some(idx),
-            event_timestamp: Some(timestamp),
-        });
-    }
+    let mut moments = session_event_timeline_moments(&events, &snapshots, base_time);
+    let mut moment_ids = moments.iter().map(|moment| moment.id.clone()).collect::<HashSet<_>>();
 
     for snapshot in &fs_snapshots {
         let moment_id = snapshot.moment_id.clone().unwrap_or_else(|| snapshot.id.clone());
@@ -1385,6 +1982,34 @@ async fn build_timeline_data(
         base_time,
         duration_sec,
     })
+}
+
+fn session_event_timeline_moments(
+    events: &[SessionEvent],
+    snapshots: &[SnapshotMetadata],
+    base_time: DateTime<Utc>,
+) -> Vec<SessionMoment> {
+    events
+        .iter()
+        .enumerate()
+        .map(|(idx, event)| {
+            let timestamp = event.timestamp();
+            let event_time = session_event_datetime(event).unwrap_or(base_time);
+            let snapshot = nearest_snapshot_for_event(timestamp, snapshots);
+            SessionMoment {
+                id: format!("event-{idx}"),
+                ts: relative_seconds(base_time, event_time),
+                label: event_label(event),
+                kind: "event".to_string(),
+                type_: event_kind(event).to_string(),
+                description: event_timeline_description(event),
+                fs_snapshot_id: snapshot.map(|snapshot| snapshot.id.clone()),
+                snapshot_id: snapshot.map(|snapshot| snapshot.id.clone()),
+                event_index: Some(idx),
+                event_timestamp: Some(timestamp),
+            }
+        })
+        .collect()
 }
 
 fn timeline_elapsed_time(data: &TimelineData) -> f64 {
@@ -1695,6 +2320,22 @@ pub async fn create_session(
     let session_record = SessionRecord {
         id: session_id.clone(),
         task_id: request.task_id.clone(),
+        role: request
+            .role
+            .as_deref()
+            .map(str::trim)
+            .filter(|role| !role.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                request
+                    .labels
+                    .get("sdk.role")
+                    .or_else(|| request.labels.get("role"))
+                    .map(|role| role.trim())
+                    .filter(|role| !role.is_empty())
+                    .map(ToOwned::to_owned)
+            }),
+        project_id: None,
         repo_id: None,
         workspace_id: None,
         agent_id: None,
@@ -1720,6 +2361,9 @@ pub async fn create_session(
         agentfs_branch_id: None,
         base_snapshot_id: None,
         head_snapshot_id: None,
+        starting_point_selection_kind: None,
+        starting_point_artifact_identity: None,
+        starting_point_fallback_reason: None,
     };
 
     session_store.insert(&session_record).await.map_err(|e| {
@@ -1793,6 +2437,8 @@ pub async fn create_session(
             forked_from: None,
             agentfs_branch_id: None,
             base_snapshot: None,
+            starting_point_selection: None,
+            starting_point_fallback_reason: None,
             head_snapshot: None,
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{}", session_id),
@@ -1877,18 +2523,39 @@ pub async fn list_sessions(
     // durable events. This keeps direct launcher sessions inspectable while
     // preserving tenant-scoped hosted deployments.
     let mut filtered_sessions = sessions;
+    let full_reconciliation = session_list_requests_full_reconciliation(&filters);
+    if full_reconciliation {
+        reconcile_listed_sessions_with_legacy_recordings(&state, &mut filtered_sessions);
+    } else {
+        reconcile_listed_sessions_with_live_recorder_processes(&mut filtered_sessions);
+    }
+    if let Some(status) = filters.status.as_deref() {
+        filtered_sessions
+            .retain(|session| status.eq_ignore_ascii_case(&session.status.to_string()));
+    }
     append_legacy_recording_sessions(&state, &tenant_ctx, &filters, &mut filtered_sessions);
     filtered_sessions.sort_by(|left, right| right.started_at.cmp(&left.started_at));
 
     let total = filtered_sessions.len();
     let (start, end, next_page) = session_list_page_window(&filters, total)?;
     filtered_sessions = filtered_sessions[start..end].to_vec();
+    if !full_reconciliation {
+        reconcile_listed_sessions_with_legacy_recordings(&state, &mut filtered_sessions);
+        if let Some(status) = filters.status.as_deref() {
+            filtered_sessions
+                .retain(|session| status.eq_ignore_ascii_case(&session.status.to_string()));
+        }
+    }
 
     Ok(Json(SessionListResponse {
         items: filtered_sessions,
         next_page,
         total: Some(total as u32),
     }))
+}
+
+fn session_list_requests_full_reconciliation(filters: &FilterQuery) -> bool {
+    filters.per_page == Some(0)
 }
 
 fn session_list_page_window(
@@ -1947,6 +2614,32 @@ fn session_list_page_window(
         end,
         Some(format!("/api/v1/sessions?{}", serializer.finish())),
     ))
+}
+
+fn reconcile_listed_sessions_with_live_recorder_processes(sessions: &mut [Session]) {
+    let live_recorder_session_ids = live_agent_record_session_ids();
+    for session in sessions {
+        reconcile_session_with_live_recorder_flag(
+            session,
+            live_recorder_session_ids.contains(&session.id),
+        );
+    }
+}
+
+fn reconcile_listed_sessions_with_legacy_recordings(state: &AppState, sessions: &mut [Session]) {
+    if !allow_unscoped_sessions(state) {
+        return;
+    }
+    let Some(recordings_dir) = state.config.recordings_dir.as_ref() else {
+        return;
+    };
+
+    for session in sessions {
+        if let Some(summary) = legacy_recording_summary(recordings_dir, &session.id) {
+            reconcile_session_with_event_summary(session, &summary);
+        }
+        reconcile_session_with_live_recorder_process(session);
+    }
 }
 
 fn append_legacy_recording_sessions(
@@ -2086,15 +2779,18 @@ fn legacy_recording_summary(
     let events_path = ahr_events::events_ahr_path(recordings_dir, session_id);
     legacy_recording_events_metadata(&events_path)?;
     let mut summary = LegacySessionEventSummary::default();
-    match ahr_events::visit_session_events(&events_path, |event| summary.observe(&event)) {
+    match ahr_events::visit_session_info_events(&events_path, |event| summary.observe(&event)) {
         Ok(0) => None,
-        Ok(_) => Some(summary),
+        Ok(agent_event_count) => {
+            summary.event_count = agent_event_count;
+            Some(summary)
+        }
         Err(err) => {
             warn!(
                 session_id = %session_id,
                 path = %events_path.display(),
                 error = %err,
-                "failed to read legacy recording events while listing sessions"
+                "failed to read legacy recording session-info events while listing sessions"
             );
             None
         }
@@ -2203,6 +2899,8 @@ async fn create_session_branch_from_request(
         }),
         agentfs_branch_id: Some(branch.id.clone()),
         base_snapshot: Some(base_snapshot.clone()),
+        starting_point_selection: None,
+        starting_point_fallback_reason: None,
         head_snapshot: Some(head_snapshot.clone()),
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{}", child_session_id),
@@ -4973,22 +5671,21 @@ pub async fn get_session_logs(
     Path(session_id): Path<String>,
     Query(query): Query<LogQuery>,
 ) -> ServerResult<Response> {
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
 
-    let mut logs = state.session_store.get_session_logs(&session_id, &query).await?;
+    let stored_logs = state.session_store.get_session_logs(&session_id, &query).await?;
+    let event_logs = load_session_events(&state, &session_id)
+        .await
+        .into_iter()
+        .filter_map(session_event_log_entry)
+        .collect();
+    let mut logs = merge_session_log_sources(stored_logs, event_logs);
+    logs = merge_session_log_sources(
+        logs,
+        load_live_native_session_log_entries(&session_id, &internal_session.session),
+    );
     if logs.is_empty() {
-        // Serve from OUR OWN recorded events for this session — the SQL event
-        // stream merged with this session's per-session AHR recording
-        // (`{recordings_dir}/{session_id}/events.ahr`), both keyed by session_id.
-        // This is one agent-agnostic source of truth.
-        //
-        // We deliberately do NOT fall back to scanning the agent's native session
-        // files (e.g. codex rollout JSONL). That path is not keyed by session_id
-        // and cross-contaminates concurrent same-agent sessions — a supervising
-        // agent's transcript leaking into an implementer's `ah session logs`,
-        // which makes supervision unsafe. If we have not recorded events for a
-        // session, returning empty is correct; returning another session's is not.
-        logs = load_session_events(&state, &session_id)
+        logs = load_conversation_export_events(&state, &session_id)
             .await
             .into_iter()
             .filter_map(session_event_log_entry)
@@ -5113,6 +5810,95 @@ fn executor_session_log_to_entry(
     let payload = B64.decode(entry.payload_b64.as_bytes()).ok()?;
     let event = serde_json::from_slice::<SessionEvent>(&payload).ok()?;
     session_event_log_entry(event)
+}
+
+fn load_live_native_session_log_entries(session_id: &str, session: &Session) -> Vec<LogEntry> {
+    if session.agent.agent.software != AgentSoftware::Codex {
+        return Vec::new();
+    }
+
+    let workspace_path = FsPath::new(&session.workspace.mount_path);
+    live_codex_session_file_for_session(session_id, workspace_path)
+        .and_then(|path| codex_native_session_log_entries(&path).ok())
+        .unwrap_or_default()
+}
+
+fn load_live_native_session_log_events(session_id: &str, session: &Session) -> Vec<SessionEvent> {
+    live_native_session_log_entries_to_events(load_live_native_session_log_entries(
+        session_id, session,
+    ))
+}
+
+fn live_native_session_log_entries_to_events(logs: Vec<LogEntry>) -> Vec<SessionEvent> {
+    logs.into_iter()
+        .map(|log| {
+            SessionEvent::log(
+                session_log_level_from_domain(log.level),
+                log.message,
+                None,
+                u64::try_from(log.ts.timestamp_millis()).unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+fn session_log_level_from_domain(level: LogLevel) -> SessionLogLevel {
+    match level {
+        LogLevel::Error => SessionLogLevel::Error,
+        LogLevel::Warn => SessionLogLevel::Warn,
+        LogLevel::Info => SessionLogLevel::Info,
+        LogLevel::Debug | LogLevel::Trace => SessionLogLevel::Debug,
+    }
+}
+
+fn codex_native_session_log_entries(path: &FsPath) -> std::io::Result<Vec<LogEntry>> {
+    let contents = fs::read_to_string(path)?;
+    Ok(contents.lines().filter_map(codex_native_session_log_entry).collect())
+}
+
+fn codex_native_session_log_entry(line: &str) -> Option<LogEntry> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    if value.get("type").and_then(serde_json::Value::as_str) != Some("event_msg") {
+        return None;
+    }
+    let payload = value.get("payload")?;
+    if payload.get("type").and_then(serde_json::Value::as_str) != Some("agent_message") {
+        return None;
+    }
+    let message = payload.get("message")?.as_str()?.trim();
+    if message.is_empty() {
+        return None;
+    }
+    let ts = value
+        .get("timestamp")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|timestamp| DateTime::parse_from_rfc3339(timestamp).ok())
+        .map(|timestamp| timestamp.with_timezone(&Utc))
+        .unwrap_or_else(Utc::now);
+
+    Some(LogEntry {
+        level: LogLevel::Info,
+        message: format!("[codex:agent] {message}"),
+        ts,
+    })
+}
+
+fn merge_session_log_sources(
+    stored_logs: Vec<LogEntry>,
+    event_logs: Vec<LogEntry>,
+) -> Vec<LogEntry> {
+    let mut seen = HashSet::new();
+    let mut merged = Vec::with_capacity(stored_logs.len() + event_logs.len());
+
+    for log in stored_logs.into_iter().chain(event_logs) {
+        let key = (log.level.clone(), log.message.clone(), log.ts);
+        if seen.insert(key) {
+            merged.push(log);
+        }
+    }
+    merged.sort_by(|left, right| left.ts.cmp(&right.ts));
+
+    merged
 }
 
 fn apply_log_query(logs: &mut Vec<LogEntry>, query: &LogQuery) {
@@ -5293,6 +6079,238 @@ mod session_logs_tests {
 
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].message, "latest warn");
+    }
+
+    #[test]
+    fn session_logs_merge_event_rows_before_tailing() {
+        let log_path = write_test_log(
+            "session-logs-merge-event-rows-before-tailing",
+            "verifies ah session logs --tail can follow event-derived live rows when stale stored rows exist\n",
+        );
+        let base = DateTime::<Utc>::from_timestamp_millis(1_700_000_000_000).unwrap();
+        let duplicate = LogEntry {
+            level: LogLevel::Info,
+            message: "[session-file:agent] stale stored row".to_string(),
+            ts: base,
+        };
+        let mut logs = merge_session_log_sources(
+            vec![duplicate.clone()],
+            vec![
+                duplicate.clone(),
+                LogEntry {
+                    level: LogLevel::Info,
+                    message: "[session-file:agent] live dogfood progress".to_string(),
+                    ts: base + chrono::Duration::seconds(30),
+                },
+            ],
+        );
+        logs = merge_session_log_sources(
+            logs,
+            vec![LogEntry {
+                level: LogLevel::Info,
+                message: "[codex:agent] older native row".to_string(),
+                ts: base - chrono::Duration::seconds(30),
+            }],
+        );
+
+        apply_log_query(
+            &mut logs,
+            &LogQuery {
+                tail: Some(1),
+                level: None,
+                since: None,
+            },
+        );
+
+        assert_eq!(
+            logs.len(),
+            1,
+            "unexpected merged logs; {}",
+            log_failure_hint(&log_path)
+        );
+        assert_eq!(
+            logs[0].message,
+            "[session-file:agent] live dogfood progress",
+            "tailing must not stop at stale stored log rows when newer session events exist; {}",
+            log_failure_hint(&log_path)
+        );
+    }
+
+    #[test]
+    fn codex_native_session_log_entries_extract_agent_messages() {
+        let log_path = write_test_log(
+            "codex-native-session-log-entries",
+            "verifies live Codex JSONL agent messages become session log entries\n",
+        );
+        let temp = tempfile::tempdir().expect("tempdir");
+        let session_file = temp.path().join("rollout-2026-07-04T10-09-49-session.jsonl");
+        fs::write(
+            &session_file,
+            r#"{"timestamp":"2026-07-04T10:09:48.000Z","type":"event_msg","payload":{"type":"token_count"}}"#
+                .to_string()
+                + "\n"
+                + r#"{"timestamp":"2026-07-04T10:09:49.567Z","type":"event_msg","payload":{"type":"agent_message","message":"I will verify the live log path."}}"#
+                + "\n",
+        )
+        .expect("write codex session file");
+
+        let logs = codex_native_session_log_entries(&session_file).unwrap_or_else(|err| {
+            panic!(
+                "Codex native log extraction should parse fixture: {err}; {}",
+                log_failure_hint(&log_path)
+            )
+        });
+
+        assert_eq!(
+            logs.len(),
+            1,
+            "unexpected log rows; {}",
+            log_failure_hint(&log_path)
+        );
+        assert_eq!(
+            logs[0].message,
+            "[codex:agent] I will verify the live log path."
+        );
+        assert_eq!(logs[0].ts.timestamp_millis(), 1_783_159_789_567);
+    }
+
+    #[test]
+    fn codex_native_log_events_render_as_timeline_log_moments() {
+        let log_path = write_test_log(
+            "codex-native-log-events-render-as-timeline-moments",
+            "verifies WebUI timeline hydration receives live Codex progress as log moments\n",
+        );
+        let base = DateTime::<Utc>::from_timestamp_millis(1_783_159_000_000).unwrap();
+        let ts = DateTime::<Utc>::from_timestamp_millis(1_783_159_789_567).unwrap();
+        let message = format!("[codex:agent] {}", ["live progress"; 12].join(" "));
+        let events = live_native_session_log_entries_to_events(vec![LogEntry {
+            level: LogLevel::Info,
+            message: message.clone(),
+            ts,
+        }]);
+
+        let moments = session_event_timeline_moments(&events, &[], base);
+
+        assert_eq!(
+            moments.len(),
+            1,
+            "unexpected timeline moments; {}",
+            log_failure_hint(&log_path)
+        );
+        assert_eq!(moments[0].type_, "log");
+        assert_eq!(moments[0].event_timestamp, Some(1_783_159_789_567));
+        assert_eq!(moments[0].description.as_deref(), Some(message.as_str()));
+        assert_eq!(
+            moments[0].label,
+            message.chars().take(80).collect::<String>(),
+            "timeline label remains compact while description keeps full monitor text; {}",
+            log_failure_hint(&log_path)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_codex_session_selection_prefers_open_rollout_over_wrapper_home_scan() {
+        let log_path = write_test_log(
+            "live-codex-session-selection-prefers-open-rollout",
+            "verifies live Codex monitoring follows the agent process file, not a wrapper HOME scan\n",
+        );
+        let temp = tempfile::tempdir().expect("tempdir");
+        let parent_open_file = temp.path().join("rollout-2026-07-04T10-00-00-parent.jsonl");
+        let newer_home_scan = temp.path().join("rollout-2026-07-04T10-10-00-unrelated.jsonl");
+        fs::write(&parent_open_file, "{}\n").expect("write parent rollout");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        fs::write(&newer_home_scan, "{}\n").expect("write home scan rollout");
+
+        let selected = select_live_codex_session_file([
+            LiveCodexSessionCandidate::new(newer_home_scan, LiveCodexSessionSource::HomeScan, 1),
+            LiveCodexSessionCandidate::new(
+                parent_open_file.clone(),
+                LiveCodexSessionSource::OpenFile,
+                2,
+            ),
+        ]);
+
+        assert_eq!(
+            selected.as_deref(),
+            Some(parent_open_file.as_path()),
+            "live Codex monitoring should prefer the session file opened by Codex over a shallower wrapper HOME scan; {}",
+            log_failure_hint(&log_path)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_codex_session_selection_ignores_newer_nested_agent_rollout() {
+        let log_path = write_test_log(
+            "live-codex-session-selection-ignores-nested-agent",
+            "verifies nested test-agent Codex transcripts do not replace the monitored task transcript\n",
+        );
+        let temp = tempfile::tempdir().expect("tempdir");
+        let parent = temp.path().join("rollout-2026-07-04T10-00-00-parent.jsonl");
+        let nested = temp.path().join("rollout-2026-07-04T10-10-00-nested.jsonl");
+        fs::write(&parent, "{}\n").expect("write parent rollout");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        fs::write(&nested, "{}\n").expect("write nested rollout");
+
+        let selected = select_live_codex_session_file([
+            LiveCodexSessionCandidate::new(parent.clone(), LiveCodexSessionSource::OpenFile, 2),
+            LiveCodexSessionCandidate::new(nested, LiveCodexSessionSource::OpenFile, 8),
+        ]);
+
+        assert_eq!(
+            selected.as_deref(),
+            Some(parent.as_path()),
+            "live Codex monitoring should keep following the nearer task agent when tests launch nested Codex agents; {}",
+            log_failure_hint(&log_path)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_codex_session_file_from_process_reads_open_rollout_fd() {
+        let log_path = write_test_log(
+            "linux-codex-session-file-from-process",
+            "verifies live Codex fallback prefers the rollout JSONL opened by the agent process\n",
+        );
+        let temp = tempfile::tempdir().expect("tempdir");
+        let session_file = temp.path().join("rollout-2026-07-04T10-09-49-session.jsonl");
+        fs::write(&session_file, "{}\n").expect("write codex session file");
+        let _open_file = fs::File::open(&session_file).expect("open codex session file");
+
+        let selected = linux_codex_session_file_from_process(std::process::id());
+
+        assert_eq!(
+            selected.as_deref(),
+            Some(session_file.as_path()),
+            "live Codex session discovery should use open file descriptors before scanning HOME; {}",
+            log_failure_hint(&log_path)
+        );
+    }
+
+    #[test]
+    fn newest_codex_session_file_prefers_latest_rollout_under_isolated_home() {
+        let log_path = write_test_log(
+            "newest-codex-session-file",
+            "verifies live Codex fallback reads the latest rollout under the child HOME\n",
+        );
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join(".codex/sessions/2026/07/04");
+        fs::create_dir_all(&root).expect("create codex session root");
+        let older = root.join("rollout-2026-07-04T10-00-00-old.jsonl");
+        let newer = root.join("rollout-2026-07-04T10-10-00-new.jsonl");
+        fs::write(&older, "{}\n").expect("write old rollout");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        fs::write(&newer, "{}\n").expect("write new rollout");
+
+        let selected = newest_codex_session_file(temp.path());
+
+        assert_eq!(
+            selected.as_deref(),
+            Some(newer.as_path()),
+            "newest rollout selection should stay inside the isolated Codex home; {}",
+            log_failure_hint(&log_path)
+        );
     }
 
     /// Bug A regression (2026-05-30 platform security campaign):
@@ -5623,6 +6641,224 @@ mod session_logs_tests {
     }
 
     #[test]
+    fn agent_record_cmdline_matcher_requires_exact_session_id() {
+        let log_path = write_test_log(
+            "agent-record-cmdline-exact-session",
+            "verifies process-liveness reconciliation only adopts exact ah agent record session ids\n",
+        );
+        let session_id = "live-session-123";
+        let cmdline = [
+            "/repo/target/debug/ah",
+            "agent",
+            "record",
+            "--session-id",
+            session_id,
+            "--passthrough",
+            "--",
+            "codex",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+        assert!(
+            agent_record_cmdline_matches_session(&cmdline, session_id),
+            "expected exact --session-id argv to match; {}",
+            log_failure_hint(&log_path)
+        );
+
+        let equals_cmdline = [
+            "/repo/target/debug/ah",
+            "agent",
+            "record",
+            &format!("--session-id={session_id}"),
+            "--passthrough",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+        assert!(
+            agent_record_cmdline_matches_session(&equals_cmdline, session_id),
+            "expected --session-id=value argv to match; {}",
+            log_failure_hint(&log_path)
+        );
+
+        assert!(
+            !agent_record_cmdline_matches_session(&cmdline, "live-session-1234"),
+            "prefix-like session ids must not match; {}",
+            log_failure_hint(&log_path)
+        );
+        assert!(
+            !agent_record_cmdline_matches_session(
+                &["ah", "agent", "status", "--session-id", session_id]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>(),
+                session_id,
+            ),
+            "non-recorder agent commands must not match; {}",
+            log_failure_hint(&log_path)
+        );
+    }
+
+    #[test]
+    fn agent_record_session_id_parser_stops_at_child_separator() {
+        let log_path = write_test_log(
+            "agent-record-session-id-parser",
+            "verifies live-recorder scans extract only recorder session ids\n",
+        );
+        let cmdline = [
+            "/repo/target/debug/ah",
+            "agent",
+            "record",
+            "--session-id",
+            "live-session-123",
+            "--",
+            "target/debug/ah",
+            "codex",
+            "--session-id",
+            "child-session-456",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+
+        assert_eq!(
+            agent_record_session_id_arg(&cmdline).as_deref(),
+            Some("live-session-123"),
+            "live-recorder scan must not adopt child command session ids; {}",
+            log_failure_hint(&log_path)
+        );
+
+        let equals_cmdline = [
+            "/repo/target/debug/ah",
+            "agent",
+            "record",
+            "--session-id=equals-session",
+            "--passthrough",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+        assert_eq!(
+            agent_record_session_id_arg(&equals_cmdline).as_deref(),
+            Some("equals-session"),
+            "equals-form --session-id must be parsed for live-recorder scans; {}",
+            log_failure_hint(&log_path)
+        );
+    }
+
+    #[test]
+    fn live_recorder_reconciliation_promotes_terminal_session_to_running() {
+        let log_path = write_test_log(
+            "live-recorder-promotes-terminal-session",
+            "verifies a live ah agent record process keeps REST session status running\n",
+        );
+        let tenant = TenantContext::default();
+        let mut session = legacy_internal_session_from_events(
+            &tenant,
+            "live-session",
+            &[SessionEvent::status(
+                SessionStatus::Completed,
+                1_700_000_002_000,
+            )],
+        )
+        .session;
+        assert_eq!(
+            session.status,
+            SessionStatus::Completed,
+            "setup should start from a terminal reconstructed session; {}",
+            log_failure_hint(&log_path)
+        );
+        assert!(
+            session.ended_at.is_some(),
+            "setup should carry terminal ended_at; {}",
+            log_failure_hint(&log_path)
+        );
+
+        reconcile_session_with_live_recorder_flag(&mut session, true);
+
+        assert_eq!(
+            session.status,
+            SessionStatus::Running,
+            "a live recorder process must override stale terminal status; {}",
+            log_failure_hint(&log_path)
+        );
+        assert!(
+            session.ended_at.is_none(),
+            "running sessions must clear stale ended_at; {}",
+            log_failure_hint(&log_path)
+        );
+    }
+
+    #[test]
+    fn agent_record_out_file_parser_ignores_child_args_after_separator() {
+        let log_path = write_test_log(
+            "agent-record-out-file-parser",
+            "verifies live recorder AHR path discovery uses recorder args, not child args\n",
+        );
+        let session_id = "parser-session";
+        let args = [
+            "target/debug/ah",
+            "agent",
+            "record",
+            "--session-id",
+            session_id,
+            "--passthrough",
+            "--out-file",
+            "/tmp/live.ahr",
+            "--",
+            "target/debug/ah",
+            "codex",
+            "--out-file",
+            "/tmp/child.ahr",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+
+        let out_file = agent_record_out_file_for_session(&args, session_id);
+
+        assert_eq!(
+            out_file.as_deref(),
+            Some(FsPath::new("/tmp/live.ahr")),
+            "recorder path discovery must stop at the child command separator; {}",
+            log_failure_hint(&log_path)
+        );
+        assert!(
+            agent_record_out_file_for_session(&args, "parser-session-prefix").is_none(),
+            "prefix-like session ids must not match active recorder cmdlines; {}",
+            log_failure_hint(&log_path)
+        );
+    }
+
+    #[test]
+    fn ahr_event_path_selection_prefers_live_recorder_out_file() {
+        let log_path = write_test_log(
+            "ahr-event-path-selection-live-precedence",
+            "verifies live recorder output wins over stale configured same-id recordings\n",
+        );
+        let configured = tempfile::tempdir().expect("configured recordings dir");
+        let live = tempfile::tempdir().expect("live recordings dir");
+        let session_id = "same-session-id";
+        let stale_events_path = crate::ahr_events::events_ahr_path(configured.path(), session_id);
+        let live_out_file = live.path().join("same-session-id.ahr");
+
+        let selected = select_ahr_events_path(
+            Some(live_out_file.clone()),
+            Some(configured.path()),
+            session_id,
+        );
+
+        assert_eq!(
+            selected.as_deref(),
+            Some(live_out_file.as_path()),
+            "a running `ah agent record --out-file` must not read stale events from {}; {}",
+            stale_events_path.display(),
+            log_failure_hint(&log_path)
+        );
+    }
+
+    #[test]
     fn legacy_recording_scan_limit_bounds_paginated_lists() {
         let default_filters = FilterQuery::default();
         assert_eq!(legacy_recording_scan_limit(&default_filters), Some(200));
@@ -5765,6 +7001,7 @@ pub async fn stream_session_events(
     let LoadedSessionEvents {
         events: history,
         ahr_event_count,
+        ahr_events_path,
     } = load_session_events_with_ahr(&state, &session_id).await;
 
     let after = query.get("after").and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
@@ -5804,13 +7041,13 @@ pub async fn stream_session_events(
         });
         Box::pin(history_stream.chain(live_stream))
     } else if !history_is_terminal {
-        if let Some(ref recordings_dir) = state.config.recordings_dir {
+        if let Some(ahr_events_path) = ahr_events_path {
             tracing::info!(
                 session_id = %session_id,
                 "SSE: no live broadcaster, tailing recording-backed AHR events"
             );
             let tail_stream =
-                legacy_ahr_tail_stream(recordings_dir.clone(), session_id.clone(), ahr_event_count);
+                legacy_ahr_tail_stream(ahr_events_path, session_id.clone(), ahr_event_count);
             Box::pin(history_stream.chain(tail_stream))
         } else {
             tracing::info!(
@@ -5903,20 +7140,19 @@ pub async fn stream_session_pty(
 }
 
 fn legacy_ahr_tail_stream(
-    recordings_dir: PathBuf,
+    events_path: PathBuf,
     session_id: String,
     next_cursor: usize,
 ) -> SessionSseStream {
     Box::pin(stream::unfold(
-        (recordings_dir, session_id, next_cursor, false),
-        |(recordings_dir, session_id, mut next_cursor, terminal_seen)| async move {
+        (events_path, session_id, next_cursor, false),
+        |(events_path, session_id, mut next_cursor, terminal_seen)| async move {
             if terminal_seen {
                 return None;
             }
 
             loop {
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                let events_path = ahr_events::events_ahr_path(&recordings_dir, &session_id);
                 match ahr_events::reconstruct_session_events(&events_path) {
                     Ok(events) if next_cursor < events.len() => {
                         let cursor = next_cursor + 1;
@@ -5925,7 +7161,7 @@ fn legacy_ahr_tail_stream(
                         let terminal_seen = session_event_is_terminal(&event);
                         return Some((
                             session_event_to_sse_with_id(cursor, event),
-                            (recordings_dir, session_id, next_cursor, terminal_seen),
+                            (events_path, session_id, next_cursor, terminal_seen),
                         ));
                     }
                     Ok(_) => {}
@@ -5965,7 +7201,10 @@ fn session_event_to_sse(event: SessionEvent) -> Result<Event, Infallible> {
     session_event_to_sse_inner(None, event)
 }
 
-fn session_event_to_sse_with_id(cursor: usize, event: SessionEvent) -> Result<Event, Infallible> {
+pub(crate) fn session_event_to_sse_with_id(
+    cursor: usize,
+    event: SessionEvent,
+) -> Result<Event, Infallible> {
     session_event_to_sse_inner(Some(cursor), event)
 }
 
@@ -5981,7 +7220,7 @@ fn session_event_to_sse_inner(
     })
 }
 
-fn public_session_event_json(event: &SessionEvent) -> serde_json::Value {
+pub(crate) fn public_session_event_json(event: &SessionEvent) -> serde_json::Value {
     let mut value = serde_json::to_value(event).unwrap_or_else(|_| json!({}));
     let Some(object) = value.as_object_mut() else {
         return value;
@@ -6426,9 +7665,27 @@ mod tests {
             .and_then(|path| path.file_name())
             .and_then(|name| name.to_str())
             .expect("encoded cwd");
+        // `url_encode_absolute_path` encodes the workspace path byte-by-byte.
+        // The path separator that shows up as the leading encoded byte is
+        // OS-specific: `%2F` (`/`) on POSIX, and `<letter>%3A%5C` on Windows
+        // (drive letter + colon + backslash) — encoding both is intentional
+        // because Grok's Windows layout uses the native path as the
+        // identifier. Assert the invariant that actually matters (the
+        // workspace directory name is escaped in the encoded segment), and
+        // pin the platform-specific shape of the leading bytes.
         assert!(
-            encoded_cwd.starts_with("%2F") && encoded_cwd.contains("branch%20workspace"),
+            encoded_cwd.contains("branch%20workspace"),
             "unexpected encoded cwd segment: {encoded_cwd}"
+        );
+        #[cfg(unix)]
+        assert!(
+            encoded_cwd.starts_with("%2F"),
+            "unix encoded cwd must start with %2F (encoded '/'): {encoded_cwd}"
+        );
+        #[cfg(windows)]
+        assert!(
+            encoded_cwd.chars().nth(1) == Some('%') && encoded_cwd.contains("%3A%5C"),
+            "windows encoded cwd must start with `<drive>%3A%5C`: {encoded_cwd}"
         );
         assert!(
             !encoded_cwd.contains('/'),
@@ -6490,6 +7747,8 @@ mod tests {
             forked_from: None,
             agentfs_branch_id: None,
             base_snapshot: None,
+            starting_point_selection: None,
+            starting_point_fallback_reason: None,
             head_snapshot: None,
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{id}"),
@@ -6618,7 +7877,8 @@ mod tests {
         let running = SessionEvent::status(SessionStatus::Running, 1_700_000_000);
         registry.write_event(session_id, &running, 0).expect("seed initial AHR event");
 
-        let mut tail = legacy_ahr_tail_stream(tmp.path().to_path_buf(), session_id.to_string(), 1);
+        let events_path = crate::ahr_events::events_ahr_path(tmp.path(), session_id);
+        let mut tail = legacy_ahr_tail_stream(events_path, session_id.to_string(), 1);
         let appended = SessionEvent::log(
             SessionLogLevel::Info,
             "recording-backed live event".to_string(),

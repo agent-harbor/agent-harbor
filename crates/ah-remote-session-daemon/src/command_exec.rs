@@ -48,6 +48,49 @@ use crate::ChildRegistry;
 
 const COMPONENT: &str = "ah-remote-session-daemon::command-exec";
 
+/// Maximum number of times [`spawn_child_under_pty_with_retry`] retries a
+/// transient PTY-spawn failure before giving up and surfacing the error to the
+/// client. Small enough that a genuinely-bad command fails fast, large enough to
+/// ride out a burst of load-induced `openpty`/`fork` failures.
+const MAX_PTY_SPAWN_ATTEMPTS: u32 = 5;
+
+/// Spawn a child under a PTY, retrying on transient failure with a short capped
+/// backoff. See the call site for why this is safe (a failed spawn has no side
+/// effects) and necessary (load-induced `openpty`/`fork` failures were failing
+/// individual command-exec commands outright, so their markers never landed).
+///
+/// Backoff between attempts is 25ms, 50ms, 100ms, 200ms … capped at 500ms —
+/// short, because a PTY/fork resource shortage clears quickly, and this is on
+/// the latency path of an agent's tool command.
+async fn spawn_child_under_pty_with_retry(
+    program: &str,
+    args: &[String],
+    config: &PtyRecorderConfig,
+) -> anyhow::Result<(PtyRecorder, mpsc::UnboundedReceiver<PtyEvent>)> {
+    let mut attempt: u32 = 0;
+    loop {
+        attempt += 1;
+        match PtyRecorder::spawn(program, args, config.clone()) {
+            Ok(pair) => return Ok(pair),
+            Err(e) => {
+                if attempt >= MAX_PTY_SPAWN_ATTEMPTS {
+                    return Err(e);
+                }
+                warn!(
+                    component = COMPONENT,
+                    attempt,
+                    program = %program,
+                    error = %e,
+                    "PTY spawn failed transiently; retrying after backoff"
+                );
+                // Async sleep: never block a tokio worker while backing off.
+                let backoff_ms = 25u64 * (1u64 << (attempt - 1).min(4));
+                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms.min(500))).await;
+            }
+        }
+    }
+}
+
 /// Unregisters a spawned child from the daemon's [`ChildRegistry`] when the
 /// serve loop ends (child exited or client disconnected), so the registry only
 /// ever holds genuinely-live PIDs for the shutdown reaper (M7).
@@ -124,6 +167,70 @@ impl LoopbackFsEnv {
             env.push((var.to_string(), shim.display().to_string()));
         }
         env
+    }
+}
+
+/// Wrap a routed command's `(program, args)` so the spawned child is guaranteed
+/// to see **fd 3** (readable, at immediate EOF) and **fd 4** (writable sink) in
+/// addition to the PTY on fds 0/1/2.
+///
+/// # Why this is needed
+///
+/// The daemon spawns routed commands under a PTY via `portable-pty`, whose
+/// child `pre_exec` unconditionally runs `close_random_fds()` — it enumerates
+/// `/proc/self/fd` and `close(2)`s every descriptor numbered ≥ 3 just before
+/// `exec`. So there is no way to hand the child pre-opened fds 3/4 from the
+/// parent: they would be closed before the target program runs.
+///
+/// Some agents' shell tools hard-depend on out-of-band fds. cursor's
+/// bash-state-continuity harness reads a state snapshot from fd 3
+/// (`snap=$(command cat <&3)`) and writes its post-command state to fd 4
+/// (`dump_bash_state >&4`); with fd 3 closed on the remote host that leading
+/// `&&` chain aborts *before* the actual marker command (`builtin eval "$1"`)
+/// ever runs, so the marker never lands. Agents that don't use fds 3/4 (gemini,
+/// qwen, claude, goose, codex — which exec self-contained `bash -c '<cmd>'`)
+/// simply ignore the two extra descriptors.
+///
+/// # How
+///
+/// Re-establish the descriptors from *inside* the child, i.e. **after**
+/// `close_random_fds()` has run, by prefixing a tiny POSIX-`sh` prologue that
+/// opens fd 3 read-only and fd 4 write-only against `/dev/null`, then `exec`s
+/// the original argv (which inherits fds 3/4 across the `exec`):
+///
+/// ```sh
+/// sh -c 'exec 3</dev/null 4>/dev/null; exec "$@"' sh <program> <args...>
+/// ```
+///
+/// fd 3 on `/dev/null` reads immediate EOF (cursor's `cat <&3` yields `snap=""`);
+/// fd 4 on `/dev/null` discards writes (`dump_bash_state >&4` is a no-op). The
+/// original argv is passed as the shell's positional parameters (`"$@"`), so the
+/// command and its arguments are re-exec'd **verbatim** with no quoting hazard.
+/// The final `exec` replaces the shell in place, so the target program keeps the
+/// same PID (the daemon's tracking/reaping is unaffected).
+///
+/// Returns the wrapped `(program, args)`. On non-Unix targets `/dev/null` and
+/// this fd model don't apply, so the command is returned unchanged.
+fn wrap_argv_with_extra_fds(program: &str, args: &[String]) -> (String, Vec<String>) {
+    #[cfg(unix)]
+    {
+        // Prologue: open fd 3 (read, EOF) and fd 4 (write, sink) from /dev/null,
+        // then exec the original argv preserving those descriptors. `"$@"` is the
+        // original argv passed positionally after the `sh` argv[0] placeholder.
+        const PROLOGUE: &str = "exec 3</dev/null 4>/dev/null; exec \"$@\"";
+        let mut wrapped_args = Vec::with_capacity(args.len() + 3);
+        wrapped_args.push("-c".to_string());
+        wrapped_args.push(PROLOGUE.to_string());
+        // argv[0] for the transient shell (conventional placeholder). The next
+        // positional ($1) becomes the real program, so `exec "$@"` runs it.
+        wrapped_args.push("sh".to_string());
+        wrapped_args.push(program.to_string());
+        wrapped_args.extend_from_slice(args);
+        ("/bin/sh".to_string(), wrapped_args)
+    }
+    #[cfg(not(unix))]
+    {
+        (program.to_string(), args.to_vec())
     }
 }
 
@@ -234,7 +341,28 @@ pub async fn serve_command_exec_connection_tracked<S>(
         ..Default::default()
     };
 
-    let spawn_result = PtyRecorder::spawn(&program, &args, pty_config);
+    // Spawn the child under a PTY, retrying a bounded number of times on a
+    // transient failure. Under heavy host load `openpty(2)` / the child `fork`
+    // can fail momentarily (fd, PTY-slot, thread or memory pressure), surfacing
+    // as "Failed to create PTY" / "Failed to spawn command in PTY". Those are
+    // transient: the daemon serves many overlapping command-exec connections
+    // (an agent like goose forks a Node runtime, git, ripgrep, a persistent
+    // shell) and a single unlucky spawn used to fail the whole command — the
+    // client saw "remote command-exec spawn failed" and the tool command never
+    // ran, so its marker never landed (the M18 SSH real-agent flake). A fresh
+    // spawn has no side effects yet, so retrying is safe and idempotent. A
+    // genuinely bad command (e.g. ENOENT program) fails every attempt and still
+    // surfaces its error to the client after the bounded retries.
+    //
+    // Wrap the argv so the child sees fd 3 (readable, immediate EOF) and fd 4
+    // (writable sink) in addition to the PTY on 0/1/2. `portable-pty`'s child
+    // `pre_exec` closes every fd ≥ 3 before exec, so the descriptors must be
+    // re-established from inside the child; the wrapper does this via a POSIX-sh
+    // prologue that then execs the original argv in place. Commands that don't
+    // use fds 3/4 ignore them; cursor's bash-state harness reads/writes them.
+    let (spawn_program, spawn_args) = wrap_argv_with_extra_fds(&program, &args);
+    let spawn_result =
+        spawn_child_under_pty_with_retry(&spawn_program, &spawn_args, &pty_config).await;
     let (mut recorder, mut event_rx) = match spawn_result {
         Ok(pair) => pair,
         Err(e) => {
@@ -378,5 +506,74 @@ async fn relay_pty_events<W>(
                 warn!(component = COMPONENT, error = %err, "remote PTY error");
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use ah_recorder::{PtyEvent, PtyRecorder, PtyRecorderConfig};
+
+    /// The wrapper must produce a `/bin/sh -c <prologue> sh <program> <args...>`
+    /// argv so the original command is re-exec'd verbatim (no quoting hazard)
+    /// with fds 3/4 established by the prologue.
+    #[test]
+    fn wrap_argv_shape_preserves_original_argv_verbatim() {
+        let (prog, args) = wrap_argv_with_extra_fds(
+            "bash",
+            &[
+                "-O".to_string(),
+                "extglob".to_string(),
+                "-c".to_string(),
+                "printf hi".to_string(),
+                "--".to_string(),
+                "arg with spaces".to_string(),
+            ],
+        );
+        assert_eq!(prog, "/bin/sh");
+        assert_eq!(args[0], "-c");
+        assert!(args[1].contains("exec 3</dev/null 4>/dev/null"));
+        assert!(args[1].contains("exec \"$@\""));
+        assert_eq!(args[2], "sh"); // shell argv[0] placeholder
+        assert_eq!(args[3], "bash"); // original program becomes $1
+        // Original args preserved verbatim as later positionals — including the
+        // whitespace-bearing one, proving no re-quoting/splitting.
+        assert_eq!(
+            &args[4..],
+            &["-O", "extglob", "-c", "printf hi", "--", "arg with spaces"]
+        );
+    }
+
+    /// Drive a real PTY spawn through the wrapper and assert the child sees fd 3
+    /// at immediate EOF and fd 4 as a writable sink — exactly what cursor's
+    /// bash-state harness needs. Mirrors cursor's pattern: read fd 3 into a var
+    /// (must be empty), write to fd 4 (must succeed), then run the real command.
+    #[test]
+    fn wrapped_child_observes_fd3_eof_and_fd4_sink() {
+        // cursor-shaped harness: `snap=$(cat <&3)` must yield empty, the write to
+        // fd 4 must succeed, and only then does the marker (`echo MARKER:$snap:`)
+        // run. If fd 3 were closed, `cat <&3` fails and (with `&&`) the marker is
+        // skipped — the exact failure this change fixes.
+        let harness = "snap=$(cat <&3) && echo state >&4 && echo \"MARKER:${snap}:done\"";
+        let (prog, args) =
+            wrap_argv_with_extra_fds("bash", &["-c".to_string(), harness.to_string()]);
+
+        let config = PtyRecorderConfig::default();
+        let (recorder, mut rx) =
+            PtyRecorder::spawn(&prog, &args, config).expect("spawn wrapped child under PTY");
+        let capture = recorder.start_capture();
+
+        let mut out = Vec::new();
+        while let Some(ev) = rx.blocking_recv() {
+            if let PtyEvent::Data(d) = ev {
+                out.extend_from_slice(&d);
+            }
+        }
+        let _ = capture.join();
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.contains("MARKER::done"),
+            "wrapped child must run the marker with empty fd-3 snapshot; got PTY output {text:?}"
+        );
     }
 }

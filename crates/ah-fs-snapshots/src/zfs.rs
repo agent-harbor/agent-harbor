@@ -3,7 +3,7 @@
 
 //! ZFS snapshot provider implementation for Agent Harbor.
 
-use ah_fs_snapshots_daemon::client::DaemonClient;
+use ah_fs_snapshots_daemon::client::{DaemonClient, DaemonError};
 use ah_fs_snapshots_traits::{
     FsSnapshotProvider, PreparedWorkspace, ProviderCapabilities, Result, SnapshotProviderKind,
     SnapshotRef, WorkingCopyMode,
@@ -15,6 +15,13 @@ use std::process::Stdio;
 /// ZFS snapshot provider implementation.
 pub struct ZfsProvider {
     daemon_client: DaemonClient,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ZfsDaemonDatasetAccess {
+    Allowed,
+    Unavailable(String),
+    Denied(String),
 }
 
 impl ZfsProvider {
@@ -481,13 +488,20 @@ impl ZfsProvider {
 
     fn capabilities_for_detected_dataset(
         dataset: String,
-        daemon_available: bool,
+        daemon_access: ZfsDaemonDatasetAccess,
     ) -> ProviderCapabilities {
         let mut metadata = HashMap::new();
         metadata.insert("dataset".to_string(), dataset.clone());
 
-        if !daemon_available {
-            return ProviderCapabilities {
+        match daemon_access {
+            ZfsDaemonDatasetAccess::Allowed => ProviderCapabilities {
+                kind: SnapshotProviderKind::Zfs,
+                score: 90,
+                supports_cow_overlay: true,
+                notes: vec![format!("Using ZFS dataset: {dataset}")],
+                metadata,
+            },
+            ZfsDaemonDatasetAccess::Unavailable(reason) => ProviderCapabilities {
                 kind: SnapshotProviderKind::Zfs,
                 score: 0,
                 supports_cow_overlay: false,
@@ -497,23 +511,34 @@ impl ZfsProvider {
                      `just start-ah-fs-snapshots-daemon` or enable the \
                      ah-fs-snapshots-daemon system service"
                         .to_string(),
+                    reason,
                 ],
                 metadata,
-            };
-        }
-
-        ProviderCapabilities {
-            kind: SnapshotProviderKind::Zfs,
-            score: 90,
-            supports_cow_overlay: true,
-            notes: vec![format!("Using ZFS dataset: {dataset}")],
-            metadata,
+            },
+            ZfsDaemonDatasetAccess::Denied(reason) => ProviderCapabilities {
+                kind: SnapshotProviderKind::Zfs,
+                score: 0,
+                supports_cow_overlay: false,
+                notes: vec![
+                    format!("ZFS dataset detected: {dataset}"),
+                    format!("ZFS snapshots daemon cannot manage this dataset: {reason}"),
+                ],
+                metadata,
+            },
         }
     }
 
     /// Check if daemon is available and responsive.
     fn daemon_available(&self) -> bool {
         self.daemon_client.ping().is_ok()
+    }
+
+    fn daemon_dataset_access(&self, dataset: &str) -> ZfsDaemonDatasetAccess {
+        match self.daemon_client.validate_zfs_dataset(dataset) {
+            Ok(()) => ZfsDaemonDatasetAccess::Allowed,
+            Err(DaemonError::DaemonError(reason)) => ZfsDaemonDatasetAccess::Denied(reason),
+            Err(error) => ZfsDaemonDatasetAccess::Unavailable(error.to_string()),
+        }
     }
 
     /// Get the mountpoint for a specific ZFS dataset.
@@ -987,7 +1012,8 @@ impl FsSnapshotProvider for ZfsProvider {
         match Self::fs_type(repo) {
             Ok(fs_type) if fs_type == "zfs" => match self.get_dataset_for_path(repo) {
                 Ok(dataset) => {
-                    Self::capabilities_for_detected_dataset(dataset, self.daemon_available())
+                    let daemon_access = self.daemon_dataset_access(&dataset);
+                    Self::capabilities_for_detected_dataset(dataset, daemon_access)
                 }
                 Err(_) => ProviderCapabilities {
                     kind: self.kind(),
@@ -1040,6 +1066,12 @@ impl FsSnapshotProvider for ZfsProvider {
                 // ZFS CoW overlay mode: create snapshot + clone
                 let (dataset, dataset_mountpoint) =
                     self.get_dataset_and_mountpoint_for_path(repo)?;
+                self.daemon_client.validate_zfs_dataset(&dataset).map_err(|e| {
+                    ah_fs_snapshots_traits::Error::provider(format!(
+                        "ZFS daemon cannot manage dataset '{}': {}",
+                        dataset, e
+                    ))
+                })?;
                 let workspace_relpath = repo.strip_prefix(&dataset_mountpoint).map_err(|e| {
                     ah_fs_snapshots_traits::Error::provider(format!(
                         "Failed to compute dataset-relative workspace path for {} (mountpoint={}): {}",
@@ -1054,7 +1086,6 @@ impl FsSnapshotProvider for ZfsProvider {
                 let snapshot_name = format!("{}@ah_snapshot_{}", dataset, unique_id);
                 let clone_name = format!("{}-ah_clone_{}", dataset, unique_id);
                 let mut partial_cleanup = PartialZfsCleanup::new(&self.daemon_client);
-                partial_cleanup.track_snapshot(snapshot_name.clone());
 
                 // Create snapshot via daemon
                 tracing::debug!("Requesting ZFS snapshot {} -> {}", dataset, snapshot_name);
@@ -1064,6 +1095,7 @@ impl FsSnapshotProvider for ZfsProvider {
                         e
                     ))
                 })?;
+                partial_cleanup.track_snapshot(snapshot_name.clone());
 
                 // Create clone via daemon
                 tracing::debug!("Requesting ZFS clone {} -> {}", snapshot_name, clone_name);
@@ -1575,8 +1607,14 @@ mod tests {
     /// the privileged snapshots daemon is reachable.
     #[test]
     fn test_zfs_capabilities_require_daemon_for_cow_overlay() {
-        let capabilities =
-            ZfsProvider::capabilities_for_detected_dataset("pool/test".to_string(), false);
+        let _log_path = write_test_log(
+            "capabilities-require-daemon",
+            "verifies missing daemon prevents ZFS from being selected by Auto mode\n",
+        );
+        let capabilities = ZfsProvider::capabilities_for_detected_dataset(
+            "pool/test".to_string(),
+            ZfsDaemonDatasetAccess::Unavailable("socket not reachable".to_string()),
+        );
 
         assert_eq!(capabilities.kind, SnapshotProviderKind::Zfs);
         assert_eq!(capabilities.score, 0);
@@ -1592,12 +1630,51 @@ mod tests {
         );
     }
 
+    /// Verifies that Auto mode does not select ZFS when the daemon is running
+    /// but its allowlist rejects the repository dataset.
+    #[test]
+    fn test_zfs_capabilities_denied_dataset_do_not_offer_cow_overlay() {
+        let _log_path = write_test_log(
+            "capabilities-denied-dataset",
+            "verifies daemon dataset policy denials make ZFS non-viable for Auto mode\n",
+        );
+        let capabilities = ZfsProvider::capabilities_for_detected_dataset(
+            "rpool/userdata/home".to_string(),
+            ZfsDaemonDatasetAccess::Denied(
+                "Dataset restriction: ZFS dataset 'rpool/userdata/home' is not within any allowed dataset"
+                    .to_string(),
+            ),
+        );
+
+        assert_eq!(capabilities.kind, SnapshotProviderKind::Zfs);
+        assert_eq!(capabilities.score, 0);
+        assert!(!capabilities.supports_cow_overlay);
+        assert_eq!(
+            capabilities.metadata.get("dataset").map(String::as_str),
+            Some("rpool/userdata/home")
+        );
+        assert!(
+            capabilities
+                .notes
+                .iter()
+                .any(|note| note.contains("cannot manage this dataset")),
+            "notes should explain the daemon policy denial: {:?}",
+            capabilities.notes
+        );
+    }
+
     /// Verifies that a detected ZFS dataset remains preferred when the daemon
     /// needed for privileged clone/snapshot operations is available.
     #[test]
     fn test_zfs_capabilities_with_daemon_offer_cow_overlay() {
-        let capabilities =
-            ZfsProvider::capabilities_for_detected_dataset("pool/test".to_string(), true);
+        let _log_path = write_test_log(
+            "capabilities-daemon-allowed",
+            "verifies allowed daemon policy keeps ZFS preferred for CoW overlay\n",
+        );
+        let capabilities = ZfsProvider::capabilities_for_detected_dataset(
+            "pool/test".to_string(),
+            ZfsDaemonDatasetAccess::Allowed,
+        );
 
         assert_eq!(capabilities.kind, SnapshotProviderKind::Zfs);
         assert_eq!(capabilities.score, 90);

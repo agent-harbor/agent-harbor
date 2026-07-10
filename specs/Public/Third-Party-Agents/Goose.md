@@ -1,7 +1,7 @@
 ---
 title: Goose — Tool Definitions and Session Format
 status: Draft
-last_updated: 2026-04-28
+last_updated: 2026-07-09
 ---
 
 # Goose
@@ -80,3 +80,18 @@ Goose natively supports ACP. When running as an ACP server, it delegates tool ex
 - **No thinking blocks**: Goose does not capture model reasoning in session files.
 - **Tool name mapping**: `developer__shell` maps to `Bash`, `developer__text_editor` (view) to `Read`, (create) to `Write`, (str_replace) to `Edit`.
 - **Extension tools**: Sessions may contain tool calls to extension-provided tools with arbitrary names. These need fallback handling during conversion.
+
+## Remote Sessions (SSH)
+
+**Status: GREEN over ACP.**
+
+Goose runs as an ACP server; Agent Harbor executes its tool calls and forwards the
+terminal command / filesystem write to the remote command-exec daemon over SSH. The
+marker lands on the real remote filesystem
+(`remote_agent_matrix_goose_real_agent_over_ssh`). See
+[SSH-Remote-Sessions](../SSH-Remote-Sessions.md).
+
+## Known Limitations
+
+**None.** Goose clears every ACP-path layer — session/auth, command routing, remote
+execution, and recording.

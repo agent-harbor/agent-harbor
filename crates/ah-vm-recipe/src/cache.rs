@@ -72,6 +72,15 @@ pub struct CacheInputs<'a> {
     pub expr_context: &'a Context,
 }
 
+/// Stage subset to include when composing recipe cache keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheStageScope {
+    /// Include only Layer-3 project-image stages.
+    Layer3,
+    /// Include Layer-3 followed by Layer-4.
+    FullGraph,
+}
+
 /// SC22 C1e: compute the chain of per-stage cache keys for a recipe.
 ///
 /// `keys[N]` is `sha256(recipe-meta-block || base-image-digest ||
@@ -80,7 +89,7 @@ pub struct CacheInputs<'a> {
 /// self-digest, arch, backend) so a change in any of those still
 /// invalidates every stage.
 ///
-/// `keys` is in the same order as `recipe.stages` AFTER `only_if`
+/// `keys` is in the same order as `recipe.execution_stages()` AFTER `only_if`
 /// filtering — stages that don't survive are absent. Callers (the
 /// driver) zip the returned `(stage_idx, key)` pairs with the recipe
 /// stages and look the key up in the per-stage cache to decide
@@ -92,6 +101,14 @@ pub struct CacheInputs<'a> {
 /// `--from-stage` invocation only re-runs the targeted region.
 pub fn compute_per_stage_cache_keys(
     inputs: &CacheInputs<'_>,
+) -> anyhow::Result<Vec<(usize, CacheKey)>> {
+    compute_per_stage_cache_keys_for_scope(inputs, CacheStageScope::FullGraph)
+}
+
+/// Compute per-stage cache keys for a selected recipe stage scope.
+pub fn compute_per_stage_cache_keys_for_scope(
+    inputs: &CacheInputs<'_>,
+    scope: CacheStageScope,
 ) -> anyhow::Result<Vec<(usize, CacheKey)>> {
     inputs.recipe.validate().map_err(|e| anyhow::anyhow!("invalid recipe: {e}"))?;
 
@@ -123,7 +140,8 @@ pub fn compute_per_stage_cache_keys(
 
     let mut running = prefix()?;
     let mut keys: Vec<(usize, CacheKey)> = Vec::new();
-    for (idx, stage) in inputs.recipe.stages.iter().enumerate() {
+    let stages = scoped_stages(inputs.recipe, scope);
+    for (idx, stage) in stages.iter().enumerate() {
         if !stage_survives_only_if(stage, inputs.expr_context)? {
             continue;
         }
@@ -139,6 +157,14 @@ pub fn compute_per_stage_cache_keys(
 
 /// Compute the cache key per the spec.
 pub fn compute_cache_key(inputs: &CacheInputs<'_>) -> anyhow::Result<CacheKey> {
+    compute_cache_key_for_scope(inputs, CacheStageScope::FullGraph)
+}
+
+/// Compute the cache key for a selected recipe stage scope.
+pub fn compute_cache_key_for_scope(
+    inputs: &CacheInputs<'_>,
+    scope: CacheStageScope,
+) -> anyhow::Result<CacheKey> {
     inputs.recipe.validate().map_err(|e| anyhow::anyhow!("invalid recipe: {e}"))?;
 
     let mut hasher = Sha256::new();
@@ -157,7 +183,7 @@ pub fn compute_cache_key(inputs: &CacheInputs<'_>) -> anyhow::Result<CacheKey> {
     hasher.update(b"\n");
 
     // (3) per-stage
-    for stage in &inputs.recipe.stages {
+    for stage in scoped_stages(inputs.recipe, scope) {
         if !stage_survives_only_if(stage, inputs.expr_context)? {
             continue;
         }
@@ -181,6 +207,114 @@ pub fn compute_cache_key(inputs: &CacheInputs<'_>) -> anyhow::Result<CacheKey> {
 
     let digest = hasher.finalize();
     Ok(hex(&digest))
+}
+
+/// Compute a provider-neutral Layer-3 project-input fingerprint.
+///
+/// This key intentionally excludes base image identity, backend identity,
+/// output tags, and substrate wrapper script names. It captures the project
+/// dependency inputs and stage environment contract that determine whether two
+/// Layer-3 builders are semantically warming the same project surface.
+pub fn compute_layer3_project_input_key(inputs: &CacheInputs<'_>) -> anyhow::Result<CacheKey> {
+    inputs.recipe.validate().map_err(|e| anyhow::anyhow!("invalid recipe: {e}"))?;
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"ah-layer3-project-inputs/v1\n");
+    for stage in inputs.recipe.layer3_stages() {
+        if !stage_survives_only_if(stage, inputs.expr_context)? {
+            continue;
+        }
+
+        hasher.update(b"stage-env:\n");
+        for (key, value) in &stage.env.0 {
+            hasher.update(key.as_bytes());
+            hasher.update(b"=");
+            hasher.update(value.as_bytes());
+            hasher.update(b"\n");
+        }
+
+        hasher.update(b"idempotence:\n");
+        hash_layer3_contract_action(
+            &mut hasher,
+            "check",
+            stage.idempotence.check.as_ref().map(|action| action.script.as_str()),
+            inputs.recipe_root,
+        );
+        hash_layer3_contract_action(
+            &mut hasher,
+            "repair",
+            stage.idempotence.repair.as_ref().map(|action| action.script.as_str()),
+            inputs.recipe_root,
+        );
+        hash_layer3_contract_action(
+            &mut hasher,
+            "verify",
+            stage.idempotence.verify.as_ref().map(|action| action.script.as_str()),
+            inputs.recipe_root,
+        );
+
+        hasher.update(b"cache_key_inputs:\n");
+        for (rel_path, blob) in
+            expand_cache_key_inputs(&stage.cache_key_inputs, inputs.recipe_root)?
+        {
+            hasher.update(rel_path.as_bytes());
+            hasher.update(b"=");
+            hasher.update(blob.as_bytes());
+            hasher.update(b"\n");
+        }
+
+        hasher.update(b"host_files:\n");
+        for host_file in &stage.host_files {
+            hasher.update(host_file.dest.as_bytes());
+            hasher.update(b"|");
+            hasher.update(host_file.mode.as_bytes());
+            hasher.update(b"|");
+            hasher.update(if host_file.strip {
+                b"strip".as_slice()
+            } else {
+                b"no-strip".as_slice()
+            });
+            hasher.update(b"|");
+            hasher.update(match host_file.cache_key {
+                HostFileCacheKeyMode::Content => b"content".as_slice(),
+                HostFileCacheKeyMode::Metadata => b"metadata".as_slice(),
+            });
+            hasher.update(b"\n");
+        }
+    }
+
+    Ok(hex(&hasher.finalize()))
+}
+
+fn hash_layer3_contract_action(
+    hasher: &mut Sha256,
+    phase: &str,
+    script: Option<&str>,
+    recipe_root: &Path,
+) {
+    hasher.update(phase.as_bytes());
+    hasher.update(b"=");
+    let Some(script) = script else {
+        hasher.update(b"<missing-action>\n");
+        return;
+    };
+    match fs::read(recipe_root.join(script)) {
+        Ok(bytes) => {
+            let blob = sha256_hex(&bytes);
+            hasher.update(blob.as_bytes());
+            hasher.update(b"\n");
+        }
+        Err(_) => {
+            hasher.update(b"<missing-script>\n");
+        }
+    }
+}
+
+fn scoped_stages(recipe: &Recipe, scope: CacheStageScope) -> Vec<&Stage> {
+    match scope {
+        CacheStageScope::Layer3 => recipe.layer3_stages().iter().collect(),
+        CacheStageScope::FullGraph => recipe.execution_stages(),
+    }
 }
 
 fn stage_survives_only_if(stage: &Stage, ctx: &Context) -> anyhow::Result<bool> {
@@ -207,21 +341,27 @@ fn hash_stage(hasher: &mut Sha256, stage: &Stage, recipe_root: &Path) -> anyhow:
     hasher.update(stage.user.as_deref().unwrap_or("").as_bytes());
     hasher.update(b"\n");
 
-    // stage script bytes
-    hasher.update(b"script:");
-    let script_path = recipe_root.join(&stage.script);
-    match fs::read(&script_path) {
-        Ok(bytes) => {
-            let blob = sha256_hex(&bytes);
-            hasher.update(blob.as_bytes());
-            hasher.update(b"\n");
-        }
-        Err(_) => {
-            // Missing scripts are hashed as a sentinel rather than failing —
-            // unit tests construct recipes whose scripts don't exist on disk,
-            // and the driver itself surfaces a clearer error before getting
-            // this far.
-            hasher.update(b"<missing>\n");
+    // stage script bytes. Legacy stages hash only `stage.script`. Stages with
+    // an explicit idempotence contract hash each action script in execution
+    // order, so check/repair/verify edits invalidate the right layer.
+    hasher.update(b"scripts:\n");
+    for script in stage.idempotence_script_paths() {
+        hasher.update(script.as_bytes());
+        hasher.update(b"=");
+        let script_path = recipe_root.join(script);
+        match fs::read(&script_path) {
+            Ok(bytes) => {
+                let blob = sha256_hex(&bytes);
+                hasher.update(blob.as_bytes());
+                hasher.update(b"\n");
+            }
+            Err(_) => {
+                // Missing scripts are hashed as a sentinel rather than failing —
+                // unit tests construct recipes whose scripts don't exist on disk,
+                // and the driver itself surfaces a clearer error before getting
+                // this far.
+                hasher.update(b"<missing>\n");
+            }
         }
     }
 
@@ -665,6 +805,157 @@ tags = ["latest"]
         write(&root.join("s2.sh"), "#!/bin/sh\necho s2\n");
         write(&root.join("src/a.txt"), "alpha\n");
         write(&root.join("src/b.txt"), "beta\n");
+    }
+
+    #[test]
+    fn test_layer3_vm_and_devcontainer_share_cache_key_inputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let log_path = root.join("test_layer3_vm_and_devcontainer_share_cache_key_inputs.log");
+        write(&root.join("flake.nix"), "{ }\n");
+        write(&root.join("flake.lock"), "{}\n");
+        write(&root.join("package.json"), "{}\n");
+        write(&root.join("yarn.lock"), "# yarn\n");
+        write(
+            &root.join("scripts/project-common.sh"),
+            "#!/bin/sh\necho common\n",
+        );
+        write(&root.join("scripts/layer3-check.sh"), "#!/bin/sh\nexit 1\n");
+        write(
+            &root.join("scripts/layer3-repair.sh"),
+            "#!/bin/sh\necho repair\n",
+        );
+        write(
+            &root.join("scripts/layer3-verify.sh"),
+            "#!/bin/sh\nexit 0\n",
+        );
+        write(&root.join("scripts/dc-check.sh"), "#!/bin/sh\nexit 1\n");
+        write(
+            &root.join("scripts/dc-repair.sh"),
+            "#!/bin/sh\necho repair\n",
+        );
+        write(&root.join("scripts/dc-verify.sh"), "#!/bin/sh\nexit 0\n");
+
+        let vm_toml = r#"
+[recipe]
+name = "demo"
+description = "vm"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+kind = "vm"
+image = "ah-linux-nixos-base"
+family = "linux-nixos-24.11"
+
+[[layer3.stage]]
+name = "vm-bootstrap"
+script = "scripts/vm-wrapper.sh"
+cache_key_inputs = ["flake.nix", "flake.lock", "package.json", "yarn.lock", "scripts/project-common.sh"]
+
+[layer3.stage.env]
+AH_NIX_DEVSHELL = "ci"
+AH_AGENT_NIX_DEVELOP = "always"
+AH_STARTING_POINT_BUILD_COMMAND = "scripts/run-test-suite.sh cargo check --locked"
+AH_STARTING_POINT_VERIFY_COMMAND = "scripts/run-test-suite.sh cargo check --quiet --locked"
+
+[layer3.stage.idempotence.check]
+script = "scripts/layer3-check.sh"
+
+[layer3.stage.idempotence.repair]
+script = "scripts/layer3-repair.sh"
+
+[layer3.stage.idempotence.verify]
+script = "scripts/layer3-verify.sh"
+
+[output]
+tags = ["latest"]
+"#;
+        let dc_toml = r#"
+[recipe]
+name = "demo"
+description = "devcontainer"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+kind = "devcontainer"
+image = "agent-harbor-agents-base-nixos:latest"
+family = "linux-nixos-24.11"
+
+[[layer3.stage]]
+name = "devcontainer-bootstrap"
+script = "scripts/devcontainer-wrapper.sh"
+cache_key_inputs = ["flake.lock", "flake.nix", "yarn.lock", "package.json", "scripts/project-common.sh"]
+
+[layer3.stage.env]
+AH_NIX_DEVSHELL = "ci"
+AH_AGENT_NIX_DEVELOP = "always"
+AH_STARTING_POINT_BUILD_COMMAND = "scripts/run-test-suite.sh cargo check --locked"
+AH_STARTING_POINT_VERIFY_COMMAND = "scripts/run-test-suite.sh cargo check --quiet --locked"
+
+[layer3.stage.idempotence.check]
+script = "scripts/dc-check.sh"
+
+[layer3.stage.idempotence.repair]
+script = "scripts/dc-repair.sh"
+
+[layer3.stage.idempotence.verify]
+script = "scripts/dc-verify.sh"
+
+[output]
+tags = ["latest"]
+"#;
+        let vm_recipe = Recipe::from_str(vm_toml).expect("vm recipe parses");
+        let dc_recipe = Recipe::from_str(dc_toml).expect("devcontainer recipe parses");
+        let ctx = Context {
+            platform: "linux".into(),
+            family: "linux-nixos-24.11".into(),
+            arch: "x86_64".into(),
+            backend: "qemu".into(),
+        };
+        let vm_inputs = CacheInputs {
+            recipe: &vm_recipe,
+            recipe_toml_bytes: vm_toml.as_bytes(),
+            base_image_digest: "sha256:vm-base",
+            recipe_root: root,
+            ah_self_digest: "sha256:ah",
+            arch: "x86_64",
+            backend: "qemu",
+            expr_context: &ctx,
+        };
+        let dc_inputs = CacheInputs {
+            recipe: &dc_recipe,
+            recipe_toml_bytes: dc_toml.as_bytes(),
+            base_image_digest: "sha256:dc-base",
+            recipe_root: root,
+            ah_self_digest: "sha256:ah",
+            arch: "x86_64",
+            backend: "docker",
+            expr_context: &ctx,
+        };
+
+        let vm_project_key =
+            compute_layer3_project_input_key(&vm_inputs).expect("vm project input key");
+        let dc_project_key =
+            compute_layer3_project_input_key(&dc_inputs).expect("devcontainer project input key");
+        write(
+            &log_path,
+            &format!("vm={vm_project_key}\ndevcontainer={dc_project_key}\n"),
+        );
+
+        assert_eq!(
+            vm_project_key,
+            dc_project_key,
+            "equivalent Layer-3 VM and devcontainer recipes must share project input keys; log={}",
+            log_path.display()
+        );
+
+        write(&root.join("scripts/dc-verify.sh"), "#!/bin/sh\nexit 42\n");
+        let divergent_dc_project_key = compute_layer3_project_input_key(&dc_inputs)
+            .expect("devcontainer divergent project input key");
+        assert_ne!(
+            vm_project_key, divergent_dc_project_key,
+            "changing the Layer-3 verification contract must change the project input key"
+        );
     }
 
     #[test]

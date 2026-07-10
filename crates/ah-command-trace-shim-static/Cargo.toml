@@ -1,0 +1,27 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-command-trace-shim-static"
+description = "Zero-DT_NEEDED, no_std static build variant of the command-trace shim (SBI-M1 foundation)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+# cdylib so the injected artifact is a loadable ELF with an .init_array
+# constructor the ptrace bootstrap (SBI-M2) can drive via DT_INIT_ARRAY.
+crate-type = ["cdylib"]
+# This crate is not a runnable Rust test target. If Cargo builds a test harness
+# for this cdylib-only shim, nextest tries to execute a malformed PIE during
+# discovery and crashes before running any suite tests.
+test = false
+
+# This crate carries its own raw-syscall stubs, bump allocator and
+# /proc/self/maps walker; it must have ZERO dependencies (no libc, no std)
+# so it can load into a target that has no libc of its own (static-pie / Go).
+[dependencies]
+
+[build-dependencies]

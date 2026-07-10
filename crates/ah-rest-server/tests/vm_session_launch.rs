@@ -39,7 +39,7 @@ use std::time::Duration;
 use ah_core::EventStoragePolicy;
 use ah_local_db::{
     AdmissionController, AdmissionDecision, ConnectionBudget, Database, OperationClass,
-    TaskLaunchParamsRecord, TenantContext, TenantId, Workload,
+    RecordingsIndexStore, TaskLaunchParamsRecord, TenantContext, TenantId, Workload,
 };
 use ah_rest_api_contract::SessionStatus as ContractSessionStatus;
 use ah_rest_server::ahr_events::AhrEventWriterRegistry;
@@ -863,6 +863,7 @@ async fn launch_is_shed_under_admission_saturation_but_stop_still_proceeds() {
         parent_session_id: None,
         cwd: None,
         model: None,
+        acp_agent_cmd: None,
         fs_snapshots: None,
         server_url: "https://127.0.0.1:9443".to_string(),
         owner_rest_base_url: None,
@@ -1134,6 +1135,7 @@ async fn launch_registers_active_spec_before_invoking_launcher_so_cancellation_d
         parent_session_id: None,
         cwd: None,
         model: None,
+        acp_agent_cmd: None,
         fs_snapshots: None,
         server_url: "https://127.0.0.1:9443".to_string(),
         owner_rest_base_url: None,
@@ -1365,6 +1367,7 @@ async fn concurrent_stop_session_during_launch_does_not_leak_resource_acquired_a
         parent_session_id: None,
         cwd: None,
         model: None,
+        acp_agent_cmd: None,
         fs_snapshots: None,
         server_url: "https://127.0.0.1:9443".to_string(),
         owner_rest_base_url: None,
@@ -1557,6 +1560,7 @@ async fn concurrent_delete_session_during_launch_does_not_resurrect_deleted_sess
         parent_session_id: None,
         cwd: None,
         model: None,
+        acp_agent_cmd: None,
         fs_snapshots: None,
         server_url: "https://127.0.0.1:9443".to_string(),
         owner_rest_base_url: None,
@@ -1836,6 +1840,7 @@ async fn concurrent_delete_session_between_row_insert_and_spec_register_does_not
         parent_session_id: None,
         cwd: None,
         model: None,
+        acp_agent_cmd: None,
         fs_snapshots: None,
         server_url: "https://127.0.0.1:9443".to_string(),
         owner_rest_base_url: None,
@@ -1964,6 +1969,168 @@ fn parent_ownership_attacker_ctx() -> TenantContext {
     )
 }
 
+struct ParentLookupNotifyingSessionStore {
+    inner: ah_rest_server::models::InMemorySessionStore,
+    parent_session_id: String,
+    first_parent_lookup_seen: AtomicBool,
+    parent_lookup_reached: tokio::sync::Notify,
+}
+
+impl ParentLookupNotifyingSessionStore {
+    fn new(parent_session_id: String) -> Self {
+        Self {
+            inner: ah_rest_server::models::InMemorySessionStore::new(),
+            parent_session_id,
+            first_parent_lookup_seen: AtomicBool::new(false),
+            parent_lookup_reached: tokio::sync::Notify::new(),
+        }
+    }
+
+    async fn wait_for_parent_lookup(&self) {
+        if self.first_parent_lookup_seen.load(AtomicOrdering::Acquire) {
+            return;
+        }
+        self.parent_lookup_reached.notified().await;
+    }
+
+    fn notify_parent_lookup(&self, session_id: &str) {
+        if session_id == self.parent_session_id
+            && !self.first_parent_lookup_seen.swap(true, AtomicOrdering::AcqRel)
+        {
+            self.parent_lookup_reached.notify_one();
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionStore for ParentLookupNotifyingSessionStore {
+    async fn create_session(
+        &self,
+        request: &ah_rest_api_contract::CreateTaskRequest,
+    ) -> anyhow::Result<Vec<String>> {
+        self.inner.create_session(request).await
+    }
+
+    async fn get_session(&self, session_id: &str) -> anyhow::Result<Option<InternalSession>> {
+        self.inner.get_session(session_id).await
+    }
+
+    async fn get_session_for_tenant(
+        &self,
+        session_id: &str,
+        tenant_id: &str,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<Option<InternalSession>> {
+        self.notify_parent_lookup(session_id);
+        self.inner.get_session_for_tenant(session_id, tenant_id, allow_unscoped).await
+    }
+
+    async fn update_session(
+        &self,
+        session_id: &str,
+        session: &InternalSession,
+    ) -> anyhow::Result<()> {
+        self.inner.update_session(session_id, session).await
+    }
+
+    async fn insert_session(
+        &self,
+        session: InternalSession,
+        task_id: Option<String>,
+        launch_params: Option<TaskLaunchParamsRecord>,
+    ) -> anyhow::Result<()> {
+        self.inner.insert_session(session, task_id, launch_params).await
+    }
+
+    async fn cache_persisted_session(
+        &self,
+        session: InternalSession,
+        task_id: Option<String>,
+    ) -> anyhow::Result<()> {
+        self.inner.cache_persisted_session(session, task_id).await
+    }
+
+    async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
+        self.inner.delete_session(session_id).await
+    }
+
+    async fn list_sessions(
+        &self,
+        filters: &ah_rest_api_contract::FilterQuery,
+    ) -> anyhow::Result<Vec<ah_rest_api_contract::Session>> {
+        self.inner.list_sessions(filters).await
+    }
+
+    async fn add_session_event(
+        &self,
+        session_id: &str,
+        event: ah_rest_api_contract::SessionEvent,
+    ) -> anyhow::Result<()> {
+        self.inner.add_session_event(session_id, event).await
+    }
+
+    async fn add_session_log(
+        &self,
+        session_id: &str,
+        log: ah_rest_api_contract::LogEntry,
+    ) -> anyhow::Result<()> {
+        self.inner.add_session_log(session_id, log).await
+    }
+
+    async fn get_session_logs(
+        &self,
+        session_id: &str,
+        query: &ah_rest_api_contract::LogQuery,
+    ) -> anyhow::Result<Vec<ah_rest_api_contract::LogEntry>> {
+        self.inner.get_session_logs(session_id, query).await
+    }
+
+    async fn get_session_events(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Vec<ah_rest_api_contract::SessionEvent>> {
+        self.inner.get_session_events(session_id).await
+    }
+
+    async fn publish_session_event(
+        &self,
+        session_id: &str,
+        event: ah_rest_api_contract::SessionEvent,
+    ) -> anyhow::Result<()> {
+        self.inner.publish_session_event(session_id, event).await
+    }
+
+    async fn subscribe_session_events(
+        &self,
+        session_id: &str,
+    ) -> Option<tokio::sync::broadcast::Receiver<ah_rest_api_contract::SessionEvent>> {
+        self.inner.subscribe_session_events(session_id).await
+    }
+
+    async fn get_observed_timeline(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Option<ah_core::observed_events::ObservedEventTimeline>> {
+        self.inner.get_observed_timeline(session_id).await
+    }
+
+    async fn set_observed_timeline(
+        &self,
+        session_id: &str,
+        timeline: ah_core::observed_events::ObservedEventTimeline,
+    ) -> anyhow::Result<()> {
+        self.inner.set_observed_timeline(session_id, timeline).await
+    }
+
+    async fn register_parent_session(
+        &self,
+        child_session_id: &str,
+        parent_session_id: &str,
+    ) -> anyhow::Result<()> {
+        self.inner.register_parent_session(child_session_id, parent_session_id).await
+    }
+}
+
 fn victim_create_task_request() -> ah_rest_api_contract::CreateTaskRequest {
     let mut request = stop_task_request();
     request.tenant_id = Some(PARENT_OWNERSHIP_VICTIM_TENANT.to_string());
@@ -2044,6 +2211,7 @@ async fn launch_rejects_parent_session_owned_by_another_tenant() {
         parent_session_id: Some(victim_session_id.clone()),
         cwd: None,
         model: None,
+        acp_agent_cmd: None,
         fs_snapshots: None,
         server_url: "https://127.0.0.1:9443".to_string(),
         owner_rest_base_url: None,
@@ -2184,6 +2352,7 @@ async fn launch_allows_parent_session_owned_by_authenticated_tenant() {
         parent_session_id: Some(parent_session_id.clone()),
         cwd: None,
         model: None,
+        acp_agent_cmd: None,
         fs_snapshots: None,
         server_url: "https://127.0.0.1:9443".to_string(),
         owner_rest_base_url: None,
@@ -2248,6 +2417,667 @@ async fn launch_allows_parent_session_owned_by_authenticated_tenant() {
         parent_after.session.tenant_id.as_deref(),
         Some(PARENT_OWNERSHIP_ATTACKER_TENANT),
         "parent session ownership must remain bound to the authenticated tenant"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn launch_allows_single_user_parent_backed_by_empty_recordings_index() {
+    let mut log = TestLog::new("parent-session-empty-recordings-index");
+    log.record(
+        "single-user parent_session_id may be a registered daemon recording before first event",
+    );
+
+    let recordings = tempfile::tempdir().expect("recordings tempdir");
+    let parent_session_id = format!("recording-parent-empty-{}", Uuid::new_v4());
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::SingleUser,
+        recordings_dir: Some(recordings.path().to_path_buf()),
+        ..Default::default()
+    };
+    let deps = MockServerDependencies::new(config).await.expect("mock deps");
+    let mut state = deps.into_state();
+    state.session_store =
+        Arc::new(ah_rest_server::models::InMemorySessionStore::new()) as Arc<dyn SessionStore>;
+
+    let events_path =
+        ah_rest_server::ahr_events::events_ahr_path(recordings.path(), &parent_session_id);
+    let recording_index = RecordingsIndexStore::new(state.db.pool())
+        .ensure_row(&parent_session_id, &events_path.to_string_lossy())
+        .await
+        .expect("seed empty recordings_index row");
+    log.record(format!("recordings_index row: {recording_index:?}"));
+    assert_eq!(
+        recording_index.acknowledged_seq, 0,
+        "regression must model a recorder registered before any events"
+    );
+    assert!(
+        !events_path.exists(),
+        "regression must not be backed by an events.ahr file with events"
+    );
+
+    let token_issuer = Arc::new(BootstrapTokenIssuer::with_secret(
+        TEST_ISSUER_SECRET.to_vec(),
+    ));
+    let service = EnrollmentService {
+        token_issuer,
+        svid_issuer: Arc::new(SvidIssuer::new_self_signed_ca(
+            "Parent Empty Recording Index Regression CA",
+        )),
+        aws_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::AwsIidVerifier::new()),
+        gcp_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        azure_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        oci_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        k8s_token_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        nomad_workload_verifier: Arc::new(
+            ah_rest_server::enrollment::iid::GenericIidVerifier::new(),
+        ),
+        db: Arc::clone(&state.db),
+        trust_domain: "ah.local".to_string(),
+        svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
+    };
+    state.enrollment_service = Some(service);
+
+    let presence = Arc::new(ExecutorPresenceRegistry::new(
+        PresenceConfig::tight_for_tests(),
+    ));
+    state.executor_presence = presence.clone();
+    let launcher = StubVmSessionLauncher::new(presence);
+    state.vm_session_launcher = launcher.clone();
+
+    let req = ah_rest_server::handlers::vm_sessions::VmSessionLaunchRequest {
+        vm_orchestrator: "qemu".to_string(),
+        vm_name: "parent-empty-recordings-index-vm".to_string(),
+        allow_kvm: None,
+        base_image: None,
+        cpus: None,
+        memory_mb: None,
+        disk_gb: None,
+        agent: "claude".to_string(),
+        prompt: Some("single-user child session before parent event".to_string()),
+        task_label: None,
+        task_id: None,
+        parent_session_id: Some(parent_session_id.clone()),
+        cwd: None,
+        model: None,
+        acp_agent_cmd: None,
+        fs_snapshots: None,
+        server_url: "https://127.0.0.1:9443".to_string(),
+        owner_rest_base_url: None,
+        fleet_url: None,
+        server_ca_pin_sha256: String::new(),
+        tenant_id: None,
+        project_id: None,
+        enrollment_timeout_ms: Some(1_000),
+        credential_files: Vec::new(),
+        credential_env: Vec::new(),
+        runtime_env: std::collections::BTreeMap::new(),
+        output_files: Vec::new(),
+    };
+
+    let response = launch(
+        Extension(TenantContext::default()),
+        State(state.clone()),
+        Json(req),
+    )
+    .await;
+
+    assert_eq!(
+        response.status(),
+        axum::http::StatusCode::OK,
+        "single-user VM launch must accept parent_session_id registered in recordings_index before events. log={} ({} bytes)",
+        log.path().display(),
+        log.size()
+    );
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("read launch response body");
+    let payload: Value = serde_json::from_slice(&body).expect("launch body is JSON");
+    log.record(format!("launch response: {payload:?}"));
+    assert_eq!(
+        payload["status"].as_str(),
+        Some("error"),
+        "stub launcher should reach dispatch and then fail only at the expected missing-QUIC leg"
+    );
+    assert_eq!(
+        payload["detail"].as_str(),
+        Some(SC7_NO_QUIC_DETAIL),
+        "empty recordings_index parent launch must pass ownership verification and reach dispatch"
+    );
+
+    let calls = launcher.recorded_calls().await;
+    assert_eq!(
+        calls.len(),
+        1,
+        "empty recordings_index parent launch must reach the VM launcher"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn launch_allows_single_user_recording_parent_when_bootstrap_tenant_is_legacy_string() {
+    let mut log = TestLog::new("parent-session-legacy-bootstrap-tenant");
+    log.record(
+        "single-user parent ownership must use the authenticated tenant, not the VM bootstrap tenant",
+    );
+
+    let recordings = tempfile::tempdir().expect("recordings tempdir");
+    let parent_session_id = format!("recording-parent-legacy-tenant-{}", Uuid::new_v4());
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::SingleUser,
+        recordings_dir: Some(recordings.path().to_path_buf()),
+        ..Default::default()
+    };
+    let deps = MockServerDependencies::new(config).await.expect("mock deps");
+    let mut state = deps.into_state();
+    state.session_store =
+        Arc::new(ah_rest_server::models::InMemorySessionStore::new()) as Arc<dyn SessionStore>;
+
+    let events_path =
+        ah_rest_server::ahr_events::events_ahr_path(recordings.path(), &parent_session_id);
+    let recording_index = RecordingsIndexStore::new(state.db.pool())
+        .ensure_row(&parent_session_id, &events_path.to_string_lossy())
+        .await
+        .expect("seed empty recordings_index row");
+    log.record(format!("recordings_index row: {recording_index:?}"));
+    assert_eq!(
+        recording_index.acknowledged_seq, 0,
+        "regression must model the review recorder before its first materialized event"
+    );
+    assert!(
+        !events_path.exists(),
+        "regression must rely on recordings_index material, not decoded AHR events"
+    );
+
+    let token_issuer = Arc::new(BootstrapTokenIssuer::with_secret(
+        TEST_ISSUER_SECRET.to_vec(),
+    ));
+    let service = EnrollmentService {
+        token_issuer,
+        svid_issuer: Arc::new(SvidIssuer::new_self_signed_ca(
+            "Legacy Bootstrap Tenant Parent Regression CA",
+        )),
+        aws_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::AwsIidVerifier::new()),
+        gcp_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        azure_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        oci_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        k8s_token_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        nomad_workload_verifier: Arc::new(
+            ah_rest_server::enrollment::iid::GenericIidVerifier::new(),
+        ),
+        db: Arc::clone(&state.db),
+        trust_domain: "ah.local".to_string(),
+        svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
+    };
+    state.enrollment_service = Some(service);
+
+    let presence = Arc::new(ExecutorPresenceRegistry::new(
+        PresenceConfig::tight_for_tests(),
+    ));
+    state.executor_presence = presence.clone();
+    let launcher = StubVmSessionLauncher::new(presence);
+    state.vm_session_launcher = launcher.clone();
+
+    let req = ah_rest_server::handlers::vm_sessions::VmSessionLaunchRequest {
+        vm_orchestrator: "qemu".to_string(),
+        vm_name: "parent-legacy-bootstrap-tenant-vm".to_string(),
+        allow_kvm: None,
+        base_image: None,
+        cpus: None,
+        memory_mb: None,
+        disk_gb: None,
+        agent: "claude".to_string(),
+        prompt: Some("single-user child session with legacy bootstrap tenant".to_string()),
+        task_label: None,
+        task_id: None,
+        parent_session_id: Some(parent_session_id.clone()),
+        cwd: None,
+        model: None,
+        acp_agent_cmd: None,
+        fs_snapshots: None,
+        server_url: "https://127.0.0.1:9443".to_string(),
+        owner_rest_base_url: None,
+        fleet_url: None,
+        server_ca_pin_sha256: String::new(),
+        tenant_id: Some("ah-local".to_string()),
+        project_id: None,
+        enrollment_timeout_ms: Some(1_000),
+        credential_files: Vec::new(),
+        credential_env: Vec::new(),
+        runtime_env: std::collections::BTreeMap::new(),
+        output_files: Vec::new(),
+    };
+
+    let response = launch(
+        Extension(TenantContext::default()),
+        State(state.clone()),
+        Json(req),
+    )
+    .await;
+
+    assert_eq!(
+        response.status(),
+        axum::http::StatusCode::OK,
+        "single-user VM launch must accept recording-backed parent_session_id even when the bootstrap tenant is a legacy string. log={} ({} bytes)",
+        log.path().display(),
+        log.size()
+    );
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("read launch response body");
+    let payload: Value = serde_json::from_slice(&body).expect("launch body is JSON");
+    log.record(format!("launch response: {payload:?}"));
+    assert_eq!(
+        payload["status"].as_str(),
+        Some("error"),
+        "stub launcher should reach dispatch and then fail only at the expected missing-QUIC leg"
+    );
+    assert_eq!(
+        payload["detail"].as_str(),
+        Some(SC7_NO_QUIC_DETAIL),
+        "legacy bootstrap tenant must not make parent ownership fall through to 403"
+    );
+
+    let calls = launcher.recorded_calls().await;
+    assert_eq!(
+        calls.len(),
+        1,
+        "legacy bootstrap tenant parent launch must reach the VM launcher"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn launch_waits_for_single_user_parent_recordings_index_inserted_after_ownership_lookup() {
+    let mut log = TestLog::new("parent-session-delayed-recordings-index");
+    log.record("single-user launch should wait briefly for the recorder index row");
+
+    let recordings = tempfile::tempdir().expect("recordings tempdir");
+    let parent_session_id = format!("recording-parent-delayed-{}", Uuid::new_v4());
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::SingleUser,
+        recordings_dir: Some(recordings.path().to_path_buf()),
+        ..Default::default()
+    };
+    let deps = MockServerDependencies::new(config).await.expect("mock deps");
+    let mut state = deps.into_state();
+    let session_store = Arc::new(ParentLookupNotifyingSessionStore::new(
+        parent_session_id.clone(),
+    ));
+    state.session_store = session_store.clone() as Arc<dyn SessionStore>;
+
+    let token_issuer = Arc::new(BootstrapTokenIssuer::with_secret(
+        TEST_ISSUER_SECRET.to_vec(),
+    ));
+    let service = EnrollmentService {
+        token_issuer,
+        svid_issuer: Arc::new(SvidIssuer::new_self_signed_ca(
+            "Delayed Parent Recording Index Regression CA",
+        )),
+        aws_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::AwsIidVerifier::new()),
+        gcp_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        azure_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        oci_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        k8s_token_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        nomad_workload_verifier: Arc::new(
+            ah_rest_server::enrollment::iid::GenericIidVerifier::new(),
+        ),
+        db: Arc::clone(&state.db),
+        trust_domain: "ah.local".to_string(),
+        svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
+    };
+    state.enrollment_service = Some(service);
+
+    let presence = Arc::new(ExecutorPresenceRegistry::new(
+        PresenceConfig::tight_for_tests(),
+    ));
+    state.executor_presence = presence.clone();
+    let launcher = StubVmSessionLauncher::new(presence);
+    state.vm_session_launcher = launcher.clone();
+
+    let events_path =
+        ah_rest_server::ahr_events::events_ahr_path(recordings.path(), &parent_session_id);
+    let index_store = RecordingsIndexStore::new(state.db.pool());
+    assert!(
+        index_store
+            .get(&parent_session_id)
+            .await
+            .expect("look up initial recordings_index row")
+            .is_none(),
+        "regression must start before the parent recording has registered its index row"
+    );
+
+    let req = ah_rest_server::handlers::vm_sessions::VmSessionLaunchRequest {
+        vm_orchestrator: "qemu".to_string(),
+        vm_name: "parent-delayed-recordings-index-vm".to_string(),
+        allow_kvm: None,
+        base_image: None,
+        cpus: None,
+        memory_mb: None,
+        disk_gb: None,
+        agent: "claude".to_string(),
+        prompt: Some("single-user child session after delayed parent registration".to_string()),
+        task_label: None,
+        task_id: None,
+        parent_session_id: Some(parent_session_id.clone()),
+        cwd: None,
+        model: None,
+        acp_agent_cmd: None,
+        fs_snapshots: None,
+        server_url: "https://127.0.0.1:9443".to_string(),
+        owner_rest_base_url: None,
+        fleet_url: None,
+        server_ca_pin_sha256: String::new(),
+        tenant_id: None,
+        project_id: None,
+        enrollment_timeout_ms: Some(1_000),
+        credential_files: Vec::new(),
+        credential_env: Vec::new(),
+        runtime_env: std::collections::BTreeMap::new(),
+        output_files: Vec::new(),
+    };
+
+    let state_for_launch = state.clone();
+    let launch_join = tokio::spawn(async move {
+        launch(
+            Extension(TenantContext::default()),
+            State(state_for_launch),
+            Json(req),
+        )
+        .await
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        session_store.wait_for_parent_lookup(),
+    )
+    .await
+    .expect("launch must begin parent ownership verification");
+
+    let recording_index = index_store
+        .ensure_row(&parent_session_id, &events_path.to_string_lossy())
+        .await
+        .expect("insert delayed recordings_index row");
+    log.record(format!("delayed recordings_index row: {recording_index:?}"));
+    assert_eq!(
+        recording_index.acknowledged_seq, 0,
+        "delayed registration should model a parent recorder before its first event"
+    );
+
+    let response = tokio::time::timeout(Duration::from_secs(5), launch_join)
+        .await
+        .expect("launch must complete after delayed recordings_index registration")
+        .expect("launch future must not panic");
+
+    assert_eq!(
+        response.status(),
+        axum::http::StatusCode::OK,
+        "single-user VM launch must accept delayed recordings_index parent registration. log={} ({} bytes)",
+        log.path().display(),
+        log.size()
+    );
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("read launch response body");
+    let payload: Value = serde_json::from_slice(&body).expect("launch body is JSON");
+    log.record(format!("launch response: {payload:?}"));
+    assert_eq!(
+        payload["status"].as_str(),
+        Some("error"),
+        "stub launcher should reach dispatch and then fail only at the expected missing-QUIC leg"
+    );
+    assert_eq!(
+        payload["detail"].as_str(),
+        Some(SC7_NO_QUIC_DETAIL),
+        "delayed recordings_index parent launch must pass ownership verification and reach dispatch"
+    );
+
+    let calls = launcher.recorded_calls().await;
+    assert_eq!(
+        calls.len(),
+        1,
+        "delayed recordings_index parent launch must reach the VM launcher"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn launch_rejects_single_user_parent_backed_by_out_of_root_recordings_index() {
+    let mut log = TestLog::new("parent-session-recordings-index-out-of-root");
+    log.record("single-user recordings_index parent must stay under configured recordings root");
+
+    let recordings = tempfile::tempdir().expect("recordings tempdir");
+    let outside_recordings = tempfile::tempdir().expect("outside recordings tempdir");
+    let parent_session_id = format!("recording-parent-outside-{}", Uuid::new_v4());
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::SingleUser,
+        recordings_dir: Some(recordings.path().to_path_buf()),
+        ..Default::default()
+    };
+    let deps = MockServerDependencies::new(config).await.expect("mock deps");
+    let mut state = deps.into_state();
+    state.session_store =
+        Arc::new(ah_rest_server::models::InMemorySessionStore::new()) as Arc<dyn SessionStore>;
+
+    let expected_events_path =
+        ah_rest_server::ahr_events::events_ahr_path(recordings.path(), &parent_session_id);
+    let outside_events_path =
+        ah_rest_server::ahr_events::events_ahr_path(outside_recordings.path(), &parent_session_id);
+    let recording_index = RecordingsIndexStore::new(state.db.pool())
+        .ensure_row(&parent_session_id, &outside_events_path.to_string_lossy())
+        .await
+        .expect("seed out-of-root recordings_index row");
+    log.record(format!("recordings_index row: {recording_index:?}"));
+    assert_eq!(
+        recording_index.events_ahr_path,
+        outside_events_path.to_string_lossy(),
+        "regression must model an indexed path outside the configured recordings root"
+    );
+    assert!(
+        !expected_events_path.exists(),
+        "configured-root events.ahr must be absent so only the out-of-root index row could authorize the parent"
+    );
+
+    let token_issuer = Arc::new(BootstrapTokenIssuer::with_secret(
+        TEST_ISSUER_SECRET.to_vec(),
+    ));
+    let service = EnrollmentService {
+        token_issuer,
+        svid_issuer: Arc::new(SvidIssuer::new_self_signed_ca(
+            "Parent Recording Index Path Boundary CA",
+        )),
+        aws_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::AwsIidVerifier::new()),
+        gcp_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        azure_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        oci_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        k8s_token_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        nomad_workload_verifier: Arc::new(
+            ah_rest_server::enrollment::iid::GenericIidVerifier::new(),
+        ),
+        db: Arc::clone(&state.db),
+        trust_domain: "ah.local".to_string(),
+        svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
+    };
+    state.enrollment_service = Some(service);
+
+    let presence = Arc::new(ExecutorPresenceRegistry::new(
+        PresenceConfig::tight_for_tests(),
+    ));
+    state.executor_presence = presence.clone();
+    let launcher = StubVmSessionLauncher::new(presence);
+    state.vm_session_launcher = launcher.clone();
+
+    let req = ah_rest_server::handlers::vm_sessions::VmSessionLaunchRequest {
+        vm_orchestrator: "qemu".to_string(),
+        vm_name: "parent-recordings-index-out-of-root-vm".to_string(),
+        allow_kvm: None,
+        base_image: None,
+        cpus: None,
+        memory_mb: None,
+        disk_gb: None,
+        agent: "claude".to_string(),
+        prompt: Some("single-user launch must reject out-of-root recording index".to_string()),
+        task_label: None,
+        task_id: None,
+        parent_session_id: Some(parent_session_id.clone()),
+        cwd: None,
+        model: None,
+        acp_agent_cmd: None,
+        fs_snapshots: None,
+        server_url: "https://127.0.0.1:9443".to_string(),
+        owner_rest_base_url: None,
+        fleet_url: None,
+        server_ca_pin_sha256: String::new(),
+        tenant_id: None,
+        project_id: None,
+        enrollment_timeout_ms: Some(1_000),
+        credential_files: Vec::new(),
+        credential_env: Vec::new(),
+        runtime_env: std::collections::BTreeMap::new(),
+        output_files: Vec::new(),
+    };
+
+    let response = launch(
+        Extension(TenantContext::default()),
+        State(state.clone()),
+        Json(req),
+    )
+    .await;
+
+    assert_eq!(
+        response.status(),
+        axum::http::StatusCode::FORBIDDEN,
+        "single-user VM launch must reject out-of-root recordings_index parents. log={} ({} bytes)",
+        log.path().display(),
+        log.size()
+    );
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("read forbidden body");
+    let payload: VmSessionErrorBody =
+        serde_json::from_slice(&body).expect("forbidden body parses as VmSessionErrorBody");
+    log.record(format!("rejection envelope: {payload:?}"));
+    assert_eq!(
+        payload.error, "parent_session_forbidden",
+        "rejection must surface the parent_session_forbidden error code"
+    );
+    assert!(
+        launcher.recorded_calls().await.is_empty(),
+        "launcher must not be invoked for an out-of-root recordings_index parent"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn launch_rejects_recordings_index_parent_in_multi_tenant() {
+    let mut log = TestLog::new("parent-session-recordings-index-multitenant");
+    log.record("recordings_index must not authorize parent_session_id in multi-tenant mode");
+
+    let recordings = tempfile::tempdir().expect("recordings tempdir");
+    let parent_session_id = format!("recording-parent-mt-{}", Uuid::new_v4());
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        recordings_dir: Some(recordings.path().to_path_buf()),
+        ..Default::default()
+    };
+    let deps = MockServerDependencies::new(config).await.expect("mock deps");
+    let mut state = deps.into_state();
+    state.session_store =
+        Arc::new(ah_rest_server::models::InMemorySessionStore::new()) as Arc<dyn SessionStore>;
+
+    let events_path =
+        ah_rest_server::ahr_events::events_ahr_path(recordings.path(), &parent_session_id);
+    let recording_index = RecordingsIndexStore::new(state.db.pool())
+        .ensure_row(&parent_session_id, &events_path.to_string_lossy())
+        .await
+        .expect("seed empty recordings_index row");
+    log.record(format!("recordings_index row: {recording_index:?}"));
+
+    let token_issuer = Arc::new(BootstrapTokenIssuer::with_secret(
+        TEST_ISSUER_SECRET.to_vec(),
+    ));
+    let service = EnrollmentService {
+        token_issuer,
+        svid_issuer: Arc::new(SvidIssuer::new_self_signed_ca(
+            "Parent Recording Index Tenant Isolation CA",
+        )),
+        aws_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::AwsIidVerifier::new()),
+        gcp_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        azure_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        oci_iid_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        k8s_token_verifier: Arc::new(ah_rest_server::enrollment::iid::GenericIidVerifier::new()),
+        nomad_workload_verifier: Arc::new(
+            ah_rest_server::enrollment::iid::GenericIidVerifier::new(),
+        ),
+        db: Arc::clone(&state.db),
+        trust_domain: "ah.local".to_string(),
+        svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
+    };
+    state.enrollment_service = Some(service);
+
+    let presence = Arc::new(ExecutorPresenceRegistry::new(
+        PresenceConfig::tight_for_tests(),
+    ));
+    state.executor_presence = presence.clone();
+    let launcher = StubVmSessionLauncher::new(presence);
+    state.vm_session_launcher = launcher.clone();
+
+    let req = ah_rest_server::handlers::vm_sessions::VmSessionLaunchRequest {
+        vm_orchestrator: "qemu".to_string(),
+        vm_name: "parent-recordings-index-multitenant-vm".to_string(),
+        allow_kvm: None,
+        base_image: None,
+        cpus: None,
+        memory_mb: None,
+        disk_gb: None,
+        agent: "claude".to_string(),
+        prompt: Some("multi-tenant launch must reject unscoped recording index".to_string()),
+        task_label: None,
+        task_id: None,
+        parent_session_id: Some(parent_session_id.clone()),
+        cwd: None,
+        model: None,
+        acp_agent_cmd: None,
+        fs_snapshots: None,
+        server_url: "https://127.0.0.1:9443".to_string(),
+        owner_rest_base_url: None,
+        fleet_url: None,
+        server_ca_pin_sha256: String::new(),
+        tenant_id: None,
+        project_id: Some("attacker-project".to_string()),
+        enrollment_timeout_ms: Some(1_000),
+        credential_files: Vec::new(),
+        credential_env: Vec::new(),
+        runtime_env: std::collections::BTreeMap::new(),
+        output_files: Vec::new(),
+    };
+
+    let response = launch(
+        Extension(parent_ownership_attacker_ctx()),
+        State(state.clone()),
+        Json(req),
+    )
+    .await;
+
+    assert_eq!(
+        response.status(),
+        axum::http::StatusCode::FORBIDDEN,
+        "multi-tenant launch must not accept an unscoped recordings_index parent. log={} ({} bytes)",
+        log.path().display(),
+        log.size()
+    );
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("read forbidden body");
+    let payload: VmSessionErrorBody =
+        serde_json::from_slice(&body).expect("forbidden body parses as VmSessionErrorBody");
+    log.record(format!("rejection envelope: {payload:?}"));
+    assert_eq!(
+        payload.error, "parent_session_forbidden",
+        "rejection must surface the parent_session_forbidden error code"
+    );
+    assert!(
+        launcher.recorded_calls().await.is_empty(),
+        "launcher must not be invoked for a rejected multi-tenant recordings_index parent"
+    );
+    assert!(
+        state.active_vm_session_launches.lock().await.is_empty(),
+        "active-launch map must remain empty after a 403 rejection"
     );
 }
 
@@ -2326,6 +3156,7 @@ async fn launch_allows_single_user_parent_backed_only_by_recording_events() {
         parent_session_id: Some(parent_session_id.clone()),
         cwd: None,
         model: None,
+        acp_agent_cmd: None,
         fs_snapshots: None,
         server_url: "https://127.0.0.1:9443".to_string(),
         owner_rest_base_url: None,

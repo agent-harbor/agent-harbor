@@ -177,7 +177,11 @@ pub async fn attach_raw_device(image_path: &Path) -> Result<String, String> {
 #[cfg(target_os = "macos")]
 pub async fn detach_device(device_path: &str) -> Result<(), String> {
     use tokio::process::Command;
+    use tokio::time::{Duration, sleep};
     use tracing::{debug, warn};
+
+    const FORCE_DETACH_ATTEMPTS: u32 = 10;
+    const FORCE_DETACH_RETRY_DELAY: Duration = Duration::from_millis(250);
 
     debug!("Detaching device: {}", device_path);
 
@@ -195,27 +199,41 @@ pub async fn detach_device(device_path: &str) -> Result<(), String> {
                 device_path,
                 stderr.trim()
             );
-            // Force detach as fallback
-            let force_result =
-                Command::new("hdiutil").args(["detach", "-force", device_path]).output().await;
-            match force_result {
-                Ok(fo) if fo.status.success() => {
-                    debug!("Device {} force-detached successfully", device_path);
-                    Ok(())
+            let mut last_error = String::new();
+            for attempt in 1..=FORCE_DETACH_ATTEMPTS {
+                let force_result =
+                    Command::new("hdiutil").args(["detach", "-force", device_path]).output().await;
+                match force_result {
+                    Ok(fo) if fo.status.success() => {
+                        debug!(
+                            "Device {} force-detached successfully on attempt {}",
+                            device_path, attempt
+                        );
+                        return Ok(());
+                    }
+                    Ok(fo) => {
+                        let stderr = String::from_utf8_lossy(&fo.stderr);
+                        last_error = format!(
+                            "hdiutil detach -force failed for {} with status {:?}: {}",
+                            device_path,
+                            fo.status.code(),
+                            stderr.trim()
+                        );
+                    }
+                    Err(e) => {
+                        last_error = format!(
+                            "Failed to run hdiutil detach -force for {}: {}",
+                            device_path, e
+                        );
+                    }
                 }
-                Ok(fo) => {
-                    let stderr = String::from_utf8_lossy(&fo.stderr);
-                    Err(format!(
-                        "hdiutil detach -force failed for {}: {}",
-                        device_path,
-                        stderr.trim()
-                    ))
+
+                if attempt < FORCE_DETACH_ATTEMPTS {
+                    sleep(FORCE_DETACH_RETRY_DELAY).await;
                 }
-                Err(e) => Err(format!(
-                    "Failed to run hdiutil detach -force for {}: {}",
-                    device_path, e
-                )),
             }
+
+            Err(last_error)
         }
         Err(e) => Err(format!(
             "Failed to run hdiutil detach for {}: {}",

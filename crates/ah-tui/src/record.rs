@@ -376,6 +376,27 @@ fn session_metadata_event(args: &RecordArgs) -> Option<SessionEvent> {
     {
         payload["workspace_provider"] = serde_json::json!(workspace_provider);
     }
+    if let Some(remote_starting_point) =
+        args.remote_starting_point.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty())
+    {
+        match serde_json::from_str::<serde_json::Value>(remote_starting_point) {
+            Ok(value) if value.is_object() => {
+                payload["remote_starting_point"] = value;
+            }
+            Ok(value) => {
+                warn!(
+                    kind = ?value,
+                    "Ignoring remote starting-point recorder metadata because it is not a JSON object"
+                );
+            }
+            Err(error) => {
+                warn!(
+                    %error,
+                    "Ignoring invalid remote starting-point recorder metadata"
+                );
+            }
+        }
+    }
     Some(SessionEvent::Orchestration(
         ah_rest_api_contract::types::SessionOrchestrationEvent {
             kind: b"session_metadata".to_vec(),
@@ -438,6 +459,7 @@ mod session_metadata_tests {
             agent_model: None,
             task_prompt: None,
             workspace_provider: None,
+            remote_starting_point: None,
             rows: None,
             headless: false,
             overlay_key: 2,
@@ -455,6 +477,8 @@ mod session_metadata_tests {
             notification_socket: None,
             initial_input: None,
             initial_input_delay_ms: 750,
+            initial_input_submit_delay_ms: 500,
+            native_tui_auto_answer: false,
         }
     }
 
@@ -579,6 +603,77 @@ mod session_metadata_tests {
         );
     }
 
+    #[test]
+    fn test_remote_session_metadata_records_starting_point_mode() {
+        let log = write_test_log(
+            "remote-session-metadata-starting-point-mode",
+            "verifies remote session metadata carries remote mode and starting-point behavior\n",
+        );
+        let mut args = minimal_record_args();
+        args.agent_software = Some("codex".to_string());
+        args.remote_starting_point = Some(
+            serde_json::json!({
+                "transport": "ssh",
+                "mode": "agentfs",
+                "server_mode": "agentfs",
+                "starting_point": {
+                    "managed": false,
+                    "selector": null,
+                    "behavior": "overlay-no-managed-starting-point"
+                }
+            })
+            .to_string(),
+        );
+
+        let event = session_metadata_event(&args).expect("metadata event must be emitted");
+        let SessionEvent::Orchestration(orchestration) = event else {
+            panic!(
+                "expected an Orchestration event; {}",
+                log_failure_hint(&log)
+            );
+        };
+        let raw = orchestration
+            .payload
+            .unwrap_or_else(|| panic!("payload must be set; {}", log_failure_hint(&log)));
+        let payload: serde_json::Value = serde_json::from_slice(&raw).unwrap_or_else(|error| {
+            panic!(
+                "payload must be valid JSON: {error}; {}",
+                log_failure_hint(&log)
+            )
+        });
+
+        let remote = &payload["remote_starting_point"];
+        assert_eq!(
+            remote["transport"].as_str(),
+            Some("ssh"),
+            "payload must record remote transport without target/auth details: {payload}; {}",
+            log_failure_hint(&log)
+        );
+        assert_eq!(
+            remote["mode"].as_str(),
+            Some("agentfs"),
+            "payload must record selected remote mode: {payload}; {}",
+            log_failure_hint(&log)
+        );
+        assert_eq!(
+            remote["starting_point"]["managed"].as_bool(),
+            Some(false),
+            "payload must record no managed starting point for accepted remote overlay launches: {payload}; {}",
+            log_failure_hint(&log)
+        );
+        assert_eq!(
+            remote["starting_point"]["behavior"].as_str(),
+            Some("overlay-no-managed-starting-point"),
+            "payload must record explicit remote starting-point behavior: {payload}; {}",
+            log_failure_hint(&log)
+        );
+        assert!(
+            remote.get("host").is_none() && remote.get("auth").is_none(),
+            "remote metadata must not include host or auth material: {payload}; {}",
+            log_failure_hint(&log)
+        );
+    }
+
     /// Backward-compat: when the launcher has no `repo` (older code paths,
     /// or recordings created before this commit), the event must still be
     /// emitted and must NOT carry an empty `workspace_path` string —
@@ -620,7 +715,6 @@ fn write_session_event_record(
 }
 
 async fn drain_post_exit_llm_request_events<F>(
-    transparent_request_capture_active: bool,
     listener_task: Option<tokio::task::JoinHandle<()>>,
     llm_request_event_rx: &mut mpsc::UnboundedReceiver<SessionEvent>,
     agent_event_idx: &mut u32,
@@ -630,22 +724,20 @@ async fn drain_post_exit_llm_request_events<F>(
 where
     F: FnMut(&SessionEvent, u32) -> Result<()>,
 {
-    if transparent_request_capture_active {
-        if let Some(mut task) = listener_task {
-            tokio::select! {
-                result = &mut task => {
-                    if let Err(error) = result {
-                        warn!(%error, "Transparent request-capture listener task failed during post-exit drain");
-                    }
+    if let Some(mut task) = listener_task {
+        tokio::select! {
+            result = &mut task => {
+                if let Err(error) = result {
+                    warn!(%error, "Notification listener task failed during post-exit drain");
                 }
-                _ = tokio::time::sleep(listener_timeout) => {
-                    warn!(
-                        timeout_ms = listener_timeout.as_millis(),
-                        "Timed out waiting for transparent request-capture listener to finish; aborting listener"
-                    );
-                    task.abort();
-                    let _ = task.await;
-                }
+            }
+            _ = tokio::time::sleep(listener_timeout) => {
+                warn!(
+                    timeout_ms = listener_timeout.as_millis(),
+                    "Timed out waiting for notification listener to finish; aborting listener"
+                );
+                task.abort();
+                let _ = task.await;
             }
         }
     }
@@ -664,6 +756,7 @@ where
 
 #[derive(serde::Deserialize)]
 struct RequestCaptureRecord {
+    method: Option<String>,
     origin_host: String,
     path: String,
 }
@@ -687,9 +780,9 @@ fn llm_request_events_from_capture_artifacts(out_dir: &Path) -> Result<Vec<Sessi
             .with_context(|| format!("read request body for capture {seq}"))?;
         let response_body = fs::read(plaintext_dir.join(format!("{seq}.response.body")))
             .with_context(|| format!("read response body for capture {seq}"))?;
-        events.push(session_event_from_llm_api_call(
-            llm_api_call_data_from_capture(&capture, &request_body, &response_body),
-        ));
+        if let Some(event) = session_event_from_capture(&capture, &request_body, &response_body) {
+            events.push(event);
+        }
     }
 
     Ok(events)
@@ -718,19 +811,32 @@ fn available_llm_request_events_from_capture_artifacts(
         let Ok(response_body) = fs::read(plaintext_dir.join(format!("{seq}.response.body"))) else {
             continue;
         };
-        events.push(session_event_from_llm_api_call(
-            llm_api_call_data_from_capture(&capture, &request_body, &response_body),
-        ));
+        if let Some(event) = session_event_from_capture(&capture, &request_body, &response_body) {
+            events.push(event);
+        }
     }
 
     Ok(events)
+}
+
+fn session_event_from_capture(
+    capture: &RequestCaptureRecord,
+    request_body: &[u8],
+    response_body: &[u8],
+) -> Option<SessionEvent> {
+    if capture.method.as_deref().is_some_and(|method| method != "POST") {
+        return None;
+    }
+
+    let data = llm_api_call_data_from_capture(capture, request_body, response_body)?;
+    Some(session_event_from_llm_api_call(data))
 }
 
 fn llm_api_call_data_from_capture(
     capture: &RequestCaptureRecord,
     request_body: &[u8],
     response_body: &[u8],
-) -> ah_core::expected_events_client::LlmApiCallData {
+) -> Option<ah_core::expected_events_client::LlmApiCallData> {
     let request_json = serde_json::from_slice::<serde_json::Value>(request_body).ok();
     let response_json_values = response_json_values(response_body);
     let usage = response_json_values.iter().find_map(response_usage_object).cloned();
@@ -742,9 +848,12 @@ fn llm_api_call_data_from_capture(
         .or_else(|| model_from_request_path(&capture.path))
         .unwrap_or_default();
     let message_count = request_json.as_ref().and_then(message_count_from_request).unwrap_or(0);
+    if model.is_empty() && message_count == 0 {
+        return None;
+    }
     let has_tool_calls = response_json_values.iter().any(response_has_tool_calls);
 
-    ah_core::expected_events_client::LlmApiCallData {
+    Some(ah_core::expected_events_client::LlmApiCallData {
         session_id: capture.origin_host.as_bytes().to_vec(),
         model: model.into_bytes(),
         message_count,
@@ -784,7 +893,7 @@ fn llm_api_call_data_from_capture(
         // has no view of the proxy's active credential account, so it is left
         // unattributed here.
         serving_credential_account: Vec::new(),
-    }
+    })
 }
 
 fn response_json_values(response_body: &[u8]) -> Vec<serde_json::Value> {
@@ -1481,7 +1590,7 @@ mod request_capture_record_tests {
     }
 
     #[tokio::test]
-    async fn post_exit_drain_persists_transparent_llm_events_from_listener() {
+    async fn post_exit_drain_persists_llm_events_from_notification_listener() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let event = session_event_from_llm_api_call(llm_call(serde_json::json!({
             "promptTokenCount": 11,
@@ -1499,7 +1608,6 @@ mod request_capture_record_tests {
         let mut agent_event_idx = 7;
 
         let drained = drain_post_exit_llm_request_events(
-            true,
             Some(listener),
             &mut rx,
             &mut agent_event_idx,
@@ -1556,6 +1664,44 @@ mod request_capture_record_tests {
         assert_eq!(usage.input_tokens, Some(100));
         assert_eq!(usage.output_tokens, Some(50));
         assert_eq!(usage.total_tokens, Some(150));
+    }
+
+    #[test]
+    fn request_capture_artifact_recovery_skips_passthrough_health_probe() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let out_dir = temp.path();
+        let plaintext_dir = out_dir.join("plaintext");
+        std::fs::create_dir(&plaintext_dir).expect("plaintext dir");
+        std::fs::write(
+            out_dir.join("captures.ndjson"),
+            r#"{"method":"HEAD","origin_host":"127.0.0.1","path":"/","request_body_bytes":0,"response_body_bytes":0,"status":200}
+{"method":"POST","origin_host":"api.anthropic.com","path":"/v1/messages?beta=true","request_body_bytes":65,"response_body_bytes":99,"status":200}"#,
+        )
+        .expect("captures");
+        std::fs::write(plaintext_dir.join("0001.request.body"), "").expect("health request");
+        std::fs::write(plaintext_dir.join("0001.response.body"), "").expect("health response");
+        std::fs::write(
+            plaintext_dir.join("0002.request.body"),
+            r#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"write"}]}"#,
+        )
+        .expect("request body");
+        std::fs::write(
+            plaintext_dir.join("0002.response.body"),
+            r#"{"model":"claude-sonnet-4-6","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":10,"output_tokens":5}}"#,
+        )
+        .expect("response body");
+
+        let events = llm_request_events_from_capture_artifacts(out_dir).expect("recover events");
+
+        assert_eq!(events.len(), 1);
+        let SessionEvent::LlmRequest(event) = &events[0] else {
+            panic!("expected LlmRequest");
+        };
+        assert_eq!(event.model, b"claude-sonnet-4-6");
+        assert_eq!(event.message_count, 1);
+        let usage = event.usage.as_ref().expect("token usage");
+        assert_eq!(usage.input_tokens, Some(10));
+        assert_eq!(usage.output_tokens, Some(5));
     }
 
     #[test]
@@ -2073,6 +2219,20 @@ pub struct RecordArgs {
     )]
     pub initial_input_delay_ms: u64,
 
+    /// Delay between injected initial-input text and its trailing submit key.
+    ///
+    /// Some native TUIs render pasted text before they are ready to accept the
+    /// submit key. Keeping this separately configurable lets tests tune the
+    /// submit gap without delaying the whole process spawn path.
+    #[arg(
+        long = "initial-input-submit-delay-ms",
+        value_name = "MS",
+        default_value_t = 500,
+        hide = true,
+        env = "AH_RECORD_INITIAL_INPUT_SUBMIT_DELAY_MS"
+    )]
+    pub initial_input_submit_delay_ms: u64,
+
     /// Optional task prompt metadata for daemon-recorded foreground sessions.
     ///
     /// This is intentionally hidden: launchers pass it so REST/WebUI session
@@ -2098,6 +2258,38 @@ pub struct RecordArgs {
         env = "AH_RECORD_WORKSPACE_PROVIDER"
     )]
     pub workspace_provider: Option<String>,
+
+    /// Enable the unattended native-TUI question pipe (Agent-Question-Automation
+    /// M12): when the recorded agent renders a question on its terminal, the
+    /// recorder parks it (surfacing `SessionAwaitingInput` + `AgentQuestion`)
+    /// and, in this mode, the Manager answers it by injecting the selection
+    /// keystrokes into the PTY (the recommended option). Without this flag the
+    /// pipe still parks + surfaces the question for a human to answer directly
+    /// in the session UI.
+    ///
+    /// Hidden: launchers/the daemon set it when running a native-TUI agent
+    /// unattended (background/`--auto-answer`).
+    #[arg(
+        long = "native-tui-auto-answer",
+        hide = true,
+        default_value_t = false,
+        env = "AH_RECORD_NATIVE_TUI_AUTO_ANSWER"
+    )]
+    pub native_tui_auto_answer: bool,
+
+    /// Optional structured remote starting-point metadata for daemon-recorded
+    /// foreground sessions.
+    ///
+    /// Hidden launchers pass a JSON object via environment so AHR session
+    /// metadata can distinguish default in-place remote workdirs from overlay
+    /// remote sessions without carrying host/auth material.
+    #[arg(
+        long = "remote-starting-point",
+        value_name = "JSON",
+        hide = true,
+        env = "AH_RECORD_REMOTE_STARTING_POINT"
+    )]
+    pub remote_starting_point: Option<String>,
 }
 
 /// Extract branch points from a recorded session
@@ -2186,6 +2378,18 @@ fn open_daemon_session_client(session_id: &str) -> ah_daemon::recorder::DaemonSe
         spawn_args,
         spawn_env,
     )
+}
+
+async fn send_daemon_session_event_best_effort(
+    client: &mut ah_daemon::recorder::DaemonSessionClient,
+    event: SessionEvent,
+    description: &str,
+) {
+    match tokio::time::timeout(std::time::Duration::from_secs(2), client.send(event)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => warn!("Failed to send {description}: {error}"),
+        Err(_) => warn!("Timed out sending {description}; continuing recorder startup"),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2526,10 +2730,19 @@ async fn setup_recorder_ipc_socket(
 )> {
     use ah_recorder::ipc::{IpcServer, IpcServerConfig};
     use std::env;
-    use tempfile::tempdir;
 
-    // Create temporary directory for IPC socket
-    let ipc_temp_dir = tempdir().context("Failed to create temp directory for IPC")?;
+    // Keep the recorder IPC socket under the same short socket root used by
+    // task-manager sockets. Agent launcher tests often run with a deeply nested
+    // TMPDIR, and Unix-domain-socket bind fails once the final path exceeds
+    // SUN_LEN.
+    let portable_socket_path = ah_core::task_manager_wire::portable_socket_path("recorder.sock");
+    let portable_socket_dir = portable_socket_path
+        .parent()
+        .context("portable recorder IPC socket path has no parent")?;
+    let ipc_temp_dir = tempfile::Builder::new()
+        .prefix("rec-")
+        .tempdir_in(portable_socket_dir)
+        .context("Failed to create temp directory for IPC")?;
     let socket_path = ipc_temp_dir.path().join("recorder.sock");
 
     let ipc_config = IpcServerConfig {
@@ -2928,14 +3141,16 @@ impl GooseRenderedToolBlockDetector {
 }
 
 impl CodexRenderedToolBlockDetector {
-    fn observe(&mut self, state: &TerminalState) -> Vec<CodexRenderedToolBlock> {
+    fn observe(&self, state: &TerminalState) -> Vec<CodexRenderedToolBlock> {
         let completed_blocks = completed_codex_rendered_tool_blocks(state);
-        let new_blocks = completed_blocks
+        completed_blocks
             .into_iter()
             .skip(self.emitted_completed_blocks)
-            .collect::<Vec<_>>();
-        self.emitted_completed_blocks += new_blocks.len();
-        new_blocks
+            .collect::<Vec<_>>()
+    }
+
+    fn mark_emitted(&mut self, count: usize) {
+        self.emitted_completed_blocks = self.emitted_completed_blocks.saturating_add(count);
     }
 }
 
@@ -3188,6 +3403,7 @@ async fn setup_session_socket(
     path: &PathBuf,
     inject_tx: mpsc::UnboundedSender<Vec<u8>>,
     resize_tx: mpsc::UnboundedSender<(u16, u16)>,
+    answer_tx: mpsc::UnboundedSender<Vec<u8>>,
 ) -> Result<(SessionSocket, tokio::task::JoinHandle<()>)> {
     if path.exists() {
         let _ = std::fs::remove_file(path);
@@ -3212,6 +3428,7 @@ async fn setup_session_socket(
                     let backlog = backlog_clone.clone();
                     let inject_tx = inject_tx.clone();
                     let resize_tx = resize_tx.clone();
+                    let answer_tx = answer_tx.clone();
                     tokio::spawn(async move {
                         let (mut reader, mut writer) = tokio::io::split(stream);
 
@@ -3268,6 +3485,12 @@ async fn setup_session_socket(
                                     }
                                     let _ = tx_clone.send(frame);
                                     let _ = resize_tx.send((c, r));
+                                }
+                                Ok(TaskManagerMessage::DeliverQuestionAnswer(bytes)) => {
+                                    // M14 human path: route the human answer to the
+                                    // record loop, which owns the native-TUI question
+                                    // pipe and calls deliver_answer.
+                                    let _ = answer_tx.send(bytes);
                                 }
                                 Ok(_) => {
                                     // Ignore other message types from follower
@@ -3355,9 +3578,7 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
 
     if let Some(ref mut client) = daemon_client {
         if let Some(event) = session_metadata_event(&args) {
-            if let Err(e) = client.send(event).await {
-                warn!("Failed to send session metadata event: {}", e);
-            }
+            send_daemon_session_event_best_effort(client, event, "session metadata event").await;
         }
     }
 
@@ -3367,9 +3588,7 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
             ah_rest_api_contract::types::SessionStatus::Running,
             chrono::Utc::now().timestamp_millis() as u64,
         );
-        if let Err(e) = client.send(event).await {
-            warn!("Failed to send running status event: {}", e);
-        }
+        send_daemon_session_event_best_effort(client, event, "running status event").await;
     }
 
     // Use the PassthroughRecorder API on every platform. On Unix the
@@ -3475,9 +3694,7 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
             terminal_status_for_exit_success(result.exit_status.success()),
             chrono::Utc::now().timestamp_millis() as u64,
         );
-        if let Err(e) = client.send(event).await {
-            warn!("Failed to send terminal status event: {}", e);
-        }
+        send_daemon_session_event_best_effort(client, event, "terminal status event").await;
     }
     if let Some(client) = daemon_client.take() {
         let _ = client.close().await;
@@ -3759,6 +3976,43 @@ enum PendingState {
     NotStrippedSequence,
 }
 
+/// Map the recorded agent's software identifier onto the [`QuestionAgent`] whose
+/// native-TUI recognizer/driver the question pipe should use.
+///
+/// The identifier comes from `--agent-software` (the launcher/daemon threads the
+/// agent type through for foreground recordings) or, failing that, the wrapped
+/// command name (`ah <agent>` / a bare agent binary). Returns `None` when the
+/// agent has no native-TUI question recognizer, in which case the pipe stays
+/// inert for this recording.
+fn question_agent_from_software(
+    agent_software: Option<&str>,
+    command: &str,
+    command_args: &[String],
+) -> Option<ah_scenario_format::agent_question::QuestionAgent> {
+    use ah_scenario_format::agent_question::QuestionAgent;
+
+    // Prefer the explicit agent-software metadata; else sniff the command. When
+    // the recorder wraps `ah <agent> …`, the agent name is the first non-flag
+    // argument after `ah`.
+    let candidate = agent_software.map(|s| s.to_string()).or_else(|| {
+        let base = std::path::Path::new(command)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(command);
+        if base == "ah" {
+            command_args.iter().find(|a| !a.starts_with('-')).cloned()
+        } else {
+            Some(base.to_string())
+        }
+    })?;
+
+    // Delegate to the shared name resolver (handles the ACP-wrapper binary names
+    // like `codex-acp` / `claude-agent-acp` too), so the recorder's native-TUI
+    // question pipe selects the right recognizer regardless of whether the wrapped
+    // command is the native or ACP binary.
+    QuestionAgent::from_name(&candidate)
+}
+
 /// Execute the record command
 pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // Debug: verify trace log env var is visible in the recorder process
@@ -3794,6 +4048,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         .map(decode_initial_input)
         .filter(|bytes| !bytes.is_empty());
     let initial_input_delay_ms = args.initial_input_delay_ms;
+    let initial_input_submit_delay_ms = args.initial_input_submit_delay_ms;
 
     // Detect tmux environment early for terminal configuration decisions
     let in_multiplexer = ah_mux::detection::is_in_multiplexer();
@@ -4193,14 +4448,21 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     let (tm_signal_tx, mut tm_signal_rx) = mpsc::unbounded_channel::<u32>();
     // Channel for follower-driven resize events
     let (session_resize_tx, mut session_resize_rx) = mpsc::unbounded_channel::<(u16, u16)>();
+    // M14 human path: inbound human answers for a parked native-TUI question.
+    let (tm_answer_tx, mut tm_answer_rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
     // Optional session socket for follower terminals (passthrough mode)
     let mut session_socket_broadcast: Option<SessionSocket> = None;
     let _session_socket_guard = if let Some(ref socket_path) = args.session_socket {
         let path = PathBuf::from(socket_path);
         info!(path = %path.display(), "Starting session socket for followers");
-        let (sock, handle) =
-            setup_session_socket(&path, tm_inject_tx.clone(), session_resize_tx.clone()).await?;
+        let (sock, handle) = setup_session_socket(
+            &path,
+            tm_inject_tx.clone(),
+            session_resize_tx.clone(),
+            tm_answer_tx.clone(),
+        )
+        .await?;
         session_socket_broadcast = Some(sock);
         // Propagate to child processes so downstream exec rewrites can find it
         std::env::set_var(
@@ -4301,9 +4563,12 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 | Ok(TaskManagerMessage::RegisterSession(_))
                                 | Ok(TaskManagerMessage::RegisterRunner(_))
                                 | Ok(TaskManagerMessage::PassthroughPing(_))
-                                | Ok(TaskManagerMessage::PassthroughPong(_)) => {
+                                | Ok(TaskManagerMessage::PassthroughPong(_))
+                                | Ok(TaskManagerMessage::DeliverQuestionAnswer(_)) => {
                                     // PTY recorder doesn't handle SendPrompt — that's
                                     // for the ACP launcher's socket reader.
+                                    // DeliverQuestionAnswer arrives on the session
+                                    // socket (setup_session_socket), not here.
                                     // Recorder should not receive the rest; ignore.
                                 }
                                 Err(e) => {
@@ -4365,6 +4630,12 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         Arc::new(Mutex::new(VecDeque::new()));
     let (llm_request_event_tx, mut llm_request_event_rx) =
         mpsc::unbounded_channel::<SessionEvent>();
+    // Authoritative question content the proxy extracted upfront (the earliest
+    // signal): the notification listener forwards `QuestionAsked` notifications
+    // here, and the main loop hands them to the native-TUI question pipe so it
+    // parks with the proxy's exact prompt/options instead of screen-scraping.
+    let (question_content_tx, mut question_content_rx) =
+        mpsc::unbounded_channel::<ah_core::expected_events_client::QuestionEventData>();
     let mut notification_listener_task: Option<tokio::task::JoinHandle<()>> = None;
     // Set when the proxy reports a runtime shielding degrade (`on`-mode
     // unscannable forward) or a strict-mode block, so the session-end capability
@@ -4378,6 +4649,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         let pending_codex_tui_snapshots = pending_codex_tui_tool_result_snapshots.clone();
         let tool_result_snapshot_tx = cmdtrace_snapshot_tx.clone();
         let llm_request_event_tx = llm_request_event_tx.clone();
+        let question_content_tx = question_content_tx.clone();
         let secret_shielding_degraded = secret_shielding_degraded.clone();
         let tool_result_snapshot_delay = Duration::from_millis(tool_result_snapshot_delay_ms);
         let defer_tool_results_to_codex_tui_boundaries = codex_tui_tool_boundary_snapshots_enabled;
@@ -4489,6 +4761,25 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::SessionEnd(_)) => {
                             write_trace(trace_idx, "SESSION_END");
                             debug!("Received SessionEnd from LLM proxy");
+                        }
+                        Ok(ah_core::expected_events_client::ExpectedEventRequest::QuestionAsked(data)) => {
+                            // Authoritative question content from the proxy's
+                            // upfront tool-call signal. Forward to the main loop
+                            // so the native-TUI question pipe parks with the exact
+                            // prompt/options rather than screen-scraping them.
+                            let tool_name = data.tool_name_str().unwrap_or("unknown").to_string();
+                            let tool_use_id = data.tool_use_id_str().unwrap_or("?").to_string();
+                            trace_idx += 1;
+                            write_trace(
+                                trace_idx,
+                                &format!("QUESTION tool={tool_name} id={tool_use_id}"),
+                            );
+                            debug!(
+                                tool_name,
+                                tool_use_id,
+                                "Received authoritative question content from LLM proxy"
+                            );
+                            let _ = question_content_tx.send(data);
                         }
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::ToolResult(data)) => {
                             let tool_name = data.tool_name_str().unwrap_or("unknown");
@@ -4669,7 +4960,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                 let _ = inject_tx.send(text_bytes);
             }
             if let Some(submit_byte) = submit_byte {
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                tokio::time::sleep(Duration::from_millis(initial_input_submit_delay_ms)).await;
                 let _ = inject_tx.send(vec![submit_byte]);
             }
         });
@@ -5047,6 +5338,44 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             },
         ));
     }
+
+    // Native-TUI question pipe (Agent-Question-Automation M12). `ah agent record`
+    // is the production native-TUI control point: it OWNS the agent's PTY, so it
+    // can OBSERVE the terminal (vt100) and INJECT keystrokes (the shared PTY
+    // writer). When the recorded agent has a native-TUI question recognizer, the
+    // pipe detects a question on the settled screen, parks it (surfacing
+    // `SessionAwaitingInput` + `AgentQuestion` to the daemon so the session UI +
+    // analytics see it), and — in unattended `--native-tui-auto-answer` mode —
+    // the Manager answers by injecting the selection keystrokes and confirming
+    // from the re-read screen before resuming.
+    let mut question_pipe =
+        question_agent_from_software(args.agent_software.as_deref(), &args.command, &args.args)
+            .map(|agent| {
+                let session_id =
+                    args.session_id.as_ref().cloned().unwrap_or_else(|| "record".to_string());
+                info!(
+                    ?agent,
+                    auto_answer = args.native_tui_auto_answer,
+                    "native-TUI question pipe enabled for recording"
+                );
+                crate::native_tui_question_pipe::RecorderQuestionPipe::new(
+                    agent,
+                    session.pty_writer.clone(),
+                    args.native_tui_auto_answer,
+                    session_id,
+                    // Emulate at the recorder's ACTUAL PTY geometry (M13
+                    // screen-size-adaptive) — no fixed 80x24. Re-sized below on
+                    // PtyEvent::Resize.
+                    ah_agents::native_tui_question::ScreenSize::new(pty_cols, pty_rows),
+                )
+            });
+    // Whether a fresh settle boundary is pending (PTY output arrived and has not
+    // yet been fed to the question pipe as a settled screen). Set on every
+    // `PtyEvent::Data`; cleared once the settle debounce fires.
+    let mut question_settle_pending = false;
+    // Debounce window after the last PTY output before the screen is considered
+    // settled enough to run question detection.
+    const QUESTION_SETTLE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(150);
 
     // Create local task manager only when a viewer will be rendered. Headless recordings
     // don't surface the instruction UI, so avoid multiplexer initialization in that mode.
@@ -5814,6 +6143,24 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     debug!("Task manager inject channel closed");
                 }
             }
+            // M14 human path: a human answer delivered for the currently PARKED
+            // native-TUI question. Routes through the question pipe's
+            // deliver_answer (recognize → drive → confirm), not a raw PTY write.
+            answer = tm_answer_rx.recv() => {
+                if let Some(bytes) = answer {
+                    let answer = String::from_utf8_lossy(&bytes).to_string();
+                    debug!(answer = %answer, "Received human question answer from task manager");
+                    if let Some(pipe) = question_pipe.as_mut() {
+                        if pipe.deliver_answer(&answer) {
+                            debug!("delivered human answer to parked native-TUI question");
+                        } else {
+                            debug!("no parked native-TUI question for the human answer");
+                        }
+                    }
+                } else {
+                    debug!("Task manager answer channel closed");
+                }
+            }
             // Stop/terminate signals coming from task manager (dashboard Stop button).
             sig = tm_signal_rx.recv() => {
                 if let Some(sig) = sig {
@@ -5877,6 +6224,51 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     }
                 }
             }
+            // Native-TUI question pipe: fire once the agent's terminal output
+            // has settled (debounced from the last `PtyEvent::Data`). Drives
+            // detection/park/answer/confirm and forwards the resulting
+            // lifecycle events (`SessionAwaitingInput` + `AgentQuestion` on a
+            // park, `SessionResumed` on a confirmed answer) to the daemon.
+            _ = async {
+                if question_pipe.is_some() && question_settle_pending {
+                    if let Some(t) = last_pty_output_at {
+                        let elapsed = t.elapsed();
+                        if elapsed < QUESTION_SETTLE_DEBOUNCE {
+                            tokio::time::sleep(QUESTION_SETTLE_DEBOUNCE - elapsed).await;
+                        }
+                    } else {
+                        future::pending::<()>().await;
+                    }
+                } else {
+                    future::pending::<()>().await;
+                }
+            } => {
+                question_settle_pending = false;
+                if let Some(pipe) = question_pipe.as_mut() {
+                    let now = chrono::Utc::now().timestamp() as u64;
+                    for event in pipe.on_settled(now) {
+                        debug!(?event, "native-TUI question pipe emitting lifecycle event");
+                        if let Err(e) = send_sse_event(&mut daemon_client, event).await {
+                            warn!("Failed to send native-TUI question event: {}", e);
+                        }
+                    }
+                }
+            }
+            // Authoritative question content from the proxy's upfront tool-call
+            // signal (the earliest signal). Hand it to the native-TUI question
+            // pipe so the NEXT park uses the proxy's exact prompt/options; the
+            // recognizer is left to signal readiness + confirmation.
+            Some(question_data) = question_content_rx.recv() => {
+                if let Some(pipe) = question_pipe.as_mut() {
+                    let proxy_question =
+                        crate::native_tui_question_pipe::ProxyQuestion::from_question_event(
+                            &question_data,
+                        );
+                    pipe.set_proxy_question(proxy_question);
+                } else {
+                    debug!("received proxy question content but no question pipe is active");
+                }
+            }
             // Process PTY events directly from the session
             pty_event = session.next_event() => {
                 match pty_event {
@@ -5938,6 +6330,13 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         needs_redraw = true;
                         if let PtyEvent::Data(ref data) = pty_event {
                             last_pty_output_at = Some(std::time::Instant::now());
+                            // Feed the agent's terminal output into the native-TUI
+                            // question pipe's rolling window, and mark a settle
+                            // boundary so detection runs once the output quiesces.
+                            if let Some(pipe) = question_pipe.as_mut() {
+                                pipe.observe(data);
+                                question_settle_pending = true;
+                            }
                             let markers =
                                 if !hooks_active.load(std::sync::atomic::Ordering::Relaxed)
                                     && has_notification_socket
@@ -6100,6 +6499,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                     codex_rendered_tool_block_detector.observe(&terminal_state)
                                 };
 
+                                let mut emitted_blocks = 0usize;
                                 for block in completed_blocks {
                                     if let Some(req) = pop_pending_cmdtrace_snapshot(
                                         &pending_codex_tui_tool_result_snapshots,
@@ -6118,13 +6518,16 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                         ) {
                                             needs_redraw = true;
                                         }
+                                        emitted_blocks += 1;
                                     } else {
                                         write_terminal_marker_trace(&format!(
                                             "CODEX_TUI_TOOL_BOUNDARY line={:?} REJECTED(no_pending_tool_result)",
                                             block.marker_line
                                         ));
+                                        break;
                                     }
                                 }
+                                codex_rendered_tool_block_detector.mark_emitted(emitted_blocks);
                             }
 
                             if !hooks_active.load(std::sync::atomic::Ordering::Relaxed)
@@ -6220,6 +6623,18 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             }
                         } else if let Err(e) = session.process_pty_event(pty_event.clone()) {
                             error!(error = %e, "Failed to process PTY event");
+                        }
+
+                        // Keep the native-TUI question emulator matched to the
+                        // agent's current geometry (M13 screen-size-adaptive): a
+                        // resized agent repaints its question at the new
+                        // width/height, so the recognizer's vt100 emulation must
+                        // follow — otherwise a question below the old row count
+                        // would scroll off the emulated screen.
+                        if let PtyEvent::Resize { cols, rows } = &pty_event {
+                            if let Some(pipe) = question_pipe.as_mut() {
+                                pipe.resize(*cols, *rows);
+                            }
                         }
 
                         // Forward PTY data over task manager socket for followers
@@ -6448,7 +6863,6 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // snapshots. Drain the queued work before finalizing so accepted semantic
     // events are not lost from the durable AHR stream.
     let drained_llm_request_events = drain_post_exit_llm_request_events(
-        transparent_request_capture_active,
         notification_listener_task,
         &mut llm_request_event_rx,
         &mut agent_event_idx,
@@ -6764,6 +7178,110 @@ mod recorded_process_exit_tests {
     #[test]
     fn esc_requested_exit_preserves_user_abort_behavior() {
         validate_recorded_process_exit(true, true, None).expect("user-requested exit succeeds");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod recorder_ipc_socket_tests {
+    use super::setup_recorder_ipc_socket;
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct EnvGuard {
+        key: &'static str,
+        old_value: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set_path(key: &'static str, value: &std::path::Path) -> Self {
+            let old_value = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, old_value }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            if let Some(value) = self.old_value.as_ref() {
+                std::env::set_var(self.key, value);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+
+    struct TestLog {
+        file: std::fs::File,
+        path: std::path::PathBuf,
+    }
+
+    impl TestLog {
+        fn new(test_name: &str) -> Self {
+            let dir = std::env::temp_dir().join("ah_tui_logs");
+            std::fs::create_dir_all(&dir).expect("create log directory");
+            let file_name = format!(
+                "{}_{}_{}.log",
+                test_name,
+                std::process::id(),
+                chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            );
+            let path = dir.join(file_name);
+            let file = std::fs::File::create(&path).expect("create test log");
+            Self { file, path }
+        }
+
+        fn write_line(&mut self, line: impl AsRef<str>) {
+            writeln!(self.file, "{}", line.as_ref()).expect("write test log");
+        }
+
+        fn failure_hint(&self) -> String {
+            format!("full test log: {}", self.path.display())
+        }
+    }
+
+    #[tokio::test]
+    async fn recorder_ipc_socket_setup_relocates_long_socket_dir() {
+        let _env_lock = ENV_LOCK.lock().await;
+        let mut log = TestLog::new("recorder_ipc_socket_setup_relocates_long_socket_dir");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let long_component = "deep-recorder-ipc-root-".repeat(8);
+        let socket_base = tmp.path().join(long_component).join("sockets");
+        std::fs::create_dir_all(&socket_base).expect("create long socket base");
+        log.write_line(format!("socket_base={}", socket_base.display()));
+
+        let _socket_dir = EnvGuard::set_path("AH_SOCKET_DIR", &socket_base);
+        let current_byte_offset = Arc::new(AtomicU64::new(0));
+        let (_ipc_temp_dir, socket_path, server, _ipc_rx) =
+            setup_recorder_ipc_socket(current_byte_offset)
+                .await
+                .expect("setup recorder IPC");
+        log.write_line(format!("socket_path={}", socket_path.display()));
+
+        let socket_env = std::env::var_os("AH_RECORDER_IPC_SOCKET")
+            .expect("AH_RECORDER_IPC_SOCKET should be set");
+        assert_eq!(
+            std::path::PathBuf::from(socket_env),
+            socket_path,
+            "{}",
+            log.failure_hint()
+        );
+        assert!(
+            !socket_path.starts_with(&socket_base),
+            "long socket dir should relocate to short fallback; {}",
+            log.failure_hint()
+        );
+        assert!(
+            socket_path.as_os_str().as_bytes().len() < 100,
+            "recorder IPC socket path should fit portable Unix socket budget: {}; {}",
+            socket_path.display(),
+            log.failure_hint()
+        );
+
+        server.shutdown().await;
     }
 }
 
@@ -7650,18 +8168,21 @@ mod shim_snapshot_gate_tests {
         state.process_data("  └ test.txt\r\n\r\n• Added test.txt\r\n".as_bytes());
         let first_blocks = detector.observe(&state);
         let duplicate_blocks = detector.observe(&state);
+        detector.mark_emitted(first_blocks.len());
+        let emitted_blocks = detector.observe(&state);
 
         state.process_data("\r\n• Done\r\n".as_bytes());
         let second_blocks = detector.observe(&state);
 
         let _ = writeln!(
             log.file,
-            "first_blocks={first_blocks:?}, duplicate_blocks={duplicate_blocks:?}, second_blocks={second_blocks:?}"
+            "first_blocks={first_blocks:?}, duplicate_blocks={duplicate_blocks:?}, emitted_blocks={emitted_blocks:?}, second_blocks={second_blocks:?}"
         );
         assert_eq!(first_blocks.len(), 1);
         assert_eq!(first_blocks[0].ordinal, 1);
         assert_eq!(first_blocks[0].marker_line, "• Explored");
-        assert!(duplicate_blocks.is_empty());
+        assert_eq!(duplicate_blocks, first_blocks);
+        assert!(emitted_blocks.is_empty());
         assert_eq!(second_blocks.len(), 1);
         assert_eq!(second_blocks[0].ordinal, 2);
         assert_eq!(second_blocks[0].marker_line, "• Added test.txt");
@@ -7822,9 +8343,11 @@ mod session_socket_tests {
 
         let (inject_tx, mut inject_rx) = tokio::sync::mpsc::unbounded_channel();
         let (resize_tx, mut resize_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (session_socket, handle) = setup_session_socket(&socket_path, inject_tx, resize_tx)
-            .await
-            .expect("session socket");
+        let (answer_tx, _answer_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (session_socket, handle) =
+            setup_session_socket(&socket_path, inject_tx, resize_tx, answer_tx)
+                .await
+                .expect("session socket");
 
         // Seed backlog with PTY data + resize frames.
         let data_frame = TaskManagerMessage::PtyData(vec![1u8, 2, 3]).to_length_prefixed_bytes();
@@ -7901,9 +8424,11 @@ mod session_socket_tests {
 
         let (inject_tx, mut inject_rx) = tokio::sync::mpsc::unbounded_channel();
         let (resize_tx, _resize_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (session_socket, handle) = setup_session_socket(&socket_path, inject_tx, resize_tx)
-            .await
-            .expect("session socket");
+        let (answer_tx, _answer_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (session_socket, handle) =
+            setup_session_socket(&socket_path, inject_tx, resize_tx, answer_tx)
+                .await
+                .expect("session socket");
 
         // Fast follower
         let mut fast = ipc_connect(&socket_path).await.expect("fast connect");

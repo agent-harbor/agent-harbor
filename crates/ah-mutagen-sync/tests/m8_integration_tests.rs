@@ -40,10 +40,14 @@ use tempfile::TempDir;
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
+#[path = "support/mutagen_cli.rs"]
+mod mutagen_cli;
+
 use ah_domain_types::OperatingSystem;
 use ah_mutagen_sync::{
     FleetSyncConfig, MutagenSyncError, SyncEntry, default_remote_path, generate_yaml_string,
 };
+use mutagen_cli::{MutagenTestEnvironment, is_short_isolated_data_dir};
 
 // ============================================================================
 // Test Helpers
@@ -70,6 +74,8 @@ async fn is_mutagen_available() -> bool {
 struct LocalMutagenSync {
     /// Name of the sync session
     name: String,
+    /// Isolated Mutagen daemon state for this test session.
+    mutagen: MutagenTestEnvironment,
     /// Source (alpha) directory
     alpha_path: PathBuf,
     /// Target (beta) directory
@@ -81,6 +87,7 @@ impl LocalMutagenSync {
     fn new(name: &str, alpha: &Path, beta: &Path) -> Self {
         Self {
             name: name.to_string(),
+            mutagen: MutagenTestEnvironment::new("ah-mutagen-m8-"),
             alpha_path: alpha.to_path_buf(),
             beta_path: beta.to_path_buf(),
         }
@@ -88,7 +95,9 @@ impl LocalMutagenSync {
 
     /// Start the sync session using `mutagen sync create`.
     async fn start(&self) -> Result<(), String> {
-        let output = Command::new("mutagen")
+        let output = self
+            .mutagen
+            .command()
             .args([
                 "sync",
                 "create",
@@ -125,7 +134,8 @@ impl LocalMutagenSync {
     async fn flush(&self, timeout: Duration) -> Result<(), MutagenSyncError> {
         let result = tokio::time::timeout(
             timeout,
-            Command::new("mutagen")
+            self.mutagen
+                .command()
                 .args(["sync", "flush", &self.name])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -149,7 +159,9 @@ impl LocalMutagenSync {
 
     /// Get the status of the sync session.
     async fn status(&self) -> Result<String, String> {
-        let output = Command::new("mutagen")
+        let output = self
+            .mutagen
+            .command()
             .args(["sync", "list", &self.name])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -167,7 +179,9 @@ impl LocalMutagenSync {
 
     /// Terminate the sync session.
     async fn terminate(&self) -> Result<(), String> {
-        let output = Command::new("mutagen")
+        let output = self
+            .mutagen
+            .command()
             .args(["sync", "terminate", &self.name])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -187,6 +201,23 @@ impl LocalMutagenSync {
             }
         }
     }
+}
+
+#[test]
+fn m8_mutagen_sync_uses_test_owned_daemon_state() {
+    let source_dir = TempDir::new().expect("create source temp dir");
+    let target_dir = TempDir::new().expect("create target temp dir");
+    let sync = LocalMutagenSync::new(
+        "ah-mutagen-m8-isolation-check",
+        source_dir.path(),
+        target_dir.path(),
+    );
+
+    assert!(
+        is_short_isolated_data_dir(sync.mutagen.data_dir()),
+        "Mutagen tests must not use the shared ~/.mutagen daemon state: {}",
+        sync.mutagen.data_dir().display()
+    );
 }
 
 // ============================================================================
@@ -1171,6 +1202,38 @@ fn test_provider_detection_for_paths() {
     println!("Provider detection test passed");
 }
 
+fn tempdir_outside_git_repo() -> TempDir {
+    #[cfg(unix)]
+    let temp_dir = tempfile::Builder::new()
+        .prefix("ah-mutagen-non-git-")
+        .tempdir_in("/tmp")
+        .expect("Failed to create non-git temp dir");
+
+    #[cfg(not(unix))]
+    let temp_dir = TempDir::new().expect("Failed to create non-git temp dir");
+
+    let is_git_repo = std::process::Command::new("git")
+        .args([
+            "-C",
+            &temp_dir.path().to_string_lossy(),
+            "rev-parse",
+            "--git-dir",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+
+    assert!(
+        !is_git_repo,
+        "non-git provider fixture must not be inside a git worktree: {}",
+        temp_dir.path().display()
+    );
+
+    temp_dir
+}
+
 /// M8 Verification: Provider selection with explicit configuration.
 ///
 /// This test verifies that provider selection respects explicit configuration
@@ -1179,9 +1242,8 @@ fn test_provider_detection_for_paths() {
 fn test_provider_selection_explicit_config() {
     use ah_domain_types::SnapshotProviderKind;
     use ah_mutagen_sync::{FencedSyncConfig, select_provider};
-    use tempfile::TempDir;
 
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_dir = tempdir_outside_git_repo();
 
     // With Disable provider, should return disabled result
     let config = FencedSyncConfig::new().with_provider(SnapshotProviderKind::Disable);

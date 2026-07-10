@@ -322,6 +322,7 @@ ah ssh <user@host[:port]> \
        [--os <linux|macos|windows>] \
        [--workdir <PATH>] \
        [--agentfs | --sandbox <PROFILE>] \
+       [--starting-point <MODE|ID> | --from-snapshot <ID>] \
        --agent <AGENT> -- "<TASK>"
 
 ah winrm <user@host> …            # Windows targets (WinRM transport)
@@ -344,16 +345,18 @@ in M6.
 the remote's real filesystem under `--workdir` (default: the remote login
 directory). No overlay, no workspace population.
 
-| Flag                  | Meaning                                                                                        |
-| --------------------- | ---------------------------------------------------------------------------------------------- |
-| `<user@host[:port]>`  | Remote target (positional). Port defaults to 22.                                               |
-| `--key <PATH>`        | Authenticate with the given SSH private key (maps to `AuthMethod::KeyFile`).                   |
-| `--password`          | Authenticate with a password read from the `AH_REMOTE_PASSWORD` env var (never from argv).     |
-| `--agent-auth`        | Authenticate via the running SSH agent (`SSH_AUTH_SOCK`).                                      |
-| `--os <OS>`           | Remote OS hint (`linux`/`macos`/`windows`); probed when omitted.                               |
-| `--workdir <PATH>`    | Remote working directory the session operates in (in-place root / overlay root).               |
-| `--agentfs`           | Mode knob: select the AgentFS overlay backend (copy-on-write + snapshots) instead of in-place. |
-| `--sandbox <PROFILE>` | Mode knob: select the sandboxed backend (overlay + named platform profile). See note below.    |
+| Flag                            | Meaning                                                                                                         |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `<user@host[:port]>`            | Remote target (positional). Port defaults to 22.                                                                |
+| `--key <PATH>`                  | Authenticate with the given SSH private key (maps to `AuthMethod::KeyFile`).                                    |
+| `--password`                    | Authenticate with a password read from the `AH_REMOTE_PASSWORD` env var (never from argv).                      |
+| `--agent-auth`                  | Authenticate via the running SSH agent (`SSH_AUTH_SOCK`).                                                       |
+| `--os <OS>`                     | Remote OS hint (`linux`/`macos`/`windows`); probed when omitted.                                                |
+| `--workdir <PATH>`              | Remote working directory the session operates in (in-place root / overlay root).                                |
+| `--agentfs`                     | Mode knob: select the AgentFS overlay backend (copy-on-write + snapshots) instead of in-place.                  |
+| `--sandbox <PROFILE>`           | Mode knob: select the sandboxed backend (overlay + named platform profile). See note below.                     |
+| `--starting-point <MODE or ID>` | Managed starting-point selector. Rejected in in-place mode; explicitly deferred in remote AgentFS/sandbox mode. |
+| `--from-snapshot <ID>`          | Managed snapshot selector. Same remote boundary behavior as `--starting-point`.                                 |
 
 **Mode knobs (off by default).** `--agentfs` runs the remote daemon with the
 AgentFS overlay; `--sandbox <profile>` selects the sandboxed backend. The two are
@@ -362,6 +365,17 @@ records the requested profile, but **applying the platform sandbox profile on th
 remote is not yet implemented** — the session runs in overlay mode without the
 profile, and a warning is emitted. Remote-side sandbox application is tracked for
 a later milestone.
+
+**Starting-point boundaries.** Remote project sessions are not generic SSH/WinRM
+administration commands, and default in-place mode is not a managed dirty
+starting point. With no selector, in-place mode means "use the existing remote
+workdir." Supplying `--starting-point auto|clean|dirty|ID` or `--from-snapshot
+ID` in in-place mode is rejected with a typed error. In remote `--agentfs` or
+`--sandbox` mode, omitting a selector is accepted and recorded as an overlay
+session with no managed starting point; explicit selectors are currently
+deferred with a typed unsupported error that tells the user to omit the selector
+or use local/VM/devcontainer managed starting points until remote AgentFS
+provider support is wired.
 
 #### ah task --remote (alias)
 
@@ -375,6 +389,7 @@ ah task --remote <user@host[:port]> \
         [--remote-key <PATH> | --remote-password | --remote-agent] \
         [--remote-os <linux|macos|windows>] \
         [--remote-workdir <PATH>] \
+        [--starting-point <MODE|ID> | --from-snapshot <ID>] \
         --agent <AGENT> --prompt "<TASK>"
 ```
 
@@ -624,15 +639,103 @@ ah snapshot diff <SNAPSHOT_ID> <AGAINST_SNAPSHOT_ID> [--remote-server <URL>]
 
 #### ah branch
 
+`ah branch` is the **provider-agnostic** entry point for creating, inspecting,
+and reclaiming isolated branches/workspaces. `create` provisions an isolated
+working copy (using **any** snapshot provider — ZFS, Btrfs, Git worktrees,
+AgentFS, …) and reports where the agent should run plus how to reclaim it
+later; `list`/`show`/`diff`/`file`/`delete` inspect and manage existing
+branches. It works locally (against the local state DB and the selected
+snapshot provider) and, when `--remote-server` is given, against a server's
+`/api/v1/branches` endpoints. Every subcommand accepts `--json` for
+machine-readable output.
+
+> **Supersedes `ah agent workspace prepare`.** `ah branch create` subsumes every
+> use case of the former `ah agent workspace prepare` (provider selection,
+> working-copy mode, `--cwd`, `--task-id`, `--json`, and the `exec_path` +
+> `cleanup_token` output contract). `ah agent workspace prepare` has been
+> **removed** — see [its migration note](#ah-agent-workspace-prepare).
+
 ```text
-ah branch list [--workspace-path <PATH>] [--session <SESSION_ID>] [--remote-server <URL>]
-ah branch create --from-snapshot <SNAPSHOT_ID> [--name <NAME>] [--session <SESSION_ID>] [--remote-server <URL>]
-ah branch show <BRANCH_ID> [--remote-server <URL>]
-ah branch delete <BRANCH_ID> [--remote-server <URL>]
-ah branch diff <BRANCH_ID> [--remote-server <URL>]
-ah branch file <BRANCH_ID> <PATH> [--remote-server <URL>]
+ah branch create [--from-snapshot <SNAPSHOT_ID>] [--name <NAME>]
+                 [--fs-snapshots <auto|git|zfs|btrfs|agentfs|agentfs-fuse|agentfs-fskit|disable>]
+                 [--working-copy <auto|cow-overlay|worktree|in-place>]
+                 [--cwd <PATH>] [--task-id <ID>] [--exec <CMD>...]
+                 [--session <SESSION_ID>] [--remote-server <URL>] [--json]
+ah branch list   [--workspace-path <PATH>] [--session <SESSION_ID>] [--remote-server <URL>] [--json]
+ah branch show   <BRANCH_ID> [--remote-server <URL>] [--json]
+ah branch delete <BRANCH_ID> [--remote-server <URL>] [--json]
+ah branch diff   <BRANCH_ID> [--remote-server <URL>] [--json]
+ah branch file   <BRANCH_ID> <PATH> [--remote-server <URL>] [--json]
 ```
 
+**`ah branch create`** provisions an isolated branch/workspace and, by default,
+prints where it is and how to reclaim it (it does **not** spawn a shell — it is
+the script-first primitive; use `--exec`, or `ah agent branch`, to run
+something inside it):
+
+- **Provider & working-copy selection** — `--fs-snapshots` picks the snapshot
+  provider via the standard
+  [FS Snapshot Provider Selection](CLI-FS-Snapshot-Provider-Selection.md)
+  algorithm; `--working-copy` picks the isolation mode (`cow-overlay`,
+  `worktree`, `in-place`, or `auto`). Both default to `auto` and fall back to
+  the `fs-snapshots` / `working-copy` config keys.
+- **Source** — `--cwd` selects the repository/directory to branch from
+  (default: current directory); `--from-snapshot` branches from a specific
+  snapshot instead of the live working copy.
+- **Task branch** — `--task-id <ID>` creates/checks-out a git branch named
+  `<ID>` inside the prepared workspace (per-task isolation + PR tracking),
+  exactly as the former `ah agent workspace prepare --task-id` did.
+- **Run inside** — `--exec <CMD>...` runs a command inside the freshly created
+  branch (cwd = `exec_path`) instead of just reporting the path.
+- **Lifecycle hooks** — the repo's `[branch] pre-create` command runs on the
+  host (in the source workspace) **before** allocation, and `[branch]
+post-create` runs **inside** the new branch **after** allocation to bootstrap
+  it. Because these can come from untrusted repo scope they are trust-tiered
+  and consent-gated — see
+  [Configuration → `[branch]`](Configuration.md#branch-section).
+- **Resource obligation** — a durable cleanup obligation is recorded in the
+  resource-intent ledger **before** the resource is allocated (R1), so an
+  interrupted create never leaks; `ah branch delete` discharges it only after
+  the resource is confirmed gone (R2). See
+  [Task-Resource-Management.md](Task-Resource-Management.md).
+
+**Output.** With `--json`, `create` emits the machine-readable contract task
+managers consume — identical to the former `ah agent workspace prepare --json`
+plus `branch_id`:
+
+```json
+{
+  "branch_id": "br_9f3a…",
+  "exec_path": "/path/to/workspace",
+  "working_copy": "cow_overlay",
+  "provider": "zfs",
+  "cleanup_token": "zfs:ah_12345_67890",
+  "task_branch": "my-task-123"
+}
+```
+
+- `exec_path` — the directory agent processes (agent, lazygit, editors) `cwd`
+  into.
+- `cleanup_token` — provider-prefixed teardown handle. It is a convenience
+  mirror of the durable ledger obligation, **not** the sole record: a crashed
+  caller's branch is still reclaimed by the reaper even if the token is lost.
+
+**Stacking with `ah agent sandbox` and `ah <agent>`.** `ah branch` composes with
+process isolation and agent launchers just as `ah agent branch` does — a branch
+(filesystem isolation) + a sandbox (process isolation) + the agent:
+
+- _Interactively / stacked_: `ah branch create --exec bash` (or entering the
+  branch) exports `AH_BRANCH_ID`; a nested `ah agent sandbox -- …` or
+  `ah <agent>` auto-detects it and runs inside the same branch — no explicit
+  `--branch` needed.
+- _Programmatically_: a task manager reads `exec_path` from `--json`, sets it as
+  the working directory, and launches `ah <agent>` / `ah agent sandbox` there.
+
+This stacking (and the branch's isolation + cleanup obligations) is exercised by
+the Task-Resource-Management **M14** branch isolation + cleanup integration
+tests.
+
+`list`/`show`/`diff`/`file`/`delete` inspect and manage existing branches;
 `file` previews bytes from the branch head snapshot and includes a `text` field
 in JSON output when the content is valid UTF-8.
 
@@ -4711,121 +4814,37 @@ BEHAVIOR
 
 #### ah agent workspace prepare
 
-```text
-ah agent workspace prepare [OPTIONS]
+> **Removed — use [`ah branch create`](#ah-branch).**
 
-DESCRIPTION
-  Prepare an isolated workspace for agent execution. Creates a copy-on-write
-  clone, worktree, or in-place workspace and outputs the path to stdout.
-  Used by task managers to ensure all agent processes (agent, lazygit, editors)
-  run in the same isolated environment.
+`ah agent workspace prepare` has been superseded by the provider-agnostic
+[`ah branch create`](#ah-branch), which offers every capability the old command
+did (provider selection, working-copy mode, `--cwd`, `--task-id`, `--json`, and
+the `exec_path` + `cleanup_token` output contract). All former callers — task
+managers, and the daemon's `PrepareWorkspace` control-plane RPC — migrate to
+`ah branch create`.
 
-  When --task-id is provided, a git branch with that name is created and checked
-  out in the prepared workspace, enabling isolated branches per task for easier
-  PR creation and task tracking.
+Migration mapping (the JSON output contract is unchanged except for an added
+`branch_id`, so scripts keep working after swapping the command name):
 
-OPTIONS
-  --working-copy <auto|cow-overlay|worktree|in-place>
-                                 Working copy mode (default: auto)
-                                 auto: Select optimal mode for the chosen provider
-                                 cow-overlay: Copy-on-write overlay preserving original paths
-                                 worktree: Git worktree-based isolation
-                                 in-place: No isolation, work directly on repository
-  --fs-snapshots <auto|git|zfs|btrfs|agentfs|agentfs-fuse|agentfs-interpose|agentfs-fskit|disable>
-                                 Filesystem snapshot provider (default: auto)
-                                 auto: Auto-detect best available provider
-                                 git: Git-based snapshots using worktrees
-                                 zfs: ZFS snapshots and clones
-                                 btrfs: Btrfs subvolume snapshots
-                                 agentfs: AgentFS user-space CoW filesystem
-                                 disable: Disable filesystem snapshots entirely
-  --cwd <PATH>                   Working directory to prepare from (default: current dir)
-  --task-id <ID>                 Create/checkout git branch with this name
-  --json                         Output result as JSON for scripting
-```
+| Old (`ah agent workspace prepare …`)                                               | New (`ah branch create …`)        |
+| ---------------------------------------------------------------------------------- | --------------------------------- |
+| `ah agent workspace prepare`                                                       | `ah branch create`                |
+| `--json`                                                                           | `--json`                          |
+| `--fs-snapshots <P>`                                                               | `--fs-snapshots <P>`              |
+| `--working-copy <M>`                                                               | `--working-copy <M>`              |
+| `--cwd <PATH>`                                                                     | `--cwd <PATH>`                    |
+| `--task-id <ID>`                                                                   | `--task-id <ID>`                  |
+| output `exec_path` / `working_copy` / `provider` / `cleanup_token` / `task_branch` | same fields, **plus** `branch_id` |
 
-BEHAVIOR:
-
-The `ah agent workspace prepare` command creates an isolated workspace and reports
-its location for use by other components. This is a lower-level command designed
-to be called by task managers before launching agents.
-
-**Workspace Preparation Flow:**
-
-1. **Provider Selection**: Based on `--fs-snapshots`, selects the appropriate
-   provider (ZFS, Btrfs, Git, AgentFS) using the standard
-   [FS Snapshot Provider Selection](CLI-FS-Snapshot-Provider-Selection.md) algorithm.
-
-2. **Working Copy Creation**: Creates an isolated workspace according to
-   `--working-copy` mode:
-   - `cow-overlay`: Creates a copy-on-write overlay with original paths preserved
-   - `worktree`: Creates a git worktree for isolation
-   - `in-place`: No isolation; works directly on the repository (with warning)
-   - `auto`: Selects optimal mode for the chosen provider
-
-3. **Task Branch Creation**: When `--task-id` is provided:
-   - Checks if a branch with that name already exists
-   - If it exists: checks out the existing branch
-   - If it doesn't exist: creates and checks out a new branch
-   - In `in-place` mode: emits a warning that this modifies the original repository
-
-**Output Format:**
-
-Plain text output (default):
-
-```
-Prepared workspace at: /path/to/workspace
-Working copy mode: cow_overlay
-Provider: zfs
-Cleanup token: ah_12345_67890
-Task branch: my-task-123
-```
-
-JSON output (`--json`):
-
-```json
-{
-  "exec_path": "/path/to/workspace",
-  "working_copy": "cow_overlay",
-  "provider": "zfs",
-  "cleanup_token": "ah_12345_67890",
-  "task_branch": "my-task-123"
-}
-```
-
-**Integration with Task Managers:**
-
-Task managers call this command before launching agents to obtain the workspace
-path. The `exec_path` is then used to:
-
-- Set the working directory for agent processes
-- Configure git repository location
-- Pass to lazygit, editors, and other tools
-
-The `cleanup_token` should be stored and used later to clean up resources via
-the FS snapshot provider's cleanup mechanism.
-
-EXAMPLES:
-
-```bash
-# Prepare workspace with auto-detection
-ah agent workspace prepare
-
-# Prepare workspace with Git worktree isolation
-ah agent workspace prepare --fs-snapshots git --working-copy worktree
-
-# Prepare workspace and create task branch (JSON output for scripting)
-ah agent workspace prepare --task-id my-feature-123 --json
-
-# Prepare workspace using ZFS for a specific directory
-ah agent workspace prepare --fs-snapshots zfs --cwd /path/to/repo
-
-# In-place mode (no isolation, direct repository access)
-ah agent workspace prepare --working-copy in-place --fs-snapshots disable
-```
+Two behavioral upgrades come with the move: `ah branch create` records a durable
+resource-intent obligation **before** it allocates the workspace (so an
+interrupted prepare cannot leak — see
+[Task-Resource-Management.md](Task-Resource-Management.md)), and it runs the
+`[branch]` pre/post-create lifecycle hooks (see
+[Configuration → `[branch]`](Configuration.md#branch-section)).
 
 See also: [FS-Snapshots-Overview](FS-Snapshots/FS-Snapshots-Overview.md) for
-details on provider directory layouts and cleanup token semantics.
+provider directory layouts and cleanup-token semantics.
 
 #### ah agent instructions — Provisional
 
@@ -5272,6 +5291,15 @@ NOTES
 ```
 
 #### ah agent branch
+
+> **`ah branch` vs `ah agent branch`.** [`ah branch`](#ah-branch) is the
+> provider-agnostic, script-first surface for provisioning and managing branches
+> across **any** snapshot provider (and, with `--remote-server`, on a server) —
+> prefer it for task-manager/automation use and for non-AgentFS providers.
+> `ah agent branch` is the interactive, **AgentFS-specific** convenience that
+> _enters_ a branch shell by default and is tuned for hands-on local use. Both
+> create branches through the same resource-intent ledger, both honor the
+> `[branch]` lifecycle hooks, and both stack with `ah agent sandbox`.
 
 ```text
 ah agent branch [SUBCOMMAND] [OPTIONS]

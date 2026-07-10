@@ -12,6 +12,34 @@ use std::path::Path;
 
 pub mod fs_snapshots_config;
 
+/// Pure path-allocation + discovery for the reusable test/dev FSKit mount points
+/// (Task-Resource-Management M6, FsKit-Resource-Management.md §3.2): unique
+/// per-mount paths + a "current mount pointer" file so a leaked phantom livefsd
+/// registration at a prior path can never collide with a fresh mount.
+pub mod fskit_mount_paths;
+
+/// The substrate-independent resource-provider contract (Task-Resource-Management
+/// M2, §5) and the four local provider implementations + their R3 discovery.
+pub mod resource_provider;
+
+/// The local reconciler / reaper (Task-Resource-Management M3, §4/§7): the
+/// control loop that closes the gap between each resource intent's desired and
+/// observed state, with quarantine-not-delete and provider `recover` escalation.
+pub mod reconciler;
+
+/// Branch durability + reboot re-establishment (Task-Resource-Management M4,
+/// §6/§7): on daemon startup, re-establish ephemeral handles for branches whose
+/// durable data persists, and reap intents whose on-disk data is gone. Also the
+/// startup + periodic reconcile driver ([`reestablish::spawn_local_reconciler`]).
+pub mod reestablish;
+
+/// Cleanup candidates as level-triggered inbox notifications + the unified
+/// provider-aware cleanup surface (Task-Resource-Management M5, §6): turns the
+/// reaper's candidate set into a condition-mirrored, actionable, multi-select
+/// notification, and hosts the shared provider `destroy` paths behind
+/// `ah branch rm` and the unified `ah gc`.
+pub mod cleanup;
+
 mod agentfs;
 
 #[cfg(target_os = "windows")]

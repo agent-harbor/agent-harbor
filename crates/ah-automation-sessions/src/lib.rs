@@ -586,7 +586,13 @@ impl IdleClock {
 
 // ---------- Tests ----------
 
-#[cfg(test)]
+// The tests below drive `read_process_info(std::process::id())`, which is
+// only implemented for Linux and macOS today; on Windows it returns
+// `Err(UnsupportedPlatform)` and every test that runs `self_ref()`
+// panics with `read self info: UnsupportedPlatform`. Gate the whole
+// tests module to the two supported hosts until a Windows
+// `read_process_info` implementation lands.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
     use std::sync::OnceLock;

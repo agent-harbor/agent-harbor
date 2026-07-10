@@ -5,23 +5,33 @@
 
 use crate::{
     agentfs_snapshots::AgentFsSnapshotService,
-    ahr_events::AhrEventWriterRegistry,
+    ahr_events::{self, AhrEventWriterRegistry},
     config::ServerConfig,
     executor::TaskExecutor,
     models::{DatabaseSessionStore, SessionStore},
+    starting_point_image_launcher::{
+        ProviderNativeImageLauncher, RoutedProviderNativeImageLauncher,
+    },
     state::AppState,
 };
 use ah_bot_manager::{
     ChannelStore, DbChannelStore, PlatformTokenSource, RealTelegramApiClient, SupervisorChannelRow,
     TelegramApiClient, TenantDataKeyManager, TokenCipher,
 };
+use ah_config_types::starting_point::StartingPointConfig;
 use ah_core::channel_registry::{ChannelRegistration, ChannelRegistry};
 use ah_core::communication::ChannelRouter;
 use ah_core::task_manager_wire::TaskManagerMessage;
-use ah_local_db::{Database, TenantContext, TenantId};
+use ah_local_db::{Database, RecordingsIndexStore, TenantContext, TenantId};
+use ah_rest_api_contract::{SessionEvent, SessionStatus};
+use ah_starting_point::branch_maintenance::BranchMaintenanceService;
 use anyhow::Result;
 use async_trait::async_trait;
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio::sync::broadcast;
 
 /// Injectable renderer for converting deterministic conversation HTML into PDF bytes.
@@ -187,6 +197,13 @@ impl DefaultServerDependencies {
             };
             Arc::new(Database::open(&db_url, &Default::default()).await?)
         };
+        if let Some(recordings_dir) = config.recordings_dir.clone() {
+            if start_executor {
+                spawn_recordings_index_backfill(Arc::clone(&db), recordings_dir);
+            } else {
+                backfill_recordings_index_from_events_ahr(&db, &recordings_dir).await?;
+            }
+        }
 
         // Notification-Routing A.1: open a dedicated SqlitePool against
         // the same DB path and run the embedded migrations.  Failures
@@ -335,15 +352,21 @@ impl DefaultServerDependencies {
             Arc::new(DatabaseSessionStore::new(Arc::clone(&db)))
         };
 
+        let branch_maintenance_service =
+            crate::state::default_branch_maintenance_service_with_database_path(
+                Arc::clone(&db),
+                &config.database_path,
+            );
+
         let (task_controller, executor_abort_handle): (
             Option<Arc<dyn TaskController>>,
             Option<tokio::task::AbortHandle>,
         ) = if start_executor {
-            let task_executor = Arc::new(TaskExecutor::with_agent_env_overrides(
+            let task_executor = Arc::new(build_default_task_executor(
                 Arc::clone(&db),
                 Arc::clone(&session_store),
-                config.config_file.clone(),
-                config.execution.agent_env_overrides.clone(),
+                &config,
+                Arc::clone(&branch_maintenance_service),
             ));
             let executor_abort_handle = task_executor.start();
             let task_controller: Arc<dyn TaskController> = task_executor.clone();
@@ -429,6 +452,13 @@ impl DefaultServerDependencies {
                 chat_picker_state.clone(),
             ));
 
+        let branch_maintenance_tracked_refs = Arc::new(
+            config
+                .starting_point
+                .as_ref()
+                .and_then(|starting_point| starting_point.tracked_refs.clone())
+                .unwrap_or_default(),
+        );
         let github_per_install_concurrency = config.github_per_install_concurrency;
         let db_for_enrollment = Arc::clone(&db);
         let state = AppState {
@@ -441,6 +471,9 @@ impl DefaultServerDependencies {
             mock_control_state: None,
             starting_point_provider: None,
             starting_point_ownership: Arc::new(crate::state::StartingPointOwnershipRegistry::new()),
+            branch_maintenance_service: Some(branch_maintenance_service),
+            branch_maintenance_tracked_refs,
+            branch_maintenance_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
             host_registry: Arc::new(
                 crate::fleet_assignment::DynamicHostRegistry::with_standard_hosts(),
             ),
@@ -733,6 +766,119 @@ impl DefaultServerDependencies {
     }
 }
 
+fn build_default_task_executor(
+    db: Arc<Database>,
+    session_store: Arc<DatabaseSessionStore>,
+    config: &ServerConfig,
+    branch_maintenance_service: Arc<BranchMaintenanceService>,
+) -> TaskExecutor {
+    let executor = TaskExecutor::with_agent_env_overrides(
+        db,
+        session_store,
+        config.config_file.clone(),
+        config.execution.agent_env_overrides.clone(),
+    )
+    .with_provider_native_image_launcher(default_provider_native_image_launcher(
+        config.starting_point.as_ref(),
+    ))
+    .with_source_only_delta_applier(Arc::new(crate::executor::RestSourceOnlyDeltaApplier::new()));
+
+    let launch_layer4_build_service =
+        launch_layer4_build_service_for_config(branch_maintenance_service, &config.database_path);
+    match launch_layer4_build_service {
+        Some(service) => executor.with_launch_layer4_build_service(service),
+        None => executor,
+    }
+}
+
+fn default_provider_native_image_launcher(
+    starting_point: Option<&StartingPointConfig>,
+) -> Arc<dyn ProviderNativeImageLauncher> {
+    let devcontainer_launcher: Arc<dyn ProviderNativeImageLauncher> =
+        Arc::new(crate::devcontainer_image_launcher::DevcontainerOciImageLauncher::new());
+    let local_vm_launcher = default_local_vm_image_launcher(starting_point);
+    let cloud_vm_launcher = default_cloud_vm_image_launcher();
+    Arc::new(
+        RoutedProviderNativeImageLauncher::devcontainer_oci_local_vm_qemu_and_cloud_vm_image(
+            devcontainer_launcher,
+            local_vm_launcher,
+            cloud_vm_launcher,
+        ),
+    )
+}
+
+fn default_local_vm_image_launcher(
+    starting_point: Option<&StartingPointConfig>,
+) -> Arc<dyn ProviderNativeImageLauncher> {
+    local_vm_image_launcher_for_config(starting_point, |qemu_base_dir| {
+        let orchestrator = match qemu_base_dir {
+            Some(base_dir) => ah_vm::backends::qemu_kvm::QemuKvmOrchestrator::with_base_dir(
+                base_dir.to_path_buf(),
+            ),
+            None => ah_vm::backends::qemu_kvm::QemuKvmOrchestrator::new(),
+        }?;
+        Ok(Arc::new(orchestrator) as Arc<dyn ah_vm::VmOrchestrator>)
+    })
+}
+
+fn local_vm_image_launcher_for_config<F>(
+    starting_point: Option<&StartingPointConfig>,
+    build_orchestrator: F,
+) -> Arc<dyn ProviderNativeImageLauncher>
+where
+    F: FnOnce(Option<&Path>) -> std::result::Result<Arc<dyn ah_vm::VmOrchestrator>, ah_vm::VmError>,
+{
+    let Some(starting_point) = starting_point else {
+        return unavailable_local_vm_image_launcher(
+            "no configured QEMU/KVM local-VM image launcher; live VM REST handoff support is not wired",
+        );
+    };
+
+    if !starting_point.local_vm_image_launcher_enabled() {
+        return unavailable_local_vm_image_launcher(
+            "QEMU/KVM local-VM image launcher is disabled; set starting-point.local-vm-image-launcher.enabled=true to enable live VM REST handoff support",
+        );
+    }
+
+    match build_orchestrator(starting_point.local_vm_image_launcher_qemu_base_dir()) {
+        Ok(orchestrator) => Arc::new(crate::local_vm_image_launcher::LocalVmImageLauncher::new(
+            orchestrator,
+        )),
+        Err(error) => unavailable_local_vm_image_launcher(format!(
+            "configured QEMU/KVM local-VM image launcher is unavailable: {error}"
+        )),
+    }
+}
+
+fn unavailable_local_vm_image_launcher(
+    reason: impl Into<String>,
+) -> Arc<dyn ProviderNativeImageLauncher> {
+    Arc::new(crate::local_vm_image_launcher::LocalVmImageLauncher::unavailable(reason))
+}
+
+fn default_cloud_vm_image_launcher() -> Arc<dyn ProviderNativeImageLauncher> {
+    unavailable_cloud_vm_image_launcher(
+        "no configured cloud VM image launcher; live cloud provider-native launch support is not wired",
+    )
+}
+
+fn unavailable_cloud_vm_image_launcher(
+    reason: impl Into<String>,
+) -> Arc<dyn ProviderNativeImageLauncher> {
+    Arc::new(crate::cloud_vm_image_launcher::CloudVmImageLauncher::unavailable(reason))
+}
+
+fn launch_layer4_build_service_for_config(
+    service: Arc<BranchMaintenanceService>,
+    database_path: &str,
+) -> Option<Arc<BranchMaintenanceService>> {
+    shareable_launch_layer4_database_path(database_path).then_some(service)
+}
+
+fn shareable_launch_layer4_database_path(database_path: &str) -> bool {
+    crate::branch_maintenance_command_builder::child_database_url(database_path).is_ok()
+}
+
 /// Build the shared `ChannelRouter` for the server at startup.
 ///
 /// Reads every `status='active'` row from the channels table via
@@ -925,6 +1071,192 @@ async fn supervisor_row_to_registration(
     })
 }
 
+fn spawn_recordings_index_backfill(db: Arc<Database>, recordings_dir: PathBuf) {
+    tokio::spawn(async move {
+        if let Err(err) = backfill_recordings_index_from_events_ahr(&db, &recordings_dir).await {
+            tracing::warn!(
+                path = %recordings_dir.display(),
+                error = %err,
+                "background recordings_index backfill failed"
+            );
+        }
+    });
+}
+
+const RECORDINGS_INDEX_BACKFILL_YIELD_EVERY: usize = 32;
+const RECORDINGS_INDEX_BACKFILL_WARNING_LIMIT: usize = 5;
+
+async fn backfill_recordings_index_from_events_ahr(
+    db: &Database,
+    recordings_dir: &Path,
+) -> Result<usize> {
+    maybe_delay_recordings_index_backfill_for_tests(recordings_dir).await;
+
+    let entries = match std::fs::read_dir(recordings_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => {
+            tracing::warn!(
+                path = %recordings_dir.display(),
+                error = %err,
+                "failed to scan recordings directory for recordings_index backfill"
+            );
+            return Ok(0);
+        }
+    };
+
+    let store = RecordingsIndexStore::new(db.pool());
+    let mut backfilled = 0usize;
+    let mut scanned = 0usize;
+    let mut non_regular_candidates = 0usize;
+    let mut read_failures = 0usize;
+    for entry in entries.flatten() {
+        scanned += 1;
+        if scanned.is_multiple_of(RECORDINGS_INDEX_BACKFILL_YIELD_EVERY) {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(session_id) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !ahr_events::is_safe_session_id_component(session_id) {
+            tracing::warn!(
+                session_id = %session_id,
+                "skipping unsafe session id while backfilling recordings_index"
+            );
+            continue;
+        }
+
+        let events_path = ahr_events::events_ahr_path(recordings_dir, session_id);
+        let Ok(metadata) = std::fs::symlink_metadata(&events_path) else {
+            continue;
+        };
+        if !metadata.is_file() {
+            non_regular_candidates += 1;
+            if non_regular_candidates <= RECORDINGS_INDEX_BACKFILL_WARNING_LIMIT {
+                tracing::warn!(
+                    path = %events_path.display(),
+                    "skipping recordings_index backfill candidate that is not a regular file"
+                );
+            }
+            continue;
+        }
+
+        let mut latest_status = None;
+        let event_count = match ahr_events::visit_session_info_events(&events_path, |event| {
+            if let SessionEvent::Status(status) = event {
+                latest_status = Some(status.status);
+            }
+        }) {
+            Ok(0) => continue,
+            Ok(count) => count as i64,
+            Err(err) => {
+                read_failures += 1;
+                if read_failures <= RECORDINGS_INDEX_BACKFILL_WARNING_LIMIT {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        path = %events_path.display(),
+                        error = %err,
+                        "failed to read session-info events.ahr while backfilling recordings_index"
+                    );
+                } else {
+                    tracing::trace!(
+                        session_id = %session_id,
+                        path = %events_path.display(),
+                        error = %err,
+                        "failed to read session-info events.ahr while backfilling recordings_index"
+                    );
+                }
+                continue;
+            }
+        };
+
+        let row =
+            store
+                .ensure_row(session_id, &events_path.to_string_lossy())
+                .await
+                .map_err(|err| {
+                    anyhow::anyhow!("recordings_index ensure_row for {session_id}: {err}")
+                })?;
+        let acknowledged_seq = row.acknowledged_seq.max(event_count);
+        if acknowledged_seq > row.acknowledged_seq {
+            store.bump_acknowledged_seq(session_id, acknowledged_seq).await.map_err(|err| {
+                anyhow::anyhow!("recordings_index bump_acknowledged_seq for {session_id}: {err}")
+            })?;
+        }
+        if latest_status.as_ref().is_some_and(recording_status_is_terminal) {
+            store
+                .mark_finalized(
+                    session_id,
+                    acknowledged_seq,
+                    &chrono::Utc::now().to_rfc3339(),
+                )
+                .await
+                .map_err(|err| {
+                    anyhow::anyhow!("recordings_index mark_finalized for {session_id}: {err}")
+                })?;
+        }
+        backfilled += 1;
+    }
+
+    if non_regular_candidates > RECORDINGS_INDEX_BACKFILL_WARNING_LIMIT {
+        tracing::warn!(
+            count = non_regular_candidates,
+            suppressed = non_regular_candidates - RECORDINGS_INDEX_BACKFILL_WARNING_LIMIT,
+            path = %recordings_dir.display(),
+            "suppressed recordings_index backfill warnings for non-regular events.ahr candidates"
+        );
+    }
+    if read_failures > RECORDINGS_INDEX_BACKFILL_WARNING_LIMIT {
+        tracing::warn!(
+            count = read_failures,
+            suppressed = read_failures - RECORDINGS_INDEX_BACKFILL_WARNING_LIMIT,
+            path = %recordings_dir.display(),
+            "suppressed recordings_index backfill warnings for unreadable events.ahr files"
+        );
+    }
+    if backfilled > 0 {
+        tracing::info!(
+            count = backfilled,
+            path = %recordings_dir.display(),
+            "backfilled recordings_index rows from local events.ahr files"
+        );
+    }
+    Ok(backfilled)
+}
+
+#[cfg(test)]
+async fn maybe_delay_recordings_index_backfill_for_tests(recordings_dir: &Path) {
+    let delay_path = recordings_dir.join(".ah-test-backfill-delay-ms");
+    let Ok(delay_ms) = std::fs::read_to_string(delay_path) else {
+        return;
+    };
+    let Ok(delay_ms) = delay_ms.trim().parse::<u64>() else {
+        return;
+    };
+    if delay_ms > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+    }
+}
+
+#[cfg(not(test))]
+async fn maybe_delay_recordings_index_backfill_for_tests(_recordings_dir: &Path) {}
+
+fn recording_status_is_terminal(status: &SessionStatus) -> bool {
+    matches!(
+        status,
+        SessionStatus::Completed
+            | SessionStatus::Failed
+            | SessionStatus::Cancelled
+            | SessionStatus::Stopped
+    )
+}
+
 /// Test/internal helper: build the deep-link onboarding primitives.
 ///
 /// Returns a tuple of:
@@ -1058,6 +1390,97 @@ fn load_or_generate_token_cipher(config: &ServerConfig) -> Result<TokenCipher> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::branch_maintenance_command_builder::{
+        Layer4CommandInvocation, Layer4CommandOutput, Layer4StartingPointCommandRunner,
+        install_test_command_runner,
+    };
+    use crate::starting_point_image_launcher::ProviderNativeImageLaunchRequest;
+    use ah_config_types::starting_point::LocalVmImageLauncherConfig;
+    use ah_core::WorkingCopyMode;
+    use ah_domain_types::starting_point::{ProviderNativeArtifactRef, StartingPointArtifactKind};
+    use ah_recorder::{
+        format::{EVENT_TAG_SESSION_INFO, EVENT_TAG_TOOL_EXECUTION, RecAgentEvent, Record},
+        writer::{AhrWriter, WriterConfig},
+    };
+    use ah_rest_api_contract::RuntimeType;
+    use ah_vm::mock::MockVmOrchestrator;
+    use std::collections::BTreeMap;
+    use std::io::Write as _;
+    use std::path::Path;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    struct TestLog {
+        path: PathBuf,
+        file: std::fs::File,
+    }
+
+    impl TestLog {
+        fn create(test_name: &str) -> Self {
+            let log_dir = PathBuf::from("target")
+                .join("test-logs")
+                .join("ah-rest-server")
+                .join("dependencies");
+            std::fs::create_dir_all(&log_dir).expect("create test log directory");
+            let path = log_dir.join(format!("{test_name}-{}.log", uuid::Uuid::new_v4()));
+            let file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)
+                .expect("create test log file");
+            Self { path, file }
+        }
+
+        fn record(&mut self, line: impl AsRef<str>) {
+            writeln!(self.file, "{}", line.as_ref()).expect("write test log line");
+        }
+
+        fn context(&self) -> String {
+            format!(
+                "log={} ({} bytes)",
+                self.path.display(),
+                log_size(&self.path)
+            )
+        }
+    }
+
+    fn log_size(path: &Path) -> u64 {
+        std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0)
+    }
+
+    #[derive(Debug, Default)]
+    struct RecordingLayer4CommandRunner {
+        calls: Mutex<Vec<Layer4CommandInvocation>>,
+    }
+
+    #[async_trait]
+    impl Layer4StartingPointCommandRunner for RecordingLayer4CommandRunner {
+        async fn run(
+            &self,
+            invocation: Layer4CommandInvocation,
+        ) -> std::result::Result<Layer4CommandOutput, String> {
+            self.calls.lock().expect("recording runner calls mutex").push(invocation);
+            Ok(Layer4CommandOutput {
+                success: true,
+                status: "exit status: 0".to_string(),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })
+        }
+    }
+
+    fn test_default_task_executor(db: Arc<Database>, config: &ServerConfig) -> TaskExecutor {
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let branch_maintenance_service =
+            crate::state::default_branch_maintenance_service_with_database_path(
+                Arc::clone(&db),
+                &config.database_path,
+            );
+
+        build_default_task_executor(db, session_store, config, branch_maintenance_service)
+    }
 
     #[tokio::test]
     async fn read_only_dependencies_do_not_start_executor_or_task_controller() -> anyhow::Result<()>
@@ -1078,6 +1501,577 @@ mod tests {
             abort_handles.is_empty(),
             "read-only dependencies should not start executor background tasks"
         );
+
+        Ok(())
+    }
+    #[tokio::test]
+    async fn read_only_file_backed_dependencies_do_not_start_executor_or_layer4_commands()
+    -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let db_path = temp_dir.path().join("rest.sqlite");
+        let runner = Arc::new(RecordingLayer4CommandRunner::default());
+        let _runner_guard = install_test_command_runner(runner.clone());
+        let config = ServerConfig {
+            database_path: db_path.display().to_string(),
+            ..Default::default()
+        };
+
+        let deps = DefaultServerDependencies::new_read_only(config).await?;
+        let (state, abort_handles) = deps.into_state_with_abort_handles();
+
+        assert!(
+            state.task_controller.is_none(),
+            "read-only dependencies should not expose live task controls"
+        );
+        assert!(
+            abort_handles.is_empty(),
+            "read-only dependencies should not start executor background tasks"
+        );
+        assert!(
+            runner.calls.lock().expect("recording runner calls mutex").is_empty(),
+            "read-only dependency construction should not invoke launch-time Layer-4 commands"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn default_task_executor_omits_launch_layer4_service_for_in_memory_database()
+    -> anyhow::Result<()> {
+        let config = ServerConfig {
+            database_path: ":memory:".to_string(),
+            ..Default::default()
+        };
+        let db = Arc::new(Database::open_in_memory().await?);
+
+        let executor = test_default_task_executor(db, &config);
+
+        assert!(
+            !executor.has_launch_layer4_build_service(),
+            "in-memory databases cannot be shared with the launch-time child process"
+        );
+        assert!(
+            executor.has_source_only_delta_applier(),
+            "production default launch must keep the REST source-only delta applier wired"
+        );
+        assert!(
+            executor.has_provider_native_image_launcher(),
+            "production default launch must keep the devcontainer/OCI image launcher wired"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn default_task_executor_omits_launch_layer4_service_for_sqlite_memory_url()
+    -> anyhow::Result<()> {
+        let config = ServerConfig {
+            database_path: "sqlite::memory:".to_string(),
+            ..Default::default()
+        };
+        let db = Arc::new(Database::open("sqlite::memory:", &Default::default()).await?);
+
+        let executor = test_default_task_executor(db, &config);
+
+        assert!(
+            !executor.has_launch_layer4_build_service(),
+            "sqlite::memory: databases cannot be shared with the launch-time child process"
+        );
+        assert!(
+            executor.has_source_only_delta_applier(),
+            "production default launch must keep the REST source-only delta applier wired"
+        );
+        assert!(
+            executor.has_provider_native_image_launcher(),
+            "production default launch must keep the devcontainer/OCI image launcher wired"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn default_task_executor_wires_launch_layer4_service_for_file_backed_database()
+    -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let db_path = temp_dir.path().join("rest.sqlite");
+        let database_path = db_path.display().to_string();
+        let config = ServerConfig {
+            database_path: database_path.clone(),
+            ..Default::default()
+        };
+        let db = Arc::new(
+            Database::open(&format!("sqlite:{database_path}"), &Default::default()).await?,
+        );
+
+        let executor = test_default_task_executor(db, &config);
+
+        assert!(
+            executor.has_launch_layer4_build_service(),
+            "file-backed SQLite databases can be shared with the launch-time child process"
+        );
+        assert!(
+            executor.has_source_only_delta_applier(),
+            "production default launch must keep the REST source-only delta applier wired"
+        );
+        assert!(
+            executor.has_provider_native_image_launcher(),
+            "production default launch must keep the devcontainer/OCI image launcher wired"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn default_task_executor_wires_rest_source_only_delta_applier() -> anyhow::Result<()> {
+        let config = ServerConfig {
+            database_path: ":memory:".to_string(),
+            ..Default::default()
+        };
+        let db = Arc::new(Database::open_in_memory().await?);
+
+        let executor = test_default_task_executor(db, &config);
+
+        assert!(
+            executor.has_source_only_delta_applier(),
+            "production default launch must wire the REST source-only delta applier"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_vm_image_launcher_config_disabled_does_not_probe_qemu() -> anyhow::Result<()> {
+        let mut log =
+            TestLog::create("local_vm_image_launcher_config_disabled_does_not_probe_qemu");
+        let factory_called = Arc::new(AtomicBool::new(false));
+        let factory_called_clone = Arc::clone(&factory_called);
+
+        let launcher = local_vm_image_launcher_for_config(None, move |_| {
+            factory_called_clone.store(true, Ordering::SeqCst);
+            Ok(Arc::new(MockVmOrchestrator::new()) as Arc<dyn ah_vm::VmOrchestrator>)
+        });
+
+        assert!(
+            !factory_called.load(Ordering::SeqCst),
+            "missing config must not probe or initialize QEMU; {}",
+            log.context()
+        );
+
+        let error = launcher
+            .launch_image_starting_point(local_vm_launch_request_with_metadata(
+                "session-disabled-no-config",
+                "local-vm.qcow2",
+            ))
+            .await
+            .expect_err("unconfigured local VM launcher should fail closed");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("no configured QEMU/KVM local-VM image launcher"),
+            "unexpected error: {message}; {}",
+            log.context()
+        );
+        log.record(format!("no_config_error={message}"));
+
+        let disabled = StartingPointConfig {
+            local_vm_image_launcher: Some(LocalVmImageLauncherConfig {
+                enabled: Some(false),
+                qemu_base_dir: Some(PathBuf::from("/tmp/should-not-be-used")),
+            }),
+            ..Default::default()
+        };
+        let factory_called = Arc::new(AtomicBool::new(false));
+        let factory_called_clone = Arc::clone(&factory_called);
+        let launcher = local_vm_image_launcher_for_config(Some(&disabled), move |_| {
+            factory_called_clone.store(true, Ordering::SeqCst);
+            Ok(Arc::new(MockVmOrchestrator::new()) as Arc<dyn ah_vm::VmOrchestrator>)
+        });
+
+        assert!(
+            !factory_called.load(Ordering::SeqCst),
+            "disabled config must not probe or initialize QEMU; {}",
+            log.context()
+        );
+        let error = launcher
+            .launch_image_starting_point(local_vm_launch_request_with_metadata(
+                "session-disabled-explicit",
+                "local-vm.qcow2",
+            ))
+            .await
+            .expect_err("disabled local VM launcher should fail closed");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("local-VM image launcher is disabled"),
+            "unexpected error: {message}; {}",
+            log.context()
+        );
+        log.record(format!("disabled_error={message}"));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_vm_image_launcher_config_enabled_launches_and_cleans_mock_qemu()
+    -> anyhow::Result<()> {
+        let mut log =
+            TestLog::create("local_vm_image_launcher_config_enabled_launches_and_cleans_mock_qemu");
+        let qemu_base_dir = tempfile::tempdir()?;
+        let qemu_base_dir_path = qemu_base_dir.path().join("qemu-state");
+        let image_reference = "configured-local-vm.qcow2";
+        let config = StartingPointConfig {
+            local_vm_image_launcher: Some(LocalVmImageLauncherConfig {
+                enabled: Some(true),
+                qemu_base_dir: Some(qemu_base_dir_path.clone()),
+            }),
+            ..Default::default()
+        };
+        let observed_base_dir = Arc::new(Mutex::new(None::<PathBuf>));
+        let observed_base_dir_clone = Arc::clone(&observed_base_dir);
+        let orchestrator = Arc::new(MockVmOrchestrator::new().with_image(image_reference));
+        let orchestrator_clone = Arc::clone(&orchestrator);
+
+        let launcher = local_vm_image_launcher_for_config(Some(&config), move |base_dir| {
+            *observed_base_dir_clone.lock().expect("base dir mutex") =
+                base_dir.map(Path::to_path_buf);
+            Ok(orchestrator_clone as Arc<dyn ah_vm::VmOrchestrator>)
+        });
+
+        assert_eq!(
+            *observed_base_dir.lock().expect("base dir mutex"),
+            Some(qemu_base_dir_path.clone()),
+            "enabled config should pass the configured QEMU base dir to the orchestrator factory"
+        );
+
+        let outcome = launcher
+            .launch_image_starting_point(local_vm_launch_request_with_metadata(
+                "session-configured-qemu",
+                image_reference,
+            ))
+            .await?;
+        match outcome.handoff {
+            crate::starting_point_image_launcher::ProviderNativeImageLaunchHandoff::RemoteRestAccessPoint {
+                target_rest_url,
+                target_workspace_identity,
+            } => {
+                assert_eq!(target_rest_url, "http://127.0.0.1:49160");
+                assert_eq!(target_workspace_identity, "/workspace");
+            }
+            other => panic!("expected remote REST handoff, got {other:?}"),
+        }
+
+        assert_eq!(orchestrator.calls_for("create_vm").len(), 1);
+        assert_eq!(orchestrator.calls_for("start_vm").len(), 1);
+        assert_eq!(orchestrator.vm_count(), 1);
+
+        assert!(
+            launcher.cleanup_image_launch("session-configured-qemu").await?,
+            "cleanup should release the retained configured local VM launch"
+        );
+        assert_eq!(orchestrator.vm_count(), 0);
+        assert_eq!(orchestrator.calls_for("delete_vm").len(), 1);
+        log.record(format!(
+            "qemu_base_dir={}\ncreate_calls={:?}\ndelete_calls={:?}",
+            qemu_base_dir_path.display(),
+            orchestrator.calls_for("create_vm"),
+            orchestrator.calls_for("delete_vm")
+        ));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn default_task_executor_wires_provider_native_image_launcher() -> anyhow::Result<()> {
+        let mut log = TestLog::create("default_task_executor_wires_provider_native_image_launcher");
+        let config = ServerConfig {
+            database_path: ":memory:".to_string(),
+            ..Default::default()
+        };
+        let db = Arc::new(Database::open_in_memory().await?);
+
+        let executor = test_default_task_executor(db, &config);
+
+        assert!(
+            executor.has_provider_native_image_launcher(),
+            "production default launch must wire routed provider-native image launchers"
+        );
+        let launcher = executor
+            .provider_native_image_launcher_for_testing()
+            .expect("default executor should expose provider-native image launcher to tests");
+
+        let error = launcher
+            .launch_image_starting_point(ProviderNativeImageLaunchRequest {
+                session_id: Some("session-local-vm".to_string()),
+                tenant: TenantContext::default(),
+                project_id: Some("project-1".to_string()),
+                runtime_type: RuntimeType::Local,
+                source_workspace_path: PathBuf::from("/workspace/source"),
+                working_copy_mode: WorkingCopyMode::Isolated,
+                selected_starting_point_id: "sp-local-vm".to_string(),
+                selected_artifact_id: "artifact-local-vm".to_string(),
+                artifact_kind: StartingPointArtifactKind::LocalVmImage,
+                provider_ref: ProviderNativeArtifactRef {
+                    provider: "qemu".to_string(),
+                    reference: "local-vm.qcow2".to_string(),
+                    metadata: BTreeMap::new(),
+                },
+            })
+            .await
+            .expect_err("default routed launcher must fail closed for unsupported local VM images");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("no usable VM orchestrator"),
+            "unexpected error: {message}; {}",
+            log.context()
+        );
+        assert!(
+            message.contains("no configured QEMU/KVM local-VM image launcher"),
+            "unexpected error: {message}; {}",
+            log.context()
+        );
+        assert!(
+            !message.contains("targetRestUrl"),
+            "missing metadata should now reach the unconfigured launcher guard instead \
+             of stale metadata validation: {message}; {}",
+            log.context()
+        );
+        assert!(
+            !message.contains("no provider-native image launcher route registered"),
+            "default local VM route should be installed, got old no-route error: {message}; {}",
+            log.context()
+        );
+        log.record(format!("local_vm_error={message}"));
+
+        let error = launcher
+            .launch_image_starting_point(ProviderNativeImageLaunchRequest {
+                session_id: Some("session-local-vm-with-metadata".to_string()),
+                tenant: TenantContext::default(),
+                project_id: Some("project-1".to_string()),
+                runtime_type: RuntimeType::Local,
+                source_workspace_path: PathBuf::from("/workspace/source"),
+                working_copy_mode: WorkingCopyMode::Isolated,
+                selected_starting_point_id: "sp-local-vm".to_string(),
+                selected_artifact_id: "artifact-local-vm".to_string(),
+                artifact_kind: StartingPointArtifactKind::LocalVmImage,
+                provider_ref: ProviderNativeArtifactRef {
+                    provider: "qemu".to_string(),
+                    reference: "local-vm.qcow2".to_string(),
+                    metadata: BTreeMap::from([
+                        (
+                            crate::local_vm_image_launcher::TARGET_REST_URL_METADATA_KEY
+                                .to_string(),
+                            "http://127.0.0.1:49160".to_string(),
+                        ),
+                        (
+                            crate::local_vm_image_launcher::TARGET_WORKSPACE_IDENTITY_METADATA_KEY
+                                .to_string(),
+                            "/workspace".to_string(),
+                        ),
+                    ]),
+                },
+            })
+            .await
+            .expect_err(
+                "default local VM route must remain installed but fail unavailable after metadata",
+            );
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("no usable VM orchestrator"),
+            "unexpected error: {message}; {}",
+            log.context()
+        );
+        assert!(
+            message.contains("no configured QEMU/KVM local-VM image launcher"),
+            "unexpected error: {message}; {}",
+            log.context()
+        );
+        assert!(
+            !message.contains("targetRestUrl"),
+            "valid metadata should reach orchestrator-unavailable instead: {message}; {}",
+            log.context()
+        );
+        log.record(format!("local_vm_valid_metadata_error={message}"));
+
+        let error = launcher
+            .launch_image_starting_point(ProviderNativeImageLaunchRequest {
+                session_id: Some("session-cloud-vm".to_string()),
+                tenant: TenantContext::default(),
+                project_id: Some("project-1".to_string()),
+                runtime_type: RuntimeType::Local,
+                source_workspace_path: PathBuf::from("/workspace/source"),
+                working_copy_mode: WorkingCopyMode::Isolated,
+                selected_starting_point_id: "sp-cloud-vm".to_string(),
+                selected_artifact_id: "artifact-cloud-vm".to_string(),
+                artifact_kind: StartingPointArtifactKind::CloudVmImage,
+                provider_ref: ProviderNativeArtifactRef {
+                    provider: "aws-ec2".to_string(),
+                    reference: "ami-1234567890abcdef0".to_string(),
+                    metadata: BTreeMap::new(),
+                },
+            })
+            .await
+            .expect_err("default cloud VM route must fail closed as unavailable");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("cloud VM provider-native image launcher is unavailable"),
+            "unexpected error: {message}; {}",
+            log.context()
+        );
+        assert!(
+            message.contains("no configured cloud VM image launcher"),
+            "unexpected error: {message}; {}",
+            log.context()
+        );
+        assert!(
+            !message.contains("no provider-native image launcher route registered"),
+            "default cloud VM route should be installed, got old no-route error: {message}; {}",
+            log.context()
+        );
+        log.record(format!("cloud_vm_error={message}"));
+
+        Ok(())
+    }
+
+    fn local_vm_launch_request_with_metadata(
+        session_id: &str,
+        image_reference: &str,
+    ) -> ProviderNativeImageLaunchRequest {
+        ProviderNativeImageLaunchRequest {
+            session_id: Some(session_id.to_string()),
+            tenant: TenantContext::default(),
+            project_id: Some("project-1".to_string()),
+            runtime_type: RuntimeType::Local,
+            source_workspace_path: PathBuf::from("/workspace/source"),
+            working_copy_mode: WorkingCopyMode::Isolated,
+            selected_starting_point_id: "sp-local-vm".to_string(),
+            selected_artifact_id: "artifact-local-vm".to_string(),
+            artifact_kind: StartingPointArtifactKind::LocalVmImage,
+            provider_ref: ProviderNativeArtifactRef {
+                provider: "qemu".to_string(),
+                reference: image_reference.to_string(),
+                metadata: BTreeMap::from([
+                    (
+                        crate::local_vm_image_launcher::TARGET_REST_URL_METADATA_KEY.to_string(),
+                        "http://127.0.0.1:49160".to_string(),
+                    ),
+                    (
+                        crate::local_vm_image_launcher::TARGET_WORKSPACE_IDENTITY_METADATA_KEY
+                            .to_string(),
+                        "/workspace".to_string(),
+                    ),
+                ]),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn dependency_build_backfills_recordings_index_from_events_ahr() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let recordings_dir = tmp.path().join("recordings");
+        let session_id = "backfill-session";
+        let events_path = ahr_events::events_ahr_path(&recordings_dir, session_id);
+        let mut writer = AhrWriter::create(&events_path, WriterConfig::default())?;
+        let mut noisy_payload = vec![b' '; 64 * 1024];
+        noisy_payload.push(b'x');
+        writer.append_record(Record::AgentEvent(RecAgentEvent::new(
+            1_700_000_000_000_000_000,
+            1,
+            EVENT_TAG_TOOL_EXECUTION,
+            noisy_payload,
+        )))?;
+        writer.append_record(Record::AgentEvent(RecAgentEvent::new(
+            1_700_000_001_000_000_000,
+            2,
+            EVENT_TAG_SESSION_INFO,
+            serde_json::to_vec(&SessionEvent::status(SessionStatus::Running, 1))?,
+        )))?;
+        writer.append_record(Record::AgentEvent(RecAgentEvent::new(
+            1_700_000_002_000_000_000,
+            3,
+            EVENT_TAG_SESSION_INFO,
+            serde_json::to_vec(&SessionEvent::status(SessionStatus::Completed, 2))?,
+        )))?;
+        writer.finalize()?;
+
+        let config = ServerConfig {
+            database_path: tmp.path().join("daemon.sqlite").to_string_lossy().to_string(),
+            recordings_dir: Some(recordings_dir.clone()),
+            ..Default::default()
+        };
+
+        let deps = DefaultServerDependencies::new_read_only(config).await?;
+        let (state, _) = deps.into_state_with_abort_handles();
+        let store = RecordingsIndexStore::new(state.db.pool());
+        let row = store
+            .get(session_id)
+            .await?
+            .expect("recordings_index row should be backfilled from local events.ahr");
+
+        assert_eq!(
+            row.events_ahr_path.as_str(),
+            ahr_events::events_ahr_path(&recordings_dir, session_id)
+                .to_string_lossy()
+                .as_ref()
+        );
+        assert_eq!(row.acknowledged_seq, 3);
+        assert!(row.finalized);
+        assert_eq!(row.final_event_seq, Some(3));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn production_dependency_build_spawns_recordings_index_backfill() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let recordings_dir = tmp.path().join("recordings");
+        let session_id = "background-backfill-session";
+        let events_path = ahr_events::events_ahr_path(&recordings_dir, session_id);
+        let mut writer = AhrWriter::create(&events_path, WriterConfig::default())?;
+        writer.append_record(Record::AgentEvent(RecAgentEvent::new(
+            1_700_000_000_000_000_000,
+            1,
+            EVENT_TAG_SESSION_INFO,
+            serde_json::to_vec(&SessionEvent::status(SessionStatus::Completed, 1))?,
+        )))?;
+        writer.finalize()?;
+        // Keep the injected backfill delay comfortably above the construction
+        // timeout. This preserves the "does not wait for backfill" signal while
+        // allowing full-workspace SQLite/migration contention during setup.
+        std::fs::write(recordings_dir.join(".ah-test-backfill-delay-ms"), "15000")?;
+
+        let config = ServerConfig {
+            database_path: tmp.path().join("daemon.sqlite").to_string_lossy().to_string(),
+            recordings_dir: Some(recordings_dir.clone()),
+            ..Default::default()
+        };
+
+        let deps = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            DefaultServerDependencies::new(config),
+        )
+        .await
+        .expect("production dependency construction must not wait for recordings_index backfill")?;
+        let (state, abort_handles) = deps.into_state_with_abort_handles();
+        let store = RecordingsIndexStore::new(state.db.pool());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+        let row = loop {
+            if let Some(row) = store.get(session_id).await? {
+                if row.finalized {
+                    break row;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "background recordings_index backfill did not finalize row before deadline"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        };
+
+        for handle in abort_handles {
+            handle.abort();
+        }
+        assert_eq!(row.acknowledged_seq, 1);
+        assert!(row.finalized);
+        assert_eq!(row.final_event_seq, Some(1));
 
         Ok(())
     }

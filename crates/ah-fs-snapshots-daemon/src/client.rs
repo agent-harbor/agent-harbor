@@ -446,6 +446,25 @@ impl DaemonClient {
         }
     }
 
+    /// Validate that the daemon policy allows privileged ZFS operations on a dataset.
+    ///
+    /// This request is intentionally non-mutating. Providers use it during
+    /// capability detection so Auto mode does not select ZFS when the daemon is
+    /// reachable but configured to reject the repository's dataset.
+    pub fn validate_zfs_dataset(&self, dataset: &str) -> Result<(), DaemonError> {
+        let response = self.send_request(Request::validate_zfs_dataset(dataset.to_string()))?;
+
+        match response {
+            Response::Success(_) => Ok(()),
+            Response::Error(msg) => Err(DaemonError::DaemonError(
+                String::from_utf8_lossy(&msg).to_string(),
+            )),
+            _ => Err(DaemonError::ProtocolError(
+                "Unexpected response to validate_zfs_dataset".to_string(),
+            )),
+        }
+    }
+
     pub fn mount_agentfs_fuse(
         &self,
         request: AgentfsFuseMountRequest,
@@ -641,6 +660,27 @@ impl DaemonClient {
             )),
         }
     }
+
+    /// Request the privileged daemon perform the reboot-free `fskitd` reset
+    /// (Task-Resource-Management M0). macOS-only.
+    ///
+    /// Returns the daemon's human-readable status message on success — this
+    /// includes the *no-op* case (nothing warranted a reset). Returns
+    /// `Err(DaemonError::DaemonError)` when the reset is refused (e.g. a live
+    /// `AgentHarborFS` mount is present) or fails. When `force` is set the reset
+    /// runs even without detected phantoms/exhaustion, but the live-mount safety
+    /// gate still applies.
+    pub fn reset_fskitd(&self, force: bool) -> Result<String, DaemonError> {
+        match self.send_request(Request::reset_fskit(force))? {
+            Response::Success(msg) => Ok(String::from_utf8_lossy(&msg).to_string()),
+            Response::Error(msg) => Err(DaemonError::DaemonError(
+                String::from_utf8_lossy(&msg).to_string(),
+            )),
+            _ => Err(DaemonError::ProtocolError(
+                "Unexpected response to ResetFskit".to_string(),
+            )),
+        }
+    }
 }
 
 impl Default for DaemonClient {
@@ -722,5 +762,8 @@ mod tests {
 
         let delete_req = Request::delete_zfs("target".to_string());
         assert!(matches!(delete_req, Request::DeleteZfs(_)));
+
+        let validate_req = Request::validate_zfs_dataset("pool/work".to_string());
+        assert!(matches!(validate_req, Request::ValidateZfsDataset(_)));
     }
 }

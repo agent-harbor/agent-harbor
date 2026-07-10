@@ -103,12 +103,6 @@ fn tool_result_for(agent: QuestionAgent, event: &AgentQuestionData) -> JsonValue
             }
             json!({ "answers": answers })
         }
-        // Cline answers a single question by selected text.
-        QuestionAgent::Cline => {
-            let first = event.questions.first();
-            let value = first.map(answer_value_for_question).unwrap_or(JsonValue::Null);
-            json!({ "answer": value })
-        }
         _ => JsonValue::Null,
     }
 }

@@ -141,9 +141,11 @@ fn test_single_canonical_fixture_root() {
 fn e2e_capture_command_updates_canonical_fixtures() {
     let _guard = ENV_LOCK.lock().unwrap();
 
-    // Build the capture binary (the exact entrypoint `just
-    // capture-agent-request-fixtures` runs).
-    let bin = build_capture_binary();
+    // Use Cargo's integration-test binary path for the exact entrypoint `just
+    // capture-agent-request-fixtures` runs. nextest builds this binary before
+    // the test body starts, so the test does not perform a nested workspace
+    // `cargo build` while the full suite is already running.
+    let bin = capture_binary();
 
     // A recorded-request corpus laid out as {agent}/{version}/request.json, plus
     // a throwaway fixture root — no committed files are touched.
@@ -253,8 +255,8 @@ fn collect_fixtures(base: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
     }
 }
 
-/// Return the capture binary built by Cargo for this integration test.
-fn build_capture_binary() -> std::path::PathBuf {
+/// Return the capture binary Cargo built for this integration test.
+fn capture_binary() -> std::path::PathBuf {
     let candidate = std::path::PathBuf::from(env!("CARGO_BIN_EXE_capture-agent-request-fixtures"));
     assert!(
         candidate.exists(),

@@ -37,6 +37,9 @@ use tracing::{debug, info, warn};
 /// Default port for the REST API server.
 pub const DEFAULT_REST_SERVER_PORT: u16 = 3001;
 
+/// Environment override for the REST API server port.
+const REST_PORT_ENV: &str = "AH_REST_PORT";
+
 /// Default timeout for server startup health checks.
 const SERVER_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -92,7 +95,11 @@ impl ServerLifecycle {
 
     /// Get the port to use for the server.
     pub fn port(&self) -> u16 {
-        self.port.unwrap_or(DEFAULT_REST_SERVER_PORT)
+        self.port
+            .or_else(|| {
+                std::env::var(REST_PORT_ENV).ok().and_then(|value| value.parse::<u16>().ok())
+            })
+            .unwrap_or(DEFAULT_REST_SERVER_PORT)
     }
 
     /// Get the startup timeout to use.
@@ -556,6 +563,13 @@ pub async fn ensure_server_running(lifecycle: Option<&ServerLifecycle>) -> Resul
 
     // Check if the port is available
     if !is_port_available(target_port) {
+        if check_server_health(target_port).await? {
+            info!(
+                port = target_port,
+                "Using healthy server on requested port without PID file"
+            );
+            return Ok(target_port);
+        }
         return Err(Error::generic(format!(
             "Port {} is already in use by another application",
             target_port
@@ -626,9 +640,7 @@ async fn launch_server(port: u16) -> Result<()> {
         // Create a new process group so the server survives CLI exit
         let mut command = Command::new(&ah_path);
         command
-            .arg("serve")
-            .arg("--bind")
-            .arg(format!("127.0.0.1:{}", port))
+            .args(server_start_args(port))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -661,9 +673,7 @@ async fn launch_server(port: u16) -> Result<()> {
         // On non-Unix platforms, spawn the server as a regular background process.
         // Note: This may not fully detach on Windows, but the server should still run.
         let child = Command::new(&ah_path)
-            .arg("serve")
-            .arg("--bind")
-            .arg(format!("127.0.0.1:{}", port))
+            .args(server_start_args(port))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -680,6 +690,18 @@ async fn launch_server(port: u16) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn server_start_args(port: u16) -> Vec<String> {
+    vec![
+        "server".to_string(),
+        "start".to_string(),
+        "--no-access-point-loop".to_string(),
+        "--rest-host".to_string(),
+        "127.0.0.1".to_string(),
+        "--rest-port".to_string(),
+        port.to_string(),
+    ]
 }
 
 /// Find the path to the `ah` executable.
@@ -811,11 +833,74 @@ pub async fn stop_server(timeout: Duration) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
     use std::fs;
+    use std::sync::Mutex;
     use tempfile::TempDir;
+    #[cfg(target_os = "linux")]
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     // Note: The actual functions use the global pid_file_dir(), so these tests
     // create temporary files directly rather than using the production paths.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    #[cfg(target_os = "linux")]
+    static ASYNC_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct RestPortEnvGuard {
+        old_value: Option<OsString>,
+    }
+
+    impl RestPortEnvGuard {
+        fn set(value: Option<&str>) -> Self {
+            let old_value = std::env::var_os(REST_PORT_ENV);
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(REST_PORT_ENV, value),
+                    None => std::env::remove_var(REST_PORT_ENV),
+                }
+            }
+            Self { old_value }
+        }
+    }
+
+    impl Drop for RestPortEnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.old_value {
+                    Some(value) => std::env::set_var(REST_PORT_ENV, value),
+                    None => std::env::remove_var(REST_PORT_ENV),
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    struct XdgRuntimeDirGuard {
+        old_value: Option<OsString>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl XdgRuntimeDirGuard {
+        fn set(value: &std::path::Path) -> Self {
+            let old_value = std::env::var_os("XDG_RUNTIME_DIR");
+            unsafe {
+                std::env::set_var("XDG_RUNTIME_DIR", value);
+            }
+            Self { old_value }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for XdgRuntimeDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.old_value {
+                    Some(value) => std::env::set_var("XDG_RUNTIME_DIR", value),
+                    None => std::env::remove_var("XDG_RUNTIME_DIR"),
+                }
+            }
+        }
+    }
 
     /// Tests PidFileContents serialization and deserialization.
     #[test]
@@ -877,14 +962,36 @@ mod tests {
     /// Tests ServerLifecycle default values.
     #[test]
     fn test_server_lifecycle_defaults() {
+        let _lock = ENV_LOCK.lock().expect("env lock");
+        let _env = RestPortEnvGuard::set(None);
         let lifecycle = ServerLifecycle::new();
         assert_eq!(lifecycle.port(), DEFAULT_REST_SERVER_PORT);
         assert_eq!(lifecycle.startup_timeout(), SERVER_STARTUP_TIMEOUT);
     }
 
+    /// Tests ServerLifecycle honors AH_REST_PORT when no explicit port is set.
+    #[test]
+    fn test_server_lifecycle_uses_rest_port_env() {
+        let _lock = ENV_LOCK.lock().expect("env lock");
+        let _env = RestPortEnvGuard::set(Some("3104"));
+        let lifecycle = ServerLifecycle::new();
+        assert_eq!(lifecycle.port(), 3104);
+    }
+
+    /// Tests invalid AH_REST_PORT values fall back to the default port.
+    #[test]
+    fn test_server_lifecycle_ignores_invalid_rest_port_env() {
+        let _lock = ENV_LOCK.lock().expect("env lock");
+        let _env = RestPortEnvGuard::set(Some("not-a-port"));
+        let lifecycle = ServerLifecycle::new();
+        assert_eq!(lifecycle.port(), DEFAULT_REST_SERVER_PORT);
+    }
+
     /// Tests ServerLifecycle with custom port.
     #[test]
     fn test_server_lifecycle_with_port() {
+        let _lock = ENV_LOCK.lock().expect("env lock");
+        let _env = RestPortEnvGuard::set(Some("3104"));
         let lifecycle = ServerLifecycle::with_port(8080);
         assert_eq!(lifecycle.port(), 8080);
     }
@@ -894,6 +1001,23 @@ mod tests {
     fn test_server_lifecycle_with_timeout() {
         let lifecycle = ServerLifecycle::new().with_startup_timeout(Duration::from_secs(60));
         assert_eq!(lifecycle.startup_timeout(), Duration::from_secs(60));
+    }
+
+    /// Tests the lifecycle launcher uses the current `ah server start` CLI.
+    #[test]
+    fn test_server_start_args_use_current_server_cli() {
+        assert_eq!(
+            server_start_args(3104),
+            vec![
+                "server",
+                "start",
+                "--no-access-point-loop",
+                "--rest-host",
+                "127.0.0.1",
+                "--rest-port",
+                "3104"
+            ]
+        );
     }
 
     /// Tests is_port_available with a port that should be available.
@@ -961,5 +1085,33 @@ mod tests {
         // We can't easily test this without modifying global state,
         // so we just verify the function doesn't panic
         let _ = detect_running_server().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_ensure_server_running_uses_healthy_requested_port_without_pid_file() {
+        let _lock = ASYNC_ENV_LOCK.lock().await;
+        let temp_dir = TempDir::new().unwrap();
+        let _xdg = XdgRuntimeDirGuard::set(temp_dir.path());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind one-shot health server");
+        let port = listener.local_addr().expect("health server addr").port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept health request");
+            let mut buffer = [0_u8; 1024];
+            let _ = stream.read(&mut buffer).await;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                .await
+                .expect("write health response");
+        });
+
+        let resolved = ensure_server_running(Some(&ServerLifecycle::with_port(port)))
+            .await
+            .expect("healthy requested port should be reused");
+
+        assert_eq!(resolved, port);
+        server.await.expect("health server task");
     }
 }

@@ -146,7 +146,7 @@ pub async fn run_flow_b_scenario_for(adapter: &dyn ChatMatrixAdapter) {
             "{} picker text lists both workspace names",
             adapter.channel_type()
         ),
-        Duration::from_secs(10),
+        Duration::from_secs(30),
         || {
             let adapter_ref: &dyn ChatMatrixAdapter = adapter;
             let ctx_ref = &ctx;

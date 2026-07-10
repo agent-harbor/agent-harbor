@@ -783,6 +783,7 @@ version = "0.4.0"
 dependencies = [
  "agent-client-protocol",
  "ah-acp-bridge",
+ "ah-cmdtrace-allowlist",
  "ah-command-trace-proto",
  "ah-command-trace-server",
  "ah-config-types",
@@ -793,7 +794,10 @@ dependencies = [
  "ah-logging",
  "ah-recorder",
  "ah-repo",
+ "ah-rest-api-contract",
  "ah-running-agent",
+ "ah-scenario-format",
+ "ah-static-inject",
  "anyhow",
  "async-trait",
  "chrono",
@@ -823,6 +827,7 @@ dependencies = [
  "tracing-subscriber",
  "ureq 2.12.1",
  "uuid",
+ "vt100",
  "which 6.0.3",
  "windows 0.52.0",
 ]
@@ -1084,6 +1089,7 @@ dependencies = [
  "ah-browser-detect",
  "ah-cloud-bootstrap",
  "ah-cloud-vm",
+ "ah-cmdtrace-allowlist",
  "ah-command-trace-proto",
  "ah-command-trace-server",
  "ah-config-types",
@@ -1131,6 +1137,7 @@ dependencies = [
  "ah-snapshot-service",
  "ah-ssh-bridge",
  "ah-starting-point",
+ "ah-static-inject",
  "ah-sudo-broker",
  "ah-tui",
  "ah-tui-multiplexer",
@@ -1207,6 +1214,7 @@ dependencies = [
  "shell-words",
  "signal-hook",
  "spiffe",
+ "sqlx",
  "sysinfo",
  "tempdir",
  "tempfile",
@@ -1315,6 +1323,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-cmdtrace-allowlist"
+version = "0.4.0"
+
+[[package]]
 name = "ah-command-trace-client"
 version = "0.4.0"
 dependencies = [
@@ -1344,6 +1356,7 @@ dependencies = [
  "ci-skip-tracker",
  "core-foundation 0.10.1",
  "detours-rs",
+ "ethereum_ssz",
  "futures",
  "libc",
  "llm-api-proxy",
@@ -1375,6 +1388,7 @@ name = "ah-command-trace-server"
 version = "0.4.0"
 dependencies = [
  "ah-background-proc",
+ "ah-cmdtrace-allowlist",
  "ah-command-trace-proto",
  "ah-hang-diag",
  "ah-ipc",
@@ -1422,6 +1436,10 @@ dependencies = [
  "tracing-subscriber",
  "windows-sys 0.60.2",
 ]
+
+[[package]]
+name = "ah-command-trace-shim-static"
+version = "0.4.0"
 
 [[package]]
 name = "ah-config-types"
@@ -1555,6 +1573,7 @@ dependencies = [
  "password-hash",
  "rand 0.8.6",
  "regex",
+ "reqwest 0.12.28",
  "schemars 0.8.22",
  "serde",
  "serde_json",
@@ -1563,6 +1582,7 @@ dependencies = [
  "tokio",
  "toml 0.8.2",
  "tracing",
+ "wiremock",
  "zeroize",
 ]
 
@@ -1586,6 +1606,7 @@ dependencies = [
  "ah-core",
  "ah-domain-types",
  "ah-ipc",
+ "ah-local-db",
  "ah-recorder",
  "ah-rest-api-contract",
  "ah-rest-client",
@@ -1680,6 +1701,7 @@ dependencies = [
  "semver 1.0.28",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "shell-words",
  "strum 0.26.3",
  "tokio",
@@ -1828,7 +1850,9 @@ dependencies = [
  "ah-domain-types",
  "ah-fs-snapshots-daemon",
  "ah-fs-snapshots-traits",
+ "ah-local-db",
  "ah-logging",
+ "ah-notification-routing",
  "ah-repo",
  "anyhow",
  "async-trait",
@@ -1839,9 +1863,11 @@ dependencies = [
  "fslock",
  "libc",
  "regex",
+ "roxmltree",
  "serde",
  "serde_json",
  "serial_test",
+ "sqlx",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
@@ -2056,6 +2082,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "dashmap 6.2.1",
+ "fs2",
  "semver 1.0.28",
  "serde",
  "serde_json",
@@ -2640,6 +2667,7 @@ dependencies = [
  "ah-core",
  "ah-delegated-agent-session",
  "ah-delegated-agent-workspace",
+ "ah-devcontainer",
  "ah-domain-types",
  "ah-executor-control-proto",
  "ah-followerd",
@@ -2666,6 +2694,7 @@ dependencies = [
  "ah-snapshot-service",
  "ah-starting-point",
  "ah-sudo-broker",
+ "ah-vm",
  "ah-voice",
  "ah-workspace-delta",
  "anyhow",
@@ -2736,6 +2765,7 @@ dependencies = [
  "uuid",
  "validator 0.20.0",
  "which 6.0.3",
+ "windows-sys 0.60.2",
  "wiremock",
  "x509-parser 0.16.0",
 ]
@@ -2984,21 +3014,36 @@ name = "ah-starting-point"
 version = "0.4.0"
 dependencies = [
  "agentfs-core",
+ "ah-cloud-vm",
+ "ah-config-types",
  "ah-domain-types",
  "ah-fs-snapshots",
  "ah-fs-snapshots-traits",
+ "ah-local-db",
  "anyhow",
  "async-trait",
  "chrono",
  "ci-skip-tracker",
  "fs-snapshots-test-harness",
  "serde",
+ "serde_json",
  "serial_test",
+ "sqlx",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
  "wait-timeout",
+]
+
+[[package]]
+name = "ah-static-inject"
+version = "0.4.0"
+dependencies = [
+ "libc",
+ "nix 0.30.1",
+ "tempfile",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -3508,6 +3553,21 @@ checksum = "ad7569085a265dd3f607ebecce7458eaab2132a84393534c95b18dcbc3f31e04"
 dependencies = [
  "libc",
  "pkg-config",
+]
+
+[[package]]
+name = "amp-poc-backend"
+version = "0.1.0"
+dependencies = [
+ "axum 0.8.9",
+ "clap",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -11003,6 +11063,9 @@ checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
 name = "llm-api-proxy"
 version = "0.4.0"
 dependencies = [
+ "ah-cmdtrace-allowlist",
+ "ah-command-trace-proto",
+ "ah-command-trace-server",
  "ah-config-types",
  "ah-core",
  "ah-credentials",
@@ -11010,7 +11073,9 @@ dependencies = [
  "ah-ipc",
  "ah-rest-api-contract",
  "ah-scenario-format",
+ "ah-static-inject",
  "aho-corasick",
+ "amp-poc-backend",
  "anthropic-ai-sdk",
  "anyhow",
  "async-openai",

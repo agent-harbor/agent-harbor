@@ -25,7 +25,14 @@
  * - https://web.dev/virtualize-long-lists-react-window/
  */
 
-import { createSignal, createEffect, createMemo, onCleanup, type Accessor } from 'solid-js';
+import {
+  createSignal,
+  createEffect,
+  createMemo,
+  onCleanup,
+  untrack,
+  type Accessor,
+} from 'solid-js';
 
 // =============================================================================
 // Types
@@ -67,6 +74,11 @@ interface ItemHeightCache {
   totalMeasuredHeight: number;
   /** Number of items with measured heights */
   measuredCount: number;
+}
+
+interface ScheduledMeasurement {
+  id: number;
+  kind: 'animation' | 'timeout';
 }
 
 /**
@@ -158,6 +170,7 @@ export function useVirtualScroll(config: VirtualScrollConfig): UseVirtualScrollR
     totalMeasuredHeight: 0,
     measuredCount: 0,
   };
+  const [heightRevision, setHeightRevision] = createSignal(0);
 
   // Refs for registered items (used for height measurement)
   const itemRefs = new Map<number, HTMLElement>();
@@ -165,18 +178,73 @@ export function useVirtualScroll(config: VirtualScrollConfig): UseVirtualScrollR
   // ResizeObserver for tracking item height changes
   let resizeObserver: ResizeObserver | null = null;
   let resizeFrame: number | null = null;
+  const postLayoutMeasureFrames = new Map<number, ScheduledMeasurement>();
+
+  const cacheItemHeight = (index: number, height: number): boolean => {
+    const oldHeight = heightCache.heights.get(index);
+    if (oldHeight === height) {
+      return false;
+    }
+
+    if (oldHeight !== undefined) {
+      heightCache.totalMeasuredHeight -= oldHeight;
+    } else {
+      heightCache.measuredCount++;
+    }
+    heightCache.heights.set(index, height);
+    heightCache.totalMeasuredHeight += height;
+    setHeightRevision(revision => revision + 1);
+    return true;
+  };
+
+  const cancelPostLayoutMeasurement = (index: number) => {
+    const scheduled = postLayoutMeasureFrames.get(index);
+    if (!scheduled) return;
+
+    if (scheduled.kind === 'animation' && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(scheduled.id);
+    } else {
+      clearTimeout(scheduled.id);
+    }
+    postLayoutMeasureFrames.delete(index);
+  };
+
+  const schedulePostLayoutMeasurement = (index: number, element: HTMLElement) => {
+    cancelPostLayoutMeasurement(index);
+
+    const measure = () => {
+      postLayoutMeasureFrames.delete(index);
+      if (itemRefs.get(index) !== element) return;
+
+      const height = element.getBoundingClientRect().height;
+      if (height > 0 && cacheItemHeight(index, height) && containerRef()) {
+        scheduleVisibleRangeUpdate();
+      }
+    };
+
+    if (typeof requestAnimationFrame === 'function') {
+      const id = requestAnimationFrame(measure);
+      postLayoutMeasureFrames.set(index, { id, kind: 'animation' });
+      return;
+    }
+
+    const id = window.setTimeout(measure, 0);
+    postLayoutMeasureFrames.set(index, { id, kind: 'timeout' });
+  };
 
   /**
    * Get the height for an item (measured or estimated).
    */
   const getItemHeight = (index: number): number => {
-    return heightCache.heights.get(index) ?? estimatedItemHeight;
+    heightRevision();
+    return heightCache.heights.get(index) ?? getAverageHeight();
   };
 
   /**
    * Get the average measured height (or estimated if none measured).
    */
   const getAverageHeight = (): number => {
+    heightRevision();
     if (heightCache.measuredCount === 0) {
       return estimatedItemHeight;
     }
@@ -198,6 +266,7 @@ export function useVirtualScroll(config: VirtualScrollConfig): UseVirtualScrollR
    * Calculate total height of all items.
    */
   const totalHeight = createMemo(() => {
+    heightRevision();
     const count = itemCount();
     if (count === 0) return 0;
 
@@ -226,14 +295,21 @@ export function useVirtualScroll(config: VirtualScrollConfig): UseVirtualScrollR
     let offset = 0;
     let startIndex = 0;
     const count = itemCount();
+    let foundStart = false;
 
     for (let i = 0; i < count; i++) {
       const height = getItemHeight(i);
       if (offset + height >= scrollTop) {
         startIndex = i;
+        foundStart = true;
         break;
       }
       offset += height;
+    }
+
+    if (!foundStart && count > 0) {
+      startIndex = count - 1;
+      offset = getItemOffset(startIndex);
     }
 
     // Find the last visible item
@@ -303,16 +379,11 @@ export function useVirtualScroll(config: VirtualScrollConfig): UseVirtualScrollR
       // Measure initial height
       const height = element.getBoundingClientRect().height;
       if (height > 0) {
-        // Update cache
-        const oldHeight = heightCache.heights.get(index);
-        if (oldHeight !== undefined) {
-          heightCache.totalMeasuredHeight -= oldHeight;
-        } else {
-          heightCache.measuredCount++;
+        if (cacheItemHeight(index, height) && containerRef()) {
+          scheduleVisibleRangeUpdate();
         }
-        heightCache.heights.set(index, height);
-        heightCache.totalMeasuredHeight += height;
       }
+      schedulePostLayoutMeasurement(index, element);
 
       // Observe for resize
       if (resizeObserver) {
@@ -324,9 +395,16 @@ export function useVirtualScroll(config: VirtualScrollConfig): UseVirtualScrollR
       if (existingElement && resizeObserver) {
         resizeObserver.unobserve(existingElement);
       }
+      cancelPostLayoutMeasurement(index);
       itemRefs.delete(index);
     }
   };
+
+  onCleanup(() => {
+    for (const index of postLayoutMeasureFrames.keys()) {
+      cancelPostLayoutMeasurement(index);
+    }
+  });
 
   /**
    * Scroll to a specific item index.
@@ -351,15 +429,7 @@ export function useVirtualScroll(config: VirtualScrollConfig): UseVirtualScrollR
         if (element === entry.target) {
           const newHeight = entry.contentRect.height;
           if (newHeight > 0) {
-            const oldHeight = heightCache.heights.get(index);
-            if (oldHeight !== newHeight) {
-              if (oldHeight !== undefined) {
-                heightCache.totalMeasuredHeight -= oldHeight;
-              } else {
-                heightCache.measuredCount++;
-              }
-              heightCache.heights.set(index, newHeight);
-              heightCache.totalMeasuredHeight += newHeight;
+            if (cacheItemHeight(index, newHeight)) {
               shouldUpdate = true;
             }
           }
@@ -396,7 +466,7 @@ export function useVirtualScroll(config: VirtualScrollConfig): UseVirtualScrollR
     container.addEventListener('scroll', handleScroll, { passive: true });
 
     // Initial calculation
-    updateVisibleRange();
+    untrack(updateVisibleRange);
 
     onCleanup(() => {
       container.removeEventListener('scroll', handleScroll);
@@ -418,7 +488,7 @@ export function useVirtualScroll(config: VirtualScrollConfig): UseVirtualScrollR
   // Update range when item count changes
   createEffect(() => {
     itemCount(); // Establish dependency
-    updateVisibleRange();
+    untrack(updateVisibleRange);
   });
 
   return {

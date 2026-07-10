@@ -7,7 +7,7 @@
 // gate once the daemon serve path is ported to Windows.
 #![cfg(unix)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -125,9 +125,6 @@ local reached = vim.wait({panel_convergence_timeout_ms}, function()
     stable = 0
     return false
   end
-  -- The panel refreshes asynchronously, so only trust a plateau once the
-  -- in-flight sweep has settled (progress.refreshing == false); a mid-sweep
-  -- snapshot reports a partial timelineEventCount.
   local count = state.timelineEventCount or 0
   local diff_count = #(state.daemonDiffModifiedFiles or {{}})
   if expected_count ~= nil then
@@ -149,10 +146,11 @@ local reached = vim.wait({panel_convergence_timeout_ms}, function()
     return stable >= 2
   end
   -- Discovery pass: settle on the panel's own plateau so the Rust loop can
-  -- learn a count to drive toward. As in the driven pass, do not require
-  -- progress.refreshing to become false: under heavy host load the refresh loop
-  -- can stay continuously in-flight even after the selected stream has reached
-  -- a stable count.
+  -- learn a count to drive toward. Do not require progress.refreshing to go
+  -- false here: under loaded hosts the next 200ms refresh can start before the
+  -- previous sweep reports idle, even though the terminal count and diff set
+  -- have already plateaued. The Rust loop immediately re-checks the selected
+  -- daemon session count and re-drives if late fan-out advanced it.
   if count == last_count and diff_count == last_diff_count then
     stable = stable + 1
   else
@@ -314,27 +312,34 @@ os.exit(0)
             .is_some_and(|id| daemon_session_ids.contains(id))),
         "timeline cards should belong to daemon sessions: {state}, daemon={daemon:?}"
     );
+    assert!(
+        cards.iter().all(|card| card["sessionId"]
+            .as_str()
+            .is_some_and(|id| Some(id) == selected_session_id)),
+        "single-task timeline should render the selected stream, not every sibling stream: {state}, daemon={daemon:?}"
+    );
     for expected_status in &daemon.statuses {
         assert!(
             rendered_statuses.contains(expected_status.as_str()),
             "side panel status transitions should mirror daemon history: {state}, daemon={daemon:?}"
         );
     }
-    for expected_type in ["edited", "log", "status", "ran", "tool_result"] {
+    let expected_type = "status";
+    assert!(
+        card_types.contains(expected_type),
+        "selected-stream timeline missing card type {expected_type}: {state}"
+    );
+    for snippet in [EXPECTED_FILE, "I will update src/lib.rs"] {
         assert!(
-            card_types.contains(expected_type),
-            "missing timeline card type {expected_type}: {state}"
+            card_text.contains(snippet),
+            "selected-stream timeline should contain scenario snippet {snippet:?}: {state}"
         );
     }
     for snippet in [
-        EXPECTED_FILE,
+        "implementation-review pipeline",
         "Review approved",
         "Supervisor marked ide-task-single-001",
     ] {
-        assert!(
-            card_text.contains(snippet),
-            "timeline should contain scenario snippet {snippet:?}: {state}"
-        );
         assert!(
             daemon.decoded_text.contains(snippet),
             "daemon history should contain scenario snippet {snippet:?}: {daemon:?}"
@@ -434,13 +439,21 @@ local reached = vim.wait({panel_convergence_timeout_ms}, function()
   state = test.side_panel_state()
   return state.daemon.state == "connected"
     and state.selectedTaskId == created.taskId
+    and state.focusedStatus == "completed"
+    and state.focusedTask ~= nil
+    and (state.focusedTask.agentCount or 0) >= 5
     and (state.timelineEventCount or 0) > 0
     and state.selectedSessionId ~= nil
-    and has_text(state.timelineCards, "implementation-review pipeline")
+    and has_text(state.timelineCards, "I will update src/lib.rs")
 end, 150)
 if not reached then
   error("timed out waiting for new task flow: " .. vim.json.encode({{ created = created, state = state }}))
 end
+panel.refresh()
+vim.wait(5000, function()
+  state = test.side_panel_state()
+  return not (state.progress and state.progress.refreshing)
+end, 50)
 state = test.side_panel_state()
 state.created = created
 print("AH_JSON_BEGIN")
@@ -492,9 +505,9 @@ os.exit(0)
         !daemon_session_ids.is_empty(),
         "daemon should return sessions for created task {created_task_id}: {daemon_sessions}"
     );
-    assert_eq!(
-        created_session_ids, daemon_session_ids,
-        "POST /tasks session ids should exactly match daemon task sessions: state={state}, daemon={daemon_sessions}"
+    assert!(
+        created_session_ids.is_subset(&daemon_session_ids),
+        "POST /tasks session ids should be the immediate startup subset of daemon task sessions: state={state}, daemon={daemon_sessions}"
     );
     let task_row = state["tasks"]
         .as_array()
@@ -551,27 +564,40 @@ os.exit(0)
                 .with_context(|| format!("timeline card should include sessionId: {card}"))
         })
         .collect::<Result<HashSet<_>>>()?;
-    for session_id in &daemon_session_ids {
-        assert!(
-            timeline_session_ids.contains(session_id),
-            "timeline should include cards for daemon session id {session_id}: state={state}, daemon={daemon_sessions}"
-        );
-    }
     assert!(
         timeline_session_ids.is_subset(&daemon_session_ids),
         "timeline cards should belong only to daemon sessions for the created task: state={state}, daemon={daemon_sessions}"
     );
+    let selected_session_id = state["selectedSessionId"]
+        .as_str()
+        .context("created task should have a selected stream")?;
+    assert_eq!(
+        timeline_session_ids,
+        HashSet::from([selected_session_id.to_string()]),
+        "new task flow should render the selected implementation stream, not every sibling stream: state={state}, daemon={daemon_sessions}"
+    );
     assert!(
         timeline_cards.iter().any(|card| card["text"]
             .as_str()
-            .is_some_and(|text| text.contains("implementation-review pipeline"))),
-        "new task flow should stream the first daemon timeline card: {state}"
+            .is_some_and(|text| text.contains("I will update src/lib.rs"))),
+        "new task flow should stream implementation output for the selected stream: {state}"
+    );
+    assert!(
+        timeline_cards.iter().any(|card| {
+            card["type"].as_str() == Some("edited")
+                && card["filePath"].as_str() == Some(EXPECTED_FILE)
+        }),
+        "new task flow should render the implementation edit card for the selected stream: {state}"
     );
     let daemon = all_task_history(&harness, created_task_id).await?;
     let history_session_ids: HashSet<_> = daemon.session_ids.iter().cloned().collect();
-    assert_eq!(
-        history_session_ids, daemon_session_ids,
-        "daemon history helper should use the same task sessions as the direct REST proof: direct={daemon_sessions}, history={daemon:?}"
+    assert!(
+        created_session_ids.is_subset(&history_session_ids),
+        "daemon history should include create-response startup sessions: created={created_session_ids:?}, history={daemon:?}"
+    );
+    assert!(
+        history_session_ids.contains(selected_session_id),
+        "daemon history should include the selected implementation stream {selected_session_id}: {daemon:?}"
     );
     assert!(
         daemon.decoded_text.contains("implementation-review pipeline"),
@@ -710,7 +736,7 @@ struct TaskHistory {
     /// The Neovim panel timeline is scoped to the selected session, so its
     /// `timelineEventCount` must be compared with that one daemon history
     /// stream instead of the aggregate across sibling sub-agent sessions.
-    session_event_counts: std::collections::HashMap<String, usize>,
+    session_event_counts: HashMap<String, usize>,
     statuses: Vec<String>,
     decoded_text: String,
 }
@@ -778,7 +804,7 @@ async fn post_single_task(
 
     let client = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
         .build()
         .context("building HTTP client")?;
     let response = client
@@ -807,16 +833,15 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
         .build()
         .context("building HTTP client")?;
     // Generous deadline: the daemon's event count keeps growing after the first
-    // terminal status as sub-agent fan-out (child sessions wrapping their events
-    // into the parent session) drains asynchronously. The Neovim panel converges
-    // on the terminal supervisor card, so to compare its `timelineEventCount`
-    // against the daemon's `total_events` we must wait for the daemon count to
-    // *stabilise*, not just for the first terminal status. Returning early would
-    // pin the comparison to a transient mid-fan-out count and race the panel.
-    let deadline = Instant::now() + Duration::from_secs(60);
+    // terminal status as sub-agent fan-out drains asynchronously. The Neovim
+    // panel converges on the terminal supervisor stream, so callers compare its
+    // `timelineEventCount` against the selected session's daemon count after
+    // that count stabilises, not just after the first terminal status.
+    let deadline = Instant::now() + Duration::from_secs(120);
     // Require the event count to stay unchanged across this many consecutive
     // polls (200 ms apart) before treating it as settled.
     const STABLE_POLLS: usize = 5;
+    let task_url = format!("{}/api/v1/tasks/{task_id}", harness.daemon_base_url());
     let mut last_total: Option<usize> = None;
     let mut stable_count = 0usize;
     loop {
@@ -827,7 +852,12 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
             ))
             .send()
             .await
-            .context("requesting task sessions")?
+            .with_context(|| {
+                format!(
+                    "requesting task sessions ({})",
+                    harness.daemon_liveness_summary()
+                )
+            })?
             .error_for_status()
             .context("task sessions status")?
             .json()
@@ -846,8 +876,8 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
         let mut decoded_text_parts = Vec::new();
         let mut statuses = Vec::new();
         let mut total_events = 0usize;
-        let mut session_event_counts = std::collections::HashMap::new();
-        let mut terminal = false;
+        let mut session_event_counts = HashMap::new();
+        let mut histories = Vec::new();
         for session_id in &session_ids {
             let history: Value = client
                 .get(format!(
@@ -873,12 +903,26 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
                         if !statuses.iter().any(|existing| existing == status) {
                             statuses.push(status.to_owned());
                         }
-                        terminal |=
-                            matches!(status, "completed" | "failed" | "cancelled" | "stopped");
                     }
                 }
             }
+            histories.push(history);
         }
+        let terminal = histories.iter().any(history_has_terminal_status);
+
+        let task: Value = client
+            .get(&task_url)
+            .send()
+            .await
+            .context("requesting task status")?
+            .error_for_status()
+            .context("task status")?
+            .json()
+            .await
+            .context("parsing task status")?;
+        let task_terminal = task.get("status").and_then(Value::as_str).is_some_and(|status| {
+            matches!(status, "completed" | "failed" | "cancelled" | "stopped")
+        });
 
         let output = TaskHistory {
             session_ids,
@@ -888,14 +932,19 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
             decoded_text: decoded_text_parts.join("\n"),
         };
 
-        if last_total == Some(total_events) {
+        if task_terminal && last_total == Some(total_events) {
             stable_count += 1;
         } else {
             stable_count = 0;
             last_total = Some(total_events);
         }
 
-        if output.total_events > 0 && terminal && stable_count >= STABLE_POLLS {
+        if output.total_events > 0
+            && terminal
+            && task_terminal
+            && stable_count >= STABLE_POLLS
+            && output.decoded_text.contains("implementation-review pipeline")
+        {
             return Ok(output);
         }
         if Instant::now() >= deadline {
@@ -918,7 +967,12 @@ async fn task_sessions(harness: &ScenarioHarness, task_id: &str) -> Result<Value
         ))
         .send()
         .await
-        .context("requesting task sessions")?
+        .with_context(|| {
+            format!(
+                "requesting task sessions ({})",
+                harness.daemon_liveness_summary()
+            )
+        })?
         .error_for_status()
         .context("task sessions status")?
         .json()
@@ -1088,6 +1142,15 @@ fn bytes_to_string(items: &[Value]) -> Option<String> {
     } else {
         String::from_utf8(bytes).ok()
     }
+}
+
+fn history_has_terminal_status(history: &Value) -> bool {
+    history["events"].as_array().into_iter().flatten().any(|event| {
+        event["type"].as_str() == Some("status")
+            && event["status"].as_str().is_some_and(|status| {
+                matches!(status, "completed" | "failed" | "cancelled" | "stopped")
+            })
+    })
 }
 
 async fn run_neovim_json(

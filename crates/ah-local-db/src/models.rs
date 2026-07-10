@@ -17,7 +17,7 @@
 
 use serde::{Deserialize, Serialize};
 use sqlx::{AnyPool, Row};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 
 // =============================================================================
@@ -321,7 +321,7 @@ impl<'a> TaskStore<'a> {
     /// `GET /api/v1/tasks` scale linearly in DB round-trips with the number of
     /// tasks (the AgentHarbor loop driver registers a task per phase/iteration,
     /// so a single user task can accumulate hundreds of rows).
-    pub async fn session_counts(&self) -> crate::Result<std::collections::HashMap<String, i64>> {
+    pub async fn session_counts(&self) -> crate::Result<HashMap<String, i64>> {
         let rows = sqlx::query(
             r#"
             SELECT task_id, COUNT(*) AS session_count
@@ -341,6 +341,33 @@ impl<'a> TaskStore<'a> {
             counts.insert(task_id, count);
         }
         Ok(counts)
+    }
+
+    /// List session ids grouped by task for the current tenant in a single query.
+    ///
+    /// This supports task-list projections that need to expose complete
+    /// loop-state session topology without issuing one `list_by_task` query per
+    /// task row.
+    pub async fn session_ids_by_task(&self) -> crate::Result<HashMap<String, Vec<String>>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT task_id, id
+            FROM sessions
+            WHERE tenant_id = ? AND task_id IS NOT NULL
+            ORDER BY task_id ASC, id ASC
+            "#,
+        )
+        .bind(self.tenant.tenant_id().as_str())
+        .fetch_all(self.pool)
+        .await?;
+
+        let mut ids_by_task: HashMap<String, Vec<String>> = HashMap::new();
+        for row in rows {
+            let task_id: String = row.try_get(0)?;
+            let session_id: String = row.try_get(1)?;
+            ids_by_task.entry(task_id).or_default().push(session_id);
+        }
+        Ok(ids_by_task)
     }
 
     /// Helper function to map a database row to a TaskRecord.
@@ -406,6 +433,8 @@ pub struct SessionRecord {
     pub id: String,
     /// Reference to parent Task (nullable for backwards compatibility)
     pub task_id: Option<String>,
+    pub role: Option<String>,
+    pub project_id: Option<String>,
     pub repo_id: Option<i64>,
     pub workspace_id: Option<i64>,
     pub agent_id: Option<i64>,
@@ -432,6 +461,9 @@ pub struct SessionRecord {
     pub agentfs_branch_id: Option<String>,
     pub base_snapshot_id: Option<String>,
     pub head_snapshot_id: Option<String>,
+    pub starting_point_selection_kind: Option<String>,
+    pub starting_point_artifact_identity: Option<String>,
+    pub starting_point_fallback_reason: Option<String>,
 }
 
 /// Database model for task launch parameters (legacy).
@@ -790,18 +822,22 @@ impl<'a> SessionStore<'a> {
         sqlx::query(
             r#"
             INSERT OR REPLACE INTO sessions (
-                id, tenant_id, task_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
+                id, tenant_id, task_id, role, project_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
                 mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                 log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                 parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
-                forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id
+                forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
+                starting_point_selection_kind, starting_point_artifact_identity,
+                starting_point_fallback_reason
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&record.id)
         .bind(self.tenant.tenant_id().as_str())
         .bind(&record.task_id)
+        .bind(&record.role)
+        .bind(&record.project_id)
         .bind(record.repo_id)
         .bind(record.workspace_id)
         .bind(record.agent_id)
@@ -827,6 +863,9 @@ impl<'a> SessionStore<'a> {
         .bind(&record.agentfs_branch_id)
         .bind(&record.base_snapshot_id)
         .bind(&record.head_snapshot_id)
+        .bind(&record.starting_point_selection_kind)
+        .bind(&record.starting_point_artifact_identity)
+        .bind(&record.starting_point_fallback_reason)
         .execute(self.pool)
         .await?;
         Ok(())
@@ -838,11 +877,13 @@ impl<'a> SessionStore<'a> {
     pub async fn get(&self, session_id: &str) -> crate::Result<Option<SessionRecord>> {
         let row = sqlx::query(
             r#"
-            SELECT id, task_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
+            SELECT id, task_id, role, project_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
-                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id
+                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
+                   starting_point_selection_kind, starting_point_artifact_identity,
+                   starting_point_fallback_reason
             FROM sessions WHERE id = ? AND tenant_id = ?
             "#,
         )
@@ -863,11 +904,13 @@ impl<'a> SessionStore<'a> {
     pub async fn list_by_task(&self, task_id: &TaskId) -> crate::Result<Vec<SessionRecord>> {
         let rows = sqlx::query(
             r#"
-            SELECT id, task_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
+            SELECT id, task_id, role, project_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
-                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id
+                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
+                   starting_point_selection_kind, starting_point_artifact_identity,
+                   starting_point_fallback_reason
             FROM sessions WHERE task_id = ? AND tenant_id = ?
             ORDER BY started_at ASC
             "#,
@@ -887,33 +930,38 @@ impl<'a> SessionStore<'a> {
     /// Helper function to map a database row to a SessionRecord.
     fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<SessionRecord> {
         Ok(SessionRecord {
-            id: row.try_get(0)?,
-            task_id: row.try_get(1)?,
-            repo_id: row.try_get(2)?,
-            workspace_id: row.try_get(3)?,
-            agent_id: row.try_get(4)?,
-            runtime_id: row.try_get(5)?,
-            multiplexer_kind: row.try_get(6)?,
-            mux_session: row.try_get(7)?,
-            mux_window: row.try_get(8)?,
-            pane_left: row.try_get(9)?,
-            pane_right: row.try_get(10)?,
-            pid_agent: row.try_get(11)?,
-            status: row.try_get(12)?,
-            log_path: row.try_get(13)?,
-            workspace_path: row.try_get(14)?,
-            started_at: row.try_get(15)?,
-            ended_at: row.try_get(16)?,
-            agent_config: row.try_get(17)?,
-            runtime_config: row.try_get(18)?,
-            parent_session_ids: row.try_get(19)?,
-            continues_from: row.try_get(20)?,
-            forked_from_session_id: row.try_get(21)?,
-            forked_from_moment_id: row.try_get(22)?,
-            forked_from_snapshot_id: row.try_get(23)?,
-            agentfs_branch_id: row.try_get(24)?,
-            base_snapshot_id: row.try_get(25)?,
-            head_snapshot_id: row.try_get(26)?,
+            id: row.try_get("id")?,
+            task_id: row.try_get("task_id")?,
+            role: row.try_get("role")?,
+            project_id: row.try_get("project_id")?,
+            repo_id: row.try_get("repo_id")?,
+            workspace_id: row.try_get("workspace_id")?,
+            agent_id: row.try_get("agent_id")?,
+            runtime_id: row.try_get("runtime_id")?,
+            multiplexer_kind: row.try_get("multiplexer_kind")?,
+            mux_session: row.try_get("mux_session")?,
+            mux_window: row.try_get("mux_window")?,
+            pane_left: row.try_get("pane_left")?,
+            pane_right: row.try_get("pane_right")?,
+            pid_agent: row.try_get("pid_agent")?,
+            status: row.try_get("status")?,
+            log_path: row.try_get("log_path")?,
+            workspace_path: row.try_get("workspace_path")?,
+            started_at: row.try_get("started_at")?,
+            ended_at: row.try_get("ended_at")?,
+            agent_config: row.try_get("agent_config")?,
+            runtime_config: row.try_get("runtime_config")?,
+            parent_session_ids: row.try_get("parent_session_ids")?,
+            continues_from: row.try_get("continues_from")?,
+            forked_from_session_id: row.try_get("forked_from_session_id")?,
+            forked_from_moment_id: row.try_get("forked_from_moment_id")?,
+            forked_from_snapshot_id: row.try_get("forked_from_snapshot_id")?,
+            agentfs_branch_id: row.try_get("agentfs_branch_id")?,
+            base_snapshot_id: row.try_get("base_snapshot_id")?,
+            head_snapshot_id: row.try_get("head_snapshot_id")?,
+            starting_point_selection_kind: row.try_get("starting_point_selection_kind")?,
+            starting_point_artifact_identity: row.try_get("starting_point_artifact_identity")?,
+            starting_point_fallback_reason: row.try_get("starting_point_fallback_reason")?,
         })
     }
 
@@ -994,17 +1042,22 @@ impl<'a> SessionStore<'a> {
         sqlx::query(
             r#"
             UPDATE sessions
-            SET task_id = ?, repo_id = ?, workspace_id = ?, agent_id = ?, runtime_id = ?,
+            SET task_id = ?, role = ?, project_id = ?, repo_id = ?, workspace_id = ?, agent_id = ?, runtime_id = ?,
                 multiplexer_kind = ?, mux_session = ?, mux_window = ?, pane_left = ?,
                 pane_right = ?, pid_agent = ?, status = ?, log_path = ?, workspace_path = ?,
                 started_at = ?, ended_at = ?, agent_config = ?, runtime_config = ?,
                 parent_session_ids = ?, continues_from = ?, forked_from_session_id = ?,
                 forked_from_moment_id = ?, forked_from_snapshot_id = ?, agentfs_branch_id = ?,
-                base_snapshot_id = ?, head_snapshot_id = ?
+                base_snapshot_id = ?, head_snapshot_id = ?,
+                starting_point_selection_kind = ?,
+                starting_point_artifact_identity = ?,
+                starting_point_fallback_reason = ?
             WHERE id = ? AND tenant_id = ?
             "#,
         )
         .bind(&record.task_id)
+        .bind(&record.role)
+        .bind(&record.project_id)
         .bind(record.repo_id)
         .bind(record.workspace_id)
         .bind(record.agent_id)
@@ -1030,6 +1083,9 @@ impl<'a> SessionStore<'a> {
         .bind(&record.agentfs_branch_id)
         .bind(&record.base_snapshot_id)
         .bind(&record.head_snapshot_id)
+        .bind(&record.starting_point_selection_kind)
+        .bind(&record.starting_point_artifact_identity)
+        .bind(&record.starting_point_fallback_reason)
         .bind(&record.id)
         .bind(self.tenant.tenant_id().as_str())
         .execute(self.pool)
@@ -1055,11 +1111,13 @@ impl<'a> SessionStore<'a> {
     pub async fn list(&self) -> crate::Result<Vec<SessionRecord>> {
         let rows = sqlx::query(
             r#"
-            SELECT id, task_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
+            SELECT id, task_id, role, project_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
-                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id
+                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
+                   starting_point_selection_kind, starting_point_artifact_identity,
+                   starting_point_fallback_reason
             FROM sessions
             WHERE tenant_id = ?
             ORDER BY started_at DESC
@@ -1084,11 +1142,13 @@ impl<'a> SessionStore<'a> {
     pub async fn list_by_status(&self, status: &str) -> crate::Result<Vec<SessionRecord>> {
         let rows = sqlx::query(
             r#"
-            SELECT id, task_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
+            SELECT id, task_id, role, project_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
-                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id
+                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
+                   starting_point_selection_kind, starting_point_artifact_identity,
+                   starting_point_fallback_reason
             FROM sessions
             WHERE tenant_id = ? AND status = ?
             ORDER BY started_at DESC
@@ -1104,6 +1164,47 @@ impl<'a> SessionStore<'a> {
             result.push(Self::map_row(&row)?);
         }
         Ok(result)
+    }
+
+    /// Return true when an active or resumable session references the
+    /// starting-point record id.
+    pub async fn starting_point_in_use(&self, starting_point_id: &str) -> crate::Result<bool> {
+        let count: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)
+            FROM sessions
+            WHERE tenant_id = ?
+              AND base_snapshot_id = ?
+              AND status IN ('queued', 'provisioning', 'running', 'pausing', 'paused', 'resuming', 'stopping')
+            "#,
+        )
+        .bind(self.tenant.tenant_id().as_str())
+        .bind(starting_point_id)
+        .fetch_one(self.pool)
+        .await?;
+        Ok(count > 0)
+    }
+
+    /// Return true when an active or resumable session references an immutable
+    /// image artifact identity.
+    pub async fn starting_point_artifact_in_use(
+        &self,
+        artifact_identity: &str,
+    ) -> crate::Result<bool> {
+        let count: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)
+            FROM sessions
+            WHERE tenant_id = ?
+              AND starting_point_artifact_identity = ?
+              AND status IN ('queued', 'provisioning', 'running', 'pausing', 'paused', 'resuming', 'stopping')
+            "#,
+        )
+        .bind(self.tenant.tenant_id().as_str())
+        .bind(artifact_identity)
+        .fetch_one(self.pool)
+        .await?;
+        Ok(count > 0)
     }
 }
 
@@ -3056,6 +3157,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn task_store_session_ids_by_task_groups_ids_for_tenant() {
+        let mut log = TestLog::new("task-store-session-ids-by-task");
+        let db = setup_test_db().await;
+        let tenant_a = TenantContext::default();
+        let tenant_b =
+            TenantContext::new(TenantId::new("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap());
+        let store_a = TaskStore::new(db.pool(), &tenant_a);
+        let store_b = TaskStore::new(db.pool(), &tenant_b);
+
+        for (store, task_id) in [
+            (&store_a, "task-a"),
+            (&store_a, "task-a-secondary"),
+            (&store_b, "task-b"),
+        ] {
+            store
+                .create(&CreateTaskParams {
+                    id: Some(TaskId(task_id.to_string())),
+                    prompt: format!("prompt for {task_id}"),
+                    workspace_path: Some("/test/workspace".to_string()),
+                    created_by_user_id: None,
+                })
+                .await
+                .expect("create task");
+        }
+
+        for (session_id, tenant_id, task_id) in [
+            ("session-a-2", tenant_a.tenant_id().as_str(), Some("task-a")),
+            ("session-a-1", tenant_a.tenant_id().as_str(), Some("task-a")),
+            (
+                "session-a-secondary",
+                tenant_a.tenant_id().as_str(),
+                Some("task-a-secondary"),
+            ),
+            ("session-a-unlinked", tenant_a.tenant_id().as_str(), None),
+            ("session-b-1", tenant_b.tenant_id().as_str(), Some("task-b")),
+        ] {
+            test_insert_minimal_session_row(db.pool(), session_id, tenant_id)
+                .await
+                .expect("insert session row");
+            if let Some(task_id) = task_id {
+                let started_at = match session_id {
+                    "session-a-2" => "2026-07-05T01:00:00.000Z",
+                    "session-a-1" => "2026-07-05T02:00:00.000Z",
+                    _ => "2026-07-05T03:00:00.000Z",
+                };
+                sqlx::query("UPDATE sessions SET task_id = ?, started_at = ? WHERE id = ?")
+                    .bind(task_id)
+                    .bind(started_at)
+                    .bind(session_id)
+                    .execute(db.pool())
+                    .await
+                    .expect("attach session to task");
+            }
+        }
+        log.record("inserted task-linked sessions across tenants");
+
+        let tenant_a_ids = store_a.session_ids_by_task().await.expect("tenant a grouped ids");
+        let tenant_b_ids = store_b.session_ids_by_task().await.expect("tenant b grouped ids");
+
+        assert_eq!(
+            tenant_a_ids.get("task-a").map(Vec::as_slice),
+            Some(&["session-a-1".to_string(), "session-a-2".to_string()][..])
+        );
+        assert_eq!(
+            tenant_a_ids.get("task-a-secondary").map(Vec::as_slice),
+            Some(&["session-a-secondary".to_string()][..])
+        );
+        assert!(!tenant_a_ids.contains_key("task-b"));
+        assert!(!tenant_a_ids.values().flatten().any(|id| id == "session-a-unlinked"));
+        assert_eq!(
+            tenant_b_ids.get("task-b").map(Vec::as_slice),
+            Some(&["session-b-1".to_string()][..])
+        );
+        assert!(!tenant_b_ids.contains_key("task-a"));
+    }
+
+    #[tokio::test]
     async fn mark_running_sessions_stopped_reconciles_only_running_rows() {
         let db = setup_test_db().await;
         let tenant_ctx = TenantContext::default();
@@ -3240,6 +3418,130 @@ mod tests {
         assert_eq!(
             tenant_b_running.iter().map(|record| record.id.as_str()).collect::<Vec<_>>(),
             vec!["tenant-b-running"]
+        );
+    }
+
+    #[tokio::test]
+    async fn session_store_detects_active_starting_point_artifact_references() {
+        let mut log = TestLog::new("session-store-active-starting-point-artifact");
+        let db = setup_test_db().await;
+        let tenant_a = TenantContext::default();
+        let tenant_b =
+            TenantContext::new(TenantId::new("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap());
+        let store_a = SessionStore::new(db.pool(), &tenant_a);
+        let store_b = SessionStore::new(db.pool(), &tenant_b);
+
+        test_insert_minimal_session_row(
+            db.pool(),
+            "tenant-a-running-image",
+            tenant_a.tenant_id().as_str(),
+        )
+        .await
+        .expect("insert tenant a running image session");
+        let mut running = store_a
+            .get("tenant-a-running-image")
+            .await
+            .expect("get tenant a running session")
+            .expect("tenant a running session exists");
+        running.status = "running".to_string();
+        running.base_snapshot_id = Some("sp-image-running".to_string());
+        running.starting_point_artifact_identity = Some("sp-artifact-running".to_string());
+        store_a.update(&running).await.expect("persist running image session");
+
+        test_insert_minimal_session_row(
+            db.pool(),
+            "tenant-a-paused-image",
+            tenant_a.tenant_id().as_str(),
+        )
+        .await
+        .expect("insert tenant a paused image session");
+        let mut active = store_a
+            .get("tenant-a-paused-image")
+            .await
+            .expect("get tenant a session")
+            .expect("tenant a session exists");
+        active.status = "paused".to_string();
+        active.base_snapshot_id = Some("sp-image-paused".to_string());
+        active.starting_point_artifact_identity = Some("sp-artifact-paused".to_string());
+        store_a.update(&active).await.expect("persist active image session");
+
+        test_insert_minimal_session_row(
+            db.pool(),
+            "tenant-a-completed-image",
+            tenant_a.tenant_id().as_str(),
+        )
+        .await
+        .expect("insert completed image session");
+        let mut completed = store_a
+            .get("tenant-a-completed-image")
+            .await
+            .expect("get completed session")
+            .expect("completed session exists");
+        completed.status = "completed".to_string();
+        completed.base_snapshot_id = Some("sp-image-completed".to_string());
+        completed.starting_point_artifact_identity = Some("sp-artifact-completed".to_string());
+        store_a.update(&completed).await.expect("persist completed image session");
+
+        test_insert_minimal_session_row(
+            db.pool(),
+            "tenant-b-paused-image",
+            tenant_b.tenant_id().as_str(),
+        )
+        .await
+        .expect("insert tenant b paused image session");
+        let mut tenant_b_session = store_b
+            .get("tenant-b-paused-image")
+            .await
+            .expect("get tenant b session")
+            .expect("tenant b session exists");
+        tenant_b_session.status = "paused".to_string();
+        tenant_b_session.base_snapshot_id = Some("sp-image-active".to_string());
+        tenant_b_session.starting_point_artifact_identity =
+            Some("sp-artifact-tenant-b".to_string());
+        store_b.update(&tenant_b_session).await.expect("persist tenant b image session");
+        log.record("inserted active, terminal, and cross-tenant image session references");
+
+        assert!(
+            store_a
+                .starting_point_in_use("sp-image-running")
+                .await
+                .expect("check running starting point active"),
+            "running sessions must protect starting-point ids"
+        );
+        assert!(
+            store_a
+                .starting_point_artifact_in_use("sp-artifact-running")
+                .await
+                .expect("check running artifact active"),
+            "running sessions must protect artifact ids"
+        );
+        assert!(
+            store_a
+                .starting_point_in_use("sp-image-paused")
+                .await
+                .expect("check paused starting point active"),
+            "paused sessions are resumable and must protect starting-point ids"
+        );
+        assert!(
+            store_a
+                .starting_point_artifact_in_use("sp-artifact-paused")
+                .await
+                .expect("check paused artifact active"),
+            "paused sessions are resumable and must protect artifact ids"
+        );
+        assert!(
+            !store_a
+                .starting_point_artifact_in_use("sp-artifact-completed")
+                .await
+                .expect("check terminal artifact"),
+            "terminal sessions must not pin image artifacts"
+        );
+        assert!(
+            !store_a
+                .starting_point_artifact_in_use("sp-artifact-tenant-b")
+                .await
+                .expect("check cross-tenant artifact"),
+            "tenant scoping must prevent cross-tenant artifact pins"
         );
     }
 
@@ -5625,6 +5927,38 @@ pub struct StartingPointRecord {
     pub last_used_at: Option<String>,
     /// Number of times this starting point has been used to launch sessions.
     pub use_count: i64,
+    /// Full JSON-serialized starting-point artifact metadata.
+    pub artifact_json: Option<String>,
+    /// Canonical artifact kind, such as "filesystem-snapshot" or "oci-image".
+    pub artifact_kind: Option<String>,
+    /// Deterministic artifact identity.
+    pub artifact_identity: Option<String>,
+    /// Optional parent artifact identity.
+    pub parent_artifact_identity: Option<String>,
+    /// Optional recipe cache key that produced the artifact.
+    pub recipe_cache_key: Option<String>,
+    /// Resolved source commit materialized in the artifact.
+    pub resolved_source_commit: Option<String>,
+    /// Source ref requested before commit resolution.
+    pub source_ref: Option<String>,
+    /// JSON-serialized execution environment selector.
+    pub execution_environment_json: Option<String>,
+    /// JSON-serialized architecture selector.
+    pub architecture_json: Option<String>,
+    /// JSON-serialized provider-native artifact reference.
+    pub provider_artifact_ref_json: Option<String>,
+    /// Artifact size in bytes.
+    pub artifact_size_bytes: Option<i64>,
+    /// Artifact build or capture duration in milliseconds.
+    pub artifact_build_duration_ms: Option<i64>,
+    /// ISO 8601 timestamp when the artifact was created.
+    pub artifact_created_at: Option<String>,
+    /// ISO 8601 timestamp of the most recent artifact use.
+    pub artifact_last_used_at: Option<String>,
+    /// Number of times the artifact has been used.
+    pub artifact_use_count: Option<i64>,
+    /// Artifact retention class.
+    pub retention_class: Option<String>,
 }
 
 /// Parameters for creating a new starting point record.
@@ -5646,6 +5980,111 @@ pub struct CreateStartingPointParams {
     pub disk_usage_bytes: i64,
     /// Creation duration in milliseconds.
     pub creation_duration_ms: i64,
+    /// Optional image-backed artifact metadata to persist with the record.
+    pub artifact: Option<CreateStartingPointArtifactParams>,
+}
+
+/// Parameters for persisting starting-point artifact metadata.
+#[derive(Debug, Clone)]
+pub struct CreateStartingPointArtifactParams {
+    pub artifact_json: String,
+    pub artifact_kind: String,
+    pub artifact_identity: String,
+    pub parent_artifact_identity: Option<String>,
+    pub recipe_cache_key: Option<String>,
+    pub resolved_source_commit: String,
+    pub source_ref: Option<String>,
+    pub execution_environment_json: String,
+    pub architecture_json: String,
+    pub provider_artifact_ref_json: String,
+    pub artifact_size_bytes: i64,
+    pub artifact_build_duration_ms: i64,
+    pub artifact_created_at: String,
+    pub artifact_last_used_at: Option<String>,
+    pub artifact_use_count: i64,
+    pub retention_class: String,
+}
+
+/// Parameters for recording a successful Layer-3 project image artifact.
+#[derive(Debug, Clone)]
+pub struct RecordLayer3ProjectImageArtifactParams {
+    /// Repository URL or local repository identifier.
+    pub repo_url: String,
+    /// Resolved source commit used to build the project image.
+    pub resolved_source_commit: String,
+    /// Source ref requested before resolution, when known.
+    pub source_ref: Option<String>,
+    /// Recipe cache key that produced the image.
+    pub recipe_cache_key: String,
+    /// Recipe name from `[recipe].name`.
+    pub recipe_name: String,
+    /// Parent Layer-2/base image reference.
+    pub parent_base_image: String,
+    /// Parent Layer-2/base digest or alias fallback used in the cache key.
+    pub parent_base_image_digest: String,
+    /// Provider-neutral artifact kind.
+    pub artifact_kind: ah_domain_types::starting_point::StartingPointArtifactKind,
+    /// Provider family, such as `oci`, `docker`, `qemu`, `tart`, or `lima`.
+    pub provider: String,
+    /// Provider-native image reference.
+    pub provider_reference: String,
+    /// Execution environment selector.
+    pub execution_environment: ah_domain_types::starting_point::StartingPointExecutionEnvironment,
+    /// Architecture selector.
+    pub architecture: ah_domain_types::starting_point::StartingPointArchitecture,
+    /// Compatibility size value stored in `artifact_size_bytes`.
+    pub size_bytes: u64,
+    /// Actual provider storage bytes, when known.
+    pub actual_size_bytes: Option<u64>,
+    /// Logical provider image size, when known.
+    pub logical_size_bytes: Option<u64>,
+    /// Wall-clock build duration.
+    pub build_duration: std::time::Duration,
+    /// Artifact creation time.
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Parameters for recording a successful Layer-4 branch starting-point image.
+#[derive(Debug, Clone)]
+pub struct RecordLayer4BranchStartingPointArtifactParams {
+    /// Repository URL or local repository identifier.
+    pub repo_url: String,
+    /// Resolved source commit materialized in the starting-point image.
+    pub resolved_source_commit: String,
+    /// Source ref requested before resolution, when known.
+    pub source_ref: Option<String>,
+    /// Recipe/materialization cache key that produced the image.
+    pub recipe_cache_key: String,
+    /// Recipe name from `[recipe].name`.
+    pub recipe_name: String,
+    /// Starting-point mode, usually `clean` or `dirty`.
+    pub mode: String,
+    /// Parent Layer-3 or Layer-4 artifact identity.
+    pub parent_artifact_identity: String,
+    /// Provider-neutral artifact kind.
+    pub artifact_kind: ah_domain_types::starting_point::StartingPointArtifactKind,
+    /// Provider family, such as `oci`, `qemu`, `tart`, or `lima`.
+    pub provider: String,
+    /// Provider-native image reference.
+    pub provider_reference: String,
+    /// Additional immutable provider-native metadata needed to resolve or
+    /// access this artifact. Reserved Layer-4 structural keys are ignored so
+    /// callers cannot change the authoritative artifact lineage metadata.
+    pub provider_metadata: BTreeMap<String, String>,
+    /// Execution environment selector.
+    pub execution_environment: ah_domain_types::starting_point::StartingPointExecutionEnvironment,
+    /// Architecture selector.
+    pub architecture: ah_domain_types::starting_point::StartingPointArchitecture,
+    /// Compatibility size value stored in `artifact_size_bytes`.
+    pub size_bytes: u64,
+    /// Actual provider storage bytes, when known.
+    pub actual_size_bytes: Option<u64>,
+    /// Logical provider image size, when known.
+    pub logical_size_bytes: Option<u64>,
+    /// Wall-clock build duration.
+    pub build_duration: std::time::Duration,
+    /// Artifact creation time.
+    pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// Filter for querying starting points.
@@ -5680,6 +6119,279 @@ impl<'a> StartingPointStore<'a> {
         Self { pool, tenant }
     }
 
+    /// Record a successful Layer-3 project image build in the unified
+    /// starting-point artifact store.
+    ///
+    /// The row is idempotent by deterministic artifact identity: repeated calls
+    /// for the same immutable selectors return the existing record.
+    pub async fn record_layer3_project_image_artifact(
+        &self,
+        params: &RecordLayer3ProjectImageArtifactParams,
+    ) -> crate::Result<StartingPointRecord> {
+        use ah_domain_types::starting_point::{
+            ProviderNativeArtifactRef, StartingPointArtifact, StartingPointArtifactIdentityInput,
+            StartingPointArtifactInit, StartingPointRetentionClass,
+        };
+
+        let mut parent_metadata = BTreeMap::new();
+        parent_metadata.insert(
+            "digest".to_string(),
+            params.parent_base_image_digest.clone(),
+        );
+        parent_metadata.insert("layer".to_string(), "2".to_string());
+        let parent_ref = ProviderNativeArtifactRef {
+            provider: params.provider.clone(),
+            reference: params.parent_base_image.clone(),
+            metadata: parent_metadata,
+        };
+        let parent_layer =
+            StartingPointArtifact::compute_identity(StartingPointArtifactIdentityInput {
+                kind: params.artifact_kind,
+                parent_layer: None,
+                recipe_cache_key: None,
+                resolved_source_commit: &params.parent_base_image_digest,
+                source_ref: None,
+                execution_environment: &params.execution_environment,
+                architecture: &params.architecture,
+                provider_native_artifact_ref: &parent_ref,
+            });
+
+        let mut provider_metadata = BTreeMap::new();
+        provider_metadata.insert("layer".to_string(), "3".to_string());
+        provider_metadata.insert("recipe_name".to_string(), params.recipe_name.clone());
+        provider_metadata.insert(
+            "parent_base_image".to_string(),
+            params.parent_base_image.clone(),
+        );
+        provider_metadata.insert(
+            "parent_base_image_digest".to_string(),
+            params.parent_base_image_digest.clone(),
+        );
+        let provider_native_artifact_ref = ProviderNativeArtifactRef {
+            provider: params.provider.clone(),
+            reference: params.provider_reference.clone(),
+            metadata: provider_metadata,
+        };
+        let artifact = StartingPointArtifact::new(StartingPointArtifactInit {
+            kind: params.artifact_kind,
+            parent_layer: Some(parent_layer),
+            recipe_cache_key: Some(params.recipe_cache_key.clone()),
+            resolved_source_commit: params.resolved_source_commit.clone(),
+            source_ref: params.source_ref.clone(),
+            execution_environment: params.execution_environment.clone(),
+            architecture: params.architecture.clone(),
+            provider_native_artifact_ref,
+            size_bytes: params.size_bytes,
+            actual_size_bytes: params.actual_size_bytes,
+            logical_size_bytes: params.logical_size_bytes,
+            cloud_storage_cost: None,
+            build_duration: params.build_duration,
+            created_at: params.created_at,
+            last_used_at: None,
+            use_count: 0,
+            retention_class: StartingPointRetentionClass::Cache,
+        });
+
+        if let Some(existing) =
+            self.get_by_artifact_identity_including_tombstoned(artifact.id.as_str()).await?
+        {
+            return Ok(existing);
+        }
+
+        let artifact_params = CreateStartingPointArtifactParams {
+            artifact_json: serde_json::to_string(&artifact)?,
+            artifact_kind: artifact.kind.as_str().to_string(),
+            artifact_identity: artifact.id.as_str().to_string(),
+            parent_artifact_identity: artifact
+                .parent_layer
+                .as_ref()
+                .map(|id| id.as_str().to_string()),
+            recipe_cache_key: artifact.recipe_cache_key.clone(),
+            resolved_source_commit: artifact.resolved_source_commit.clone(),
+            source_ref: artifact.source_ref.clone(),
+            execution_environment_json: serde_json::to_string(&artifact.execution_environment)?,
+            architecture_json: serde_json::to_string(&artifact.architecture)?,
+            provider_artifact_ref_json: serde_json::to_string(
+                &artifact.provider_native_artifact_ref,
+            )?,
+            artifact_size_bytes: i64::try_from(artifact.size_bytes).unwrap_or(i64::MAX),
+            artifact_build_duration_ms: i64::try_from(artifact.build_duration.as_millis())
+                .unwrap_or(i64::MAX),
+            artifact_created_at: artifact.created_at.to_rfc3339(),
+            artifact_last_used_at: artifact.last_used_at.map(|used_at| used_at.to_rfc3339()),
+            artifact_use_count: i64::try_from(artifact.use_count).unwrap_or(i64::MAX),
+            retention_class: artifact.retention_class.as_str().to_string(),
+        };
+        let storage_json = serde_json::json!({
+            "type": "image-artifact",
+            "layer": 3,
+            "artifact_identity": artifact.id.as_str(),
+            "provider": params.provider.clone(),
+            "reference": params.provider_reference.clone(),
+        })
+        .to_string();
+        self.insert(&CreateStartingPointParams {
+            id: Some(artifact.id.as_str().to_string()),
+            kind: "clean-build".to_string(),
+            repo_url: params.repo_url.clone(),
+            base_commit: params.resolved_source_commit.clone(),
+            working_copy_patch: None,
+            storage_json,
+            disk_usage_bytes: i64::try_from(params.size_bytes).unwrap_or(i64::MAX),
+            creation_duration_ms: i64::try_from(params.build_duration.as_millis())
+                .unwrap_or(i64::MAX),
+            artifact: Some(artifact_params),
+        })
+        .await
+    }
+
+    /// Record a successful Layer-4 branch starting-point image build in the
+    /// unified starting-point artifact store.
+    ///
+    /// The row is inserted only after the provider image has been finalized by
+    /// the caller. The insert is idempotent by deterministic artifact identity:
+    /// repeated calls for the same immutable selectors return the existing row.
+    pub async fn record_layer4_branch_starting_point_artifact(
+        &self,
+        params: &RecordLayer4BranchStartingPointArtifactParams,
+    ) -> crate::Result<StartingPointRecord> {
+        use ah_domain_types::starting_point::{
+            ProviderNativeArtifactRef, StartingPointArtifact, StartingPointArtifactId,
+            StartingPointArtifactInit, StartingPointRetentionClass,
+        };
+
+        let parent_layer = StartingPointArtifactId::new(params.parent_artifact_identity.clone());
+        let mut provider_metadata = BTreeMap::new();
+        provider_metadata.insert("layer".to_string(), "4".to_string());
+        provider_metadata.insert("recipe_name".to_string(), params.recipe_name.clone());
+        provider_metadata.insert("mode".to_string(), params.mode.clone());
+        provider_metadata.insert(
+            "parent_artifact_identity".to_string(),
+            params.parent_artifact_identity.clone(),
+        );
+        provider_metadata.extend(
+            params
+                .provider_metadata
+                .iter()
+                .filter(|(key, _)| !layer4_provider_metadata_reserved_key(key.as_str()))
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+        let provider_native_artifact_ref = ProviderNativeArtifactRef {
+            provider: params.provider.clone(),
+            reference: params.provider_reference.clone(),
+            metadata: provider_metadata,
+        };
+        let artifact = StartingPointArtifact::new(StartingPointArtifactInit {
+            kind: params.artifact_kind,
+            parent_layer: Some(parent_layer),
+            recipe_cache_key: Some(params.recipe_cache_key.clone()),
+            resolved_source_commit: params.resolved_source_commit.clone(),
+            source_ref: params.source_ref.clone(),
+            execution_environment: params.execution_environment.clone(),
+            architecture: params.architecture.clone(),
+            provider_native_artifact_ref,
+            size_bytes: params.size_bytes,
+            actual_size_bytes: params.actual_size_bytes,
+            logical_size_bytes: params.logical_size_bytes,
+            cloud_storage_cost: None,
+            build_duration: params.build_duration,
+            created_at: params.created_at,
+            last_used_at: None,
+            use_count: 0,
+            retention_class: StartingPointRetentionClass::Cache,
+        });
+
+        if let Some(existing) =
+            self.get_by_artifact_identity_including_tombstoned(artifact.id.as_str()).await?
+        {
+            return Ok(existing);
+        }
+
+        let artifact_params = CreateStartingPointArtifactParams {
+            artifact_json: serde_json::to_string(&artifact)?,
+            artifact_kind: artifact.kind.as_str().to_string(),
+            artifact_identity: artifact.id.as_str().to_string(),
+            parent_artifact_identity: artifact
+                .parent_layer
+                .as_ref()
+                .map(|id| id.as_str().to_string()),
+            recipe_cache_key: artifact.recipe_cache_key.clone(),
+            resolved_source_commit: artifact.resolved_source_commit.clone(),
+            source_ref: artifact.source_ref.clone(),
+            execution_environment_json: serde_json::to_string(&artifact.execution_environment)?,
+            architecture_json: serde_json::to_string(&artifact.architecture)?,
+            provider_artifact_ref_json: serde_json::to_string(
+                &artifact.provider_native_artifact_ref,
+            )?,
+            artifact_size_bytes: i64::try_from(artifact.size_bytes).unwrap_or(i64::MAX),
+            artifact_build_duration_ms: i64::try_from(artifact.build_duration.as_millis())
+                .unwrap_or(i64::MAX),
+            artifact_created_at: artifact.created_at.to_rfc3339(),
+            artifact_last_used_at: artifact.last_used_at.map(|used_at| used_at.to_rfc3339()),
+            artifact_use_count: i64::try_from(artifact.use_count).unwrap_or(i64::MAX),
+            retention_class: artifact.retention_class.as_str().to_string(),
+        };
+        let storage_json = serde_json::json!({
+            "type": "image-artifact",
+            "layer": 4,
+            "mode": params.mode,
+            "artifact_identity": artifact.id.as_str(),
+            "parent_artifact_identity": params.parent_artifact_identity,
+            "provider": params.provider,
+            "reference": params.provider_reference,
+        })
+        .to_string();
+        let kind = if params.mode == "dirty" {
+            "dirty"
+        } else {
+            "clean-build"
+        };
+
+        self.insert(&CreateStartingPointParams {
+            id: Some(artifact.id.as_str().to_string()),
+            kind: kind.to_string(),
+            repo_url: params.repo_url.clone(),
+            base_commit: params.resolved_source_commit.clone(),
+            working_copy_patch: None,
+            storage_json,
+            disk_usage_bytes: i64::try_from(params.size_bytes).unwrap_or(i64::MAX),
+            creation_duration_ms: i64::try_from(params.build_duration.as_millis())
+                .unwrap_or(i64::MAX),
+            artifact: Some(artifact_params),
+        })
+        .await
+    }
+
+    async fn get_by_artifact_identity_including_tombstoned(
+        &self,
+        artifact_identity: &str,
+    ) -> crate::Result<Option<StartingPointRecord>> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, kind, repo_url, base_commit, working_copy_patch, storage_json,
+                   created_at, disk_usage_bytes, creation_duration_ms,
+                   status, tombstoned_at, updated_at, last_used_at, use_count,
+                   artifact_json, artifact_kind, artifact_identity,
+                   parent_artifact_identity, recipe_cache_key, resolved_source_commit,
+                   source_ref, execution_environment_json, architecture_json,
+                   provider_artifact_ref_json, artifact_size_bytes,
+                   artifact_build_duration_ms, artifact_created_at,
+                   artifact_last_used_at, artifact_use_count, retention_class
+            FROM starting_points
+            WHERE artifact_identity = ? AND tenant_id = ?
+            "#,
+        )
+        .bind(artifact_identity)
+        .bind(self.tenant.tenant_id().as_str())
+        .fetch_optional(self.pool)
+        .await?;
+
+        match row {
+            Some(row) => Ok(Some(Self::map_row(&row)?)),
+            None => Ok(None),
+        }
+    }
+
     /// Insert a new starting point record and return it.
     ///
     /// The record is automatically assigned to the tenant from the TenantContext and
@@ -5696,8 +6408,13 @@ impl<'a> StartingPointStore<'a> {
             INSERT INTO starting_points
                 (id, tenant_id, kind, repo_url, base_commit, working_copy_patch,
                  storage_json, created_at, disk_usage_bytes, creation_duration_ms,
-                 status, tombstoned_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, ?)
+                 status, tombstoned_at, updated_at, artifact_json, artifact_kind,
+                 artifact_identity, parent_artifact_identity, recipe_cache_key,
+                 resolved_source_commit, source_ref, execution_environment_json,
+                 architecture_json, provider_artifact_ref_json, artifact_size_bytes,
+                 artifact_build_duration_ms, artifact_created_at, artifact_last_used_at,
+                 artifact_use_count, retention_class)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&id)
@@ -5711,6 +6428,67 @@ impl<'a> StartingPointStore<'a> {
         .bind(params.disk_usage_bytes)
         .bind(params.creation_duration_ms)
         .bind(&now)
+        .bind(params.artifact.as_ref().map(|artifact| artifact.artifact_json.as_str()))
+        .bind(params.artifact.as_ref().map(|artifact| artifact.artifact_kind.as_str()))
+        .bind(params.artifact.as_ref().map(|artifact| artifact.artifact_identity.as_str()))
+        .bind(
+            params
+                .artifact
+                .as_ref()
+                .and_then(|artifact| artifact.parent_artifact_identity.as_deref()),
+        )
+        .bind(
+            params
+                .artifact
+                .as_ref()
+                .and_then(|artifact| artifact.recipe_cache_key.as_deref()),
+        )
+        .bind(
+            params
+                .artifact
+                .as_ref()
+                .map(|artifact| artifact.resolved_source_commit.as_str()),
+        )
+        .bind(
+            params
+                .artifact
+                .as_ref()
+                .and_then(|artifact| artifact.source_ref.as_deref()),
+        )
+        .bind(
+            params
+                .artifact
+                .as_ref()
+                .map(|artifact| artifact.execution_environment_json.as_str()),
+        )
+        .bind(params.artifact.as_ref().map(|artifact| artifact.architecture_json.as_str()))
+        .bind(
+            params
+                .artifact
+                .as_ref()
+                .map(|artifact| artifact.provider_artifact_ref_json.as_str()),
+        )
+        .bind(params.artifact.as_ref().map(|artifact| artifact.artifact_size_bytes))
+        .bind(
+            params
+                .artifact
+                .as_ref()
+                .map(|artifact| artifact.artifact_build_duration_ms),
+        )
+        .bind(
+            params
+                .artifact
+                .as_ref()
+                .map(|artifact| artifact.artifact_created_at.as_str()),
+        )
+        .bind(
+            params
+                .artifact
+                .as_ref()
+                .and_then(|artifact| artifact.artifact_last_used_at.as_deref()),
+        )
+        .bind(params.artifact.as_ref().map(|artifact| artifact.artifact_use_count))
+        .bind(params.artifact.as_ref().map(|artifact| artifact.retention_class.as_str()))
         .execute(self.pool)
         .await?;
 
@@ -5728,7 +6506,13 @@ impl<'a> StartingPointStore<'a> {
             r#"
             SELECT id, kind, repo_url, base_commit, working_copy_patch, storage_json,
                    created_at, disk_usage_bytes, creation_duration_ms,
-                   status, tombstoned_at, updated_at, last_used_at, use_count
+                   status, tombstoned_at, updated_at, last_used_at, use_count,
+                   artifact_json, artifact_kind, artifact_identity,
+                   parent_artifact_identity, recipe_cache_key, resolved_source_commit,
+                   source_ref, execution_environment_json, architecture_json,
+                   provider_artifact_ref_json, artifact_size_bytes,
+                   artifact_build_duration_ms, artifact_created_at,
+                   artifact_last_used_at, artifact_use_count, retention_class
             FROM starting_points
             WHERE id = ? AND tenant_id = ? AND status = 'active'
             "#,
@@ -5755,7 +6539,13 @@ impl<'a> StartingPointStore<'a> {
             r#"
             SELECT id, kind, repo_url, base_commit, working_copy_patch, storage_json,
                    created_at, disk_usage_bytes, creation_duration_ms,
-                   status, tombstoned_at, updated_at, last_used_at, use_count
+                   status, tombstoned_at, updated_at, last_used_at, use_count,
+                   artifact_json, artifact_kind, artifact_identity,
+                   parent_artifact_identity, recipe_cache_key, resolved_source_commit,
+                   source_ref, execution_environment_json, architecture_json,
+                   provider_artifact_ref_json, artifact_size_bytes,
+                   artifact_build_duration_ms, artifact_created_at,
+                   artifact_last_used_at, artifact_use_count, retention_class
             FROM starting_points
             WHERE id = ? AND tenant_id = ?
             "#,
@@ -5783,7 +6573,13 @@ impl<'a> StartingPointStore<'a> {
         let mut sql = String::from(
             "SELECT id, kind, repo_url, base_commit, working_copy_patch, storage_json, \
                     created_at, disk_usage_bytes, creation_duration_ms, \
-                    status, tombstoned_at, updated_at, last_used_at, use_count \
+                    status, tombstoned_at, updated_at, last_used_at, use_count, \
+                    artifact_json, artifact_kind, artifact_identity, \
+                    parent_artifact_identity, recipe_cache_key, resolved_source_commit, \
+                    source_ref, execution_environment_json, architecture_json, \
+                    provider_artifact_ref_json, artifact_size_bytes, \
+                    artifact_build_duration_ms, artifact_created_at, \
+                    artifact_last_used_at, artifact_use_count, retention_class \
              FROM starting_points \
              WHERE tenant_id = ? AND repo_url = ? AND base_commit = ? AND status = 'active'",
         );
@@ -5827,7 +6623,13 @@ impl<'a> StartingPointStore<'a> {
             r#"
             SELECT id, kind, repo_url, base_commit, working_copy_patch, storage_json,
                    created_at, disk_usage_bytes, creation_duration_ms,
-                   status, tombstoned_at, updated_at, last_used_at, use_count
+                   status, tombstoned_at, updated_at, last_used_at, use_count,
+                   artifact_json, artifact_kind, artifact_identity,
+                   parent_artifact_identity, recipe_cache_key, resolved_source_commit,
+                   source_ref, execution_environment_json, architecture_json,
+                   provider_artifact_ref_json, artifact_size_bytes,
+                   artifact_build_duration_ms, artifact_created_at,
+                   artifact_last_used_at, artifact_use_count, retention_class
             FROM starting_points
             WHERE tenant_id = ? AND repo_url = ? AND status = 'active'
             ORDER BY created_at DESC
@@ -5854,7 +6656,13 @@ impl<'a> StartingPointStore<'a> {
             r#"
             SELECT id, kind, repo_url, base_commit, working_copy_patch, storage_json,
                    created_at, disk_usage_bytes, creation_duration_ms,
-                   status, tombstoned_at, updated_at, last_used_at, use_count
+                   status, tombstoned_at, updated_at, last_used_at, use_count,
+                   artifact_json, artifact_kind, artifact_identity,
+                   parent_artifact_identity, recipe_cache_key, resolved_source_commit,
+                   source_ref, execution_environment_json, architecture_json,
+                   provider_artifact_ref_json, artifact_size_bytes,
+                   artifact_build_duration_ms, artifact_created_at,
+                   artifact_last_used_at, artifact_use_count, retention_class
             FROM starting_points
             WHERE tenant_id = ? AND status = 'active'
             ORDER BY created_at DESC
@@ -5883,7 +6691,13 @@ impl<'a> StartingPointStore<'a> {
             r#"
             SELECT id, kind, repo_url, base_commit, working_copy_patch, storage_json,
                    created_at, disk_usage_bytes, creation_duration_ms,
-                   status, tombstoned_at, updated_at, last_used_at, use_count
+                   status, tombstoned_at, updated_at, last_used_at, use_count,
+                   artifact_json, artifact_kind, artifact_identity,
+                   parent_artifact_identity, recipe_cache_key, resolved_source_commit,
+                   source_ref, execution_environment_json, architecture_json,
+                   provider_artifact_ref_json, artifact_size_bytes,
+                   artifact_build_duration_ms, artifact_created_at,
+                   artifact_last_used_at, artifact_use_count, retention_class
             FROM starting_points
             WHERE tenant_id = ?
             ORDER BY created_at DESC
@@ -5974,7 +6788,13 @@ impl<'a> StartingPointStore<'a> {
     /// Expects columns in the order returned by the standard SELECT list:
     ///   id(0), kind(1), repo_url(2), base_commit(3), working_copy_patch(4),
     ///   storage_json(5), created_at(6), disk_usage_bytes(7), creation_duration_ms(8),
-    ///   status(9), tombstoned_at(10), updated_at(11), last_used_at(12), use_count(13)
+    ///   status(9), tombstoned_at(10), updated_at(11), last_used_at(12), use_count(13),
+    ///   artifact_json(14), artifact_kind(15), artifact_identity(16),
+    ///   parent_artifact_identity(17), recipe_cache_key(18), resolved_source_commit(19),
+    ///   source_ref(20), execution_environment_json(21), architecture_json(22),
+    ///   provider_artifact_ref_json(23), artifact_size_bytes(24),
+    ///   artifact_build_duration_ms(25), artifact_created_at(26),
+    ///   artifact_last_used_at(27), artifact_use_count(28), retention_class(29)
     fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<StartingPointRecord> {
         Ok(StartingPointRecord {
             id: row.try_get(0)?,
@@ -5991,6 +6811,22 @@ impl<'a> StartingPointStore<'a> {
             updated_at: row.try_get(11)?,
             last_used_at: row.try_get(12)?,
             use_count: row.try_get(13)?,
+            artifact_json: row.try_get(14)?,
+            artifact_kind: row.try_get(15)?,
+            artifact_identity: row.try_get(16)?,
+            parent_artifact_identity: row.try_get(17)?,
+            recipe_cache_key: row.try_get(18)?,
+            resolved_source_commit: row.try_get(19)?,
+            source_ref: row.try_get(20)?,
+            execution_environment_json: row.try_get(21)?,
+            architecture_json: row.try_get(22)?,
+            provider_artifact_ref_json: row.try_get(23)?,
+            artifact_size_bytes: row.try_get(24)?,
+            artifact_build_duration_ms: row.try_get(25)?,
+            artifact_created_at: row.try_get(26)?,
+            artifact_last_used_at: row.try_get(27)?,
+            artifact_use_count: row.try_get(28)?,
+            retention_class: row.try_get(29)?,
         })
     }
 
@@ -6045,9 +6881,20 @@ impl<'a> StartingPointStore<'a> {
 
         sqlx::query(
             "UPDATE starting_points \
-             SET use_count = use_count + 1, last_used_at = ?, updated_at = ? \
+             SET use_count = use_count + 1, \
+                 last_used_at = ?, \
+                 artifact_use_count = CASE \
+                     WHEN artifact_identity IS NULL THEN artifact_use_count \
+                     ELSE COALESCE(artifact_use_count, 0) + 1 \
+                 END, \
+                 artifact_last_used_at = CASE \
+                     WHEN artifact_identity IS NULL THEN artifact_last_used_at \
+                     ELSE ? \
+                 END, \
+                 updated_at = ? \
              WHERE id = ? AND tenant_id = ? AND status = 'active'",
         )
+        .bind(&now)
         .bind(&now)
         .bind(&now)
         .bind(id)
@@ -6057,6 +6904,13 @@ impl<'a> StartingPointStore<'a> {
 
         Ok(())
     }
+}
+
+fn layer4_provider_metadata_reserved_key(key: &str) -> bool {
+    matches!(
+        key,
+        "layer" | "recipe_name" | "mode" | "parent_artifact_identity"
+    )
 }
 
 // =============================================================================

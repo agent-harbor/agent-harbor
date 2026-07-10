@@ -456,6 +456,8 @@ fn event_type_name(event: &ah_scenario_format::TimelineEvent) -> &'static str {
         TimelineEvent::AgentQuestion { .. } => "AgentQuestion",
         TimelineEvent::AgentFileReads { .. } => "AgentFileReads",
         TimelineEvent::SetMode { .. } => "SetMode",
+        TimelineEvent::EnterPlanMode { .. } => "EnterPlanMode",
+        TimelineEvent::EnterMode { .. } => "EnterMode",
         TimelineEvent::SetModel { .. } => "SetModel",
         TimelineEvent::UserCancelSession { .. } => "UserCancelSession",
         TimelineEvent::Status { .. } => "Status",

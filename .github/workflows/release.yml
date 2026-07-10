@@ -1337,6 +1337,14 @@ jobs:
         run: |
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\assert-ah-webui-embedded.ps1 -AhBin target\x86_64-pc-windows-msvc\release\ah.exe
 
+      # Stronger packaging proof: install the generated NSIS package into a
+      # temporary directory, then smoke the installed resources\cli\ah.exe. This
+      # catches installer extraction/layout regressions that the direct build
+      # output smoke above cannot.
+      - name: Verify Windows NSIS install serves the embedded WebUI
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\assert-ah-webui-installed-windows.ps1
+
       # Post-build Authenticode signing. `sign-windows-local.sh` auto-selects
       # Azure Artifact Signing mode when AZURE_CODE_SIGNING_ENDPOINT is set
       # (it signs the already-built .exe/.msi via signtool + the Azure dlib).

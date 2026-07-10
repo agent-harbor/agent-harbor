@@ -190,39 +190,41 @@ pub fn build_devcontainer_image(
     if uses_sibling_dockerfile {
         materialize_recipe_root_context(recipe, recipe_root, &context_dir)?;
     }
-    if recipe.stages.iter().any(|stage| !stage.shares.is_empty()) {
+    if recipe.execution_stages().into_iter().any(|stage| !stage.shares.is_empty()) {
         materialize_stage_share_contexts(recipe, recipe_root, &context_dir)?;
     }
 
-    // Copy each stage's `script` into the build context so the
-    // generated `COPY` lines resolve. The dest path mirrors the
-    // recipe-relative path so debugging is straightforward.
-    for stage in &recipe.stages {
-        let src = recipe_root.join(&stage.script);
-        if !src.exists() {
-            return Err(DockerBuildError::ScriptMissing {
-                stage: stage.name.clone(),
-                path: src,
-            });
-        }
-        // If the script is already under `scripts/` it was copied
-        // by the recursive copy above; skip the duplicate.
-        let rel = match src.strip_prefix(recipe_root) {
-            Ok(r) => r.to_path_buf(),
-            Err(_) => PathBuf::from(format!("stages/{}.sh", stage.name)),
-        };
-        let dest = context_dir.join(&rel);
-        if dest.exists() {
-            continue;
-        }
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| DockerBuildError::Io {
-                message: format!("mkdir {parent:?}: {e}"),
+    // Copy each stage action script into the build context so the generated
+    // `COPY` lines resolve. The dest path mirrors the recipe-relative path so
+    // debugging is straightforward.
+    for stage in recipe.execution_stages() {
+        for script in stage.idempotence_script_paths() {
+            let src = recipe_root.join(script);
+            if !src.exists() {
+                return Err(DockerBuildError::ScriptMissing {
+                    stage: stage.name.clone(),
+                    path: src,
+                });
+            }
+            // If the script is already under `scripts/` it was copied
+            // by the recursive copy above; skip the duplicate.
+            let rel = match src.strip_prefix(recipe_root) {
+                Ok(r) => r.to_path_buf(),
+                Err(_) => PathBuf::from(format!("stages/{}.sh", stage.name)),
+            };
+            let dest = context_dir.join(&rel);
+            if dest.exists() {
+                continue;
+            }
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| DockerBuildError::Io {
+                    message: format!("mkdir {parent:?}: {e}"),
+                })?;
+            }
+            std::fs::copy(&src, &dest).map_err(|e| DockerBuildError::Io {
+                message: format!("copy {src:?} -> {dest:?}: {e}"),
             })?;
         }
-        std::fs::copy(&src, &dest).map_err(|e| DockerBuildError::Io {
-            message: format!("copy {src:?} -> {dest:?}: {e}"),
-        })?;
     }
 
     // 4. Optionally run `docker build`.
@@ -327,7 +329,7 @@ fn docker_build_argv(
         argv.push(format!("{k}={v}"));
     }
     // Build-args from the recipe's [stage.env] blocks.
-    for stage in &recipe.stages {
+    for stage in recipe.execution_stages() {
         for (k, v) in &stage.env.0 {
             argv.push("--build-arg".to_string());
             argv.push(format!("{k}={v}"));
@@ -523,7 +525,7 @@ fn materialize_stage_share_contexts(
     context_dir: &Path,
 ) -> Result<(), DockerBuildError> {
     let mut seen = std::collections::BTreeSet::new();
-    for share in recipe.stages.iter().flat_map(|stage| stage.shares.iter()) {
+    for share in recipe.execution_stages().into_iter().flat_map(|stage| stage.shares.iter()) {
         if !seen.insert(share.tag.clone()) {
             continue;
         }
@@ -760,10 +762,12 @@ fn git_submodule_paths(recipe_root: &Path) -> Result<Vec<PathBuf>, DockerBuildEr
 
 fn recipe_declared_context_inputs(recipe: &Recipe) -> Vec<PathBuf> {
     recipe
-        .stages
-        .iter()
+        .execution_stages()
+        .into_iter()
         .flat_map(|stage| {
-            std::iter::once(stage.script.as_str())
+            stage
+                .idempotence_script_paths()
+                .into_iter()
                 .chain(stage.cache_key_inputs.iter().map(std::string::String::as_str))
         })
         .filter_map(|raw| normalize_context_relative_path(Path::new(raw)))
@@ -994,7 +998,7 @@ fn materialize_stage_host_files(
     context_dir: &Path,
 ) -> Result<DockerStageHostFiles, DockerBuildError> {
     let mut files = DockerStageHostFiles::new();
-    for stage in &recipe.stages {
+    for stage in recipe.execution_stages() {
         for (index, host_file) in stage.host_files.iter().enumerate() {
             let Some(source_path) = resolve_env_path(&host_file.source) else {
                 if host_file.optional {
@@ -1152,17 +1156,9 @@ fn render_dockerfile_from_scratch_and_host_files(
         recipe.recipe.name, recipe.base.image,
     ));
     s.push_str("WORKDIR /tmp/ah-vm-build\n");
-    for stage in &recipe.stages {
+    for stage in recipe.execution_stages() {
         append_stage_shares(&mut s, stage);
-        s.push_str(&format!(
-            "# stage: {}\nCOPY {} /tmp/ah-vm-build/{}-script.sh\n",
-            stage.name, stage.script, stage.name,
-        ));
-        s.push_str("USER root\n");
-        s.push_str(&format!(
-            "RUN chmod +x /tmp/ah-vm-build/{name}-script.sh\n",
-            name = stage.name,
-        ));
+        append_stage_action_copies(&mut s, stage, "stage");
         append_stage_host_files(&mut s, stage, host_files);
         if let Some(user) = &stage.user {
             s.push_str(&format!("USER {user}\n"));
@@ -1192,17 +1188,9 @@ fn render_dockerfile_with_sibling_and_host_files(
         "\n# Appended by ah-vm-recipe::docker — recipe: {}\n",
         recipe.recipe.name,
     ));
-    for stage in &recipe.stages {
+    for stage in recipe.execution_stages() {
         append_stage_shares(&mut s, stage);
-        s.push_str(&format!(
-            "# probe-stage: {}\nCOPY {} /tmp/ah-vm-build/{}-script.sh\n",
-            stage.name, stage.script, stage.name,
-        ));
-        s.push_str("USER root\n");
-        s.push_str(&format!(
-            "RUN chmod +x /tmp/ah-vm-build/{name}-script.sh\n",
-            name = stage.name,
-        ));
+        append_stage_action_copies(&mut s, stage, "probe-stage");
         append_stage_host_files(&mut s, stage, host_files);
         if let Some(user) = &stage.user {
             s.push_str(&format!("USER {user}\n"));
@@ -1222,19 +1210,25 @@ fn append_output_env(s: &mut String, recipe: &Recipe) {
 
 fn append_final_workdir(s: &mut String, recipe: &Recipe) {
     if let Some(workdir) = recipe
-        .stages
-        .iter()
+        .execution_stages()
+        .into_iter()
         .rev()
         .find_map(|stage| stage.env.0.get("AH_PROJECT_BUILD_ROOT"))
-        .or_else(|| recipe.stages.iter().rev().find_map(|stage| stage.env.0.get("AH_PROJECT_ROOT")))
+        .or_else(|| {
+            recipe
+                .execution_stages()
+                .into_iter()
+                .rev()
+                .find_map(|stage| stage.env.0.get("AH_PROJECT_ROOT"))
+        })
     {
         s.push_str(&format!("WORKDIR {workdir}\n"));
         return;
     }
 
     if let Some(tag) = recipe
-        .stages
-        .iter()
+        .execution_stages()
+        .into_iter()
         .flat_map(|stage| stage.shares.iter())
         .map(|share| share.tag.as_str())
         .next()
@@ -1250,10 +1244,66 @@ fn append_stage_run(s: &mut String, stage: &crate::schema::Stage) {
         s.push_str(&env_prefix);
         s.push(' ');
     }
-    s.push_str(&format!(
-        "/tmp/ah-vm-build/{name}-script.sh\n",
-        name = stage.name,
-    ));
+    if stage.has_explicit_idempotence() {
+        s.push_str(&format!(
+            "sh -eu -c {}\n",
+            shell_quote(&stage_idempotence_shell(stage))
+        ));
+    } else {
+        s.push_str(&format!(
+            "/tmp/ah-vm-build/{name}-script.sh\n",
+            name = stage.name,
+        ));
+    }
+}
+
+fn append_stage_action_copies(s: &mut String, stage: &crate::schema::Stage, label: &str) {
+    if stage.has_explicit_idempotence() {
+        s.push_str(&format!(
+            "# {label}: {} (check/repair/verify)\n",
+            stage.name
+        ));
+        for (phase, script) in stage_action_scripts(stage) {
+            s.push_str(&format!(
+                "COPY {} /tmp/ah-vm-build/{}-{phase}.sh\n",
+                script, stage.name,
+            ));
+        }
+        s.push_str("USER root\n");
+        s.push_str(&format!(
+            "RUN chmod +x /tmp/ah-vm-build/{name}-check.sh /tmp/ah-vm-build/{name}-repair.sh /tmp/ah-vm-build/{name}-verify.sh\n",
+            name = stage.name,
+        ));
+    } else {
+        s.push_str(&format!(
+            "# {label}: {}\nCOPY {} /tmp/ah-vm-build/{}-script.sh\n",
+            stage.name, stage.script, stage.name,
+        ));
+        s.push_str("USER root\n");
+        s.push_str(&format!(
+            "RUN chmod +x /tmp/ah-vm-build/{name}-script.sh\n",
+            name = stage.name,
+        ));
+    }
+}
+
+fn stage_action_scripts(stage: &crate::schema::Stage) -> Vec<(&'static str, &str)> {
+    let mut scripts = Vec::new();
+    if let Some(script) = stage.check_script() {
+        scripts.push(("check", script));
+    }
+    scripts.push(("repair", stage.repair_script()));
+    if let Some(script) = stage.verify_script() {
+        scripts.push(("verify", script));
+    }
+    scripts
+}
+
+fn stage_idempotence_shell(stage: &crate::schema::Stage) -> String {
+    let check = format!("/tmp/ah-vm-build/{}-check.sh", stage.name);
+    let repair = format!("/tmp/ah-vm-build/{}-repair.sh", stage.name);
+    let verify = format!("/tmp/ah-vm-build/{}-verify.sh", stage.name);
+    format!("if ! {check}; then {repair}; fi; {verify}")
 }
 
 fn append_stage_host_files(
@@ -1483,25 +1533,33 @@ struct DockerImageInspect {
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct DockerImageConfig {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     env: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     user: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     working_dir: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     entrypoint: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     cmd: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     labels: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct DockerRootFs {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     layers: Vec<String>,
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de> + Default,
+{
+    Ok(<Option<T> as serde::Deserialize>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 fn flatten_image_if_layer_chain_is_deep(
@@ -2350,6 +2408,33 @@ tags = ["latest"]
     }
 
     #[test]
+    fn docker_image_inspect_accepts_nullable_config_fields() {
+        let parsed: Vec<DockerImageInspect> = serde_json::from_str(
+            r#"[{
+              "Config": {
+                "Env": null,
+                "User": "",
+                "WorkingDir": "/workspaces/demo",
+                "Entrypoint": null,
+                "Cmd": null,
+                "Labels": null
+              },
+              "RootFS": {
+                "Layers": null
+              }
+            }]"#,
+        )
+        .expect("Docker inspect JSON with nullable config fields should parse");
+
+        assert!(parsed[0].config.env.is_empty());
+        assert_eq!(parsed[0].config.working_dir, "/workspaces/demo");
+        assert!(parsed[0].config.entrypoint.is_none());
+        assert!(parsed[0].config.cmd.is_none());
+        assert!(parsed[0].config.labels.is_empty());
+        assert!(parsed[0].root_fs.layers.is_empty());
+    }
+
+    #[test]
     fn docker_build_argv_streams_plain_progress_for_docker_only() {
         let recipe = Recipe::from_str(DC_RECIPE_WITH_SHARE).unwrap();
         let mut build_args = HashMap::new();
@@ -2527,6 +2612,100 @@ AH_AGENT_NIX_DEVELOP = "auto"
     }
 
     #[test]
+    fn test_recipe_lowering_dockerfile_matches_vm_stage_order() {
+        let recipe = Recipe::from_str(
+            r#"
+[recipe]
+name = "demo-dc"
+description = "layered"
+output_image_pattern = "demo-dc"
+
+[base]
+kind = "devcontainer"
+image = "debian:12-slim"
+family = "linux-debian-12"
+
+[[layer3.stage]]
+name = "project-image"
+script = "stages/l3-repair.sh"
+user = "root"
+
+[layer3.stage.idempotence.check]
+script = "stages/l3-check.sh"
+
+[layer3.stage.idempotence.repair]
+script = "stages/l3-repair.sh"
+
+[layer3.stage.idempotence.verify]
+script = "stages/l3-verify.sh"
+
+[layer3.stage.env]
+PROJECT_ENV = "layer3"
+
+[[layer4.stage]]
+name = "starting-point"
+script = "stages/l4-repair.sh"
+user = "root"
+
+[layer4.stage.idempotence.check]
+script = "stages/l4-check.sh"
+
+[layer4.stage.idempotence.repair]
+script = "stages/l4-repair.sh"
+
+[layer4.stage.idempotence.verify]
+script = "stages/l4-verify.sh"
+
+[layer4.stage.env]
+POINT_ENV = "layer4"
+
+[output]
+tags = ["latest"]
+"#,
+        )
+        .expect("layered devcontainer recipe parses");
+
+        let vm_order = recipe
+            .execution_stages()
+            .into_iter()
+            .map(|stage| stage.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(vm_order, vec!["project-image", "starting-point"]);
+
+        let df = render_dockerfile_from_scratch(&recipe);
+        let l3_pos = df.find("# stage: project-image").expect("Layer-3 stage rendered");
+        let l4_pos = df.find("# stage: starting-point").expect("Layer-4 stage rendered");
+        assert!(
+            l3_pos < l4_pos,
+            "Dockerfile lowering must preserve VM execution order:\n{df}"
+        );
+
+        for stage in ["project-image", "starting-point"] {
+            let check = df
+                .find(&format!("/tmp/ah-vm-build/{stage}-check.sh"))
+                .unwrap_or_else(|| panic!("{stage} check script rendered"));
+            let repair = df
+                .find(&format!("/tmp/ah-vm-build/{stage}-repair.sh"))
+                .unwrap_or_else(|| panic!("{stage} repair script rendered"));
+            let verify = df
+                .find(&format!("/tmp/ah-vm-build/{stage}-verify.sh"))
+                .unwrap_or_else(|| panic!("{stage} verify script rendered"));
+            assert!(
+                check < repair && repair < verify,
+                "Dockerfile must lower {stage} as check -> repair -> verify:\n{df}"
+            );
+        }
+        assert!(
+            df.contains("RUN PROJECT_ENV='layer3' sh -eu -c"),
+            "Layer-3 env must be preserved in Dockerfile lowering:\n{df}"
+        );
+        assert!(
+            df.contains("RUN POINT_ENV='layer4' sh -eu -c"),
+            "Layer-4 env must be preserved in Dockerfile lowering:\n{df}"
+        );
+    }
+
+    #[test]
     fn render_only_mode_materialises_dockerfile_and_scripts() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -2633,6 +2812,12 @@ tags = ["latest"]
         );
     }
 
+    // The `strip` binary invoked by `strip=true` host_file processing is a
+    // GNU/binutils tool that ships on Linux/macOS but not on Windows. There is
+    // no equivalent on Windows in the standard toolchain, and the assertion
+    // (stripped executable is smaller than source) has nothing to check without
+    // it. Gate to the platforms where the toolchain is available.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn render_only_mode_strips_requested_host_file_executables() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2919,6 +3104,19 @@ tags = ["latest"]
         );
     }
 
+    // This test asserts on the exact byte content of gitlink files that get
+    // rewritten by `normalize_submodule_gitdirs`. Those rewrites use
+    // `PathBuf::display()`, which yields OS-native separators (`\` on
+    // Windows, `/` elsewhere), while the assertions hardcode POSIX
+    // separators. The Docker context these files land in is later consumed
+    // by a Linux Docker daemon, so on Linux/macOS the assertion matches the
+    // committed behavior; on Windows the string form differs from the
+    // committed expectation and there is no host-side git flow that reads
+    // these files. Gate the test to the platforms whose separator matches
+    // the invariant; the underlying rewrite continues to run on Windows and
+    // any Docker build there sends its context to a Linux daemon that
+    // accepts either separator style.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn render_only_mode_preserves_git_metadata_but_skips_other_dotdirs() {
         let tmp = tempfile::tempdir().unwrap();

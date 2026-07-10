@@ -23,6 +23,7 @@
 //! - SSL certificates can be verified via `SslMode::VerifyCa` or `SslMode::VerifyFull`
 //! - Connection strings should never be logged with credentials included
 
+use fs2::FileExt;
 use sha2::{Digest, Sha384};
 use sqlx::{
     AnyPool, ConnectOptions,
@@ -38,14 +39,78 @@ use std::time::Duration;
 // Ensure sqlx drivers are installed exactly once
 static INSTALL_DRIVERS: Once = Once::new();
 
-const PLATFORM_SCHEMA_REWRITE_VERSION: i64 = 20260419000001;
-const PLATFORM_SCHEMA_REWRITE_DESCRIPTION: &str = "platform schema";
-const LEGACY_SQLITE_PLATFORM_SCHEMA_CHECKSUM_HEX: &str = "c171123d554f55bd8c0ca9f8b15eb32c42d9f42e023a4908ebf1912e6fe843298b4219f0a3a1587e834ba77252a38cdc";
-const LEGACY_POSTGRES_PLATFORM_SCHEMA_CHECKSUM_HEX: &str = "eb7044191bf2a53327c2eb4525f6e4b454d562025e99875ca2c30ecc2b7f16617768bea76c0af15392c4818e3415d113";
-const CURRENT_SQLITE_PLATFORM_SCHEMA_SQL: &[u8] =
-    include_bytes!("../migrations/20260419000001_platform_schema.up.sql");
-const CURRENT_POSTGRES_PLATFORM_SCHEMA_SQL: &[u8] =
-    include_bytes!("../migrations/postgres/20260419000001_platform_schema.up.sql");
+const SQLITE_MIGRATION_ACQUIRE_TIMEOUT_FLOOR_SECS: u64 = 240;
+
+#[derive(Debug, Clone, Copy)]
+struct MigrationChecksumRewrite {
+    version: i64,
+    description: &'static str,
+    label: &'static str,
+    legacy_sqlite_checksum_hex: &'static str,
+    legacy_postgres_checksum_hex: &'static str,
+    current_sqlite_sql: &'static [u8],
+    current_postgres_sql: &'static [u8],
+}
+
+impl MigrationChecksumRewrite {
+    fn legacy_sqlite_checksum(self) -> Vec<u8> {
+        decode_checksum_hex(self.legacy_sqlite_checksum_hex)
+    }
+
+    fn legacy_postgres_checksum(self) -> Vec<u8> {
+        decode_checksum_hex(self.legacy_postgres_checksum_hex)
+    }
+
+    fn current_sqlite_checksum(self) -> Vec<u8> {
+        sha384_checksum(self.current_sqlite_sql)
+    }
+
+    fn current_postgres_checksum(self) -> Vec<u8> {
+        sha384_checksum(self.current_postgres_sql)
+    }
+}
+
+const PLATFORM_SCHEMA_REWRITE: MigrationChecksumRewrite = MigrationChecksumRewrite {
+    version: 20260419000001,
+    description: "platform schema",
+    label: "platform-schema",
+    legacy_sqlite_checksum_hex: "c171123d554f55bd8c0ca9f8b15eb32c42d9f42e023a4908ebf1912e6fe843298b4219f0a3a1587e834ba77252a38cdc",
+    legacy_postgres_checksum_hex: "eb7044191bf2a53327c2eb4525f6e4b454d562025e99875ca2c30ecc2b7f16617768bea76c0af15392c4818e3415d113",
+    current_sqlite_sql: include_bytes!("../migrations/20260419000001_platform_schema.up.sql"),
+    current_postgres_sql: include_bytes!(
+        "../migrations/postgres/20260419000001_platform_schema.up.sql"
+    ),
+};
+
+const VAULT_DEVICES_REWRITE: MigrationChecksumRewrite = MigrationChecksumRewrite {
+    version: 20260616000001,
+    description: "add vault devices",
+    label: "vault-devices",
+    legacy_sqlite_checksum_hex: "7b9b9763ac26f440161fd8cf8c485dcccb0d5489fe68bb331dae0fdd9c6130d97e918b81500dfb9bffdb5b0ec87652e0",
+    legacy_postgres_checksum_hex: "4cc6f9c050e17536f6acc705e0cc2cdef1d29f4f0cd0f4f096ea5786b23a3ead77de06d161788e5cf08564ff8efea99d",
+    current_sqlite_sql: include_bytes!("../migrations/20260616000001_add_vault_devices.up.sql"),
+    current_postgres_sql: include_bytes!(
+        "../migrations/postgres/20260616000001_add_vault_devices.up.sql"
+    ),
+};
+
+const VAULT_OBJECTS_REWRITE: MigrationChecksumRewrite = MigrationChecksumRewrite {
+    version: 20260616000002,
+    description: "add vault objects",
+    label: "vault-objects",
+    legacy_sqlite_checksum_hex: "c643c392257f0c019b89a0e56d439b25cdc427f4912ef5c293b7f82b6757ac5d5c7f2cc120fc25a3c98bfed8729a1f41",
+    legacy_postgres_checksum_hex: "151c1dcfa118bf934444f8cc0ddad615a22d46b99b111359d31a48140515737b53fe9525e9899cd3f821372bbd22415a",
+    current_sqlite_sql: include_bytes!("../migrations/20260616000002_add_vault_objects.up.sql"),
+    current_postgres_sql: include_bytes!(
+        "../migrations/postgres/20260616000002_add_vault_objects.up.sql"
+    ),
+};
+
+const KNOWN_MIGRATION_CHECKSUM_REWRITES: &[MigrationChecksumRewrite] = &[
+    PLATFORM_SCHEMA_REWRITE,
+    VAULT_DEVICES_REWRITE,
+    VAULT_OBJECTS_REWRITE,
+];
 
 /// Install sqlx::any drivers if not already installed.
 ///
@@ -79,23 +144,93 @@ fn decode_checksum_hex(hex: &str) -> Vec<u8> {
         .collect()
 }
 
-fn legacy_sqlite_platform_schema_checksum() -> Vec<u8> {
-    decode_checksum_hex(LEGACY_SQLITE_PLATFORM_SCHEMA_CHECKSUM_HEX)
+fn sqlite_file_path_from_url(url: &str) -> Option<PathBuf> {
+    let raw_path = url.strip_prefix("sqlite:")?;
+    let (raw_path, query) =
+        raw_path.split_once('?').map_or((raw_path, ""), |(path, query)| (path, query));
+    if query.split('&').any(|part| part == "mode=memory") {
+        return None;
+    }
+    let raw_path = raw_path.strip_prefix("file:").unwrap_or(raw_path);
+    if raw_path.is_empty() || raw_path == ":memory:" || raw_path.starts_with(":memory:?") {
+        return None;
+    }
+    Some(PathBuf::from(raw_path))
 }
 
-fn legacy_postgres_platform_schema_checksum() -> Vec<u8> {
-    decode_checksum_hex(LEGACY_POSTGRES_PLATFORM_SCHEMA_CHECKSUM_HEX)
+fn sqlite_url_is_memory(url: &str) -> bool {
+    let Some(raw_path) = url.strip_prefix("sqlite:") else {
+        return false;
+    };
+    let (raw_path, query) =
+        raw_path.split_once('?').map_or((raw_path, ""), |(path, query)| (path, query));
+    if query.split('&').any(|part| part == "mode=memory") {
+        return true;
+    }
+    let raw_path = raw_path.strip_prefix("file:").unwrap_or(raw_path);
+    raw_path == ":memory:" || raw_path.starts_with(":memory:?")
 }
 
-fn current_sqlite_platform_schema_checksum() -> Vec<u8> {
-    sha384_checksum(CURRENT_SQLITE_PLATFORM_SCHEMA_SQL)
+fn unique_sqlite_memory_url() -> String {
+    format!(
+        "sqlite:file:ah-memory-{}?mode=memory&cache=shared",
+        uuid::Uuid::new_v4().as_simple()
+    )
 }
 
-fn current_postgres_platform_schema_checksum() -> Vec<u8> {
-    sha384_checksum(CURRENT_POSTGRES_PLATFORM_SCHEMA_SQL)
+fn sqlite_migration_acquire_timeout(config: &PoolConfig) -> Duration {
+    Duration::from_secs(config.connect_timeout.max(SQLITE_MIGRATION_ACQUIRE_TIMEOUT_FLOOR_SECS))
 }
 
-async fn repair_known_platform_schema_checksum_for_sqlite(pool: &SqlitePool) -> crate::Result<()> {
+fn sqlite_migration_lock_path(db_path: &Path) -> PathBuf {
+    let file_name = db_path.file_name().and_then(|name| name.to_str()).unwrap_or("state.db");
+    db_path.with_file_name(format!("{file_name}.migrate.lock"))
+}
+
+async fn acquire_sqlite_migration_lock(url: &str) -> crate::Result<Option<std::fs::File>> {
+    let Some(db_path) = sqlite_file_path_from_url(url) else {
+        return Ok(None);
+    };
+    let lock_path = sqlite_migration_lock_path(&db_path);
+    tokio::task::spawn_blocking(move || -> crate::Result<Option<std::fs::File>> {
+        if let Some(parent) = lock_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    crate::Error::generic(format!(
+                        "Failed to create SQLite migration lock directory {}: {}",
+                        parent.display(),
+                        e
+                    ))
+                })?;
+            }
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| {
+                crate::Error::generic(format!(
+                    "Failed to open SQLite migration lock {}: {}",
+                    lock_path.display(),
+                    e
+                ))
+            })?;
+        file.lock_exclusive().map_err(|e| {
+            crate::Error::generic(format!(
+                "Failed to lock SQLite migration lock {}: {}",
+                lock_path.display(),
+                e
+            ))
+        })?;
+        Ok(Some(file))
+    })
+    .await
+    .map_err(|e| crate::Error::generic(format!("SQLite migration lock task failed: {e}")))?
+}
+
+async fn repair_known_migration_checksums_for_sqlite(pool: &SqlitePool) -> crate::Result<()> {
     let migrations_table_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
     )
@@ -112,16 +247,27 @@ async fn repair_known_platform_schema_checksum_for_sqlite(pool: &SqlitePool) -> 
         return Ok(());
     }
 
+    for rewrite in KNOWN_MIGRATION_CHECKSUM_REWRITES {
+        repair_known_migration_checksum_for_sqlite(pool, *rewrite).await?;
+    }
+
+    Ok(())
+}
+
+async fn repair_known_migration_checksum_for_sqlite(
+    pool: &SqlitePool,
+    rewrite: MigrationChecksumRewrite,
+) -> crate::Result<()> {
     let applied: Option<(String, i64, Vec<u8>)> = sqlx::query_as(
         "SELECT description, success, checksum FROM _sqlx_migrations WHERE version = ?",
     )
-    .bind(PLATFORM_SCHEMA_REWRITE_VERSION)
+    .bind(rewrite.version)
     .fetch_optional(pool)
     .await
     .map_err(|e| {
         crate::Error::generic(format!(
-            "Failed to inspect SQLite platform-schema migration metadata: {}",
-            e
+            "Failed to inspect SQLite {} migration metadata: {}",
+            rewrite.label, e
         ))
     })?;
 
@@ -129,39 +275,40 @@ async fn repair_known_platform_schema_checksum_for_sqlite(pool: &SqlitePool) -> 
         return Ok(());
     };
 
-    if description != PLATFORM_SCHEMA_REWRITE_DESCRIPTION
+    if description != rewrite.description
         || success == 0
-        || checksum != legacy_sqlite_platform_schema_checksum()
+        || checksum != rewrite.legacy_sqlite_checksum()
     {
         return Ok(());
     }
 
-    let current_checksum = current_sqlite_platform_schema_checksum();
+    let current_checksum = rewrite.current_sqlite_checksum();
     let result =
         sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = ? AND checksum = ?")
             .bind(current_checksum)
-            .bind(PLATFORM_SCHEMA_REWRITE_VERSION)
+            .bind(rewrite.version)
             .bind(checksum)
             .execute(pool)
             .await
             .map_err(|e| {
                 crate::Error::generic(format!(
-                    "Failed to repair SQLite platform-schema migration checksum: {}",
-                    e
+                    "Failed to repair SQLite {} migration checksum: {}",
+                    rewrite.label, e
                 ))
             })?;
 
     if result.rows_affected() > 0 {
         tracing::warn!(
-            version = PLATFORM_SCHEMA_REWRITE_VERSION,
-            "repaired known SQLx checksum mismatch for rewritten SQLite platform schema migration"
+            version = rewrite.version,
+            migration = rewrite.label,
+            "repaired known SQLx checksum mismatch for rewritten SQLite migration"
         );
     }
 
     Ok(())
 }
 
-async fn repair_known_platform_schema_checksum_for_postgres(pool: &PgPool) -> crate::Result<()> {
+async fn repair_known_migration_checksums_for_postgres(pool: &PgPool) -> crate::Result<()> {
     let migrations_table_name: Option<String> =
         sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations')::text")
             .fetch_one(pool)
@@ -177,16 +324,27 @@ async fn repair_known_platform_schema_checksum_for_postgres(pool: &PgPool) -> cr
         return Ok(());
     }
 
+    for rewrite in KNOWN_MIGRATION_CHECKSUM_REWRITES {
+        repair_known_migration_checksum_for_postgres(pool, *rewrite).await?;
+    }
+
+    Ok(())
+}
+
+async fn repair_known_migration_checksum_for_postgres(
+    pool: &PgPool,
+    rewrite: MigrationChecksumRewrite,
+) -> crate::Result<()> {
     let applied: Option<(String, bool, Vec<u8>)> = sqlx::query_as(
         "SELECT description, success, checksum FROM _sqlx_migrations WHERE version = $1",
     )
-    .bind(PLATFORM_SCHEMA_REWRITE_VERSION)
+    .bind(rewrite.version)
     .fetch_optional(pool)
     .await
     .map_err(|e| {
         crate::Error::generic(format!(
-            "Failed to inspect PostgreSQL platform-schema migration metadata: {}",
-            e
+            "Failed to inspect PostgreSQL {} migration metadata: {}",
+            rewrite.label, e
         ))
     })?;
 
@@ -194,33 +352,34 @@ async fn repair_known_platform_schema_checksum_for_postgres(pool: &PgPool) -> cr
         return Ok(());
     };
 
-    if description != PLATFORM_SCHEMA_REWRITE_DESCRIPTION
+    if description != rewrite.description
         || !success
-        || checksum != legacy_postgres_platform_schema_checksum()
+        || checksum != rewrite.legacy_postgres_checksum()
     {
         return Ok(());
     }
 
-    let current_checksum = current_postgres_platform_schema_checksum();
+    let current_checksum = rewrite.current_postgres_checksum();
     let result = sqlx::query(
         "UPDATE _sqlx_migrations SET checksum = $1 WHERE version = $2 AND checksum = $3",
     )
     .bind(current_checksum)
-    .bind(PLATFORM_SCHEMA_REWRITE_VERSION)
+    .bind(rewrite.version)
     .bind(checksum)
     .execute(pool)
     .await
     .map_err(|e| {
         crate::Error::generic(format!(
-            "Failed to repair PostgreSQL platform-schema migration checksum: {}",
-            e
+            "Failed to repair PostgreSQL {} migration checksum: {}",
+            rewrite.label, e
         ))
     })?;
 
     if result.rows_affected() > 0 {
         tracing::warn!(
-            version = PLATFORM_SCHEMA_REWRITE_VERSION,
-            "repaired known SQLx checksum mismatch for rewritten PostgreSQL platform schema migration"
+            version = rewrite.version,
+            migration = rewrite.label,
+            "repaired known SQLx checksum mismatch for rewritten PostgreSQL migration"
         );
     }
 
@@ -725,18 +884,31 @@ impl Database {
         // For in-memory databases, we use SQLite's shared memory mode to ensure
         // the database persists across connections. The format is:
         // "sqlite:file::memory:?mode=memory&cache=shared"
-        let is_in_memory = backend == DatabaseBackend::Sqlite && url.ends_with(":memory:");
+        let is_in_memory = backend == DatabaseBackend::Sqlite && sqlite_url_is_memory(url);
 
         let migration_url = if backend == DatabaseBackend::Sqlite {
             if is_in_memory {
-                // Convert regular memory URL to shared memory URL
-                // This ensures the database persists across connections within the same process
-                "sqlite:file::memory:?mode=memory&cache=shared".to_string()
+                // Use one named shared-memory database per open. A stable
+                // `file::memory:?cache=shared` name makes every in-process
+                // test database share the same cache; a unique name still lets
+                // the migration pool and runtime AnyPool share this database
+                // without leaking rows across independent server instances.
+                if url.ends_with(":memory:") {
+                    unique_sqlite_memory_url()
+                } else {
+                    url.to_string()
+                }
             } else {
                 url.to_string()
             }
         } else {
             url.to_string()
+        };
+
+        let _sqlite_migration_lock = if backend == DatabaseBackend::Sqlite && !is_in_memory {
+            acquire_sqlite_migration_lock(&migration_url).await?
+        } else {
+            None
         };
 
         let sqlite_pool_keeper =
@@ -780,16 +952,17 @@ impl Database {
                     .busy_timeout(Duration::from_secs(60))
                     .pragma("wal_autocheckpoint", "100");
 
-                // `acquire_timeout(120s)` widens the default 30s budget that sqlx
-                // honours when pre-establishing `min_connections`. Under
-                // `just test-rust` parallel load the first SQLite open can stall on
-                // disk-saturated fsyncs from sibling test daemons; the old 30s
-                // default surfaced as "pool timed out while waiting for an open
-                // connection" before the WAL header could even be written.
+                // Keep a 240s floor above sqlx's default 30s budget when
+                // pre-establishing `min_connections`, and honor a larger
+                // caller-provided `PoolConfig.connect_timeout`. Under
+                // `just test-rust` parallel load the first SQLite open can
+                // stall on disk-saturated fsyncs from sibling test daemons;
+                // too-small budgets surface as "pool timed out while waiting
+                // for an open connection" before the WAL header can be written.
                 let sqlite_pool = SqlitePoolOptions::new()
                     .min_connections(1)
                     .max_connections(1)
-                    .acquire_timeout(Duration::from_secs(120))
+                    .acquire_timeout(sqlite_migration_acquire_timeout(config))
                     .connect_with(sqlite_options)
                     .await
                     .map_err(|e| {
@@ -799,7 +972,7 @@ impl Database {
                         ))
                     })?;
 
-                repair_known_platform_schema_checksum_for_sqlite(&sqlite_pool).await?;
+                repair_known_migration_checksums_for_sqlite(&sqlite_pool).await?;
 
                 // Run migrations on the SQLite pool
                 sqlx::migrate!("./migrations").run(&sqlite_pool).await.map_err(|e| {
@@ -837,7 +1010,7 @@ impl Database {
                         ))
                     })?;
 
-                repair_known_platform_schema_checksum_for_postgres(&pg_pool).await?;
+                repair_known_migration_checksums_for_postgres(&pg_pool).await?;
 
                 sqlx::migrate!("./migrations/postgres").run(&pg_pool).await.map_err(|e| {
                     crate::Error::migration(format!("Failed to run migrations: {}", e))
@@ -1171,7 +1344,7 @@ impl Database {
             })?;
         }
 
-        repair_known_platform_schema_checksum_for_postgres(&pg_pool).await?;
+        repair_known_migration_checksums_for_postgres(&pg_pool).await?;
 
         // Run PostgreSQL migrations.
         //
@@ -1403,6 +1576,27 @@ mod tests {
     }
 
     #[test]
+    fn sqlite_migration_acquire_timeout_honors_larger_pool_budget() {
+        let default_timeout = sqlite_migration_acquire_timeout(&PoolConfig::default());
+        assert_eq!(
+            default_timeout,
+            Duration::from_secs(SQLITE_MIGRATION_ACQUIRE_TIMEOUT_FLOOR_SECS),
+            "default SQLite migration startup keeps the full-suite 240s floor"
+        );
+
+        let configured_timeout = sqlite_migration_acquire_timeout(&PoolConfig {
+            connect_timeout: 240,
+            ..PoolConfig::default()
+        });
+        assert_eq!(
+            configured_timeout,
+            Duration::from_secs(240),
+            "larger caller startup budgets must apply to the migration pool, \
+             not only the final AnyPool"
+        );
+    }
+
+    #[test]
     fn test_backend_detection_from_url() {
         // This is the same as test_database_url_parsing but with a different name
         // to match the test name in the status file
@@ -1440,6 +1634,65 @@ mod tests {
         db.close().await;
     }
 
+    #[tokio::test]
+    async fn concurrent_file_backed_sqlite_opens_serialize_migrations() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("concurrent.sqlite");
+        let db_url = format!("sqlite:{}", db_path.display());
+        let first_config = PoolConfig::default();
+        let second_config = PoolConfig::default();
+
+        let (first, second) = tokio::join!(
+            Database::open(&db_url, &first_config),
+            Database::open(&db_url, &second_config)
+        );
+        let first = first.expect("first concurrent open should migrate");
+        let second = second.expect("second concurrent open should wait for migrations");
+
+        for db in [&first, &second] {
+            let task_table_count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='tasks'",
+            )
+            .fetch_one(db.pool())
+            .await
+            .expect("query migrated schema");
+            assert_eq!(task_table_count, 1, "tasks table should exist");
+        }
+
+        first.close().await;
+        second.close().await;
+    }
+
+    #[tokio::test]
+    async fn open_in_memory_uses_isolated_named_shared_cache() {
+        let first = Database::open_in_memory().await.expect("open first memory db");
+        let second = Database::open_in_memory().await.expect("open second memory db");
+
+        sqlx::query("CREATE TABLE memory_isolation_marker (id INTEGER PRIMARY KEY)")
+            .execute(first.pool())
+            .await
+            .expect("create marker table in first db");
+        sqlx::query("INSERT INTO memory_isolation_marker (id) VALUES (1)")
+            .execute(first.pool())
+            .await
+            .expect("insert marker in first db");
+
+        let missing_in_second =
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM memory_isolation_marker")
+                .fetch_one(second.pool())
+                .await
+                .expect_err("second memory db must not share the first db's schema");
+
+        assert!(
+            missing_in_second.to_string().contains("no such table")
+                || missing_in_second.to_string().contains("no such table: memory_isolation_marker"),
+            "unexpected query error: {missing_in_second}"
+        );
+
+        first.close().await;
+        second.close().await;
+    }
+
     async fn create_sqlx_migration_metadata_table(pool: &SqlitePool) {
         sqlx::query(
             "CREATE TABLE _sqlx_migrations (
@@ -1471,23 +1724,26 @@ mod tests {
                 (version, description, success, checksum, execution_time)
              VALUES (?, ?, 1, ?, 0)",
         )
-        .bind(PLATFORM_SCHEMA_REWRITE_VERSION)
-        .bind(PLATFORM_SCHEMA_REWRITE_DESCRIPTION)
-        .bind(legacy_sqlite_platform_schema_checksum())
+        .bind(PLATFORM_SCHEMA_REWRITE.version)
+        .bind(PLATFORM_SCHEMA_REWRITE.description)
+        .bind(PLATFORM_SCHEMA_REWRITE.legacy_sqlite_checksum())
         .execute(&pool)
         .await
         .unwrap();
 
-        repair_known_platform_schema_checksum_for_sqlite(&pool).await.unwrap();
+        repair_known_migration_checksums_for_sqlite(&pool).await.unwrap();
 
         let repaired_checksum: Vec<u8> =
             sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = ?")
-                .bind(PLATFORM_SCHEMA_REWRITE_VERSION)
+                .bind(PLATFORM_SCHEMA_REWRITE.version)
                 .fetch_one(&pool)
                 .await
                 .unwrap();
 
-        assert_eq!(repaired_checksum, current_sqlite_platform_schema_checksum());
+        assert_eq!(
+            repaired_checksum,
+            PLATFORM_SCHEMA_REWRITE.current_sqlite_checksum()
+        );
     }
 
     #[tokio::test]
@@ -1506,23 +1762,97 @@ mod tests {
                 (version, description, success, checksum, execution_time)
              VALUES (?, ?, 1, ?, 0)",
         )
-        .bind(PLATFORM_SCHEMA_REWRITE_VERSION)
-        .bind(PLATFORM_SCHEMA_REWRITE_DESCRIPTION)
+        .bind(PLATFORM_SCHEMA_REWRITE.version)
+        .bind(PLATFORM_SCHEMA_REWRITE.description)
         .bind(unknown_checksum.clone())
         .execute(&pool)
         .await
         .unwrap();
 
-        repair_known_platform_schema_checksum_for_sqlite(&pool).await.unwrap();
+        repair_known_migration_checksums_for_sqlite(&pool).await.unwrap();
 
         let stored_checksum: Vec<u8> =
             sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = ?")
-                .bind(PLATFORM_SCHEMA_REWRITE_VERSION)
+                .bind(PLATFORM_SCHEMA_REWRITE.version)
                 .fetch_one(&pool)
                 .await
                 .unwrap();
 
         assert_eq!(stored_checksum, unknown_checksum);
+    }
+
+    #[tokio::test]
+    async fn vault_devices_checksum_repair_accepts_legacy_sqlite_checksum() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+
+        create_sqlx_migration_metadata_table(&pool).await;
+
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations
+                (version, description, success, checksum, execution_time)
+             VALUES (?, ?, 1, ?, 0)",
+        )
+        .bind(VAULT_DEVICES_REWRITE.version)
+        .bind(VAULT_DEVICES_REWRITE.description)
+        .bind(VAULT_DEVICES_REWRITE.legacy_sqlite_checksum())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        repair_known_migration_checksums_for_sqlite(&pool).await.unwrap();
+
+        let repaired_checksum: Vec<u8> =
+            sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = ?")
+                .bind(VAULT_DEVICES_REWRITE.version)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+
+        assert_eq!(
+            repaired_checksum,
+            VAULT_DEVICES_REWRITE.current_sqlite_checksum()
+        );
+    }
+
+    #[tokio::test]
+    async fn vault_objects_checksum_repair_accepts_legacy_sqlite_checksum() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+
+        create_sqlx_migration_metadata_table(&pool).await;
+
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations
+                (version, description, success, checksum, execution_time)
+             VALUES (?, ?, 1, ?, 0)",
+        )
+        .bind(VAULT_OBJECTS_REWRITE.version)
+        .bind(VAULT_OBJECTS_REWRITE.description)
+        .bind(VAULT_OBJECTS_REWRITE.legacy_sqlite_checksum())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        repair_known_migration_checksums_for_sqlite(&pool).await.unwrap();
+
+        let repaired_checksum: Vec<u8> =
+            sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = ?")
+                .bind(VAULT_OBJECTS_REWRITE.version)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+
+        assert_eq!(
+            repaired_checksum,
+            VAULT_OBJECTS_REWRITE.current_sqlite_checksum()
+        );
     }
 
     #[test]

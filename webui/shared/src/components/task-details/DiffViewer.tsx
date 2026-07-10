@@ -13,7 +13,7 @@
  * across markdown code snippets and file diffs.
  */
 
-import { For, Show, createMemo, createResource, type JSX } from 'solid-js';
+import { For, Show, createEffect, createMemo, createSignal, type JSX } from 'solid-js';
 import { useLazyLoad, useLazyLoadBatch } from '../../hooks/useLazyLoad.js';
 import { useReducedMotion } from '../../hooks/useAccessibility.js';
 import { type HighlightRange } from '../../viewmodel/diff-viewer-vm.js';
@@ -433,13 +433,31 @@ export const DiffViewer = (props: DiffViewerProps) => {
     return [];
   });
 
-  // Apply Shiki highlighting asynchronously
-  const [highlightedLines] = createResource(
-    () => ({ lines: rawLines(), filePath: props.filePath }),
-    async ({ lines, filePath }) => highlightDiffLines(lines, filePath),
-  );
+  const [highlightedLines, setHighlightedLines] = createSignal<DiffLineProps[] | undefined>();
+  let highlightRequestSeq = 0;
 
-  // Use highlighted lines when ready, raw lines as fallback
+  // Apply Shiki highlighting asynchronously without participating in Suspense.
+  // Raw diff lines must remain visible while highlighter assets load.
+  createEffect(() => {
+    const lines = rawLines();
+    const filePath = props.filePath;
+    const requestSeq = ++highlightRequestSeq;
+    setHighlightedLines(undefined);
+
+    void highlightDiffLines(lines, filePath)
+      .then(nextLines => {
+        if (requestSeq === highlightRequestSeq) {
+          setHighlightedLines(nextLines);
+        }
+      })
+      .catch(() => {
+        if (requestSeq === highlightRequestSeq) {
+          setHighlightedLines(lines);
+        }
+      });
+  });
+
+  // Use highlighted lines when ready, raw lines as fallback.
   const displayLines = () => highlightedLines() ?? rawLines();
 
   const totalLineCount = createMemo(() => displayLines().length);

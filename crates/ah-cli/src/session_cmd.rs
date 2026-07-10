@@ -24,7 +24,9 @@ use crate::rest_cli::{
     RawDocument, RestTarget, RestTargetArgs, encode_path_segment_path, print_json,
     print_json_value, write_stdout, write_stdout_line,
 };
-use crate::session_file_cmd::export_ahr_to_native_session_file;
+use crate::session_file_cmd::{
+    SessionFileAgent, export_ahr_to_native_session_file, import_native_session_file_to_ahr,
+};
 
 const DEFAULT_SESSION_LIST_PAGE: u32 = 1;
 const DEFAULT_SESSION_LIST_PER_PAGE: u32 = 50;
@@ -86,6 +88,45 @@ pub enum SessionCommands {
     /// Local AHR resume placeholder retained under an explicit name.
     #[command(name = "resume-ahr")]
     ResumeAhr(ResumeAhrArgs),
+    /// Drive the session's agent into Plan mode (capability-model resolved).
+    Plan(SessionFeatureArgs),
+    /// Set a persistent objective for the session's agent (AH loop driver).
+    Goal(SessionGoalArgs),
+    /// Drive the session's agent loop (AH loop driver).
+    Loop(SessionFeatureArgs),
+    /// Enter a named agent mode (capability-model resolved).
+    Mode(SessionModeArgs),
+}
+
+/// Args for a capability-resolved session feature command (`plan` / `loop`).
+#[derive(Args)]
+pub struct SessionFeatureArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    /// The target session id.
+    pub session_id: String,
+}
+
+/// Args for `ah session goal "<objective>"`.
+#[derive(Args)]
+pub struct SessionGoalArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    /// The target session id.
+    pub session_id: String,
+    /// The persistent objective to pursue.
+    pub objective: String,
+}
+
+/// Args for the general `ah session mode <modeId>`.
+#[derive(Args)]
+pub struct SessionModeArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    /// The target session id.
+    pub session_id: String,
+    /// The mode id to enter (e.g. `plan`, `default`).
+    pub mode_id: String,
 }
 
 #[derive(Args)]
@@ -380,11 +421,11 @@ pub async fn handle_session_command(
         }
         SessionCommands::Show(args) | SessionCommands::Get(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
-            let response = target.rest_client().get_session(&args.session_id).await?;
+            let response = target.rest_client().get_session_view(&args.session_id).await?;
             if json {
                 print_json(&response)
             } else {
-                write_stdout(format_session_detail(&response))
+                write_stdout(format_session_detail(&response.session))
             }
         }
         SessionCommands::Logs(args) | SessionCommands::Tail(args) => {
@@ -723,15 +764,31 @@ pub async fn handle_session_command(
         }
         SessionCommands::Import(args) => {
             tracing::info!("Importing {}", args.session_file.display());
-            if let Some(agent) = &args.agent {
+            let agent = if let Some(agent) = &args.agent {
                 tracing::info!("Agent type: {}", agent);
+                Some(SessionFileAgent::from_export_format(agent)?)
             } else {
                 tracing::info!("Agent type: auto-detect");
+                None
+            };
+            let result = import_native_session_file_to_ahr(
+                &args.session_file,
+                agent,
+                args.output.as_deref(),
+            )
+            .await?;
+            if json {
+                print_json(&result)
+            } else {
+                write_stdout_line(format!(
+                    "{} -> {} ({}, {} events, {} bytes)",
+                    result.input.display(),
+                    result.output.display(),
+                    result.from.as_str(),
+                    result.output_events,
+                    result.output_bytes
+                ))
             }
-            bail!(
-                "native-to-AHR session import is not implemented yet. Use `ah session-file inspect {}` to inspect this native session file, or `ah session-file convert` for native-to-native session file conversion.",
-                args.session_file.display()
-            );
         }
         SessionCommands::ResumeAhr(args) => {
             tracing::info!(
@@ -746,6 +803,113 @@ pub async fn handle_session_command(
                 "local AHR resume is not implemented yet. Use `ah session-file inspect-ahr {}` to inspect the recording before resuming through a native agent workflow.",
                 args.ahr_file.display()
             );
+        }
+        SessionCommands::Plan(args) => {
+            run_session_feature(config, json, &args.rest, &args.session_id, "plan", "").await
+        }
+        SessionCommands::Loop(args) => {
+            run_session_feature(
+                config,
+                json,
+                &args.rest,
+                &args.session_id,
+                crate::session_feature::LOOP_FEATURE,
+                "",
+            )
+            .await
+        }
+        SessionCommands::Goal(args) => {
+            run_session_feature(
+                config,
+                json,
+                &args.rest,
+                &args.session_id,
+                crate::session_feature::GOAL_FEATURE,
+                &args.objective,
+            )
+            .await
+        }
+        SessionCommands::Mode(args) => {
+            run_session_feature(
+                config,
+                json,
+                &args.rest,
+                &args.session_id,
+                &args.mode_id,
+                "",
+            )
+            .await
+        }
+    }
+}
+
+/// Resolve and drive an `ah session <feature>` command against the capability
+/// model (Agent-Capability-Model CM2). Fetches the session to learn its
+/// agent+version, resolves the feature, and either drives it over the active
+/// transport (the session prompt seam) or reports the capability-derived message
+/// and exits non-zero.
+async fn run_session_feature(
+    config: &Config,
+    json: bool,
+    rest: &RestTargetArgs,
+    session_id: &str,
+    feature: &str,
+    objective: &str,
+) -> Result<()> {
+    use crate::session_feature::{FeatureAction, SessionFeatureOutcome, resolve_session_feature};
+
+    let target = rest.client_or_observe_local_daemon(config).await?;
+    let session = target.rest_client().get_session(session_id).await?;
+    let software = session.agent.agent.software;
+    let version = session.agent.agent.version.clone();
+
+    let outcome = resolve_session_feature(software, &version, feature, objective);
+    match &outcome {
+        SessionFeatureOutcome::Drive(action) => {
+            match action {
+                // AH loop-driver feature: drive over the active transport via the
+                // existing session prompt seam (no parallel path).
+                FeatureAction::LoopDriver { feature, objective } => {
+                    let prompt = if feature == crate::session_feature::GOAL_FEATURE {
+                        format!("[ah:goal] Persistent objective for this session: {objective}")
+                    } else {
+                        "[ah:loop] Continue the persistent-objective loop toward the goal.".into()
+                    };
+                    let response = target
+                        .rest_client()
+                        .prompt_session(session_id, &SessionPromptRequest { prompt })
+                        .await?;
+                    if json {
+                        print_json(&response)
+                    } else {
+                        write_stdout_line(format!(
+                            "driving `{feature}` on {} ({}) via the AH loop driver: {}",
+                            software,
+                            version,
+                            if response.accepted {
+                                "accepted"
+                            } else {
+                                "rejected"
+                            }
+                        ))
+                    }
+                }
+                // Native mode-switch: the resolved native mechanism is applied by
+                // the native-TUI recorder session (the transport that can inject
+                // keystrokes / issue set_mode). Report the resolved plan; a REST
+                // session has no keystroke-injection endpoint.
+                FeatureAction::EnterMode { mode_id, mechanism } => write_stdout_line(format!(
+                    "`{feature}` resolves to {} mode `{mode_id}` via {mechanism:?}; drive it \
+                     through the native-TUI recorder session for {} ({})",
+                    software, software, version
+                )),
+            }
+        }
+        // Non-drive outcomes: print the capability-derived message + exit non-zero.
+        SessionFeatureOutcome::LaunchTimeOnly { message }
+        | SessionFeatureOutcome::EntryUnknown { message }
+        | SessionFeatureOutcome::Unsupported { message } => {
+            bail!("{message}");
         }
     }
 }
@@ -1394,6 +1558,8 @@ mod tests {
             forked_from: None,
             agentfs_branch_id: Some("branch-42".to_string()),
             base_snapshot: None,
+            starting_point_selection: None,
+            starting_point_fallback_reason: None,
             head_snapshot: None,
             links: SessionLinks {
                 self_link: "/api/v1/sessions/demo-repo/feature".to_string(),

@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS vault_devices (
     -- Tenant/org the enrollment is scoped to (NULL for a personal vault), taken
     -- from the bearer token's tenant claim. Enforces tenant isolation on reads.
     tenant_id                TEXT,
-    -- Client-chosen stable device id (a 128-bit hex token). Unique per user.
+    -- Client-chosen stable device id (a 128-bit hex token). Unique per user
+    -- within the tenant/personal vault scope.
     device_id                TEXT NOT NULL,
     -- Human-readable device name (renameable; non-authoritative).
     device_name              TEXT NOT NULL,
@@ -49,12 +50,16 @@ CREATE TABLE IF NOT EXISTS vault_devices (
     identity_x25519_public   TEXT NOT NULL,
     identity_ed25519_public  TEXT NOT NULL,
     created_at               TEXT NOT NULL,
-    updated_at               TEXT NOT NULL,
-    -- A user cannot enroll the same client device id twice.
-    UNIQUE (user_id, device_id)
+    updated_at               TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_vault_devices_user_id
     ON vault_devices(user_id);
 CREATE INDEX IF NOT EXISTS idx_vault_devices_tenant_id
     ON vault_devices(tenant_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_vault_devices_user_tenant_device
+    ON vault_devices(user_id, tenant_id, device_id)
+    WHERE tenant_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_vault_devices_user_personal_device
+    ON vault_devices(user_id, device_id)
+    WHERE tenant_id IS NULL;

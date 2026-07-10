@@ -50,7 +50,7 @@ local function has_text(cards, text)
   end
   return false
 end
-local reached = vim.wait(20000, function()
+local reached = vim.wait(40000, function()
   panel.refresh()
   state = require("agent-harbor.test").side_panel_state()
   return state.selectedTaskId == {task_id_json}

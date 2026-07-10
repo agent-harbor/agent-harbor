@@ -108,6 +108,22 @@ const PHASE_COLOR: Record<TaskPhase, string> = {
   completed: 'text-emerald-400 bg-emerald-500/10 border-emerald-500/20',
 };
 
+const STATUS_LABEL: Record<TaskCardProps['status'], string> = {
+  running: 'Running',
+  paused: 'Paused',
+  completed: 'Completed',
+  failed: 'Failed',
+  queued: 'Queued',
+};
+
+const STATUS_CLASS: Record<TaskCardProps['status'], string> = {
+  running: 'border-emerald-500/20 bg-emerald-500/10 text-emerald-300',
+  paused: 'border-amber-500/20 bg-amber-500/10 text-amber-300',
+  completed: 'border-emerald-500/20 bg-emerald-500/10 text-emerald-300',
+  failed: 'border-red-500/25 bg-red-500/10 text-red-300',
+  queued: 'border-gray-500/20 bg-gray-500/10 text-gray-300',
+};
+
 // =============================================================================
 // Sub-components for phase-specific content
 // =============================================================================
@@ -268,6 +284,17 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
   const isHero = () => size() === 'hero';
   const isExpanded = () => size() === 'expanded';
   const isCompact = () => size() === 'compact';
+  const hasNestedInteractiveControls = () => Boolean(props.onProgressClick || props.onStop);
+  const headingId = () => `task-card-heading-${props.taskId.replace(/[^A-Za-z0-9_-]/g, '-')}`;
+  const metaId = () => `task-card-meta-${props.taskId.replace(/[^A-Za-z0-9_-]/g, '-')}`;
+  const statusLabel = () => STATUS_LABEL[props.status];
+
+  const activateFromKeyboard: JSX.EventHandlerUnion<HTMLElement, KeyboardEvent> = event => {
+    if (!props.onClick || event.currentTarget !== event.target) return;
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    event.preventDefault();
+    props.onClick();
+  };
 
   const borderClass = () => {
     if (props.inputState === 'blocked') return 'border-amber-500/25 bg-amber-500/[0.06]';
@@ -295,12 +322,18 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
   const metaSize = () => (isHero() ? 'text-[12px]' : isExpanded() ? 'text-[11px]' : 'text-[10px]');
 
   return (
-    <div
+    <article
       class={`rounded-lg border transition-colors hover:border-white/[0.14] cursor-pointer ${borderClass()} ${
         isHero() ? 'px-6 py-5' : isExpanded() ? 'px-5 py-4' : 'px-4 py-3'
-      }`}
+      } focus-visible:ring-2 focus-visible:ring-cyan-400/70 focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page focus-visible:outline-none`}
       style={{ ...(isTerminal() ? {} : { 'min-height': isHero() ? '200px' : '120px' }) }}
       onClick={() => props.onClick?.()}
+      onKeyDown={activateFromKeyboard}
+      role={props.onClick && !hasNestedInteractiveControls() ? 'button' : undefined}
+      tabIndex={props.onClick ? 0 : undefined}
+      aria-label={props.onClick ? `Open task ${statusLabel()}: ${props.title}` : undefined}
+      aria-labelledby={!props.onClick ? headingId() : undefined}
+      aria-describedby={metaId()}
       data-testid={`task-card-${props.taskId}`}
     >
       {/* Header: phase badge + elapsed (hero/expanded) */}
@@ -349,36 +382,65 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
             }`}
           />
         </Show>
-        <span
-          class={`${titleSize()} text-primary/90 leading-snug flex-1 tracking-[-0.01em] ${isCompact() ? 'line-clamp-2' : ''}`}
+        <h3
+          id={headingId()}
+          class={`${titleSize()} text-primary/90 leading-snug flex-1 ${isCompact() ? 'line-clamp-2' : ''}`}
         >
           {props.title}
+        </h3>
+      </div>
+
+      <div
+        id={metaId()}
+        class={`flex min-w-0 flex-wrap items-center gap-1.5 ${isHero() ? 'mb-3 pl-5' : 'mb-1.5 pl-4'}`}
+      >
+        <span
+          aria-label={`Status: ${statusLabel()}`}
+          class={`${metaSize()} rounded border px-1.5 py-0.5 font-medium ${STATUS_CLASS[props.status]}`}
+        >
+          {statusLabel()}
         </span>
-        <span class={`${metaSize()} text-white/30 flex-shrink-0 mt-0.5`}>{props.agentName}</span>
+        <span class={`${metaSize()} min-w-0 truncate text-white/40`}>{props.agentName}</span>
       </div>
 
       {/* Progress + milestone */}
       <Show when={props.progress}>
         <div class={`flex items-center gap-2 mb-1.5 ${isHero() ? 'pl-5' : 'pl-4'}`}>
-          <button
-            onClick={e => {
-              e.stopPropagation();
-              props.onProgressClick?.();
-            }}
-            class="flex items-center gap-1.5 cursor-pointer group"
-            title="View milestones & sessions"
+          <Show
+            when={props.onProgressClick}
+            fallback={
+              <div class="flex items-center gap-1.5">
+                <div
+                  class={`${isHero() ? 'w-24 h-2' : isExpanded() ? 'w-20 h-1.5' : 'w-16 h-1.5'} bg-white/[0.06] rounded-full overflow-hidden transition-colors`}
+                >
+                  <div class="h-full bg-blue-400/60 rounded-full" style={{ width: `${pct()}%` }} />
+                </div>
+                <span class={`${metaSize()} text-gray-500 font-mono tabular-nums`}>
+                  {props.progress!.completed}/{props.progress!.total}
+                </span>
+              </div>
+            }
           >
-            <div
-              class={`${isHero() ? 'w-24 h-2' : isExpanded() ? 'w-20 h-1.5' : 'w-16 h-1.5'} bg-white/[0.06] rounded-full overflow-hidden group-hover:bg-white/[0.1] transition-colors`}
+            <button
+              onClick={e => {
+                e.stopPropagation();
+                props.onProgressClick?.();
+              }}
+              class="flex items-center gap-1.5 cursor-pointer group"
+              title="View milestones & sessions"
             >
-              <div class="h-full bg-blue-400/60 rounded-full" style={{ width: `${pct()}%` }} />
-            </div>
-            <span
-              class={`${metaSize()} text-gray-500 group-hover:text-gray-400 font-mono tabular-nums`}
-            >
-              {props.progress!.completed}/{props.progress!.total}
-            </span>
-          </button>
+              <div
+                class={`${isHero() ? 'w-24 h-2' : isExpanded() ? 'w-20 h-1.5' : 'w-16 h-1.5'} bg-white/[0.06] rounded-full overflow-hidden group-hover:bg-white/[0.1] transition-colors`}
+              >
+                <div class="h-full bg-blue-400/60 rounded-full" style={{ width: `${pct()}%` }} />
+              </div>
+              <span
+                class={`${metaSize()} text-gray-500 group-hover:text-gray-400 font-mono tabular-nums`}
+              >
+                {props.progress!.completed}/{props.progress!.total}
+              </span>
+            </button>
+          </Show>
           <Show when={props.currentMilestone}>
             <span class={`${metaSize()} text-gray-500 truncate`}>· {props.currentMilestone}</span>
           </Show>
@@ -494,7 +556,7 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
           </button>
         </div>
       </Show>
-    </div>
+    </article>
   );
 }
 

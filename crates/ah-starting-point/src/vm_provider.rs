@@ -62,7 +62,8 @@ use std::time::Duration;
 
 use ah_domain_types::fs_snapshots::{SnapshotProviderKind, WorkingCopyMode};
 use ah_domain_types::starting_point::{
-    BuildConfig, StartingPoint, StartingPointId, StartingPointKind, StorageBackend, StorageStats,
+    BuildConfig, StartingPoint, StartingPointArtifact, StartingPointId, StartingPointKind,
+    StorageBackend, StorageStats,
 };
 use ah_fs_snapshots_traits::{FsSnapshotProvider, PreparedWorkspace, SnapshotRef};
 use anyhow::{Context, Result};
@@ -255,22 +256,25 @@ impl VmStartingPointProvider {
             StartingPointKind::Dirty => "vmsp-dirty",
         };
 
+        let snapshot_meta = {
+            // Stash the VM id in the opaque snapshot metadata bag so
+            // higher layers can detect when a snapshot belongs to a
+            // recycled VM and refuse to branch from it.
+            let mut meta = HashMap::new();
+            meta.insert("vm_id".to_string(), self.vm_id.clone());
+            if let Some(ckpt) = snap.vm_checkpoint {
+                meta.insert("vm_checkpoint".to_string(), ckpt);
+            }
+            meta
+        };
         let storage = StorageBackend::FsSnapshot {
             snapshot_id: snap.fs_snapshot_id.clone(),
             provider_kind: snap.provider_kind.clone(),
-            snapshot_meta: {
-                // Stash the VM id in the opaque snapshot metadata bag so
-                // higher layers can detect when a snapshot belongs to a
-                // recycled VM and refuse to branch from it.
-                let mut meta = HashMap::new();
-                meta.insert("vm_id".to_string(), self.vm_id.clone());
-                if let Some(ckpt) = snap.vm_checkpoint {
-                    meta.insert("vm_checkpoint".to_string(), ckpt);
-                }
-                meta
-            },
+            snapshot_meta: snapshot_meta.clone(),
         };
 
+        let created_at = chrono::Utc::now();
+        let creation_duration = started.elapsed() + build_dur;
         let sp = StartingPoint {
             id: self.next_starting_point_id(id_prefix),
             kind,
@@ -278,9 +282,18 @@ impl VmStartingPointProvider {
             base_commit: commit.to_string(),
             working_copy_patch: None,
             storage,
-            created_at: chrono::Utc::now(),
+            artifact: Some(StartingPointArtifact::filesystem_snapshot(
+                snap.fs_snapshot_id,
+                snap.provider_kind,
+                &snapshot_meta,
+                commit.to_string(),
+                disk,
+                creation_duration,
+                created_at,
+            )),
+            created_at,
             disk_usage_bytes: disk,
-            creation_duration: started.elapsed() + build_dur,
+            creation_duration,
             last_used_at: None,
             use_count: 0,
         };
@@ -370,15 +383,17 @@ impl StartingPointProvider for VmStartingPointProvider {
             .fs
             .snapshot_now(workspace, Some("dirty"))
             .context("in-guest dirty snapshot failed")?;
+        let snapshot_meta = {
+            let mut meta = HashMap::new();
+            meta.insert("vm_id".to_string(), self.vm_id.clone());
+            meta
+        };
         let storage = StorageBackend::FsSnapshot {
             snapshot_id: snap.id.clone(),
             provider_kind: self.fs.kind(),
-            snapshot_meta: {
-                let mut meta = HashMap::new();
-                meta.insert("vm_id".to_string(), self.vm_id.clone());
-                meta
-            },
+            snapshot_meta: snapshot_meta.clone(),
         };
+        let created_at = chrono::Utc::now();
         let sp = StartingPoint {
             id: self.next_starting_point_id("vmsp-dirty"),
             kind: StartingPointKind::Dirty,
@@ -386,7 +401,16 @@ impl StartingPointProvider for VmStartingPointProvider {
             base_commit: workspace.cleanup_token.clone(),
             working_copy_patch: None,
             storage,
-            created_at: chrono::Utc::now(),
+            artifact: Some(StartingPointArtifact::filesystem_snapshot(
+                snap.id,
+                self.fs.kind(),
+                &snapshot_meta,
+                workspace.cleanup_token.clone(),
+                0,
+                Duration::from_millis(0),
+                created_at,
+            )),
+            created_at,
             disk_usage_bytes: 0,
             creation_duration: Duration::from_millis(0),
             last_used_at: None,

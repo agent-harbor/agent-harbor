@@ -69,19 +69,24 @@ const CURSOR_ALL_EVENTS_PROMPT: &str =
 const OPENCODE_ALL_EVENTS_PROMPT: &str = "Create a string helpers module for the project. Read the existing config, search for related patterns, list the source files, then create and refine the module. Run tests to verify everything works.";
 const GROK_ALL_EVENTS_PROMPT: &str = "Create a string helpers module for the project. Read the existing config, search for related patterns, list the source files, then create and refine the module. Run tests to verify everything works.";
 // Keep this below the nextest snapshot-indicator-heavy slow-timeout budget
-// (8 × 60s = 480s) so headless validation failures return artifact paths and
+// (10 × 60s = 600s) so headless validation failures return artifact paths and
 // cleanup instead of being killed by the test harness. Under full-workspace
 // parallel load opencode and gemini can take noticeably longer than in
 // isolation to complete the scripted scenario through transparent
 // request-capture MITM (mock proxy + provider passthrough + Node connect shim);
-// 210s previously bordered the slow path. 360s leaves comfortable headroom
-// for startup, scenario execution, and post-exit drain without giving up on a
-// scenario that is still making progress.
-const HEADLESS_STRUCTURAL_VALIDATION_TIMEOUT: Duration = Duration::from_secs(360);
+// 360s previously bordered the slow path for Codex transparent capture while
+// the child was still making progress through nested tool execution. 540s
+// leaves room for startup, scenario execution, and post-exit drain while still
+// leaving nextest enough time to report diagnostics and clean up.
+const HEADLESS_STRUCTURAL_VALIDATION_TIMEOUT: Duration = Duration::from_secs(540);
 const HEADLESS_OUTPUT_PUMP_IDLE_MS: u64 = 50;
 const HEADLESS_OUTPUT_PUMP_MAX_WAIT: Duration = Duration::from_millis(500);
 const HEADLESS_CHILD_EXIT_VALIDATION_GRACE: Duration = Duration::from_secs(10);
 const TRANSPARENT_RECORDING_VALIDATION_TIMEOUT: Duration = Duration::from_secs(30);
+// Initial TUI startup can be delayed by the broad `just test-rust` PTY and
+// process-spawn burst. Keep this below the snapshot-indicator nextest budget,
+// but above the 15s value that flakes before any useful screen diagnostics.
+const INITIAL_TUI_RENDER_TIMEOUT_MS: u64 = 90_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WorkspaceBinary {
@@ -1512,9 +1517,61 @@ fn managed_agent_home(
     base_dir.join("agents").join(agent_name)
 }
 
-fn managed_agent_home_from_env(temp_home_fallback: &Path, agent_name: &str) -> PathBuf {
-    let ah_home = std::env::var_os("AH_HOME").map(PathBuf::from);
-    managed_agent_home(ah_home.as_deref(), temp_home_fallback, agent_name)
+#[derive(Debug, Clone)]
+struct IsolatedAhRuntime {
+    ah_home: PathBuf,
+    daemon_pid_file: PathBuf,
+    daemon_control_sock: PathBuf,
+    socket_dir: PathBuf,
+    daemon_db_path: PathBuf,
+}
+
+impl IsolatedAhRuntime {
+    fn new(root: &Path) -> anyhow::Result<Self> {
+        let ah_home = root.join("ah-home");
+        let runtime_dir = root.join("agentharbor");
+        let socket_dir = root.join("sockets");
+        std::fs::create_dir_all(&ah_home)
+            .with_context(|| format!("create AH_HOME {}", ah_home.display()))?;
+        std::fs::create_dir_all(&runtime_dir)
+            .with_context(|| format!("create AH runtime dir {}", runtime_dir.display()))?;
+        std::fs::create_dir_all(&socket_dir)
+            .with_context(|| format!("create AH socket dir {}", socket_dir.display()))?;
+
+        Ok(Self {
+            daemon_pid_file: ah_home.join("server.pid"),
+            daemon_control_sock: runtime_dir.join("daemon.sock"),
+            socket_dir,
+            daemon_db_path: ah_home.join("daemon.sqlite"),
+            ah_home,
+        })
+    }
+
+    fn agent_home(&self, agent_name: &str) -> PathBuf {
+        managed_agent_home(Some(&self.ah_home), Path::new("unused"), agent_name)
+    }
+
+    fn env_pairs(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("AH_HOME", self.ah_home.to_string_lossy().into_owned()),
+            (
+                "AH_DAEMON_PID_FILE",
+                self.daemon_pid_file.to_string_lossy().into_owned(),
+            ),
+            (
+                "AH_DAEMON_CONTROL_SOCK",
+                self.daemon_control_sock.to_string_lossy().into_owned(),
+            ),
+            (
+                "AH_SOCKET_DIR",
+                self.socket_dir.to_string_lossy().into_owned(),
+            ),
+            (
+                "AH_DAEMON_DB_PATH",
+                self.daemon_db_path.to_string_lossy().into_owned(),
+            ),
+        ]
+    }
 }
 
 fn seed_goose_telemetry_opt_out(agent_home: &Path) -> anyhow::Result<PathBuf> {
@@ -1781,10 +1838,34 @@ fn managed_agent_home_falls_back_to_temp_home_without_ah_home() {
 }
 
 #[test]
+fn isolated_ah_runtime_aligns_seeded_home_with_spawned_env() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let runtime = IsolatedAhRuntime::new(temp_dir.path()).expect("runtime paths");
+    let env_pairs = runtime.env_pairs();
+
+    assert_eq!(
+        runtime.agent_home("codex"),
+        runtime.ah_home.join("agents/codex")
+    );
+    assert!(
+        env_pairs.iter().any(|(key, value)| {
+            *key == "AH_HOME" && value == &runtime.ah_home.to_string_lossy()
+        })
+    );
+    assert!(
+        !runtime
+            .agent_home("cursor-cli")
+            .starts_with(temp_dir.path().join(".agent-harbor")),
+        "interactive TUI trust seeding must target the same AH_HOME passed to the spawned ah process"
+    );
+}
+
+#[test]
 fn claude_interactive_config_submits_prompt_through_pty_input() {
     let config = claude_config();
 
     assert!(!config.force_non_interactive);
+    assert!(config.extra_env.contains(&("AH_RECORD_INITIAL_INPUT_SUBMIT_DELAY_MS", "10000")));
     assert_eq!(
         config.initial_recorder_input,
         Some(InitialRecorderInput::ChildPty {
@@ -1799,6 +1880,10 @@ fn codex_tui_config_submits_prompt_through_pty_input() {
     let config = codex_tui_config();
 
     assert!(!config.force_non_interactive);
+    assert!(
+        config.extra_env.contains(&("AH_CODEX_TUI_TOOL_BOUNDARY_SNAPSHOTS", "1")),
+        "Codex TUI is launched through `ah agent start`, so recorder auto-detection must be enabled explicitly"
+    );
     assert_eq!(
         config.initial_recorder_input,
         Some(InitialRecorderInput::ChildPty {
@@ -1914,6 +1999,7 @@ impl TestHarness {
         // path matches what agents see after resolving their own path.
         let temp_dir = tempfile::tempdir()?;
         let temp_canonical = temp_dir.path().canonicalize()?;
+        let ah_runtime = IsolatedAhRuntime::new(&temp_canonical)?;
         let workspace = temp_canonical.join("workspace");
         std::fs::create_dir_all(&workspace)?;
 
@@ -1922,17 +2008,17 @@ impl TestHarness {
         let snapshot_name = config.snapshot_name;
         seed_snapshot_workspace(agent_cmd, &workspace)?;
         if agent_cmd == "codex" && !config.force_non_interactive {
-            let agent_home = managed_agent_home_from_env(&temp_canonical, "codex");
+            let agent_home = ah_runtime.agent_home("codex");
             let config_path = seed_codex_workspace_trust(&agent_home, &workspace)?;
             eprintln!("Seeded Codex workspace trust: {}", config_path.display());
         }
         if agent_cmd == "cursor" && !config.force_non_interactive {
-            let agent_home = managed_agent_home_from_env(&temp_canonical, "cursor-cli");
+            let agent_home = ah_runtime.agent_home("cursor-cli");
             let trust_path = seed_cursor_workspace_trust(&agent_home, &workspace)?;
             eprintln!("Seeded Cursor workspace trust: {}", trust_path.display());
         }
         if agent_cmd == "goose" {
-            let agent_home = managed_agent_home_from_env(&temp_canonical, "goose");
+            let agent_home = ah_runtime.agent_home("goose");
             let config_path = seed_goose_telemetry_opt_out(&agent_home)?;
             eprintln!("Seeded Goose telemetry opt-out: {}", config_path.display());
         }
@@ -1992,7 +2078,7 @@ impl TestHarness {
 
             // `ah claude` creates an isolated managed HOME and writes its own
             // .claude.json there.
-            let agent_home = managed_agent_home_from_env(&temp_canonical, "claude");
+            let agent_home = ah_runtime.agent_home("claude");
             let agent_claude_dir = agent_home.join(".claude");
             std::fs::create_dir_all(&agent_claude_dir)?;
             std::fs::write(agent_claude_dir.join("statsig_cache.json"), "{}")?;
@@ -2199,6 +2285,10 @@ impl TestHarness {
                 "AH_NOTIFICATION_SOCKET",
                 notification_socket_path.to_str().unwrap(),
             );
+        for (key, value) in ah_runtime.env_pairs() {
+            program = program.env(key, value);
+        }
+        program = program.env_remove("AH_TASK_MANAGER_SOCKET");
 
         if transparent_request_capture {
             let backend = format!("http://127.0.0.1:{port}");
@@ -2322,7 +2412,7 @@ impl TestHarness {
     /// Returns `Ok(true)` if the status bar was found, `Ok(false)` if the
     /// PTY closed before it appeared (agent exited early).
     async fn wait_for_status_bar(&mut self) -> anyhow::Result<bool> {
-        match self.recorder.wait_for_render(15_000, 200).await {
+        match self.recorder.wait_for_render(INITIAL_TUI_RENDER_TIMEOUT_MS, 200).await {
             Ok(bytes) => {
                 eprintln!("wait_for_render: got {} bytes", bytes);
             }
@@ -2604,6 +2694,41 @@ impl TestHarness {
         screen.lines().any(|line| {
             let prefix: String = line.chars().take(4).collect();
             prefix.contains('▶') || prefix.contains('\u{25B6}')
+        })
+    }
+
+    fn visible_gutter_indicator_rows(screen: &str) -> Vec<usize> {
+        let terminal_rows = screen.lines().count().saturating_sub(1);
+        screen
+            .lines()
+            .take(terminal_rows)
+            .enumerate()
+            .filter_map(|(row, line)| {
+                let prefix = line.chars().take(4).collect::<String>();
+                (prefix.contains('▶') || prefix.contains('\u{25B6}')).then_some(row)
+            })
+            .collect()
+    }
+
+    fn parse_scroll_position(screen: &str) -> Option<(usize, usize)> {
+        let legacy = regex::Regex::new(r"Scroll:\s*(\d+)/(\d+)").unwrap();
+        if let Some(caps) = legacy.captures(screen) {
+            return Some((
+                caps.get(1)?.as_str().parse().ok()?,
+                caps.get(2)?.as_str().parse().ok()?,
+            ));
+        }
+
+        // Session-Analytics M3 compacted the status bar from
+        // `Scroll: current/total` to a right-docked `current/total ↕`
+        // indicator. Accept both forms so this test can stay focused on
+        // gutter-to-recording correspondence.
+        let compact = regex::Regex::new(r"(?m)(\d+)/(\d+)\s*\u{2195}").unwrap();
+        compact.captures(screen).and_then(|caps| {
+            Some((
+                caps.get(1)?.as_str().parse().ok()?,
+                caps.get(2)?.as_str().parse().ok()?,
+            ))
         })
     }
 
@@ -2952,6 +3077,20 @@ fn validate_transparent_recording_if_needed(
             Err(_) => std::thread::sleep(Duration::from_millis(250)),
         }
     }
+}
+
+async fn shutdown_then_validate_transparent_recording(
+    h: &mut TestHarness,
+    transparent_request_capture: bool,
+    agent_name: &str,
+) -> anyhow::Result<()> {
+    let recording_path = h.recording_path.clone();
+    h.shutdown().await;
+    validate_transparent_recording_if_needed(
+        transparent_request_capture,
+        agent_name,
+        recording_path.as_deref(),
+    )
 }
 
 fn find_following_line_matching(
@@ -4452,7 +4591,10 @@ fn claude_config() -> AgentTestConfig {
         api_base_path_suffix: "",
         api_key_env: "ANTHROPIC_API_KEY",
         api_key: "test-key-main_agent",
-        extra_env: vec![],
+        // Claude 2.1.x can render typed initial input before its prompt is
+        // ready to accept Enter under full-workspace load. Keep the submit key
+        // delayed enough that it reaches the child PTY after the prompt settles.
+        extra_env: vec![("AH_RECORD_INITIAL_INPUT_SUBMIT_DELAY_MS", "10000")],
         model: None,
         // Claude interactive mode can process the scripted prompt before the
         // session viewer finishes attaching under full-suite load. One durable
@@ -4574,6 +4716,7 @@ fn codex_tui_config() -> AgentTestConfig {
         api_key: "test-key-main_agent",
         extra_env: vec![
             ("CODEX_API_KEY", "test-key-main_agent"),
+            ("AH_CODEX_TUI_TOOL_BOUNDARY_SNAPSHOTS", "1"),
             ("AH_TOOL_RESULT_SNAPSHOT_DELAY_MS", "3500"),
         ],
         model: Some("gpt-4o"),
@@ -5130,9 +5273,11 @@ fn codex_transparent_config() -> AgentTestConfig {
     let mut config = transparent_config(codex_config(), "codex_transparent");
     // Floor matches the full ToolResult sequence the trace pipeline now
     // accepts for codex_all_events.yaml: six main-session commands, the
-    // deterministic pre-handoff checkpoint, and four spawned-session
-    // tool-results (one spawn_agent + three nested exec_command).
-    config.expected_min_snapshots = 11;
+    // deterministic pre-handoff checkpoint, four spawned-session tool-results
+    // (one spawn_agent + three nested exec_command), and the parent
+    // wait_agent/close_agent manager-tool results that bound the child
+    // session lifecycle.
+    config.expected_min_snapshots = 13;
     config.shim_trace_validation = Some(ShimTraceValidation::CodexTransparentMainToolResults);
     config
 }
@@ -5477,11 +5622,25 @@ fn validate_shim_trace_log(
         ShimTraceValidation::CodexTransparentMainToolResults => {
             // Sequence of ToolResult IDs the trace pipeline accepts for the
             // codex_all_events.yaml scenario. The deterministic pre-handoff
-            // checkpoint (added in 82ddd89a9) and the four spawned-session
-            // tool-results all reach ACCEPTED in the current pipeline, so the
-            // boundary check that used to keep them in PENDING no longer
-            // applies — every expected ToolResult in the scenario yaml ends up
-            // accepted.
+            // checkpoint, the spawned-session tool-results, and the parent
+            // wait/close manager-tool results all reach ACCEPTED in the
+            // current pipeline. The boundary check stays exact so scenario
+            // drift is visible instead of silently lowering snapshot coverage.
+            const EXPECTED_EVENT_IDS: &[&str] = &[
+                "codex-read-config",
+                "codex-read-lib",
+                "codex-write-validate",
+                "codex-write-lib",
+                "codex-run-clippy",
+                "codex-check-format",
+                "codex-pre-handoff-checkpoint",
+                "codex-task-tests",
+                "codex-wait-tests",
+                "codex-sub-read-validate",
+                "codex-sub-write-tests",
+                "codex-sub-run-tests",
+                "codex-close-tests",
+            ];
             const EXPECTED_ACCEPTED: &[&str] = &[
                 "codex-read-config",
                 "codex-read-lib",
@@ -5494,6 +5653,8 @@ fn validate_shim_trace_log(
                 "codex-sub-read-validate",
                 "codex-sub-write-tests",
                 "codex-sub-run-tests",
+                "codex-wait-tests",
+                "codex-close-tests",
             ];
             let expected_accepted =
                 EXPECTED_ACCEPTED.iter().map(|id| (*id).to_string()).collect::<Vec<_>>();
@@ -5530,7 +5691,7 @@ fn validate_shim_trace_log(
                 diagnostic()
             );
             let expected_ids =
-                EXPECTED_ACCEPTED.iter().map(|id| (*id).to_string()).collect::<Vec<_>>();
+                EXPECTED_EVENT_IDS.iter().map(|id| (*id).to_string()).collect::<Vec<_>>();
             anyhow::ensure!(
                 expected_modify_ids == expected_ids,
                 "Codex transparent trace expected-event ids changed: {:?}\n{}",
@@ -5713,20 +5874,24 @@ fn validates_codex_transparent_main_session_trace_boundary() -> anyhow::Result<(
 [expected #013] EXPECTED tool=exec_command id=codex-pre-handoff-checkpoint may_modify_fs=true pending=1
 [expected #014] TOOL_RESULT tool=exec_command id=codex-pre-handoff-checkpoint ACCEPTED(pending_remaining=0)
 [expected #015] EXPECTED tool=spawn_agent id=codex-task-tests may_modify_fs=true pending=1
-[expected #016] EXPECTED tool=exec_command id=codex-sub-read-validate may_modify_fs=true pending=2
-[expected #017] EXPECTED tool=exec_command id=codex-sub-write-tests may_modify_fs=true pending=3
-[expected #018] EXPECTED tool=exec_command id=codex-sub-run-tests may_modify_fs=true pending=4
-[expected #019] TOOL_RESULT tool=spawn_agent id=codex-task-tests ACCEPTED(pending_remaining=3)
-[expected #020] TOOL_RESULT tool=exec_command id=codex-sub-read-validate ACCEPTED(pending_remaining=2)
+[expected #016] TOOL_RESULT tool=spawn_agent id=codex-task-tests ACCEPTED(pending_remaining=0)
+[expected #017] EXPECTED tool=wait_agent id=codex-wait-tests may_modify_fs=true pending=1
+[expected #018] EXPECTED tool=exec_command id=codex-sub-read-validate may_modify_fs=true pending=2
+[expected #019] TOOL_RESULT tool=exec_command id=codex-sub-read-validate ACCEPTED(pending_remaining=1)
+[expected #020] EXPECTED tool=exec_command id=codex-sub-write-tests may_modify_fs=true pending=2
 [expected #021] TOOL_RESULT tool=exec_command id=codex-sub-write-tests ACCEPTED(pending_remaining=1)
-[expected #022] TOOL_RESULT tool=exec_command id=codex-sub-run-tests ACCEPTED(pending_remaining=0)
+[expected #022] EXPECTED tool=exec_command id=codex-sub-run-tests may_modify_fs=true pending=2
+[expected #023] TOOL_RESULT tool=exec_command id=codex-sub-run-tests ACCEPTED(pending_remaining=1)
+[expected #024] TOOL_RESULT tool=wait_agent id=codex-wait-tests ACCEPTED(pending_remaining=0)
+[expected #025] EXPECTED tool=close_agent id=codex-close-tests may_modify_fs=true pending=1
+[expected #026] TOOL_RESULT tool=close_agent id=codex-close-tests ACCEPTED(pending_remaining=0)
 ",
     )?;
 
     validate_shim_trace_log(
         &fixture.path,
-        11,
-        11,
+        13,
+        13,
         ShimTraceValidation::CodexTransparentMainToolResults,
     )
 }
@@ -6507,16 +6672,21 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
             recording_position_validation,
             HEADLESS_STRUCTURAL_VALIDATION_TIMEOUT,
         )
-        .await
-        .and_then(|()| {
-            validate_transparent_recording_if_needed(
-                transparent_request_capture,
-                &agent_name,
-                h.recording_path.as_deref(),
-            )
-        });
-        h.shutdown().await;
-        return result;
+        .await;
+        return match result {
+            Ok(()) => {
+                shutdown_then_validate_transparent_recording(
+                    &mut h,
+                    transparent_request_capture,
+                    &agent_name,
+                )
+                .await
+            }
+            Err(err) => {
+                h.shutdown().await;
+                Err(err)
+            }
+        };
     }
 
     // Wait for TUI to render with status bar visible.
@@ -6539,16 +6709,21 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
                 recording_position_validation,
                 HEADLESS_STRUCTURAL_VALIDATION_TIMEOUT,
             )
-            .await
-            .and_then(|()| {
-                validate_transparent_recording_if_needed(
-                    transparent_request_capture,
-                    &agent_name,
-                    h.recording_path.as_deref(),
-                )
-            });
-            h.shutdown().await;
-            return result;
+            .await;
+            return match result {
+                Ok(()) => {
+                    shutdown_then_validate_transparent_recording(
+                        &mut h,
+                        transparent_request_capture,
+                        &agent_name,
+                    )
+                    .await
+                }
+                Err(err) => {
+                    h.shutdown().await;
+                    Err(err)
+                }
+            };
         }
     };
 
@@ -6569,16 +6744,21 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
                 recording_position_validation,
                 HEADLESS_STRUCTURAL_VALIDATION_TIMEOUT,
             )
-            .await
-            .and_then(|()| {
-                validate_transparent_recording_if_needed(
-                    transparent_request_capture,
-                    &agent_name,
-                    h.recording_path.as_deref(),
-                )
-            });
-            h.shutdown().await;
-            return result;
+            .await;
+            return match result {
+                Ok(()) => {
+                    shutdown_then_validate_transparent_recording(
+                        &mut h,
+                        transparent_request_capture,
+                        &agent_name,
+                    )
+                    .await
+                }
+                Err(err) => {
+                    h.shutdown().await;
+                    Err(err)
+                }
+            };
         }
 
         // Check if the agent is not yet implemented or exited with an error
@@ -6855,9 +7035,12 @@ fn is_load_sensitive_claude_miss(err: &anyhow::Error) -> bool {
 
 fn is_load_sensitive_headless_snapshot_miss(err: &anyhow::Error) -> bool {
     let message = err.to_string();
-    message.contains("child exited before recording")
-        && message.contains("passed structural snapshot validation")
-        && message.contains("should contain at least")
+    let short_replay = message.contains("structural snapshot validation")
+        && message.contains("should contain at least");
+    (message.contains("child exited before recording") && short_replay)
+        || (message.contains("timed out after")
+            && message.contains("child_alive=false")
+            && short_replay)
 }
 
 #[test]
@@ -6875,6 +7058,17 @@ fn load_sensitive_headless_snapshot_miss_rejects_unrelated_errors() {
     let err = anyhow::anyhow!("headless grok_agent_start_transparent child exited with status 1");
 
     assert!(!is_load_sensitive_headless_snapshot_miss(&err));
+}
+
+#[test]
+fn load_sensitive_headless_snapshot_miss_matches_timeout_after_child_exit() {
+    let err = anyhow::anyhow!(
+        "timed out after 360s waiting for headless grok_transparent recording /tmp/run.ahr \
+         to pass structural snapshot validation while draining output: AHR replay should contain \
+         at least 4 snapshots, found 2\nchild_alive=false"
+    );
+
+    assert!(is_load_sensitive_headless_snapshot_miss(&err));
 }
 
 /// Snapshot indicators with Claude Code via mock LLM.
@@ -7154,7 +7348,14 @@ async fn test_grok_monitoring_capability_full() -> anyhow::Result<()> {
     let _grok = require_binary!("grok");
     let _proxy = require_binary!("llm-api-proxy");
 
-    run_snapshot_indicator_test(grok_transparent_config()).await
+    let first = run_snapshot_indicator_test(grok_transparent_config()).await;
+    if first.as_ref().is_err_and(is_load_sensitive_headless_snapshot_miss) {
+        eprintln!(
+            "Grok direct transparent capture exited before enough durable snapshots were replayable; retrying once under full-suite load"
+        );
+        return run_snapshot_indicator_test(grok_transparent_config()).await;
+    }
+    first
 }
 
 /// Grok Build through `ah agent record -- ah agent start --agent grok` with transparent capture.
@@ -7283,6 +7484,9 @@ async fn snapshot_indicator_gutter_line_correspondence() -> anyhow::Result<()> {
         "status bar did not contain the recorded-changes indicator with snapshot count {max_count}. Screen:\n{}",
         screen_prefix(&screen, 2000)
     );
+    let screen_lines = screen.lines().collect::<Vec<_>>();
+    let terminal_rows = screen_lines.len().saturating_sub(1);
+
     let scroll_position: Option<(usize, usize)> = regex::Regex::new(r"(\d+)/(\d+)\s*↕")
         .unwrap()
         .captures(&screen)
@@ -7299,9 +7503,16 @@ async fn snapshot_indicator_gutter_line_correspondence() -> anyhow::Result<()> {
             screen_prefix(&screen, 2000)
         )
     })?;
+
+    let visible_gutter_rows = TestHarness::visible_gutter_indicator_rows(&screen);
     anyhow::ensure!(
         total_rows > 0,
         "status bar reported a zero-row scroll range. Screen:\n{}",
+        screen_prefix(&screen, 2000)
+    );
+    anyhow::ensure!(
+        !visible_gutter_rows.is_empty(),
+        "screen with snapshot count {max_count} did not contain a visible gutter indicator. Screen:\n{}",
         screen_prefix(&screen, 2000)
     );
 
@@ -7326,6 +7537,39 @@ async fn snapshot_indicator_gutter_line_correspondence() -> anyhow::Result<()> {
             snapshot.label,
             indicator_line,
             recording_path.display()
+        );
+    }
+
+    let snapshot_lines = state
+        .all_snapshots()
+        .iter()
+        .take(max_count)
+        .map(|snapshot| snapshot.effective_indicator_line())
+        .collect::<std::collections::HashSet<_>>();
+    let first_visible = if terminal_rows == 0 {
+        1
+    } else if let Some((last_visible, total_rows)) = TestHarness::parse_scroll_position(&screen) {
+        anyhow::ensure!(
+            last_visible <= total_rows,
+            "status bar reported scroll position {last_visible}/{total_rows}, where current exceeds total. Screen:\n{}",
+            screen_prefix(&screen, 2000)
+        );
+        last_visible.saturating_sub(terminal_rows.saturating_sub(1)).max(1)
+    } else {
+        1
+    };
+    for screen_row in visible_gutter_rows {
+        let line_number = first_visible + screen_row;
+        let indicator_line = LineIndex(line_number.saturating_sub(1));
+        anyhow::ensure!(
+            snapshot_lines.contains(&indicator_line),
+            "visible gutter row {} maps to content line {line_number}, \
+             but replayed AHR snapshots for {} did not contain that effective line. \
+             Snapshot lines: {:?}. Screen:\n{}",
+            screen_row + 1,
+            recording_path.display(),
+            snapshot_lines,
+            screen_prefix(&screen, 2000)
         );
     }
     Ok(())

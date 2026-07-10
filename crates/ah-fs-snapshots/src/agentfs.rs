@@ -114,6 +114,11 @@ fn daemon_token_from_interpose_cleanup_token(token: &str) -> Option<&str> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn daemon_cleanup_token_for_interpose_session(token: &str) -> &str {
+    daemon_token_from_interpose_cleanup_token(token).unwrap_or(token)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn cleanup_interpose_branch_from_env(daemon_token: &str) -> Result<()> {
     let socket = std::env::var_os("AGENTFS_INTERPOSE_SOCKET")
         .filter(|value| !value.is_empty())
@@ -160,6 +165,18 @@ mod interpose_cleanup_token_tests {
         assert_eq!(
             daemon_token_from_interpose_cleanup_token("ah_1234_5678_1"),
             None
+        );
+    }
+
+    #[test]
+    fn daemon_cleanup_token_unwraps_interpose_token() {
+        assert_eq!(
+            daemon_cleanup_token_for_interpose_session("agentfs:interpose:agentfs-session:abc"),
+            "agentfs-session:abc"
+        );
+        assert_eq!(
+            daemon_cleanup_token_for_interpose_session("agentfs-session:legacy"),
+            "agentfs-session:legacy"
         );
     }
 }
@@ -1043,13 +1060,22 @@ impl FsSnapshotProvider for AgentFsProvider {
                             daemon_socket = %daemon_socket.display(),
                             "Querying ah-fs-snapshots-daemon for interpose status"
                         );
-                        // Query the daemon for the interpose status to get the agentfs socket
+                        // Query the daemon for the interpose status to get the agentfs socket.
+                        // Only reuse a running session when the supervised daemon is already
+                        // mounted on this repo. Otherwise ask the supervisor to mount `repo`
+                        // below; connecting to a socket for a different lower dir makes the
+                        // sandbox see the previous consumer's workspace.
                         {
                             let client = ah_fs_snapshots_daemon::client::DaemonClient::with_socket_path(&daemon_socket);
                             if let Ok(status) = client.status_agentfs_interpose() {
-                                let socket_path = String::from_utf8_lossy(&status.socket_path);
-                                let socket = PathBuf::from(socket_path.as_ref());
-                                if socket.exists() {
+                                let status_repo =
+                                    PathBuf::from(String::from_utf8_lossy(&status.repo_root).into_owned());
+                                let same_repo = status_repo.canonicalize().ok()
+                                    == repo.canonicalize().ok();
+                                if same_repo {
+                                    let socket_path = String::from_utf8_lossy(&status.socket_path);
+                                    let socket = PathBuf::from(socket_path.as_ref());
+                                    if socket.exists() {
                                     tracing::info!(
                                         socket = %socket.display(),
                                         "Connecting to existing AgentFS daemon via daemon interpose status"
@@ -1067,10 +1093,17 @@ impl FsSnapshotProvider for AgentFsProvider {
                                             );
                                         }
                                     }
-                                } else {
+                                    } else {
                                     tracing::debug!(
                                         socket = %socket.display(),
                                         "Interpose socket from daemon status does not exist"
+                                    );
+                                    }
+                                } else if !status.repo_root.is_empty() {
+                                    tracing::info!(
+                                        daemon_repo = %status_repo.display(),
+                                        requested_repo = %repo.display(),
+                                        "Supervised AgentFS interpose daemon is mounted for a different repo; requesting replacement"
                                     );
                                 }
                             } else {
@@ -2098,10 +2131,9 @@ impl FsSnapshotProvider for AgentFsProvider {
                         // export-release path).
                         match interpose_session.harness.connect() {
                             Ok(mut control) => {
-                                let daemon_token = daemon_token_from_interpose_cleanup_token(
+                                let daemon_token = daemon_cleanup_token_for_interpose_session(
                                     &interpose_session.cleanup_token,
-                                )
-                                .unwrap_or(&interpose_session.cleanup_token);
+                                );
                                 if let Err(err) = control.close_session(daemon_token) {
                                     tracing::debug!(
                                         branch_id = %interpose_session.branch_id,
@@ -2223,7 +2255,10 @@ impl AgentFsProvider {
                 // provider is dropped without an explicit
                 // `cleanup()` call).
                 if let Ok(mut control) = interpose_session.harness.connect() {
-                    if let Err(err) = control.close_session(&interpose_session.branch_id) {
+                    let daemon_token = daemon_cleanup_token_for_interpose_session(
+                        &interpose_session.cleanup_token,
+                    );
+                    if let Err(err) = control.close_session(daemon_token) {
                         tracing::debug!(
                             branch_id = %interpose_session.branch_id,
                             error = %err,
@@ -2260,6 +2295,17 @@ impl AgentFsProvider {
             // pool has an active acquire path.
             let saved_to_pool = Self::preserve_owned_fskit_mounts_in_pool()
                 && self.try_save_fskit_to_pool(&fskit_session);
+
+            if saved_to_pool {
+                // The backing device's ownership has been handed to the resource
+                // pool for reuse, so the mount is intentionally left attached.
+                // Disarm the FSKitMode `Drop` safety net; otherwise dropping
+                // `fskit_session` below would detach the device out from under
+                // the pooled entry.
+                if let Some(ref fskit_mode) = fskit_session.fskit_mode {
+                    fskit_mode.release_device_ownership();
+                }
+            }
 
             if !saved_to_pool {
                 tracing::debug!(
@@ -2506,12 +2552,19 @@ impl AgentFsProvider {
     ///
     /// Checks (in order):
     /// 1. `AGENTFS_FSKIT_MOUNT_POINT` environment variable
-    /// 2. Well-known path: `~/.cache/agent-harbor/fskit_mount`
+    /// 2. The current-mount pointer written by `create-test-filesystems.sh`
+    ///    (`~/.cache/agent-harbor/fskit_mount.current`), which records the unique
+    ///    per-mount path of the most recent provisioning (M6, §3.2). This lets
+    ///    the reusable test/dev mount live at a dynamic, collision-free path.
+    /// 3. Legacy well-known fixed path: `~/.cache/agent-harbor/fskit_mount`
+    ///    (backward compatibility for pre-M6 provisionings).
     ///
     /// Returns `Some(path)` if a functional mount is found (verified via a
     /// `snapshot_list` liveness probe), `None` otherwise.
     #[cfg(target_os = "macos")]
     fn discover_existing_fskit_mount() -> Option<PathBuf> {
+        use crate::fskit_mount_paths;
+
         let candidates: Vec<PathBuf> = {
             let mut v = Vec::new();
             if let Ok(env_path) = std::env::var("AGENTFS_FSKIT_MOUNT_POINT") {
@@ -2521,7 +2574,24 @@ impl AgentFsProvider {
                 }
             }
             if let Some(home) = dirs::home_dir() {
-                v.push(home.join(".cache/agent-harbor/fskit_mount"));
+                let cache = home.join(".cache/agent-harbor");
+                let pointer = cache.join("fskit_mount.current");
+                let legacy = cache.join("fskit_mount");
+                // Resolve the dynamic current-mount pointer first, then the legacy
+                // fixed path. The liveness probe below is the final arbiter, so
+                // this predicate only needs to filter obvious non-directories.
+                if let Some(current) =
+                    fskit_mount_paths::resolve_current_mount_point(&pointer, Some(&legacy), |p| {
+                        p.is_dir()
+                    })
+                {
+                    v.push(current);
+                }
+                // Always keep the legacy fixed path as an explicit fallback in
+                // case the pointer resolved to a since-vanished directory.
+                if !v.iter().any(|p| p == &legacy) {
+                    v.push(legacy);
+                }
             }
             v
         };
@@ -3190,9 +3260,75 @@ impl AgentFsSession {
 /// For example:
 /// - workspace at `<mount>/project` → `<mount>/branches/<branch>/project`
 /// - workspace at `<mount>/branches/000.../project` → `<mount>/branches/<branch>/project`
+///
+/// # Windows
+///
+/// On Windows the WinFsp host lays out branches with the workspace's full
+/// drive-relative POSIX prefix — `agentfs_core::config::workspace_prefix_for_path`
+/// is passed to `branch_create_with_policy` in this same file — so the branch
+/// content lives at `<mount>/branches/<id>/<drive-relative-workspace>` REGARDLESS
+/// of whether the workspace is inside or outside the mount root. Even when the
+/// caller placed the workspace under the mount (e.g. tests that stage source
+/// files inside the AgentFS overlay), stripping just the mount-root prefix
+/// would land at a "ghost" `<mount>/branches/<id>/<basename>` directory that
+/// WinFsp does not expose — CreateProcess with that as `lpCurrentDirectory`
+/// then fails with `ERROR_DIRECTORY` (Windows os error 267), which surfaces as
+/// "Failed to spawn agent process … The directory name is invalid."
+/// The Linux/macOS FUSE and FSKit hosts use mount-relative layouts, so the
+/// legacy strip-prefix behaviour is preserved on those targets.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn compute_branch_exec_path(mount_root: &Path, workspace_path: &Path, branch_id: &str) -> PathBuf {
     let branches_prefix = mount_root.join("branches");
+
+    #[cfg(target_os = "windows")]
+    let relative_path = {
+        // If the workspace is nested under an *existing* branch dir
+        // (`<mount>/branches/<old_branch>/<subpath>`), preserve the
+        // existing behaviour of re-parenting under the new branch:
+        // the subpath is already stored using the branch's internal
+        // (drive-relative) layout, and re-encoding it here would double
+        // the workspace_prefix inside the new branch.
+        workspace_path
+            .strip_prefix(&branches_prefix)
+            .ok()
+            .and_then(|p| {
+                let mut comps = p.components();
+                comps.next(); // skip the old branch ID
+                let remainder = comps.as_path();
+                if remainder.as_os_str().is_empty() {
+                    None
+                } else {
+                    Some(remainder.to_path_buf())
+                }
+            })
+            .unwrap_or_else(|| {
+                // Otherwise start with the workspace's drive-relative
+                // components — matches the branch layout produced by
+                // `workspace_prefix_for_path` in the Windows branch-create
+                // path above.
+                let base = drive_relative_components(workspace_path);
+                // When the workspace lives INSIDE the mount root (e.g.
+                // tests that stage source dirs at `<mount>/.tmpXXX`),
+                // the branch's workspace_prefix remaps the mount's
+                // workspace (which itself is exposed via the mount's own
+                // workspace_prefix — e.g. `/ah/dev/agent-harbor`) to a
+                // new location, so files that already lived inside the
+                // mount workspace at `<mount>/<rel>/*` show up in the
+                // branch at `<branch>/<drive_relative(workspace)>/<rel>/*`
+                // — one extra level of nesting.  Add that suffix so the
+                // exec_path lands on the SAME level as the workspace's
+                // pre-branch files (e.g. read-through of `.seed_file`
+                // seeded into the source dir), matching what
+                // Windows CreateProcess sees when it opens the CWD.
+                // See `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`.
+                match workspace_path.strip_prefix(mount_root) {
+                    Ok(rel) if !rel.as_os_str().is_empty() => base.join(rel),
+                    _ => base,
+                }
+            })
+    };
+
+    #[cfg(not(target_os = "windows"))]
     let relative_path = workspace_path
         .strip_prefix(&branches_prefix)
         .ok()
@@ -3281,7 +3417,12 @@ mod compute_branch_exec_path_tests {
     };
     use std::path::{Path, PathBuf};
 
+    // Linux/macOS FUSE/FSKit branches use mount-relative layouts, so the
+    // exec_path here just re-parents the workspace under the branch.
+    // Windows has a different (drive-relative) branch layout — see
+    // `workspace_inside_mount_root_windows_uses_drive_relative`.
     #[test]
+    #[cfg(not(target_os = "windows"))]
     fn workspace_at_mount_root() {
         let mount = Path::new("/tmp/agentfs-fuse/mount");
         let ws = Path::new("/tmp/agentfs-fuse/mount/project");
@@ -3320,6 +3461,34 @@ mod compute_branch_exec_path_tests {
             out,
             PathBuf::from(
                 r"C:\Users\u\AppData\Local\AgentHarbor\agentfs\branches\abc123\ah\dev\agent-harbor"
+            )
+        );
+    }
+
+    /// Windows: workspace INSIDE the mount root (e.g. a test that stages a
+    /// source tempdir inside the AgentFS overlay). The WinFsp branch still
+    /// lays files out at the workspace's full drive-relative path — the
+    /// legacy strip-of-mount-root here would produce
+    /// `<mount>\branches\<id>\.tmpXXXX`, a directory WinFsp never
+    /// materialises, so spawning an agent with that CWD used to fail with
+    /// ERROR_DIRECTORY (Windows os error 267).
+    ///
+    /// The branch's workspace_prefix remaps the mount's own workspace to a
+    /// new location, so pre-existing files that lived at
+    /// `<mount>/<rel>/<file>` before the branch was created show up at
+    /// `<branch>/<drive-relative-workspace>/<rel>/<file>` (one extra
+    /// level).  The exec_path must include that suffix so read-through of
+    /// files seeded into the source dir lines up with the CWD.
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn workspace_inside_mount_root_windows_double_nests_under_prefix() {
+        let mount = Path::new(r"C:\Users\u\AppData\Local\AgentHarbor\agentfs");
+        let ws = Path::new(r"C:\Users\u\AppData\Local\AgentHarbor\agentfs\.tmpqpee7x");
+        let out = compute_branch_exec_path(mount, ws, "abc123");
+        assert_eq!(
+            out,
+            PathBuf::from(
+                r"C:\Users\u\AppData\Local\AgentHarbor\agentfs\branches\abc123\Users\u\AppData\Local\AgentHarbor\agentfs\.tmpqpee7x\.tmpqpee7x"
             )
         );
     }

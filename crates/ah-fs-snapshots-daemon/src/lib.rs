@@ -23,6 +23,21 @@ mod tests {
     use crate::server::DaemonState;
     use crate::types::{Request, Response};
     use ssz::{Decode, Encode};
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn write_protocol_test_log(test_name: &str, body: &str) -> PathBuf {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before UNIX_EPOCH")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "ah-test-daemon-protocol-{test_name}-{}-{now}.log",
+            std::process::id()
+        ));
+        std::fs::write(&path, body).expect("write protocol test log");
+        path
+    }
 
     /// Verifies that Request can be SSZ-encoded and decoded without data loss.
     #[test]
@@ -49,6 +64,15 @@ mod tests {
     #[test]
     fn test_ssz_encoding_roundtrip_unmount_zfs() {
         let request = Request::unmount_zfs("testpool/dataset".to_string());
+        let encoded = request.as_ssz_bytes();
+        let decoded = Request::from_ssz_bytes(&encoded).unwrap();
+        assert_eq!(request, decoded);
+    }
+
+    /// Test SSZ encoding roundtrip for the non-mutating ZFS policy validation request.
+    #[test]
+    fn test_ssz_encoding_roundtrip_validate_zfs_dataset() {
+        let request = Request::validate_zfs_dataset("testpool/dataset".to_string());
         let encoded = request.as_ssz_bytes();
         let decoded = Request::from_ssz_bytes(&encoded).unwrap();
         assert_eq!(request, decoded);
@@ -84,6 +108,20 @@ mod tests {
         }
     }
 
+    /// Test that ValidateZfsDataset request constructor properly encodes the dataset name.
+    #[test]
+    fn test_validate_zfs_dataset_request_creation() {
+        let dataset = "AH_test_zfs/workspace".to_string();
+        let request = Request::validate_zfs_dataset(dataset.clone());
+
+        match request {
+            Request::ValidateZfsDataset(ds_bytes) => {
+                assert_eq!(ds_bytes, dataset.into_bytes());
+            }
+            _ => panic!("Expected ValidateZfsDataset request variant"),
+        }
+    }
+
     #[test]
     fn test_ping_response() {
         use crate::server::ActiveSessions;
@@ -101,6 +139,56 @@ mod tests {
         match response {
             Response::Success(_) => {} // Expected
             _ => panic!("Expected Success response"),
+        }
+    }
+
+    /// Verifies that the non-mutating ZFS validation request uses the daemon
+    /// allowlist policy without shelling out to ZFS.
+    #[test]
+    fn test_validate_zfs_dataset_request_uses_allowlist() {
+        use crate::server::ActiveSessions;
+
+        let _log_path = write_protocol_test_log(
+            "validate-zfs-dataset-allowlist",
+            "verifies ValidateZfsDataset returns success/error from daemon policy\n",
+        );
+        let state = DaemonState::new_with_options(
+            "info".to_string(),
+            false,
+            std::env::temp_dir(),
+            vec!["pool/allowed".to_string()],
+            vec![],
+            false,
+        );
+
+        let allowed = tokio_test::block_on(state.process_request(
+            Request::validate_zfs_dataset("pool/allowed/work".to_string()),
+            "test-session".to_string(),
+            Vec::new(),
+            ActiveSessions::new(),
+            None,
+        ));
+        assert!(
+            matches!(allowed, Response::Success(_)),
+            "allowed dataset should validate successfully: {allowed:?}"
+        );
+
+        let denied = tokio_test::block_on(state.process_request(
+            Request::validate_zfs_dataset("rpool/userdata/home".to_string()),
+            "test-session".to_string(),
+            Vec::new(),
+            ActiveSessions::new(),
+            None,
+        ));
+        match denied {
+            Response::Error(message) => {
+                let message = String::from_utf8_lossy(&message);
+                assert!(
+                    message.contains("Dataset restriction"),
+                    "denial should include the allowlist reason: {message}"
+                );
+            }
+            other => panic!("disallowed dataset should return an error, got {other:?}"),
         }
     }
 
@@ -439,6 +527,7 @@ mod integration_tests {
             // Test new ZFS mountpoint operations
             Request::set_mountpoint_zfs("test_dataset".to_string(), "/mnt/test".to_string()),
             Request::unmount_zfs("test_dataset".to_string()),
+            Request::validate_zfs_dataset("test_dataset".to_string()),
         ];
 
         for request in requests {

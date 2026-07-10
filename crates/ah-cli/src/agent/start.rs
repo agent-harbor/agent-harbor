@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use tracing::info;
+use tracing::{info, warn};
 use uuid;
 
 use anyhow::Context;
@@ -40,19 +40,30 @@ use ah_agents::{
 };
 use ah_config_types::sandbox::SandboxConfig;
 use ah_core::agent_executor::ah_full_path;
+use ah_core::starting_point_selector::encode_starting_point_mode_selector;
 use ah_domain_types::AcpLaunchCommand;
-use ah_domain_types::starting_point::StartingPointMode;
+use ah_domain_types::starting_point::{
+    StartingPointArtifactKind, StartingPointExecutionEnvironmentKind, StartingPointMode,
+};
 use ah_domain_types::{
     AgentOutputConfig, AgentSoftware, AgentUiStyle, NodejsInterpreter, OutputFormat,
     TaskExecutorConfig, TaskExecutorEngine, WorkspacePrepareOutput,
 };
 use ah_fs_snapshots::{PreparedWorkspace, WorkingCopyMode};
+use ah_local_db::starting_point_selection::{
+    StartingPointImageSelectionMode, StartingPointRuntimeSelector, StartingPointSourceSelector,
+    provider_native_artifact_ref, select_image_backed_layer4_record,
+    validate_exact_image_backed_layer4_record,
+};
+use ah_local_db::{Database, StartingPointRecord, StartingPointStore, TenantContext};
+use ah_repo::VcsRepo;
 
 const CUSTOM_LLM_API_PLACEHOLDER_KEY: &str = "agent-harbor-custom-llm-api-key";
 const RAW_CONNECT_REDIRECT_SHIM_ENV: &str = "AH_CMDTRACE_CONNECT_REDIRECT_SHIM";
 const RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV: &str = "AH_CMDTRACE_HIDE_PRELOAD_SKIP_COUNT";
 const VM_SESSION_GUEST_CWD_ENV: &str = "AH_VM_SESSION_GUEST_CWD";
 const RECORD_TASK_PROMPT_ENV: &str = "AH_RECORD_TASK_PROMPT";
+const PRESERVE_NATIVE_SESSION_FILES_ENV: &str = "AH_PRESERVE_NATIVE_SESSION_FILES";
 const MAX_REMOTE_CREDENTIAL_FILE_BYTES: u64 = 1024 * 1024;
 const VM_SESSION_DAEMON_PUBLICATION_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 const VM_SESSION_DAEMON_RESTART_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
@@ -171,15 +182,37 @@ fn remote_session_prompt<'a>(
     config.prompt.as_deref().or(args.prompt.as_deref())
 }
 
-async fn resolve_devcontainer_starting_point_image_with<F, Fut>(
+fn should_use_acp_socket_forwarding(
+    agent_software: AgentSoftware,
+    has_task_manager_socket: bool,
+    sandbox_enabled: bool,
+) -> bool {
+    let prefer_direct_socket = std::env::var("AH_TASK_MANAGER_DIRECT_SOCKET")
+        .ok()
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    agent_software == AgentSoftware::Acp
+        && has_task_manager_socket
+        && !sandbox_enabled
+        && prefer_direct_socket
+}
+
+async fn resolve_devcontainer_starting_point_image_with<S, SFut, E, EFut, M, MFut>(
     from_snapshot: Option<&str>,
     starting_point: Option<&StartingPointMode>,
     image_ref: String,
-    materialize_clean: F,
+    select_existing_image: S,
+    select_exact_image: E,
+    materialize_clean: M,
 ) -> anyhow::Result<String>
 where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = anyhow::Result<String>>,
+    S: FnOnce(StartingPointImageSelectionMode) -> SFut,
+    SFut: std::future::Future<Output = anyhow::Result<Option<String>>>,
+    E: FnOnce(&str) -> EFut,
+    EFut: std::future::Future<Output = anyhow::Result<String>>,
+    M: FnOnce() -> MFut,
+    MFut: std::future::Future<Output = anyhow::Result<String>>,
 {
     if let Some(snapshot) = from_snapshot {
         anyhow::bail!(
@@ -190,12 +223,36 @@ where
     }
 
     match starting_point {
-        None | Some(StartingPointMode::Auto) => Ok(image_ref),
-        Some(StartingPointMode::Clean | StartingPointMode::Dirty) => materialize_clean().await,
-        Some(StartingPointMode::Specific(id)) => anyhow::bail!(
-            "remote devcontainer --starting-point {id} is not wired to in-container \
-             starting-point restoration yet"
-        ),
+        None | Some(StartingPointMode::Auto) => {
+            match select_existing_image(StartingPointImageSelectionMode::Auto).await {
+                Ok(Some(existing_image)) => return Ok(existing_image),
+                Ok(None) => {}
+                Err(error) => {
+                    warn!(
+                        error = %error,
+                        "failed to query devcontainer auto starting-point image artifact; falling back"
+                    );
+                }
+            }
+            Ok(image_ref)
+        }
+        Some(StartingPointMode::Clean) => {
+            if let Some(existing_image) =
+                select_existing_image(StartingPointImageSelectionMode::Clean).await?
+            {
+                return Ok(existing_image);
+            }
+            materialize_clean().await
+        }
+        Some(StartingPointMode::Dirty) => {
+            if let Some(existing_image) =
+                select_existing_image(StartingPointImageSelectionMode::Dirty).await?
+            {
+                return Ok(existing_image);
+            }
+            materialize_clean().await
+        }
+        Some(StartingPointMode::Specific(id)) => select_exact_image(id.as_str()).await,
     }
 }
 
@@ -222,6 +279,7 @@ fn materialize_devcontainer_starting_point_image(
         dirty,
         r#ref: None,
         backend: Some(orch.runtime_bin().to_string()),
+        rebuild: false,
         dry_run: false,
     };
     let output =
@@ -239,15 +297,24 @@ fn materialize_devcontainer_starting_point_image(
         })
 }
 
-async fn resolve_vm_starting_point_image_with<F, Fut>(
+async fn resolve_vm_starting_point_image_with<S, SFut, E, EFut, V, VFut, M, MFut>(
     from_snapshot: Option<&str>,
     starting_point: Option<&StartingPointMode>,
     vm_name: Option<&str>,
-    materialize_clean: F,
+    select_existing_image: S,
+    select_exact_image: E,
+    image_exists: V,
+    materialize_clean: M,
 ) -> anyhow::Result<Option<String>>
 where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = anyhow::Result<String>>,
+    S: FnOnce(StartingPointImageSelectionMode) -> SFut,
+    SFut: std::future::Future<Output = anyhow::Result<Option<String>>>,
+    E: FnOnce(&str) -> EFut,
+    EFut: std::future::Future<Output = anyhow::Result<String>>,
+    V: Fn(String) -> VFut,
+    VFut: std::future::Future<Output = anyhow::Result<bool>>,
+    M: FnOnce() -> MFut,
+    MFut: std::future::Future<Output = anyhow::Result<String>>,
 {
     if let Some(snapshot) = from_snapshot {
         anyhow::bail!(
@@ -258,8 +325,27 @@ where
     }
 
     match starting_point {
-        None | Some(StartingPointMode::Auto) => Ok(None),
-        Some(StartingPointMode::Clean | StartingPointMode::Dirty) => {
+        None | Some(StartingPointMode::Auto) => {
+            if vm_name.is_none() {
+                match select_existing_image(StartingPointImageSelectionMode::Auto).await {
+                    Ok(selected_image) => {
+                        if let Some(existing_image) =
+                            available_vm_starting_point_image(selected_image, &image_exists).await?
+                        {
+                            return Ok(Some(existing_image));
+                        }
+                    }
+                    Err(error) => {
+                        warn!(
+                            error = %error,
+                            "failed to query VM auto starting-point image artifact; falling back"
+                        );
+                    }
+                }
+            }
+            Ok(None)
+        }
+        Some(StartingPointMode::Clean) => {
             if let Some(name) = vm_name {
                 anyhow::bail!(
                     "remote VM --starting-point clean/dirty cannot be combined with \
@@ -268,12 +354,84 @@ where
                      can create a temporary VM from the materialized Layer-4 image."
                 );
             }
+            if let Some(existing_image) = available_vm_starting_point_image(
+                select_existing_image(StartingPointImageSelectionMode::Clean).await?,
+                &image_exists,
+            )
+            .await?
+            {
+                return Ok(Some(existing_image));
+            }
             materialize_clean().await.map(Some)
         }
-        Some(StartingPointMode::Specific(id)) => anyhow::bail!(
-            "remote VM --starting-point {id} is not wired to in-VM starting-point \
-             restoration yet"
-        ),
+        Some(StartingPointMode::Dirty) => {
+            if let Some(name) = vm_name {
+                anyhow::bail!(
+                    "remote VM --starting-point clean/dirty cannot be combined with \
+                     --vm-name '{name}' yet, because --vm-name selects an existing \
+                     VM rather than a base image. Omit --vm-name so Agent Harbor \
+                     can create a temporary VM from the materialized Layer-4 image."
+                );
+            }
+            if let Some(existing_image) = available_vm_starting_point_image(
+                select_existing_image(StartingPointImageSelectionMode::Dirty).await?,
+                &image_exists,
+            )
+            .await?
+            {
+                return Ok(Some(existing_image));
+            }
+            materialize_clean().await.map(Some)
+        }
+        Some(StartingPointMode::Specific(id)) => {
+            if let Some(name) = vm_name {
+                anyhow::bail!(
+                    "remote VM --starting-point {id} cannot be combined with \
+                     --vm-name '{name}' yet, because --vm-name selects an existing \
+                     VM rather than a base image. Omit --vm-name so Agent Harbor \
+                     can create a temporary VM from the selected Layer-4 image."
+                );
+            }
+            let image_ref = select_exact_image(id.as_str()).await?;
+            require_available_vm_starting_point_image(image_ref, &image_exists)
+                .await
+                .map(Some)
+        }
+    }
+}
+
+async fn available_vm_starting_point_image<V, VFut>(
+    selected_image: Option<String>,
+    image_exists: &V,
+) -> anyhow::Result<Option<String>>
+where
+    V: Fn(String) -> VFut,
+    VFut: std::future::Future<Output = anyhow::Result<bool>>,
+{
+    let Some(image_ref) = selected_image else {
+        return Ok(None);
+    };
+    if image_exists(image_ref.clone()).await? {
+        Ok(Some(image_ref))
+    } else {
+        Ok(None)
+    }
+}
+
+async fn require_available_vm_starting_point_image<V, VFut>(
+    image_ref: String,
+    image_exists: &V,
+) -> anyhow::Result<String>
+where
+    V: Fn(String) -> VFut,
+    VFut: std::future::Future<Output = anyhow::Result<bool>>,
+{
+    if image_exists(image_ref.clone()).await? {
+        Ok(image_ref)
+    } else {
+        anyhow::bail!(
+            "VM starting-point image artifact '{image_ref}' is not available in the selected VM backend"
+        )
     }
 }
 
@@ -290,6 +448,7 @@ fn materialize_vm_starting_point_image(
         dirty,
         r#ref: None,
         backend,
+        rebuild: false,
         dry_run: false,
     };
     let output = crate::vm::recipe::run_vm_starting_point(orch, &args, Some(start_dir), true)?;
@@ -304,6 +463,107 @@ fn materialize_vm_starting_point_image(
                 "`ah vm starting-point --json` did not include a build.image field: {output}"
             )
         })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RemoteStartingPointImageSource {
+    repo_url: String,
+    commit: Option<String>,
+    branch: Option<String>,
+}
+
+fn remote_starting_point_image_source(
+    working_dir: &Path,
+) -> Option<RemoteStartingPointImageSource> {
+    let repo = VcsRepo::new(working_dir).ok()?;
+    let repo_root = repo.root().to_path_buf();
+    let repo_url =
+        git_stdout_for_starting_point(&repo_root, &["config", "--get", "remote.origin.url"])
+            .unwrap_or_else(|| repo_root.display().to_string());
+    Some(RemoteStartingPointImageSource {
+        repo_url,
+        commit: repo.tip_commit("HEAD").ok(),
+        branch: repo.current_branch().ok(),
+    })
+}
+
+fn git_stdout_for_starting_point(workdir: &Path, args: &[&str]) -> Option<String> {
+    Command::new("git")
+        .arg("-C")
+        .arg(workdir)
+        .args(args)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+async fn select_remote_starting_point_image_reference(
+    working_dir: &Path,
+    mode: StartingPointImageSelectionMode,
+    runtime: StartingPointRuntimeSelector,
+) -> anyhow::Result<Option<String>> {
+    let Some(source) = remote_starting_point_image_source(working_dir) else {
+        return Ok(None);
+    };
+    let db = Database::open_default()
+        .await
+        .context("open local starting-point artifact database")?;
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let records = store.list_by_repo(&source.repo_url).await.with_context(|| {
+        format!(
+            "query starting-point image artifacts for repository '{}'",
+            source.repo_url
+        )
+    })?;
+    Ok(select_remote_starting_point_image_reference_from_records(
+        &records, &source, mode, &runtime,
+    ))
+}
+
+async fn select_exact_remote_starting_point_image_reference(
+    id: &str,
+    runtime: StartingPointRuntimeSelector,
+) -> anyhow::Result<String> {
+    let db = Database::open_default()
+        .await
+        .context("open local starting-point artifact database")?;
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let record = store.get_including_tombstoned(id).await.with_context(|| {
+        format!("query starting-point image artifact '{id}' from the local artifact database")
+    })?;
+    let provider_ref = validate_exact_image_backed_layer4_record(record.as_ref(), id, &runtime)?;
+    Ok(provider_ref.reference)
+}
+
+fn select_remote_starting_point_image_reference_from_records(
+    records: &[StartingPointRecord],
+    source: &RemoteStartingPointImageSource,
+    mode: StartingPointImageSelectionMode,
+    runtime: &StartingPointRuntimeSelector,
+) -> Option<String> {
+    let source = StartingPointSourceSelector::new(
+        Some(source.repo_url.as_str()),
+        source.commit.as_deref(),
+        source.branch.as_deref(),
+    );
+    select_image_backed_layer4_record(records, mode, &source, runtime)
+        .and_then(provider_native_artifact_ref)
+        .map(|provider_ref| provider_ref.reference)
+}
+
+fn starting_point_image_selection_mode_label(
+    mode: StartingPointImageSelectionMode,
+) -> &'static str {
+    match mode {
+        StartingPointImageSelectionMode::Auto => "auto",
+        StartingPointImageSelectionMode::Clean => "clean",
+        StartingPointImageSelectionMode::Dirty => "dirty",
+    }
 }
 
 fn discover_linux_vm_recipe(start_dir: &Path) -> anyhow::Result<PathBuf> {
@@ -394,6 +654,13 @@ enum ProxyProviderKind {
     GitHub,
     Cursor,
     OpenRouter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemoteApiKeyMaterial {
+    None,
+    PlaceholderOnly,
+    Usable,
 }
 
 impl ProxyProviderKind {
@@ -678,7 +945,7 @@ pub struct AgentStartArgs {
     /// Starting point mode for workspace provisioning.
     ///
     /// Controls which starting point is used when provisioning the agent workspace:
-    /// - `auto`: Let the system choose the best starting point (default, same as omitting)
+    /// - `auto`: Explicitly let the system choose the best starting point
     /// - `clean`: Use a clean-build starting point
     /// - `dirty`: Use a dirty capture of the current working copy
     /// - `<id>`: Use a specific starting point by its ID
@@ -978,19 +1245,32 @@ pub struct AgentStartArgs {
     pub no_sudo_daemon: bool,
 }
 
-/// AH-internal env vars that must not leak to agent-spawned child processes.
+/// AH-internal control-plane env vars that must not leak to agent-spawned
+/// child processes.
 ///
-/// The values have already been captured in CLI arg fields (`task_manager_socket`,
-/// `session_id`). Leaving them in the environment causes interference when agents
-/// run test suites or other tools that spawn `ah` binaries — those children read the
-/// env fallback, connect to the REAL dashboard's task manager socket, and their eventual
-/// exit/watchdog triggers corrupt the real agent's recorder socket connection.
+/// The recorder/REST server needs these values while launching `ah agent
+/// start`, but the final third-party agent process should not inherit them.
+/// Leaving them in the environment causes interference when agents run test
+/// suites or other tools that spawn `ah` binaries: those children read the env
+/// fallbacks and attach to the real dashboard daemon, task-manager socket, REST
+/// port, or tmux socket instead of creating isolated test infrastructure.
 ///
 /// See: DS-159 — agent crash caused by env var leakage to `just test-rust`.
 /// See: DS-162 — agent SIGHUP caused by AH_TMUX_SOCKET leaking to test children.
+/// See: DS-167 — nested daemon tests hijacked a dogfood campaign REST server.
 const INTERNAL_ENV_VARS: &[&str] = &[
-    "AH_TASK_MANAGER_SOCKET",
+    "AH_DAEMON_CONTROL_SOCK",
+    "AH_DAEMON_DB_PATH",
+    "AH_DAEMON_PID_FILE",
+    "AH_HOME",
+    PRESERVE_NATIVE_SESSION_FILES_ENV,
+    "AH_REST_HOST",
+    "AH_REST_PORT",
+    "AH_SERVER_PORT",
+    "AH_SOCKET_DIR",
     "AH_SESSION_ID",
+    "AH_TASK_MANAGER_PIPE",
+    "AH_TASK_MANAGER_SOCKET",
     // AH_TMUX_SOCKET is set by the dashboard launcher to direct tmux operations to
     // the correct named socket. If leaked to agent children (e.g. `just test-rust`),
     // test code calling `best_effort_kill_all_ah_tmux_sessions()` or
@@ -1000,8 +1280,9 @@ const INTERNAL_ENV_VARS: &[&str] = &[
 
 /// Scrub AH-internal env vars so they don't leak to agent-spawned child processes.
 ///
-/// Called early in [`AgentStartCommand::run`] after argument validation to prevent
-/// grandchild processes from connecting to the dashboard's task manager socket.
+/// Called in [`AgentStartArgs::run`] after Agent Harbor has resolved launch-time
+/// paths from the environment, but before the third-party agent process is
+/// spawned or exec'd.
 #[allow(unused_unsafe)] // remove_var is unsafe in Rust 2024
 fn scrub_internal_env_vars() {
     for var in INTERNAL_ENV_VARS {
@@ -1042,21 +1323,23 @@ fn sandbox_agent_execution_context(allow_network: bool) -> &'static str {
 /// Resolve the effective starting point from `ah agent start` CLI flags.
 ///
 /// This is the `agent start` counterpart of [`crate::task::resolve_starting_point_from_args`].
-/// The resolved value, when `Some`, is forwarded as `--from-snapshot <id>` to the
-/// `ah agent workspace prepare` subprocess so that workspace provisioning starts
-/// from the requested snapshot.
+/// The resolved value, when `Some`, is forwarded as `--from-snapshot <selector>`
+/// to the `ah agent workspace prepare` subprocess so workspace provisioning can
+/// restore from the requested snapshot or preserve an explicit starting-point
+/// selector for downstream resolution.
 ///
 /// Resolution priority:
 /// 1. `--from-snapshot <id>` -- pass-through as-is.
 /// 2. `--starting-point <mode|id>`:
-///    - `Auto` => `None` (let the system decide).
-///    - `Clean` => `Some("clean")` (downstream maps this to the clean-build snapshot).
-///    - `Dirty` => `Some("dirty")` (downstream maps this to the dirty snapshot).
+///    - `Auto` => `Some("auto:<repo>")`.
+///    - `Clean` => `Some("clean:<repo>")`.
+///    - `Dirty` => `Some("dirty:<repo>")`.
 ///    - `Specific(id)` => `Some(id)` (verbatim starting-point ID).
-/// 3. Neither flag => `None` (auto behaviour, same as `--starting-point auto`).
+/// 3. Neither flag => `None` (legacy default workspace preparation).
 pub(crate) fn resolve_agent_starting_point(
     from_snapshot: &Option<String>,
     starting_point: &Option<StartingPointMode>,
+    repository: &str,
 ) -> Option<String> {
     // --from-snapshot takes highest priority.
     if let Some(id) = from_snapshot {
@@ -1065,16 +1348,19 @@ pub(crate) fn resolve_agent_starting_point(
 
     // --starting-point <mode|id>
     if let Some(mode) = starting_point {
-        return match mode {
-            StartingPointMode::Auto => None,
-            StartingPointMode::Clean => Some("clean".to_string()),
-            StartingPointMode::Dirty => Some("dirty".to_string()),
-            StartingPointMode::Specific(id) => Some(id.as_str().to_owned()),
-        };
+        return Some(encode_starting_point_mode_selector(mode, repository));
     }
 
-    // Default: auto behaviour.
+    // Default: preserve the existing workspace-prepare default.
     None
+}
+
+fn agent_starting_point_repository(cwd: Option<&Path>) -> String {
+    cwd.map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."))
+        .to_string_lossy()
+        .into_owned()
 }
 
 impl AgentStartArgs {
@@ -1364,9 +1650,12 @@ impl AgentStartArgs {
 
         // Forward the resolved starting point (if any) so that the workspace
         // prepare subprocess restores from the requested snapshot.
-        if let Some(ref sp) =
-            resolve_agent_starting_point(&self.from_snapshot, &self.starting_point)
-        {
+        let starting_point_repository = agent_starting_point_repository(self.cwd.as_deref());
+        if let Some(ref sp) = resolve_agent_starting_point(
+            &self.from_snapshot,
+            &self.starting_point,
+            &starting_point_repository,
+        ) {
             cmd.arg("--from-snapshot").arg(sp);
         }
 
@@ -1499,8 +1788,10 @@ impl AgentStartArgs {
             .with_context(|| format!("read recipe {}", recipe_path.display()))?;
         let recipe = ah_vm_recipe::Recipe::from_str(&text)
             .with_context(|| format!("parse recipe {}", recipe_path.display()))?;
-        let stage_build_root =
-            recipe.stages.iter().find_map(|stage| stage.env.0.get("AH_PROJECT_BUILD_ROOT"));
+        let stage_build_root = recipe
+            .execution_stages()
+            .into_iter()
+            .find_map(|stage| stage.env.0.get("AH_PROJECT_BUILD_ROOT"));
         let output_build_root = recipe.output.env.0.get("AH_PROJECT_BUILD_ROOT");
         Ok(stage_build_root
             .or(output_build_root)
@@ -1637,6 +1928,60 @@ impl AgentStartArgs {
         }
     }
 
+    fn placeholder_sensitive_api_key_names_for_agent(
+        agent: AgentSoftware,
+    ) -> &'static [&'static str] {
+        match agent {
+            AgentSoftware::Claude => &["ANTHROPIC_API_KEY", "api_key", "apiKey", "primaryApiKey"],
+            AgentSoftware::Codex => &["OPENAI_API_KEY", "CODEX_API_KEY", "api_key", "apiKey"],
+            AgentSoftware::Gemini => &["GEMINI_API_KEY", "GOOGLE_API_KEY", "api_key", "apiKey"],
+            AgentSoftware::Qwen => &["QWEN_API_KEY", "OPENAI_API_KEY", "api_key", "apiKey"],
+            AgentSoftware::Goose => &[
+                "OPENAI_API_KEY",
+                "ANTHROPIC_API_KEY",
+                "GOOGLE_API_KEY",
+                "GEMINI_API_KEY",
+                "GOOSE_OPENAI_API_KEY",
+                "GOOSE_ANTHROPIC_API_KEY",
+                "GOOSE_GOOGLE_API_KEY",
+                "GOOSE_GEMINI_API_KEY",
+                "api_key",
+                "apiKey",
+            ],
+            AgentSoftware::Opencode => &[
+                "OPENAI_API_KEY",
+                "ANTHROPIC_API_KEY",
+                "GOOGLE_API_KEY",
+                "GEMINI_API_KEY",
+                "OPENCODE_API_KEY",
+                "api_key",
+                "apiKey",
+            ],
+            AgentSoftware::Grok => &["XAI_API_KEY", "GROK_CODE_XAI_API_KEY", "api_key", "apiKey"],
+            AgentSoftware::Copilot => &[
+                "GITHUB_TOKEN",
+                "GITHUB_COPILOT_TOKEN",
+                "githubToken",
+                "oauth_token",
+                "token",
+            ],
+            AgentSoftware::CursorCli => &[
+                "CURSOR_API_KEY",
+                "CURSOR_AUTH_TOKEN",
+                "cursorApiKey",
+                "cursorAuthToken",
+                "api_key",
+                "apiKey",
+                "token",
+            ],
+            _ => &[],
+        }
+    }
+
+    fn remote_api_key_placeholder_allowed(config: &AgentLaunchConfig, value: &str) -> bool {
+        config.api_server.is_some() && value.trim() == CUSTOM_LLM_API_PLACEHOLDER_KEY
+    }
+
     fn push_remote_credential_env(
         env: &mut Vec<AgentCredentialEnv>,
         seen: &mut HashSet<String>,
@@ -1653,6 +1998,43 @@ impl AgentStartArgs {
         });
     }
 
+    fn remote_credential_env_entry_is_usable(
+        agent: AgentSoftware,
+        config: &AgentLaunchConfig,
+        name: &str,
+        value: &str,
+    ) -> bool {
+        if Self::placeholder_sensitive_api_key_names_for_agent(agent).contains(&name)
+            && Self::api_key_is_known_placeholder(value)
+        {
+            if Self::remote_api_key_placeholder_allowed(config, value) {
+                return true;
+            }
+            tracing::warn!(
+                agent = %agent.cli_arg(),
+                env = name,
+                "Skipping placeholder API key env for remote executor"
+            );
+            return false;
+        }
+        true
+    }
+
+    fn push_usable_remote_credential_env(
+        agent: AgentSoftware,
+        config: &AgentLaunchConfig,
+        env: &mut Vec<AgentCredentialEnv>,
+        seen: &mut HashSet<String>,
+        name: &str,
+        value: impl Into<String>,
+    ) {
+        let value = value.into();
+        if !Self::remote_credential_env_entry_is_usable(agent, config, name, &value) {
+            return;
+        }
+        Self::push_remote_credential_env(env, seen, name, value);
+    }
+
     fn remote_credential_env_for_config(
         agent: AgentSoftware,
         config: &AgentLaunchConfig,
@@ -1665,7 +2047,14 @@ impl AgentStartArgs {
         if let (Some(name), Some(key)) =
             (Self::primary_api_key_env_for_agent(agent), &config.api_key)
         {
-            Self::push_remote_credential_env(&mut env, &mut seen, name, key.clone());
+            Self::push_usable_remote_credential_env(
+                agent,
+                config,
+                &mut env,
+                &mut seen,
+                name,
+                key.clone(),
+            );
         }
 
         if let Some(api_server) = &config.api_server {
@@ -1678,7 +2067,14 @@ impl AgentStartArgs {
 
         for (name, value) in &config.env_vars {
             if allowlist.contains(name.as_str()) {
-                Self::push_remote_credential_env(&mut env, &mut seen, name, value.clone());
+                Self::push_usable_remote_credential_env(
+                    agent,
+                    config,
+                    &mut env,
+                    &mut seen,
+                    name,
+                    value.clone(),
+                );
             }
         }
 
@@ -1687,7 +2083,9 @@ impl AgentStartArgs {
                 continue;
             }
             if let Ok(value) = std::env::var(name) {
-                Self::push_remote_credential_env(&mut env, &mut seen, name, value);
+                Self::push_usable_remote_credential_env(
+                    agent, config, &mut env, &mut seen, name, value,
+                );
             }
         }
 
@@ -1772,36 +2170,71 @@ impl AgentStartArgs {
         path: &Path,
         contents: &str,
     ) -> anyhow::Result<bool> {
-        if agent != AgentSoftware::Claude {
-            return Ok(true);
+        match agent {
+            AgentSoftware::Claude => {
+                let credentials: serde_json::Value =
+                    serde_json::from_str(contents).with_context(|| {
+                        format!(
+                            "Claude credential file '{}' exists but does not contain valid JSON",
+                            path.display()
+                        )
+                    })?;
+
+                Ok(Self::claude_remote_credentials_are_usable(
+                    &credentials,
+                    path,
+                ))
+            }
+            AgentSoftware::Codex => {
+                let credentials: serde_json::Value =
+                    serde_json::from_str(contents).with_context(|| {
+                        format!(
+                            "Codex credential file '{}' exists but does not contain valid JSON",
+                            path.display()
+                        )
+                    })?;
+
+                Ok(Self::codex_remote_credentials_are_usable(
+                    &credentials,
+                    path,
+                ))
+            }
+            _ => {
+                let Ok(credentials) = serde_json::from_str::<serde_json::Value>(contents) else {
+                    return Ok(true);
+                };
+                if Self::json_api_key_material_for_agent(agent, &credentials)
+                    == RemoteApiKeyMaterial::PlaceholderOnly
+                {
+                    tracing::warn!(
+                        path = %path.display(),
+                        agent = %agent.cli_arg(),
+                        "Skipping credential file for remote executor because it contains only a placeholder API key"
+                    );
+                    return Ok(false);
+                }
+                Ok(true)
+            }
         }
-
-        let credentials: serde_json::Value = serde_json::from_str(contents).with_context(|| {
-            format!(
-                "Claude credential file '{}' exists but does not contain valid JSON",
-                path.display()
-            )
-        })?;
-
-        Ok(Self::claude_remote_credentials_are_usable(
-            &credentials,
-            path,
-        ))
     }
 
     fn claude_remote_credentials_are_usable(credentials: &serde_json::Value, path: &Path) -> bool {
-        if Self::json_string_at(credentials, &["api_key"])
-            .or_else(|| Self::json_string_at(credentials, &["apiKey"]))
-            .or_else(|| Self::json_string_at(credentials, &["ANTHROPIC_API_KEY"]))
-            .or_else(|| Self::json_string_at(credentials, &["primaryApiKey"]))
-            .is_some()
-        {
+        let api_key_material =
+            Self::json_api_key_material_for_agent(AgentSoftware::Claude, credentials);
+        if api_key_material == RemoteApiKeyMaterial::Usable {
             return true;
         }
 
         let Some(access_token) =
             Self::json_string_at(credentials, &["claudeAiOauth", "accessToken"])
         else {
+            if api_key_material == RemoteApiKeyMaterial::PlaceholderOnly {
+                tracing::warn!(
+                    path = %path.display(),
+                    "Skipping Claude credential file for remote executor because it contains only a placeholder API key"
+                );
+                return false;
+            }
             tracing::warn!(
                 path = %path.display(),
                 "Skipping Claude credential file for remote executor because it has no supported auth material"
@@ -1832,8 +2265,105 @@ impl AgentStartArgs {
         true
     }
 
+    fn codex_remote_credentials_are_usable(credentials: &serde_json::Value, path: &Path) -> bool {
+        let api_key = Self::json_string_at(credentials, &["OPENAI_API_KEY"])
+            .or_else(|| Self::json_string_at(credentials, &["api_key"]))
+            .or_else(|| Self::json_string_at(credentials, &["apiKey"]));
+
+        if api_key.as_deref().is_some_and(|key| !Self::api_key_is_known_placeholder(key)) {
+            return true;
+        }
+
+        if Self::json_string_at(credentials, &["oauth", "access_token"])
+            .or_else(|| Self::json_string_at(credentials, &["tokens", "access_token"]))
+            .or_else(|| Self::json_string_at(credentials, &["access_token"]))
+            .or_else(|| Self::json_string_at(credentials, &["accessToken"]))
+            .is_some()
+        {
+            return true;
+        }
+
+        if api_key.as_deref().is_some_and(Self::api_key_is_known_placeholder) {
+            tracing::warn!(
+                path = %path.display(),
+                "Skipping Codex credential file for remote executor because it contains only a placeholder API key"
+            );
+            return false;
+        }
+
+        tracing::warn!(
+            path = %path.display(),
+            "Skipping Codex credential file for remote executor because it has no supported auth material"
+        );
+        false
+    }
+
+    fn json_api_key_material_for_agent(
+        agent: AgentSoftware,
+        credentials: &serde_json::Value,
+    ) -> RemoteApiKeyMaterial {
+        let names = Self::placeholder_sensitive_api_key_names_for_agent(agent);
+        Self::json_api_key_material_for_names(credentials, names)
+    }
+
+    fn json_api_key_material_for_names(
+        value: &serde_json::Value,
+        names: &[&str],
+    ) -> RemoteApiKeyMaterial {
+        let mut material = RemoteApiKeyMaterial::None;
+        Self::collect_json_api_key_material(value, names, &mut material);
+        material
+    }
+
+    fn collect_json_api_key_material(
+        value: &serde_json::Value,
+        names: &[&str],
+        material: &mut RemoteApiKeyMaterial,
+    ) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, nested) in map {
+                    if names.contains(&key.as_str()) {
+                        if let Some(value) = nested.as_str() {
+                            let trimmed = value.trim();
+                            if !trimmed.is_empty() {
+                                if Self::api_key_is_known_placeholder(trimmed) {
+                                    if *material == RemoteApiKeyMaterial::None {
+                                        *material = RemoteApiKeyMaterial::PlaceholderOnly;
+                                    }
+                                } else {
+                                    *material = RemoteApiKeyMaterial::Usable;
+                                }
+                            }
+                        }
+                    }
+                    if *material != RemoteApiKeyMaterial::Usable {
+                        Self::collect_json_api_key_material(nested, names, material);
+                    }
+                }
+            }
+            serde_json::Value::Array(values) => {
+                for nested in values {
+                    if *material == RemoteApiKeyMaterial::Usable {
+                        return;
+                    }
+                    Self::collect_json_api_key_material(nested, names, material);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn api_key_is_known_placeholder(api_key: &str) -> bool {
+        matches!(
+            api_key.trim(),
+            "test-api-key" | "ah-mock-api-key" | "mock-key" | CUSTOM_LLM_API_PLACEHOLDER_KEY
+        )
+    }
+
     fn remote_credential_env_has_agent_auth(
         agent: AgentSoftware,
+        config: &AgentLaunchConfig,
         credential_env: &[AgentCredentialEnv],
     ) -> bool {
         let auth_names: &[&str] = match agent {
@@ -1871,7 +2401,18 @@ impl AgentStartArgs {
             _ => &[],
         };
         credential_env.iter().any(|entry| {
-            auth_names.contains(&entry.name.as_str()) && !entry.value.trim().is_empty()
+            if !auth_names.contains(&entry.name.as_str()) || entry.value.trim().is_empty() {
+                return false;
+            }
+            if !Self::remote_credential_env_entry_is_usable(
+                agent,
+                config,
+                &entry.name,
+                &entry.value,
+            ) {
+                return false;
+            }
+            true
         })
     }
 
@@ -1899,7 +2440,7 @@ impl AgentStartArgs {
         );
         if !needs_scoped_auth
             || !credential_files.is_empty()
-            || Self::remote_credential_env_has_agent_auth(agent, credential_env)
+            || Self::remote_credential_env_has_agent_auth(agent, config, credential_env)
         {
             return Ok(());
         }
@@ -1919,6 +2460,21 @@ impl AgentStartArgs {
     ) -> anyhow::Result<(Vec<AgentCredentialFile>, Vec<AgentCredentialEnv>)> {
         let credential_files = Self::remote_credential_files_for_config(agent, config).await?;
         let credential_env = Self::remote_credential_env_for_config(agent, config);
+        Ok((credential_files, credential_env))
+    }
+
+    async fn checked_remote_credentials_for_config(
+        agent: AgentSoftware,
+        config: &AgentLaunchConfig,
+    ) -> anyhow::Result<(Vec<AgentCredentialFile>, Vec<AgentCredentialEnv>)> {
+        let (credential_files, credential_env) =
+            Self::remote_credentials_for_config(agent, config).await?;
+        Self::ensure_remote_noninteractive_credentials(
+            agent,
+            config,
+            &credential_files,
+            &credential_env,
+        )?;
         Ok((credential_files, credential_env))
     }
 
@@ -2297,8 +2853,6 @@ impl AgentStartArgs {
         let socket_from_recorder_env = self.task_manager_socket.is_some()
             && std::env::var_os("AH_TASK_MANAGER_SOCKET").is_some();
 
-        scrub_internal_env_vars();
-
         // Get the agent executor from the abstraction layer
         let agent: Box<dyn AgentExecutor> = match agent_software {
             AgentSoftware::Claude => Box::new(ah_agents::claude()),
@@ -2326,21 +2880,15 @@ impl AgentStartArgs {
             AgentSoftware::Grok => Box::new(ah_agents::grok()),
         };
 
-        // Check if we need to run an ACP agent with task manager socket forwarding.
-        // When a task manager socket is provided, we cannot use exec() because we need
-        // to forward ACP events to the socket. Instead, we spawn an AcpAgentSession.
-        //
-        // IMPORTANT: When sandbox mode is enabled, or when running inside `ah agent
-        // record` (which sets AH_TASK_MANAGER_SOCKET as an env var), we should NOT use
-        // the socket forwarding path.  In both cases the outer recorder already owns a
-        // connection to the task manager socket, and the ACP-client forwarder
-        // (spawn_task_event_forwarder) will create the second connection for detailed
-        // events.  Using the direct path here would create a redundant third connection
-        // that interferes with event flow and can exhaust Windows named-pipe instances.
-        let is_acp_with_socket = agent_software == AgentSoftware::Acp
-            && self.task_manager_socket.is_some()
-            && !self.sandbox
-            && !socket_from_recorder_env;
+        // Check if this ACP launch explicitly requested direct local socket
+        // forwarding. Recorded sessions usually inherit AH_TASK_MANAGER_SOCKET
+        // from the outer recorder; those should keep the daemon-mediated event
+        // path unless a harness opts into direct forwarding.
+        let is_acp_with_socket = should_use_acp_socket_forwarding(
+            agent_software,
+            self.task_manager_socket.is_some(),
+            self.sandbox,
+        );
 
         let phase_clock = std::time::Instant::now();
         tracing::info!(
@@ -2494,6 +3042,11 @@ impl AgentStartArgs {
             "Agent execution starting"
         );
 
+        let agent_home_cleanup =
+            self.agent_home_session_cleanup_target(agent_software, &config.home_dir);
+
+        scrub_internal_env_vars();
+
         // If ACP with socket forwarding, use the special path
         if is_acp_with_socket {
             tracing::info!("Using ACP socket forwarding path");
@@ -2511,8 +3064,6 @@ impl AgentStartArgs {
                 config
             };
 
-            let agent_home_cleanup =
-                self.agent_home_session_cleanup_target(agent_software, &config.home_dir);
             let result =
                 self.run_acp_with_socket_forwarding(config, prepared_workspace.as_ref()).await;
 
@@ -4013,33 +4564,49 @@ impl AgentStartArgs {
         if home_isolation_enabled {
             match resolved_credentials {
                 ResolvedCredentials::Account(account) => {
-                    // Copy credentials from registry to agent home directory.
-                    let projection =
-                        self.copy_registry_credentials(account.as_ref(), &home_dir).await?;
-                    let credential_path = projection.credential_path.clone();
+                    match self.copy_registry_credentials(account.as_ref(), &home_dir).await {
+                        Ok(projection) => {
+                            let credential_path = projection.credential_path.clone();
 
-                    // Disable default credential copying since we've already set them up
-                    config = config.copy_credentials(false);
-                    if account.agent == AgentSoftware::Claude {
-                        config = config.env(
-                            "AH_CLAUDE_CREDENTIALS_JSON_FILE",
-                            credential_path.to_string_lossy().to_string(),
-                        );
-                    }
-                    if account.agent == AgentSoftware::Grok {
-                        if let Some(credential) =
-                            Self::grok_proxy_credential_info(&projection.credentials)
-                                .filter(|credential| credential.auth_mode == AgentAuthMode::ApiKey)
-                        {
-                            config = config.env("XAI_API_KEY", credential.token);
+                            // Disable default credential copying since we've already set them up
+                            config = config.copy_credentials(false);
+                            if account.agent == AgentSoftware::Claude {
+                                config = config.env(
+                                    "AH_CLAUDE_CREDENTIALS_JSON_FILE",
+                                    credential_path.to_string_lossy().to_string(),
+                                );
+                            }
+                            if account.agent == AgentSoftware::Grok {
+                                if let Some(credential) =
+                                    Self::grok_proxy_credential_info(&projection.credentials)
+                                        .filter(|credential| {
+                                            credential.auth_mode == AgentAuthMode::ApiKey
+                                        })
+                                {
+                                    config = config.env("XAI_API_KEY", credential.token);
+                                }
+                            }
+
+                            tracing::info!(
+                                account = %account.name,
+                                agent = ?account.agent,
+                                "Using stored credential account"
+                            );
                         }
+                        Err(error)
+                            if self.account.is_none()
+                                && Self::is_unreadable_registry_credential_error(&error) =>
+                        {
+                            tracing::warn!(
+                                account = %account.name,
+                                agent = ?account.agent,
+                                error = %error,
+                                "Ignoring unreadable implicit stored credential account and falling back to environment credentials"
+                            );
+                            config = config.copy_credentials(self.llm_api.is_none());
+                        }
+                        Err(error) => return Err(error),
                     }
-
-                    tracing::info!(
-                        account = %account.name,
-                        agent = ?account.agent,
-                        "Using stored credential account"
-                    );
                 }
                 ResolvedCredentials::EnvironmentFallback => {
                     // Enable default credential copying (fallback to env vars / system credentials)
@@ -4164,7 +4731,28 @@ impl AgentStartArgs {
             // agent launch; `spawn_and_initialize` strips the guard from the
             // agent's env so the agent's command children ARE rewritten.
             // @spec specs/Public/SSH-Remote-Sessions.md §4.5
-            if shim_found && self.acp_agent_cmd.is_some() {
+            //
+            // NATIVE-TUI request capture (`ah agent start --agent <native>`,
+            // NO `--acp-agent-cmd`) has the SAME wrapper hazard: when
+            // transparent request capture is armed, the agent command is
+            // launched INSIDE the `llm-api-proxy raw-tls-mitm-launch` wrapper
+            // (`exec_agent_with_optional_request_capture`), which sets up the
+            // loopback MITM + connect-redirect (native LD_PRELOAD rule for Rust
+            // agents; NODE_OPTIONS + `AH_NODE_CONNECT_REDIRECTS` for Node agents
+            // like qwen) and THEN launches the agent. Without the skip-guard the
+            // command-trace shim (still LD_PRELOAD-active inside the proxy)
+            // rewrites the proxy's launch of the AGENT ITSELF to `ah agent record
+            // --passthrough` and routes it to the remote command-exec service —
+            // which strips the proxy's connect-redirect env, so a Node agent's
+            // connect escapes to the real provider (qwen → aliyun 401). Arm the
+            // skip-guard so the proxy's launch of the agent is NOT re-routed (the
+            // agent runs LOCALLY under the MITM redirect); `raw-tls-mitm-launch`
+            // strips the guard from the agent child env so the agent's OWN tool
+            // commands ARE still rewritten and forwarded to the remote.
+            // @spec specs/Public/SSH-Remote-Sessions.md §4.5
+            if shim_found
+                && (self.acp_agent_cmd.is_some() || self.request_capture_should_wrap_agent())
+            {
                 config = config.env("AH_CMDTRACE_SKIP_REWRITE", "1");
             }
         }
@@ -4282,6 +4870,24 @@ impl AgentStartArgs {
         }
 
         Ok(config)
+    }
+
+    fn is_unreadable_registry_credential_error(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| {
+            let Some(error) = cause.downcast_ref::<ah_credentials::Error>() else {
+                return false;
+            };
+
+            match error {
+                ah_credentials::Error::FileCorruption(_) | ah_credentials::Error::Json(_) => true,
+                ah_credentials::Error::Io(error)
+                    if error.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    true
+                }
+                _ => false,
+            }
+        })
     }
 
     /// Resolve credentials using the M5 priority chain.
@@ -5298,6 +5904,14 @@ impl AgentStartArgs {
         if !self.home_isolation.enabled() {
             return None;
         }
+        if Self::preserve_native_session_files_requested() {
+            tracing::debug!(
+                agent = ?agent,
+                env = PRESERVE_NATIVE_SESSION_FILES_ENV,
+                "Skipping native session cleanup because preservation was requested"
+            );
+            return None;
+        }
 
         let expected_home = match self.build_home_dir(agent) {
             Ok(path) => path,
@@ -5322,6 +5936,18 @@ impl AgentStartArgs {
         }
 
         Some(home_dir.to_path_buf())
+    }
+
+    fn preserve_native_session_files_requested() -> bool {
+        std::env::var(PRESERVE_NATIVE_SESSION_FILES_ENV)
+            .ok()
+            .map(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+            .unwrap_or(false)
     }
 
     async fn prune_agent_home_session_artifacts_after_supervised_run(
@@ -5530,6 +6156,22 @@ impl AgentStartArgs {
         Ok(base_dir.join("agents").join(agent_name))
     }
 
+    async fn prepare_direct_acp_session_launch(
+        mut acp_command: AcpLaunchCommand,
+        config: &AgentLaunchConfig,
+    ) -> anyhow::Result<(AcpLaunchCommand, Vec<(String, String)>)> {
+        let mut agent_env_vars = config.env_vars.clone();
+        ah_agents::acp::AcpAgent::prepare_grok_acp_session_launch(
+            &mut acp_command,
+            config,
+            &mut agent_env_vars,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("Failed to prepare ACP agent launch: {error}"))?;
+
+        Ok((acp_command, agent_env_vars))
+    }
+
     /// Run an ACP agent with task manager socket forwarding.
     ///
     /// This is used when `--task-manager-socket` is provided. Instead of exec'ing
@@ -5542,7 +6184,9 @@ impl AgentStartArgs {
         use ah_agents::AcpSessionConfig;
         use ah_core::task_manager::SessionEvent;
         use ah_core::task_manager_ipc::connect as ipc_connect;
-        use ah_core::task_manager_wire::TaskManagerMessage;
+        use ah_core::task_manager_wire::{
+            RUNNER_PROTOCOL_VERSION_CURRENT, RegisterRunnerPayload, TaskManagerMessage,
+        };
         use ah_domain_types::{AgentActivitySink, AgentActivitySource};
 
         let socket_path = self.task_manager_socket.as_ref().unwrap();
@@ -5563,22 +6207,27 @@ impl AgentStartArgs {
             .await
             .context("Failed to connect to task manager socket")?;
 
-        // Send session ID (length-prefixed) as expected by LocalTaskManager
-        use tokio::io::AsyncWriteExt;
-        let session_id_bytes = session_id.as_bytes();
-        let session_id_len = (session_id_bytes.len() as u32).to_le_bytes();
-        socket
-            .write_all(&session_id_len)
-            .await
-            .context("Failed to write session ID length")?;
-        socket.write_all(session_id_bytes).await.context("Failed to write session ID")?;
+        // Register this ACP runner before sending events. Consumers still accept
+        // the legacy raw session-id opener, but the versioned frame is the
+        // durable daemon/runner protocol and preserves resume metadata.
+        TaskManagerMessage::RegisterRunner(RegisterRunnerPayload {
+            session_id: session_id.as_bytes().to_vec(),
+            runner_protocol_version: RUNNER_PROTOCOL_VERSION_CURRENT,
+            last_event_seq: 0,
+        })
+        .write_to(&mut socket)
+        .await
+        .context("Failed to write task-manager runner registration")?;
 
         let (mut socket_reader, writer) = tokio::io::split(socket);
 
         // Get the ACP agent command from config
         let acp_command = config
             .acp_stdio_command
+            .clone()
             .ok_or_else(|| anyhow::anyhow!("No ACP agent command configured"))?;
+        let (acp_command, agent_env_vars) =
+            Self::prepare_direct_acp_session_launch(acp_command, &config).await?;
 
         // Build sandbox configuration from CLI arguments if sandbox mode is enabled.
         // This configuration is passed to the TerminalCommandExecutor which wraps
@@ -5612,7 +6261,7 @@ impl AgentStartArgs {
             backlog_size: 0,
             event_cache_size: 0,
             task_manager_socket: self.task_manager_socket.clone(),
-            agent_env_vars: Vec::new(),
+            agent_env_vars,
         };
 
         // Create and start ACP session
@@ -5927,6 +6576,8 @@ impl AgentStartArgs {
                 // explicitly.
                 "mcr.microsoft.com/devcontainers/base:ubuntu-24.04".to_string()
             });
+        let remote_credentials =
+            Self::checked_remote_credentials_for_config(agent_software, &config).await?;
         let image_ref = self
             .resolve_devcontainer_starting_point_image(
                 image_ref,
@@ -5948,7 +6599,15 @@ impl AgentStartArgs {
         // reference as the `vm_id` argument so the REST request body's
         // `vm_name` field carries the OCI reference.
         let vm_id: ah_vm::VmId = image_ref.clone();
-        Self::run_vm_task(&vm_id, None, &config, agent_software, &overridden).await
+        Self::run_vm_task(
+            &vm_id,
+            None,
+            &config,
+            agent_software,
+            &overridden,
+            Some(remote_credentials),
+        )
+        .await
     }
 
     async fn resolve_devcontainer_starting_point_image(
@@ -5964,6 +6623,57 @@ impl AgentStartArgs {
             self.from_snapshot.as_deref(),
             self.starting_point.as_ref(),
             image_ref,
+            {
+                let start_dir = working_dir.to_path_buf();
+                let lifecycle = lifecycle.clone();
+                move |selection_mode| {
+                    let lifecycle = lifecycle.clone();
+                    async move {
+                        let runtime = StartingPointRuntimeSelector::new(
+                            StartingPointArtifactKind::OciImage,
+                            StartingPointExecutionEnvironmentKind::Devcontainer,
+                        );
+                        let selected = select_remote_starting_point_image_reference(
+                            &start_dir,
+                            selection_mode,
+                            runtime,
+                        )
+                        .await?;
+                        if let Some(image_ref) = selected.as_deref() {
+                            let selection_mode =
+                                starting_point_image_selection_mode_label(selection_mode);
+                            lifecycle
+                                .log_remote_starting_point(format!(
+                                    "devcontainer {selection_mode} starting-point artifact selected: {image_ref}"
+                                ))
+                                .await;
+                        }
+                        Ok(selected)
+                    }
+                }
+            },
+            {
+                let lifecycle = lifecycle.clone();
+                move |id| {
+                    let lifecycle = lifecycle.clone();
+                    let id = id.to_string();
+                    async move {
+                        let runtime = StartingPointRuntimeSelector::new(
+                            StartingPointArtifactKind::OciImage,
+                            StartingPointExecutionEnvironmentKind::Devcontainer,
+                        );
+                        let image_ref =
+                            select_exact_remote_starting_point_image_reference(&id, runtime)
+                                .await?;
+                        lifecycle
+                            .log_remote_starting_point(format!(
+                                "devcontainer specific starting-point artifact selected: {image_ref}"
+                            ))
+                            .await;
+                        Ok(image_ref)
+                    }
+                }
+            },
             || {
                 let start_dir = working_dir.to_path_buf();
                 let lifecycle = lifecycle.clone();
@@ -6019,6 +6729,99 @@ impl AgentStartArgs {
             self.from_snapshot.as_deref(),
             self.starting_point.as_ref(),
             self.vm_name.as_deref(),
+            {
+                let start_dir = working_dir.to_path_buf();
+                let lifecycle = lifecycle.clone();
+                move |selection_mode| {
+                    let lifecycle = lifecycle.clone();
+                    async move {
+                        let runtime = StartingPointRuntimeSelector::new(
+                            StartingPointArtifactKind::LocalVmImage,
+                            StartingPointExecutionEnvironmentKind::LocalVm,
+                        );
+                        let selected = select_remote_starting_point_image_reference(
+                            &start_dir,
+                            selection_mode,
+                            runtime,
+                        )
+                        .await?;
+                        if let Some(image_ref) = selected.as_deref() {
+                            let selection_mode =
+                                starting_point_image_selection_mode_label(selection_mode);
+                            lifecycle
+                                .log_remote_starting_point(format!(
+                                    "VM {selection_mode} starting-point artifact selected: {image_ref}"
+                                ))
+                                .await;
+                        }
+                        Ok(selected)
+                    }
+                }
+            },
+            {
+                let lifecycle = lifecycle.clone();
+                move |id| {
+                    let lifecycle = lifecycle.clone();
+                    let id = id.to_string();
+                    async move {
+                        let runtime = StartingPointRuntimeSelector::new(
+                            StartingPointArtifactKind::LocalVmImage,
+                            StartingPointExecutionEnvironmentKind::LocalVm,
+                        );
+                        let image_ref =
+                            select_exact_remote_starting_point_image_reference(&id, runtime)
+                                .await?;
+                        lifecycle
+                            .log_remote_starting_point(format!(
+                                "VM specific starting-point artifact selected: {image_ref}"
+                            ))
+                            .await;
+                        Ok(image_ref)
+                    }
+                }
+            },
+            {
+                let args = self.clone();
+                let lifecycle = lifecycle.clone();
+                move |image_ref| {
+                    let args = args.clone();
+                    let lifecycle = lifecycle.clone();
+                    async move {
+                        let display_ref = image_ref.clone();
+                        let result = tokio::task::spawn_blocking(move || {
+                            let orch = args.create_vm_orchestrator()?;
+                            match orch.image_digest(&image_ref) {
+                                Ok(_digest) => Ok(true),
+                                Err(ah_vm::VmError::NotFound(_)) => Ok(false),
+                                Err(err) => Err(anyhow::anyhow!(err)),
+                            }
+                        })
+                        .await
+                        .map_err(|err| {
+                            anyhow::anyhow!(
+                                "VM starting-point image availability probe panicked: {err}"
+                            )
+                        })?;
+
+                        match result {
+                            Ok(true) => Ok(true),
+                            Ok(false) => {
+                                lifecycle
+                                    .log_remote_starting_point(format!(
+                                        "VM starting-point artifact is stale in selected backend and will be ignored: {display_ref}"
+                                    ))
+                                    .await;
+                                Ok(false)
+                            }
+                            Err(err) => Err(err).with_context(|| {
+                                format!(
+                                    "probe VM starting-point image availability for {display_ref}"
+                                )
+                            }),
+                        }
+                    }
+                }
+            },
             || {
                 let start_dir = working_dir.to_path_buf();
                 let args = self.clone();
@@ -6093,6 +6896,8 @@ impl AgentStartArgs {
         agent_software: AgentSoftware,
         emit_recorder_lifecycle: bool,
     ) -> anyhow::Result<()> {
+        let remote_credentials =
+            Self::checked_remote_credentials_for_config(agent_software, &config).await?;
         let starting_point_image = self
             .resolve_vm_starting_point_image(&config.working_dir, emit_recorder_lifecycle)
             .await?;
@@ -6118,6 +6923,7 @@ impl AgentStartArgs {
                 &config,
                 agent_software,
                 self,
+                Some(remote_credentials),
             )
             .await;
         }
@@ -6198,7 +7004,15 @@ impl AgentStartArgs {
 
         // Run the main VM execution flow, capturing any error so we can
         // clean up the temporary VM regardless of success or failure.
-        let result = Self::run_vm_task(&vm_id, None, &config, agent_software, self).await;
+        let result = Self::run_vm_task(
+            &vm_id,
+            None,
+            &config,
+            agent_software,
+            self,
+            Some(remote_credentials),
+        )
+        .await;
 
         // Step 6: Clean up the temporary VM if we created one. Cloud
         // orchestrator teardown is also blocking, so reconstruct the
@@ -6246,6 +7060,7 @@ impl AgentStartArgs {
         config: &AgentLaunchConfig,
         agent_software: AgentSoftware,
         args: &AgentStartArgs,
+        remote_credentials: Option<(Vec<AgentCredentialFile>, Vec<AgentCredentialEnv>)>,
     ) -> anyhow::Result<()> {
         // LR3: try the daemon's REST endpoint first.  If we can discover
         // the daemon and POST to it, the response carries the verdict
@@ -6265,15 +7080,14 @@ impl AgentStartArgs {
             };
             let cwd_owned = args.cwd_for_vm_session_rest(image_workdir_owned.as_deref());
             let runtime_env = args.vm_session_runtime_env(&config.working_dir);
-            let (credential_files, credential_env) =
-                Self::remote_credentials_for_config(agent_software, config).await?;
-            Self::ensure_remote_noninteractive_credentials(
-                agent_software,
-                config,
-                &credential_files,
-                &credential_env,
-            )?;
+            let (credential_files, credential_env) = match remote_credentials {
+                Some(remote_credentials) => remote_credentials,
+                None => Self::checked_remote_credentials_for_config(agent_software, config).await?,
+            };
             let remote_model = Self::remote_model_for_config(agent_software, config).await?;
+            let acp_agent_cmd_fallback =
+                config.acp_stdio_command.as_ref().map(|command| command.to_command_string());
+            let acp_agent_cmd = args.acp_agent_cmd.as_deref().or(acp_agent_cmd_fallback.as_deref());
             let output_files = args.collect_output_files_as_wire_paths()?;
             tracing::info!(
                 vm_id = %vm_id,
@@ -6338,6 +7152,7 @@ impl AgentStartArgs {
                 task_label: task_label.as_deref(),
                 cwd: cwd_owned.as_deref(),
                 model: remote_model.as_deref(),
+                acp_agent_cmd,
                 fs_snapshots: Some(args.fs_snapshots.as_config_str()),
                 owner_rest_base_url: Some(&base_url),
                 server_url: &guest_server_url,
@@ -8800,6 +9615,27 @@ mod tests {
         path
     }
 
+    fn unexpected_exact_starting_point_query(
+        id: &str,
+    ) -> impl std::future::Future<Output = anyhow::Result<String>> {
+        let id = id.to_string();
+        async move { anyhow::bail!("unexpected exact starting-point query for {id}") }
+    }
+
+    async fn unexpected_mode_starting_point_query(
+        mode: StartingPointImageSelectionMode,
+    ) -> anyhow::Result<Option<String>> {
+        anyhow::bail!("unexpected {mode:?} starting-point image query")
+    }
+
+    async fn vm_starting_point_image_exists(_image: String) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+
+    async fn vm_starting_point_image_missing(_image: String) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
     #[tokio::test]
     async fn remote_starting_point_lifecycle_log_uses_daemon_register_and_unsequenced_event() {
         let _log = create_test_log("remote-starting-point-lifecycle-log");
@@ -9632,6 +10468,153 @@ mod tests {
         assert_eq!(copied_credentials, stored_credentials);
     }
 
+    /// Verifies an implicit stored account with a corrupted key file does not
+    /// abort launches that can fall back to environment credentials.
+    #[tokio::test]
+    #[serial_test::serial(custom_llm_api_env)]
+    async fn implicit_stored_account_with_corrupt_key_falls_back_to_environment() {
+        use super::super::account_resolution::ResolvedCredentials;
+
+        let _log = create_test_log("implicit-corrupt-account-fallback");
+        let temp_dir = tempfile::TempDir::new().expect("temp AH_HOME should be created");
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", temp_dir.path());
+
+        let config = ah_credentials::CredentialsConfig::default();
+        let account =
+            ah_credentials::Account::new("work".to_string(), ah_credentials::AgentSoftware::Codex);
+        let registry = ah_credentials::AccountRegistry::new(config.clone());
+        registry.load().await.expect("registry should load");
+        registry
+            .add_account(account.clone())
+            .await
+            .expect("implicit account should be registered");
+        registry.save().await.expect("registry should be saved");
+
+        let credential_path = ah_credentials::storage::credential_file_path(
+            &config,
+            &account.name,
+            &account.agent,
+            account.encrypted,
+        )
+        .expect("credential path should resolve");
+        tokio::fs::create_dir_all(credential_path.parent().unwrap())
+            .await
+            .expect("credential parent should be created");
+        tokio::fs::write(&credential_path, b"{not valid json")
+            .await
+            .expect("corrupt credential should be written");
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "codex",
+            "--prompt",
+            "hello",
+            "--non-interactive",
+        ]);
+
+        let config = wrapper
+            .args
+            .build_agent_config(
+                AgentSoftware::Codex,
+                &ResolvedCredentials::Account(Box::new(account)),
+            )
+            .await
+            .expect("implicit corrupt account should fall back to environment credentials");
+
+        assert!(
+            config.copy_credentials,
+            "implicit corrupt stored accounts should use the normal environment fallback"
+        );
+        assert!(
+            !config.home_dir.join(".codex/auth.json").exists(),
+            "the corrupt registry credential must not be projected into the agent home"
+        );
+        assert!(
+            !AgentStartArgs::agent_home_projection_marker_path(&config.home_dir).exists(),
+            "environment fallback must not leave a stored-account projection marker"
+        );
+    }
+
+    /// Verifies explicit `--account` remains strict when the selected key file
+    /// is corrupted.
+    #[tokio::test]
+    #[serial_test::serial(custom_llm_api_env)]
+    async fn explicit_stored_account_with_corrupt_key_still_errors() {
+        use super::super::account_resolution::ResolvedCredentials;
+
+        let _log = create_test_log("explicit-corrupt-account-error");
+        let temp_dir = tempfile::TempDir::new().expect("temp AH_HOME should be created");
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", temp_dir.path());
+
+        let config = ah_credentials::CredentialsConfig::default();
+        let account =
+            ah_credentials::Account::new("work".to_string(), ah_credentials::AgentSoftware::Codex);
+        let registry = ah_credentials::AccountRegistry::new(config.clone());
+        registry.load().await.expect("registry should load");
+        registry
+            .add_account(account.clone())
+            .await
+            .expect("explicit account should be registered");
+        registry.save().await.expect("registry should be saved");
+
+        let credential_path = ah_credentials::storage::credential_file_path(
+            &config,
+            &account.name,
+            &account.agent,
+            account.encrypted,
+        )
+        .expect("credential path should resolve");
+        tokio::fs::create_dir_all(credential_path.parent().unwrap())
+            .await
+            .expect("credential parent should be created");
+        tokio::fs::write(&credential_path, b"{not valid json")
+            .await
+            .expect("corrupt credential should be written");
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "codex",
+            "--account",
+            "work",
+            "--prompt",
+            "hello",
+            "--non-interactive",
+        ]);
+
+        let error = wrapper
+            .args
+            .build_agent_config(
+                AgentSoftware::Codex,
+                &ResolvedCredentials::Account(Box::new(account)),
+            )
+            .await
+            .expect_err("explicit corrupt account should remain a hard error");
+
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("Failed to read credentials from registry"),
+            "explicit account error should preserve registry context: {message}"
+        );
+        assert!(
+            message.contains("JSON parsing error") || message.contains("File corruption detected"),
+            "explicit account error should expose the corrupt credential cause: {message}"
+        );
+    }
+
     #[tokio::test]
     #[serial_test::serial(grok_credentials_env)]
     async fn test_grok_managed_home_projection() {
@@ -9857,6 +10840,462 @@ mod tests {
         assert!(
             !format!("{:?}", env).contains("sk-config-key"),
             "Debug output must redact credential env values"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn remote_credentials_for_config_skips_placeholder_codex_host_auth_file() {
+        let _log = create_test_log("remote-credentials-placeholder-codex-auth");
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+        let _openai_file = EnvVarGuard::remove("OPENAI_API_KEY_FILE");
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let host_home = tempfile::TempDir::new().expect("temp host home should be created");
+        let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
+        let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", host_home.path());
+
+        let host_auth = host_home.path().join(".codex/auth.json");
+        tokio::fs::create_dir_all(host_auth.parent().unwrap())
+            .await
+            .expect("host Codex auth parent should be created");
+        tokio::fs::write(
+            &host_auth,
+            r#"{"auth_mode":"api_key","OPENAI_API_KEY":"test-api-key"}"#,
+        )
+        .await
+        .expect("placeholder host Codex auth should be written");
+
+        let config = AgentLaunchConfig::new(agent_home.path())
+            .copy_credentials(true)
+            .interactive(false);
+        let (files, env) =
+            AgentStartArgs::remote_credentials_for_config(AgentSoftware::Codex, &config)
+                .await
+                .expect("remote credentials should build");
+
+        assert!(
+            files.is_empty(),
+            "placeholder-only Codex auth.json must not be sent to a remote executor"
+        );
+        assert!(
+            !AgentStartArgs::remote_credential_env_has_agent_auth(
+                AgentSoftware::Codex,
+                &config,
+                &env,
+            ),
+            "test must prove the placeholder file is not masked by env auth"
+        );
+        let err = AgentStartArgs::ensure_remote_noninteractive_credentials(
+            AgentSoftware::Codex,
+            &config,
+            &files,
+            &env,
+        )
+        .expect_err("remote non-interactive Codex launch should fail before VM boot");
+        assert!(
+            err.to_string().contains("No usable scoped credentials"),
+            "expected actionable preflight error, got {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn remote_credentials_for_config_keeps_non_placeholder_codex_host_auth_file() {
+        let _log = create_test_log("remote-credentials-real-codex-auth");
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+        let _openai_file = EnvVarGuard::remove("OPENAI_API_KEY_FILE");
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let host_home = tempfile::TempDir::new().expect("temp host home should be created");
+        let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
+        let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", host_home.path());
+
+        let host_auth = host_home.path().join(".codex/auth.json");
+        tokio::fs::create_dir_all(host_auth.parent().unwrap())
+            .await
+            .expect("host Codex auth parent should be created");
+        tokio::fs::write(
+            &host_auth,
+            r#"{"auth_mode":"api_key","OPENAI_API_KEY":"sk-live-testable-remote-key"}"#,
+        )
+        .await
+        .expect("host Codex auth should be written");
+
+        let config = AgentLaunchConfig::new(agent_home.path())
+            .copy_credentials(true)
+            .interactive(false);
+        let (files, env) =
+            AgentStartArgs::remote_credentials_for_config(AgentSoftware::Codex, &config)
+                .await
+                .expect("remote credentials should build");
+
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].relative_path, ".codex/auth.json");
+        assert!(files[0].contents_utf8.contains("sk-live-testable-remote-key"));
+        AgentStartArgs::ensure_remote_noninteractive_credentials(
+            AgentSoftware::Codex,
+            &config,
+            &files,
+            &env,
+        )
+        .expect("non-placeholder Codex auth file should satisfy remote preflight");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn remote_credentials_for_config_keeps_codex_oauth_when_api_key_placeholder() {
+        let _log = create_test_log("remote-credentials-codex-placeholder-plus-oauth");
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+        let _openai_file = EnvVarGuard::remove("OPENAI_API_KEY_FILE");
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let host_home = tempfile::TempDir::new().expect("temp host home should be created");
+        let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
+        let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", host_home.path());
+
+        let host_auth = host_home.path().join(".codex/auth.json");
+        tokio::fs::create_dir_all(host_auth.parent().unwrap())
+            .await
+            .expect("host Codex auth parent should be created");
+        tokio::fs::write(
+            &host_auth,
+            r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":"test-api-key","tokens":{"access_token":"oauth-access-token"}}"#,
+        )
+        .await
+        .expect("host Codex OAuth auth should be written");
+
+        let config = AgentLaunchConfig::new(agent_home.path())
+            .copy_credentials(true)
+            .interactive(false);
+        let (files, env) =
+            AgentStartArgs::checked_remote_credentials_for_config(AgentSoftware::Codex, &config)
+                .await
+                .expect("OAuth material should satisfy remote credential preflight");
+
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].relative_path, ".codex/auth.json");
+        assert!(files[0].contents_utf8.contains("oauth-access-token"));
+        assert!(
+            !AgentStartArgs::remote_credential_env_has_agent_auth(
+                AgentSoftware::Codex,
+                &config,
+                &env,
+            ),
+            "test should prove the file, not env fallback, satisfies preflight"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn remote_credentials_for_config_drops_placeholder_env_when_file_is_usable() {
+        let _log = create_test_log("remote-credentials-drop-placeholder-env-with-file");
+        let _openai_key = EnvVarGuard::set("OPENAI_API_KEY", "test-api-key");
+        let _codex_key = EnvVarGuard::set("CODEX_API_KEY", "test-api-key");
+        let _openai_file = EnvVarGuard::remove("OPENAI_API_KEY_FILE");
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let host_home = tempfile::TempDir::new().expect("temp host home should be created");
+        let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
+        let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", host_home.path());
+
+        let host_auth = host_home.path().join(".codex/auth.json");
+        tokio::fs::create_dir_all(host_auth.parent().unwrap())
+            .await
+            .expect("host Codex auth parent should be created");
+        tokio::fs::write(
+            &host_auth,
+            r#"{"auth_mode":"chatgpt","tokens":{"access_token":"usable-oauth-token"}}"#,
+        )
+        .await
+        .expect("host Codex OAuth auth should be written");
+
+        let config = AgentLaunchConfig::new(agent_home.path())
+            .copy_credentials(true)
+            .interactive(false);
+        let (files, env) =
+            AgentStartArgs::checked_remote_credentials_for_config(AgentSoftware::Codex, &config)
+                .await
+                .expect("usable file credentials should satisfy preflight");
+
+        assert_eq!(files.len(), 1);
+        assert!(files[0].contents_utf8.contains("usable-oauth-token"));
+        assert!(
+            env.iter()
+                .all(|entry| entry.name != "OPENAI_API_KEY" && entry.name != "CODEX_API_KEY"),
+            "placeholder Codex env must not override copied auth files in the remote payload: {env:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn remote_credentials_for_config_rejects_codex_placeholder_env_without_custom_api() {
+        let _log = create_test_log("remote-credentials-codex-placeholder-env");
+        let _openai_key = EnvVarGuard::set("OPENAI_API_KEY", "test-api-key");
+        let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+        let _openai_file = EnvVarGuard::remove("OPENAI_API_KEY_FILE");
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
+
+        let config = AgentLaunchConfig::new(agent_home.path())
+            .copy_credentials(false)
+            .interactive(false);
+        let err =
+            AgentStartArgs::checked_remote_credentials_for_config(AgentSoftware::Codex, &config)
+                .await
+                .expect_err(
+                    "placeholder Codex env must not satisfy real-provider remote preflight",
+                );
+
+        assert!(
+            err.to_string().contains("No usable scoped credentials"),
+            "expected actionable preflight error, got {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn remote_credentials_for_config_rejects_claude_placeholder_env() {
+        let _log = create_test_log("remote-credentials-claude-placeholder-env");
+        let _anthropic_key = EnvVarGuard::set("ANTHROPIC_API_KEY", "test-api-key");
+        let _anthropic_auth = EnvVarGuard::remove("ANTHROPIC_AUTH_TOKEN");
+        let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
+
+        let config = AgentLaunchConfig::new(agent_home.path())
+            .copy_credentials(false)
+            .interactive(false);
+        let err =
+            AgentStartArgs::checked_remote_credentials_for_config(AgentSoftware::Claude, &config)
+                .await
+                .expect_err("placeholder Claude env must not satisfy remote credential preflight");
+
+        assert!(
+            err.to_string().contains("No usable scoped credentials"),
+            "expected actionable preflight error, got {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn remote_credentials_for_config_rejects_gemini_placeholder_env() {
+        let _log = create_test_log("remote-credentials-gemini-placeholder-env");
+        let _gemini_key = EnvVarGuard::set("GEMINI_API_KEY", "ah-mock-api-key");
+        let _google_key = EnvVarGuard::remove("GOOGLE_API_KEY");
+        let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
+
+        let config = AgentLaunchConfig::new(agent_home.path())
+            .copy_credentials(false)
+            .interactive(false);
+        let err =
+            AgentStartArgs::checked_remote_credentials_for_config(AgentSoftware::Gemini, &config)
+                .await
+                .expect_err("placeholder Gemini env must not satisfy remote credential preflight");
+
+        assert!(
+            err.to_string().contains("No usable scoped credentials"),
+            "expected actionable preflight error, got {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn remote_credentials_for_config_allows_codex_placeholder_for_custom_api() {
+        let _log = create_test_log("remote-credentials-codex-placeholder-custom-api");
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+        let _openai_file = EnvVarGuard::remove("OPENAI_API_KEY_FILE");
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
+
+        let config = AgentLaunchConfig::new(agent_home.path())
+            .api_server("http://127.0.0.1:52795/v1")
+            .api_key(CUSTOM_LLM_API_PLACEHOLDER_KEY)
+            .copy_credentials(false)
+            .interactive(false);
+        let (files, env) =
+            AgentStartArgs::checked_remote_credentials_for_config(AgentSoftware::Codex, &config)
+                .await
+                .expect("custom LLM API placeholder should satisfy remote preflight");
+
+        assert!(files.is_empty());
+        assert!(env.iter().any(|entry| {
+            entry.name == "OPENAI_API_KEY" && entry.value == CUSTOM_LLM_API_PLACEHOLDER_KEY
+        }));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn remote_credentials_for_config_allows_qwen_custom_api_placeholder() {
+        let _log = create_test_log("remote-credentials-qwen-placeholder-custom-api");
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _qwen_key = EnvVarGuard::remove("QWEN_API_KEY");
+        let _openai_base = EnvVarGuard::remove("OPENAI_BASE_URL");
+        let _openai_api_base = EnvVarGuard::remove("OPENAI_API_BASE");
+        let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
+
+        let config = AgentLaunchConfig::new(agent_home.path())
+            .api_server("http://127.0.0.1:52795/v1")
+            .api_key(CUSTOM_LLM_API_PLACEHOLDER_KEY)
+            .copy_credentials(false)
+            .interactive(false);
+        let (files, env) =
+            AgentStartArgs::checked_remote_credentials_for_config(AgentSoftware::Qwen, &config)
+                .await
+                .expect("custom LLM API placeholder should satisfy Qwen remote preflight");
+
+        assert!(files.is_empty());
+        assert!(env.iter().any(|entry| {
+            entry.name == "OPENAI_API_KEY" && entry.value == CUSTOM_LLM_API_PLACEHOLDER_KEY
+        }));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn remote_credentials_for_config_rejects_qwen_generic_placeholder_with_custom_api() {
+        let _log = create_test_log("remote-credentials-qwen-generic-placeholder-custom-api");
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _qwen_key = EnvVarGuard::remove("QWEN_API_KEY");
+        let _openai_base = EnvVarGuard::remove("OPENAI_BASE_URL");
+        let _openai_api_base = EnvVarGuard::remove("OPENAI_API_BASE");
+        let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
+
+        let config = AgentLaunchConfig::new(agent_home.path())
+            .api_server("http://127.0.0.1:52795/v1")
+            .api_key("test-api-key")
+            .copy_credentials(false)
+            .interactive(false);
+        let err =
+            AgentStartArgs::checked_remote_credentials_for_config(AgentSoftware::Qwen, &config)
+                .await
+                .expect_err(
+                    "generic placeholder must not satisfy Qwen remote preflight with custom API",
+                );
+
+        assert!(
+            err.to_string().contains("No usable scoped credentials"),
+            "expected actionable preflight error, got {err:#}"
+        );
+    }
+
+    async fn write_placeholder_codex_auth(home: &Path) -> PathBuf {
+        let auth = home.join(".codex/auth.json");
+        tokio::fs::create_dir_all(auth.parent().unwrap())
+            .await
+            .expect("host Codex auth parent should be created");
+        tokio::fs::write(
+            &auth,
+            r#"{"auth_mode":"api_key","OPENAI_API_KEY":"test-api-key"}"#,
+        )
+        .await
+        .expect("placeholder host Codex auth should be written");
+        auth
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn vm_launch_checks_credentials_before_starting_point_resolution() {
+        let _log = create_test_log("vm-credential-preflight-before-starting-point");
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+        let _openai_file = EnvVarGuard::remove("OPENAI_API_KEY_FILE");
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let host_home = tempfile::TempDir::new().expect("temp host home should be created");
+        let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
+        let workspace = tempfile::TempDir::new().expect("temp workspace should be created");
+        let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", host_home.path());
+        write_placeholder_codex_auth(host_home.path()).await;
+
+        let mut args = vm_orch_test_args("vm", "qemu", "linux");
+        args.starting_point = Some(StartingPointMode::Specific(
+            ah_domain_types::starting_point::StartingPointId::new("missing-starting-point"),
+        ));
+        let config = AgentLaunchConfig::new(agent_home.path())
+            .working_dir(workspace.path())
+            .copy_credentials(true)
+            .interactive(false);
+
+        let error = args.run_in_vm(config, AgentSoftware::Codex, false).await.expect_err(
+            "remote VM launch must fail credential preflight before starting-point lookup",
+        );
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("No usable scoped credentials"),
+            "expected credential preflight error, got: {message}"
+        );
+        assert!(
+            !message.contains("starting point"),
+            "starting-point resolution should not run before credential preflight, got: {message}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn devcontainer_launch_checks_credentials_before_starting_point_resolution() {
+        let _log = create_test_log("devcontainer-credential-preflight-before-starting-point");
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+        let _openai_file = EnvVarGuard::remove("OPENAI_API_KEY_FILE");
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let host_home = tempfile::TempDir::new().expect("temp host home should be created");
+        let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
+        let workspace = tempfile::TempDir::new().expect("temp workspace should be created");
+        let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", host_home.path());
+        write_placeholder_codex_auth(host_home.path()).await;
+
+        let mut args = vm_orch_test_args("devcontainer", "devcontainer", "linux");
+        args.starting_point = Some(StartingPointMode::Specific(
+            ah_domain_types::starting_point::StartingPointId::new("missing-starting-point"),
+        ));
+        let config = AgentLaunchConfig::new(agent_home.path())
+            .working_dir(workspace.path())
+            .copy_credentials(true)
+            .interactive(false);
+
+        let error = args
+            .run_in_devcontainer_via_unified_launcher(config, AgentSoftware::Codex, false)
+            .await
+            .expect_err(
+                "remote devcontainer launch must fail credential preflight before starting-point lookup",
+            );
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("No usable scoped credentials"),
+            "expected credential preflight error, got: {message}"
+        );
+        assert!(
+            !message.contains("starting point"),
+            "starting-point resolution should not run before credential preflight, got: {message}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(remote_credential_home)]
+    async fn vm_launch_rejects_claude_placeholder_before_starting_point_resolution() {
+        let _log = create_test_log("vm-claude-placeholder-before-starting-point");
+        let _anthropic_key = EnvVarGuard::set("ANTHROPIC_API_KEY", "mock-key");
+        let _anthropic_auth = EnvVarGuard::remove("ANTHROPIC_AUTH_TOKEN");
+        let agent_home = tempfile::TempDir::new().expect("temp agent home should be created");
+        let workspace = tempfile::TempDir::new().expect("temp workspace should be created");
+
+        let mut args = vm_orch_test_args("vm", "qemu", "linux");
+        args.starting_point = Some(StartingPointMode::Specific(
+            ah_domain_types::starting_point::StartingPointId::new("missing-starting-point"),
+        ));
+        let config = AgentLaunchConfig::new(agent_home.path())
+            .working_dir(workspace.path())
+            .copy_credentials(false)
+            .interactive(false);
+
+        let error = args.run_in_vm(config, AgentSoftware::Claude, false).await.expect_err(
+            "remote VM launch must reject Claude placeholder env before starting-point lookup",
+        );
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("No usable scoped credentials"),
+            "expected credential preflight error, got: {message}"
+        );
+        assert!(
+            !message.contains("starting point"),
+            "starting-point resolution should not run before credential preflight, got: {message}"
         );
     }
 
@@ -10473,6 +11912,39 @@ trust_level = "trusted"
         assert!(
             !codex_history.exists(),
             "Codex prompt history should be pruned"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn preserve_native_session_files_env_suppresses_cleanup_targeting() {
+        let _log = create_test_log("agent-home-session-artifact-preserve-env");
+        let ah_home = tempfile::TempDir::new().expect("temp AH_HOME should be created");
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _preserve = EnvVarGuard::set(PRESERVE_NATIVE_SESSION_FILES_ENV, "1");
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "codex",
+            "--prompt",
+            "hello",
+            "--non-interactive",
+        ]);
+        let home_dir = ah_home.path().join("agents").join("codex");
+
+        assert!(
+            wrapper
+                .args
+                .agent_home_session_cleanup_target(AgentSoftware::Codex, &home_dir)
+                .is_none(),
+            "{PRESERVE_NATIVE_SESSION_FILES_ENV}=1 must leave native session files available for AHR agreement evidence"
         );
     }
 
@@ -11527,8 +12999,9 @@ trust_level = "trusted"
     ///
     /// The cleanup code runs early in `run()` right after argument validation.
     /// This test verifies that `scrub_internal_env_vars()` actually removes
-    /// `AH_TASK_MANAGER_SOCKET`, `AH_SESSION_ID`, and `AH_TMUX_SOCKET` from
-    /// the environment, and that `INTERNAL_ENV_VARS` covers all three.
+    /// task/session socket variables plus daemon identity and REST port
+    /// variables from the environment, and that `INTERNAL_ENV_VARS` covers the
+    /// known campaign-hijack variables.
     #[test]
     fn agent_start_removes_internal_env_vars() {
         let _log = std::fs::File::create("/tmp/ah-test-agent-start-removes-env-vars.log").unwrap();
@@ -11544,6 +13017,16 @@ trust_level = "trusted"
                 orig
             })
             .collect();
+        let preserved_vars = [
+            "AH_REQUEST_CAPTURE",
+            "AH_VM_SESSION_LAUNCH_URL",
+            "AH_FLEET_URL",
+        ];
+        let preserved_originals: Vec<Option<String>> =
+            preserved_vars.iter().map(|var| std::env::var(var).ok()).collect();
+        for var in preserved_vars {
+            std::env::set_var(var, sentinel);
+        }
 
         // Call the PRODUCTION cleanup function (not a reimplementation).
         scrub_internal_env_vars();
@@ -11556,12 +13039,32 @@ trust_level = "trusted"
             );
         }
 
-        // Also verify the constant covers the three specific vars from DS-159/DS-162.
-        let expected = ["AH_TASK_MANAGER_SOCKET", "AH_SESSION_ID", "AH_TMUX_SOCKET"];
+        // Also verify the constant covers the specific vars from
+        // DS-159/DS-162/DS-167.
+        let expected = [
+            "AH_DAEMON_CONTROL_SOCK",
+            "AH_DAEMON_DB_PATH",
+            "AH_DAEMON_PID_FILE",
+            "AH_HOME",
+            PRESERVE_NATIVE_SESSION_FILES_ENV,
+            "AH_REST_PORT",
+            "AH_SERVER_PORT",
+            "AH_SOCKET_DIR",
+            "AH_TASK_MANAGER_SOCKET",
+            "AH_SESSION_ID",
+            "AH_TMUX_SOCKET",
+        ];
         for var in &expected {
             assert!(
                 INTERNAL_ENV_VARS.contains(var),
                 "INTERNAL_ENV_VARS must include {var}"
+            );
+        }
+        for var in preserved_vars {
+            assert_eq!(
+                std::env::var(var).ok().as_deref(),
+                Some(sentinel),
+                "scrub_internal_env_vars must preserve {var}"
             );
         }
 
@@ -11571,6 +13074,106 @@ trust_level = "trusted"
                 std::env::set_var(var, v);
             }
         }
+        for (var, original) in preserved_vars.iter().zip(preserved_originals.iter()) {
+            if let Some(v) = original {
+                std::env::set_var(var, v);
+            } else {
+                std::env::remove_var(var);
+            }
+        }
+    }
+
+    #[test]
+    fn acp_socket_forwarding_requires_direct_socket_opt_in() {
+        let _direct = EnvVarGuard::remove("AH_TASK_MANAGER_DIRECT_SOCKET");
+        assert!(
+            !should_use_acp_socket_forwarding(AgentSoftware::Acp, true, false),
+            "recorded ACP launches inherit AH_TASK_MANAGER_SOCKET but route through the daemon unless direct socket mode is requested"
+        );
+
+        let _direct = EnvVarGuard::set("AH_TASK_MANAGER_DIRECT_SOCKET", "1");
+        assert!(
+            should_use_acp_socket_forwarding(AgentSoftware::Acp, true, false),
+            "LocalTaskHarness-style ACP launches can still opt into the direct socket forwarder"
+        );
+        assert!(
+            !should_use_acp_socket_forwarding(AgentSoftware::Acp, true, true),
+            "sandboxed ACP launches keep the sandbox-managed path"
+        );
+        assert!(
+            !should_use_acp_socket_forwarding(AgentSoftware::Codex, true, false),
+            "native launchers must not be routed through the ACP forwarder"
+        );
+        assert!(
+            !should_use_acp_socket_forwarding(AgentSoftware::Acp, false, false),
+            "ACP launches without a task-manager socket can use the normal exec path"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_acp_socket_launch_prepares_grok_env_and_preserves_config_env() {
+        let _log = create_test_log("direct-acp-grok-env");
+        let home = tempfile::tempdir().expect("home tempdir");
+        let work = tempfile::tempdir().expect("work tempdir");
+        let proxy_url = "http://127.0.0.1:43827/v1";
+        let launch =
+            AcpLaunchCommand::from_command_string("grok agent stdio").expect("parse command");
+        let config = AgentLaunchConfig::new(home.path())
+            .working_dir(work.path())
+            .copy_credentials(false)
+            .api_server(proxy_url)
+            .api_key("xai-test-key")
+            .env("FOO", "bar")
+            .env("GROK_HOME", "/stale/grok");
+
+        let (prepared_launch, env_vars) =
+            AgentStartArgs::prepare_direct_acp_session_launch(launch, &config)
+                .await
+                .expect("prepare direct ACP session launch");
+
+        assert_eq!(prepared_launch.binary, PathBuf::from("grok"));
+        assert!(
+            prepared_launch.args.iter().any(|arg| arg == "--no-leader"),
+            "direct ACP Grok launch should disable the Grok leader, got {:?}",
+            prepared_launch.args
+        );
+        assert!(
+            prepared_launch.args.iter().any(|arg| arg == "--always-approve"),
+            "direct ACP Grok launch should run without approval prompts, got {:?}",
+            prepared_launch.args
+        );
+        assert!(
+            prepared_launch
+                .args
+                .windows(2)
+                .any(|w| w == ["--cli-chat-proxy-base-url", proxy_url]),
+            "direct ACP Grok launch should include proxy CLI args, got {:?}",
+            prepared_launch.args
+        );
+
+        let env_map: std::collections::HashMap<String, String> = env_vars.into_iter().collect();
+        let grok_home = home.path().join(".grok");
+        assert_eq!(env_map.get("FOO").map(String::as_str), Some("bar"));
+        assert_eq!(
+            env_map.get("GROK_HOME").map(String::as_str),
+            Some(grok_home.to_str().unwrap())
+        );
+        assert_eq!(
+            env_map.get("GROK_CLI_CHAT_PROXY_BASE_URL").map(String::as_str),
+            Some(proxy_url)
+        );
+        assert_eq!(
+            env_map.get("GROK_API_BASE_URL").map(String::as_str),
+            Some(proxy_url)
+        );
+        assert_eq!(
+            env_map.get("GROK_MODELS_BASE_URL").map(String::as_str),
+            Some(proxy_url)
+        );
+        assert_eq!(
+            env_map.get("XAI_API_KEY").map(String::as_str),
+            Some("xai-test-key")
+        );
     }
 
     // =========================================================================
@@ -11870,49 +13473,62 @@ trust_level = "trusted"
     // M16: --starting-point integration with `ah agent start`
     // ------------------------------------------------------------------
 
-    /// Verify `--starting-point clean` resolves to `Some("clean")` so that the
-    /// workspace prepare subprocess receives `--from-snapshot clean`.
+    /// Verify `--starting-point clean` preserves repository context for the
+    /// workspace prepare subprocess.
     #[test]
     fn test_cli_agent_start_starting_point_clean() {
-        let result = super::resolve_agent_starting_point(&None, &Some(StartingPointMode::Clean));
+        let _log = create_test_log("agent-start-starting-point-clean-selector");
+        let result = super::resolve_agent_starting_point(
+            &None,
+            &Some(StartingPointMode::Clean),
+            "/repos/my-project",
+        );
         assert_eq!(
             result,
-            Some("clean".to_string()),
-            "--starting-point clean should resolve to Some(\"clean\")"
+            Some("clean:/repos/my-project".to_string()),
+            "--starting-point clean should preserve repository context"
         );
     }
 
-    /// Verify `--starting-point dirty` resolves to `Some("dirty")` so that the
-    /// workspace prepare subprocess receives `--from-snapshot dirty`.
+    /// Verify `--starting-point dirty` preserves repository context for the
+    /// workspace prepare subprocess.
     #[test]
     fn test_cli_agent_start_starting_point_dirty() {
-        let result = super::resolve_agent_starting_point(&None, &Some(StartingPointMode::Dirty));
+        let _log = create_test_log("agent-start-starting-point-dirty-selector");
+        let result = super::resolve_agent_starting_point(
+            &None,
+            &Some(StartingPointMode::Dirty),
+            "/repos/my-project",
+        );
         assert_eq!(
             result,
-            Some("dirty".to_string()),
-            "--starting-point dirty should resolve to Some(\"dirty\")"
+            Some("dirty:/repos/my-project".to_string()),
+            "--starting-point dirty should preserve repository context"
         );
     }
 
-    /// Verify the auto-select behaviour: when `--starting-point auto` is
-    /// specified (or when neither `--starting-point` nor `--from-snapshot` is
-    /// provided), the resolver returns `None` so that the workspace prepare
-    /// subprocess uses its own default logic.
+    /// Verify the auto-select behaviour: explicit `--starting-point auto` is
+    /// preserved while omitting both flags keeps the legacy default.
     #[test]
     fn test_cli_agent_start_starting_point_auto() {
+        let _log = create_test_log("agent-start-starting-point-auto-selector");
         // Explicit --starting-point auto
-        let result_auto =
-            super::resolve_agent_starting_point(&None, &Some(StartingPointMode::Auto));
+        let result_auto = super::resolve_agent_starting_point(
+            &None,
+            &Some(StartingPointMode::Auto),
+            "/repos/my-project",
+        );
         assert_eq!(
-            result_auto, None,
-            "--starting-point auto should resolve to None (system default)"
+            result_auto,
+            Some("auto:/repos/my-project".to_string()),
+            "--starting-point auto should preserve explicit selector intent"
         );
 
         // Omitted entirely (both flags None)
-        let result_default = super::resolve_agent_starting_point(&None, &None);
+        let result_default = super::resolve_agent_starting_point(&None, &None, "/repos/my-project");
         assert_eq!(
             result_default, None,
-            "omitting both flags should resolve to None (auto behaviour)"
+            "omitting both flags should keep the legacy workspace-prepare default"
         );
     }
 
@@ -11921,9 +13537,11 @@ trust_level = "trusted"
     /// be robust to it.)
     #[test]
     fn test_cli_agent_start_from_snapshot_priority() {
+        let _log = create_test_log("agent-start-from-snapshot-priority");
         let result = super::resolve_agent_starting_point(
             &Some("snap-42".to_string()),
             &Some(StartingPointMode::Clean),
+            "/repos/my-project",
         );
         assert_eq!(
             result,
@@ -11935,12 +13553,14 @@ trust_level = "trusted"
     /// Verify `--starting-point <specific-id>` passes through the ID verbatim.
     #[test]
     fn test_cli_agent_start_starting_point_specific() {
+        let _log = create_test_log("agent-start-starting-point-specific-selector");
         let specific_id = "sp-abc-123-deadbeef";
         let result = super::resolve_agent_starting_point(
             &None,
             &Some(StartingPointMode::Specific(
                 ah_domain_types::starting_point::StartingPointId::new(specific_id),
             )),
+            "/repos/my-project",
         );
         assert_eq!(
             result,
@@ -11949,44 +13569,398 @@ trust_level = "trusted"
         );
     }
 
-    #[tokio::test]
-    async fn devcontainer_clean_starting_point_materializes_launch_image() {
-        let image = super::resolve_devcontainer_starting_point_image_with(
-            None,
-            Some(&StartingPointMode::Clean),
-            "ah-linux-nixos-24.11-agent-harbor:latest".to_string(),
-            || async { Ok("ah-linux-nixos-24.11-agent-harbor:startingpoint-abc123".to_string()) },
-        )
-        .await
-        .expect("clean starting point should materialize");
+    struct CliLayer4RecordSpec<'a> {
+        id: &'a str,
+        repo_url: &'a str,
+        kind: &'a str,
+        commit: &'a str,
+        artifact_kind: StartingPointArtifactKind,
+        environment_kind: StartingPointExecutionEnvironmentKind,
+        created_at: &'a str,
+        provider_reference: &'a str,
+    }
 
+    fn cli_layer4_record(spec: CliLayer4RecordSpec<'_>) -> StartingPointRecord {
+        let provider_ref = ah_domain_types::starting_point::ProviderNativeArtifactRef {
+            provider: "mock-image".to_string(),
+            reference: spec.provider_reference.to_string(),
+            metadata: Default::default(),
+        };
+        StartingPointRecord {
+            id: spec.id.to_string(),
+            kind: spec.kind.to_string(),
+            repo_url: spec.repo_url.to_string(),
+            base_commit: spec.commit.to_string(),
+            working_copy_patch: None,
+            storage_json: serde_json::json!({
+                "type": "image-artifact",
+                "layer": 4,
+                "provider": provider_ref.provider.clone(),
+                "reference": provider_ref.reference.clone(),
+            })
+            .to_string(),
+            created_at: "2026-07-01T00:00:00Z".to_string(),
+            disk_usage_bytes: 0,
+            creation_duration_ms: 0,
+            status: "active".to_string(),
+            tombstoned_at: None,
+            updated_at: "2026-07-01T00:00:00Z".to_string(),
+            last_used_at: None,
+            use_count: 0,
+            artifact_json: None,
+            artifact_kind: Some(spec.artifact_kind.as_str().to_string()),
+            artifact_identity: Some(format!("artifact-{}", spec.id)),
+            parent_artifact_identity: Some("artifact-parent".to_string()),
+            recipe_cache_key: Some("recipe-cache-key".to_string()),
+            resolved_source_commit: Some(spec.commit.to_string()),
+            source_ref: Some("refs/heads/main".to_string()),
+            execution_environment_json: Some(
+                serde_json::to_string(
+                    &ah_domain_types::starting_point::StartingPointExecutionEnvironment {
+                        kind: spec.environment_kind,
+                        name: "test-runtime".to_string(),
+                    },
+                )
+                .expect("serialize execution environment"),
+            ),
+            architecture_json: None,
+            provider_artifact_ref_json: Some(
+                serde_json::to_string(&provider_ref).expect("serialize provider ref"),
+            ),
+            artifact_size_bytes: Some(0),
+            artifact_build_duration_ms: Some(0),
+            artifact_created_at: Some(spec.created_at.to_string()),
+            artifact_last_used_at: None,
+            artifact_use_count: Some(0),
+            retention_class: Some("cache".to_string()),
+        }
+    }
+
+    #[test]
+    fn remote_starting_point_image_reference_selects_runtime_compatible_records() {
+        let _log =
+            create_test_log("remote-starting-point-image-reference-selects-runtime-compatible");
+        let repo_url = "https://example.invalid/cli-selector.git";
+        let commit = "commit-a";
+        let records = vec![
+            cli_layer4_record(CliLayer4RecordSpec {
+                id: "devcontainer-image",
+                repo_url,
+                kind: "clean-build",
+                commit,
+                artifact_kind: StartingPointArtifactKind::OciImage,
+                environment_kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                created_at: "2026-07-01T01:00:00Z",
+                provider_reference: "mock/layer4:devcontainer",
+            }),
+            cli_layer4_record(CliLayer4RecordSpec {
+                id: "newer-local-host-oci",
+                repo_url,
+                kind: "clean-build",
+                commit,
+                artifact_kind: StartingPointArtifactKind::OciImage,
+                environment_kind: StartingPointExecutionEnvironmentKind::LocalHost,
+                created_at: "2026-07-01T03:00:00Z",
+                provider_reference: "mock/layer4:local-host-oci",
+            }),
+            cli_layer4_record(CliLayer4RecordSpec {
+                id: "local-vm-image",
+                repo_url,
+                kind: "clean-build",
+                commit,
+                artifact_kind: StartingPointArtifactKind::LocalVmImage,
+                environment_kind: StartingPointExecutionEnvironmentKind::LocalVm,
+                created_at: "2026-07-01T02:00:00Z",
+                provider_reference: "mock/layer4:local-vm",
+            }),
+        ];
+        let source = RemoteStartingPointImageSource {
+            repo_url: repo_url.to_string(),
+            commit: Some(commit.to_string()),
+            branch: Some("main".to_string()),
+        };
+
+        let devcontainer = select_remote_starting_point_image_reference_from_records(
+            &records,
+            &source,
+            StartingPointImageSelectionMode::Auto,
+            &StartingPointRuntimeSelector::new(
+                StartingPointArtifactKind::OciImage,
+                StartingPointExecutionEnvironmentKind::Devcontainer,
+            ),
+        );
         assert_eq!(
-            image, "ah-linux-nixos-24.11-agent-harbor:startingpoint-abc123",
-            "devcontainer clean starting points must launch the Layer-4 image, not the base image"
+            devcontainer.as_deref(),
+            Some("mock/layer4:devcontainer"),
+            "newer local-host OCI records must not satisfy devcontainer launch"
+        );
+
+        let local_vm = select_remote_starting_point_image_reference_from_records(
+            &records,
+            &source,
+            StartingPointImageSelectionMode::Auto,
+            &StartingPointRuntimeSelector::new(
+                StartingPointArtifactKind::LocalVmImage,
+                StartingPointExecutionEnvironmentKind::LocalVm,
+            ),
+        );
+        assert_eq!(
+            local_vm.as_deref(),
+            Some("mock/layer4:local-vm"),
+            "local VM launch must select a local VM image, not a newer local-host OCI record"
         );
     }
 
     #[tokio::test]
-    async fn devcontainer_auto_starting_point_keeps_requested_image() {
+    async fn devcontainer_auto_starting_point_uses_existing_layer4_image() {
+        let _log = create_test_log("devcontainer-auto-starting-point-uses-existing-layer4-image");
+        let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = std::sync::Arc::clone(&materialize_calls);
+
         let image = super::resolve_devcontainer_starting_point_image_with(
             None,
             Some(&StartingPointMode::Auto),
             "ah-linux-nixos-24.11-agent-harbor:latest".to_string(),
-            || async { anyhow::bail!("auto must not materialize") },
+            |mode| async move {
+                assert_eq!(mode, StartingPointImageSelectionMode::Auto);
+                Ok(Some(
+                    "ah-linux-nixos-24.11-agent-harbor:startingpoint-existing".to_string(),
+                ))
+            },
+            unexpected_exact_starting_point_query,
+            move || async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("auto hit must not materialize")
+            },
         )
         .await
-        .expect("auto should preserve the caller's image");
+        .expect("auto should select the existing devcontainer image");
 
-        assert_eq!(image, "ah-linux-nixos-24.11-agent-harbor:latest");
+        assert_eq!(
+            image, "ah-linux-nixos-24.11-agent-harbor:startingpoint-existing",
+            "devcontainer auto must prefer a compatible Layer-4 OCI image"
+        );
+        assert_eq!(
+            materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
     }
 
     #[tokio::test]
-    async fn devcontainer_dirty_starting_point_materializes_launch_image() {
+    async fn devcontainer_auto_starting_point_no_match_keeps_requested_image() {
+        let _log = create_test_log("devcontainer-auto-starting-point-no-match-keeps-requested");
+        let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = std::sync::Arc::clone(&materialize_calls);
+
+        let image = super::resolve_devcontainer_starting_point_image_with(
+            None,
+            Some(&StartingPointMode::Auto),
+            "ah-linux-nixos-24.11-agent-harbor:latest".to_string(),
+            |mode| async move {
+                assert_eq!(mode, StartingPointImageSelectionMode::Auto);
+                Ok(None)
+            },
+            unexpected_exact_starting_point_query,
+            move || async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("auto miss must not materialize")
+            },
+        )
+        .await
+        .expect("auto miss should preserve the caller's image");
+
+        assert_eq!(image, "ah-linux-nixos-24.11-agent-harbor:latest");
+        assert_eq!(
+            materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn devcontainer_auto_starting_point_query_error_keeps_requested_image() {
+        let _log = create_test_log("devcontainer-auto-starting-point-query-error-keeps-requested");
+        let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = std::sync::Arc::clone(&materialize_calls);
+
+        let image = super::resolve_devcontainer_starting_point_image_with(
+            None,
+            Some(&StartingPointMode::Auto),
+            "ah-linux-nixos-24.11-agent-harbor:latest".to_string(),
+            |mode| async move {
+                assert_eq!(mode, StartingPointImageSelectionMode::Auto);
+                anyhow::bail!("artifact database unavailable")
+            },
+            unexpected_exact_starting_point_query,
+            move || async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("auto query error must not materialize")
+            },
+        )
+        .await
+        .expect("auto query errors should degrade to the requested image");
+
+        assert_eq!(image, "ah-linux-nixos-24.11-agent-harbor:latest");
+        assert_eq!(
+            materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn devcontainer_clean_starting_point_uses_existing_layer4_image() {
+        let _log = create_test_log("devcontainer-clean-starting-point-uses-existing-layer4-image");
+        let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = std::sync::Arc::clone(&materialize_calls);
+
+        let image = super::resolve_devcontainer_starting_point_image_with(
+            None,
+            Some(&StartingPointMode::Clean),
+            "ah-linux-nixos-24.11-agent-harbor:latest".to_string(),
+            |mode| async move {
+                assert_eq!(mode, StartingPointImageSelectionMode::Clean);
+                Ok(Some(
+                    "ah-linux-nixos-24.11-agent-harbor:startingpoint-clean-existing".to_string(),
+                ))
+            },
+            unexpected_exact_starting_point_query,
+            move || async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("clean hit must not materialize")
+            },
+        )
+        .await
+        .expect("clean should select the existing devcontainer image");
+
+        assert_eq!(
+            image, "ah-linux-nixos-24.11-agent-harbor:startingpoint-clean-existing",
+            "devcontainer clean must prefer a compatible Layer-4 OCI image"
+        );
+        assert_eq!(
+            materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn devcontainer_clean_starting_point_no_match_materializes_launch_image() {
+        let _log = create_test_log("devcontainer-clean-starting-point-no-match-materializes");
+        let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = std::sync::Arc::clone(&materialize_calls);
+
+        let image = super::resolve_devcontainer_starting_point_image_with(
+            None,
+            Some(&StartingPointMode::Clean),
+            "ah-linux-nixos-24.11-agent-harbor:latest".to_string(),
+            |mode| async move {
+                assert_eq!(mode, StartingPointImageSelectionMode::Clean);
+                Ok(None)
+            },
+            unexpected_exact_starting_point_query,
+            move || async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok("ah-linux-nixos-24.11-agent-harbor:startingpoint-abc123".to_string())
+            },
+        )
+        .await
+        .expect("clean miss should materialize");
+
+        assert_eq!(
+            image, "ah-linux-nixos-24.11-agent-harbor:startingpoint-abc123",
+            "devcontainer clean misses must keep the existing materialization fallback"
+        );
+        assert_eq!(
+            materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn devcontainer_clean_starting_point_query_error_fails_closed() {
+        let _log = create_test_log("devcontainer-clean-starting-point-query-error-fails-closed");
+        let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = std::sync::Arc::clone(&materialize_calls);
+
+        let error = super::resolve_devcontainer_starting_point_image_with(
+            None,
+            Some(&StartingPointMode::Clean),
+            "ah-linux-nixos-24.11-agent-harbor:latest".to_string(),
+            |mode| async move {
+                assert_eq!(mode, StartingPointImageSelectionMode::Clean);
+                anyhow::bail!("artifact database unavailable")
+            },
+            unexpected_exact_starting_point_query,
+            move || async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("clean query error must not materialize")
+            },
+        )
+        .await
+        .expect_err("explicit clean should fail closed on artifact query errors");
+
+        assert!(
+            error.to_string().contains("artifact database unavailable"),
+            "diagnostic should expose the query failure, got: {error:#}"
+        );
+        assert_eq!(
+            materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn devcontainer_dirty_starting_point_uses_existing_layer4_image() {
+        let _log = create_test_log("devcontainer-dirty-starting-point-uses-existing-layer4-image");
+        let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = std::sync::Arc::clone(&materialize_calls);
+
         let image = super::resolve_devcontainer_starting_point_image_with(
             None,
             Some(&StartingPointMode::Dirty),
             "ah-linux-nixos-24.11-agent-harbor:latest".to_string(),
-            || async { Ok("ah-linux-nixos-24.11-agent-harbor:startingpoint-dirty123".to_string()) },
+            |mode| async move {
+                assert_eq!(mode, StartingPointImageSelectionMode::Dirty);
+                Ok(Some(
+                    "ah-linux-nixos-24.11-agent-harbor:startingpoint-dirty-existing".to_string(),
+                ))
+            },
+            unexpected_exact_starting_point_query,
+            move || async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("dirty hit must not materialize")
+            },
+        )
+        .await
+        .expect("dirty should select the existing devcontainer image");
+
+        assert_eq!(
+            image, "ah-linux-nixos-24.11-agent-harbor:startingpoint-dirty-existing",
+            "devcontainer dirty must prefer a compatible Layer-4 OCI image"
+        );
+        assert_eq!(
+            materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn devcontainer_dirty_starting_point_no_match_materializes_launch_image() {
+        let _log = create_test_log("devcontainer-dirty-starting-point-no-match-materializes");
+        let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = std::sync::Arc::clone(&materialize_calls);
+
+        let image = super::resolve_devcontainer_starting_point_image_with(
+            None,
+            Some(&StartingPointMode::Dirty),
+            "ah-linux-nixos-24.11-agent-harbor:latest".to_string(),
+            |mode| async move {
+                assert_eq!(mode, StartingPointImageSelectionMode::Dirty);
+                Ok(None)
+            },
+            unexpected_exact_starting_point_query,
+            move || async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok("ah-linux-nixos-24.11-agent-harbor:startingpoint-dirty123".to_string())
+            },
         )
         .await
         .expect("dirty starting point should materialize");
@@ -11995,14 +13969,21 @@ trust_level = "trusted"
             image, "ah-linux-nixos-24.11-agent-harbor:startingpoint-dirty123",
             "devcontainer dirty starting points must launch the Layer-4 image"
         );
+        assert_eq!(
+            materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
     }
 
     #[tokio::test]
     async fn devcontainer_from_snapshot_fails_closed_without_remote_provider_bridge() {
+        let _log = create_test_log("devcontainer-from-snapshot-fails-closed");
         let error = super::resolve_devcontainer_starting_point_image_with(
             Some("sp-specific"),
             None,
             "ah-linux-nixos-24.11-agent-harbor:latest".to_string(),
+            |_| async { anyhow::bail!("from-snapshot must not query existing images") },
+            unexpected_exact_starting_point_query,
             || async { anyhow::bail!("from-snapshot must not materialize") },
         )
         .await
@@ -12015,43 +13996,380 @@ trust_level = "trusted"
     }
 
     #[tokio::test]
-    async fn vm_clean_starting_point_materializes_temporary_vm_image() {
-        let image = super::resolve_vm_starting_point_image_with(
+    async fn devcontainer_specific_starting_point_uses_exact_layer4_image() {
+        let _log = create_test_log("devcontainer-specific-starting-point-uses-exact-layer4-image");
+        let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = std::sync::Arc::clone(&materialize_calls);
+
+        let image = super::resolve_devcontainer_starting_point_image_with(
             None,
-            Some(&StartingPointMode::Clean),
-            None,
-            || async { Ok("ah-linux-nixos-24.11-agent-harbor:startingpoint-abc123".to_string()) },
+            Some(&StartingPointMode::Specific(
+                ah_domain_types::starting_point::StartingPointId::new("sp-specific"),
+            )),
+            "ah-linux-nixos-24.11-agent-harbor:latest".to_string(),
+            unexpected_mode_starting_point_query,
+            |id| {
+                assert_eq!(id, "sp-specific");
+                async { Ok("ah-linux-nixos-24.11-agent-harbor:startingpoint-specific".to_string()) }
+            },
+            move || async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("specific ID hit must not materialize")
+            },
         )
         .await
-        .expect("clean VM starting point should materialize");
+        .expect("specific image-backed ID should resolve to its provider reference");
 
         assert_eq!(
-            image.as_deref(),
-            Some("ah-linux-nixos-24.11-agent-harbor:startingpoint-abc123"),
-            "VM clean starting points must create temporary VMs from the Layer-4 image"
+            image, "ah-linux-nixos-24.11-agent-harbor:startingpoint-specific",
+            "devcontainer specific IDs must launch the selected provider-native image reference"
+        );
+        assert_eq!(
+            materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
         );
     }
 
     #[tokio::test]
-    async fn vm_auto_starting_point_keeps_default_base_image() {
+    async fn devcontainer_specific_starting_point_failures_do_not_materialize() {
+        let _log = create_test_log("devcontainer-specific-starting-point-failures");
+
+        for (case, diagnostic) in [
+            ("missing", "starting point 'sp-specific' was not found"),
+            (
+                "incompatible",
+                "starting point 'sp-specific' is not compatible with the target runtime",
+            ),
+            (
+                "non-image",
+                "starting point 'sp-specific' is not an image-backed Layer-4 artifact",
+            ),
+            (
+                "missing-ref",
+                "starting point 'sp-specific' is missing a provider-native image reference",
+            ),
+        ] {
+            let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let calls = std::sync::Arc::clone(&materialize_calls);
+            let result = super::resolve_devcontainer_starting_point_image_with(
+                None,
+                Some(&StartingPointMode::Specific(
+                    ah_domain_types::starting_point::StartingPointId::new("sp-specific"),
+                )),
+                "ah-linux-nixos-24.11-agent-harbor:latest".to_string(),
+                unexpected_mode_starting_point_query,
+                move |id| {
+                    assert_eq!(id, "sp-specific");
+                    async move { anyhow::bail!("{diagnostic}") }
+                },
+                move || async move {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    anyhow::bail!("specific ID failure must not materialize")
+                },
+            )
+            .await;
+            let error = match result {
+                Ok(image) => panic!("{case} exact ID should fail closed, got image {image}"),
+                Err(error) => error,
+            };
+
+            assert!(
+                error.to_string().contains(diagnostic),
+                "{case} diagnostic should fail closed clearly, got: {error:#}"
+            );
+            assert_eq!(
+                materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{case} exact ID failure must not materialize"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn vm_auto_starting_point_uses_existing_layer4_image_without_vm_name() {
+        let _log = create_test_log("vm-auto-starting-point-uses-existing-layer4-image");
+        let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = std::sync::Arc::clone(&materialize_calls);
+
         let image = super::resolve_vm_starting_point_image_with(
             None,
             Some(&StartingPointMode::Auto),
             None,
-            || async { anyhow::bail!("auto must not materialize") },
+            |mode| async move {
+                assert_eq!(mode, StartingPointImageSelectionMode::Auto);
+                Ok(Some(
+                    "agent-harbor-local-vm:startingpoint-existing".to_string(),
+                ))
+            },
+            unexpected_exact_starting_point_query,
+            vm_starting_point_image_exists,
+            move || async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("auto hit must not materialize")
+            },
         )
         .await
-        .expect("auto should leave VM image selection unchanged");
+        .expect("auto should select the existing VM image");
+
+        assert_eq!(
+            image.as_deref(),
+            Some("agent-harbor-local-vm:startingpoint-existing"),
+            "VM auto must prefer a compatible Layer-4 local VM image"
+        );
+        assert_eq!(
+            materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn vm_auto_starting_point_no_match_keeps_default_base_image() {
+        let _log = create_test_log("vm-auto-starting-point-no-match-keeps-default");
+        let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = std::sync::Arc::clone(&materialize_calls);
+
+        let image = super::resolve_vm_starting_point_image_with(
+            None,
+            Some(&StartingPointMode::Auto),
+            None,
+            |mode| async move {
+                assert_eq!(mode, StartingPointImageSelectionMode::Auto);
+                Ok(None)
+            },
+            unexpected_exact_starting_point_query,
+            vm_starting_point_image_exists,
+            move || async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("auto miss must not materialize")
+            },
+        )
+        .await
+        .expect("auto miss should leave VM image selection unchanged");
 
         assert_eq!(image, None);
+        assert_eq!(
+            materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn vm_auto_starting_point_stale_existing_image_keeps_default_base_image() {
+        let _log = create_test_log("vm-auto-starting-point-stale-existing-image-keeps-default");
+        let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = std::sync::Arc::clone(&materialize_calls);
+
+        let image = super::resolve_vm_starting_point_image_with(
+            None,
+            Some(&StartingPointMode::Auto),
+            None,
+            |mode| async move {
+                assert_eq!(mode, StartingPointImageSelectionMode::Auto);
+                Ok(Some(
+                    "agent-harbor-local-vm:startingpoint-stale-auto".to_string(),
+                ))
+            },
+            unexpected_exact_starting_point_query,
+            vm_starting_point_image_missing,
+            move || async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("auto stale hit must not materialize")
+            },
+        )
+        .await
+        .expect("auto stale image should leave VM image selection unchanged");
+
+        assert_eq!(image, None);
+        assert_eq!(
+            materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn vm_auto_starting_point_query_error_keeps_default_base_image() {
+        let _log = create_test_log("vm-auto-starting-point-query-error-keeps-default");
+        let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = std::sync::Arc::clone(&materialize_calls);
+
+        let image = super::resolve_vm_starting_point_image_with(
+            None,
+            Some(&StartingPointMode::Auto),
+            None,
+            |mode| async move {
+                assert_eq!(mode, StartingPointImageSelectionMode::Auto);
+                anyhow::bail!("artifact database unavailable")
+            },
+            unexpected_exact_starting_point_query,
+            vm_starting_point_image_exists,
+            move || async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("auto query error must not materialize")
+            },
+        )
+        .await
+        .expect("auto query errors should leave VM image selection unchanged");
+
+        assert_eq!(image, None);
+        assert_eq!(
+            materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn vm_clean_starting_point_uses_existing_layer4_image() {
+        let _log = create_test_log("vm-clean-starting-point-uses-existing-layer4-image");
+        let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = std::sync::Arc::clone(&materialize_calls);
+
+        let image = super::resolve_vm_starting_point_image_with(
+            None,
+            Some(&StartingPointMode::Clean),
+            None,
+            |mode| async move {
+                assert_eq!(mode, StartingPointImageSelectionMode::Clean);
+                Ok(Some(
+                    "agent-harbor-local-vm:startingpoint-clean-existing".to_string(),
+                ))
+            },
+            unexpected_exact_starting_point_query,
+            vm_starting_point_image_exists,
+            move || async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("clean hit must not materialize")
+            },
+        )
+        .await
+        .expect("clean should select the existing VM image");
+
+        assert_eq!(
+            image.as_deref(),
+            Some("agent-harbor-local-vm:startingpoint-clean-existing"),
+            "VM clean must prefer a compatible Layer-4 local VM image"
+        );
+        assert_eq!(
+            materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn vm_clean_starting_point_no_match_materializes_temporary_vm_image() {
+        let _log = create_test_log("vm-clean-starting-point-no-match-materializes");
+        let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = std::sync::Arc::clone(&materialize_calls);
+
+        let image = super::resolve_vm_starting_point_image_with(
+            None,
+            Some(&StartingPointMode::Clean),
+            None,
+            |mode| async move {
+                assert_eq!(mode, StartingPointImageSelectionMode::Clean);
+                Ok(None)
+            },
+            unexpected_exact_starting_point_query,
+            vm_starting_point_image_exists,
+            move || async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok("ah-linux-nixos-24.11-agent-harbor:startingpoint-abc123".to_string())
+            },
+        )
+        .await
+        .expect("clean VM miss should materialize");
+
+        assert_eq!(
+            image.as_deref(),
+            Some("ah-linux-nixos-24.11-agent-harbor:startingpoint-abc123"),
+            "VM clean misses must create temporary VMs from a materialized Layer-4 image"
+        );
+        assert_eq!(
+            materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn vm_clean_starting_point_stale_existing_image_materializes_replacement() {
+        let _log = create_test_log("vm-clean-starting-point-stale-existing-image-materializes");
+        let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = std::sync::Arc::clone(&materialize_calls);
+
+        let image = super::resolve_vm_starting_point_image_with(
+            None,
+            Some(&StartingPointMode::Clean),
+            None,
+            |mode| async move {
+                assert_eq!(mode, StartingPointImageSelectionMode::Clean);
+                Ok(Some(
+                    "agent-harbor-local-vm:startingpoint-stale-clean".to_string(),
+                ))
+            },
+            unexpected_exact_starting_point_query,
+            vm_starting_point_image_missing,
+            move || async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok("ah-linux-nixos-24.11-agent-harbor:startingpoint-replacement".to_string())
+            },
+        )
+        .await
+        .expect("clean stale image should materialize a replacement");
+
+        assert_eq!(
+            image.as_deref(),
+            Some("ah-linux-nixos-24.11-agent-harbor:startingpoint-replacement"),
+            "VM clean stale records must not return missing backend images"
+        );
+        assert_eq!(
+            materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn vm_clean_starting_point_query_error_fails_closed() {
+        let _log = create_test_log("vm-clean-starting-point-query-error-fails-closed");
+        let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = std::sync::Arc::clone(&materialize_calls);
+
+        let error = super::resolve_vm_starting_point_image_with(
+            None,
+            Some(&StartingPointMode::Clean),
+            None,
+            |mode| async move {
+                assert_eq!(mode, StartingPointImageSelectionMode::Clean);
+                anyhow::bail!("artifact database unavailable")
+            },
+            unexpected_exact_starting_point_query,
+            vm_starting_point_image_exists,
+            move || async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("clean query error must not materialize")
+            },
+        )
+        .await
+        .expect_err("explicit clean should fail closed on artifact query errors");
+
+        assert!(
+            error.to_string().contains("artifact database unavailable"),
+            "diagnostic should expose the query failure, got: {error:#}"
+        );
+        assert_eq!(
+            materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
     }
 
     #[tokio::test]
     async fn vm_clean_starting_point_rejects_existing_vm_name() {
+        let _log = create_test_log("vm-clean-starting-point-rejects-existing-vm-name");
         let error = super::resolve_vm_starting_point_image_with(
             None,
             Some(&StartingPointMode::Clean),
             Some("existing-vm"),
+            |_| async { anyhow::bail!("existing VM path must not query existing images") },
+            unexpected_exact_starting_point_query,
+            vm_starting_point_image_exists,
             || async { anyhow::bail!("existing VM path must not materialize") },
         )
         .await
@@ -12064,12 +14382,216 @@ trust_level = "trusted"
     }
 
     #[tokio::test]
-    async fn vm_dirty_starting_point_materializes_temporary_vm_image() {
+    async fn vm_dirty_starting_point_rejects_existing_vm_name_before_selection() {
+        let _log = create_test_log("vm-dirty-starting-point-rejects-existing-vm-name");
+        let error = super::resolve_vm_starting_point_image_with(
+            None,
+            Some(&StartingPointMode::Dirty),
+            Some("existing-vm"),
+            |_| async { anyhow::bail!("dirty with --vm-name must not query existing images") },
+            unexpected_exact_starting_point_query,
+            vm_starting_point_image_exists,
+            || async { anyhow::bail!("dirty with --vm-name must not materialize") },
+        )
+        .await
+        .expect_err("dirty VM starting point cannot target an existing VM yet");
+
+        assert!(
+            error.to_string().contains("--vm-name 'existing-vm'"),
+            "diagnostic should explain the --vm-name conflict, got: {error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn vm_specific_starting_point_uses_exact_layer4_image_without_vm_name() {
+        let _log = create_test_log("vm-specific-starting-point-uses-exact-layer4-image");
+        let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = std::sync::Arc::clone(&materialize_calls);
+
+        let image = super::resolve_vm_starting_point_image_with(
+            None,
+            Some(&StartingPointMode::Specific(
+                ah_domain_types::starting_point::StartingPointId::new("sp-specific"),
+            )),
+            None,
+            unexpected_mode_starting_point_query,
+            |id| {
+                assert_eq!(id, "sp-specific");
+                async { Ok("agent-harbor-local-vm:startingpoint-specific".to_string()) }
+            },
+            vm_starting_point_image_exists,
+            move || async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("specific ID hit must not materialize")
+            },
+        )
+        .await
+        .expect("specific VM image-backed ID should resolve to its provider reference");
+
+        assert_eq!(
+            image.as_deref(),
+            Some("agent-harbor-local-vm:startingpoint-specific"),
+            "VM specific IDs must launch the selected provider-native image reference"
+        );
+        assert_eq!(
+            materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn vm_specific_starting_point_stale_image_fails_closed_without_materializing() {
+        let _log = create_test_log("vm-specific-starting-point-stale-image-fails-closed");
+        let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = std::sync::Arc::clone(&materialize_calls);
+
+        let error = super::resolve_vm_starting_point_image_with(
+            None,
+            Some(&StartingPointMode::Specific(
+                ah_domain_types::starting_point::StartingPointId::new("sp-specific"),
+            )),
+            None,
+            unexpected_mode_starting_point_query,
+            |id| {
+                assert_eq!(id, "sp-specific");
+                async { Ok("agent-harbor-local-vm:startingpoint-specific-stale".to_string()) }
+            },
+            vm_starting_point_image_missing,
+            move || async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("specific stale ID must not materialize")
+            },
+        )
+        .await
+        .expect_err("specific stale image should fail closed");
+
+        assert!(
+            error.to_string().contains("not available in the selected VM backend"),
+            "diagnostic should explain the stale backend image, got: {error:#}"
+        );
+        assert!(
+            error.to_string().contains("agent-harbor-local-vm:startingpoint-specific-stale"),
+            "diagnostic should include the selected image ref, got: {error:#}"
+        );
+        assert_eq!(
+            materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn vm_specific_starting_point_failures_do_not_materialize() {
+        let _log = create_test_log("vm-specific-starting-point-failures");
+
+        for (case, diagnostic) in [
+            ("missing", "starting point 'sp-specific' was not found"),
+            (
+                "incompatible",
+                "starting point 'sp-specific' is not compatible with the target runtime",
+            ),
+            (
+                "non-image",
+                "starting point 'sp-specific' is not an image-backed Layer-4 artifact",
+            ),
+            (
+                "missing-ref",
+                "starting point 'sp-specific' is missing a provider-native image reference",
+            ),
+        ] {
+            let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let calls = std::sync::Arc::clone(&materialize_calls);
+            let result = super::resolve_vm_starting_point_image_with(
+                None,
+                Some(&StartingPointMode::Specific(
+                    ah_domain_types::starting_point::StartingPointId::new("sp-specific"),
+                )),
+                None,
+                unexpected_mode_starting_point_query,
+                move |id| {
+                    assert_eq!(id, "sp-specific");
+                    async move { anyhow::bail!("{diagnostic}") }
+                },
+                vm_starting_point_image_exists,
+                move || async move {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    anyhow::bail!("specific ID failure must not materialize")
+                },
+            )
+            .await;
+            let error = match result {
+                Ok(image) => panic!("{case} exact ID should fail closed, got image {image:?}"),
+                Err(error) => error,
+            };
+
+            assert!(
+                error.to_string().contains(diagnostic),
+                "{case} diagnostic should fail closed clearly, got: {error:#}"
+            );
+            assert_eq!(
+                materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{case} exact ID failure must not materialize"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn vm_dirty_starting_point_uses_existing_layer4_image_without_vm_name() {
+        let _log = create_test_log("vm-dirty-starting-point-uses-existing-layer4-image");
+        let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = std::sync::Arc::clone(&materialize_calls);
+
         let image = super::resolve_vm_starting_point_image_with(
             None,
             Some(&StartingPointMode::Dirty),
             None,
-            || async { Ok("ah-linux-nixos-24.11-agent-harbor:startingpoint-dirty123".to_string()) },
+            |mode| async move {
+                assert_eq!(mode, StartingPointImageSelectionMode::Dirty);
+                Ok(Some(
+                    "agent-harbor-local-vm:startingpoint-dirty-existing".to_string(),
+                ))
+            },
+            unexpected_exact_starting_point_query,
+            vm_starting_point_image_exists,
+            move || async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("dirty hit must not materialize")
+            },
+        )
+        .await
+        .expect("dirty should select the existing VM image");
+
+        assert_eq!(
+            image.as_deref(),
+            Some("agent-harbor-local-vm:startingpoint-dirty-existing"),
+            "VM dirty must prefer a compatible Layer-4 local VM image"
+        );
+        assert_eq!(
+            materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn vm_dirty_starting_point_no_match_materializes_temporary_vm_image() {
+        let _log = create_test_log("vm-dirty-starting-point-no-match-materializes");
+        let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = std::sync::Arc::clone(&materialize_calls);
+
+        let image = super::resolve_vm_starting_point_image_with(
+            None,
+            Some(&StartingPointMode::Dirty),
+            None,
+            |mode| async move {
+                assert_eq!(mode, StartingPointImageSelectionMode::Dirty);
+                Ok(None)
+            },
+            unexpected_exact_starting_point_query,
+            vm_starting_point_image_exists,
+            move || async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok("ah-linux-nixos-24.11-agent-harbor:startingpoint-dirty123".to_string())
+            },
         )
         .await
         .expect("dirty VM starting point should materialize");
@@ -12078,6 +14600,10 @@ trust_level = "trusted"
             image.as_deref(),
             Some("ah-linux-nixos-24.11-agent-harbor:startingpoint-dirty123"),
             "VM dirty starting points must create temporary VMs from the Layer-4 image"
+        );
+        assert_eq!(
+            materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1
         );
     }
 
@@ -12623,6 +15149,18 @@ AH_AGENT_NIX_DEVELOP = "always"
             .unwrap_or(false)
     }
 
+    /// Probe the host for the QEMU/KVM backend's required binaries.
+    #[allow(dead_code)] // platform-gated helper; gating conditions evolve
+    fn host_has_qemu_kvm() -> bool {
+        std::process::Command::new("qemu-img")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
     /// `--vm-orchestrator` validation accepts the new `tart` value and
     /// rejects unknown ones.
     #[test]
@@ -12963,19 +15501,23 @@ AH_AGENT_NIX_DEVELOP = "always"
         {
             #[cfg(target_os = "linux")]
             {
-                match ah_vm::backends::qemu_kvm::QemuKvmOrchestrator::new() {
-                    Ok(qemu) if qemu.is_available() => match result {
-                        Ok(orch) => assert_eq!(
-                            orch.id(),
-                            "qemu",
-                            "auto + linux guest on Linux should select QEMU/KVM; got id={}",
-                            orch.id()
-                        ),
+                if host_has_qemu_kvm() {
+                    match result {
+                        Ok(orch) => {
+                            assert_eq!(
+                                orch.id(),
+                                "qemu",
+                                "auto + linux guest on Linux must select QEMU/KVM; got id={}",
+                                orch.id()
+                            );
+                        }
                         Err(e) => panic!(
-                            "auto + linux guest on Linux must succeed when QEMU/KVM is available: {e}"
+                            "auto + linux guest on Linux must succeed when QEMU/KVM is installed: {}",
+                            e
                         ),
-                    },
-                    _ => match result {
+                    }
+                } else {
+                    match result {
                         Err(e) => {
                             let msg = e.to_string();
                             assert!(
@@ -12988,7 +15530,7 @@ AH_AGENT_NIX_DEVELOP = "always"
                              got orchestrator id={}",
                             orch.id()
                         ),
-                    },
+                    }
                 }
             }
 
@@ -13003,7 +15545,7 @@ AH_AGENT_NIX_DEVELOP = "always"
                         );
                     }
                     Ok(orch) => panic!(
-                        "auto must fail on this platform where no backend is wired in; \
+                        "auto must fail off macOS/Linux where no backend is wired in; \
                          got orchestrator id={}",
                         orch.id()
                     ),

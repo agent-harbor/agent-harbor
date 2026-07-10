@@ -6,7 +6,11 @@
 //! This module implements the task lifecycle state machine:
 //! queued → provisioning → running → completed/failed
 
-use crate::models::{DatabaseSessionStore, SessionStore};
+use crate::models::{DatabaseSessionStore, InternalSession, SessionStore};
+use crate::starting_point_image_launcher::{
+    ProviderNativeImageLaunchHandoff, ProviderNativeImageLaunchOutcome,
+    ProviderNativeImageLaunchRequest, ProviderNativeImageLauncher,
+};
 use ah_agents::{
     CommandTraceBridge, CommandTraceBridgeConfig,
     session_watchers::{SessionEntryType, SessionFileEvent},
@@ -17,20 +21,44 @@ use ah_command_trace_proto::messages::{
 };
 use ah_core::{
     AgentExecutionConfig, AgentExecutor, ShimEventAdapter, WorkingCopyMode,
+    agent_executor::AgentProcessOutcome,
     expected_events::{ApiFormat, ExpectedEvent},
     expected_events_client::{ExpectedEventRequest, ExpectedEventsClient},
     filtered_snapshot_policy::{FilteredSnapshotPolicy, MatchingConfig, SnapshotDecision},
     observed_events::{AgentType, ObservedEvent, ObservedEventKind, SessionMetadata},
     task_manager_ipc::{BoxedIpcStream, IpcListener},
-    task_manager_wire::{TaskManagerMessage, socket_dir},
+    task_manager_wire::{TaskManagerMessage, portable_socket_path, socket_dir},
+};
+use ah_domain_types::starting_point::{
+    ProviderNativeArtifactRef, StartingPointArchitecture, StartingPointArtifact,
+    StartingPointArtifactKind, StartingPointExecutionEnvironment,
+    StartingPointExecutionEnvironmentKind,
 };
 use ah_domain_types::{AcpLaunchCommand, AgentSoftware};
-use ah_local_db::Database;
+use ah_local_db::starting_point_selection::{
+    ExactStartingPointImageSelectionError, StartingPointImageSelectionMode,
+    StartingPointRuntimeSelector, StartingPointSourceSelector, image_backed_layer4_record,
+    record_created_sort_key, record_matches_runtime, record_matches_source,
+    select_image_backed_layer4_record, validate_exact_image_backed_layer4_record,
+};
+use ah_local_db::{
+    Database, SessionRecord, SessionStore as DbSessionStore, StartingPointRecord,
+    StartingPointStore, TaskId, TaskStore, TenantContext, TenantId, UpdateTaskParams,
+};
+use ah_repo::VcsRepo;
 use ah_rest_api_contract::{
-    LlmProviderConfig, Session, SessionEvent, SessionStatus, SessionToolStatus,
+    CreateTaskRequest, CreateTaskResponse, LlmProviderConfig, OutputConfig, RepoConfig, RepoMode,
+    RuntimeType, Session, SessionEvent, SessionLogLevel, SessionStatus, SessionToolStatus,
+    SnapshotReference, StartingPointSelection,
 };
 use ah_snapshot_service::{SnapshotRequest, take_snapshot};
-use anyhow::Result;
+use ah_starting_point::branch_maintenance::{
+    BranchMaintenanceKey, BranchMaintenanceOutcome, BranchMaintenancePolicy,
+    BranchMaintenanceService, RefreshTrigger,
+};
+use ah_workspace_delta::compute::{DeltaConfig, WorkspaceDelta, compute_workspace_delta};
+use anyhow::{Context, Result};
+use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -42,6 +70,433 @@ use uuid;
 
 const OPENCODE_REST_PROVIDER_ID: &str = "agent-harbor";
 const NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS: usize = 16 * 1024;
+const REMOTE_REST_HANDOFF_CLEANUP_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const REMOTE_REST_HANDOFF_CLEANUP_COMPLETED_KIND: &str = "remote_rest_handoff_cleanup_completed";
+
+#[cfg(unix)]
+fn rest_child_socket_dir(session_id: &str) -> PathBuf {
+    let short_session_id = session_id
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .take(12)
+        .collect::<String>();
+    let suffix = if short_session_id.is_empty() {
+        uuid::Uuid::new_v4().as_simple().to_string()[..12].to_string()
+    } else {
+        short_session_id
+    };
+    PathBuf::from("/tmp").join(format!("ah-rest-{}-{suffix}", std::process::id()))
+}
+
+#[cfg(not(unix))]
+fn rest_child_socket_dir(session_id: &str) -> PathBuf {
+    let short_session_id = session_id
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .take(12)
+        .collect::<String>();
+    let suffix = if short_session_id.is_empty() {
+        uuid::Uuid::new_v4().as_simple().to_string()[..12].to_string()
+    } else {
+        short_session_id
+    };
+    std::env::temp_dir().join(format!("ah-rest-{}-{suffix}", std::process::id()))
+}
+
+fn rest_session_socket_path(session_id: &str) -> PathBuf {
+    let short = session_id.chars().take(20).collect::<String>();
+    #[cfg(unix)]
+    {
+        portable_socket_path(&format!("sess-{short}.sock"))
+    }
+    #[cfg(windows)]
+    {
+        std::path::PathBuf::from(format!(r"\\.\pipe\agent-harbor-session-{short}"))
+    }
+}
+
+/// Dispatches a task creation request to a remote REST executor access point.
+#[async_trait]
+pub trait RemoteRestTaskDispatcher: Send + Sync {
+    async fn dispatch_create_task(
+        &self,
+        target_rest_url: &str,
+        request: CreateTaskRequest,
+    ) -> Result<CreateTaskResponse>;
+
+    async fn get_session_status(
+        &self,
+        _target_rest_url: &str,
+        _session_id: &str,
+    ) -> Result<SessionStatus> {
+        anyhow::bail!("remote REST session status reads are not supported by this dispatcher")
+    }
+}
+
+/// Production remote-task dispatcher backed by `ah-rest-client`.
+#[derive(Debug, Clone, Default)]
+pub struct RestClientRemoteRestTaskDispatcher {
+    auth_config: ah_rest_client::AuthConfig,
+}
+
+impl RestClientRemoteRestTaskDispatcher {
+    pub fn new(auth_config: ah_rest_client::AuthConfig) -> Self {
+        Self { auth_config }
+    }
+}
+
+#[async_trait]
+impl RemoteRestTaskDispatcher for RestClientRemoteRestTaskDispatcher {
+    async fn dispatch_create_task(
+        &self,
+        target_rest_url: &str,
+        request: CreateTaskRequest,
+    ) -> Result<CreateTaskResponse> {
+        let client =
+            ah_rest_client::RestClient::from_url(target_rest_url, self.auth_config.clone())
+                .with_context(|| {
+                    format!("create REST client for target access point '{target_rest_url}'")
+                })?;
+        client.create_task(&request).await.with_context(|| {
+            format!("POST /api/v1/tasks to target access point '{target_rest_url}'")
+        })
+    }
+
+    async fn get_session_status(
+        &self,
+        target_rest_url: &str,
+        session_id: &str,
+    ) -> Result<SessionStatus> {
+        let client =
+            ah_rest_client::RestClient::from_url(target_rest_url, self.auth_config.clone())
+                .with_context(|| {
+                    format!("create REST client for target access point '{target_rest_url}'")
+                })?;
+        let session = client.get_session(session_id).await.with_context(|| {
+            format!(
+                "GET /api/v1/sessions/{session_id} from target access point '{target_rest_url}'"
+            )
+        })?;
+        Ok(session.status)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WorkspaceProvisioningOutcome {
+    LocalExecution {
+        provisioned_workspace: Option<PathBuf>,
+    },
+    RemoteRestExecution {
+        target_rest_url: String,
+        target_workspace_identity: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RemoteRestHandoffCleanupRecord {
+    source_session_id: String,
+    target_rest_url: String,
+    remote_task_id: String,
+    remote_session_ids: Vec<String>,
+    remote_status: SessionStatus,
+}
+
+impl WorkspaceProvisioningOutcome {
+    fn local(provisioned_workspace: Option<PathBuf>) -> Self {
+        Self::LocalExecution {
+            provisioned_workspace,
+        }
+    }
+
+    fn remote_rest(
+        target_rest_url: impl Into<String>,
+        target_workspace_identity: impl Into<String>,
+    ) -> Result<Self> {
+        let target_rest_url = target_rest_url.into().trim().to_string();
+        let target_workspace_identity = target_workspace_identity.into().trim().to_string();
+        if target_rest_url.is_empty() {
+            anyhow::bail!("remote provider-native launch returned an empty target REST URL");
+        }
+        if target_workspace_identity.is_empty() {
+            anyhow::bail!("remote provider-native launch returned an empty workspace identity");
+        }
+        Ok(Self::RemoteRestExecution {
+            target_rest_url,
+            target_workspace_identity,
+        })
+    }
+
+    #[cfg(test)]
+    fn into_local_workspace(self) -> Result<Option<PathBuf>> {
+        match self {
+            Self::LocalExecution {
+                provisioned_workspace,
+            } => Ok(provisioned_workspace),
+            Self::RemoteRestExecution {
+                target_rest_url,
+                target_workspace_identity,
+            } => anyhow::bail!(
+                "expected local workspace provisioning outcome, got target REST access point '{}' \
+                 with workspace identity '{}'",
+                target_rest_url,
+                target_workspace_identity
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResolvedStartingPointLaunch {
+    RepositoryBranch {
+        fallback_reason: Option<String>,
+    },
+    FilesystemSnapshot {
+        selector: String,
+        selected_starting_point_id: Option<String>,
+        selected_artifact_id: Option<String>,
+        fallback_reason: Option<String>,
+    },
+    ImageArtifact {
+        selected_starting_point_id: String,
+        selected_artifact_id: String,
+        artifact_kind: StartingPointArtifactKind,
+        provider_ref: ProviderNativeArtifactRef,
+        fallback_reason: Option<String>,
+    },
+    DirtySourceOnlyDelta {
+        selected_dirty_starting_point_id: String,
+        selected_dirty_artifact_id: String,
+        dirty_artifact_kind: StartingPointArtifactKind,
+        dirty_provider_ref: ProviderNativeArtifactRef,
+        selected_clean_starting_point_id: String,
+        selected_clean_artifact_id: String,
+        clean_artifact_kind: StartingPointArtifactKind,
+        clean_provider_ref: ProviderNativeArtifactRef,
+        ancestor_commit: String,
+        fallback_reason: Option<String>,
+    },
+    UnsupportedDirtySourceOnlyDelta {
+        selected_starting_point_id: String,
+        selected_artifact_id: String,
+        artifact_kind: StartingPointArtifactKind,
+        provider_ref: ProviderNativeArtifactRef,
+        reason: String,
+    },
+    UnsupportedCrossEnvironmentDirtySourceOnlyDelta {
+        reason: String,
+    },
+}
+
+impl ResolvedStartingPointLaunch {
+    fn fallback_reason(&self) -> Option<&str> {
+        match self {
+            Self::RepositoryBranch { fallback_reason }
+            | Self::FilesystemSnapshot {
+                fallback_reason, ..
+            }
+            | Self::ImageArtifact {
+                fallback_reason, ..
+            }
+            | Self::DirtySourceOnlyDelta {
+                fallback_reason, ..
+            } => fallback_reason.as_deref(),
+            Self::UnsupportedDirtySourceOnlyDelta { .. }
+            | Self::UnsupportedCrossEnvironmentDirtySourceOnlyDelta { .. } => None,
+        }
+    }
+}
+
+const DIRTY_SOURCE_ONLY_DELTA_ANCESTOR_SEARCH_MAX_DEPTH: usize = 1000;
+
+#[derive(Debug, Clone)]
+pub struct SourceOnlyDeltaApplyRequest {
+    pub session_id: Option<String>,
+    pub tenant: TenantContext,
+    pub project_id: Option<String>,
+    pub runtime_type: RuntimeType,
+    pub source_workspace_path: PathBuf,
+    pub target_workspace_path: PathBuf,
+    pub delta_apply_rest_url: Option<String>,
+    pub selected_dirty_starting_point_id: String,
+    pub selected_dirty_artifact_id: String,
+    pub selected_clean_starting_point_id: String,
+    pub selected_clean_artifact_id: String,
+    pub delta: WorkspaceDelta,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceOnlyDeltaApplyOutcome {
+    pub layers_applied: usize,
+    pub untracked_files_written: usize,
+    pub binary_files_written: usize,
+}
+
+#[async_trait]
+pub trait SourceOnlyDeltaApplier: Send + Sync {
+    async fn apply_source_only_delta(
+        &self,
+        request: SourceOnlyDeltaApplyRequest,
+    ) -> Result<SourceOnlyDeltaApplyOutcome>;
+}
+
+#[derive(Debug, Default)]
+pub struct RestSourceOnlyDeltaApplier;
+
+impl RestSourceOnlyDeltaApplier {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[async_trait]
+impl SourceOnlyDeltaApplier for RestSourceOnlyDeltaApplier {
+    async fn apply_source_only_delta(
+        &self,
+        request: SourceOnlyDeltaApplyRequest,
+    ) -> Result<SourceOnlyDeltaApplyOutcome> {
+        let rest_url = request
+            .delta_apply_rest_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .with_context(|| {
+                format!(
+                    "source-only delta application for dirty starting point '{}' selected artifact '{}' \
+                     to clean starting point '{}' selected artifact '{}' requires a target REST URL",
+                    request.selected_dirty_starting_point_id,
+                    request.selected_dirty_artifact_id,
+                    request.selected_clean_starting_point_id,
+                    request.selected_clean_artifact_id
+                )
+            })?;
+        let target_workspace_path = request.target_workspace_path.to_str().with_context(|| {
+            format!(
+                "target workspace path '{}' for source-only delta application is not valid UTF-8",
+                request.target_workspace_path.display()
+            )
+        })?;
+
+        let response = ah_workspace_delta::apply_delta_remote(
+            rest_url,
+            target_workspace_path,
+            &request.delta,
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "apply source-only delta through remote REST endpoint '{}' for workspace '{}'",
+                rest_url,
+                request.target_workspace_path.display()
+            )
+        })?;
+        if !response.success {
+            let mut diagnostic = response
+                .error
+                .unwrap_or_else(|| "remote delta application reported success=false".to_string());
+            if let Some(conflict_layer) = response.conflict_layer {
+                diagnostic.push_str(&format!(" (conflict layer: {conflict_layer})"));
+            }
+            anyhow::bail!(
+                "remote source-only delta application failed for workspace '{}' via '{}': {}",
+                request.target_workspace_path.display(),
+                rest_url,
+                diagnostic
+            );
+        }
+
+        Ok(SourceOnlyDeltaApplyOutcome {
+            layers_applied: response.layers_applied,
+            untracked_files_written: response.untracked_files_written,
+            binary_files_written: response.binary_files_written,
+        })
+    }
+}
+
+enum LaunchLayer4BuildOutcome {
+    Selected(Box<StartingPointRecord>),
+    Unavailable(String),
+}
+
+fn remote_rest_create_task_request_for_session(
+    session: &Session,
+    target_workspace_identity: &str,
+) -> Result<CreateTaskRequest> {
+    let mut agent = session.agent.clone();
+    agent.count = 1;
+    let output = OutputConfig {
+        non_interactive: true,
+        ..OutputConfig::default()
+    };
+
+    Ok(CreateTaskRequest {
+        tenant_id: session.tenant_id.clone(),
+        project_id: session.project_id.clone(),
+        prompt: session.task.prompt.clone(),
+        repo: RepoConfig {
+            // The provider-native image launch has already materialized the
+            // requested source into the target workspace. Sending the source
+            // repository URL to the target would make the target executor try
+            // its own starting-point selection/build-on-miss path instead of
+            // running in the mounted workspace.
+            mode: RepoMode::None,
+            url: None,
+            branch: session.vcs.branch.clone(),
+            commit: session.vcs.commit.clone(),
+        },
+        runtime: session.runtime.clone(),
+        workspace: None,
+        workspace_path: Some(target_workspace_identity.to_string()),
+        working_copy_mode: Some("in_place".to_string()),
+        sandbox: session.sandbox.clone(),
+        secret_shielding: None,
+        sudo: None,
+        agents: vec![agent],
+        llm_provider: session.llm_provider.clone(),
+        statistics: None,
+        delivery: None,
+        output,
+        task_executor: None,
+        manager: None,
+        labels: session.task.labels.clone(),
+        webhooks: Vec::new(),
+        fleet: None,
+        from_snapshot: None,
+        context_files: None,
+        task_context_files: None,
+        with_desktop: None,
+        allow_desktop_sharing: false,
+        parent_session_id: None,
+    })
+}
+
+fn task_status_is_terminal(status: &str) -> bool {
+    matches!(status, "completed" | "failed" | "cancelled")
+}
+
+fn session_record_status_is_terminal(status: &str) -> bool {
+    matches!(status, "completed" | "failed" | "cancelled" | "stopped")
+}
+
+fn final_task_status_from_session_records(sessions: &[SessionRecord]) -> Option<&'static str> {
+    if sessions.is_empty()
+        || sessions
+            .iter()
+            .any(|session| !session_record_status_is_terminal(&session.status))
+    {
+        return None;
+    }
+
+    if sessions
+        .iter()
+        .any(|session| matches!(session.status.as_str(), "failed" | "stopped"))
+    {
+        Some("failed")
+    } else if sessions.iter().any(|session| session.status == "cancelled") {
+        Some("cancelled")
+    } else {
+        Some("completed")
+    }
+}
 
 /// Parse a working copy mode string to the WorkingCopyMode enum.
 ///
@@ -377,12 +832,34 @@ fn extract_host_url(url: &str) -> String {
 pub struct TaskExecutor {
     db: Arc<Database>,
     session_store: Arc<DatabaseSessionStore>,
-    running_tasks: Arc<RwLock<HashMap<String, tokio::task::JoinHandle<()>>>>,
+    running_tasks: Arc<RwLock<HashMap<String, tokio::task::JoinHandle<AgentProcessOutcome>>>>,
     max_concurrent_tasks: usize,
     /// The starting point provider for workspace provisioning and snapshot management.
     /// This replaces the old SnapshotCache and provides a unified API for creating,
     /// finding, and restoring workspace starting points backed by filesystem snapshots.
     starting_point_provider: Arc<dyn ah_starting_point::StartingPointProvider>,
+    /// Optional launch-time Layer-4 build coordinator for image-backed starts.
+    ///
+    /// When configured, `--starting-point clean` and `auto` misses can reuse the
+    /// branch-maintenance service's per-key serialization before re-querying the
+    /// durable starting-point artifact store.
+    launch_layer4_build_service: Option<Arc<BranchMaintenanceService>>,
+    /// Optional provider-native launcher for image-backed starting points.
+    ///
+    /// Production/default dependencies wire the devcontainer/OCI launcher.
+    /// Other image families continue to fail closed until their launchers are
+    /// explicitly added.
+    provider_native_image_launcher: Option<Arc<dyn ProviderNativeImageLauncher>>,
+    /// Optional boundary for applying a host-computed source-only delta to a
+    /// provider-native workspace that was materialized from a compatible clean image.
+    source_only_delta_applier: Option<Arc<dyn SourceOnlyDeltaApplier>>,
+    /// Boundary for delegating task execution to a provider-native workspace
+    /// exposed by another REST executor.
+    remote_rest_task_dispatcher: Option<Arc<dyn RemoteRestTaskDispatcher>>,
+    /// Source sessions whose retained provider-native launches are owned by a
+    /// successful remote REST handoff cleanup monitor.
+    remote_rest_handoff_cleanup_sessions: Arc<RwLock<HashSet<String>>>,
+    remote_rest_handoff_cleanup_poll_interval: Duration,
     provisioning_lock: Arc<Mutex<()>>,
     agent_executor: Arc<AgentExecutor>,
     task_manager_listener: Arc<Mutex<Option<Arc<Mutex<IpcListener>>>>>,
@@ -491,7 +968,7 @@ impl TaskExecutor {
         let short_uuid = uuid::Uuid::new_v4().as_simple().to_string();
         let short_uuid = &short_uuid[..8];
         let task_manager_socket_path =
-            socket_dir().join(format!("tm-{}-{}.sock", std::process::id(), short_uuid));
+            portable_socket_path(&format!("tm-{}-{}.sock", std::process::id(), short_uuid));
 
         // Debug: trace socket path creation to diagnose potential executor reuse issues
         debug!(
@@ -507,6 +984,14 @@ impl TaskExecutor {
             running_tasks: Arc::new(RwLock::new(HashMap::new())),
             max_concurrent_tasks: 5, // Default max concurrent tasks
             starting_point_provider,
+            launch_layer4_build_service: None,
+            provider_native_image_launcher: None,
+            source_only_delta_applier: None,
+            remote_rest_task_dispatcher: Some(Arc::new(
+                RestClientRemoteRestTaskDispatcher::default(),
+            )),
+            remote_rest_handoff_cleanup_sessions: Arc::new(RwLock::new(HashSet::new())),
+            remote_rest_handoff_cleanup_poll_interval: REMOTE_REST_HANDOFF_CLEANUP_POLL_INTERVAL,
             provisioning_lock: Arc::new(Mutex::new(())),
             agent_executor,
             task_manager_listener: Arc::new(Mutex::new(None)),
@@ -532,6 +1017,280 @@ impl TaskExecutor {
     /// The actual integration with `provision_workspace()` is planned for a future milestone.
     pub fn starting_point_provider(&self) -> &dyn ah_starting_point::StartingPointProvider {
         self.starting_point_provider.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_launch_layer4_build_service(&self) -> bool {
+        self.launch_layer4_build_service.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_source_only_delta_applier(&self) -> bool {
+        self.source_only_delta_applier.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_provider_native_image_launcher(&self) -> bool {
+        self.provider_native_image_launcher.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn provider_native_image_launcher_for_testing(
+        &self,
+    ) -> Option<Arc<dyn ProviderNativeImageLauncher>> {
+        self.provider_native_image_launcher.clone()
+    }
+
+    /// Configure a launch-time Layer-4 build service for image-backed starts.
+    pub fn with_launch_layer4_build_service(
+        mut self,
+        service: Arc<BranchMaintenanceService>,
+    ) -> Self {
+        self.launch_layer4_build_service = Some(service);
+        self
+    }
+
+    /// Configure a provider-native launcher for image-backed starting points.
+    pub fn with_provider_native_image_launcher(
+        mut self,
+        launcher: Arc<dyn ProviderNativeImageLauncher>,
+    ) -> Self {
+        self.provider_native_image_launcher = Some(launcher);
+        self
+    }
+
+    /// Configure source-only delta application for cross-environment dirty starts.
+    pub fn with_source_only_delta_applier(
+        mut self,
+        applier: Arc<dyn SourceOnlyDeltaApplier>,
+    ) -> Self {
+        self.source_only_delta_applier = Some(applier);
+        self
+    }
+
+    /// Configure the dispatcher used for remote REST task handoffs.
+    pub fn with_remote_rest_task_dispatcher(
+        mut self,
+        dispatcher: Arc<dyn RemoteRestTaskDispatcher>,
+    ) -> Self {
+        self.remote_rest_task_dispatcher = Some(dispatcher);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_remote_rest_handoff_cleanup_poll_interval(mut self, poll_interval: Duration) -> Self {
+        self.remote_rest_handoff_cleanup_poll_interval = poll_interval;
+        self
+    }
+
+    #[cfg(test)]
+    fn without_remote_rest_task_dispatcher(mut self) -> Self {
+        self.remote_rest_task_dispatcher = None;
+        self
+    }
+
+    fn clone_for_background_task(&self) -> Arc<Self> {
+        Arc::new(Self {
+            db: Arc::clone(&self.db),
+            session_store: Arc::clone(&self.session_store),
+            running_tasks: Arc::clone(&self.running_tasks),
+            max_concurrent_tasks: self.max_concurrent_tasks,
+            starting_point_provider: Arc::clone(&self.starting_point_provider),
+            launch_layer4_build_service: self.launch_layer4_build_service.clone(),
+            provider_native_image_launcher: self.provider_native_image_launcher.clone(),
+            source_only_delta_applier: self.source_only_delta_applier.clone(),
+            remote_rest_task_dispatcher: self.remote_rest_task_dispatcher.clone(),
+            remote_rest_handoff_cleanup_sessions: Arc::clone(
+                &self.remote_rest_handoff_cleanup_sessions,
+            ),
+            remote_rest_handoff_cleanup_poll_interval: self
+                .remote_rest_handoff_cleanup_poll_interval,
+            provisioning_lock: Arc::clone(&self.provisioning_lock),
+            agent_executor: Arc::clone(&self.agent_executor),
+            task_manager_listener: Arc::clone(&self.task_manager_listener),
+            recorder_senders: Arc::clone(&self.recorder_senders),
+            accept_loop_running: Arc::clone(&self.accept_loop_running),
+            task_socket_hub: Arc::clone(&self.task_socket_hub),
+            task_manager_socket_path: self.task_manager_socket_path.clone(),
+            session_socket_paths: Arc::clone(&self.session_socket_paths),
+            enable_command_tracing: self.enable_command_tracing,
+            command_trace_bridges: Arc::clone(&self.command_trace_bridges),
+            shim_event_adapters: Arc::clone(&self.shim_event_adapters),
+            enable_filtered_snapshot_policy: self.enable_filtered_snapshot_policy,
+            filtered_snapshot_policies: Arc::clone(&self.filtered_snapshot_policies),
+            expected_events_socket_path: self.expected_events_socket_path.clone(),
+            agent_env_overrides: self.agent_env_overrides.clone(),
+        })
+    }
+
+    async fn resolve_session_starting_point_launch(
+        &self,
+        session: &Session,
+    ) -> Result<ResolvedStartingPointLaunch> {
+        let requested_selector = session_starting_point_selector(session).map(str::to_string);
+        let normalized_selector =
+            requested_selector.as_deref().map(normalize_starting_point_selector);
+        let repo_url = session
+            .vcs
+            .repo_url
+            .as_deref()
+            .or_else(|| repo_from_selector(requested_selector.as_deref()));
+        let tenant = tenant_context_for_launch(session)?;
+        let store = StartingPointStore::new(self.db.pool(), &tenant);
+
+        if let Some(selector) = normalized_selector {
+            if !matches!(selector, "auto" | "clean" | "dirty") {
+                return resolve_specific_starting_point(&store, selector, session).await;
+            }
+        }
+
+        let Some(repo_url) = repo_url else {
+            return Ok(ResolvedStartingPointLaunch::RepositoryBranch {
+                fallback_reason: Some(
+                    "starting-point selector did not include a repository; using repository branch"
+                        .to_string(),
+                ),
+            });
+        };
+
+        let records = store
+            .list_by_repo(repo_url)
+            .await
+            .with_context(|| format!("query starting points for {repo_url}"))?;
+
+        let mode = normalized_selector.unwrap_or("auto");
+        let selection = match mode {
+            "dirty" => {
+                if let Some(record) = select_best_image_record(
+                    &records,
+                    session,
+                    StartingPointImageSelectionMode::Dirty,
+                ) {
+                    Some(record)
+                } else if let Some(record) = select_best_source_matching_image_record(
+                    &records,
+                    session,
+                    StartingPointImageSelectionMode::Dirty,
+                ) {
+                    return dirty_source_only_delta_launch(record, &records, session).await;
+                } else if dirty_mode_requires_source_only_delta(session) {
+                    return Ok(
+                        ResolvedStartingPointLaunch::UnsupportedCrossEnvironmentDirtySourceOnlyDelta {
+                            reason: format!(
+                                "cross-environment dirty starting point for runtime {:?} requires \
+                                 source-only delta launch, but no source-matching dirty image-backed \
+                                 starting point is available; legacy filesystem dirty snapshots are \
+                                 not portable across execution environments",
+                                session.runtime.runtime_type
+                            ),
+                        },
+                    );
+                } else {
+                    None
+                }
+            }
+            "clean" => select_clean_launch_record(&records, session),
+            "auto" => select_auto_launch_record(&records, session),
+            _ => None,
+        };
+
+        if let Some(record) = selection {
+            return launch_from_record(record, session);
+        }
+
+        let mut miss_reason = image_backed_miss_reason(mode);
+        if matches!(mode, "clean" | "auto") {
+            match self.build_layer4_on_launch_miss(&store, session, repo_url, mode).await? {
+                LaunchLayer4BuildOutcome::Selected(record) => {
+                    return launch_from_record(record.as_ref(), session);
+                }
+                LaunchLayer4BuildOutcome::Unavailable(reason) => {
+                    miss_reason = format!("{miss_reason}; {reason}");
+                }
+            }
+        }
+
+        let selector = match mode {
+            "dirty" => "dirty",
+            "clean" => "clean",
+            _ => {
+                return Ok(ResolvedStartingPointLaunch::RepositoryBranch {
+                    fallback_reason: Some(miss_reason),
+                });
+            }
+        };
+
+        Ok(ResolvedStartingPointLaunch::FilesystemSnapshot {
+            selector: selector.to_string(),
+            selected_starting_point_id: None,
+            selected_artifact_id: None,
+            fallback_reason: Some(format!("{miss_reason}; using filesystem snapshot selector")),
+        })
+    }
+
+    async fn build_layer4_on_launch_miss(
+        &self,
+        store: &StartingPointStore<'_>,
+        session: &Session,
+        repo_url: &str,
+        mode: &str,
+    ) -> Result<LaunchLayer4BuildOutcome> {
+        let Some(service) = self.launch_layer4_build_service.as_ref() else {
+            return Ok(LaunchLayer4BuildOutcome::Unavailable(
+                "launch-time Layer-4 build-on-miss is not configured".to_string(),
+            ));
+        };
+        let Some(key) = launch_layer4_build_key(session, repo_url) else {
+            return Ok(LaunchLayer4BuildOutcome::Unavailable(
+                "launch-time Layer-4 build-on-miss is not possible because the session has no supported runtime ref"
+                    .to_string(),
+            ));
+        };
+
+        let refresh = service
+            .refresh(
+                key,
+                BranchMaintenancePolicy::default(),
+                RefreshTrigger::Manual,
+            )
+            .await;
+        let Some(result) = refresh.status.last_result.as_ref() else {
+            return Ok(LaunchLayer4BuildOutcome::Unavailable(
+                "launch-time Layer-4 build-on-miss returned no status result".to_string(),
+            ));
+        };
+
+        match result.outcome {
+            BranchMaintenanceOutcome::Built | BranchMaintenanceOutcome::AlreadyCurrent => {
+                let records = store
+                    .list_by_repo(repo_url)
+                    .await
+                    .with_context(|| format!("re-query starting points for {repo_url}"))?;
+                let selection = match mode {
+                    "clean" => select_clean_launch_record(&records, session),
+                    "auto" => select_auto_launch_record(&records, session),
+                    _ => None,
+                };
+                if let Some(record) = selection {
+                    return Ok(LaunchLayer4BuildOutcome::Selected(Box::new(record.clone())));
+                }
+
+                let reported_artifact = result
+                    .artifact
+                    .as_ref()
+                    .map(|artifact| artifact.artifact_identity.as_str())
+                    .unwrap_or("<none>");
+                Ok(LaunchLayer4BuildOutcome::Unavailable(format!(
+                    "launch-time Layer-4 build-on-miss completed but reported artifact {reported_artifact} was not found as a matching active image-backed {mode} starting point after re-query"
+                )))
+            }
+            BranchMaintenanceOutcome::Failed | BranchMaintenanceOutcome::BackingOff => {
+                Ok(LaunchLayer4BuildOutcome::Unavailable(format!(
+                    "launch-time Layer-4 build-on-miss failed: {}",
+                    result.message
+                )))
+            }
+        }
     }
 
     /// Ensure the task manager socket listener is running to receive recorder connections.
@@ -647,6 +1406,422 @@ impl TaskExecutor {
             #[cfg(unix)]
             let _ = std::fs::remove_file(&_path);
         }
+    }
+
+    async fn cleanup_provider_native_image_launch(&self, session_id: &str) -> Result<bool> {
+        let Some(launcher) = self.provider_native_image_launcher.as_ref() else {
+            return Ok(false);
+        };
+
+        let removed = launcher.cleanup_image_launch(session_id).await.with_context(|| {
+            format!("cleanup provider-native image launch for session '{session_id}'")
+        })?;
+        if removed {
+            info!(
+                session_id = %session_id,
+                "Cleaned up provider-native image launch"
+            );
+        } else {
+            debug!(
+                session_id = %session_id,
+                "No provider-native image launch retained for cleanup"
+            );
+        }
+        Ok(removed)
+    }
+
+    async fn try_mark_remote_rest_handoff_cleanup_pending(&self, session_id: &str) -> bool {
+        self.remote_rest_handoff_cleanup_sessions
+            .write()
+            .await
+            .insert(session_id.to_string())
+    }
+
+    async fn clear_remote_rest_handoff_cleanup_pending(&self, session_id: &str) {
+        self.remote_rest_handoff_cleanup_sessions.write().await.remove(session_id);
+    }
+
+    #[cfg(test)]
+    async fn has_remote_rest_handoff_cleanup_pending(&self, session_id: &str) -> bool {
+        self.remote_rest_handoff_cleanup_sessions.read().await.contains(session_id)
+    }
+
+    async fn cleanup_provider_native_image_launch_unless_remote_handoff_pending(
+        &self,
+        session_id: &str,
+    ) -> Result<bool> {
+        if self.remote_rest_handoff_cleanup_sessions.read().await.contains(session_id) {
+            debug!(
+                session_id = %session_id,
+                "Deferring provider-native image launch cleanup while remote REST handoff cleanup is pending"
+            );
+            return Ok(false);
+        }
+
+        self.cleanup_provider_native_image_launch(session_id).await
+    }
+
+    async fn cleanup_completed_remote_rest_handoff_launch(
+        &self,
+        source_session_id: &str,
+        target_rest_url: &str,
+        remote_task_id: &str,
+        remote_session_ids: &[String],
+    ) -> Result<bool> {
+        let removed = self.cleanup_provider_native_image_launch(source_session_id).await?;
+        if !removed {
+            debug!(
+                session_id = %source_session_id,
+                target_rest_url = %target_rest_url,
+                remote_task_id = %remote_task_id,
+                remote_session_count = remote_session_ids.len(),
+                "Provider-native launch cleanup did not remove a launch; retaining remote REST handoff cleanup monitor for retry"
+            );
+            return Ok(false);
+        }
+
+        self.record_remote_rest_handoff_cleanup_completed(
+            source_session_id,
+            target_rest_url,
+            remote_task_id,
+            remote_session_ids,
+        )
+        .await?;
+        Ok(true)
+    }
+
+    async fn start_remote_rest_handoff_cleanup_monitor(
+        &self,
+        session_id: &str,
+        target_rest_url: String,
+        remote_task_id: String,
+        remote_session_ids: Vec<String>,
+        remote_status: SessionStatus,
+    ) -> bool {
+        let source_session_id = session_id.to_string();
+
+        if remote_session_ids.is_empty() {
+            if is_terminal_remote_rest_session_status(&remote_status) {
+                if !self.try_mark_remote_rest_handoff_cleanup_pending(&source_session_id).await {
+                    debug!(
+                        session_id = %source_session_id,
+                        target_rest_url = %target_rest_url,
+                        remote_task_id = %remote_task_id,
+                        "Remote REST handoff cleanup is already pending"
+                    );
+                    return false;
+                }
+
+                let executor = self.clone_for_background_task();
+                let poll_interval = self.remote_rest_handoff_cleanup_poll_interval;
+                tokio::spawn(async move {
+                    Self::monitor_terminal_remote_rest_handoff_cleanup(
+                        executor,
+                        source_session_id,
+                        target_rest_url,
+                        remote_task_id,
+                        remote_session_ids,
+                        poll_interval,
+                    )
+                    .await;
+                });
+            } else {
+                if !self.try_mark_remote_rest_handoff_cleanup_pending(&source_session_id).await {
+                    debug!(
+                        session_id = %source_session_id,
+                        target_rest_url = %target_rest_url,
+                        remote_task_id = %remote_task_id,
+                        "Remote REST handoff cleanup is already pending"
+                    );
+                    return false;
+                }
+                warn!(
+                    session_id = %source_session_id,
+                    target_rest_url = %target_rest_url,
+                    remote_task_id = %remote_task_id,
+                    remote_status = %remote_status,
+                    "Remote REST handoff returned no remote session IDs and is not terminal; retaining provider-native launch because cleanup cannot be monitored"
+                );
+            }
+            return true;
+        }
+
+        if !self.try_mark_remote_rest_handoff_cleanup_pending(&source_session_id).await {
+            debug!(
+                session_id = %source_session_id,
+                target_rest_url = %target_rest_url,
+                remote_task_id = %remote_task_id,
+                remote_session_count = remote_session_ids.len(),
+                "Remote REST handoff cleanup monitor is already pending"
+            );
+            return false;
+        }
+
+        let executor = self.clone_for_background_task();
+        let Some(dispatcher) = self.remote_rest_task_dispatcher.clone() else {
+            warn!(
+                session_id = %source_session_id,
+                target_rest_url = %target_rest_url,
+                remote_task_id = %remote_task_id,
+                remote_session_count = remote_session_ids.len(),
+                "Remote REST handoff cleanup monitor cannot start without a dispatcher; retaining provider-native launch"
+            );
+            return true;
+        };
+
+        let poll_interval = self.remote_rest_handoff_cleanup_poll_interval;
+        tokio::spawn(async move {
+            Self::monitor_remote_rest_handoff_cleanup(
+                executor,
+                dispatcher,
+                source_session_id,
+                target_rest_url,
+                remote_task_id,
+                remote_session_ids,
+                poll_interval,
+            )
+            .await;
+        });
+        true
+    }
+
+    async fn monitor_terminal_remote_rest_handoff_cleanup(
+        executor: Arc<Self>,
+        source_session_id: String,
+        target_rest_url: String,
+        remote_task_id: String,
+        remote_session_ids: Vec<String>,
+        poll_interval: Duration,
+    ) {
+        loop {
+            match executor
+                .cleanup_completed_remote_rest_handoff_launch(
+                    &source_session_id,
+                    &target_rest_url,
+                    &remote_task_id,
+                    &remote_session_ids,
+                )
+                .await
+            {
+                Ok(true) => {
+                    executor.clear_remote_rest_handoff_cleanup_pending(&source_session_id).await;
+                    break;
+                }
+                Ok(false) => {
+                    debug!(
+                        session_id = %source_session_id,
+                        target_rest_url = %target_rest_url,
+                        remote_task_id = %remote_task_id,
+                        remote_session_count = remote_session_ids.len(),
+                        "Provider-native launch cleanup did not remove a launch; retaining terminal remote REST handoff cleanup monitor for retry"
+                    );
+                }
+                Err(error) => {
+                    warn!(
+                        session_id = %source_session_id,
+                        target_rest_url = %target_rest_url,
+                        remote_task_id = %remote_task_id,
+                        remote_session_count = remote_session_ids.len(),
+                        error = %error,
+                        "Failed to clean up provider-native launch after terminal remote REST sessions; retrying"
+                    );
+                }
+            }
+
+            sleep(poll_interval).await;
+        }
+    }
+
+    async fn monitor_remote_rest_handoff_cleanup(
+        executor: Arc<Self>,
+        dispatcher: Arc<dyn RemoteRestTaskDispatcher>,
+        source_session_id: String,
+        target_rest_url: String,
+        remote_task_id: String,
+        remote_session_ids: Vec<String>,
+        poll_interval: Duration,
+    ) {
+        let mut status_read_failure_warned = false;
+
+        loop {
+            let mut all_terminal = true;
+            let mut status_read_failed = false;
+
+            for remote_session_id in &remote_session_ids {
+                match dispatcher.get_session_status(&target_rest_url, remote_session_id).await {
+                    Ok(status) if is_terminal_remote_rest_session_status(&status) => {
+                        debug!(
+                            session_id = %source_session_id,
+                            target_rest_url = %target_rest_url,
+                            remote_task_id = %remote_task_id,
+                            remote_session_id = %remote_session_id,
+                            remote_status = %status,
+                            "Observed terminal remote REST session for retained launch cleanup monitor"
+                        );
+                    }
+                    Ok(status) => {
+                        all_terminal = false;
+                        debug!(
+                            session_id = %source_session_id,
+                            target_rest_url = %target_rest_url,
+                            remote_task_id = %remote_task_id,
+                            remote_session_id = %remote_session_id,
+                            remote_status = %status,
+                            "Remote REST session is still non-terminal; retaining provider-native launch"
+                        );
+                    }
+                    Err(error) => {
+                        all_terminal = false;
+                        status_read_failed = true;
+                        if status_read_failure_warned {
+                            debug!(
+                                session_id = %source_session_id,
+                                target_rest_url = %target_rest_url,
+                                remote_task_id = %remote_task_id,
+                                remote_session_id = %remote_session_id,
+                                error = %error,
+                                "Remote REST session status read is still failing; retaining provider-native launch and retrying"
+                            );
+                        } else {
+                            warn!(
+                                session_id = %source_session_id,
+                                target_rest_url = %target_rest_url,
+                                remote_task_id = %remote_task_id,
+                                remote_session_id = %remote_session_id,
+                                error = %error,
+                                "Failed to read remote REST session status; retaining provider-native launch and retrying"
+                            );
+                            status_read_failure_warned = true;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if !status_read_failed {
+                status_read_failure_warned = false;
+            }
+
+            if all_terminal && !status_read_failed {
+                match executor
+                    .cleanup_completed_remote_rest_handoff_launch(
+                        &source_session_id,
+                        &target_rest_url,
+                        &remote_task_id,
+                        &remote_session_ids,
+                    )
+                    .await
+                {
+                    Ok(true) => {
+                        executor
+                            .clear_remote_rest_handoff_cleanup_pending(&source_session_id)
+                            .await;
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        warn!(
+                            session_id = %source_session_id,
+                            target_rest_url = %target_rest_url,
+                            remote_task_id = %remote_task_id,
+                            error = %error,
+                            "Failed to clean up provider-native launch after terminal remote REST sessions; retrying"
+                        );
+                    }
+                }
+            }
+
+            sleep(poll_interval).await;
+        }
+    }
+
+    async fn record_remote_rest_handoff_cleanup_completed(
+        &self,
+        source_session_id: &str,
+        target_rest_url: &str,
+        remote_task_id: &str,
+        remote_session_ids: &[String],
+    ) -> Result<()> {
+        let timestamp = chrono::Utc::now().timestamp_millis() as u64;
+        let payload = serde_json::json!({
+            "targetRestUrl": target_rest_url,
+            "remoteTaskId": remote_task_id,
+            "remoteSessionIds": remote_session_ids,
+        });
+        self.session_store
+            .add_session_event(
+                source_session_id,
+                SessionEvent::delegation(
+                    REMOTE_REST_HANDOFF_CLEANUP_COMPLETED_KIND.to_string(),
+                    Some(
+                        "Cleaned up provider-native launch after remote REST handoff completion"
+                            .to_string(),
+                    ),
+                    0,
+                    remote_session_ids.len() as u32,
+                    Some(payload.to_string()),
+                    timestamp,
+                ),
+            )
+            .await?;
+        debug!(
+            session_id = %source_session_id,
+            target_rest_url = %target_rest_url,
+            remote_task_id = %remote_task_id,
+            remote_session_count = remote_session_ids.len(),
+            "Recorded remote REST handoff cleanup completion"
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn reconcile_remote_rest_handoff_cleanup_monitors(&self) -> Result<usize> {
+        let filter = ah_rest_api_contract::FilterQuery {
+            status: Some(SessionStatus::Completed.to_string()),
+            agent: None,
+            project_id: None,
+            tenant_id: None,
+            task_id: None,
+            ..Default::default()
+        };
+        let sessions = self.session_store.list_sessions(&filter).await?;
+        let mut restarted = 0usize;
+
+        for session in sessions {
+            if self.remote_rest_handoff_cleanup_sessions.read().await.contains(&session.id) {
+                continue;
+            }
+
+            let events = self.session_store.get_session_events(&session.id).await?;
+            if remote_rest_handoff_cleanup_completed(&events) {
+                continue;
+            }
+            let Some(record) = latest_remote_rest_handoff_cleanup_record(&session.id, &events)
+            else {
+                continue;
+            };
+
+            debug!(
+                session_id = %record.source_session_id,
+                target_rest_url = %record.target_rest_url,
+                remote_task_id = %record.remote_task_id,
+                remote_session_count = record.remote_session_ids.len(),
+                "Reconciled pending remote REST handoff cleanup monitor from session events"
+            );
+            if self
+                .start_remote_rest_handoff_cleanup_monitor(
+                    &record.source_session_id,
+                    record.target_rest_url,
+                    record.remote_task_id,
+                    record.remote_session_ids,
+                    record.remote_status,
+                )
+                .await
+            {
+                restarted += 1;
+            }
+        }
+
+        Ok(restarted)
     }
 
     async fn send_runtime_signal(&self, session_id: &str, signal: u32) -> anyhow::Result<bool> {
@@ -806,28 +1981,7 @@ impl TaskExecutor {
     /// This begins the background task processing loop.
     /// Returns an `AbortHandle` that can be used to stop the executor.
     pub fn start(&self) -> tokio::task::AbortHandle {
-        let executor = Arc::new(Self {
-            db: Arc::clone(&self.db),
-            session_store: Arc::clone(&self.session_store),
-            running_tasks: Arc::clone(&self.running_tasks),
-            max_concurrent_tasks: self.max_concurrent_tasks,
-            starting_point_provider: Arc::clone(&self.starting_point_provider),
-            provisioning_lock: Arc::clone(&self.provisioning_lock),
-            agent_executor: Arc::clone(&self.agent_executor),
-            task_manager_listener: Arc::clone(&self.task_manager_listener),
-            recorder_senders: Arc::clone(&self.recorder_senders),
-            accept_loop_running: Arc::clone(&self.accept_loop_running),
-            task_socket_hub: Arc::clone(&self.task_socket_hub),
-            task_manager_socket_path: self.task_manager_socket_path.clone(),
-            session_socket_paths: Arc::clone(&self.session_socket_paths),
-            enable_command_tracing: self.enable_command_tracing,
-            command_trace_bridges: Arc::clone(&self.command_trace_bridges),
-            shim_event_adapters: Arc::clone(&self.shim_event_adapters),
-            enable_filtered_snapshot_policy: self.enable_filtered_snapshot_policy,
-            filtered_snapshot_policies: Arc::clone(&self.filtered_snapshot_policies),
-            expected_events_socket_path: self.expected_events_socket_path.clone(),
-            agent_env_overrides: self.agent_env_overrides.clone(),
-        });
+        let executor = self.clone_for_background_task();
 
         tokio::spawn(async move {
             executor.run().await;
@@ -838,6 +1992,13 @@ impl TaskExecutor {
     /// Main execution loop
     async fn run(&self) {
         info!("Task executor started");
+
+        if let Err(e) = self.reconcile_remote_rest_handoff_cleanup_monitors().await {
+            error!(
+                "Error reconciling remote REST handoff cleanup monitors on executor start: {}",
+                e
+            );
+        }
 
         loop {
             // Check for queued tasks and start them
@@ -921,8 +2082,27 @@ impl TaskExecutor {
         Ok(())
     }
 
-    /// Start a specific task by transitioning it through the state machine
-    async fn start_task(&self, session_id: &str) -> Result<()> {
+    /// Start a specific queued task by transitioning it through the executor state machine.
+    ///
+    /// This is the same lifecycle entry point used by the background executor loop
+    /// after it selects queued sessions. Embedding callers can use it to exercise
+    /// a single pre-created session without starting the infinite polling loop;
+    /// they remain responsible for session creation, concurrency limits, and
+    /// deciding how to handle returned startup failures.
+    pub async fn start_task(&self, session_id: &str) -> Result<()> {
+        let result = self.start_task_inner(session_id).await;
+        if result.is_err() {
+            self.cleanup_provider_native_image_launch(session_id).await.with_context(|| {
+                format!(
+                    "cleanup provider-native image launch after failed task start for \
+                         session '{session_id}'"
+                )
+            })?;
+        }
+        result
+    }
+
+    async fn start_task_inner(&self, session_id: &str) -> Result<()> {
         // Get the session
         let Some(mut internal_session) = self.session_store.get_session(session_id).await? else {
             return Ok(()); // Session not found
@@ -942,7 +2122,7 @@ impl TaskExecutor {
 
         // Determine working copy mode for workspace event emission.
         // The snapshot_provider field stores the requested mode (e.g., "in_place", "git_worktree", "overlay").
-        let working_copy_mode_str = &internal_session.session.workspace.snapshot_provider;
+        let working_copy_mode_str = internal_session.session.workspace.snapshot_provider.clone();
         let needs_async_provisioning = !working_copy_mode_str.is_empty()
             && working_copy_mode_str != "in_place"
             && working_copy_mode_str != "in-place";
@@ -955,7 +2135,7 @@ impl TaskExecutor {
                 .add_session_event(
                     session_id,
                     SessionEvent::workspace_provisioning(
-                        working_copy_mode_str,
+                        &working_copy_mode_str,
                         None,
                         chrono::Utc::now().timestamp_millis() as u64,
                     ),
@@ -964,47 +2144,42 @@ impl TaskExecutor {
         }
 
         // Provision workspace
-        let provisioned_workspace = match self.provision_workspace(&internal_session.session).await
-        {
-            Ok(workspace_path) => workspace_path,
-            Err(e) => {
-                error!(
-                    "Workspace provisioning failed for task {}: {}",
-                    session_id, e
-                );
-                internal_session.session.status = SessionStatus::Failed;
-                self.session_store.update_session(session_id, &internal_session).await?;
-
-                // Emit workspace error event if provisioning was attempted
-                if needs_async_provisioning {
-                    let _ = self
-                        .session_store
-                        .add_session_event(
-                            session_id,
-                            SessionEvent::workspace_error(
-                                working_copy_mode_str,
-                                None,
-                                &e.to_string(),
-                                chrono::Utc::now().timestamp_millis() as u64,
-                            ),
-                        )
-                        .await;
-                }
-
-                // Send status event so clients know the task failed
-                let _ = self
-                    .session_store
-                    .add_session_event(
+        let provisioned_workspace =
+            match self.provision_workspace(&mut internal_session.session).await {
+                Ok(WorkspaceProvisioningOutcome::LocalExecution {
+                    provisioned_workspace,
+                }) => provisioned_workspace,
+                Ok(WorkspaceProvisioningOutcome::RemoteRestExecution {
+                    target_rest_url,
+                    target_workspace_identity,
+                }) => {
+                    self.dispatch_remote_rest_task(
                         session_id,
-                        SessionEvent::status(
-                            SessionStatus::Failed,
-                            chrono::Utc::now().timestamp_millis() as u64,
-                        ),
+                        &mut internal_session,
+                        &working_copy_mode_str,
+                        needs_async_provisioning,
+                        target_rest_url,
+                        target_workspace_identity,
                     )
-                    .await;
-                return Err(e);
-            }
-        };
+                    .await?;
+                    return Ok(());
+                }
+                Err(e) => {
+                    error!(
+                        "Workspace provisioning failed for task {}: {}",
+                        session_id, e
+                    );
+                    self.fail_task_start_after_workspace_error(
+                        session_id,
+                        &mut internal_session,
+                        &working_copy_mode_str,
+                        needs_async_provisioning,
+                        &e,
+                    )
+                    .await?;
+                    return Err(e);
+                }
+            };
 
         // If workspace was provisioned, update session's mount_path with the new path
         if let Some(ref workspace_path) = provisioned_workspace {
@@ -1033,7 +2208,7 @@ impl TaskExecutor {
                     session_id,
                     SessionEvent::workspace_ready(
                         mount_path,
-                        working_copy_mode_str,
+                        &working_copy_mode_str,
                         provider,
                         chrono::Utc::now().timestamp_millis() as u64,
                     ),
@@ -1055,11 +2230,7 @@ impl TaskExecutor {
         // Allocate a follower session socket path for this task. Keep the name short
         // to satisfy platform sockaddr length limits.
         let session_socket_path = {
-            let short = session_id.chars().take(20).collect::<String>();
-            #[cfg(unix)]
-            let path = socket_dir().join(format!("sess-{short}.sock"));
-            #[cfg(windows)]
-            let path = std::path::PathBuf::from(format!(r"\\.\pipe\agent-harbor-session-{short}"));
+            let path = rest_session_socket_path(session_id);
             #[cfg(unix)]
             let _ = std::fs::remove_file(&path);
             {
@@ -1100,6 +2271,27 @@ impl TaskExecutor {
         // same env var. See `spawn_task_event_forwarder` in
         // `crates/ah-tui/src/acp_client.rs` for the runtime branch.
         env_vars.push(("AH_TASK_MANAGER_DIRECT_SOCKET".to_string(), "1".to_string()));
+
+        // The spawned `ah agent ...` process may create nested terminal
+        // session sockets for ACP `terminal/create` calls. Do not inherit a
+        // deeply nested runner `AH_SOCKET_DIR`: Unix-domain socket paths have a
+        // small SUN_LEN budget, and appending `sessions/<uuid>.sock` can exceed
+        // it before the terminal command starts. Give the child a short,
+        // per-session base; the explicit task-manager/session sockets above
+        // remain the REST server integration points.
+        let child_socket_dir = rest_child_socket_dir(session_id);
+        if let Err(err) = std::fs::create_dir_all(&child_socket_dir) {
+            warn!(
+                session_id = %session_id,
+                socket_dir = %child_socket_dir.display(),
+                error = %err,
+                "Failed to create short child socket directory; spawned agent will still receive it"
+            );
+        }
+        env_vars.push((
+            "AH_SOCKET_DIR".to_string(),
+            child_socket_dir.to_string_lossy().to_string(),
+        ));
 
         // Add ACP launch command if specified in the agent configuration.
         // This allows REST API clients to specify a custom ACP agent command like:
@@ -1354,6 +2546,217 @@ impl TaskExecutor {
                 "Failed to start session file watcher, continuing without it"
             );
         }
+
+        Ok(())
+    }
+
+    async fn dispatch_remote_rest_task(
+        &self,
+        session_id: &str,
+        internal_session: &mut InternalSession,
+        working_copy_mode_str: &str,
+        needs_async_provisioning: bool,
+        target_rest_url: String,
+        target_workspace_identity: String,
+    ) -> Result<()> {
+        let target_request = match remote_rest_create_task_request_for_session(
+            &internal_session.session,
+            &target_workspace_identity,
+        ) {
+            Ok(request) => request,
+            Err(error) => {
+                self.fail_task_start_after_workspace_error(
+                    session_id,
+                    internal_session,
+                    working_copy_mode_str,
+                    needs_async_provisioning,
+                    &error,
+                )
+                .await?;
+                self.record_remote_rest_dispatch_error(session_id, &error).await?;
+                return Err(error);
+            }
+        };
+
+        let Some(dispatcher) = self.remote_rest_task_dispatcher.as_ref() else {
+            let error = anyhow::anyhow!(
+                "remote provider-native launch succeeded at target REST access point '{}' \
+                 with workspace identity '{}', but no remote REST task dispatcher is configured; \
+                 refusing to spawn a host-local agent process",
+                target_rest_url,
+                target_workspace_identity
+            );
+            error!(
+                "Workspace routing failed for task {}: {}",
+                session_id, error
+            );
+            self.fail_task_start_after_workspace_error(
+                session_id,
+                internal_session,
+                working_copy_mode_str,
+                needs_async_provisioning,
+                &error,
+            )
+            .await?;
+            self.record_remote_rest_dispatch_error(session_id, &error).await?;
+            return Err(error);
+        };
+
+        let response = match dispatcher.dispatch_create_task(&target_rest_url, target_request).await
+        {
+            Ok(response) => response,
+            Err(source) => {
+                let error = anyhow::anyhow!(
+                    "remote REST task dispatch to '{}' for workspace identity '{}' failed: {}",
+                    target_rest_url,
+                    target_workspace_identity,
+                    source
+                );
+                error!(
+                    "Remote REST task dispatch failed for task {}: {}",
+                    session_id, error
+                );
+                self.fail_task_start_after_workspace_error(
+                    session_id,
+                    internal_session,
+                    working_copy_mode_str,
+                    needs_async_provisioning,
+                    &error,
+                )
+                .await?;
+                self.record_remote_rest_dispatch_error(session_id, &error).await?;
+                return Err(error);
+            }
+        };
+
+        let completed_at = chrono::Utc::now();
+        let completed_ts = completed_at.timestamp_millis() as u64;
+        internal_session.session.status = SessionStatus::Completed;
+        internal_session.session.ended_at = Some(completed_at);
+        self.session_store.update_session(session_id, internal_session).await?;
+
+        let remote_task_id = response.task_id;
+        let remote_session_ids = response.session_ids;
+        let remote_status = response.status;
+        let remote_session_count = remote_session_ids.len() as u32;
+        let monitor_target_rest_url = target_rest_url.clone();
+        let monitor_remote_task_id = remote_task_id.clone();
+        let monitor_remote_session_ids = remote_session_ids.clone();
+        let monitor_remote_status = remote_status.clone();
+        let payload = serde_json::json!({
+            "targetRestUrl": target_rest_url,
+            "targetWorkspaceIdentity": target_workspace_identity,
+            "remoteTaskId": remote_task_id,
+            "remoteSessionIds": remote_session_ids,
+            "remoteStatus": remote_status,
+        });
+        self.session_store
+            .add_session_event(
+                session_id,
+                SessionEvent::status(SessionStatus::Completed, completed_ts),
+            )
+            .await?;
+        self.session_store
+            .add_session_event(
+                session_id,
+                SessionEvent::delegation(
+                    "completed".to_string(),
+                    Some("Delegated task execution to remote REST executor".to_string()),
+                    0,
+                    remote_session_count,
+                    Some(payload.to_string()),
+                    completed_ts,
+                ),
+            )
+            .await?;
+        self.session_store
+            .add_session_event(
+                session_id,
+                SessionEvent::log(
+                    SessionLogLevel::Info,
+                    format!(
+                        "Delegated task to remote REST executor {}; remote task {}; remote sessions {:?}",
+                        payload["targetRestUrl"],
+                        payload["remoteTaskId"],
+                        payload["remoteSessionIds"]
+                    ),
+                    None,
+                    completed_ts,
+                ),
+            )
+            .await?;
+        info!(
+            session_id = %session_id,
+            target_rest_url = %payload["targetRestUrl"],
+            remote_task_id = %payload["remoteTaskId"],
+            "Delegated task execution to remote REST executor"
+        );
+        self.start_remote_rest_handoff_cleanup_monitor(
+            session_id,
+            monitor_target_rest_url,
+            monitor_remote_task_id,
+            monitor_remote_session_ids,
+            monitor_remote_status,
+        )
+        .await;
+
+        Ok(())
+    }
+
+    async fn record_remote_rest_dispatch_error(
+        &self,
+        session_id: &str,
+        error: &anyhow::Error,
+    ) -> Result<()> {
+        self.session_store
+            .add_session_event(
+                session_id,
+                SessionEvent::error(
+                    error.to_string(),
+                    chrono::Utc::now().timestamp_millis() as u64,
+                ),
+            )
+            .await
+    }
+
+    async fn fail_task_start_after_workspace_error(
+        &self,
+        session_id: &str,
+        internal_session: &mut InternalSession,
+        working_copy_mode_str: &str,
+        needs_async_provisioning: bool,
+        error: &anyhow::Error,
+    ) -> Result<()> {
+        internal_session.session.status = SessionStatus::Failed;
+        self.session_store.update_session(session_id, internal_session).await?;
+
+        // Emit workspace error event if provisioning was attempted.
+        if needs_async_provisioning {
+            let _ = self
+                .session_store
+                .add_session_event(
+                    session_id,
+                    SessionEvent::workspace_error(
+                        working_copy_mode_str,
+                        None,
+                        &error.to_string(),
+                        chrono::Utc::now().timestamp_millis() as u64,
+                    ),
+                )
+                .await;
+        }
+
+        // Send status event so clients know the task failed.
+        let _ = self
+            .session_store
+            .add_session_event(
+                session_id,
+                SessionEvent::status(
+                    SessionStatus::Failed,
+                    chrono::Utc::now().timestamp_millis() as u64,
+                ),
+            )
+            .await;
 
         Ok(())
     }
@@ -1645,10 +3048,415 @@ impl TaskExecutor {
     /// create the branch but the agent would then run in-place without binding, causing
     /// writes to leak to the source.
     ///
-    /// Returns the provisioned workspace path which should be stored in session.workspace.mount_path.
-    async fn provision_workspace(&self, session: &Session) -> Result<Option<PathBuf>> {
-        let working_copy_mode = &session.workspace.snapshot_provider;
-        let source_path = &session.workspace.mount_path;
+    /// Returns where the task should execute after workspace provisioning.
+    async fn provision_workspace(
+        &self,
+        session: &mut Session,
+    ) -> Result<WorkspaceProvisioningOutcome> {
+        let working_copy_mode = session.workspace.snapshot_provider.clone();
+        let source_path = session.workspace.mount_path.clone();
+        let launch_starting_point = self.resolve_session_starting_point_launch(session).await?;
+        session.starting_point_fallback_reason =
+            launch_starting_point.fallback_reason().map(str::to_string);
+        session.starting_point_selection = None;
+        let selected_filesystem_selector = match &launch_starting_point {
+            ResolvedStartingPointLaunch::RepositoryBranch { fallback_reason } => {
+                if let Some(reason) = fallback_reason {
+                    info!(
+                        fallback_reason = %reason,
+                        "Starting-point launch falling back to repository branch"
+                    );
+                }
+                None
+            }
+            ResolvedStartingPointLaunch::FilesystemSnapshot {
+                selector,
+                selected_starting_point_id,
+                selected_artifact_id,
+                fallback_reason,
+            } => {
+                if let Some(id) = selected_starting_point_id.as_deref() {
+                    session.base_snapshot = Some(starting_point_filesystem_snapshot_reference(
+                        id,
+                        selected_artifact_id.as_deref(),
+                    ));
+                    session.starting_point_selection = Some(StartingPointSelection::filesystem(
+                        id.to_string(),
+                        selected_artifact_id.clone(),
+                        fallback_reason.clone(),
+                    ));
+                }
+                info!(
+                    selector = %selector,
+                    selected_starting_point_id = ?selected_starting_point_id,
+                    selected_artifact_id = ?selected_artifact_id,
+                    fallback_reason = ?fallback_reason,
+                    "Resolved filesystem starting-point launch"
+                );
+                Some(selector.clone())
+            }
+            ResolvedStartingPointLaunch::ImageArtifact {
+                selected_starting_point_id,
+                selected_artifact_id,
+                artifact_kind,
+                provider_ref,
+                fallback_reason,
+            } => {
+                session.base_snapshot = Some(starting_point_image_snapshot_reference(
+                    selected_starting_point_id,
+                    selected_artifact_id,
+                ));
+                session.starting_point_selection = Some(StartingPointSelection::image_backed(
+                    selected_starting_point_id.clone(),
+                    selected_artifact_id.clone(),
+                    fallback_reason.clone(),
+                ));
+                info!(
+                    selected_starting_point_id = %selected_starting_point_id,
+                    selected_artifact_id = %selected_artifact_id,
+                    artifact_kind = ?artifact_kind,
+                    provider = %provider_ref.provider,
+                    provider_reference = %provider_ref.reference,
+                    fallback_reason = ?fallback_reason,
+                    "Resolved image-backed starting-point launch"
+                );
+                let tenant = tenant_context_for_launch(session)?;
+                let store = StartingPointStore::new(self.db.pool(), &tenant);
+                store.record_usage(selected_starting_point_id).await.with_context(|| {
+                    format!("record starting point usage for {selected_starting_point_id}")
+                })?;
+                if let Some(launcher) = self.provider_native_image_launcher.as_ref() {
+                    let request = ProviderNativeImageLaunchRequest {
+                        session_id: Some(session.id.trim().to_string()).filter(|id| !id.is_empty()),
+                        tenant,
+                        project_id: session.project_id.clone(),
+                        runtime_type: session.runtime.runtime_type.clone(),
+                        source_workspace_path: PathBuf::from(&source_path),
+                        working_copy_mode: parse_working_copy_mode(&working_copy_mode),
+                        selected_starting_point_id: selected_starting_point_id.clone(),
+                        selected_artifact_id: selected_artifact_id.clone(),
+                        artifact_kind: *artifact_kind,
+                        provider_ref: provider_ref.clone(),
+                    };
+                    let outcome =
+                        launcher.launch_image_starting_point(request).await.with_context(|| {
+                            format!(
+                                "launch image-backed starting point '{selected_starting_point_id}' \
+                                 artifact '{selected_artifact_id}' for runtime {:?}",
+                                session.runtime.runtime_type
+                            )
+                        })?;
+                    let workspace_path = match outcome.handoff {
+                        ProviderNativeImageLaunchHandoff::LocalWorkspace { workspace_path } => {
+                            workspace_path
+                        }
+                        ProviderNativeImageLaunchHandoff::RemoteRestAccessPoint {
+                            target_rest_url,
+                            target_workspace_identity,
+                        } => {
+                            return WorkspaceProvisioningOutcome::remote_rest(
+                                target_rest_url,
+                                target_workspace_identity,
+                            )
+                            .with_context(|| {
+                                format!(
+                                    "validate remote provider-native handoff for image-backed \
+                                     starting point '{selected_starting_point_id}' selected \
+                                     artifact '{selected_artifact_id}'"
+                                )
+                            });
+                        }
+                    };
+                    if workspace_path.as_os_str().is_empty() {
+                        anyhow::bail!(
+                            "provider-native image launcher returned an empty workspace path for \
+                             image-backed starting point '{}' selected artifact '{}'",
+                            selected_starting_point_id,
+                            selected_artifact_id
+                        );
+                    }
+                    info!(
+                        selected_starting_point_id = %selected_starting_point_id,
+                        selected_artifact_id = %selected_artifact_id,
+                        workspace_path = %workspace_path.display(),
+                        "Provider-native image launcher materialized starting-point workspace"
+                    );
+                    return Ok(WorkspaceProvisioningOutcome::local(Some(workspace_path)));
+                }
+                anyhow::bail!(
+                    "image-backed starting point '{}' selected artifact '{}' ({}:{}), but this \
+                     REST executor has no provider-native image launcher wired for runtime {:?}",
+                    selected_starting_point_id,
+                    selected_artifact_id,
+                    provider_ref.provider,
+                    provider_ref.reference,
+                    session.runtime.runtime_type
+                );
+            }
+            ResolvedStartingPointLaunch::DirtySourceOnlyDelta {
+                selected_dirty_starting_point_id,
+                selected_dirty_artifact_id,
+                dirty_artifact_kind,
+                dirty_provider_ref,
+                selected_clean_starting_point_id,
+                selected_clean_artifact_id,
+                clean_artifact_kind,
+                clean_provider_ref,
+                ancestor_commit,
+                fallback_reason,
+            } => {
+                session.base_snapshot = Some(starting_point_image_snapshot_reference(
+                    selected_dirty_starting_point_id,
+                    selected_dirty_artifact_id,
+                ));
+                session.starting_point_selection = Some(StartingPointSelection::image_backed(
+                    selected_dirty_starting_point_id.clone(),
+                    selected_dirty_artifact_id.clone(),
+                    fallback_reason.clone(),
+                ));
+                info!(
+                    selected_dirty_starting_point_id = %selected_dirty_starting_point_id,
+                    selected_dirty_artifact_id = %selected_dirty_artifact_id,
+                    dirty_artifact_kind = ?dirty_artifact_kind,
+                    dirty_provider = %dirty_provider_ref.provider,
+                    dirty_provider_reference = %dirty_provider_ref.reference,
+                    selected_clean_starting_point_id = %selected_clean_starting_point_id,
+                    selected_clean_artifact_id = %selected_clean_artifact_id,
+                    clean_artifact_kind = ?clean_artifact_kind,
+                    clean_provider = %clean_provider_ref.provider,
+                    clean_provider_reference = %clean_provider_ref.reference,
+                    ancestor_commit = %ancestor_commit,
+                    fallback_reason = ?fallback_reason,
+                    "Resolved cross-environment dirty starting point via source-only delta"
+                );
+
+                let Some(launcher) = self.provider_native_image_launcher.as_ref() else {
+                    anyhow::bail!(
+                        "cross-environment dirty starting point '{}' selected artifact '{}' \
+                         requires source-only delta launch from compatible clean starting point \
+                         '{}' selected artifact '{}', but this REST executor has no \
+                         provider-native image launcher wired for runtime {:?}",
+                        selected_dirty_starting_point_id,
+                        selected_dirty_artifact_id,
+                        selected_clean_starting_point_id,
+                        selected_clean_artifact_id,
+                        session.runtime.runtime_type
+                    );
+                };
+                let Some(delta_applier) = self.source_only_delta_applier.as_ref() else {
+                    anyhow::bail!(
+                        "cross-environment dirty starting point '{}' selected artifact '{}' \
+                         requires source-only delta application after launching clean starting \
+                         point '{}' selected artifact '{}', but this REST executor has no \
+                         source-only delta applier wired for runtime {:?}",
+                        selected_dirty_starting_point_id,
+                        selected_dirty_artifact_id,
+                        selected_clean_starting_point_id,
+                        selected_clean_artifact_id,
+                        session.runtime.runtime_type
+                    );
+                };
+
+                let tenant = tenant_context_for_launch(session)?;
+                let store = StartingPointStore::new(self.db.pool(), &tenant);
+                store.record_usage(selected_dirty_starting_point_id).await.with_context(|| {
+                    format!(
+                        "record dirty starting point usage for {selected_dirty_starting_point_id}"
+                    )
+                })?;
+                store.record_usage(selected_clean_starting_point_id).await.with_context(|| {
+                    format!(
+                        "record clean starting point usage for {selected_clean_starting_point_id}"
+                    )
+                })?;
+
+                let source_workspace_path = PathBuf::from(&source_path);
+                let ancestor_commit = ancestor_commit.clone();
+                let delta = compute_source_only_workspace_delta(
+                    source_workspace_path.clone(),
+                    ancestor_commit.clone(),
+                )
+                .await
+                .with_context(|| {
+                    format!(
+                        "compute source-only workspace delta from '{}' against ancestor commit '{}'",
+                        source_workspace_path.display(),
+                        ancestor_commit
+                    )
+                })?;
+
+                let request = ProviderNativeImageLaunchRequest {
+                    session_id: Some(session.id.trim().to_string()).filter(|id| !id.is_empty()),
+                    tenant: tenant.clone(),
+                    project_id: session.project_id.clone(),
+                    runtime_type: session.runtime.runtime_type.clone(),
+                    source_workspace_path: source_workspace_path.clone(),
+                    working_copy_mode: parse_working_copy_mode(&working_copy_mode),
+                    selected_starting_point_id: selected_clean_starting_point_id.clone(),
+                    selected_artifact_id: selected_clean_artifact_id.clone(),
+                    artifact_kind: *clean_artifact_kind,
+                    provider_ref: clean_provider_ref.clone(),
+                };
+                let ProviderNativeImageLaunchOutcome {
+                    handoff,
+                    delta_apply_rest_url,
+                } = launcher
+                    .launch_image_starting_point(request)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "launch clean image-backed starting point '{selected_clean_starting_point_id}' \
+                             artifact '{selected_clean_artifact_id}' for cross-environment dirty source-only delta"
+                        )
+                    })?;
+                let (
+                    target_workspace_path,
+                    delta_apply_rest_url,
+                    remote_target_rest_url,
+                    remote_target_workspace_identity,
+                ) = match handoff {
+                    ProviderNativeImageLaunchHandoff::LocalWorkspace { workspace_path } => {
+                        (workspace_path, delta_apply_rest_url, None, None)
+                    }
+                    ProviderNativeImageLaunchHandoff::RemoteRestAccessPoint {
+                        target_rest_url,
+                        target_workspace_identity,
+                    } => {
+                        let target_rest_url = target_rest_url.trim().to_string();
+                        let target_workspace_identity =
+                            target_workspace_identity.trim().to_string();
+                        if target_rest_url.is_empty() {
+                            anyhow::bail!(
+                                "remote provider-native launch succeeded for clean starting point \
+                                 '{}' selected artifact '{}' used by dirty source-only delta launch, \
+                                 but it did not return a usable target REST URL for remote delta \
+                                 application",
+                                selected_clean_starting_point_id,
+                                selected_clean_artifact_id
+                            );
+                        }
+                        if target_workspace_identity.is_empty() {
+                            anyhow::bail!(
+                                "remote provider-native launch succeeded for clean starting point \
+                                 '{}' selected artifact '{}' used by dirty source-only delta launch, \
+                                 but it did not return a target workspace identity",
+                                selected_clean_starting_point_id,
+                                selected_clean_artifact_id
+                            );
+                        }
+                        let delta_apply_rest_url = delta_apply_rest_url
+                            .map(|url| url.trim().to_string())
+                            .filter(|url| !url.is_empty())
+                            .or_else(|| Some(target_rest_url.clone()));
+                        (
+                            PathBuf::from(target_workspace_identity.clone()),
+                            delta_apply_rest_url,
+                            Some(target_rest_url),
+                            Some(target_workspace_identity),
+                        )
+                    }
+                };
+                if target_workspace_path.as_os_str().is_empty() {
+                    anyhow::bail!(
+                        "provider-native image launcher returned an empty workspace path for \
+                         clean starting point '{}' selected artifact '{}' used by dirty \
+                         source-only delta launch",
+                        selected_clean_starting_point_id,
+                        selected_clean_artifact_id
+                    );
+                }
+
+                let outcome = delta_applier
+                    .apply_source_only_delta(SourceOnlyDeltaApplyRequest {
+                        session_id: Some(session.id.trim().to_string())
+                            .filter(|id| !id.is_empty()),
+                        tenant,
+                        project_id: session.project_id.clone(),
+                        runtime_type: session.runtime.runtime_type.clone(),
+                        source_workspace_path,
+                        target_workspace_path: target_workspace_path.clone(),
+                        delta_apply_rest_url,
+                        selected_dirty_starting_point_id: selected_dirty_starting_point_id.clone(),
+                        selected_dirty_artifact_id: selected_dirty_artifact_id.clone(),
+                        selected_clean_starting_point_id: selected_clean_starting_point_id.clone(),
+                        selected_clean_artifact_id: selected_clean_artifact_id.clone(),
+                        delta,
+                    })
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "apply source-only delta for dirty starting point '{selected_dirty_starting_point_id}' \
+                             to clean starting point '{selected_clean_starting_point_id}' workspace '{}'",
+                            target_workspace_path.display()
+                        )
+                    })?;
+                info!(
+                    selected_dirty_starting_point_id = %selected_dirty_starting_point_id,
+                    selected_clean_starting_point_id = %selected_clean_starting_point_id,
+                    workspace_path = %target_workspace_path.display(),
+                    layers_applied = outcome.layers_applied,
+                    untracked_files_written = outcome.untracked_files_written,
+                    binary_files_written = outcome.binary_files_written,
+                    "Applied source-only delta to cross-environment dirty starting-point workspace"
+                );
+                if let (Some(target_rest_url), Some(target_workspace_identity)) =
+                    (remote_target_rest_url, remote_target_workspace_identity)
+                {
+                    return WorkspaceProvisioningOutcome::remote_rest(
+                        target_rest_url,
+                        target_workspace_identity,
+                    )
+                    .with_context(|| {
+                        format!(
+                            "validate remote provider-native handoff for dirty starting point \
+                             '{selected_dirty_starting_point_id}' selected artifact \
+                             '{selected_dirty_artifact_id}' after applying source-only delta to \
+                             clean starting point '{selected_clean_starting_point_id}' selected \
+                             artifact '{selected_clean_artifact_id}'"
+                        )
+                    });
+                }
+                return Ok(WorkspaceProvisioningOutcome::local(Some(
+                    target_workspace_path,
+                )));
+            }
+            ResolvedStartingPointLaunch::UnsupportedDirtySourceOnlyDelta {
+                selected_starting_point_id,
+                selected_artifact_id,
+                artifact_kind,
+                provider_ref,
+                reason,
+            } => {
+                session.base_snapshot = Some(starting_point_image_snapshot_reference(
+                    selected_starting_point_id,
+                    selected_artifact_id,
+                ));
+                session.starting_point_selection = Some(StartingPointSelection::image_backed(
+                    selected_starting_point_id.clone(),
+                    selected_artifact_id.clone(),
+                    None,
+                ));
+                error!(
+                    selected_starting_point_id = %selected_starting_point_id,
+                    selected_artifact_id = %selected_artifact_id,
+                    artifact_kind = ?artifact_kind,
+                    provider = %provider_ref.provider,
+                    provider_reference = %provider_ref.reference,
+                    reason = %reason,
+                    "Dirty image-backed starting point requires source-only delta launch support"
+                );
+                anyhow::bail!("{reason}");
+            }
+            ResolvedStartingPointLaunch::UnsupportedCrossEnvironmentDirtySourceOnlyDelta {
+                reason,
+            } => {
+                error!(
+                    reason = %reason,
+                    "Cross-environment dirty starting point requires source-only delta launch support"
+                );
+                anyhow::bail!("{reason}");
+            }
+        };
 
         // For in_place mode, no provisioning needed - use source directory directly.
         // All other modes are provisioned by calling `ah agent workspace prepare`,
@@ -1673,10 +3481,10 @@ impl TaskExecutor {
                 if working_copy_mode.is_empty() {
                     "in_place"
                 } else {
-                    working_copy_mode
+                    &working_copy_mode
                 }
             );
-            return Ok(None);
+            return Ok(WorkspaceProvisioningOutcome::local(None));
         }
 
         // For other modes, we need to call `ah agent workspace prepare` to provision
@@ -1688,7 +3496,7 @@ impl TaskExecutor {
             ));
         }
 
-        let source = PathBuf::from(source_path);
+        let source = PathBuf::from(&source_path);
         if !source.exists() {
             return Err(anyhow::anyhow!(
                 "Source path {} does not exist",
@@ -1756,7 +3564,7 @@ impl TaskExecutor {
         if let Some(provider) = fs_snapshots {
             cmd.arg("--fs-snapshots").arg(provider);
         }
-        if let Some(starting_point) = session_starting_point_selector(session) {
+        if let Some(starting_point) = selected_filesystem_selector.as_deref() {
             cmd.arg("--from-snapshot").arg(starting_point);
         }
 
@@ -1791,7 +3599,9 @@ impl TaskExecutor {
             workspace_output.provider
         );
 
-        Ok(Some(workspace_output.exec_path))
+        Ok(WorkspaceProvisioningOutcome::local(Some(
+            workspace_output.exec_path,
+        )))
     }
 
     /// Checkout repository and prepare workspace for agent execution
@@ -1863,52 +3673,161 @@ impl TaskExecutor {
 
     /// Clean up completed tasks
     async fn cleanup_completed_tasks(&self) -> Result<()> {
-        let mut running_tasks = self.running_tasks.write().await;
-        let completed_sessions: Vec<String> = running_tasks
-            .iter()
-            .filter_map(|(session_id, handle)| {
-                if handle.is_finished() {
-                    Some(session_id.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let completed_tasks: Vec<_> = {
+            let mut running_tasks = self.running_tasks.write().await;
+            let completed_sessions: Vec<String> = running_tasks
+                .iter()
+                .filter_map(|(session_id, handle)| {
+                    if handle.is_finished() {
+                        Some(session_id.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
 
-        for session_id in completed_sessions {
+            completed_sessions
+                .into_iter()
+                .filter_map(|session_id| {
+                    running_tasks.remove(&session_id).map(|handle| (session_id, handle))
+                })
+                .collect()
+        };
+
+        for (session_id, handle) in completed_tasks {
             info!("Cleaning up completed task {}", session_id);
 
-            // Remove from running tasks
-            running_tasks.remove(&session_id);
+            let outcome = match handle.await {
+                Ok(outcome) => outcome,
+                Err(err) => AgentProcessOutcome::failure(
+                    None,
+                    format!("agent process task ended without a normal outcome: {err}"),
+                ),
+            };
             self.cleanup_session_socket(&session_id).await;
 
             // Clean up command trace bridge if it exists
             self.cleanup_command_trace_bridge(&session_id).await;
 
-            // Update session status to completed and send status event to SSE stream.
-            // The status event is critical for clients (including test harnesses) that wait
-            // for a terminal state to know when the task has finished.
             if let Some(mut internal_session) = self.session_store.get_session(&session_id).await? {
-                internal_session.session.status = SessionStatus::Completed;
+                if matches!(
+                    internal_session.session.status,
+                    SessionStatus::Completed
+                        | SessionStatus::Failed
+                        | SessionStatus::Cancelled
+                        | SessionStatus::Stopped
+                ) {
+                    continue;
+                }
+
+                let final_status = if outcome.success {
+                    SessionStatus::Completed
+                } else {
+                    SessionStatus::Failed
+                };
+                internal_session.session.status = final_status.clone();
                 internal_session.session.ended_at = Some(chrono::Utc::now());
                 let _ = self.session_store.update_session(&session_id, &internal_session).await;
 
-                // Send status event to SSE stream so clients know the task completed
+                if !outcome.success {
+                    let _ = self
+                        .session_store
+                        .add_session_event(
+                            &session_id,
+                            SessionEvent::log(
+                                SessionLogLevel::Error,
+                                format!("Agent process failed: {}", outcome.description()),
+                                None,
+                                chrono::Utc::now().timestamp_millis() as u64,
+                            ),
+                        )
+                        .await;
+                    if let Some(output_tail) = outcome.output_tail_summary() {
+                        let _ = self
+                            .session_store
+                            .add_session_event(
+                                &session_id,
+                                SessionEvent::log(
+                                    SessionLogLevel::Error,
+                                    format!("Agent process output:\n{output_tail}"),
+                                    None,
+                                    chrono::Utc::now().timestamp_millis() as u64,
+                                ),
+                            )
+                            .await;
+                    }
+                }
+
+                // Send status event to SSE stream so clients know the task reached a terminal state.
                 let _ = self
                     .session_store
                     .add_session_event(
                         &session_id,
                         SessionEvent::status(
-                            SessionStatus::Completed,
+                            final_status,
                             chrono::Utc::now().timestamp_millis() as u64,
                         ),
                     )
                     .await;
+
+                if let Err(err) =
+                    self.reconcile_parent_task_after_session_terminal(&session_id).await
+                {
+                    warn!(
+                        session_id = %session_id,
+                        error = %err,
+                        "Failed to reconcile parent task status after session completion"
+                    );
+                }
             }
+
+            self.cleanup_provider_native_image_launch_unless_remote_handoff_pending(&session_id)
+                .await?;
 
             // TODO: Clean up workspace, logs, etc.
         }
 
+        Ok(())
+    }
+
+    async fn reconcile_parent_task_after_session_terminal(&self, session_id: &str) -> Result<()> {
+        let tenant_id = DbSessionStore::tenant_id_for_session(self.db.pool(), session_id).await?;
+        let tenant = tenant_id
+            .as_deref()
+            .and_then(|id| TenantId::new(id).ok())
+            .map(TenantContext::new)
+            .unwrap_or_default();
+        let session_store = DbSessionStore::new(self.db.pool(), &tenant);
+        let Some(session_record) = session_store.get(session_id).await? else {
+            return Ok(());
+        };
+        let Some(task_id) = session_record.task_id else {
+            return Ok(());
+        };
+
+        let task_id = TaskId(task_id);
+        let task_store = TaskStore::new(self.db.pool(), &tenant);
+        let Some(task) = task_store.get(&task_id).await? else {
+            return Ok(());
+        };
+        if task_status_is_terminal(&task.status) {
+            return Ok(());
+        }
+
+        let sessions = task_store.get_sessions(&task_id).await?;
+        let Some(final_status) = final_task_status_from_session_records(&sessions) else {
+            return Ok(());
+        };
+
+        task_store
+            .update(
+                &task_id,
+                &UpdateTaskParams {
+                    status: Some(final_status.to_string()),
+                    workspace_path: None,
+                },
+            )
+            .await?;
         Ok(())
     }
 
@@ -1938,6 +3857,8 @@ impl TaskExecutor {
         if terminal {
             self.cleanup_session_socket(session_id).await;
             self.cleanup_command_trace_bridge(session_id).await;
+            self.cleanup_provider_native_image_launch_unless_remote_handoff_pending(session_id)
+                .await?;
             return Ok(());
         }
 
@@ -1952,6 +3873,7 @@ impl TaskExecutor {
 
         // Clean up command trace bridge if it exists
         self.cleanup_command_trace_bridge(session_id).await;
+        self.cleanup_provider_native_image_launch(session_id).await?;
 
         Ok(())
     }
@@ -1989,6 +3911,8 @@ impl TaskExecutor {
         if terminal {
             self.cleanup_session_socket(session_id).await;
             self.cleanup_command_trace_bridge(session_id).await;
+            self.cleanup_provider_native_image_launch_unless_remote_handoff_pending(session_id)
+                .await?;
             return Ok(());
         }
 
@@ -2001,6 +3925,7 @@ impl TaskExecutor {
 
         self.cleanup_session_socket(session_id).await;
         self.cleanup_command_trace_bridge(session_id).await;
+        self.cleanup_provider_native_image_launch(session_id).await?;
 
         Ok(())
     }
@@ -2218,11 +4143,12 @@ impl TaskExecutor {
                             Ok(ExpectedEventRequest::SubAgentBoundary(_))
                             | Ok(ExpectedEventRequest::LlmApiCall(_))
                             | Ok(ExpectedEventRequest::ToolResult(_))
+                            | Ok(ExpectedEventRequest::QuestionAsked(_))
                             | Ok(ExpectedEventRequest::Shielding(_)) => {
-                                // Sub-agent boundary, LLM API call, tool-result, and
-                                // secret-shielding notifications are handled by
-                                // recorder-side flows, or currently unused by this
-                                // expected-event policy.
+                                // Sub-agent boundary, LLM API call, tool-result,
+                                // agent-question, and secret-shielding notifications are
+                                // handled by recorder-side flows, or currently unused by
+                                // this expected-event policy.
                             }
                             Err(e) => {
                                 debug!(
@@ -2334,9 +4260,10 @@ impl TaskExecutor {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
 
-            if agent_sw == AgentSoftware::Claude {
+            if agent_uses_multi_session_file_watcher(agent_sw) {
                 let mut watched_files = HashSet::new();
                 let mut watchers: Vec<Box<dyn SessionFileWatcher>> = Vec::new();
+                let seen_user_messages = Arc::new(Mutex::new(HashSet::new()));
 
                 loop {
                     if !running_tasks.read().await.contains_key(&session_id_owned) {
@@ -2351,20 +4278,29 @@ impl TaskExecutor {
                         info!(
                             session_id = %session_id_owned,
                             session_file = %session_file.display(),
-                            "Session file watcher: found Claude session file, starting watcher"
+                            agent = ?agent_sw,
+                            "Session file watcher: found native session file, starting watcher"
                         );
 
-                        let mut watcher: Box<dyn SessionFileWatcher> =
-                            Box::new(ah_agents::session_watchers::ClaudeCodeSessionWatcher::new(
-                                session_file,
-                            ));
+                        let mut watcher: Box<dyn SessionFileWatcher> = match agent_sw {
+                            AgentSoftware::Claude => Box::new(
+                                ah_agents::session_watchers::ClaudeCodeSessionWatcher::new(
+                                    session_file,
+                                ),
+                            ),
+                            AgentSoftware::Codex => Box::new(
+                                ah_agents::session_watchers::CodexSessionWatcher::new(session_file),
+                            ),
+                            _ => return,
+                        };
                         let mut rx = match watcher.start(false).await {
                             Ok(rx) => rx,
                             Err(e) => {
                                 warn!(
                                     session_id = %session_id_owned,
                                     error = %e,
-                                    "Session file watcher: failed to start Claude watcher"
+                                    agent = ?agent_sw,
+                                    "Session file watcher: failed to start watcher"
                                 );
                                 continue;
                             }
@@ -2372,8 +4308,20 @@ impl TaskExecutor {
 
                         let session_id_for_events = session_id_owned.clone();
                         let session_store_for_events = Arc::clone(&session_store);
+                        let seen_user_messages_for_events = Arc::clone(&seen_user_messages);
                         tokio::spawn(async move {
                             while let Some(session_event) = rx.recv().await {
+                                {
+                                    let mut seen_user_messages =
+                                        seen_user_messages_for_events.lock().await;
+                                    if !should_forward_multi_file_session_event(
+                                        agent_sw,
+                                        &session_event,
+                                        &mut seen_user_messages,
+                                    ) {
+                                        continue;
+                                    }
+                                }
                                 if let Some(api_event) =
                                     session_file_event_to_api_event(&session_event)
                                 {
@@ -2394,7 +4342,8 @@ impl TaskExecutor {
                         debug!(
                             session_id = %session_id_owned,
                             error = %e,
-                            "Session file watcher: error stopping Claude watcher"
+                            agent = ?agent_sw,
+                            "Session file watcher: error stopping watcher"
                         );
                     }
                 }
@@ -2643,6 +4592,86 @@ impl TaskExecutor {
     }
 }
 
+fn is_terminal_remote_rest_session_status(status: &SessionStatus) -> bool {
+    matches!(
+        status,
+        SessionStatus::Completed
+            | SessionStatus::Failed
+            | SessionStatus::Cancelled
+            | SessionStatus::Stopped
+    )
+}
+
+fn remote_rest_handoff_cleanup_completed(events: &[SessionEvent]) -> bool {
+    events.iter().any(|event| {
+        let SessionEvent::Delegation(delegation) = event else {
+            return false;
+        };
+        std::str::from_utf8(&delegation.kind)
+            .map(|kind| kind == REMOTE_REST_HANDOFF_CLEANUP_COMPLETED_KIND)
+            .unwrap_or(false)
+    })
+}
+
+fn latest_remote_rest_handoff_cleanup_record(
+    source_session_id: &str,
+    events: &[SessionEvent],
+) -> Option<RemoteRestHandoffCleanupRecord> {
+    events
+        .iter()
+        .rev()
+        .find_map(|event| remote_rest_handoff_cleanup_record_from_event(source_session_id, event))
+}
+
+fn remote_rest_handoff_cleanup_record_from_event(
+    source_session_id: &str,
+    event: &SessionEvent,
+) -> Option<RemoteRestHandoffCleanupRecord> {
+    let SessionEvent::Delegation(delegation) = event else {
+        return None;
+    };
+    let kind = std::str::from_utf8(&delegation.kind).ok()?;
+    if kind != "completed" {
+        return None;
+    }
+
+    let payload = delegation.payload.as_ref()?;
+    let payload = std::str::from_utf8(payload).ok()?;
+    let payload: serde_json::Value = serde_json::from_str(payload).ok()?;
+    let target_rest_url = non_empty_json_string(&payload, "targetRestUrl")?;
+    let remote_task_id = non_empty_json_string(&payload, "remoteTaskId")?;
+    let remote_session_values = payload.get("remoteSessionIds")?.as_array()?;
+    let mut remote_session_ids = Vec::with_capacity(remote_session_values.len());
+    for value in remote_session_values {
+        let session_id = value.as_str()?.trim();
+        if session_id.is_empty() {
+            return None;
+        }
+        remote_session_ids.push(session_id.to_string());
+    }
+    let remote_status = payload
+        .get("remoteStatus")
+        .cloned()
+        .and_then(|value| serde_json::from_value::<SessionStatus>(value).ok())
+        .unwrap_or(SessionStatus::Running);
+    if remote_session_ids.is_empty() && !is_terminal_remote_rest_session_status(&remote_status) {
+        return None;
+    }
+
+    Some(RemoteRestHandoffCleanupRecord {
+        source_session_id: source_session_id.to_string(),
+        target_rest_url,
+        remote_task_id,
+        remote_session_ids,
+        remote_status,
+    })
+}
+
+fn non_empty_json_string(payload: &serde_json::Value, key: &str) -> Option<String> {
+    let value = payload.get(key)?.as_str()?.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
 /// Pause a session through the runtime controller boundary — the shared core of
 /// [`TaskExecutor::pause_task`] and the M8c recorder pause hook. Transitions the
 /// session to Pausing, SIGSTOPs the runtime (when connected), then marks it
@@ -2651,7 +4680,7 @@ impl TaskExecutor {
 async fn pause_session_core(
     session_store: Arc<dyn SessionStore>,
     recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
-    running_tasks: Arc<RwLock<HashMap<String, tokio::task::JoinHandle<()>>>>,
+    running_tasks: Arc<RwLock<HashMap<String, tokio::task::JoinHandle<AgentProcessOutcome>>>>,
     session_id: &str,
 ) -> anyhow::Result<()> {
     let transition = |status: SessionStatus| {
@@ -2735,7 +4764,7 @@ pub trait RecorderPauseHook: Send + Sync {
 pub struct ExecutorPauseHook {
     pub session_store: Arc<dyn SessionStore>,
     pub recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
-    pub running_tasks: Arc<RwLock<HashMap<String, tokio::task::JoinHandle<()>>>>,
+    pub running_tasks: Arc<RwLock<HashMap<String, tokio::task::JoinHandle<AgentProcessOutcome>>>>,
 }
 
 #[async_trait::async_trait]
@@ -2763,6 +4792,27 @@ pub struct RecorderSpoolPolicy {
     pub pause_hook: Option<Arc<dyn RecorderPauseHook>>,
 }
 
+fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
+    match msg {
+        TaskManagerMessage::SessionEvent(_) => "SessionEvent",
+        TaskManagerMessage::InjectInput(_) => "InjectInput",
+        TaskManagerMessage::PtyData(_) => "PtyData",
+        TaskManagerMessage::PtyResize(_) => "PtyResize",
+        TaskManagerMessage::CommandChunk(_) => "CommandChunk",
+        TaskManagerMessage::PtyExit(_) => "PtyExit",
+        TaskManagerMessage::Signal(_) => "Signal",
+        TaskManagerMessage::ExitStatus(_) => "ExitStatus",
+        TaskManagerMessage::SessionFileEvent(_) => "SessionFileEvent",
+        TaskManagerMessage::RegisterSession(_) => "RegisterSession",
+        TaskManagerMessage::SessionEventSeq(_) => "SessionEventSeq",
+        TaskManagerMessage::SendPrompt(_) => "SendPrompt",
+        TaskManagerMessage::PassthroughPing(_) => "PassthroughPing",
+        TaskManagerMessage::PassthroughPong(_) => "PassthroughPong",
+        TaskManagerMessage::RegisterRunner(_) => "RegisterRunner",
+        TaskManagerMessage::DeliverQuestionAnswer(_) => "DeliverQuestionAnswer",
+    }
+}
+
 /// Handle a single recorder connection for the task manager socket.
 // (consumer side — see M7's RecordingAggregator for the symmetric
 // implementation in `crates/ah-daemon/src/recorder.rs`.) This function is
@@ -2780,13 +4830,23 @@ async fn handle_recorder_connection(
     spool_policy: Option<RecorderSpoolPolicy>,
 ) -> anyhow::Result<()> {
     let mut stream = stream;
-    // Read session id (length prefixed)
+    // Read the opening registration frame. Older in-process task managers used
+    // a raw length-prefixed UTF-8 session id; daemon-mediated recorders now use
+    // a length-prefixed `TaskManagerMessage::{RegisterSession, RegisterRunner}`.
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).await?;
     let len = u32::from_le_bytes(len_buf) as usize;
-    let mut id_buf = vec![0u8; len];
-    stream.read_exact(&mut id_buf).await?;
-    let session_id = String::from_utf8(id_buf)?;
+    let mut open_buf = vec![0u8; len];
+    stream.read_exact(&mut open_buf).await?;
+    let session_id = match <TaskManagerMessage as ssz::Decode>::from_ssz_bytes(&open_buf) {
+        Ok(TaskManagerMessage::RegisterSession(payload)) => String::from_utf8(payload.session_id)?,
+        Ok(TaskManagerMessage::RegisterRunner(payload)) => String::from_utf8(payload.session_id)?,
+        Ok(other) => anyhow::bail!(
+            "task manager socket opening frame must register a session, got {}",
+            task_manager_message_debug_name(&other)
+        ),
+        Err(_) => String::from_utf8(open_buf)?,
+    };
 
     // M8c: this recorder connection is one session-runner generation. Open at
     // `max_producer_epoch + 1` so a recreated runner never reuses a prior
@@ -2993,11 +5053,12 @@ async fn handle_recorder_connection(
                     debug!(session = %session_id, "Received SessionEventSeq with undecodable inner event");
                 }
             }
-            Ok(TaskManagerMessage::SendPrompt(_)) => {
-                // SendPrompt is task-manager → recorder/launcher. The REST
-                // executor's read half receives recorder→server frames,
-                // so we should never see SendPrompt here. Drop it.
-                debug!(session = %session_id, "Received unexpected SendPrompt on REST executor socket; ignoring");
+            Ok(TaskManagerMessage::SendPrompt(_))
+            | Ok(TaskManagerMessage::DeliverQuestionAnswer(_)) => {
+                // SendPrompt / DeliverQuestionAnswer are task-manager → recorder
+                // controls. The REST executor's read half receives recorder→server
+                // frames, so we should never see these here. Drop them.
+                debug!(session = %session_id, "Received unexpected task-manager→recorder control on REST executor socket; ignoring");
             }
             Ok(TaskManagerMessage::PassthroughPing(_))
             | Ok(TaskManagerMessage::PassthroughPong(_)) => {
@@ -3189,6 +5250,26 @@ fn native_agent_home_dir(
     };
 
     Some(base_dir.join("agents").join(agent_name))
+}
+
+fn agent_uses_multi_session_file_watcher(agent_software: AgentSoftware) -> bool {
+    matches!(agent_software, AgentSoftware::Claude | AgentSoftware::Codex)
+}
+
+fn should_forward_multi_file_session_event(
+    agent_software: AgentSoftware,
+    session_event: &SessionFileEvent,
+    seen_user_messages: &mut HashSet<String>,
+) -> bool {
+    if agent_software != AgentSoftware::Codex {
+        return true;
+    }
+
+    let SessionEntryType::UserMessage { content } = &session_event.entry_type else {
+        return true;
+    };
+
+    seen_user_messages.insert(content.clone())
 }
 
 fn native_session_watch_root(
@@ -3800,24 +5881,590 @@ fn session_starting_point_selector(session: &Session) -> Option<&str> {
         .map(|snapshot| snapshot.id.as_str())
 }
 
+fn normalize_starting_point_selector(selector: &str) -> &str {
+    selector
+        .split_once(':')
+        .filter(|(mode, _)| matches!(*mode, "auto" | "clean" | "dirty"))
+        .map(|(mode, _)| mode)
+        .unwrap_or(selector)
+}
+
+fn repo_from_selector(selector: Option<&str>) -> Option<&str> {
+    selector
+        .and_then(|selector| selector.split_once(':'))
+        .filter(|(mode, repo)| matches!(*mode, "auto" | "clean" | "dirty") && !repo.is_empty())
+        .map(|(_, repo)| repo)
+}
+
+fn image_backed_miss_reason(mode: &str) -> String {
+    match mode {
+        "auto" => "no matching image-backed starting point artifact found".to_string(),
+        other => format!("no matching image-backed {other} starting point artifact found"),
+    }
+}
+
+fn launch_layer4_build_key(session: &Session, repo_url: &str) -> Option<BranchMaintenanceKey> {
+    let ref_name = launch_layer4_ref_name(session)?;
+    let (environment, artifact_kind) = launch_layer4_environment(session)?;
+    // Only ask the command-backed Layer-4 build bridge for combinations it
+    // actually supports (`branch_maintenance_command_builder.rs::
+    // backend_for_request`).  For local (`LocalHost`) runtimes there is no
+    // image to build — the launcher falls back to a filesystem-snapshot
+    // selector, which is the correct semantic anyway.  Without this guard,
+    // every M66-style local session's `startingPointFallbackReason`
+    // surfaced a noisy "unsupported Layer-4 build target: environment kind
+    // LocalHost" error even though the fallback path was intentional; the
+    // reason string then leaked into the CLI's session-list output and
+    // masked the fact that the session was live.  Environment selection
+    // (`session_runtime_selector`, `dirty_mode_requires_source_only_delta`)
+    // is unaffected — this is scoped strictly to the build-on-miss key.
+    if environment.kind == StartingPointExecutionEnvironmentKind::LocalHost {
+        return None;
+    }
+    Some(BranchMaintenanceKey {
+        project: launch_layer4_project(session, repo_url),
+        repo_url: repo_url.to_string(),
+        ref_name,
+        environment,
+        architecture: StartingPointArchitecture::current(),
+        artifact_kind,
+    })
+}
+
+fn launch_layer4_environment_kind(
+    session: &Session,
+) -> Option<(
+    StartingPointExecutionEnvironmentKind,
+    StartingPointArtifactKind,
+)> {
+    match session.runtime.runtime_type {
+        RuntimeType::Local => Some((
+            StartingPointExecutionEnvironmentKind::LocalHost,
+            StartingPointArtifactKind::OciImage,
+        )),
+        RuntimeType::Devcontainer => Some((
+            StartingPointExecutionEnvironmentKind::Devcontainer,
+            StartingPointArtifactKind::OciImage,
+        )),
+        RuntimeType::Disabled => None,
+    }
+}
+
+fn launch_layer4_project(session: &Session, repo_url: &str) -> String {
+    session
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|project| !project.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| repo_url.to_string())
+}
+
+fn launch_layer4_ref_name(session: &Session) -> Option<String> {
+    if let Some(branch) =
+        session.vcs.branch.as_deref().map(str::trim).filter(|branch| !branch.is_empty())
+    {
+        return Some(if branch.starts_with("refs/") {
+            branch.to_string()
+        } else {
+            format!("refs/heads/{branch}")
+        });
+    }
+
+    session
+        .vcs
+        .commit
+        .as_deref()
+        .map(str::trim)
+        .filter(|commit| !commit.is_empty())
+        .map(str::to_string)
+}
+
+fn launch_layer4_environment(
+    session: &Session,
+) -> Option<(StartingPointExecutionEnvironment, StartingPointArtifactKind)> {
+    let (kind, artifact_kind) = launch_layer4_environment_kind(session)?;
+    let name = match kind {
+        StartingPointExecutionEnvironmentKind::LocalHost => "host",
+        StartingPointExecutionEnvironmentKind::Devcontainer => "devcontainer",
+        _ => return None,
+    };
+    Some((
+        StartingPointExecutionEnvironment {
+            kind,
+            name: name.to_string(),
+        },
+        artifact_kind,
+    ))
+}
+
+fn tenant_context_for_launch(session: &Session) -> Result<TenantContext> {
+    match session.tenant_id.as_deref() {
+        Some(tenant_id) => Ok(TenantContext::new(
+            TenantId::new(tenant_id)
+                .map_err(|err| anyhow::anyhow!("invalid session tenant id: {err}"))?,
+        )),
+        None => Ok(TenantContext::default()),
+    }
+}
+
+async fn compute_source_only_workspace_delta(
+    source_workspace_path: PathBuf,
+    ancestor_commit: String,
+) -> Result<WorkspaceDelta> {
+    tokio::task::spawn_blocking(move || {
+        let repo = VcsRepo::new(&source_workspace_path).with_context(|| {
+            format!(
+                "open source workspace '{}' as VCS repository",
+                source_workspace_path.display()
+            )
+        })?;
+        let config = DeltaConfig {
+            include_untracked: false,
+            max_file_size: None,
+        };
+        compute_workspace_delta(&repo, &ancestor_commit, &config).map_err(anyhow::Error::from)
+    })
+    .await
+    .context("source-only delta computation task panicked")?
+}
+
+async fn resolve_specific_starting_point(
+    store: &StartingPointStore<'_>,
+    selector: &str,
+    session: &Session,
+) -> Result<ResolvedStartingPointLaunch> {
+    let Some(record) = store
+        .get(selector)
+        .await
+        .with_context(|| format!("query starting point '{selector}'"))?
+    else {
+        return Ok(ResolvedStartingPointLaunch::FilesystemSnapshot {
+            selector: selector.to_string(),
+            selected_starting_point_id: None,
+            selected_artifact_id: None,
+            fallback_reason: Some(
+                "specific starting point ID was not found in artifact store; using legacy filesystem snapshot selector"
+                    .to_string(),
+            ),
+        });
+    };
+
+    launch_from_record(&record, session)
+}
+
+fn launch_from_record(
+    record: &StartingPointRecord,
+    session: &Session,
+) -> Result<ResolvedStartingPointLaunch> {
+    if let Some(artifact) = starting_point_record_artifact(record)? {
+        if artifact.kind != StartingPointArtifactKind::FilesystemSnapshot {
+            let provider_ref = validate_exact_launch_image_record(record, session)?;
+            return Ok(ResolvedStartingPointLaunch::ImageArtifact {
+                selected_starting_point_id: record.id.clone(),
+                selected_artifact_id: artifact.id.as_str().to_string(),
+                artifact_kind: artifact.kind,
+                provider_ref,
+                fallback_reason: None,
+            });
+        }
+        return Ok(ResolvedStartingPointLaunch::FilesystemSnapshot {
+            selector: record.id.clone(),
+            selected_starting_point_id: Some(record.id.clone()),
+            selected_artifact_id: Some(artifact.id.as_str().to_string()),
+            fallback_reason: None,
+        });
+    }
+
+    Ok(ResolvedStartingPointLaunch::FilesystemSnapshot {
+        selector: record.id.clone(),
+        selected_starting_point_id: Some(record.id.clone()),
+        selected_artifact_id: record.artifact_identity.clone(),
+        fallback_reason: None,
+    })
+}
+
+fn validate_exact_launch_image_record(
+    record: &StartingPointRecord,
+    session: &Session,
+) -> Result<ProviderNativeArtifactRef> {
+    let runtime_selectors = exact_launch_runtime_selectors(session);
+    let mut runtime_mismatch = None;
+
+    for runtime in &runtime_selectors {
+        match validate_exact_image_backed_layer4_record(Some(record), &record.id, runtime) {
+            Ok(provider_ref) => return Ok(provider_ref),
+            Err(error @ ExactStartingPointImageSelectionError::RuntimeMismatch { .. }) => {
+                runtime_mismatch = Some(error);
+            }
+            Err(error) => return Err(anyhow::Error::new(error)),
+        }
+    }
+
+    if let Some(error) = runtime_mismatch {
+        return Err(anyhow::Error::new(error));
+    }
+
+    anyhow::bail!(
+        "runtime {:?} does not support image-backed exact starting point '{}'",
+        session.runtime.runtime_type,
+        record.id
+    );
+}
+
+fn exact_launch_runtime_selectors(session: &Session) -> Vec<StartingPointRuntimeSelector> {
+    let mut selectors = session_runtime_selector(session).into_iter().collect::<Vec<_>>();
+    if session.runtime.runtime_type == RuntimeType::Local {
+        selectors.push(StartingPointRuntimeSelector::new(
+            StartingPointArtifactKind::LocalVmImage,
+            StartingPointExecutionEnvironmentKind::LocalVm,
+        ));
+    }
+    selectors
+}
+
+fn select_auto_launch_record<'a>(
+    records: &'a [StartingPointRecord],
+    session: &Session,
+) -> Option<&'a StartingPointRecord> {
+    select_best_image_record(records, session, StartingPointImageSelectionMode::Auto).or_else(
+        || {
+            let source = session_source_selector(session);
+            records.iter().find(|record| {
+                record.kind == "clean-build"
+                    && record_matches_source(record, &source)
+                    && !image_backed_layer4_record(record)
+            })
+        },
+    )
+}
+
+fn select_clean_launch_record<'a>(
+    records: &'a [StartingPointRecord],
+    session: &Session,
+) -> Option<&'a StartingPointRecord> {
+    select_best_image_record(records, session, StartingPointImageSelectionMode::Clean).or_else(
+        || {
+            let source = session_source_selector(session);
+            records.iter().find(|record| {
+                record.kind == "clean-build"
+                    && record_matches_source(record, &source)
+                    && !image_backed_layer4_record(record)
+            })
+        },
+    )
+}
+
+fn select_best_image_record<'a>(
+    records: &'a [StartingPointRecord],
+    session: &Session,
+    mode: StartingPointImageSelectionMode,
+) -> Option<&'a StartingPointRecord> {
+    let runtime = session_runtime_selector(session)?;
+    let source = session_source_selector(session);
+    select_image_backed_layer4_record(records, mode, &source, &runtime)
+}
+
+fn select_best_source_matching_image_record<'a>(
+    records: &'a [StartingPointRecord],
+    session: &Session,
+    mode: StartingPointImageSelectionMode,
+) -> Option<&'a StartingPointRecord> {
+    let source = session_source_selector(session);
+    records
+        .iter()
+        .filter(|record| record.kind == image_selection_record_kind(mode))
+        .filter(|record| image_backed_layer4_record(record))
+        .filter(|record| record_matches_source(record, &source))
+        .max_by(|left, right| {
+            record_created_sort_key(left)
+                .cmp(record_created_sort_key(right))
+                .then_with(|| left.id.cmp(&right.id))
+        })
+}
+
+async fn select_compatible_clean_ancestor_for_dirty<'a>(
+    records: &'a [StartingPointRecord],
+    session: &Session,
+    dirty_record: &StartingPointRecord,
+    source_workspace_path: PathBuf,
+) -> Result<Option<&'a StartingPointRecord>> {
+    let dirty_commit = record_source_commit(dirty_record).to_string();
+    let Some(runtime) = session_runtime_selector(session) else {
+        return Ok(None);
+    };
+
+    let candidates = records
+        .iter()
+        .filter(|record| record.kind == "clean-build")
+        .filter(|record| image_backed_layer4_record(record))
+        .filter(|record| record_matches_runtime(record, &runtime))
+        .collect::<Vec<_>>();
+
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+
+    if let Some(exact) = best_clean_candidate_for_commit(&candidates, &dirty_commit) {
+        return Ok(Some(exact));
+    }
+
+    if source_workspace_path.as_os_str().is_empty() {
+        return Ok(None);
+    }
+
+    let ancestors = source_workspace_ancestor_commits(
+        source_workspace_path,
+        dirty_commit,
+        DIRTY_SOURCE_ONLY_DELTA_ANCESTOR_SEARCH_MAX_DEPTH,
+    )
+    .await?;
+
+    for commit in ancestors {
+        if let Some(record) = best_clean_candidate_for_commit(&candidates, &commit) {
+            return Ok(Some(record));
+        }
+    }
+
+    Ok(None)
+}
+
+fn best_clean_candidate_for_commit<'a>(
+    candidates: &[&'a StartingPointRecord],
+    commit: &str,
+) -> Option<&'a StartingPointRecord> {
+    candidates
+        .iter()
+        .copied()
+        .filter(|record| record_source_commit(record) == commit)
+        .max_by(|left, right| {
+            record_created_sort_key(left)
+                .cmp(record_created_sort_key(right))
+                .then_with(|| left.id.cmp(&right.id))
+        })
+}
+
+fn record_source_commit(record: &StartingPointRecord) -> &str {
+    record.resolved_source_commit.as_deref().unwrap_or(record.base_commit.as_str())
+}
+
+async fn source_workspace_ancestor_commits(
+    source_workspace_path: PathBuf,
+    from_commit: String,
+    max_depth: usize,
+) -> Result<Vec<String>> {
+    tokio::task::spawn_blocking(move || {
+        let repo = VcsRepo::new(&source_workspace_path).with_context(|| {
+            format!(
+                "open source workspace '{}' as VCS repository for dirty starting-point ancestor search",
+                source_workspace_path.display()
+            )
+        })?;
+        repo.ancestor_commits(&from_commit, max_depth)
+            .map_err(anyhow::Error::from)
+    })
+    .await
+    .context("dirty starting-point ancestor search task panicked")?
+}
+
+fn dirty_mode_requires_source_only_delta(session: &Session) -> bool {
+    matches!(
+        launch_layer4_environment_kind(session),
+        Some((kind, _)) if kind != StartingPointExecutionEnvironmentKind::LocalHost
+    )
+}
+
+fn session_source_selector(session: &Session) -> StartingPointSourceSelector<'_> {
+    StartingPointSourceSelector::new(
+        None,
+        session.vcs.commit.as_deref(),
+        session.vcs.branch.as_deref(),
+    )
+}
+
+fn session_runtime_selector(session: &Session) -> Option<StartingPointRuntimeSelector> {
+    let (expected_environment_kind, expected_artifact_kind) =
+        launch_layer4_environment_kind(session)?;
+    Some(StartingPointRuntimeSelector::new(
+        expected_artifact_kind,
+        expected_environment_kind,
+    ))
+}
+
+fn image_selection_record_kind(mode: StartingPointImageSelectionMode) -> &'static str {
+    match mode {
+        StartingPointImageSelectionMode::Auto | StartingPointImageSelectionMode::Clean => {
+            "clean-build"
+        }
+        StartingPointImageSelectionMode::Dirty => "dirty",
+    }
+}
+
+async fn dirty_source_only_delta_launch(
+    record: &StartingPointRecord,
+    records: &[StartingPointRecord],
+    session: &Session,
+) -> Result<ResolvedStartingPointLaunch> {
+    let Some(artifact) = starting_point_record_artifact(record)? else {
+        return Ok(ResolvedStartingPointLaunch::FilesystemSnapshot {
+            selector: "dirty".to_string(),
+            selected_starting_point_id: Some(record.id.clone()),
+            selected_artifact_id: record.artifact_identity.clone(),
+            fallback_reason: Some(
+                "dirty starting point record has no artifact metadata; using filesystem snapshot selector"
+                    .to_string(),
+            ),
+        });
+    };
+
+    let dirty_commit = record_source_commit(record).to_string();
+
+    let Some(clean_record) = select_compatible_clean_ancestor_for_dirty(
+        records,
+        session,
+        record,
+        PathBuf::from(&session.workspace.mount_path),
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "find nearest compatible clean image-backed ancestor for dirty starting point '{}' \
+             at commit '{}'",
+            record.id, dirty_commit
+        )
+    })?
+    else {
+        return Ok(
+            ResolvedStartingPointLaunch::UnsupportedDirtySourceOnlyDelta {
+                selected_starting_point_id: record.id.clone(),
+                selected_artifact_id: artifact.id.as_str().to_string(),
+                artifact_kind: artifact.kind,
+                provider_ref: artifact.provider_native_artifact_ref,
+                reason: format!(
+                    "dirty image-backed starting point '{}' selected artifact '{}' for {:?} requires \
+                 source-only delta launch, but no compatible clean image-backed ancestor at \
+                 or before commit '{}' is available for the target runtime",
+                    record.id,
+                    artifact.id.as_str(),
+                    session.runtime.runtime_type,
+                    dirty_commit
+                ),
+            },
+        );
+    };
+
+    let Some(clean_artifact) = starting_point_record_artifact(clean_record)? else {
+        return Ok(
+            ResolvedStartingPointLaunch::UnsupportedDirtySourceOnlyDelta {
+                selected_starting_point_id: record.id.clone(),
+                selected_artifact_id: artifact.id.as_str().to_string(),
+                artifact_kind: artifact.kind,
+                provider_ref: artifact.provider_native_artifact_ref,
+                reason: format!(
+                    "dirty image-backed starting point '{}' selected artifact '{}' for {:?} requires \
+                 source-only delta launch, but compatible clean starting point '{}' has no \
+                 artifact metadata",
+                    record.id,
+                    artifact.id.as_str(),
+                    session.runtime.runtime_type,
+                    clean_record.id
+                ),
+            },
+        );
+    };
+
+    Ok(ResolvedStartingPointLaunch::DirtySourceOnlyDelta {
+        selected_dirty_starting_point_id: record.id.clone(),
+        selected_dirty_artifact_id: artifact.id.as_str().to_string(),
+        dirty_artifact_kind: artifact.kind,
+        dirty_provider_ref: artifact.provider_native_artifact_ref,
+        selected_clean_starting_point_id: clean_record.id.clone(),
+        selected_clean_artifact_id: clean_artifact.id.as_str().to_string(),
+        clean_artifact_kind: clean_artifact.kind,
+        clean_provider_ref: clean_artifact.provider_native_artifact_ref,
+        ancestor_commit: record_source_commit(clean_record).to_string(),
+        fallback_reason: Some(
+            "selected cross-environment dirty starting point; launching compatible clean image and applying source-only delta"
+                .to_string(),
+        ),
+    })
+}
+
+fn starting_point_record_artifact(
+    record: &StartingPointRecord,
+) -> Result<Option<StartingPointArtifact>> {
+    record
+        .artifact_json
+        .as_deref()
+        .map(|artifact_json| {
+            serde_json::from_str::<StartingPointArtifact>(artifact_json).with_context(|| {
+                format!(
+                    "starting point '{}' has invalid artifact metadata",
+                    record.id
+                )
+            })
+        })
+        .transpose()
+}
+
+fn starting_point_image_snapshot_reference(
+    selected_starting_point_id: &str,
+    selected_artifact_id: &str,
+) -> SnapshotReference {
+    SnapshotReference {
+        kind: "starting-point-image".to_string(),
+        id: selected_starting_point_id.to_string(),
+        content_id: selected_artifact_id.to_string(),
+    }
+}
+
+fn starting_point_filesystem_snapshot_reference(
+    selected_starting_point_id: &str,
+    selected_artifact_id: Option<&str>,
+) -> SnapshotReference {
+    SnapshotReference {
+        kind: "starting-point".to_string(),
+        id: selected_starting_point_id.to_string(),
+        content_id: selected_artifact_id.unwrap_or_default().to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::branch_maintenance_catalog::{DbLayer4ArtifactCatalog, layer4_summary_from_record};
+    use crate::local_vm_image_launcher::{
+        LocalVmImageLaunchRegistry, LocalVmImageLauncher, TARGET_REST_URL_METADATA_KEY,
+        TARGET_WORKSPACE_IDENTITY_METADATA_KEY,
+    };
     use crate::models::{DatabaseSessionStore, InMemorySessionStore};
     use ah_core::task_manager_ipc::connect as ipc_connect;
+    use ah_domain_types::starting_point::{
+        StartingPointArchitecture, StartingPointArtifactKind, StartingPointExecutionEnvironment,
+        StartingPointExecutionEnvironmentKind,
+    };
     use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
-    use ah_local_db::Database;
+    use ah_local_db::{Database, RecordLayer4BranchStartingPointArtifactParams};
     use ah_rest_api_contract::{
         CreateTaskRequest, LlmApiStyle, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
-        SandboxConfig, SandboxLimits,
+        SandboxConfig, SandboxLimits, StartingPointSelectionKind,
     };
+    use ah_starting_point::branch_maintenance::{
+        BranchMaintenanceError, BranchMaintenanceService, BranchRefResolver, Layer4ArtifactBuilder,
+        Layer4ArtifactCatalog, Layer4ArtifactSummary, Layer4BuildRequest,
+    };
+    use ah_vm::{VmOrchestrator, mock::MockVmOrchestrator};
+    use async_trait::async_trait;
     use clap::Parser;
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
     use tempfile;
     use tokio::io::AsyncWriteExt;
-    use tokio::sync::oneshot;
-    use tokio::time::timeout;
+    use tokio::sync::{Notify, oneshot};
+    use tokio::time::{sleep, timeout};
     use url::Url;
 
     fn test_llm_provider(model: Option<&str>) -> LlmProviderConfig {
@@ -3840,6 +6487,41 @@ mod tests {
         );
 
         assert_eq!(session_event_kind(&event), "tool_use");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn rest_session_socket_path_relocates_long_socket_dir() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let long_component = "deep-rest-socket-root-".repeat(8);
+        let socket_dir = temp.path().join(long_component).join("sockets");
+        std::fs::create_dir_all(&socket_dir).expect("create long socket dir");
+
+        let prior_socket_dir = std::env::var_os("AH_SOCKET_DIR");
+        std::env::set_var("AH_SOCKET_DIR", &socket_dir);
+        let path = rest_session_socket_path("e74e41ff-0ac6-4d70-ba30-2d446e4228ea");
+        match prior_socket_dir {
+            Some(value) => std::env::set_var("AH_SOCKET_DIR", value),
+            None => std::env::remove_var("AH_SOCKET_DIR"),
+        }
+
+        assert!(
+            !path.starts_with(&socket_dir),
+            "deep runner socket dirs must relocate before binding passthrough recorder sockets: {}",
+            path.display()
+        );
+        assert!(
+            path.as_os_str().as_bytes().len() < 100,
+            "relocated session socket path must fit portable Unix socket budget: {}",
+            path.display()
+        );
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("sess-e74e41ff-0ac6-4d70-b.sock")
+        );
     }
 
     #[test]
@@ -4016,6 +6698,72 @@ mod tests {
         let files = find_native_session_files(&sessions_root, AgentSoftware::Codex);
 
         assert_eq!(files, vec![legacy, current]);
+    }
+
+    #[test]
+    fn codex_session_watcher_tracks_multiple_rollout_files() {
+        assert!(agent_uses_multi_session_file_watcher(AgentSoftware::Codex));
+        assert!(agent_uses_multi_session_file_watcher(AgentSoftware::Claude));
+        assert!(!agent_uses_multi_session_file_watcher(AgentSoftware::Grok));
+    }
+
+    #[test]
+    fn codex_multi_rollout_watcher_deduplicates_replayed_user_messages() {
+        let mut seen = HashSet::new();
+        let first = SessionFileEvent::new(
+            "first".to_string(),
+            SessionEntryType::UserMessage {
+                content: "Create tests".to_string(),
+            },
+            0,
+            AgentType::Codex,
+        );
+        let duplicate = SessionFileEvent::new(
+            "duplicate".to_string(),
+            SessionEntryType::UserMessage {
+                content: "Create tests".to_string(),
+            },
+            0,
+            AgentType::Codex,
+        );
+        let tool = SessionFileEvent::new(
+            "tool".to_string(),
+            SessionEntryType::ToolUse {
+                tool_name: "exec_command".to_string(),
+                tool_id: Some("tool-1".to_string()),
+                args: serde_json::json!({"cmd": "cargo test"}),
+            },
+            0,
+            AgentType::Codex,
+        );
+
+        assert!(should_forward_multi_file_session_event(
+            AgentSoftware::Codex,
+            &first,
+            &mut seen
+        ));
+        assert!(!should_forward_multi_file_session_event(
+            AgentSoftware::Codex,
+            &duplicate,
+            &mut seen
+        ));
+        assert!(should_forward_multi_file_session_event(
+            AgentSoftware::Codex,
+            &tool,
+            &mut seen
+        ));
+
+        let mut claude_seen = HashSet::new();
+        assert!(should_forward_multi_file_session_event(
+            AgentSoftware::Claude,
+            &first,
+            &mut claude_seen
+        ));
+        assert!(should_forward_multi_file_session_event(
+            AgentSoftware::Claude,
+            &duplicate,
+            &mut claude_seen
+        ));
     }
 
     #[test]
@@ -4324,6 +7072,138 @@ mod tests {
         Ok(())
     }
 
+    #[derive(Default)]
+    struct RecordingCleanupImageLauncher {
+        cleanups: tokio::sync::Mutex<Vec<String>>,
+    }
+
+    impl RecordingCleanupImageLauncher {
+        fn new() -> Arc<Self> {
+            Arc::new(Self::default())
+        }
+
+        async fn cleanups(&self) -> Vec<String> {
+            self.cleanups.lock().await.clone()
+        }
+    }
+
+    #[async_trait]
+    impl ProviderNativeImageLauncher for RecordingCleanupImageLauncher {
+        async fn launch_image_starting_point(
+            &self,
+            _request: ProviderNativeImageLaunchRequest,
+        ) -> Result<ProviderNativeImageLaunchOutcome> {
+            anyhow::bail!("recording cleanup launcher should not be used for launch")
+        }
+
+        async fn cleanup_image_launch(&self, session_id: &str) -> Result<bool> {
+            self.cleanups.lock().await.push(session_id.to_string());
+            Ok(true)
+        }
+    }
+
+    #[tokio::test]
+    async fn recorder_register_runner_session_events_are_persisted() -> anyhow::Result<()> {
+        let store = Arc::new(InMemorySessionStore::new());
+        let request = CreateTaskRequest {
+            tenant_id: None,
+            project_id: None,
+            prompt: "verify runner registration".into(),
+            repo: RepoConfig {
+                mode: RepoMode::None,
+                url: None,
+                branch: None,
+                commit: None,
+            },
+            runtime: RuntimeConfig {
+                runtime_type: RuntimeType::Local,
+                devcontainer_path: None,
+                resources: None,
+            },
+            workspace: None,
+            workspace_path: None,
+            working_copy_mode: None,
+            sandbox: None,
+            secret_shielding: None,
+            sudo: None,
+            agents: vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".into(),
+                },
+                model: "sonnet".into(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            }],
+            llm_provider: None,
+            statistics: None,
+            delivery: None,
+            output: ah_rest_api_contract::OutputConfig::default(),
+            task_executor: None,
+            manager: None,
+            labels: HashMap::new(),
+            webhooks: vec![],
+            fleet: None,
+            from_snapshot: None,
+            context_files: None,
+            task_context_files: None,
+            with_desktop: None,
+            allow_desktop_sharing: false,
+            parent_session_id: None,
+        };
+        let session_id = store.create_session(&request).await?.pop().unwrap();
+
+        let recorder_senders: Arc<
+            Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>,
+        > = Arc::new(Mutex::new(HashMap::new()));
+        let hub = Arc::new(crate::task_socket::TaskSocketHub::new());
+
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let mut client = client;
+        let store_clone = Arc::clone(&store) as Arc<dyn SessionStore>;
+        let handle = tokio::spawn(handle_recorder_connection(
+            Box::new(server),
+            Arc::clone(&recorder_senders),
+            hub,
+            store_clone,
+            None,
+            None,
+        ));
+
+        TaskManagerMessage::RegisterRunner(ah_core::task_manager_wire::RegisterRunnerPayload {
+            session_id: session_id.as_bytes().to_vec(),
+            runner_protocol_version: ah_core::task_manager_wire::RUNNER_PROTOCOL_VERSION_CURRENT,
+            last_event_seq: 0,
+        })
+        .write_to(&mut client)
+        .await?;
+
+        let log = SessionEvent::log(
+            ah_rest_api_contract::SessionLogLevel::Info,
+            "runner registered".into(),
+            None,
+            chrono::Utc::now().timestamp_millis() as u64,
+        );
+        TaskManagerMessage::SessionEvent(log.clone()).write_to(&mut client).await?;
+        client.shutdown().await?;
+        drop(client);
+
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("recorder handler should exit");
+
+        let events = store.get_session_events(&session_id).await?;
+        assert!(
+            events.iter().any(
+                |e| matches!(e, SessionEvent::Log(ev) if ev.message == b"runner registered".to_vec())
+            ),
+            "log event after RegisterRunner should be stored"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn stop_task_aborts_running_handle_and_marks_session_stopped() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
@@ -4377,12 +7257,14 @@ mod tests {
             parent_session_id: None,
         };
         let session_id = store.create_session(&request).await?.pop().unwrap();
-        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+        let cleanup_launcher = RecordingCleanupImageLauncher::new();
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None)
+            .with_provider_native_image_launcher(cleanup_launcher.clone());
 
         let (started_tx, started_rx) = oneshot::channel();
         let handle = tokio::spawn(async move {
             let _ = started_tx.send(());
-            std::future::pending::<()>().await;
+            std::future::pending::<AgentProcessOutcome>().await
         });
         started_rx.await?;
         executor.running_tasks.write().await.insert(session_id.clone(), handle);
@@ -4405,6 +7287,11 @@ mod tests {
                 .any(|event| matches!(event, SessionEvent::Status(status) if status.status == SessionStatus::Stopped)),
             "stop_task should persist a terminal stopped status event: {events:?}"
         );
+        assert_eq!(
+            cleanup_launcher.cleanups().await,
+            vec![session_id.clone()],
+            "stop_task should clean up provider-native launches for the stopped session"
+        );
 
         Ok(())
     }
@@ -4413,11 +7300,13 @@ mod tests {
     async fn stop_task_aborts_lingering_handle_for_terminal_session() -> anyhow::Result<()> {
         let (executor, store, session_id) =
             create_executor_session_with_status(SessionStatus::Completed).await?;
+        let cleanup_launcher = RecordingCleanupImageLauncher::new();
+        let executor = executor.with_provider_native_image_launcher(cleanup_launcher.clone());
 
         let (started_tx, started_rx) = oneshot::channel();
         let handle = tokio::spawn(async move {
             let _ = started_tx.send(());
-            std::future::pending::<()>().await;
+            std::future::pending::<AgentProcessOutcome>().await
         });
         started_rx.await?;
         executor.running_tasks.write().await.insert(session_id.clone(), handle);
@@ -4434,6 +7323,188 @@ mod tests {
             session.session.status,
             SessionStatus::Completed,
             "cleanup of a terminal session should not rewrite its final status"
+        );
+        assert_eq!(
+            cleanup_launcher.cleanups().await,
+            vec![session_id.clone()],
+            "stop_task should clean up provider-native launches even for terminal sessions"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cleanup_completed_tasks_cleans_provider_native_launch() -> anyhow::Result<()> {
+        let (executor, store, session_id) =
+            create_executor_session_with_status(SessionStatus::Running).await?;
+        let cleanup_launcher = RecordingCleanupImageLauncher::new();
+        let executor = executor.with_provider_native_image_launcher(cleanup_launcher.clone());
+        let handle = tokio::spawn(async { AgentProcessOutcome::success(Some(0)) });
+        while !handle.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        executor.running_tasks.write().await.insert(session_id.clone(), handle);
+
+        executor.cleanup_completed_tasks().await?;
+
+        assert!(
+            !executor.running_tasks.read().await.contains_key(&session_id),
+            "completed cleanup should remove the finished task handle"
+        );
+        let session =
+            store.get_session(&session_id).await?.expect("session should remain persisted");
+        assert_eq!(session.session.status, SessionStatus::Completed);
+        assert_eq!(
+            cleanup_launcher.cleanups().await,
+            vec![session_id.clone()],
+            "completed task cleanup should release provider-native launches"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cleanup_completed_tasks_marks_nonzero_agent_outcome_failed() -> anyhow::Result<()> {
+        let (executor, store, session_id) =
+            create_executor_session_with_status(SessionStatus::Running).await?;
+        let (finished_tx, finished_rx) = oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let outcome =
+                AgentProcessOutcome::failure(Some(1), "agent process exited unsuccessfully");
+            let _ = finished_tx.send(());
+            outcome
+        });
+        executor.running_tasks.write().await.insert(session_id.clone(), handle);
+        finished_rx.await?;
+
+        executor.cleanup_completed_tasks().await?;
+
+        assert!(
+            !executor.running_tasks.read().await.contains_key(&session_id),
+            "cleanup should remove finished task handles"
+        );
+        let session =
+            store.get_session(&session_id).await?.expect("session should remain persisted");
+        assert_eq!(session.session.status, SessionStatus::Failed);
+        assert!(
+            session.session.ended_at.is_some(),
+            "failed session should have ended_at"
+        );
+        let events = store.get_session_events(&session_id).await?;
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, SessionEvent::Status(status) if status.status == SessionStatus::Failed)),
+            "cleanup should persist a failed status event: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, SessionEvent::Log(log) if log.level == SessionLogLevel::Error && String::from_utf8_lossy(&log.message).contains("agent process exited unsuccessfully"))),
+            "cleanup should persist a diagnostic log event: {events:?}"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cleanup_completed_tasks_persists_failed_agent_output_tail() -> anyhow::Result<()> {
+        let (executor, store, session_id) =
+            create_executor_session_with_status(SessionStatus::Running).await?;
+        let (finished_tx, finished_rx) = oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let outcome =
+                AgentProcessOutcome::failure(Some(1), "agent process exited unsuccessfully")
+                    .with_output_tails(
+                        Some("stdout launch diagnostic".to_string()),
+                        Some("stderr account/model diagnostic".to_string()),
+                    );
+            let _ = finished_tx.send(());
+            outcome
+        });
+        executor.running_tasks.write().await.insert(session_id.clone(), handle);
+        finished_rx.await?;
+
+        executor.cleanup_completed_tasks().await?;
+
+        let events = store.get_session_events(&session_id).await?;
+        assert!(
+            events.iter().any(|event| {
+                matches!(
+                    event,
+                    SessionEvent::Log(log)
+                        if log.level == SessionLogLevel::Error
+                            && String::from_utf8_lossy(&log.message)
+                                .contains("stderr account/model diagnostic")
+                            && String::from_utf8_lossy(&log.message)
+                                .contains("stdout launch diagnostic")
+                )
+            }),
+            "cleanup should persist the agent process output tails: {events:?}"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cleanup_completed_tasks_marks_parent_task_failed_after_last_session_fails()
+    -> anyhow::Result<()> {
+        let (executor, _store, session_id, task_id) =
+            create_executor_session_linked_to_task("running", SessionStatus::Running).await?;
+        let (finished_tx, finished_rx) = oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let outcome =
+                AgentProcessOutcome::failure(Some(1), "agent process exited unsuccessfully");
+            let _ = finished_tx.send(());
+            outcome
+        });
+        executor.running_tasks.write().await.insert(session_id, handle);
+        finished_rx.await?;
+
+        executor.cleanup_completed_tasks().await?;
+
+        let tenant = TenantContext::default();
+        let task_store = TaskStore::new(executor.db.pool(), &tenant);
+        let task = task_store
+            .get(&TaskId(task_id.clone()))
+            .await?
+            .expect("task should remain persisted");
+        assert_eq!(
+            task.status, "failed",
+            "native task rows must follow the terminal status of their last linked session"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cleanup_completed_tasks_preserves_existing_terminal_status() -> anyhow::Result<()> {
+        let (executor, store, session_id) =
+            create_executor_session_with_status(SessionStatus::Failed).await?;
+        let (finished_tx, finished_rx) = oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let outcome = AgentProcessOutcome::success(Some(0));
+            let _ = finished_tx.send(());
+            outcome
+        });
+        executor.running_tasks.write().await.insert(session_id.clone(), handle);
+        finished_rx.await?;
+
+        executor.cleanup_completed_tasks().await?;
+
+        let session =
+            store.get_session(&session_id).await?.expect("session should remain persisted");
+        assert_eq!(
+            session.session.status,
+            SessionStatus::Failed,
+            "cleanup must not rewrite a terminal status already set by the agent path"
+        );
+        let events = store.get_session_events(&session_id).await?;
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, SessionEvent::Status(status) if status.status == SessionStatus::Completed)),
+            "cleanup must not append a synthetic completed event after failure: {events:?}"
         );
 
         Ok(())
@@ -4452,6 +7523,43 @@ mod tests {
         store.update_session(&session_id, &session).await?;
 
         Ok((executor, store, session_id))
+    }
+
+    async fn create_executor_session_linked_to_task(
+        task_status: &str,
+        session_status: SessionStatus,
+    ) -> anyhow::Result<(TaskExecutor, Arc<DatabaseSessionStore>, String, String)> {
+        let (executor, store, session_id) =
+            create_executor_session_with_status(session_status).await?;
+        let task_id = uuid::Uuid::new_v4().to_string();
+        let tenant = TenantContext::default();
+        let task_store = TaskStore::new(executor.db.pool(), &tenant);
+        task_store
+            .create(&ah_local_db::CreateTaskParams {
+                id: Some(TaskId(task_id.clone())),
+                prompt: "linked cleanup task".to_string(),
+                workspace_path: None,
+                created_by_user_id: None,
+            })
+            .await?;
+        if task_status != "pending" {
+            task_store
+                .update(
+                    &TaskId(task_id.clone()),
+                    &UpdateTaskParams {
+                        status: Some(task_status.to_string()),
+                        workspace_path: None,
+                    },
+                )
+                .await?;
+        }
+        sqlx::query("UPDATE sessions SET task_id = ? WHERE id = ?")
+            .bind(&task_id)
+            .bind(&session_id)
+            .execute(executor.db.pool())
+            .await?;
+
+        Ok((executor, store, session_id, task_id))
     }
 
     #[cfg(unix)]
@@ -4536,12 +7644,14 @@ mod tests {
     -> anyhow::Result<()> {
         let (executor, store, session_id) =
             create_executor_session_with_status(SessionStatus::Running).await?;
+        let cleanup_launcher = RecordingCleanupImageLauncher::new();
+        let executor = executor.with_provider_native_image_launcher(cleanup_launcher.clone());
         let mut recorder = connect_runtime_recorder(&executor, &session_id).await?;
 
         let (started_tx, started_rx) = oneshot::channel();
         let handle = tokio::spawn(async move {
             let _ = started_tx.send(());
-            std::future::pending::<()>().await;
+            std::future::pending::<AgentProcessOutcome>().await
         });
         started_rx.await?;
         executor.running_tasks.write().await.insert(session_id.clone(), handle);
@@ -4568,6 +7678,11 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, SessionEvent::Status(status) if status.status == SessionStatus::Cancelled)),
             "cancel should persist a cancelled status event: {events:?}"
+        );
+        assert_eq!(
+            cleanup_launcher.cleanups().await,
+            vec![session_id.clone()],
+            "cancel_task should clean up provider-native launches for the cancelled session"
         );
 
         Ok(())
@@ -4759,6 +7874,7 @@ mod tests {
             "client".to_string(),
             "--working-copy".to_string(),
             "isolated".to_string(),
+            "--prompt".to_string(),
             "verify launch parser boundary".to_string(),
             "--model".to_string(),
             "sonnet".to_string(),
@@ -6423,5 +9539,4628 @@ mod tests {
             found.is_none(),
             "stub provider should return None for any find query"
         );
+    }
+
+    fn layer4_params(
+        repo_url: &str,
+        commit: &str,
+        source_ref: Option<&str>,
+        mode: &str,
+        provider_reference: &str,
+    ) -> RecordLayer4BranchStartingPointArtifactParams {
+        layer4_params_created_at(
+            repo_url,
+            commit,
+            source_ref,
+            mode,
+            provider_reference,
+            chrono::Utc::now(),
+        )
+    }
+
+    fn layer4_params_created_at(
+        repo_url: &str,
+        commit: &str,
+        source_ref: Option<&str>,
+        mode: &str,
+        provider_reference: &str,
+        created_at: chrono::DateTime<chrono::Utc>,
+    ) -> RecordLayer4BranchStartingPointArtifactParams {
+        layer4_params_created_at_for_environment(
+            repo_url,
+            commit,
+            source_ref,
+            mode,
+            provider_reference,
+            StartingPointExecutionEnvironment {
+                kind: StartingPointExecutionEnvironmentKind::LocalHost,
+                name: "host".to_string(),
+            },
+            created_at,
+        )
+    }
+
+    fn layer4_params_created_at_for_environment(
+        repo_url: &str,
+        commit: &str,
+        source_ref: Option<&str>,
+        mode: &str,
+        provider_reference: &str,
+        execution_environment: StartingPointExecutionEnvironment,
+        created_at: chrono::DateTime<chrono::Utc>,
+    ) -> RecordLayer4BranchStartingPointArtifactParams {
+        RecordLayer4BranchStartingPointArtifactParams {
+            repo_url: repo_url.to_string(),
+            resolved_source_commit: commit.to_string(),
+            source_ref: source_ref.map(str::to_string),
+            recipe_cache_key: format!("recipe-{mode}-{provider_reference}"),
+            recipe_name: "m64-test-recipe".to_string(),
+            mode: mode.to_string(),
+            parent_artifact_identity: format!("sp-artifact-parent-{mode}"),
+            artifact_kind: StartingPointArtifactKind::OciImage,
+            provider: "mock-image".to_string(),
+            provider_reference: provider_reference.to_string(),
+            provider_metadata: BTreeMap::new(),
+            execution_environment,
+            architecture: StartingPointArchitecture::current(),
+            size_bytes: 4096,
+            actual_size_bytes: Some(2048),
+            logical_size_bytes: Some(4096),
+            build_duration: Duration::from_millis(250),
+            created_at,
+        }
+    }
+
+    fn m64_request(
+        repo_url: &str,
+        branch: &str,
+        commit: &str,
+        from_snapshot: Option<String>,
+    ) -> CreateTaskRequest {
+        m64_request_with_runtime(repo_url, branch, commit, from_snapshot, RuntimeType::Local)
+    }
+
+    fn m64_request_with_runtime(
+        repo_url: &str,
+        branch: &str,
+        commit: &str,
+        from_snapshot: Option<String>,
+        runtime_type: RuntimeType,
+    ) -> CreateTaskRequest {
+        CreateTaskRequest {
+            tenant_id: None,
+            project_id: None,
+            prompt: "m64 image-backed starting point launch".into(),
+            repo: RepoConfig {
+                mode: RepoMode::Git,
+                url: Some(url::Url::parse(repo_url).expect("valid repo url")),
+                branch: Some(branch.to_string()),
+                commit: Some(commit.to_string()),
+            },
+            runtime: RuntimeConfig {
+                runtime_type,
+                devcontainer_path: None,
+                resources: None,
+            },
+            workspace: None,
+            workspace_path: Some("/tmp/workspace".to_string()),
+            working_copy_mode: Some("in_place".to_string()),
+            sandbox: None,
+            secret_shielding: None,
+            sudo: None,
+            agents: vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".into(),
+                },
+                model: "sonnet".into(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            }],
+            llm_provider: None,
+            statistics: None,
+            delivery: None,
+            output: ah_rest_api_contract::OutputConfig::default(),
+            task_executor: None,
+            manager: None,
+            labels: HashMap::new(),
+            webhooks: vec![],
+            from_snapshot,
+            context_files: None,
+            task_context_files: None,
+            fleet: None,
+            with_desktop: None,
+            allow_desktop_sharing: false,
+            parent_session_id: None,
+        }
+    }
+
+    fn m64_log_path(test_name: &str) -> anyhow::Result<PathBuf> {
+        let log_dir = PathBuf::from("target")
+            .join("test-logs")
+            .join("ah-rest-server")
+            .join("executor");
+        std::fs::create_dir_all(&log_dir)?;
+        Ok(log_dir.join(format!("{}-{}.log", test_name, uuid::Uuid::new_v4())))
+    }
+
+    #[derive(Clone)]
+    struct M64CapturedRemoteRestTaskDispatch {
+        target_rest_url: String,
+        request: CreateTaskRequest,
+    }
+
+    struct M64FakeRemoteRestTaskDispatcher {
+        result: Result<CreateTaskResponse, String>,
+        requests: tokio::sync::Mutex<Vec<M64CapturedRemoteRestTaskDispatch>>,
+        status_defaults: tokio::sync::Mutex<HashMap<String, Result<SessionStatus, String>>>,
+        status_sequences:
+            tokio::sync::Mutex<HashMap<String, VecDeque<Result<SessionStatus, String>>>>,
+        status_read_counts: tokio::sync::Mutex<HashMap<String, usize>>,
+        status_read_notify: Notify,
+    }
+
+    impl M64FakeRemoteRestTaskDispatcher {
+        fn success(remote_task_id: &str, remote_session_ids: Vec<&str>) -> Arc<Self> {
+            Arc::new(Self {
+                result: Ok(CreateTaskResponse {
+                    task_id: remote_task_id.to_string(),
+                    session_ids: remote_session_ids.into_iter().map(str::to_string).collect(),
+                    status: SessionStatus::Queued,
+                    links: ah_rest_api_contract::TaskLinks {
+                        self_link: format!("/api/v1/tasks/{remote_task_id}"),
+                        events: format!("/api/v1/tasks/{remote_task_id}/events"),
+                        logs: format!("/api/v1/tasks/{remote_task_id}/logs"),
+                    },
+                    fleet: None,
+                    phase: None,
+                    executive_summary: None,
+                    elapsed_ms: None,
+                }),
+                requests: tokio::sync::Mutex::new(Vec::new()),
+                status_defaults: tokio::sync::Mutex::new(HashMap::new()),
+                status_sequences: tokio::sync::Mutex::new(HashMap::new()),
+                status_read_counts: tokio::sync::Mutex::new(HashMap::new()),
+                status_read_notify: Notify::new(),
+            })
+        }
+
+        fn failure(message: &str) -> Arc<Self> {
+            Arc::new(Self {
+                result: Err(message.to_string()),
+                requests: tokio::sync::Mutex::new(Vec::new()),
+                status_defaults: tokio::sync::Mutex::new(HashMap::new()),
+                status_sequences: tokio::sync::Mutex::new(HashMap::new()),
+                status_read_counts: tokio::sync::Mutex::new(HashMap::new()),
+                status_read_notify: Notify::new(),
+            })
+        }
+
+        async fn requests(&self) -> Vec<M64CapturedRemoteRestTaskDispatch> {
+            self.requests.lock().await.clone()
+        }
+
+        async fn set_session_status(&self, session_id: &str, status: SessionStatus) {
+            self.status_defaults.lock().await.insert(session_id.to_string(), Ok(status));
+        }
+
+        async fn push_session_status_error(&self, session_id: &str, message: &str) {
+            self.status_sequences
+                .lock()
+                .await
+                .entry(session_id.to_string())
+                .or_default()
+                .push_back(Err(message.to_string()));
+        }
+
+        async fn status_read_count(&self, session_id: &str) -> usize {
+            self.status_read_counts
+                .lock()
+                .await
+                .get(session_id)
+                .copied()
+                .unwrap_or_default()
+        }
+
+        async fn wait_for_status_reads(
+            &self,
+            session_id: &str,
+            expected_reads: usize,
+        ) -> anyhow::Result<()> {
+            timeout(Duration::from_secs(2), async {
+                loop {
+                    if self.status_read_count(session_id).await >= expected_reads {
+                        return;
+                    }
+                    self.status_read_notify.notified().await;
+                }
+            })
+            .await
+            .with_context(|| {
+                format!(
+                    "remote session '{session_id}' status was not read {expected_reads} time(s)"
+                )
+            })
+        }
+    }
+
+    #[async_trait]
+    impl RemoteRestTaskDispatcher for M64FakeRemoteRestTaskDispatcher {
+        async fn dispatch_create_task(
+            &self,
+            target_rest_url: &str,
+            request: CreateTaskRequest,
+        ) -> Result<CreateTaskResponse> {
+            self.requests.lock().await.push(M64CapturedRemoteRestTaskDispatch {
+                target_rest_url: target_rest_url.to_string(),
+                request,
+            });
+            self.result.clone().map_err(anyhow::Error::msg)
+        }
+
+        async fn get_session_status(
+            &self,
+            _target_rest_url: &str,
+            session_id: &str,
+        ) -> Result<SessionStatus> {
+            {
+                let mut counts = self.status_read_counts.lock().await;
+                *counts.entry(session_id.to_string()).or_default() += 1;
+            }
+            self.status_read_notify.notify_waiters();
+
+            if let Some(result) = {
+                let mut sequences = self.status_sequences.lock().await;
+                sequences.get_mut(session_id).and_then(|sequence| sequence.pop_front())
+            } {
+                return result.map_err(anyhow::Error::msg);
+            }
+
+            self.status_defaults
+                .lock()
+                .await
+                .get(session_id)
+                .cloned()
+                .unwrap_or_else(|| {
+                    Err(format!(
+                        "synthetic status for remote session '{session_id}' is not configured"
+                    ))
+                })
+                .map_err(anyhow::Error::msg)
+        }
+    }
+
+    enum M64FakeImageLauncherWorkspace {
+        Fixed(PathBuf),
+        IsolatedRoot(PathBuf),
+        RemoteRestAccessPoint {
+            target_rest_url: String,
+            target_workspace_identity: String,
+        },
+    }
+
+    struct M64FakeImageLauncher {
+        workspace: M64FakeImageLauncherWorkspace,
+        delta_apply_rest_url: Option<String>,
+        launches: AtomicUsize,
+        cleanup_removed: AtomicBool,
+        requests: tokio::sync::Mutex<Vec<ProviderNativeImageLaunchRequest>>,
+        cleanups: tokio::sync::Mutex<Vec<String>>,
+    }
+
+    impl M64FakeImageLauncher {
+        fn new(workspace_path: PathBuf) -> Arc<Self> {
+            Arc::new(Self {
+                workspace: M64FakeImageLauncherWorkspace::Fixed(workspace_path),
+                delta_apply_rest_url: None,
+                launches: AtomicUsize::new(0),
+                cleanup_removed: AtomicBool::new(true),
+                requests: tokio::sync::Mutex::new(Vec::new()),
+                cleanups: tokio::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn isolated_under(workspace_root: PathBuf) -> Arc<Self> {
+            Arc::new(Self {
+                workspace: M64FakeImageLauncherWorkspace::IsolatedRoot(workspace_root),
+                delta_apply_rest_url: None,
+                launches: AtomicUsize::new(0),
+                cleanup_removed: AtomicBool::new(true),
+                requests: tokio::sync::Mutex::new(Vec::new()),
+                cleanups: tokio::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn remote_rest_access_point(
+            target_rest_url: impl Into<String>,
+            target_workspace_identity: impl Into<String>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                workspace: M64FakeImageLauncherWorkspace::RemoteRestAccessPoint {
+                    target_rest_url: target_rest_url.into(),
+                    target_workspace_identity: target_workspace_identity.into(),
+                },
+                delta_apply_rest_url: None,
+                launches: AtomicUsize::new(0),
+                cleanup_removed: AtomicBool::new(true),
+                requests: tokio::sync::Mutex::new(Vec::new()),
+                cleanups: tokio::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn set_cleanup_removed(&self, removed: bool) {
+            self.cleanup_removed.store(removed, Ordering::SeqCst);
+        }
+
+        async fn requests(&self) -> Vec<ProviderNativeImageLaunchRequest> {
+            self.requests.lock().await.clone()
+        }
+
+        async fn cleanups(&self) -> Vec<String> {
+            self.cleanups.lock().await.clone()
+        }
+
+        async fn wait_for_cleanup(&self, session_id: &str) -> anyhow::Result<()> {
+            timeout(Duration::from_secs(2), async {
+                loop {
+                    if self
+                        .cleanups()
+                        .await
+                        .iter()
+                        .any(|cleanup_session_id| cleanup_session_id == session_id)
+                    {
+                        return;
+                    }
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .with_context(|| {
+                format!("provider-native launch cleanup was not called for '{session_id}'")
+            })
+        }
+
+        async fn wait_for_cleanup_count(
+            &self,
+            session_id: &str,
+            expected_count: usize,
+        ) -> anyhow::Result<()> {
+            timeout(Duration::from_secs(2), async {
+                loop {
+                    let count = self
+                        .cleanups()
+                        .await
+                        .iter()
+                        .filter(|cleanup_session_id| cleanup_session_id.as_str() == session_id)
+                        .count();
+                    if count >= expected_count {
+                        return;
+                    }
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .with_context(|| {
+                format!(
+                    "provider-native launch cleanup was not called {expected_count} time(s) for '{session_id}'"
+                )
+            })
+        }
+
+        fn launch_outcome_for(
+            &self,
+            request: &ProviderNativeImageLaunchRequest,
+        ) -> Result<ProviderNativeImageLaunchOutcome> {
+            match &self.workspace {
+                M64FakeImageLauncherWorkspace::Fixed(path) => {
+                    std::fs::create_dir_all(path).with_context(|| {
+                        format!("create fake provider-native workspace {}", path.display())
+                    })?;
+                    Ok(ProviderNativeImageLaunchOutcome::local_workspace(
+                        path.clone(),
+                    ))
+                }
+                M64FakeImageLauncherWorkspace::IsolatedRoot(root) => {
+                    let launch_index = self.launches.fetch_add(1, Ordering::SeqCst);
+                    let session_segment = request
+                        .session_id
+                        .as_deref()
+                        .map(sanitize_m64_workspace_segment)
+                        .filter(|segment| !segment.is_empty())
+                        .unwrap_or_else(|| format!("launch-{launch_index}"));
+                    let workspace_path = root.join(session_segment);
+                    std::fs::create_dir_all(&workspace_path).with_context(|| {
+                        format!(
+                            "create fake provider-native workspace {}",
+                            workspace_path.display()
+                        )
+                    })?;
+                    Ok(ProviderNativeImageLaunchOutcome::local_workspace(
+                        workspace_path,
+                    ))
+                }
+                M64FakeImageLauncherWorkspace::RemoteRestAccessPoint {
+                    target_rest_url,
+                    target_workspace_identity,
+                } => Ok(ProviderNativeImageLaunchOutcome::remote_rest_access_point(
+                    target_rest_url.clone(),
+                    target_workspace_identity.clone(),
+                )),
+            }
+        }
+    }
+
+    fn sanitize_m64_workspace_segment(value: &str) -> String {
+        value
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    }
+
+    #[async_trait]
+    impl ProviderNativeImageLauncher for M64FakeImageLauncher {
+        async fn launch_image_starting_point(
+            &self,
+            request: ProviderNativeImageLaunchRequest,
+        ) -> Result<ProviderNativeImageLaunchOutcome> {
+            let outcome = self.launch_outcome_for(&request)?;
+            self.requests.lock().await.push(request);
+            Ok(match self.delta_apply_rest_url.as_deref() {
+                Some(delta_apply_rest_url) => {
+                    outcome.with_delta_apply_rest_url(delta_apply_rest_url.to_string())
+                }
+                None => outcome,
+            })
+        }
+
+        async fn cleanup_image_launch(&self, session_id: &str) -> Result<bool> {
+            self.cleanups.lock().await.push(session_id.to_string());
+            Ok(self.cleanup_removed.load(Ordering::SeqCst))
+        }
+    }
+
+    async fn start_m64_remote_rest_handoff_for_cleanup_monitor(
+        test_name: &str,
+        dispatcher: Arc<M64FakeRemoteRestTaskDispatcher>,
+    ) -> anyhow::Result<(TaskExecutor, Arc<M64FakeImageLauncher>, String, String)> {
+        let repo_url = format!("https://example.test/{test_name}.git");
+        let commit = format!("abc123{}", test_name.replace('_', ""));
+        let tenant = TenantContext::default();
+        let source_dir = tempfile::tempdir()?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        store
+            .record_layer4_branch_starting_point_artifact(
+                &layer4_params_created_at_for_environment(
+                    &repo_url,
+                    &commit,
+                    Some("refs/heads/main"),
+                    "clean",
+                    &format!("mock/layer4:{test_name}"),
+                    StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                        name: "devcontainer".to_string(),
+                    },
+                    chrono::Utc::now(),
+                ),
+            )
+            .await?;
+
+        let target_rest_url = format!("http://127.0.0.1:65533/{test_name}");
+        let target_workspace_identity = format!("remote-workspace://{test_name}");
+        let launcher = M64FakeImageLauncher::remote_rest_access_point(
+            target_rest_url.clone(),
+            target_workspace_identity,
+        );
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher.clone())
+            .with_remote_rest_task_dispatcher(dispatcher)
+            .with_remote_rest_handoff_cleanup_poll_interval(Duration::from_millis(25));
+        let mut request = m64_request_with_runtime(
+            &repo_url,
+            "main",
+            &commit,
+            Some("clean".to_string()),
+            RuntimeType::Devcontainer,
+        );
+        request.workspace_path = Some(source_dir.path().to_string_lossy().to_string());
+        let session_ids = session_store.create_session(&request).await?;
+        let session_id = session_ids[0].clone();
+
+        executor.start_task(&session_id).await?;
+
+        Ok((executor, launcher, session_id, target_rest_url))
+    }
+
+    async fn create_m64_completed_remote_rest_delegation_session(
+        payload: Option<String>,
+    ) -> anyhow::Result<(Arc<Database>, Arc<DatabaseSessionStore>, String)> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let session_id =
+            add_m64_completed_remote_rest_delegation_session(&session_store, payload).await?;
+        Ok((db, session_store, session_id))
+    }
+
+    async fn add_m64_completed_remote_rest_delegation_session(
+        session_store: &Arc<DatabaseSessionStore>,
+        payload: Option<String>,
+    ) -> anyhow::Result<String> {
+        let session_id = session_store.create_session(&make_request()).await?.pop().unwrap();
+        let mut session =
+            session_store.get_session(&session_id).await?.expect("session should exist");
+        session.session.status = SessionStatus::Completed;
+        session.session.ended_at = Some(chrono::Utc::now());
+        session_store.update_session(&session_id, &session).await?;
+        let timestamp = chrono::Utc::now().timestamp_millis() as u64;
+        session_store
+            .add_session_event(
+                &session_id,
+                SessionEvent::status(SessionStatus::Completed, timestamp),
+            )
+            .await?;
+        session_store
+            .add_session_event(
+                &session_id,
+                SessionEvent::delegation(
+                    "completed".to_string(),
+                    Some("Delegated task execution to remote REST executor".to_string()),
+                    0,
+                    1,
+                    payload,
+                    timestamp + 1,
+                ),
+            )
+            .await?;
+        Ok(session_id)
+    }
+
+    fn m64_remote_rest_delegation_payload(
+        target_rest_url: &str,
+        remote_task_id: &str,
+        remote_session_ids: &[&str],
+        remote_status: SessionStatus,
+    ) -> String {
+        serde_json::json!({
+            "targetRestUrl": target_rest_url,
+            "targetWorkspaceIdentity": "remote-workspace://reconciled",
+            "remoteTaskId": remote_task_id,
+            "remoteSessionIds": remote_session_ids,
+            "remoteStatus": remote_status,
+        })
+        .to_string()
+    }
+
+    async fn wait_for_m64_remote_rest_handoff_cleanup_completed(
+        executor: &TaskExecutor,
+        session_store: &Arc<DatabaseSessionStore>,
+        session_id: &str,
+    ) -> anyhow::Result<()> {
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let events = session_store.get_session_events(session_id).await?;
+                if remote_rest_handoff_cleanup_completed(&events)
+                    && !executor.has_remote_rest_handoff_cleanup_pending(session_id).await
+                {
+                    return anyhow::Ok(());
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "remote REST handoff cleanup completion marker was not recorded for '{session_id}'"
+            )
+        })??;
+        Ok(())
+    }
+
+    struct M64CloningImageLauncher {
+        workspace_path: PathBuf,
+        checkout_commit: String,
+        delta_apply_rest_url: Option<String>,
+        requests: tokio::sync::Mutex<Vec<ProviderNativeImageLaunchRequest>>,
+    }
+
+    impl M64CloningImageLauncher {
+        fn new(workspace_path: PathBuf, checkout_commit: String) -> Arc<Self> {
+            Arc::new(Self {
+                workspace_path,
+                checkout_commit,
+                delta_apply_rest_url: None,
+                requests: tokio::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn with_delta_apply_rest_url(mut self: Arc<Self>, rest_url: String) -> Arc<Self> {
+            Arc::get_mut(&mut self)
+                .expect("fake cloning launcher must not be shared before configuration")
+                .delta_apply_rest_url = Some(rest_url);
+            self
+        }
+
+        async fn requests(&self) -> Vec<ProviderNativeImageLaunchRequest> {
+            self.requests.lock().await.clone()
+        }
+    }
+
+    #[async_trait]
+    impl ProviderNativeImageLauncher for M64CloningImageLauncher {
+        async fn launch_image_starting_point(
+            &self,
+            request: ProviderNativeImageLaunchRequest,
+        ) -> Result<ProviderNativeImageLaunchOutcome> {
+            let source = request.source_workspace_path.to_string_lossy().to_string();
+            let target = self.workspace_path.to_string_lossy().to_string();
+            m64_git_command(
+                None,
+                &["clone", "--quiet", source.as_str(), target.as_str()],
+            )?;
+            m64_git_command(
+                Some(&self.workspace_path),
+                &["checkout", "--quiet", self.checkout_commit.as_str()],
+            )?;
+            self.requests.lock().await.push(request);
+            let outcome =
+                ProviderNativeImageLaunchOutcome::local_workspace(self.workspace_path.clone());
+            Ok(match self.delta_apply_rest_url.as_deref() {
+                Some(delta_apply_rest_url) => {
+                    outcome.with_delta_apply_rest_url(delta_apply_rest_url.to_string())
+                }
+                None => outcome,
+            })
+        }
+    }
+
+    struct M64FakeSourceOnlyDeltaApplier {
+        requests: tokio::sync::Mutex<Vec<SourceOnlyDeltaApplyRequest>>,
+    }
+
+    impl M64FakeSourceOnlyDeltaApplier {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                requests: tokio::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        async fn requests(&self) -> Vec<SourceOnlyDeltaApplyRequest> {
+            self.requests.lock().await.clone()
+        }
+    }
+
+    #[async_trait]
+    impl SourceOnlyDeltaApplier for M64FakeSourceOnlyDeltaApplier {
+        async fn apply_source_only_delta(
+            &self,
+            request: SourceOnlyDeltaApplyRequest,
+        ) -> Result<SourceOnlyDeltaApplyOutcome> {
+            let repo = VcsRepo::new(&request.target_workspace_path).with_context(|| {
+                format!(
+                    "open fake target workspace {}",
+                    request.target_workspace_path.display()
+                )
+            })?;
+            let result = ah_workspace_delta::apply_delta(&repo, &request.delta)?;
+            let outcome = SourceOnlyDeltaApplyOutcome {
+                layers_applied: result.layers.len(),
+                untracked_files_written: result.untracked_files_written,
+                binary_files_written: result.binary_files_written,
+            };
+            self.requests.lock().await.push(request);
+            Ok(outcome)
+        }
+    }
+
+    #[derive(Debug, Clone, serde::Serialize)]
+    struct M64RemoteDeltaApplyResponse {
+        success: bool,
+        layers_applied: usize,
+        untracked_files_written: usize,
+        binary_files_written: usize,
+        error: Option<String>,
+        conflict_layer: Option<String>,
+    }
+
+    #[derive(Clone)]
+    struct M64RemoteDeltaServerState {
+        received: Arc<tokio::sync::Mutex<Vec<crate::handlers::delta::ApplyDeltaRequest>>>,
+        response: M64RemoteDeltaApplyResponse,
+    }
+
+    async fn m64_remote_delta_apply_handler(
+        axum::extract::State(state): axum::extract::State<M64RemoteDeltaServerState>,
+        axum::Json(request): axum::Json<crate::handlers::delta::ApplyDeltaRequest>,
+    ) -> axum::Json<M64RemoteDeltaApplyResponse> {
+        state.received.lock().await.push(request);
+        axum::Json(state.response.clone())
+    }
+
+    async fn start_m64_remote_delta_server(
+        response: M64RemoteDeltaApplyResponse,
+    ) -> anyhow::Result<(
+        String,
+        M64RemoteDeltaServerState,
+        tokio::task::JoinHandle<std::io::Result<()>>,
+    )> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base_url = format!("http://{}", listener.local_addr()?);
+        let state = M64RemoteDeltaServerState {
+            received: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            response,
+        };
+        let router = axum::Router::new()
+            .route(
+                "/api/v1/delta/apply",
+                axum::routing::post(m64_remote_delta_apply_handler),
+            )
+            .with_state(state.clone());
+        let handle = tokio::spawn(async move { axum::serve(listener, router).await });
+        Ok((base_url, state, handle))
+    }
+
+    fn m64_empty_workspace_delta() -> WorkspaceDelta {
+        WorkspaceDelta {
+            ancestor_commit: "ancestor".to_string(),
+            head_commit: "head".to_string(),
+            committed_patch: None,
+            staged_patch: None,
+            unstaged_patch: None,
+            untracked_files: Vec::new(),
+            binary_files: Vec::new(),
+        }
+    }
+
+    fn m64_git_command(cwd: Option<&std::path::Path>, args: &[&str]) -> anyhow::Result<String> {
+        let mut command = Command::new("git");
+        command
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "echo")
+            .env("SSH_ASKPASS", "echo");
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
+        let output = command.output().with_context(|| {
+            format!(
+                "run git {}{}",
+                args.join(" "),
+                cwd.map(|cwd| format!(" in {}", cwd.display())).unwrap_or_default()
+            )
+        })?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "git {} failed with status {:?}: {}",
+                args.join(" "),
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Ok(String::from_utf8(output.stdout)?.trim().to_string())
+    }
+
+    fn m64_git(cwd: &std::path::Path, args: &[&str]) -> anyhow::Result<String> {
+        m64_git_command(Some(cwd), args)
+    }
+
+    struct M64LaunchResolver {
+        commit: String,
+    }
+
+    #[async_trait]
+    impl BranchRefResolver for M64LaunchResolver {
+        async fn fetch_and_resolve(
+            &self,
+            _repo_url: &str,
+            _ref_name: &str,
+        ) -> Result<String, BranchMaintenanceError> {
+            Ok(self.commit.clone())
+        }
+    }
+
+    struct M64BuildGate {
+        started: Notify,
+        release: Notify,
+    }
+
+    impl M64BuildGate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                started: Notify::new(),
+                release: Notify::new(),
+            })
+        }
+
+        async fn wait_started(&self) {
+            self.started.notified().await;
+        }
+
+        fn release(&self) {
+            self.release.notify_one();
+        }
+    }
+
+    struct M64LaunchLayer4Builder {
+        db: Arc<Database>,
+        tenant: TenantContext,
+        calls: AtomicUsize,
+        fail_message: tokio::sync::Mutex<Option<String>>,
+        gate: Option<Arc<M64BuildGate>>,
+    }
+
+    impl M64LaunchLayer4Builder {
+        fn new(db: Arc<Database>) -> Arc<Self> {
+            Self::with_options(db, None, None)
+        }
+
+        fn failing(db: Arc<Database>, message: impl Into<String>) -> Arc<Self> {
+            Self::with_options(db, Some(message.into()), None)
+        }
+
+        fn gated(db: Arc<Database>, gate: Arc<M64BuildGate>) -> Arc<Self> {
+            Self::with_options(db, None, Some(gate))
+        }
+
+        fn with_options(
+            db: Arc<Database>,
+            fail_message: Option<String>,
+            gate: Option<Arc<M64BuildGate>>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                db,
+                tenant: TenantContext::default(),
+                calls: AtomicUsize::new(0),
+                fail_message: tokio::sync::Mutex::new(fail_message),
+                gate,
+            })
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl Layer4ArtifactBuilder for M64LaunchLayer4Builder {
+        async fn build_layer4_artifact(
+            &self,
+            request: Layer4BuildRequest,
+        ) -> Result<Layer4ArtifactSummary, BranchMaintenanceError> {
+            let call_index = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some(gate) = self.gate.as_ref().filter(|_| call_index == 1) {
+                gate.started.notify_one();
+                gate.release.notified().await;
+            }
+            if let Some(message) = self.fail_message.lock().await.clone() {
+                return Err(BranchMaintenanceError::Build {
+                    repo_url: request.key.repo_url,
+                    ref_name: request.key.ref_name,
+                    commit: request.resolved_source_commit,
+                    message,
+                });
+            }
+
+            let params = RecordLayer4BranchStartingPointArtifactParams {
+                repo_url: request.key.repo_url.clone(),
+                resolved_source_commit: request.resolved_source_commit.clone(),
+                source_ref: Some(request.key.ref_name.clone()),
+                recipe_cache_key: format!(
+                    "recipe-launch-build-on-miss-{}",
+                    request.resolved_source_commit
+                ),
+                recipe_name: "m64-launch-build-on-miss-test".to_string(),
+                mode: "clean".to_string(),
+                parent_artifact_identity: "sp-artifact-parent-launch-build-on-miss".to_string(),
+                artifact_kind: request.key.artifact_kind,
+                provider: "mock-image".to_string(),
+                provider_reference: format!(
+                    "mock/layer4:{}-call-{call_index}",
+                    request.resolved_source_commit
+                ),
+                provider_metadata: BTreeMap::new(),
+                execution_environment: request.key.environment.clone(),
+                architecture: request.key.architecture.clone(),
+                size_bytes: 8192,
+                actual_size_bytes: Some(4096),
+                logical_size_bytes: Some(8192),
+                build_duration: Duration::from_millis(300),
+                created_at: chrono::Utc::now(),
+            };
+            let store = StartingPointStore::new(self.db.pool(), &self.tenant);
+            let record = store
+                .record_layer4_branch_starting_point_artifact(&params)
+                .await
+                .map_err(|error| BranchMaintenanceError::Build {
+                    repo_url: request.key.repo_url,
+                    ref_name: request.key.ref_name,
+                    commit: request.resolved_source_commit,
+                    message: error.to_string(),
+                })?;
+
+            layer4_summary_from_record(&record).ok_or_else(|| BranchMaintenanceError::Build {
+                repo_url: record.repo_url,
+                ref_name: record.source_ref.unwrap_or_default(),
+                commit: record.base_commit,
+                message: "recorded Layer-4 artifact row did not contain artifact metadata"
+                    .to_string(),
+            })
+        }
+    }
+
+    fn m64_launch_build_service(
+        db: Arc<Database>,
+        commit: &str,
+        builder: Arc<M64LaunchLayer4Builder>,
+    ) -> Arc<BranchMaintenanceService> {
+        let resolver: Arc<dyn BranchRefResolver> = Arc::new(M64LaunchResolver {
+            commit: commit.to_string(),
+        });
+        let catalog: Arc<dyn Layer4ArtifactCatalog> =
+            Arc::new(DbLayer4ArtifactCatalog::new(db, TenantContext::default()));
+        let builder: Arc<dyn Layer4ArtifactBuilder> = builder;
+        Arc::new(BranchMaintenanceService::new(resolver, catalog, builder))
+    }
+
+    #[tokio::test]
+    async fn test_launch_auto_selects_tracked_branch_image() -> anyhow::Result<()> {
+        let log_path = m64_log_path("test_launch_auto_selects_tracked_branch_image")?;
+        std::fs::write(&log_path, b"starting M64 auto image launch test\n")?;
+
+        let repo_url = "https://example.test/m64-auto.git";
+        let commit = "abc123m64auto";
+        let db = Arc::new(Database::open_in_memory().await?);
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let older_image = store
+            .record_layer4_branch_starting_point_artifact(&layer4_params_created_at(
+                repo_url,
+                commit,
+                Some("refs/heads/main"),
+                "clean",
+                "mock/layer4:auto-old",
+                chrono::Utc::now() - chrono::Duration::seconds(60),
+            ))
+            .await?;
+        let image = store
+            .record_layer4_branch_starting_point_artifact(&layer4_params(
+                repo_url,
+                commit,
+                Some("refs/heads/main"),
+                "clean",
+                "mock/layer4:auto-main",
+            ))
+            .await?;
+        assert_ne!(older_image.id, image.id);
+
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+        let session_ids = session_store
+            .create_session(&m64_request(
+                repo_url,
+                "main",
+                commit,
+                Some("auto".to_string()),
+            ))
+            .await?;
+        let mut internal =
+            session_store.get_session(&session_ids[0]).await?.expect("session exists");
+
+        let err = executor
+            .provision_workspace(&mut internal.session)
+            .await
+            .expect_err("local runtime must fail closed after selecting image artifact");
+        let base_snapshot = internal
+            .session
+            .base_snapshot
+            .as_ref()
+            .expect("selected image must be exposed as base snapshot metadata");
+
+        assert_eq!(base_snapshot.kind, "starting-point-image");
+        assert_eq!(base_snapshot.id, image.id);
+        assert_eq!(
+            base_snapshot.content_id,
+            image.artifact_identity.as_deref().unwrap_or_default()
+        );
+        assert!(
+            err.to_string().contains("no provider-native image launcher"),
+            "unexpected error: {err:#}"
+        );
+        std::fs::write(
+            &log_path,
+            format!(
+                "selected_starting_point_id={}\nselected_artifact_id={}\nlog_path={}\n",
+                base_snapshot.id,
+                base_snapshot.content_id,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_launch_clean_devcontainer_selects_devcontainer_image_over_newer_local_host()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_launch_clean_devcontainer_selects_devcontainer_image_over_newer_local_host",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 devcontainer image compatibility selection test\n",
+        )?;
+
+        let repo_url = "https://example.test/m64-devcontainer-compatible.git";
+        let commit = "abc123m64devcontainercompatible";
+        let now = chrono::Utc::now();
+        let tenant = TenantContext::default();
+        let source_dir = tempfile::tempdir()?;
+        let launched_dir = tempfile::tempdir()?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let devcontainer_image = store
+            .record_layer4_branch_starting_point_artifact(
+                &layer4_params_created_at_for_environment(
+                    repo_url,
+                    commit,
+                    Some("refs/heads/main"),
+                    "clean",
+                    "mock/layer4:clean-devcontainer",
+                    StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                        name: "devcontainer".to_string(),
+                    },
+                    now - chrono::Duration::seconds(60),
+                ),
+            )
+            .await?;
+        let local_host_image = store
+            .record_layer4_branch_starting_point_artifact(&layer4_params_created_at(
+                repo_url,
+                commit,
+                Some("refs/heads/main"),
+                "clean",
+                "mock/layer4:clean-local-host-newer",
+                now,
+            ))
+            .await?;
+        assert_ne!(local_host_image.id, devcontainer_image.id);
+
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let launcher = M64FakeImageLauncher::new(launched_dir.path().to_path_buf());
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher.clone());
+        let mut request = m64_request_with_runtime(
+            repo_url,
+            "main",
+            commit,
+            Some("clean".to_string()),
+            RuntimeType::Devcontainer,
+        );
+        request.workspace_path = Some(source_dir.path().to_string_lossy().to_string());
+        let session_ids = session_store.create_session(&request).await?;
+        let mut internal =
+            session_store.get_session(&session_ids[0]).await?.expect("session exists");
+
+        let workspace = executor
+            .provision_workspace(&mut internal.session)
+            .await?
+            .into_local_workspace()?;
+        assert_eq!(
+            workspace.as_deref(),
+            Some(launched_dir.path()),
+            "launcher workspace path should be returned for execution"
+        );
+        let base_snapshot = internal
+            .session
+            .base_snapshot
+            .as_ref()
+            .expect("selected image must be exposed as base snapshot metadata");
+        assert_eq!(base_snapshot.kind, "starting-point-image");
+        assert_eq!(base_snapshot.id, devcontainer_image.id);
+        assert_eq!(
+            base_snapshot.content_id,
+            devcontainer_image.artifact_identity.as_deref().unwrap_or_default()
+        );
+
+        let launch_requests = launcher.requests().await;
+        assert_eq!(
+            launch_requests.len(),
+            1,
+            "exactly one provider-native launch should be requested"
+        );
+        let launch_request = &launch_requests[0];
+        assert_eq!(launch_request.runtime_type, RuntimeType::Devcontainer);
+        assert_eq!(
+            launch_request.selected_starting_point_id,
+            devcontainer_image.id
+        );
+        assert_eq!(
+            launch_request.selected_artifact_id.as_str(),
+            devcontainer_image.artifact_identity.as_deref().unwrap_or_default()
+        );
+        assert_eq!(launch_request.provider_ref.provider, "mock-image");
+        assert_eq!(
+            launch_request.provider_ref.reference,
+            "mock/layer4:clean-devcontainer"
+        );
+        assert_ne!(
+            launch_request.provider_ref.reference,
+            "mock/layer4:clean-local-host-newer"
+        );
+
+        let used_devcontainer = store
+            .get(&devcontainer_image.id)
+            .await?
+            .expect("devcontainer starting point exists");
+        let used_local_host = store
+            .get(&local_host_image.id)
+            .await?
+            .expect("local-host starting point exists");
+        assert_eq!(used_devcontainer.use_count, 1);
+        assert_eq!(used_devcontainer.artifact_use_count, Some(1));
+        assert_eq!(used_local_host.use_count, 0);
+        assert_eq!(used_local_host.artifact_use_count, Some(0));
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "selected_starting_point_id={}\nselected_artifact_id={}\nprovider_ref={}:{}\nignored_newer_local_host_id={}\nlog_path={}\n",
+                launch_request.selected_starting_point_id,
+                launch_request.selected_artifact_id,
+                launch_request.provider_ref.provider,
+                launch_request.provider_ref.reference,
+                local_host_image.id,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_launch_clean_remote_rest_handoff_returns_typed_remote_outcome()
+    -> anyhow::Result<()> {
+        let log_path =
+            m64_log_path("test_launch_clean_remote_rest_handoff_returns_typed_remote_outcome")?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 remote REST handoff typed provisioning test\n",
+        )?;
+
+        let repo_url = "https://example.test/m64-clean-remote-rest-handoff.git";
+        let commit = "abc123m64cleanremotehandoff";
+        let tenant = TenantContext::default();
+        let source_dir = tempfile::tempdir()?;
+        let remote_workspace_root = tempfile::tempdir()?;
+        let remote_workspace_identity = remote_workspace_root.path().join("remote-workspace");
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let devcontainer_image = store
+            .record_layer4_branch_starting_point_artifact(
+                &layer4_params_created_at_for_environment(
+                    repo_url,
+                    commit,
+                    Some("refs/heads/main"),
+                    "clean",
+                    "mock/layer4:clean-devcontainer-remote-rest",
+                    StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                        name: "devcontainer".to_string(),
+                    },
+                    chrono::Utc::now(),
+                ),
+            )
+            .await?;
+
+        let target_rest_url = "http://127.0.0.1:65530".to_string();
+        let launcher = M64FakeImageLauncher::remote_rest_access_point(
+            target_rest_url.clone(),
+            remote_workspace_identity.to_string_lossy().to_string(),
+        );
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher.clone());
+        let mut request = m64_request_with_runtime(
+            repo_url,
+            "main",
+            commit,
+            Some("clean".to_string()),
+            RuntimeType::Devcontainer,
+        );
+        request.workspace_path = Some(source_dir.path().to_string_lossy().to_string());
+        let session_ids = session_store.create_session(&request).await?;
+        let mut internal =
+            session_store.get_session(&session_ids[0]).await?.expect("session exists");
+
+        let outcome = executor.provision_workspace(&mut internal.session).await?;
+
+        assert_eq!(
+            outcome,
+            WorkspaceProvisioningOutcome::RemoteRestExecution {
+                target_rest_url: target_rest_url.clone(),
+                target_workspace_identity: remote_workspace_identity.to_string_lossy().to_string(),
+            },
+            "provisioning should preserve remote REST handoff metadata without inventing a local path"
+        );
+        assert!(
+            !remote_workspace_identity.exists(),
+            "remote REST-only fake launcher must not create a host-local workspace"
+        );
+        let base_snapshot = internal
+            .session
+            .base_snapshot
+            .as_ref()
+            .expect("selected image must be exposed as base snapshot metadata");
+        assert_eq!(base_snapshot.kind, "starting-point-image");
+        assert_eq!(base_snapshot.id, devcontainer_image.id);
+
+        let launch_requests = launcher.requests().await;
+        assert_eq!(
+            launch_requests.len(),
+            1,
+            "exactly one provider-native launch should be requested"
+        );
+        assert_eq!(launch_requests[0].runtime_type, RuntimeType::Devcontainer);
+        assert_eq!(
+            launch_requests[0].selected_starting_point_id,
+            devcontainer_image.id
+        );
+        let used = store
+            .get(&devcontainer_image.id)
+            .await?
+            .expect("devcontainer starting point exists");
+        assert_eq!(used.use_count, 1);
+        assert_eq!(used.artifact_use_count, Some(1));
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "selected_starting_point_id={}\ntarget_rest_url={}\nremote_workspace_identity={}\noutcome={:?}\nlog_path={}\n",
+                devcontainer_image.id,
+                target_rest_url,
+                remote_workspace_identity.display(),
+                outcome,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_start_task_clean_remote_rest_handoff_dispatches_to_target_rest()
+    -> anyhow::Result<()> {
+        let log_path =
+            m64_log_path("test_start_task_clean_remote_rest_handoff_dispatches_to_target_rest")?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 remote REST handoff task dispatch test\n",
+        )?;
+
+        let repo_url = "https://example.test/m64-clean-remote-rest-start-task.git";
+        let commit = "abc123m64cleanremotestarttask";
+        let tenant_id = "00000000-0000-0000-0000-000000000000";
+        let tenant = TenantContext::default();
+        let source_dir = tempfile::tempdir()?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let devcontainer_image = store
+            .record_layer4_branch_starting_point_artifact(
+                &layer4_params_created_at_for_environment(
+                    repo_url,
+                    commit,
+                    Some("refs/heads/main"),
+                    "clean",
+                    "mock/layer4:clean-devcontainer-remote-rest-start-task",
+                    StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                        name: "devcontainer".to_string(),
+                    },
+                    chrono::Utc::now(),
+                ),
+            )
+            .await?;
+
+        let target_rest_url = "http://127.0.0.1:65531".to_string();
+        let target_workspace_identity = "remote-workspace://clean-start-task".to_string();
+        let launcher = M64FakeImageLauncher::remote_rest_access_point(
+            target_rest_url.clone(),
+            target_workspace_identity.clone(),
+        );
+        let dispatcher =
+            M64FakeRemoteRestTaskDispatcher::success("remote-task-clean", vec!["remote-session-1"]);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher.clone())
+            .with_remote_rest_task_dispatcher(dispatcher.clone());
+        let mut request = m64_request_with_runtime(
+            repo_url,
+            "main",
+            commit,
+            Some("clean".to_string()),
+            RuntimeType::Devcontainer,
+        );
+        request.tenant_id = Some(tenant_id.to_string());
+        request.project_id = Some("project-m64".to_string());
+        request.labels.insert("purpose".to_string(), "remote-rest-dispatch".to_string());
+        request.llm_provider = Some(test_llm_provider(Some("remote-model")));
+        request.workspace_path = Some(source_dir.path().to_string_lossy().to_string());
+        let session_ids = session_store.create_session(&request).await?;
+        let session_id = &session_ids[0];
+
+        executor.start_task(session_id).await?;
+
+        let internal = session_store
+            .get_session(session_id)
+            .await?
+            .expect("session should remain persisted after remote dispatch");
+        assert_eq!(internal.session.status, SessionStatus::Completed);
+        assert_eq!(
+            internal.session.base_snapshot.as_ref().map(|snapshot| &snapshot.id),
+            Some(&devcontainer_image.id)
+        );
+        let selection = internal
+            .session
+            .starting_point_selection
+            .as_ref()
+            .expect("remote dispatch should preserve selected starting-point metadata");
+        assert_eq!(
+            selection.kind,
+            ah_rest_api_contract::StartingPointSelectionKind::ImageBacked
+        );
+        assert_eq!(selection.starting_point_id, devcontainer_image.id);
+        assert_eq!(
+            selection.selected_artifact_identity.as_deref(),
+            internal
+                .session
+                .base_snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.content_id.as_str())
+        );
+        let events = session_store.get_session_events(session_id).await?;
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, SessionEvent::Status(status) if status.status == SessionStatus::Completed)),
+            "start_task should persist a completed status event after dispatch: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, SessionEvent::Status(status) if status.status == SessionStatus::Failed)),
+            "remote dispatch success must not mark the source session failed: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| {
+                let SessionEvent::Delegation(delegation) = event else {
+                    return false;
+                };
+                let kind = std::str::from_utf8(&delegation.kind).unwrap_or_default();
+                let payload = delegation
+                    .payload
+                    .as_deref()
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok());
+                kind == "completed"
+                    && payload.as_ref().is_some_and(|payload| {
+                        payload.get("targetRestUrl").and_then(|value| value.as_str())
+                            == Some(target_rest_url.as_str())
+                            && payload
+                                .get("remoteSessionIds")
+                                .and_then(|value| value.as_array())
+                                .is_some_and(|ids| ids.iter().any(|id| id == "remote-session-1"))
+                    })
+            }),
+            "start_task should record delegation metadata with target URL and remote sessions: {events:?}"
+        );
+        assert!(
+            !executor.running_tasks.read().await.contains_key(session_id),
+            "remote dispatch must not create a host-local running task handle"
+        );
+
+        let launch_requests = launcher.requests().await;
+        assert_eq!(launch_requests.len(), 1);
+        assert_eq!(
+            launcher.cleanups().await,
+            Vec::<String>::new(),
+            "successful remote dispatch must keep the provider-native launch retained for the target task lifecycle"
+        );
+        let dispatches = dispatcher.requests().await;
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(dispatches[0].target_rest_url, target_rest_url);
+        let delegated = &dispatches[0].request;
+        assert_eq!(
+            delegated.workspace_path.as_deref(),
+            Some(target_workspace_identity.as_str())
+        );
+        assert_eq!(delegated.working_copy_mode.as_deref(), Some("in_place"));
+        assert_eq!(delegated.from_snapshot, None);
+        assert_eq!(delegated.tenant_id.as_deref(), Some(tenant_id));
+        assert_eq!(delegated.project_id.as_deref(), Some("project-m64"));
+        assert_eq!(delegated.prompt, request.prompt);
+        assert_eq!(
+            delegated.repo.url.as_ref().map(|url| url.as_str()),
+            None,
+            "remote REST handoff must not ask the target executor to provision the source repository again"
+        );
+        assert_eq!(delegated.repo.mode, RepoMode::None);
+        assert_eq!(delegated.repo.branch.as_deref(), Some("main"));
+        assert_eq!(delegated.repo.commit.as_deref(), Some(commit));
+        assert_eq!(delegated.runtime.runtime_type, RuntimeType::Devcontainer);
+        assert_eq!(delegated.agents.len(), 1);
+        assert_eq!(delegated.agents[0].count, 1);
+        assert_eq!(delegated.agents[0].agent, request.agents[0].agent);
+        assert_eq!(delegated.agents[0].model, request.agents[0].model);
+        assert_eq!(delegated.sandbox, request.sandbox);
+        assert_eq!(delegated.llm_provider, request.llm_provider);
+        assert_eq!(
+            delegated.labels.get("purpose").map(String::as_str),
+            Some("remote-rest-dispatch")
+        );
+        assert!(delegated.output.non_interactive);
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "session_id={session_id}\ntarget_rest_url={target_rest_url}\ntarget_workspace_identity={target_workspace_identity}\nremote_task_id=remote-task-clean\nremote_session_id=remote-session-1\nevent_count={}\nlog_path={}\n",
+                events.len(),
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_vm_task_launch_delegates_remote_rest_and_cleans_retained_mock_vm()
+    -> anyhow::Result<()> {
+        let log_path =
+            m64_log_path("local_vm_task_launch_delegates_remote_rest_and_cleans_retained_mock_vm")?;
+        std::fs::write(
+            &log_path,
+            b"starting M66 local-VM task launch remote REST cleanup test\n",
+        )?;
+
+        let repo_url = "https://example.test/m66-local-vm-task-launch.git";
+        let commit = "abc123m66localvmtasklaunch";
+        let image_reference = "mock-local-vm-layer4.qcow2";
+        let target_rest_url = "http://127.0.0.1:65535/m66-local-vm".to_string();
+        let target_workspace_identity = "local-vm-workspace://m66-target".to_string();
+        let remote_session_id = "remote-session-local-vm-running";
+        let tenant = TenantContext::default();
+        let source_dir = tempfile::tempdir()?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = StartingPointStore::new(db.pool(), &tenant);
+
+        let mut params = layer4_params_created_at_for_environment(
+            repo_url,
+            commit,
+            Some("refs/heads/main"),
+            "clean",
+            image_reference,
+            StartingPointExecutionEnvironment {
+                kind: StartingPointExecutionEnvironmentKind::LocalVm,
+                name: "qemu".to_string(),
+            },
+            chrono::Utc::now(),
+        );
+        params.artifact_kind = StartingPointArtifactKind::LocalVmImage;
+        params.provider = "qemu".to_string();
+        params.provider_metadata = BTreeMap::from([
+            (
+                TARGET_REST_URL_METADATA_KEY.to_string(),
+                target_rest_url.clone(),
+            ),
+            (
+                TARGET_WORKSPACE_IDENTITY_METADATA_KEY.to_string(),
+                target_workspace_identity.clone(),
+            ),
+        ]);
+        let local_vm_image = store.record_layer4_branch_starting_point_artifact(&params).await?;
+        let artifact = starting_point_record_artifact(&local_vm_image)?
+            .expect("recorded local-VM image should carry artifact metadata");
+        assert_eq!(artifact.kind, StartingPointArtifactKind::LocalVmImage);
+        assert_eq!(artifact.provider_native_artifact_ref.provider, "qemu");
+        assert_eq!(
+            artifact.provider_native_artifact_ref.reference,
+            image_reference
+        );
+        assert_eq!(
+            artifact
+                .provider_native_artifact_ref
+                .metadata
+                .get(TARGET_REST_URL_METADATA_KEY)
+                .map(String::as_str),
+            Some(target_rest_url.as_str())
+        );
+        assert_eq!(
+            artifact
+                .provider_native_artifact_ref
+                .metadata
+                .get(TARGET_WORKSPACE_IDENTITY_METADATA_KEY)
+                .map(String::as_str),
+            Some(target_workspace_identity.as_str())
+        );
+
+        let orchestrator = Arc::new(MockVmOrchestrator::new().with_image(image_reference));
+        let orchestrator_trait: Arc<dyn VmOrchestrator> = orchestrator.clone();
+        let registry = Arc::new(LocalVmImageLaunchRegistry::new());
+        let launcher = Arc::new(LocalVmImageLauncher::with_registry(
+            orchestrator_trait,
+            Arc::clone(&registry),
+        ));
+        let launcher_trait: Arc<dyn ProviderNativeImageLauncher> = launcher.clone();
+        let dispatcher = M64FakeRemoteRestTaskDispatcher::success(
+            "remote-task-local-vm",
+            vec![remote_session_id],
+        );
+        dispatcher.set_session_status(remote_session_id, SessionStatus::Running).await;
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher_trait)
+            .with_remote_rest_task_dispatcher(dispatcher.clone())
+            .with_remote_rest_handoff_cleanup_poll_interval(Duration::from_millis(25));
+        let mut request = m64_request_with_runtime(
+            repo_url,
+            "main",
+            commit,
+            Some(local_vm_image.id.clone()),
+            RuntimeType::Local,
+        );
+        request.project_id = Some("project-m66-local-vm".to_string());
+        request.labels.insert("purpose".to_string(), "local-vm-task-launch".to_string());
+        request.workspace_path = Some(source_dir.path().to_string_lossy().to_string());
+        let session_ids = session_store.create_session(&request).await?;
+        let session_id = &session_ids[0];
+
+        executor.start_task(session_id).await?;
+
+        let internal = session_store
+            .get_session(session_id)
+            .await?
+            .expect("source session should remain persisted after local-VM remote dispatch");
+        assert_eq!(internal.session.status, SessionStatus::Completed);
+        assert_eq!(
+            internal.session.base_snapshot.as_ref().map(|snapshot| &snapshot.id),
+            Some(&local_vm_image.id)
+        );
+        let selection = internal
+            .session
+            .starting_point_selection
+            .as_ref()
+            .expect("local-VM handoff should preserve selected starting-point metadata");
+        assert_eq!(selection.kind, StartingPointSelectionKind::ImageBacked);
+        assert_eq!(selection.starting_point_id, local_vm_image.id);
+        assert_eq!(
+            selection.selected_artifact_identity.as_deref(),
+            internal
+                .session
+                .base_snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.content_id.as_str())
+        );
+        assert!(
+            !executor.running_tasks.read().await.contains_key(session_id),
+            "local-VM remote REST handoff must not create a host-local running task handle"
+        );
+
+        let dispatches = dispatcher.requests().await;
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(dispatches[0].target_rest_url, target_rest_url);
+        let delegated = &dispatches[0].request;
+        assert_eq!(
+            delegated.workspace_path.as_deref(),
+            Some(target_workspace_identity.as_str())
+        );
+        assert_eq!(delegated.working_copy_mode.as_deref(), Some("in_place"));
+        assert_eq!(delegated.from_snapshot, None);
+        assert_eq!(
+            delegated.project_id.as_deref(),
+            Some("project-m66-local-vm")
+        );
+        assert_eq!(
+            delegated.repo.url.as_ref().map(|url| url.as_str()),
+            None,
+            "local-VM remote REST handoff must not ask the target executor to provision the source repository again"
+        );
+        assert_eq!(delegated.repo.mode, RepoMode::None);
+        assert_eq!(delegated.repo.branch.as_deref(), Some("main"));
+        assert_eq!(delegated.repo.commit.as_deref(), Some(commit));
+        assert_eq!(delegated.runtime.runtime_type, RuntimeType::Local);
+        assert_eq!(
+            delegated.labels.get("purpose").map(String::as_str),
+            Some("local-vm-task-launch")
+        );
+
+        let create_calls = orchestrator.calls_for("create_vm");
+        assert_eq!(create_calls.len(), 1);
+        assert!(
+            create_calls[0]
+                .args
+                .iter()
+                .any(|arg| arg == &format!("image={image_reference}")),
+            "create_vm should use the selected Layer-4 local-VM image; calls={create_calls:?}"
+        );
+        let start_calls = orchestrator.calls_for("start_vm");
+        assert_eq!(start_calls.len(), 1);
+        let retained = registry.launch_infos().await;
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].session_id.as_deref(), Some(session_id.as_str()));
+        assert_eq!(retained[0].provider, "qemu");
+        assert_eq!(retained[0].image_reference, image_reference);
+        assert_eq!(retained[0].target_rest_url, target_rest_url);
+        assert_eq!(
+            retained[0].target_workspace_identity,
+            target_workspace_identity
+        );
+        let retained_vm_id = retained[0].vm_id.clone();
+
+        dispatcher.wait_for_status_reads(remote_session_id, 1).await?;
+        assert_eq!(
+            registry.len().await,
+            1,
+            "running remote session must keep local-VM launch retained"
+        );
+        assert_eq!(
+            orchestrator.vm_count(),
+            1,
+            "running remote session must keep mock VM registered"
+        );
+        assert!(
+            orchestrator.calls_for("delete_vm").is_empty(),
+            "running remote session must not delete the retained VM"
+        );
+
+        dispatcher.set_session_status(remote_session_id, SessionStatus::Completed).await;
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if registry.is_empty().await && orchestrator.vm_count() == 0 {
+                    return;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .context("local-VM retained launch was not cleaned after remote session completed")?;
+
+        assert!(registry.is_empty().await);
+        assert_eq!(orchestrator.vm_count(), 0);
+        let delete_calls = orchestrator.calls_for("delete_vm");
+        assert_eq!(delete_calls.len(), 1);
+        assert_eq!(
+            delete_calls[0].args,
+            vec![retained_vm_id.clone(), "force=true".to_string()]
+        );
+        let events = session_store.get_session_events(session_id).await?;
+        assert!(
+            remote_rest_handoff_cleanup_completed(&events),
+            "cleanup monitor should record completion after deleting retained local VM: {events:?}"
+        );
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "session_id={session_id}\nselected_starting_point_id={}\nselected_artifact_id={}\ntarget_rest_url={target_rest_url}\ntarget_workspace_identity={target_workspace_identity}\nremote_session_id={remote_session_id}\nstatus_reads={}\nretained_vm_id={retained_vm_id}\ndelete_calls={delete_calls:?}\nlog_path={}\n",
+                local_vm_image.id,
+                artifact.id,
+                dispatcher.status_read_count(remote_session_id).await,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_start_task_clean_remote_rest_handoff_monitor_retains_until_remote_terminal()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_start_task_clean_remote_rest_handoff_monitor_retains_until_remote_terminal",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 remote REST handoff cleanup monitor retention test\n",
+        )?;
+
+        let remote_session_id = "remote-session-running";
+        let dispatcher = M64FakeRemoteRestTaskDispatcher::success(
+            "remote-task-running",
+            vec![remote_session_id],
+        );
+        dispatcher.set_session_status(remote_session_id, SessionStatus::Running).await;
+
+        let (_executor, launcher, session_id, target_rest_url) =
+            start_m64_remote_rest_handoff_for_cleanup_monitor(
+                "remote_rest_cleanup_monitor_running",
+                dispatcher.clone(),
+            )
+            .await?;
+
+        dispatcher.wait_for_status_reads(remote_session_id, 1).await?;
+        assert_eq!(
+            launcher.cleanups().await,
+            Vec::<String>::new(),
+            "running remote session must keep provider-native launch retained"
+        );
+
+        dispatcher.set_session_status(remote_session_id, SessionStatus::Completed).await;
+        launcher.wait_for_cleanup(&session_id).await?;
+        assert_eq!(launcher.cleanups().await, vec![session_id.clone()]);
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "session_id={session_id}\ntarget_rest_url={target_rest_url}\nremote_session_id={remote_session_id}\nstatus_reads={}\ncleanups={:?}\nlog_path={}\n",
+                dispatcher.status_read_count(remote_session_id).await,
+                launcher.cleanups().await,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_start_task_clean_remote_rest_handoff_monitor_cleans_already_terminal_remote()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_start_task_clean_remote_rest_handoff_monitor_cleans_already_terminal_remote",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 remote REST handoff cleanup monitor terminal test\n",
+        )?;
+
+        let remote_session_id = "remote-session-completed";
+        let dispatcher = M64FakeRemoteRestTaskDispatcher::success(
+            "remote-task-completed",
+            vec![remote_session_id],
+        );
+        dispatcher.set_session_status(remote_session_id, SessionStatus::Completed).await;
+
+        let (_executor, launcher, session_id, target_rest_url) =
+            start_m64_remote_rest_handoff_for_cleanup_monitor(
+                "remote_rest_cleanup_monitor_completed",
+                dispatcher.clone(),
+            )
+            .await?;
+
+        launcher.wait_for_cleanup(&session_id).await?;
+        assert_eq!(launcher.cleanups().await, vec![session_id.clone()]);
+        assert!(
+            dispatcher.status_read_count(remote_session_id).await >= 1,
+            "monitor should read the returned remote session before cleanup"
+        );
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "session_id={session_id}\ntarget_rest_url={target_rest_url}\nremote_session_id={remote_session_id}\nstatus_reads={}\ncleanups={:?}\nlog_path={}\n",
+                dispatcher.status_read_count(remote_session_id).await,
+                launcher.cleanups().await,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_start_task_clean_remote_rest_handoff_monitor_retries_status_read_errors()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_start_task_clean_remote_rest_handoff_monitor_retries_status_read_errors",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 remote REST handoff cleanup monitor status retry test\n",
+        )?;
+
+        let remote_session_id = "remote-session-status-retry";
+        let dispatcher = M64FakeRemoteRestTaskDispatcher::success(
+            "remote-task-status-retry",
+            vec![remote_session_id],
+        );
+        dispatcher
+            .push_session_status_error(remote_session_id, "synthetic target status outage")
+            .await;
+
+        let (_executor, launcher, session_id, target_rest_url) =
+            start_m64_remote_rest_handoff_for_cleanup_monitor(
+                "remote_rest_cleanup_monitor_status_retry",
+                dispatcher.clone(),
+            )
+            .await?;
+
+        dispatcher.wait_for_status_reads(remote_session_id, 1).await?;
+        assert_eq!(
+            launcher.cleanups().await,
+            Vec::<String>::new(),
+            "status-read errors must not clean up a retained provider-native launch"
+        );
+
+        dispatcher.set_session_status(remote_session_id, SessionStatus::Completed).await;
+        launcher.wait_for_cleanup(&session_id).await?;
+        assert_eq!(launcher.cleanups().await, vec![session_id.clone()]);
+        assert!(
+            dispatcher.status_read_count(remote_session_id).await >= 2,
+            "monitor should retry after a status-read error"
+        );
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "session_id={session_id}\ntarget_rest_url={target_rest_url}\nremote_session_id={remote_session_id}\nstatus_reads={}\ncleanups={:?}\nlog_path={}\n",
+                dispatcher.status_read_count(remote_session_id).await,
+                launcher.cleanups().await,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_remote_rest_handoff_cleanup_cold_executor_cleans_after_terminal()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_reconcile_remote_rest_handoff_cleanup_cold_executor_cleans_after_terminal",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 remote REST handoff cleanup cold executor reconciliation test\n",
+        )?;
+
+        let target_rest_url = "http://127.0.0.1:65534/reconciled-terminal";
+        let remote_task_id = "remote-task-reconciled-terminal";
+        let remote_session_id = "remote-session-reconciled-terminal";
+        let payload = m64_remote_rest_delegation_payload(
+            target_rest_url,
+            remote_task_id,
+            &[remote_session_id],
+            SessionStatus::Running,
+        );
+        let (db, session_store, session_id) =
+            create_m64_completed_remote_rest_delegation_session(Some(payload)).await?;
+
+        let dispatcher =
+            M64FakeRemoteRestTaskDispatcher::success(remote_task_id, vec![remote_session_id]);
+        dispatcher.set_session_status(remote_session_id, SessionStatus::Running).await;
+        let launcher = M64FakeImageLauncher::remote_rest_access_point(
+            target_rest_url,
+            "remote-workspace://reconciled-terminal",
+        );
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher.clone())
+            .with_remote_rest_task_dispatcher(dispatcher.clone())
+            .with_remote_rest_handoff_cleanup_poll_interval(Duration::from_millis(25));
+
+        assert_eq!(
+            executor.reconcile_remote_rest_handoff_cleanup_monitors().await?,
+            1,
+            "cold executor should restart one pending remote REST cleanup monitor"
+        );
+        dispatcher.wait_for_status_reads(remote_session_id, 1).await?;
+        assert_eq!(
+            launcher.cleanups().await,
+            Vec::<String>::new(),
+            "running remote session must keep the restarted provider-native launch retained"
+        );
+
+        dispatcher.set_session_status(remote_session_id, SessionStatus::Completed).await;
+        launcher.wait_for_cleanup(&session_id).await?;
+        assert_eq!(launcher.cleanups().await, vec![session_id.clone()]);
+        let events = session_store.get_session_events(&session_id).await?;
+        assert!(
+            remote_rest_handoff_cleanup_completed(&events),
+            "cleanup completion marker should be persisted after terminal remote sessions: {events:?}"
+        );
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "session_id={session_id}\ntarget_rest_url={target_rest_url}\nremote_session_id={remote_session_id}\nstatus_reads={}\ncleanups={:?}\nlog_path={}\n",
+                dispatcher.status_read_count(remote_session_id).await,
+                launcher.cleanups().await,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_remote_rest_handoff_cleanup_retains_running_remote()
+    -> anyhow::Result<()> {
+        let log_path =
+            m64_log_path("test_reconcile_remote_rest_handoff_cleanup_retains_running_remote")?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 remote REST handoff cleanup running reconciliation test\n",
+        )?;
+
+        let target_rest_url = "http://127.0.0.1:65534/reconciled-running";
+        let remote_task_id = "remote-task-reconciled-running";
+        let remote_session_id = "remote-session-reconciled-running";
+        let payload = m64_remote_rest_delegation_payload(
+            target_rest_url,
+            remote_task_id,
+            &[remote_session_id],
+            SessionStatus::Running,
+        );
+        let (db, session_store, session_id) =
+            create_m64_completed_remote_rest_delegation_session(Some(payload)).await?;
+
+        let dispatcher =
+            M64FakeRemoteRestTaskDispatcher::success(remote_task_id, vec![remote_session_id]);
+        dispatcher.set_session_status(remote_session_id, SessionStatus::Running).await;
+        let launcher = M64FakeImageLauncher::remote_rest_access_point(
+            target_rest_url,
+            "remote-workspace://reconciled-running",
+        );
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher.clone())
+            .with_remote_rest_task_dispatcher(dispatcher.clone())
+            .with_remote_rest_handoff_cleanup_poll_interval(Duration::from_millis(25));
+
+        assert_eq!(
+            executor.reconcile_remote_rest_handoff_cleanup_monitors().await?,
+            1
+        );
+        dispatcher.wait_for_status_reads(remote_session_id, 1).await?;
+        assert_eq!(
+            launcher.cleanups().await,
+            Vec::<String>::new(),
+            "reconciled monitor must not clean up while any remote session is running"
+        );
+
+        dispatcher.set_session_status(remote_session_id, SessionStatus::Completed).await;
+        launcher.wait_for_cleanup(&session_id).await?;
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "session_id={session_id}\ntarget_rest_url={target_rest_url}\nremote_session_id={remote_session_id}\nstatus_reads={}\ncleanups={:?}\nlog_path={}\n",
+                dispatcher.status_read_count(remote_session_id).await,
+                launcher.cleanups().await,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_remote_rest_handoff_cleanup_ignores_malformed_payloads()
+    -> anyhow::Result<()> {
+        let log_path =
+            m64_log_path("test_reconcile_remote_rest_handoff_cleanup_ignores_malformed_payloads")?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 remote REST handoff cleanup malformed payload reconciliation test\n",
+        )?;
+
+        let (db, session_store, malformed_session_id) =
+            create_m64_completed_remote_rest_delegation_session(Some("{not-json".to_string()))
+                .await?;
+        let missing_payload_session_id =
+            add_m64_completed_remote_rest_delegation_session(&session_store, None).await?;
+        let target_rest_url = "http://127.0.0.1:65534/reconciled-malformed";
+        let dispatcher = M64FakeRemoteRestTaskDispatcher::success("unused-remote-task", vec![]);
+        let launcher = M64FakeImageLauncher::remote_rest_access_point(
+            target_rest_url,
+            "remote-workspace://reconciled-malformed",
+        );
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher.clone())
+            .with_remote_rest_task_dispatcher(dispatcher)
+            .with_remote_rest_handoff_cleanup_poll_interval(Duration::from_millis(25));
+
+        assert_eq!(
+            executor.reconcile_remote_rest_handoff_cleanup_monitors().await?,
+            0,
+            "malformed or missing delegation payloads must not start cleanup monitors"
+        );
+        assert_eq!(
+            launcher.cleanups().await,
+            Vec::<String>::new(),
+            "malformed or missing payloads must not trigger provider-native cleanup"
+        );
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "malformed_session_id={malformed_session_id}\nmissing_payload_session_id={missing_payload_session_id}\ncleanups={:?}\nlog_path={}\n",
+                launcher.cleanups().await,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_remote_rest_handoff_cleanup_is_idempotent() -> anyhow::Result<()> {
+        let log_path = m64_log_path("test_reconcile_remote_rest_handoff_cleanup_is_idempotent")?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 remote REST handoff cleanup idempotent reconciliation test\n",
+        )?;
+
+        let target_rest_url = "http://127.0.0.1:65534/reconciled-idempotent";
+        let remote_task_id = "remote-task-reconciled-idempotent";
+        let remote_session_id = "remote-session-reconciled-idempotent";
+        let payload = m64_remote_rest_delegation_payload(
+            target_rest_url,
+            remote_task_id,
+            &[remote_session_id],
+            SessionStatus::Running,
+        );
+        let (db, session_store, session_id) =
+            create_m64_completed_remote_rest_delegation_session(Some(payload)).await?;
+
+        let dispatcher =
+            M64FakeRemoteRestTaskDispatcher::success(remote_task_id, vec![remote_session_id]);
+        dispatcher.set_session_status(remote_session_id, SessionStatus::Running).await;
+        let launcher = M64FakeImageLauncher::remote_rest_access_point(
+            target_rest_url,
+            "remote-workspace://reconciled-idempotent",
+        );
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher.clone())
+            .with_remote_rest_task_dispatcher(dispatcher.clone())
+            .with_remote_rest_handoff_cleanup_poll_interval(Duration::from_millis(25));
+
+        assert_eq!(
+            executor.reconcile_remote_rest_handoff_cleanup_monitors().await?,
+            1
+        );
+        assert_eq!(
+            executor.reconcile_remote_rest_handoff_cleanup_monitors().await?,
+            0,
+            "second reconciliation must not duplicate a pending monitor"
+        );
+        dispatcher.wait_for_status_reads(remote_session_id, 1).await?;
+
+        dispatcher.set_session_status(remote_session_id, SessionStatus::Completed).await;
+        launcher.wait_for_cleanup(&session_id).await?;
+        assert_eq!(launcher.cleanups().await, vec![session_id.clone()]);
+        assert_eq!(
+            executor.reconcile_remote_rest_handoff_cleanup_monitors().await?,
+            0,
+            "cleanup completion marker must prevent rediscovery after cleanup"
+        );
+        sleep(Duration::from_millis(75)).await;
+        assert_eq!(
+            launcher.cleanups().await,
+            vec![session_id.clone()],
+            "idempotent reconciliation must not call cleanup twice for the same source session"
+        );
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "session_id={session_id}\ntarget_rest_url={target_rest_url}\nremote_session_id={remote_session_id}\nstatus_reads={}\ncleanups={:?}\nlog_path={}\n",
+                dispatcher.status_read_count(remote_session_id).await,
+                launcher.cleanups().await,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_remote_rest_handoff_cleanup_no_launcher_remains_pending()
+    -> anyhow::Result<()> {
+        let log_path =
+            m64_log_path("test_reconcile_remote_rest_handoff_cleanup_no_launcher_remains_pending")?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 remote REST handoff cleanup no-launcher retryability test\n",
+        )?;
+
+        let target_rest_url = "http://127.0.0.1:65534/reconciled-no-launcher";
+        let remote_task_id = "remote-task-reconciled-no-launcher";
+        let remote_session_id = "remote-session-reconciled-no-launcher";
+        let payload = m64_remote_rest_delegation_payload(
+            target_rest_url,
+            remote_task_id,
+            &[remote_session_id],
+            SessionStatus::Running,
+        );
+        let (db, session_store, session_id) =
+            create_m64_completed_remote_rest_delegation_session(Some(payload)).await?;
+
+        let dispatcher =
+            M64FakeRemoteRestTaskDispatcher::success(remote_task_id, vec![remote_session_id]);
+        dispatcher.set_session_status(remote_session_id, SessionStatus::Completed).await;
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_remote_rest_task_dispatcher(dispatcher.clone())
+            .with_remote_rest_handoff_cleanup_poll_interval(Duration::from_millis(25));
+
+        assert_eq!(
+            executor.reconcile_remote_rest_handoff_cleanup_monitors().await?,
+            1,
+            "cold reconciliation should restart the pending remote cleanup monitor"
+        );
+        dispatcher.wait_for_status_reads(remote_session_id, 2).await?;
+        let events = session_store.get_session_events(&session_id).await?;
+        assert!(
+            !remote_rest_handoff_cleanup_completed(&events),
+            "missing launcher must not persist cleanup completion: {events:?}"
+        );
+        assert!(
+            executor.has_remote_rest_handoff_cleanup_pending(&session_id).await,
+            "missing launcher must leave the cleanup monitor pending for retry"
+        );
+        assert_eq!(
+            executor.reconcile_remote_rest_handoff_cleanup_monitors().await?,
+            0,
+            "pending in-process monitor must not be duplicated"
+        );
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "session_id={session_id}\ntarget_rest_url={target_rest_url}\nremote_session_id={remote_session_id}\nstatus_reads={}\npending={}\nlog_path={}\n",
+                dispatcher.status_read_count(remote_session_id).await,
+                executor.has_remote_rest_handoff_cleanup_pending(&session_id).await,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_remote_rest_handoff_cleanup_false_cleanup_remains_pending()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_reconcile_remote_rest_handoff_cleanup_false_cleanup_remains_pending",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 remote REST handoff cleanup false-cleanup retryability test\n",
+        )?;
+
+        let target_rest_url = "http://127.0.0.1:65534/reconciled-false-cleanup";
+        let remote_task_id = "remote-task-reconciled-false-cleanup";
+        let remote_session_id = "remote-session-reconciled-false-cleanup";
+        let payload = m64_remote_rest_delegation_payload(
+            target_rest_url,
+            remote_task_id,
+            &[remote_session_id],
+            SessionStatus::Running,
+        );
+        let (db, session_store, session_id) =
+            create_m64_completed_remote_rest_delegation_session(Some(payload)).await?;
+
+        let dispatcher =
+            M64FakeRemoteRestTaskDispatcher::success(remote_task_id, vec![remote_session_id]);
+        dispatcher.set_session_status(remote_session_id, SessionStatus::Completed).await;
+        let launcher = M64FakeImageLauncher::remote_rest_access_point(
+            target_rest_url,
+            "remote-workspace://reconciled-false-cleanup",
+        );
+        launcher.set_cleanup_removed(false);
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher.clone())
+            .with_remote_rest_task_dispatcher(dispatcher.clone())
+            .with_remote_rest_handoff_cleanup_poll_interval(Duration::from_millis(25));
+
+        assert_eq!(
+            executor.reconcile_remote_rest_handoff_cleanup_monitors().await?,
+            1,
+            "cold reconciliation should restart the pending remote cleanup monitor"
+        );
+        launcher.wait_for_cleanup_count(&session_id, 2).await?;
+        let events = session_store.get_session_events(&session_id).await?;
+        assert!(
+            !remote_rest_handoff_cleanup_completed(&events),
+            "cleanup returning false must not persist cleanup completion: {events:?}"
+        );
+        assert!(
+            executor.has_remote_rest_handoff_cleanup_pending(&session_id).await,
+            "cleanup returning false must leave the monitor pending for retry"
+        );
+        assert_eq!(
+            executor.reconcile_remote_rest_handoff_cleanup_monitors().await?,
+            0,
+            "pending in-process monitor must not be duplicated"
+        );
+
+        launcher.set_cleanup_removed(true);
+        launcher.wait_for_cleanup_count(&session_id, 3).await?;
+        wait_for_m64_remote_rest_handoff_cleanup_completed(&executor, &session_store, &session_id)
+            .await?;
+        let events = session_store.get_session_events(&session_id).await?;
+        assert!(
+            remote_rest_handoff_cleanup_completed(&events),
+            "cleanup completion should be recorded once a retry removes the launch: {events:?}"
+        );
+        assert!(
+            !executor.has_remote_rest_handoff_cleanup_pending(&session_id).await,
+            "successful retry must clear the pending cleanup monitor"
+        );
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "session_id={session_id}\ntarget_rest_url={target_rest_url}\nremote_session_id={remote_session_id}\nstatus_reads={}\ncleanups={:?}\npending={}\nlog_path={}\n",
+                dispatcher.status_read_count(remote_session_id).await,
+                launcher.cleanups().await,
+                executor.has_remote_rest_handoff_cleanup_pending(&session_id).await,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_remote_rest_handoff_cleanup_empty_terminal_false_cleanup_retries()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_reconcile_remote_rest_handoff_cleanup_empty_terminal_false_cleanup_retries",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 remote REST handoff cleanup empty-terminal retryability test\n",
+        )?;
+
+        let target_rest_url = "http://127.0.0.1:65534/reconciled-empty-terminal";
+        let remote_task_id = "remote-task-reconciled-empty-terminal";
+        let payload = m64_remote_rest_delegation_payload(
+            target_rest_url,
+            remote_task_id,
+            &[],
+            SessionStatus::Completed,
+        );
+        let (db, session_store, session_id) =
+            create_m64_completed_remote_rest_delegation_session(Some(payload)).await?;
+
+        let dispatcher = M64FakeRemoteRestTaskDispatcher::success(remote_task_id, vec![]);
+        let launcher = M64FakeImageLauncher::remote_rest_access_point(
+            target_rest_url,
+            "remote-workspace://reconciled-empty-terminal",
+        );
+        launcher.set_cleanup_removed(false);
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher.clone())
+            .with_remote_rest_task_dispatcher(dispatcher)
+            .with_remote_rest_handoff_cleanup_poll_interval(Duration::from_millis(25));
+
+        assert_eq!(
+            executor.reconcile_remote_rest_handoff_cleanup_monitors().await?,
+            1,
+            "terminal empty-session handoff should restart a cleanup retry monitor"
+        );
+        launcher.wait_for_cleanup_count(&session_id, 2).await?;
+        let events = session_store.get_session_events(&session_id).await?;
+        assert!(
+            !remote_rest_handoff_cleanup_completed(&events),
+            "terminal empty-session cleanup returning false must not persist completion: {events:?}"
+        );
+        assert!(
+            executor.has_remote_rest_handoff_cleanup_pending(&session_id).await,
+            "terminal empty-session cleanup returning false must remain pending"
+        );
+
+        launcher.set_cleanup_removed(true);
+        launcher.wait_for_cleanup_count(&session_id, 3).await?;
+        wait_for_m64_remote_rest_handoff_cleanup_completed(&executor, &session_store, &session_id)
+            .await?;
+        let events = session_store.get_session_events(&session_id).await?;
+        assert!(
+            remote_rest_handoff_cleanup_completed(&events),
+            "terminal empty-session cleanup completion should be recorded after a true retry: {events:?}"
+        );
+        assert!(
+            !executor.has_remote_rest_handoff_cleanup_pending(&session_id).await,
+            "successful terminal empty-session retry must clear the pending monitor"
+        );
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "session_id={session_id}\ntarget_rest_url={target_rest_url}\ncleanups={:?}\npending={}\nlog_path={}\n",
+                launcher.cleanups().await,
+                executor.has_remote_rest_handoff_cleanup_pending(&session_id).await,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_start_task_clean_remote_rest_handoff_terminal_stop_defers_cleanup_until_remote_terminal()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_start_task_clean_remote_rest_handoff_terminal_stop_defers_cleanup_until_remote_terminal",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 remote REST handoff terminal stop cleanup deferral test\n",
+        )?;
+
+        let remote_session_id = "remote-session-stop-running";
+        let dispatcher = M64FakeRemoteRestTaskDispatcher::success(
+            "remote-task-stop-running",
+            vec![remote_session_id],
+        );
+        dispatcher.set_session_status(remote_session_id, SessionStatus::Running).await;
+
+        let (executor, launcher, session_id, target_rest_url) =
+            start_m64_remote_rest_handoff_for_cleanup_monitor(
+                "remote_rest_cleanup_terminal_stop",
+                dispatcher.clone(),
+            )
+            .await?;
+
+        dispatcher.wait_for_status_reads(remote_session_id, 1).await?;
+        executor.stop_task(&session_id).await?;
+        assert_eq!(
+            launcher.cleanups().await,
+            Vec::<String>::new(),
+            "terminal stop of a delegated source session must not clean up a running remote target"
+        );
+        let source = executor
+            .session_store
+            .get_session(&session_id)
+            .await?
+            .expect("source session should remain persisted after terminal stop");
+        assert_eq!(source.session.status, SessionStatus::Completed);
+
+        dispatcher.set_session_status(remote_session_id, SessionStatus::Completed).await;
+        launcher.wait_for_cleanup(&session_id).await?;
+        assert_eq!(launcher.cleanups().await, vec![session_id.clone()]);
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "session_id={session_id}\ntarget_rest_url={target_rest_url}\nremote_session_id={remote_session_id}\nstatus_reads={}\ncleanups={:?}\nlog_path={}\n",
+                dispatcher.status_read_count(remote_session_id).await,
+                launcher.cleanups().await,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_start_task_clean_remote_rest_handoff_terminal_cancel_defers_cleanup_until_remote_terminal()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_start_task_clean_remote_rest_handoff_terminal_cancel_defers_cleanup_until_remote_terminal",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 remote REST handoff terminal cancel cleanup deferral test\n",
+        )?;
+
+        let remote_session_id = "remote-session-cancel-running";
+        let dispatcher = M64FakeRemoteRestTaskDispatcher::success(
+            "remote-task-cancel-running",
+            vec![remote_session_id],
+        );
+        dispatcher.set_session_status(remote_session_id, SessionStatus::Running).await;
+
+        let (executor, launcher, session_id, target_rest_url) =
+            start_m64_remote_rest_handoff_for_cleanup_monitor(
+                "remote_rest_cleanup_terminal_cancel",
+                dispatcher.clone(),
+            )
+            .await?;
+
+        dispatcher.wait_for_status_reads(remote_session_id, 1).await?;
+        executor.cancel_task(&session_id).await?;
+        assert_eq!(
+            launcher.cleanups().await,
+            Vec::<String>::new(),
+            "terminal cancel of a delegated source session must not clean up a running remote target"
+        );
+        let source = executor
+            .session_store
+            .get_session(&session_id)
+            .await?
+            .expect("source session should remain persisted after terminal cancel");
+        assert_eq!(source.session.status, SessionStatus::Completed);
+
+        dispatcher.set_session_status(remote_session_id, SessionStatus::Completed).await;
+        launcher.wait_for_cleanup(&session_id).await?;
+        assert_eq!(launcher.cleanups().await, vec![session_id.clone()]);
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "session_id={session_id}\ntarget_rest_url={target_rest_url}\nremote_session_id={remote_session_id}\nstatus_reads={}\ncleanups={:?}\nlog_path={}\n",
+                dispatcher.status_read_count(remote_session_id).await,
+                launcher.cleanups().await,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_start_task_clean_remote_rest_handoff_missing_dispatcher_fails_closed()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_start_task_clean_remote_rest_handoff_missing_dispatcher_fails_closed",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 remote REST handoff missing dispatcher fail-closed test\n",
+        )?;
+
+        let repo_url = "https://example.test/m64-clean-remote-rest-missing-dispatcher.git";
+        let commit = "abc123m64cleanremotemissingdispatcher";
+        let tenant = TenantContext::default();
+        let source_dir = tempfile::tempdir()?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let devcontainer_image = store
+            .record_layer4_branch_starting_point_artifact(
+                &layer4_params_created_at_for_environment(
+                    repo_url,
+                    commit,
+                    Some("refs/heads/main"),
+                    "clean",
+                    "mock/layer4:clean-devcontainer-remote-rest-missing-dispatcher",
+                    StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                        name: "devcontainer".to_string(),
+                    },
+                    chrono::Utc::now(),
+                ),
+            )
+            .await?;
+
+        let target_rest_url = "http://127.0.0.1:65531".to_string();
+        let target_workspace_identity = "remote-workspace://missing-dispatcher".to_string();
+        let launcher = M64FakeImageLauncher::remote_rest_access_point(
+            target_rest_url.clone(),
+            target_workspace_identity.clone(),
+        );
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher.clone())
+            .without_remote_rest_task_dispatcher();
+        let mut request = m64_request_with_runtime(
+            repo_url,
+            "main",
+            commit,
+            Some("clean".to_string()),
+            RuntimeType::Devcontainer,
+        );
+        request.workspace_path = Some(source_dir.path().to_string_lossy().to_string());
+        let session_ids = session_store.create_session(&request).await?;
+        let session_id = &session_ids[0];
+
+        let err = executor
+            .start_task(session_id)
+            .await
+            .expect_err("missing dispatcher must fail closed at task routing");
+
+        let message = err.to_string();
+        assert!(
+            message.contains("no remote REST task dispatcher is configured"),
+            "error should identify missing remote REST dispatcher: {message}"
+        );
+        assert!(
+            message.contains(&target_rest_url),
+            "error should include target REST URL: {message}"
+        );
+        assert!(
+            message.contains(&target_workspace_identity),
+            "error should include target workspace identity: {message}"
+        );
+        let internal = session_store
+            .get_session(session_id)
+            .await?
+            .expect("session should remain persisted after routing failure");
+        assert_eq!(internal.session.status, SessionStatus::Failed);
+        assert_eq!(
+            internal.session.base_snapshot.as_ref().map(|snapshot| &snapshot.id),
+            Some(&devcontainer_image.id)
+        );
+        let events = session_store.get_session_events(session_id).await?;
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, SessionEvent::Status(status) if status.status == SessionStatus::Failed)),
+            "start_task should persist a failed status event: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| {
+                matches!(event, SessionEvent::Error(error) if std::str::from_utf8(&error.message).unwrap_or_default().contains("no remote REST task dispatcher is configured"))
+            }),
+            "start_task should persist an explicit dispatch error event: {events:?}"
+        );
+        assert!(
+            !executor.running_tasks.read().await.contains_key(session_id),
+            "missing remote dispatcher must not create a running task handle"
+        );
+
+        let launch_requests = launcher.requests().await;
+        assert_eq!(launch_requests.len(), 1);
+        assert_eq!(
+            launcher.cleanups().await,
+            vec![session_id.to_string()],
+            "missing dispatcher after provider launch should clean up the retained image launch"
+        );
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "session_id={session_id}\ntarget_rest_url={target_rest_url}\ntarget_workspace_identity={target_workspace_identity}\nerror={message}\nevent_count={}\nlog_path={}\n",
+                events.len(),
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_start_task_clean_remote_rest_handoff_dispatch_failure_fails_closed()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_start_task_clean_remote_rest_handoff_dispatch_failure_fails_closed",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 remote REST handoff dispatch failure fail-closed test\n",
+        )?;
+
+        let repo_url = "https://example.test/m64-clean-remote-rest-dispatch-failure.git";
+        let commit = "abc123m64cleanremotedispatchfailure";
+        let tenant = TenantContext::default();
+        let source_dir = tempfile::tempdir()?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let devcontainer_image = store
+            .record_layer4_branch_starting_point_artifact(
+                &layer4_params_created_at_for_environment(
+                    repo_url,
+                    commit,
+                    Some("refs/heads/main"),
+                    "clean",
+                    "mock/layer4:clean-devcontainer-remote-rest-dispatch-failure",
+                    StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                        name: "devcontainer".to_string(),
+                    },
+                    chrono::Utc::now(),
+                ),
+            )
+            .await?;
+
+        let target_rest_url = "http://127.0.0.1:65532".to_string();
+        let target_workspace_identity = "remote-workspace://dispatch-failure".to_string();
+        let launcher = M64FakeImageLauncher::remote_rest_access_point(
+            target_rest_url.clone(),
+            target_workspace_identity.clone(),
+        );
+        let dispatcher = M64FakeRemoteRestTaskDispatcher::failure("synthetic target outage");
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher.clone())
+            .with_remote_rest_task_dispatcher(dispatcher.clone());
+        let mut request = m64_request_with_runtime(
+            repo_url,
+            "main",
+            commit,
+            Some("clean".to_string()),
+            RuntimeType::Devcontainer,
+        );
+        request.workspace_path = Some(source_dir.path().to_string_lossy().to_string());
+        let session_ids = session_store.create_session(&request).await?;
+        let session_id = &session_ids[0];
+
+        let err = executor
+            .start_task(session_id)
+            .await
+            .expect_err("dispatcher failure must fail closed at task routing");
+
+        let message = err.to_string();
+        assert!(
+            message.contains("remote REST task dispatch to"),
+            "error should identify remote REST dispatch failure: {message}"
+        );
+        assert!(
+            message.contains("synthetic target outage"),
+            "error should include dispatcher failure cause: {message}"
+        );
+        assert!(
+            message.contains(&target_rest_url),
+            "error should include target REST URL: {message}"
+        );
+        assert!(
+            message.contains(&target_workspace_identity),
+            "error should include target workspace identity: {message}"
+        );
+        let internal = session_store
+            .get_session(session_id)
+            .await?
+            .expect("session should remain persisted after dispatch failure");
+        assert_eq!(internal.session.status, SessionStatus::Failed);
+        assert_eq!(
+            internal.session.base_snapshot.as_ref().map(|snapshot| &snapshot.id),
+            Some(&devcontainer_image.id)
+        );
+        let events = session_store.get_session_events(session_id).await?;
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, SessionEvent::Status(status) if status.status == SessionStatus::Failed)),
+            "start_task should persist a failed status event: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| {
+                matches!(event, SessionEvent::Error(error) if std::str::from_utf8(&error.message).unwrap_or_default().contains("synthetic target outage"))
+            }),
+            "start_task should persist an explicit dispatch error event: {events:?}"
+        );
+        assert!(
+            !executor.running_tasks.read().await.contains_key(session_id),
+            "failed remote dispatch must not create a running task handle"
+        );
+
+        let dispatches = dispatcher.requests().await;
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(dispatches[0].target_rest_url, target_rest_url);
+        assert_eq!(
+            dispatches[0].request.workspace_path.as_deref(),
+            Some(target_workspace_identity.as_str())
+        );
+        let launch_requests = launcher.requests().await;
+        assert_eq!(launch_requests.len(), 1);
+        assert_eq!(
+            launcher.cleanups().await,
+            vec![session_id.to_string()],
+            "failed remote dispatch after provider launch should clean up the retained image launch"
+        );
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "session_id={session_id}\ntarget_rest_url={target_rest_url}\ntarget_workspace_identity={target_workspace_identity}\nerror={message}\nevent_count={}\nlog_path={}\n",
+                events.len(),
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_launch_clean_builds_layer4_on_miss_and_fails_closed() -> anyhow::Result<()> {
+        let log_path = m64_log_path("test_launch_clean_builds_layer4_on_miss_and_fails_closed")?;
+        std::fs::write(&log_path, b"starting M64 clean build-on-miss test\n")?;
+
+        let repo_url = "https://example.test/m64-clean-build-on-miss.git";
+        let commit = "abc123m64cleanbuildonmiss";
+        let db = Arc::new(Database::open_in_memory().await?);
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        assert!(
+            store.list_by_repo(repo_url).await?.is_empty(),
+            "test must start with no Layer-4 artifacts"
+        );
+
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let builder = M64LaunchLayer4Builder::new(Arc::clone(&db));
+        let service = m64_launch_build_service(Arc::clone(&db), commit, Arc::clone(&builder));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_launch_layer4_build_service(service);
+        let session_ids = session_store
+            .create_session(&m64_request(
+                repo_url,
+                "main",
+                commit,
+                Some("clean".to_string()),
+            ))
+            .await?;
+        let mut internal =
+            session_store.get_session(&session_ids[0]).await?.expect("session exists");
+
+        let err = executor
+            .provision_workspace(&mut internal.session)
+            .await
+            .expect_err("local runtime must fail closed after selecting built image artifact");
+        let records = store.list_by_repo(repo_url).await?;
+        assert_eq!(
+            records.len(),
+            1,
+            "build-on-miss should record exactly one Layer-4 artifact"
+        );
+        let built = &records[0];
+        let built_artifact_id = built
+            .artifact_identity
+            .as_deref()
+            .expect("built record should include artifact identity");
+        assert_eq!(builder.call_count(), 1);
+
+        let base_snapshot = internal
+            .session
+            .base_snapshot
+            .as_ref()
+            .expect("selected image must be exposed as base snapshot metadata");
+        assert_eq!(base_snapshot.kind, "starting-point-image");
+        assert_eq!(base_snapshot.id, built.id);
+        assert_eq!(base_snapshot.content_id, built_artifact_id);
+        let selection = internal
+            .session
+            .starting_point_selection
+            .as_ref()
+            .expect("selected image must be exposed as first-class metadata");
+        assert_eq!(selection.kind, StartingPointSelectionKind::ImageBacked);
+        assert_eq!(selection.starting_point_id, built.id);
+        assert_eq!(
+            selection.selected_artifact_identity.as_deref(),
+            Some(built_artifact_id)
+        );
+        assert!(
+            selection.fallback_reason.is_none(),
+            "successful image selection should not carry a fallback reason"
+        );
+        assert!(
+            internal.session.starting_point_fallback_reason.is_none(),
+            "successful image selection should not set session fallback metadata"
+        );
+        assert!(
+            err.to_string().contains("no provider-native image launcher"),
+            "unexpected error: {err:#}"
+        );
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "builder_calls={}\nselected_starting_point_id={}\nselected_artifact_id={}\nerror={}\nlog_path={}\n",
+                builder.call_count(),
+                base_snapshot.id,
+                base_snapshot.content_id,
+                err,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_launch_clean_same_key_build_requests_share_layer4_artifact() -> anyhow::Result<()>
+    {
+        let log_path =
+            m64_log_path("test_launch_clean_same_key_build_requests_share_layer4_artifact")?;
+        std::fs::write(&log_path, b"starting M64 clean build coalescing test\n")?;
+
+        let repo_url = "https://example.test/m64-clean-coalesced.git";
+        let commit = "abc123m64cleancoalesced";
+        let db = Arc::new(Database::open_in_memory().await?);
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let gate = M64BuildGate::new();
+        let builder = M64LaunchLayer4Builder::gated(Arc::clone(&db), Arc::clone(&gate));
+        let service = m64_launch_build_service(Arc::clone(&db), commit, Arc::clone(&builder));
+        let executor = Arc::new(
+            TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+                .with_launch_layer4_build_service(service),
+        );
+
+        let first_session_ids = session_store
+            .create_session(&m64_request(
+                repo_url,
+                "main",
+                commit,
+                Some("clean".to_string()),
+            ))
+            .await?;
+        let mut first_internal = session_store
+            .get_session(&first_session_ids[0])
+            .await?
+            .expect("first session exists");
+        let first_executor = Arc::clone(&executor);
+        let first = tokio::spawn(async move {
+            let err = first_executor
+                .provision_workspace(&mut first_internal.session)
+                .await
+                .expect_err("first launch should fail closed after image selection");
+            Ok::<_, anyhow::Error>((first_internal, err.to_string()))
+        });
+
+        timeout(Duration::from_secs(2), gate.wait_started())
+            .await
+            .context("first launch did not enter the fake Layer-4 builder")?;
+        assert!(
+            store.list_by_repo(repo_url).await?.is_empty(),
+            "first build is held open, so the second launch must miss the DB too"
+        );
+
+        let second_session_ids = session_store
+            .create_session(&m64_request(
+                repo_url,
+                "main",
+                commit,
+                Some("clean".to_string()),
+            ))
+            .await?;
+        let mut second_internal = session_store
+            .get_session(&second_session_ids[0])
+            .await?
+            .expect("second session exists");
+        let second_executor = Arc::clone(&executor);
+        let (second_started_tx, second_started_rx) = oneshot::channel();
+        let (second_finished_tx, mut second_finished_rx) = oneshot::channel();
+        let second = tokio::spawn(async move {
+            let _ = second_started_tx.send(());
+            let err = second_executor
+                .provision_workspace(&mut second_internal.session)
+                .await
+                .expect_err("second launch should fail closed after image selection");
+            let _ = second_finished_tx.send(());
+            Ok::<_, anyhow::Error>((second_internal, err.to_string()))
+        });
+
+        timeout(Duration::from_secs(2), second_started_rx)
+            .await
+            .context("second launch task did not start")?
+            .context("second launch task dropped before provisioning")?;
+        tokio::task::yield_now().await;
+        match timeout(Duration::from_millis(100), &mut second_finished_rx).await {
+            Err(_) => {}
+            Ok(_) => panic!("second same-key launch completed while the first build was held open"),
+        }
+        assert_eq!(
+            builder.call_count(),
+            1,
+            "same-key launch should not start a second Layer-4 build while the first is in flight"
+        );
+        assert!(
+            store.list_by_repo(repo_url).await?.is_empty(),
+            "same-key launch should not record a second artifact while the first build is held open"
+        );
+        gate.release();
+
+        let (first_join, second_join) = tokio::join!(first, second);
+        let (first_internal, first_error) = first_join??;
+        let (second_internal, second_error) = second_join??;
+        let records = store.list_by_repo(repo_url).await?;
+        assert_eq!(
+            records.len(),
+            1,
+            "same-key launch builds should share one recorded artifact"
+        );
+        assert_eq!(
+            builder.call_count(),
+            1,
+            "BranchMaintenanceService should coalesce same-key build-on-miss requests"
+        );
+
+        let first_base = first_internal
+            .session
+            .base_snapshot
+            .as_ref()
+            .expect("first launch should expose selected image metadata");
+        let second_base = second_internal
+            .session
+            .base_snapshot
+            .as_ref()
+            .expect("second launch should expose selected image metadata");
+        assert_eq!(first_base.kind, "starting-point-image");
+        assert_eq!(second_base.kind, "starting-point-image");
+        assert_eq!(first_base.id, records[0].id);
+        assert_eq!(second_base.id, records[0].id);
+        assert_eq!(first_base.content_id, second_base.content_id);
+        assert_eq!(
+            first_base.content_id,
+            records[0].artifact_identity.as_deref().expect("recorded artifact identity")
+        );
+        assert_eq!(
+            first_internal
+                .session
+                .starting_point_selection
+                .as_ref()
+                .and_then(|selection| selection.selected_artifact_identity.as_deref()),
+            Some(first_base.content_id.as_str())
+        );
+        assert_eq!(
+            second_internal
+                .session
+                .starting_point_selection
+                .as_ref()
+                .and_then(|selection| selection.selected_artifact_identity.as_deref()),
+            Some(second_base.content_id.as_str())
+        );
+        assert!(first_error.contains("no provider-native image launcher"));
+        assert!(second_error.contains("no provider-native image launcher"));
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "builder_calls={}\nshared_starting_point_id={}\nshared_artifact_id={}\nfirst_error={}\nsecond_error={}\nlog_path={}\n",
+                builder.call_count(),
+                first_base.id,
+                first_base.content_id,
+                first_error,
+                second_error,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_launch_clean_build_failure_sets_explicit_fallback_without_image_metadata()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_launch_clean_build_failure_sets_explicit_fallback_without_image_metadata",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 clean build failure fallback test\n",
+        )?;
+
+        let repo_url = "https://example.test/m64-clean-build-failure.git";
+        let commit = "abc123m64cleanbuildfailure";
+        let db = Arc::new(Database::open_in_memory().await?);
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let builder =
+            M64LaunchLayer4Builder::failing(Arc::clone(&db), "builder unsupported in test");
+        let service = m64_launch_build_service(Arc::clone(&db), commit, Arc::clone(&builder));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_launch_layer4_build_service(service);
+        let session_ids = session_store
+            .create_session(&m64_request(
+                repo_url,
+                "main",
+                commit,
+                Some("clean".to_string()),
+            ))
+            .await?;
+        let mut internal =
+            session_store.get_session(&session_ids[0]).await?.expect("session exists");
+
+        let workspace = executor
+            .provision_workspace(&mut internal.session)
+            .await?
+            .into_local_workspace()?;
+        assert!(
+            workspace.is_none(),
+            "clean build failure should fall back to in-place filesystem selector"
+        );
+        assert_eq!(builder.call_count(), 1);
+        assert!(
+            store.list_by_repo(repo_url).await?.is_empty(),
+            "failing build service must not record an artifact"
+        );
+        let reason = internal
+            .session
+            .starting_point_fallback_reason
+            .as_deref()
+            .expect("build failure should be exposed as session fallback metadata");
+        assert!(
+            reason.contains("launch-time Layer-4 build-on-miss failed"),
+            "fallback reason should identify the build-on-miss failure: {reason}"
+        );
+        assert!(
+            reason.contains("builder unsupported in test"),
+            "fallback reason should include the builder failure: {reason}"
+        );
+        let base_snapshot = internal
+            .session
+            .base_snapshot
+            .as_ref()
+            .expect("clean selector should remain visible as base snapshot metadata");
+        assert_eq!(base_snapshot.kind, "starting-point");
+        assert_eq!(base_snapshot.id, "clean");
+        assert_eq!(
+            base_snapshot.content_id, "",
+            "failed image build must not be exposed as selected image metadata"
+        );
+        assert!(
+            internal.session.starting_point_selection.is_none(),
+            "failed image build must not set first-class selected image metadata"
+        );
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "builder_calls={}\nfallback_reason={reason}\nbase_snapshot_kind={}\nbase_snapshot_id={}\nlog_path={}\n",
+                builder.call_count(),
+                base_snapshot.kind,
+                base_snapshot.id,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_launch_clean_sets_fallback_reason_when_image_artifact_missing()
+    -> anyhow::Result<()> {
+        let log_path =
+            m64_log_path("test_launch_clean_sets_fallback_reason_when_image_artifact_missing")?;
+        std::fs::write(&log_path, b"starting M64 clean fallback reason test\n")?;
+
+        let repo_url = "https://example.test/m64-clean-fallback.git";
+        let commit = "abc123m64cleanfallback";
+        let db = Arc::new(Database::open_in_memory().await?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+        let session_ids = session_store
+            .create_session(&m64_request(
+                repo_url,
+                "main",
+                commit,
+                Some("clean".to_string()),
+            ))
+            .await?;
+        let mut internal =
+            session_store.get_session(&session_ids[0]).await?.expect("session exists");
+
+        let workspace = executor
+            .provision_workspace(&mut internal.session)
+            .await?
+            .into_local_workspace()?;
+        assert!(
+            workspace.is_none(),
+            "in-place provisioning should not prepare a filesystem path"
+        );
+        let reason = internal
+            .session
+            .starting_point_fallback_reason
+            .as_deref()
+            .expect("clean fallback reason should be first-class session metadata");
+        assert_eq!(
+            reason,
+            "no matching image-backed clean starting point artifact found; launch-time Layer-4 build-on-miss is not configured; using filesystem snapshot selector"
+        );
+        let base_snapshot = internal
+            .session
+            .base_snapshot
+            .as_ref()
+            .expect("clean selector should remain visible as base snapshot metadata");
+        assert_eq!(base_snapshot.kind, "starting-point");
+        assert_eq!(base_snapshot.id, "clean");
+        assert_eq!(
+            base_snapshot.content_id, "",
+            "fallback reason must not be overloaded into snapshot content ids"
+        );
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "fallback_reason={reason}\nbase_snapshot_id={}\nlog_path={}\n",
+                base_snapshot.id,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_launch_specific_image_backed_starting_point() -> anyhow::Result<()> {
+        let log_path = m64_log_path("test_launch_specific_image_backed_starting_point")?;
+        std::fs::write(&log_path, b"starting M64 specific image launch test\n")?;
+
+        let repo_url = "https://example.test/m64-specific.git";
+        let commit = "def456m64specific";
+        let db = Arc::new(Database::open_in_memory().await?);
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let other = store
+            .record_layer4_branch_starting_point_artifact(&layer4_params(
+                repo_url,
+                commit,
+                Some("refs/heads/main"),
+                "clean",
+                "mock/layer4:other",
+            ))
+            .await?;
+        let expected = store
+            .record_layer4_branch_starting_point_artifact(&layer4_params(
+                repo_url,
+                commit,
+                Some("refs/heads/main"),
+                "clean",
+                "mock/layer4:specific",
+            ))
+            .await?;
+        assert_ne!(other.id, expected.id);
+
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+        let session_ids = session_store
+            .create_session(&m64_request(
+                repo_url,
+                "main",
+                commit,
+                Some(expected.id.clone()),
+            ))
+            .await?;
+        let mut internal =
+            session_store.get_session(&session_ids[0]).await?.expect("session exists");
+
+        let err = executor
+            .provision_workspace(&mut internal.session)
+            .await
+            .expect_err("local runtime must fail closed after selecting specific image artifact");
+        let base_snapshot = internal
+            .session
+            .base_snapshot
+            .as_ref()
+            .expect("selected image must be exposed as base snapshot metadata");
+
+        assert_eq!(base_snapshot.kind, "starting-point-image");
+        assert_eq!(base_snapshot.id, expected.id);
+        assert_eq!(
+            base_snapshot.content_id,
+            expected.artifact_identity.as_deref().unwrap_or_default()
+        );
+        assert!(
+            err.to_string().contains("mock-image:mock/layer4:specific"),
+            "unexpected error: {err:#}"
+        );
+        std::fs::write(
+            &log_path,
+            format!(
+                "selected_starting_point_id={}\nselected_artifact_id={}\nlog_path={}\n",
+                base_snapshot.id,
+                base_snapshot.content_id,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_launch_specific_image_backed_starting_point_rejects_runtime_mismatch()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_launch_specific_image_backed_starting_point_rejects_runtime_mismatch",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M66 exact image runtime mismatch regression test\n",
+        )?;
+
+        let repo_url = "https://example.test/m66-specific-runtime-mismatch.git";
+        let commit = "def456m66specificruntimemismatch";
+        let tenant = TenantContext::default();
+        let source_dir = tempfile::tempdir()?;
+        let launched_dir = tempfile::tempdir()?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let devcontainer_image = store
+            .record_layer4_branch_starting_point_artifact(
+                &layer4_params_created_at_for_environment(
+                    repo_url,
+                    commit,
+                    Some("refs/heads/main"),
+                    "clean",
+                    "mock/layer4:specific-devcontainer",
+                    StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                        name: "devcontainer".to_string(),
+                    },
+                    chrono::Utc::now(),
+                ),
+            )
+            .await?;
+
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let launcher = M64FakeImageLauncher::new(launched_dir.path().to_path_buf());
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher.clone());
+        let mut request = m64_request_with_runtime(
+            repo_url,
+            "main",
+            commit,
+            Some(devcontainer_image.id.clone()),
+            RuntimeType::Local,
+        );
+        request.workspace_path = Some(source_dir.path().to_string_lossy().to_string());
+        let session_ids = session_store.create_session(&request).await?;
+        let mut internal =
+            session_store.get_session(&session_ids[0]).await?.expect("session exists");
+
+        let err = executor
+            .provision_workspace(&mut internal.session)
+            .await
+            .expect_err("runtime-incompatible exact image ID must fail closed");
+        assert!(
+            err.to_string().contains("is not compatible with the target runtime"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            !matches!(
+                internal.session.base_snapshot.as_ref().map(|snapshot| snapshot.kind.as_str()),
+                Some("starting-point-image")
+            ),
+            "runtime-incompatible exact image must not be exposed as a selected base snapshot"
+        );
+        assert!(
+            !matches!(
+                internal
+                    .session
+                    .starting_point_selection
+                    .as_ref()
+                    .map(|selection| &selection.kind),
+                Some(StartingPointSelectionKind::ImageBacked)
+            ),
+            "runtime-incompatible exact image must not be exposed as a selected starting point"
+        );
+        assert!(
+            launcher.requests().await.is_empty(),
+            "runtime-incompatible exact image must be rejected before provider launch"
+        );
+        let unused = store
+            .get(&devcontainer_image.id)
+            .await?
+            .expect("devcontainer starting point exists");
+        assert_eq!(unused.use_count, 0);
+        assert_eq!(unused.artifact_use_count, Some(0));
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "rejected_starting_point_id={}\nerror={err}\nlog_path={}\n",
+                devcontainer_image.id,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_launch_specific_image_backed_starting_point_with_injected_launcher()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_launch_specific_image_backed_starting_point_with_injected_launcher",
+        )?;
+        std::fs::write(&log_path, b"starting M64 injected image launcher test\n")?;
+
+        let repo_url = "https://example.test/m64-specific-injected.git";
+        let commit = "def456m64specificinjected";
+        let tenant = TenantContext::default();
+        let source_dir = tempfile::tempdir()?;
+        let launched_dir = tempfile::tempdir()?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let expected = store
+            .record_layer4_branch_starting_point_artifact(&layer4_params(
+                repo_url,
+                commit,
+                Some("refs/heads/main"),
+                "clean",
+                "mock/layer4:specific-injected",
+            ))
+            .await?;
+
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let launcher = M64FakeImageLauncher::new(launched_dir.path().to_path_buf());
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher.clone());
+        let mut request = m64_request(repo_url, "main", commit, Some(expected.id.clone()));
+        request.project_id = Some("m64-project".to_string());
+        request.workspace_path = Some(source_dir.path().to_string_lossy().to_string());
+        let session_ids = session_store.create_session(&request).await?;
+        let mut internal =
+            session_store.get_session(&session_ids[0]).await?.expect("session exists");
+
+        let workspace = executor
+            .provision_workspace(&mut internal.session)
+            .await?
+            .into_local_workspace()?;
+        assert_eq!(
+            workspace.as_deref(),
+            Some(launched_dir.path()),
+            "launcher workspace path should be returned for execution"
+        );
+
+        let base_snapshot = internal
+            .session
+            .base_snapshot
+            .as_ref()
+            .expect("selected image must be exposed as base snapshot metadata");
+        assert_eq!(base_snapshot.kind, "starting-point-image");
+        assert_eq!(base_snapshot.id, expected.id);
+        assert_eq!(
+            base_snapshot.content_id,
+            expected.artifact_identity.as_deref().unwrap_or_default()
+        );
+        let selection = internal
+            .session
+            .starting_point_selection
+            .as_ref()
+            .expect("selected image must be exposed as first-class metadata");
+        assert_eq!(selection.kind, StartingPointSelectionKind::ImageBacked);
+        assert_eq!(selection.starting_point_id, expected.id);
+        assert_eq!(
+            selection.selected_artifact_identity.as_deref(),
+            expected.artifact_identity.as_deref()
+        );
+        assert!(selection.fallback_reason.is_none());
+        assert!(internal.session.starting_point_fallback_reason.is_none());
+
+        let launch_requests = launcher.requests().await;
+        assert_eq!(
+            launch_requests.len(),
+            1,
+            "exactly one provider-native launch should be requested"
+        );
+        let launch_request = &launch_requests[0];
+        assert_eq!(
+            launch_request.session_id.as_deref(),
+            Some(session_ids[0].as_str())
+        );
+        assert_eq!(launch_request.tenant, TenantContext::default());
+        assert_eq!(launch_request.project_id.as_deref(), Some("m64-project"));
+        assert_eq!(launch_request.runtime_type, RuntimeType::Local);
+        assert_eq!(launch_request.source_workspace_path, source_dir.path());
+        assert_eq!(launch_request.working_copy_mode, WorkingCopyMode::InPlace);
+        assert_eq!(launch_request.selected_starting_point_id, expected.id);
+        assert_eq!(
+            launch_request.selected_artifact_id.as_str(),
+            expected.artifact_identity.as_deref().unwrap_or_default()
+        );
+        assert_eq!(
+            launch_request.artifact_kind,
+            StartingPointArtifactKind::OciImage
+        );
+        assert_eq!(launch_request.provider_ref.provider, "mock-image");
+        assert_eq!(
+            launch_request.provider_ref.reference,
+            "mock/layer4:specific-injected"
+        );
+
+        let used = store.get(&expected.id).await?.expect("starting point exists");
+        assert_eq!(used.use_count, 1);
+        assert_eq!(used.artifact_use_count, Some(1));
+        assert!(used.last_used_at.is_some());
+        assert!(used.artifact_last_used_at.is_some());
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "session_id={}\nsource_path={}\nworkspace_path={}\nprovider_ref={}:{}\nuse_count={}\nlog_path={}\n",
+                session_ids[0],
+                launch_request.source_workspace_path.display(),
+                launched_dir.path().display(),
+                launch_request.provider_ref.provider,
+                launch_request.provider_ref.reference,
+                used.use_count,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_launch_multi_agent_image_starting_point_uses_shared_artifact_with_isolated_workspaces()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_launch_multi_agent_image_starting_point_uses_shared_artifact_with_isolated_workspaces",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 multi-agent injected image launcher test\n",
+        )?;
+
+        let repo_url = "https://example.test/m64-multi-agent-injected.git";
+        let commit = "def456m64multiagent";
+        let tenant = TenantContext::default();
+        let source_dir = tempfile::tempdir()?;
+        let launched_root = tempfile::tempdir()?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let expected = store
+            .record_layer4_branch_starting_point_artifact(&layer4_params(
+                repo_url,
+                commit,
+                Some("refs/heads/main"),
+                "clean",
+                "mock/layer4:multi-agent-injected",
+            ))
+            .await?;
+        let expected_artifact_id = expected
+            .artifact_identity
+            .as_deref()
+            .expect("test artifact should include an identity");
+
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let launcher = M64FakeImageLauncher::isolated_under(launched_root.path().to_path_buf());
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher.clone());
+        let mut request = m64_request(repo_url, "main", commit, Some("clean".to_string()));
+        request.project_id = Some("m64-multi-agent-project".to_string());
+        request.workspace_path = Some(source_dir.path().to_string_lossy().to_string());
+        request.agents[0].count = 3;
+
+        let session_ids = session_store.create_session(&request).await?;
+        assert_eq!(
+            session_ids.len(),
+            3,
+            "agent count should expand into three sessions"
+        );
+
+        let mut workspace_paths = Vec::new();
+        for session_id in &session_ids {
+            let mut internal = session_store
+                .get_session(session_id)
+                .await?
+                .expect("multi-agent session exists");
+            let workspace = executor
+                .provision_workspace(&mut internal.session)
+                .await?
+                .into_local_workspace()?
+                .expect("provider-native image launcher should return a workspace path");
+            assert!(
+                workspace.starts_with(launched_root.path()),
+                "fake launcher workspace should be under its isolated root: {}",
+                workspace.display()
+            );
+            assert!(
+                workspace.is_dir(),
+                "fake launcher should create a writable workspace directory: {}",
+                workspace.display()
+            );
+            let marker_path = workspace.join("session-marker.txt");
+            std::fs::write(&marker_path, session_id)?;
+            assert_eq!(std::fs::read_to_string(&marker_path)?, *session_id);
+            workspace_paths.push(workspace);
+
+            let base_snapshot = internal
+                .session
+                .base_snapshot
+                .as_ref()
+                .expect("selected image must be exposed as base snapshot metadata");
+            assert_eq!(base_snapshot.kind, "starting-point-image");
+            assert_eq!(base_snapshot.id, expected.id);
+            assert_eq!(base_snapshot.content_id, expected_artifact_id);
+
+            let selection = internal
+                .session
+                .starting_point_selection
+                .as_ref()
+                .expect("selected image must be exposed as first-class metadata");
+            assert_eq!(selection.kind, StartingPointSelectionKind::ImageBacked);
+            assert_eq!(selection.starting_point_id, expected.id);
+            assert_eq!(
+                selection.selected_artifact_identity.as_deref(),
+                Some(expected_artifact_id)
+            );
+            assert!(selection.fallback_reason.is_none());
+            assert!(internal.session.starting_point_fallback_reason.is_none());
+        }
+
+        let unique_workspace_paths: HashSet<_> = workspace_paths.iter().collect();
+        assert_eq!(
+            unique_workspace_paths.len(),
+            session_ids.len(),
+            "each session should receive a distinct writable workspace path"
+        );
+
+        let launch_requests = launcher.requests().await;
+        assert_eq!(
+            launch_requests.len(),
+            session_ids.len(),
+            "each session should request exactly one provider-native launch"
+        );
+        let launch_requests_by_session: HashMap<_, _> = launch_requests
+            .iter()
+            .map(|request| {
+                (
+                    request
+                        .session_id
+                        .as_deref()
+                        .expect("launch request should include session id")
+                        .to_string(),
+                    request,
+                )
+            })
+            .collect();
+        for session_id in &session_ids {
+            let launch_request = launch_requests_by_session
+                .get(session_id)
+                .unwrap_or_else(|| panic!("missing launch request for session {session_id}"));
+            assert_eq!(launch_request.tenant, TenantContext::default());
+            assert_eq!(
+                launch_request.project_id.as_deref(),
+                Some("m64-multi-agent-project")
+            );
+            assert_eq!(launch_request.runtime_type, RuntimeType::Local);
+            assert_eq!(launch_request.source_workspace_path, source_dir.path());
+            assert_eq!(launch_request.working_copy_mode, WorkingCopyMode::InPlace);
+            assert_eq!(launch_request.selected_starting_point_id, expected.id);
+            assert_eq!(launch_request.selected_artifact_id, expected_artifact_id);
+            assert_eq!(
+                launch_request.artifact_kind,
+                StartingPointArtifactKind::OciImage
+            );
+            assert_eq!(launch_request.provider_ref.provider, "mock-image");
+            assert_eq!(
+                launch_request.provider_ref.reference,
+                "mock/layer4:multi-agent-injected"
+            );
+        }
+
+        let used = store.get(&expected.id).await?.expect("starting point exists");
+        let expected_usage_count =
+            i64::try_from(session_ids.len()).expect("session count fits i64");
+        assert_eq!(used.use_count, expected_usage_count);
+        assert_eq!(used.artifact_use_count, Some(expected_usage_count));
+        assert!(used.last_used_at.is_some());
+        assert!(used.artifact_last_used_at.is_some());
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "sessions={}\nshared_starting_point_id={}\nshared_artifact_id={}\nworkspace_paths={:?}\nuse_count={}\nlog_path={}\n",
+                session_ids.join(","),
+                expected.id,
+                expected_artifact_id,
+                workspace_paths,
+                used.use_count,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_rest_source_only_delta_applier_requires_target_rest_url() -> anyhow::Result<()> {
+        let log_path =
+            m64_log_path("test_rest_source_only_delta_applier_requires_target_rest_url")?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 REST source-only delta missing URL fail-closed test\n",
+        )?;
+
+        let source_dir = tempfile::tempdir()?;
+        let target_dir = tempfile::tempdir()?;
+        let applier = RestSourceOnlyDeltaApplier::new();
+
+        let err = applier
+            .apply_source_only_delta(SourceOnlyDeltaApplyRequest {
+                session_id: Some("m64-rest-missing-url".to_string()),
+                tenant: TenantContext::default(),
+                project_id: Some("m64-rest-project".to_string()),
+                runtime_type: RuntimeType::Devcontainer,
+                source_workspace_path: source_dir.path().to_path_buf(),
+                target_workspace_path: target_dir.path().to_path_buf(),
+                delta_apply_rest_url: None,
+                selected_dirty_starting_point_id: "dirty-sp".to_string(),
+                selected_dirty_artifact_id: "dirty-artifact".to_string(),
+                selected_clean_starting_point_id: "clean-sp".to_string(),
+                selected_clean_artifact_id: "clean-artifact".to_string(),
+                delta: m64_empty_workspace_delta(),
+            })
+            .await
+            .expect_err("REST source-only delta applier must require a target REST URL");
+
+        assert!(
+            err.to_string().contains("requires a target REST URL"),
+            "unexpected error: {err:#}"
+        );
+        std::fs::write(
+            &log_path,
+            format!("error={}\nlog_path={}\n", err, log_path.display()),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_rest_source_only_delta_applier_fails_closed_on_remote_conflict()
+    -> anyhow::Result<()> {
+        let log_path =
+            m64_log_path("test_rest_source_only_delta_applier_fails_closed_on_remote_conflict")?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 REST source-only delta remote conflict fail-closed test\n",
+        )?;
+
+        let (base_url, state, server_handle) =
+            start_m64_remote_delta_server(M64RemoteDeltaApplyResponse {
+                success: false,
+                layers_applied: 1,
+                untracked_files_written: 0,
+                binary_files_written: 0,
+                error: Some("patch failed".to_string()),
+                conflict_layer: Some("unstaged".to_string()),
+            })
+            .await?;
+        let source_dir = tempfile::tempdir()?;
+        let target_dir = tempfile::tempdir()?;
+        let applier = RestSourceOnlyDeltaApplier::new();
+
+        let err = applier
+            .apply_source_only_delta(SourceOnlyDeltaApplyRequest {
+                session_id: Some("m64-rest-conflict".to_string()),
+                tenant: TenantContext::default(),
+                project_id: Some("m64-rest-project".to_string()),
+                runtime_type: RuntimeType::Devcontainer,
+                source_workspace_path: source_dir.path().to_path_buf(),
+                target_workspace_path: target_dir.path().to_path_buf(),
+                delta_apply_rest_url: Some(base_url),
+                selected_dirty_starting_point_id: "dirty-sp".to_string(),
+                selected_dirty_artifact_id: "dirty-artifact".to_string(),
+                selected_clean_starting_point_id: "clean-sp".to_string(),
+                selected_clean_artifact_id: "clean-artifact".to_string(),
+                delta: m64_empty_workspace_delta(),
+            })
+            .await
+            .expect_err("REST source-only delta applier must fail closed on success=false");
+
+        assert!(
+            err.to_string().contains("remote source-only delta application failed"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            err.to_string().contains("conflict layer: unstaged"),
+            "error should include conflict layer: {err:#}"
+        );
+        let received = state.received.lock().await;
+        assert_eq!(
+            received.len(),
+            1,
+            "mock remote endpoint should be called once"
+        );
+        assert_eq!(
+            received[0].workspace_path,
+            target_dir.path().to_string_lossy().to_string()
+        );
+        drop(received);
+        server_handle.abort();
+        std::fs::write(
+            &log_path,
+            format!("error={}\nlog_path={}\n", err, log_path.display()),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_launch_dirty_cross_environment_source_only_delta_success() -> anyhow::Result<()> {
+        let log_path =
+            m64_log_path("test_launch_dirty_cross_environment_source_only_delta_success")?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 dirty cross-environment source-only delta success test\n",
+        )?;
+
+        let source_dir = tempfile::tempdir()?;
+        let source_path = source_dir.path();
+        m64_git(source_path, &["init", "--quiet"])?;
+        m64_git(source_path, &["checkout", "-b", "main"])?;
+        m64_git(source_path, &["config", "user.email", "m64@example.test"])?;
+        m64_git(source_path, &["config", "user.name", "M64 Test"])?;
+        std::fs::write(source_path.join("src.txt"), "clean source\n")?;
+        std::fs::write(source_path.join("staged.txt"), "clean staged\n")?;
+        m64_git(source_path, &["add", "src.txt", "staged.txt"])?;
+        m64_git(source_path, &["commit", "--quiet", "-m", "initial"])?;
+        let ancestor_commit = m64_git(source_path, &["rev-parse", "HEAD"])?;
+
+        std::fs::write(
+            source_path.join("committed.txt"),
+            "committed dirty source\n",
+        )?;
+        m64_git(source_path, &["add", "committed.txt"])?;
+        m64_git(source_path, &["commit", "--quiet", "-m", "committed delta"])?;
+        let dirty_commit = m64_git(source_path, &["rev-parse", "HEAD"])?;
+
+        std::fs::write(source_path.join("src.txt"), "dirty source\n")?;
+        std::fs::write(source_path.join("staged.txt"), "dirty staged\n")?;
+        m64_git(source_path, &["add", "staged.txt"])?;
+        std::fs::write(
+            source_path.join("untracked.txt"),
+            "not copied by source-only delta\n",
+        )?;
+
+        let repo_url = "https://example.test/m64-dirty-cross-env-success.git";
+        let db = Arc::new(Database::open_in_memory().await?);
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let dirty_image = store
+            .record_layer4_branch_starting_point_artifact(&layer4_params(
+                repo_url,
+                &dirty_commit,
+                Some("refs/heads/main"),
+                "dirty",
+                "mock/layer4:dirty-local-host-success",
+            ))
+            .await?;
+        let clean_image = store
+            .record_layer4_branch_starting_point_artifact(
+                &layer4_params_created_at_for_environment(
+                    repo_url,
+                    &ancestor_commit,
+                    Some("refs/heads/main"),
+                    "clean",
+                    "mock/layer4:clean-devcontainer-success",
+                    StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                        name: "devcontainer".to_string(),
+                    },
+                    chrono::Utc::now(),
+                ),
+            )
+            .await?;
+
+        let launched_root = tempfile::tempdir()?;
+        let launched_workspace = launched_root.path().join("workspace");
+        let launcher =
+            M64CloningImageLauncher::new(launched_workspace.clone(), ancestor_commit.clone());
+        let applier = M64FakeSourceOnlyDeltaApplier::new();
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher.clone())
+            .with_source_only_delta_applier(applier.clone());
+        let mut request = m64_request_with_runtime(
+            repo_url,
+            "main",
+            &dirty_commit,
+            Some("dirty".to_string()),
+            RuntimeType::Devcontainer,
+        );
+        request.workspace_path = Some(source_path.to_string_lossy().to_string());
+        let session_ids = session_store.create_session(&request).await?;
+        let mut internal =
+            session_store.get_session(&session_ids[0]).await?.expect("session exists");
+
+        let workspace = executor
+            .provision_workspace(&mut internal.session)
+            .await?
+            .into_local_workspace()?
+            .expect("cross-environment dirty launch should return a materialized workspace");
+        assert_eq!(workspace, launched_workspace);
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("src.txt"))?,
+            "dirty source\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("staged.txt"))?,
+            "dirty staged\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("committed.txt"))?,
+            "committed dirty source\n"
+        );
+        assert!(
+            !workspace.join("untracked.txt").exists(),
+            "source-only delta should not copy untracked host files"
+        );
+        let status = m64_git(&workspace, &["status", "--short"])?;
+        let unstaged_diff = m64_git(&workspace, &["diff", "--", "src.txt"])?;
+        let staged_diff = m64_git(&workspace, &["diff", "--cached", "--", "staged.txt"])?;
+        assert!(
+            unstaged_diff.contains("dirty source"),
+            "unstaged source change should remain unstaged after apply: {unstaged_diff:?}"
+        );
+        assert!(
+            staged_diff.contains("dirty staged"),
+            "staged source change should remain staged after apply: {staged_diff:?}"
+        );
+
+        let base_snapshot = internal
+            .session
+            .base_snapshot
+            .as_ref()
+            .expect("selected dirty image must be exposed as base snapshot metadata");
+        assert_eq!(base_snapshot.kind, "starting-point-image");
+        assert_eq!(base_snapshot.id, dirty_image.id);
+        assert_eq!(
+            base_snapshot.content_id,
+            dirty_image.artifact_identity.as_deref().unwrap_or_default()
+        );
+        let selection = internal
+            .session
+            .starting_point_selection
+            .as_ref()
+            .expect("selected dirty image must be exposed as first-class metadata");
+        assert_eq!(selection.kind, StartingPointSelectionKind::ImageBacked);
+        assert_eq!(selection.starting_point_id, dirty_image.id);
+        assert_eq!(
+            selection.selected_artifact_identity.as_deref(),
+            dirty_image.artifact_identity.as_deref()
+        );
+
+        let launch_requests = launcher.requests().await;
+        assert_eq!(launch_requests.len(), 1);
+        let launch_request = &launch_requests[0];
+        assert_eq!(launch_request.runtime_type, RuntimeType::Devcontainer);
+        assert_eq!(launch_request.selected_starting_point_id, clean_image.id);
+        assert_eq!(
+            launch_request.selected_artifact_id.as_str(),
+            clean_image.artifact_identity.as_deref().unwrap_or_default()
+        );
+        assert_eq!(
+            launch_request.provider_ref.reference,
+            "mock/layer4:clean-devcontainer-success"
+        );
+
+        let apply_requests = applier.requests().await;
+        assert_eq!(apply_requests.len(), 1);
+        let apply_request = &apply_requests[0];
+        assert_eq!(apply_request.delta.ancestor_commit, ancestor_commit);
+        assert_eq!(apply_request.delta.head_commit, dirty_commit);
+        assert_eq!(
+            apply_request.selected_dirty_starting_point_id,
+            dirty_image.id
+        );
+        assert_eq!(
+            apply_request.selected_clean_starting_point_id,
+            clean_image.id
+        );
+        assert!(
+            apply_request
+                .delta
+                .committed_patch
+                .as_deref()
+                .is_some_and(|patch| patch.contains("committed dirty source")),
+            "computed delta should include committed changes since the nearest clean ancestor"
+        );
+        assert!(
+            apply_request
+                .delta
+                .unstaged_patch
+                .as_deref()
+                .is_some_and(|patch| patch.contains("dirty source")),
+            "computed delta should include the unstaged tracked source change"
+        );
+        assert!(
+            apply_request
+                .delta
+                .staged_patch
+                .as_deref()
+                .is_some_and(|patch| patch.contains("dirty staged")),
+            "computed delta should include the staged tracked source change"
+        );
+        assert!(
+            apply_request.delta.untracked_files.is_empty(),
+            "source-only delta should exclude untracked files"
+        );
+
+        let used_dirty = store.get(&dirty_image.id).await?.expect("dirty image exists");
+        let used_clean = store.get(&clean_image.id).await?.expect("clean image exists");
+        assert_eq!(used_dirty.use_count, 1);
+        assert_eq!(used_clean.use_count, 1);
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "dirty_starting_point_id={}\nclean_starting_point_id={}\nancestor_commit={}\ndirty_commit={}\nworkspace_path={}\nstatus={:?}\nlog_path={}\n",
+                dirty_image.id,
+                clean_image.id,
+                ancestor_commit,
+                dirty_commit,
+                workspace.display(),
+                status,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_launch_dirty_cross_environment_source_only_delta_uses_remote_rest_applier()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_launch_dirty_cross_environment_source_only_delta_uses_remote_rest_applier",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 dirty cross-environment REST source-only delta test\n",
+        )?;
+
+        let source_dir = tempfile::tempdir()?;
+        let source_path = source_dir.path();
+        m64_git(source_path, &["init", "--quiet"])?;
+        m64_git(source_path, &["checkout", "-b", "main"])?;
+        m64_git(source_path, &["config", "user.email", "m64@example.test"])?;
+        m64_git(source_path, &["config", "user.name", "M64 Test"])?;
+        std::fs::write(source_path.join("src.txt"), "clean source\n")?;
+        std::fs::write(source_path.join("staged.txt"), "clean staged\n")?;
+        m64_git(source_path, &["add", "src.txt", "staged.txt"])?;
+        m64_git(source_path, &["commit", "--quiet", "-m", "initial"])?;
+        let ancestor_commit = m64_git(source_path, &["rev-parse", "HEAD"])?;
+
+        std::fs::write(
+            source_path.join("committed.txt"),
+            "committed dirty source\n",
+        )?;
+        m64_git(source_path, &["add", "committed.txt"])?;
+        m64_git(source_path, &["commit", "--quiet", "-m", "committed delta"])?;
+        let dirty_commit = m64_git(source_path, &["rev-parse", "HEAD"])?;
+
+        std::fs::write(source_path.join("src.txt"), "dirty source\n")?;
+        std::fs::write(source_path.join("staged.txt"), "dirty staged\n")?;
+        m64_git(source_path, &["add", "staged.txt"])?;
+
+        let repo_url = "https://example.test/m64-dirty-cross-env-rest-success.git";
+        let db = Arc::new(Database::open_in_memory().await?);
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let dirty_image = store
+            .record_layer4_branch_starting_point_artifact(&layer4_params(
+                repo_url,
+                &dirty_commit,
+                Some("refs/heads/main"),
+                "dirty",
+                "mock/layer4:dirty-local-host-rest-success",
+            ))
+            .await?;
+        let clean_image = store
+            .record_layer4_branch_starting_point_artifact(
+                &layer4_params_created_at_for_environment(
+                    repo_url,
+                    &ancestor_commit,
+                    Some("refs/heads/main"),
+                    "clean",
+                    "mock/layer4:clean-devcontainer-rest-success",
+                    StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                        name: "devcontainer".to_string(),
+                    },
+                    chrono::Utc::now(),
+                ),
+            )
+            .await?;
+
+        let (base_url, remote_state, server_handle) =
+            start_m64_remote_delta_server(M64RemoteDeltaApplyResponse {
+                success: true,
+                layers_applied: 3,
+                untracked_files_written: 0,
+                binary_files_written: 0,
+                error: None,
+                conflict_layer: None,
+            })
+            .await?;
+        let launched_root = tempfile::tempdir()?;
+        let launched_workspace = launched_root.path().join("workspace");
+        let launcher =
+            M64CloningImageLauncher::new(launched_workspace.clone(), ancestor_commit.clone())
+                .with_delta_apply_rest_url(base_url.clone());
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher.clone())
+            .with_source_only_delta_applier(Arc::new(RestSourceOnlyDeltaApplier::new()));
+        let mut request = m64_request_with_runtime(
+            repo_url,
+            "main",
+            &dirty_commit,
+            Some("dirty".to_string()),
+            RuntimeType::Devcontainer,
+        );
+        request.workspace_path = Some(source_path.to_string_lossy().to_string());
+        let session_ids = session_store.create_session(&request).await?;
+        let mut internal =
+            session_store.get_session(&session_ids[0]).await?.expect("session exists");
+
+        let workspace = executor
+            .provision_workspace(&mut internal.session)
+            .await?
+            .into_local_workspace()?
+            .expect("cross-environment dirty launch should return a materialized workspace");
+
+        assert_eq!(workspace, launched_workspace);
+        let received = remote_state.received.lock().await;
+        assert_eq!(
+            received.len(),
+            1,
+            "remote delta endpoint should receive one request"
+        );
+        let remote_request = &received[0];
+        assert_eq!(
+            remote_request.workspace_path,
+            launched_workspace.to_string_lossy().to_string()
+        );
+        assert_eq!(remote_request.delta.ancestor_commit, ancestor_commit);
+        assert_eq!(remote_request.delta.head_commit, dirty_commit);
+        assert!(
+            remote_request
+                .delta
+                .committed_patch
+                .as_deref()
+                .is_some_and(|patch| patch.contains("committed dirty source")),
+            "remote delta request should include committed source-only changes"
+        );
+        assert!(
+            remote_request
+                .delta
+                .staged_patch
+                .as_deref()
+                .is_some_and(|patch| patch.contains("dirty staged")),
+            "remote delta request should include staged source-only changes"
+        );
+        assert!(
+            remote_request
+                .delta
+                .unstaged_patch
+                .as_deref()
+                .is_some_and(|patch| patch.contains("dirty source")),
+            "remote delta request should include unstaged source-only changes"
+        );
+        drop(received);
+
+        let launch_requests = launcher.requests().await;
+        assert_eq!(launch_requests.len(), 1);
+        assert_eq!(
+            launch_requests[0].selected_starting_point_id,
+            clean_image.id
+        );
+        assert_eq!(
+            internal.session.base_snapshot.as_ref().map(|s| &s.id),
+            Some(&dirty_image.id)
+        );
+
+        server_handle.abort();
+        std::fs::write(
+            &log_path,
+            format!(
+                "dirty_starting_point_id={}\nclean_starting_point_id={}\nrest_url={}\nworkspace_path={}\nlog_path={}\n",
+                dirty_image.id,
+                clean_image.id,
+                base_url,
+                workspace.display(),
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_start_task_dirty_remote_rest_source_only_delta_applies_then_dispatches()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_start_task_dirty_remote_rest_source_only_delta_applies_then_dispatches",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 dirty remote REST source-only delta dispatch test\n",
+        )?;
+
+        let source_dir = tempfile::tempdir()?;
+        let source_path = source_dir.path();
+        m64_git(source_path, &["init", "--quiet"])?;
+        m64_git(source_path, &["checkout", "-b", "main"])?;
+        m64_git(source_path, &["config", "user.email", "m64@example.test"])?;
+        m64_git(source_path, &["config", "user.name", "M64 Test"])?;
+        std::fs::write(source_path.join("src.txt"), "clean source\n")?;
+        std::fs::write(source_path.join("staged.txt"), "clean staged\n")?;
+        m64_git(source_path, &["add", "src.txt", "staged.txt"])?;
+        m64_git(source_path, &["commit", "--quiet", "-m", "initial"])?;
+        let ancestor_commit = m64_git(source_path, &["rev-parse", "HEAD"])?;
+
+        std::fs::write(
+            source_path.join("committed.txt"),
+            "committed dirty source\n",
+        )?;
+        m64_git(source_path, &["add", "committed.txt"])?;
+        m64_git(source_path, &["commit", "--quiet", "-m", "committed delta"])?;
+        let dirty_commit = m64_git(source_path, &["rev-parse", "HEAD"])?;
+        std::fs::write(source_path.join("src.txt"), "dirty source\n")?;
+        std::fs::write(source_path.join("staged.txt"), "dirty staged\n")?;
+        m64_git(source_path, &["add", "staged.txt"])?;
+
+        let repo_url = "https://example.test/m64-dirty-remote-rest-start-task.git";
+        let db = Arc::new(Database::open_in_memory().await?);
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let dirty_image = store
+            .record_layer4_branch_starting_point_artifact(&layer4_params(
+                repo_url,
+                &dirty_commit,
+                Some("refs/heads/main"),
+                "dirty",
+                "mock/layer4:dirty-local-host-remote-rest-start-task",
+            ))
+            .await?;
+        let clean_image = store
+            .record_layer4_branch_starting_point_artifact(
+                &layer4_params_created_at_for_environment(
+                    repo_url,
+                    &ancestor_commit,
+                    Some("refs/heads/main"),
+                    "clean",
+                    "mock/layer4:clean-devcontainer-remote-rest-start-task",
+                    StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                        name: "devcontainer".to_string(),
+                    },
+                    chrono::Utc::now(),
+                ),
+            )
+            .await?;
+
+        let (base_url, remote_state, server_handle) =
+            start_m64_remote_delta_server(M64RemoteDeltaApplyResponse {
+                success: true,
+                layers_applied: 3,
+                untracked_files_written: 0,
+                binary_files_written: 0,
+                error: None,
+                conflict_layer: None,
+            })
+            .await?;
+        let target_workspace_identity = "remote-workspace://dirty-start-task".to_string();
+        let launcher = M64FakeImageLauncher::remote_rest_access_point(
+            base_url.clone(),
+            target_workspace_identity.clone(),
+        );
+        let dispatcher = M64FakeRemoteRestTaskDispatcher::success(
+            "remote-task-dirty",
+            vec!["remote-session-dirty"],
+        );
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher.clone())
+            .with_source_only_delta_applier(Arc::new(RestSourceOnlyDeltaApplier::new()))
+            .with_remote_rest_task_dispatcher(dispatcher.clone());
+        let mut request = m64_request_with_runtime(
+            repo_url,
+            "main",
+            &dirty_commit,
+            Some("dirty".to_string()),
+            RuntimeType::Devcontainer,
+        );
+        request.workspace_path = Some(source_path.to_string_lossy().to_string());
+        let session_ids = session_store.create_session(&request).await?;
+        let session_id = &session_ids[0];
+
+        executor.start_task(session_id).await?;
+
+        let received = remote_state.received.lock().await;
+        assert_eq!(
+            received.len(),
+            1,
+            "dirty remote handoff should apply the source-only delta before task dispatch"
+        );
+        let remote_request = &received[0];
+        assert_eq!(remote_request.workspace_path, target_workspace_identity);
+        assert_eq!(remote_request.delta.ancestor_commit, ancestor_commit);
+        assert_eq!(remote_request.delta.head_commit, dirty_commit);
+        assert!(
+            remote_request
+                .delta
+                .committed_patch
+                .as_deref()
+                .is_some_and(|patch| patch.contains("committed dirty source")),
+            "remote delta request should include committed changes"
+        );
+        drop(received);
+
+        let internal = session_store
+            .get_session(session_id)
+            .await?
+            .expect("session should remain persisted after remote dispatch");
+        assert_eq!(internal.session.status, SessionStatus::Completed);
+        assert_eq!(
+            internal.session.base_snapshot.as_ref().map(|snapshot| &snapshot.id),
+            Some(&dirty_image.id)
+        );
+        let selection = internal
+            .session
+            .starting_point_selection
+            .as_ref()
+            .expect("dirty remote dispatch should preserve selected starting-point metadata");
+        assert_eq!(
+            selection.kind,
+            ah_rest_api_contract::StartingPointSelectionKind::ImageBacked
+        );
+        assert_eq!(selection.starting_point_id, dirty_image.id);
+        assert_eq!(
+            selection.selected_artifact_identity.as_deref(),
+            internal
+                .session
+                .base_snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.content_id.as_str())
+        );
+        let events = session_store.get_session_events(session_id).await?;
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, SessionEvent::Status(status) if status.status == SessionStatus::Completed)),
+            "start_task should persist a completed status event after dispatch: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, SessionEvent::Status(status) if status.status == SessionStatus::Failed)),
+            "dirty remote dispatch success must not mark the source session failed: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| {
+                let SessionEvent::Delegation(delegation) = event else {
+                    return false;
+                };
+                let payload = delegation
+                    .payload
+                    .as_deref()
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok());
+                payload.as_ref().is_some_and(|payload| {
+                    payload.get("targetRestUrl").and_then(|value| value.as_str())
+                        == Some(base_url.as_str())
+                        && payload.get("targetWorkspaceIdentity").and_then(|value| value.as_str())
+                            == Some(target_workspace_identity.as_str())
+                        && payload.get("remoteTaskId").and_then(|value| value.as_str())
+                            == Some("remote-task-dirty")
+                        && payload
+                            .get("remoteSessionIds")
+                            .and_then(|value| value.as_array())
+                            .is_some_and(|ids| ids.iter().any(|id| id == "remote-session-dirty"))
+                })
+            }),
+            "dirty remote dispatch should record delegation metadata with target URL and remote sessions: {events:?}"
+        );
+        assert!(
+            !executor.running_tasks.read().await.contains_key(session_id),
+            "remote dirty dispatch must not create a host-local running task handle"
+        );
+
+        let launch_requests = launcher.requests().await;
+        assert_eq!(launch_requests.len(), 1);
+        assert_eq!(
+            launch_requests[0].selected_starting_point_id,
+            clean_image.id
+        );
+        assert_eq!(
+            launcher.cleanups().await,
+            Vec::<String>::new(),
+            "successful dirty remote dispatch must keep the provider-native launch retained for the target task lifecycle"
+        );
+        let dispatches = dispatcher.requests().await;
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(dispatches[0].target_rest_url, base_url);
+        let delegated = &dispatches[0].request;
+        assert_eq!(
+            delegated.workspace_path.as_deref(),
+            Some(target_workspace_identity.as_str())
+        );
+        assert_eq!(delegated.working_copy_mode.as_deref(), Some("in_place"));
+        assert_eq!(delegated.from_snapshot, None);
+        assert_eq!(delegated.runtime.runtime_type, RuntimeType::Devcontainer);
+        assert_eq!(
+            delegated.repo.commit.as_deref(),
+            Some(dirty_commit.as_str())
+        );
+
+        server_handle.abort();
+        std::fs::write(
+            &log_path,
+            format!(
+                "session_id={session_id}\ndirty_starting_point_id={}\nclean_starting_point_id={}\nrest_url={base_url}\nworkspace_identity={}\nremote_task_id=remote-task-dirty\nevent_count={}\nlog_path={}\n",
+                dirty_image.id,
+                clean_image.id,
+                target_workspace_identity,
+                events.len(),
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_launch_dirty_cross_environment_source_only_delta_fails_closed()
+    -> anyhow::Result<()> {
+        let log_path =
+            m64_log_path("test_launch_dirty_cross_environment_source_only_delta_fails_closed")?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 dirty cross-environment source-only delta fail-closed test\n",
+        )?;
+
+        let repo_url = "https://example.test/m64-dirty-cross-env.git";
+        let commit = "abc123m64dirty";
+        let db = Arc::new(Database::open_in_memory().await?);
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let dirty_image = store
+            .record_layer4_branch_starting_point_artifact(&layer4_params(
+                repo_url,
+                commit,
+                Some("refs/heads/main"),
+                "dirty",
+                "mock/layer4:dirty-local-host",
+            ))
+            .await?;
+
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+        let session_ids = session_store
+            .create_session(&m64_request_with_runtime(
+                repo_url,
+                "main",
+                commit,
+                Some("dirty".to_string()),
+                RuntimeType::Devcontainer,
+            ))
+            .await?;
+        let mut internal =
+            session_store.get_session(&session_ids[0]).await?.expect("session exists");
+
+        let err = executor.provision_workspace(&mut internal.session).await.expect_err(
+            "cross-environment dirty images must fail closed until delta launch is wired",
+        );
+        let base_snapshot = internal
+            .session
+            .base_snapshot
+            .as_ref()
+            .expect("selected dirty image must be exposed as base snapshot metadata");
+
+        assert_eq!(base_snapshot.kind, "starting-point-image");
+        assert_eq!(base_snapshot.id, dirty_image.id);
+        assert_eq!(
+            base_snapshot.content_id,
+            dirty_image.artifact_identity.as_deref().unwrap_or_default()
+        );
+        assert!(
+            err.to_string().contains("source-only delta launch"),
+            "unexpected error: {err:#}"
+        );
+        std::fs::write(
+            &log_path,
+            format!(
+                "selected_starting_point_id={}\nselected_artifact_id={}\nerror={}\nlog_path={}\n",
+                base_snapshot.id,
+                base_snapshot.content_id,
+                err,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_launch_dirty_cross_environment_without_dirty_image_fails_closed()
+    -> anyhow::Result<()> {
+        let log_path =
+            m64_log_path("test_launch_dirty_cross_environment_without_dirty_image_fails_closed")?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 dirty cross-environment missing dirty image fail-closed test\n",
+        )?;
+
+        let repo_url = "https://example.test/m64-dirty-cross-env-no-dirty-image.git";
+        let commit = "abc123m64dirtymissing";
+        let source_dir = tempfile::tempdir()?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let clean_image = store
+            .record_layer4_branch_starting_point_artifact(
+                &layer4_params_created_at_for_environment(
+                    repo_url,
+                    commit,
+                    Some("refs/heads/main"),
+                    "clean",
+                    "mock/layer4:clean-devcontainer-no-dirty-image",
+                    StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                        name: "devcontainer".to_string(),
+                    },
+                    chrono::Utc::now(),
+                ),
+            )
+            .await?;
+
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+        let mut request = m64_request_with_runtime(
+            repo_url,
+            "main",
+            commit,
+            Some("dirty".to_string()),
+            RuntimeType::Devcontainer,
+        );
+        request.workspace_path = Some(source_dir.path().to_string_lossy().to_string());
+        let session_ids = session_store.create_session(&request).await?;
+        let mut internal =
+            session_store.get_session(&session_ids[0]).await?.expect("session exists");
+
+        let err = executor.provision_workspace(&mut internal.session).await.expect_err(
+            "cross-environment dirty must not fall back to legacy filesystem dirty selector",
+        );
+
+        assert!(
+            err.to_string().contains("no source-matching dirty image-backed starting point"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            internal.session.starting_point_selection.is_none(),
+            "no starting-point selection should be exposed when no dirty image was selected"
+        );
+        std::fs::write(
+            &log_path,
+            format!(
+                "clean_starting_point_id={}\nerror={}\nlog_path={}\n",
+                clean_image.id,
+                err,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_launch_dirty_cross_environment_source_only_delta_fails_closed_without_launcher()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_launch_dirty_cross_environment_source_only_delta_fails_closed_without_launcher",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 dirty source-only delta missing launcher fail-closed test\n",
+        )?;
+
+        let repo_url = "https://example.test/m64-dirty-cross-env-no-launcher.git";
+        let commit = "abc123m64dirtynolauncher";
+        let source_dir = tempfile::tempdir()?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let dirty_image = store
+            .record_layer4_branch_starting_point_artifact(&layer4_params(
+                repo_url,
+                commit,
+                Some("refs/heads/main"),
+                "dirty",
+                "mock/layer4:dirty-local-host-no-launcher",
+            ))
+            .await?;
+        let clean_image = store
+            .record_layer4_branch_starting_point_artifact(
+                &layer4_params_created_at_for_environment(
+                    repo_url,
+                    commit,
+                    Some("refs/heads/main"),
+                    "clean",
+                    "mock/layer4:clean-devcontainer-no-launcher",
+                    StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                        name: "devcontainer".to_string(),
+                    },
+                    chrono::Utc::now(),
+                ),
+            )
+            .await?;
+
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+        let mut request = m64_request_with_runtime(
+            repo_url,
+            "main",
+            commit,
+            Some("dirty".to_string()),
+            RuntimeType::Devcontainer,
+        );
+        request.workspace_path = Some(source_dir.path().to_string_lossy().to_string());
+        let session_ids = session_store.create_session(&request).await?;
+        let mut internal =
+            session_store.get_session(&session_ids[0]).await?.expect("session exists");
+
+        let err = executor.provision_workspace(&mut internal.session).await.expect_err(
+            "cross-environment dirty launch must fail closed without provider-native launcher",
+        );
+        let base_snapshot = internal
+            .session
+            .base_snapshot
+            .as_ref()
+            .expect("selected dirty image must be exposed as base snapshot metadata");
+
+        assert_eq!(base_snapshot.kind, "starting-point-image");
+        assert_eq!(base_snapshot.id, dirty_image.id);
+        assert!(
+            err.to_string().contains("provider-native image launcher"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            err.to_string().contains(&clean_image.id),
+            "error should identify the compatible clean image requirement: {err:#}"
+        );
+        std::fs::write(
+            &log_path,
+            format!(
+                "dirty_starting_point_id={}\nclean_starting_point_id={}\nerror={}\nlog_path={}\n",
+                dirty_image.id,
+                clean_image.id,
+                err,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_launch_dirty_cross_environment_source_only_delta_fails_closed_without_applier()
+    -> anyhow::Result<()> {
+        let log_path = m64_log_path(
+            "test_launch_dirty_cross_environment_source_only_delta_fails_closed_without_applier",
+        )?;
+        std::fs::write(
+            &log_path,
+            b"starting M64 dirty source-only delta missing applier fail-closed test\n",
+        )?;
+
+        let repo_url = "https://example.test/m64-dirty-cross-env-no-applier.git";
+        let commit = "abc123m64dirtynoapplier";
+        let source_dir = tempfile::tempdir()?;
+        let launched_dir = tempfile::tempdir()?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+        let dirty_image = store
+            .record_layer4_branch_starting_point_artifact(&layer4_params(
+                repo_url,
+                commit,
+                Some("refs/heads/main"),
+                "dirty",
+                "mock/layer4:dirty-local-host-no-applier",
+            ))
+            .await?;
+        let clean_image = store
+            .record_layer4_branch_starting_point_artifact(
+                &layer4_params_created_at_for_environment(
+                    repo_url,
+                    commit,
+                    Some("refs/heads/main"),
+                    "clean",
+                    "mock/layer4:clean-devcontainer-no-applier",
+                    StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                        name: "devcontainer".to_string(),
+                    },
+                    chrono::Utc::now(),
+                ),
+            )
+            .await?;
+
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let launcher = M64FakeImageLauncher::new(launched_dir.path().to_path_buf());
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(launcher.clone());
+        let mut request = m64_request_with_runtime(
+            repo_url,
+            "main",
+            commit,
+            Some("dirty".to_string()),
+            RuntimeType::Devcontainer,
+        );
+        request.workspace_path = Some(source_dir.path().to_string_lossy().to_string());
+        let session_ids = session_store.create_session(&request).await?;
+        let mut internal =
+            session_store.get_session(&session_ids[0]).await?.expect("session exists");
+
+        let err = executor.provision_workspace(&mut internal.session).await.expect_err(
+            "cross-environment dirty launch must fail closed without source-only delta applier",
+        );
+        let base_snapshot = internal
+            .session
+            .base_snapshot
+            .as_ref()
+            .expect("selected dirty image must be exposed as base snapshot metadata");
+
+        assert_eq!(base_snapshot.kind, "starting-point-image");
+        assert_eq!(base_snapshot.id, dirty_image.id);
+        assert!(
+            err.to_string().contains("source-only delta applier"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            launcher.requests().await.is_empty(),
+            "executor must not launch a clean image when the delta applier is missing"
+        );
+        std::fs::write(
+            &log_path,
+            format!(
+                "dirty_starting_point_id={}\nclean_starting_point_id={}\nerror={}\nlog_path={}\n",
+                dirty_image.id,
+                clean_image.id,
+                err,
+                log_path.display()
+            ),
+        )?;
+        Ok(())
     }
 }

@@ -782,37 +782,65 @@ async fn write_prompt_stdin_file(home_dir: &Path, prompt: &str) -> AgentResult<P
 }
 
 fn wrap_command_with_prompt_stdin(original: Command, prompt_file: &Path) -> Command {
-    let program = original.as_std().get_program().to_os_string();
-    let args: Vec<OsString> = original.as_std().get_args().map(|arg| arg.to_os_string()).collect();
-    let current_dir = original.as_std().get_current_dir().map(PathBuf::from);
-    let envs: Vec<(OsString, Option<OsString>)> = original
-        .as_std()
-        .get_envs()
-        .map(|(key, value)| (key.to_os_string(), value.map(|v| v.to_os_string())))
-        .collect();
-
-    let mut wrapped = Command::new("sh");
-    if let Some(current_dir) = current_dir {
-        wrapped.current_dir(current_dir);
-    }
-    for (key, value) in envs {
-        if let Some(value) = value {
-            wrapped.env(key, value);
-        } else {
-            wrapped.env_remove(key);
+    // Windows: bypass the `sh -c` wrapper. MSYS bash mangles argv when
+    // re-executing a Windows exe with args containing embedded double quotes;
+    // see the detailed rationale in `codex::wrap_command_with_prompt_stdin`.
+    #[cfg(windows)]
+    {
+        // `tokio::process::Command::stdin` takes `&mut self`; rebind `original`
+        // as mutable so the redirect can be installed on the owned value we
+        // ultimately return.
+        let mut original = original;
+        match std::fs::File::open(prompt_file) {
+            Ok(file) => {
+                original.stdin(std::process::Stdio::from(file));
+            }
+            Err(e) => {
+                warn!(
+                    prompt_file = %prompt_file.display(),
+                    error = %e,
+                    "Failed to open Claude prompt file for stdin redirection"
+                );
+            }
         }
+        return original;
     }
 
-    wrapped
-        .arg("-c")
-        .arg(
-            r#"prompt_file=$1; shift; trap 'rm -f -- "$prompt_file"' EXIT HUP INT TERM; "$@" < "$prompt_file"; status=$?; exit "$status""#,
-        )
-        .arg("ah-claude-stdin-prompt")
-        .arg(prompt_file)
-        .arg(program)
-        .args(args);
-    wrapped
+    #[cfg(not(windows))]
+    {
+        let program = original.as_std().get_program().to_os_string();
+        let args: Vec<OsString> =
+            original.as_std().get_args().map(|arg| arg.to_os_string()).collect();
+        let current_dir = original.as_std().get_current_dir().map(PathBuf::from);
+        let envs: Vec<(OsString, Option<OsString>)> = original
+            .as_std()
+            .get_envs()
+            .map(|(key, value)| (key.to_os_string(), value.map(|v| v.to_os_string())))
+            .collect();
+
+        let mut wrapped = Command::new("sh");
+        if let Some(current_dir) = current_dir {
+            wrapped.current_dir(current_dir);
+        }
+        for (key, value) in envs {
+            if let Some(value) = value {
+                wrapped.env(key, value);
+            } else {
+                wrapped.env_remove(key);
+            }
+        }
+
+        wrapped
+            .arg("-c")
+            .arg(
+                r#"prompt_file=$1; shift; trap 'rm -f -- "$prompt_file"' EXIT HUP INT TERM; "$@" < "$prompt_file"; status=$?; exit "$status""#,
+            )
+            .arg("ah-claude-stdin-prompt")
+            .arg(prompt_file)
+            .arg(program)
+            .args(args);
+        wrapped
+    }
 }
 
 /// Inner implementation accepting a custom token URL so tests can substitute a
@@ -1609,23 +1637,32 @@ impl AgentExecutor for ClaudeAgent {
             );
         }
 
+        let mut stdin_prompt_wrap_applied = false;
         if uses_print_mode {
             if let Some(prompt) = &config.prompt {
                 if !prompt.is_empty() {
                     let prompt_file = write_prompt_stdin_file(&config.home_dir, prompt).await?;
                     cmd = wrap_command_with_prompt_stdin(cmd, &prompt_file);
+                    stdin_prompt_wrap_applied = true;
                 }
             }
         }
 
         // Configure stdio - inherit from parent for interactive mode, pipe for non-interactive.
+        //
+        // On Windows the wrap above sets stdin directly to the prompt file via
+        // `Stdio::from(File)`; overriding it with `Stdio::piped()` here would
+        // clobber that redirection. See `codex::wrap_command_with_prompt_stdin`
+        // for the underlying rationale.
         use std::process::Stdio;
         if config.interactive {
             cmd.stdin(Stdio::inherit());
             cmd.stdout(Stdio::inherit());
             cmd.stderr(Stdio::inherit());
         } else {
-            cmd.stdin(Stdio::piped());
+            if !(cfg!(windows) && stdin_prompt_wrap_applied) {
+                cmd.stdin(Stdio::piped());
+            }
             cmd.stdout(Stdio::piped());
             cmd.stderr(Stdio::piped());
         }

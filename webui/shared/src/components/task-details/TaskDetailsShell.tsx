@@ -70,7 +70,7 @@ export function TaskDetailsShell(props: TaskDetailsShellProps): JSX.Element {
       <Show when={props.layout.isTaskListVisible}>
         <aside
           class="
-            flex w-72 flex-shrink-0 flex-col overflow-hidden border-r
+            hidden w-72 flex-shrink-0 flex-col overflow-hidden border-r lg:flex
             border-bdr-subtle bg-surface-overlay
           "
           data-testid="task-details-task-list-panel"
@@ -82,7 +82,7 @@ export function TaskDetailsShell(props: TaskDetailsShellProps): JSX.Element {
       <section
         class={`
           flex min-w-0 flex-1 flex-col overflow-hidden bg-surface-overlay
-          ${props.layout.isFilesVisible ? 'border-r border-bdr-subtle' : ''}
+          ${props.layout.isFilesVisible ? 'xl:border-r xl:border-bdr-subtle' : ''}
         `}
         data-testid="task-details-activity-panel"
       >
@@ -91,7 +91,7 @@ export function TaskDetailsShell(props: TaskDetailsShellProps): JSX.Element {
 
       <Show when={props.layout.isFilesVisible}>
         <aside
-          class="flex min-w-0 flex-1 flex-col overflow-hidden bg-surface-page"
+          class="hidden min-w-0 w-96 flex-none flex-col overflow-hidden bg-surface-page xl:flex"
           data-testid="task-details-files-panel"
         >
           {props.files}

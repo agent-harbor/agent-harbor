@@ -174,20 +174,17 @@ fn git(cwd: &std::path::Path, args: &[&str]) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sc9_session_diff_forwards_to_in_vm_services_and_returns_git_diff() {
-    // Skip cleanly when git is not on PATH so minimal sandboxes don't
-    // produce false failures.
-    if std::process::Command::new("git")
+    let git_version = std::process::Command::new("git")
         .arg("--version")
         .output()
-        .map(|out| !out.status.success())
-        .unwrap_or(true)
-    {
-        tracing::debug!(
-            "skipping sc9_session_diff_forwards_to_in_vm_services_and_returns_git_diff: \
-                   git not available on PATH"
-        );
-        return;
-    }
+        .unwrap_or_else(|err| panic!("git --version must run in the Nix test environment: {err}"));
+    assert!(
+        git_version.status.success(),
+        "git --version failed: status={}\nstdout={}\nstderr={}",
+        git_version.status,
+        String::from_utf8_lossy(&git_version.stdout),
+        String::from_utf8_lossy(&git_version.stderr)
+    );
 
     // ----- Stand up the in-VM-side working directory (real git repo). -----
     let tmp = tempfile::tempdir().expect("tmp");

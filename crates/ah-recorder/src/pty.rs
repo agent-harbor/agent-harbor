@@ -45,6 +45,49 @@ fn has_env_var(env_vars: &[(String, String)], key: &str) -> bool {
     env_vars.iter().any(|(name, _)| name.eq_ignore_ascii_case(key))
 }
 
+fn ambient_command_trace_env_keys() -> &'static [&'static str] {
+    #[cfg(target_os = "linux")]
+    {
+        &[
+            "AH_CMDTRACE_SOCKET",
+            "AH_CMDTRACE_LOG",
+            "AH_CMDTRACE_SHIM_PATH",
+            "AH_CMDTRACE_AH_PATH",
+            "LD_PRELOAD",
+        ]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        &[
+            "AH_CMDTRACE_SOCKET",
+            "AH_CMDTRACE_LOG",
+            "AH_CMDTRACE_SHIM_PATH",
+            "AH_CMDTRACE_AH_PATH",
+            "DYLD_INSERT_LIBRARIES",
+        ]
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        &[
+            "AH_CMDTRACE_SOCKET",
+            "AH_CMDTRACE_LOG",
+            "AH_CMDTRACE_SHIM_PATH",
+            "AH_CMDTRACE_AH_PATH",
+        ]
+    }
+}
+
+fn should_inherit_ambient_env_var(
+    key: &std::ffi::OsStr,
+    explicit_env: &[(String, String)],
+) -> bool {
+    let Some(key) = key.to_str() else {
+        return true;
+    };
+
+    !ambient_command_trace_env_keys().contains(&key) || has_env_var(explicit_env, key)
+}
+
 /// Add safe logging defaults for a recorded child process.
 ///
 /// PTY-launched children inherit the recorder daemon's ambient environment.
@@ -231,6 +274,16 @@ impl PtyRecorder {
             }
         }
 
+        // `CommandBuilder::new` starts with the parent environment. Remove
+        // Agent Harbor's own tracing controls unless this recording explicitly
+        // requested them; otherwise a nested recorder/test harness can inherit
+        // an unrelated LD_PRELOAD/DYLD shim and fail before the PTY child starts.
+        for key in ambient_command_trace_env_keys() {
+            if !has_env_var(&config.env_vars, key) {
+                cmd_builder.env_remove(key);
+            }
+        }
+
         // Inherit the launching process's environment.
         //
         // `CommandBuilder::new` seeds its environment via portable-pty's
@@ -249,7 +302,9 @@ impl PtyRecorder {
         // no-op semantically on Unix (the values match `vars_os`) and fixes
         // the lost-`PATH` bug on Windows.
         for (key, value) in std::env::vars_os() {
-            cmd_builder.env(key, value);
+            if should_inherit_ambient_env_var(&key, &config.env_vars) {
+                cmd_builder.env(key, value);
+            }
         }
 
         // Set environment variables
@@ -335,12 +390,14 @@ impl PtyRecorder {
                     }
                 };
                 let mut buf = vec![0u8; self.config.read_buffer_size];
+                let mut observed_exit_code = None;
 
                 debug!("PTY recorder thread started, entering main loop");
 
                 // Check initial child status
                 match self.child.try_wait() {
                     Ok(Some(status)) => {
+                        observed_exit_code = Some(status.exit_code());
                         debug!(
                             "Child already exited at thread start with status: {:?}",
                             status
@@ -363,6 +420,7 @@ impl PtyRecorder {
                             // Check if child is still alive before exiting
                             match self.child.try_wait() {
                                 Ok(Some(status)) => {
+                                    observed_exit_code = Some(status.exit_code());
                                     debug!("Child exited with status: {:?}", status);
                                 }
                                 Ok(None) => {
@@ -392,6 +450,7 @@ impl PtyRecorder {
                             // so we need to explicitly check if the child process has terminated.
                             match self.child.try_wait() {
                                 Ok(Some(status)) => {
+                                    observed_exit_code = Some(status.exit_code());
                                     debug!(
                                         exit_code = ?status.exit_code(),
                                         "Child exited while waiting for data (WouldBlock path)"
@@ -422,9 +481,13 @@ impl PtyRecorder {
 
                 debug!("PTY recorder thread exiting main loop");
 
-                // Wait for child to exit and get exit code
-                let status = self.child.wait()?;
-                let exit_code = status.exit_code();
+                // `try_wait()` may consume the status on some portable-pty
+                // backends. Preserve the first observed status instead of
+                // waiting a second time and losing the real exit code.
+                let exit_code = match observed_exit_code {
+                    Some(code) => code,
+                    None => self.child.wait()?.exit_code(),
+                };
 
                 debug!(exit_code = ?exit_code, "Child process exited");
                 let send_result = self.tx.send(PtyEvent::Exit {
@@ -579,12 +642,14 @@ impl PtyRecorder {
                     }
                 };
                 let mut buf = vec![0u8; self.config.read_buffer_size];
+                let mut observed_exit_code = None;
 
                 debug!("PTY recorder thread started, entering main loop");
 
                 // Check initial child status
                 match self.child.try_wait() {
                     Ok(Some(status)) => {
+                        observed_exit_code = Some(status.exit_code());
                         debug!(
                             "Child already exited at thread start with status: {:?}",
                             status
@@ -607,6 +672,7 @@ impl PtyRecorder {
                             // Check if child is still alive before exiting
                             match self.child.try_wait() {
                                 Ok(Some(status)) => {
+                                    observed_exit_code = Some(status.exit_code());
                                     debug!("Child exited with status: {:?}", status);
                                 }
                                 Ok(None) => {
@@ -636,6 +702,7 @@ impl PtyRecorder {
                             // so we need to explicitly check if the child process has terminated.
                             match self.child.try_wait() {
                                 Ok(Some(status)) => {
+                                    observed_exit_code = Some(status.exit_code());
                                     debug!(
                                         exit_code = ?status.exit_code(),
                                         "Child exited while waiting for data (WouldBlock path)"
@@ -666,9 +733,13 @@ impl PtyRecorder {
 
                 debug!("PTY recorder thread exiting main loop");
 
-                // Wait for child to exit and get exit code
-                let status = self.child.wait()?;
-                let exit_code = status.exit_code();
+                // `try_wait()` may consume the status on some portable-pty
+                // backends. Preserve the first observed status instead of
+                // waiting a second time and losing the real exit code.
+                let exit_code = match observed_exit_code {
+                    Some(code) => code,
+                    None => self.child.wait()?.exit_code(),
+                };
 
                 debug!(exit_code = ?exit_code, "Child process exited");
                 let send_result = self.tx.send(PtyEvent::Exit {
@@ -1167,6 +1238,80 @@ impl RecordingSession {
 mod tests {
     use super::*;
     use crate::TerminalState;
+
+    fn write_test_log(test_name: &str, contents: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "ah-recorder-pty-{test_name}-{}.log",
+            std::process::id()
+        ));
+        std::fs::write(&path, contents).expect("write test log");
+        path
+    }
+
+    #[test]
+    fn ambient_command_trace_env_is_not_inherited_without_explicit_request() {
+        let explicit_env = Vec::new();
+        let mut log = String::new();
+        log.push_str("ambient command-trace env inheritance decisions\n");
+
+        for key in ambient_command_trace_env_keys() {
+            let should_inherit =
+                should_inherit_ambient_env_var(std::ffi::OsStr::new(key), &explicit_env);
+            log.push_str(&format!("{key}: {should_inherit}\n"));
+            assert!(
+                !should_inherit,
+                "ambient {key} must not leak into recorded PTY children; log={}",
+                write_test_log(
+                    "ambient-command-trace-env-is-not-inherited-without-explicit-request",
+                    &log
+                )
+                .display()
+            );
+        }
+
+        assert!(
+            should_inherit_ambient_env_var(std::ffi::OsStr::new("PATH"), &explicit_env),
+            "ordinary parent env vars should continue to be inherited; log={}",
+            write_test_log(
+                "ambient-command-trace-env-is-not-inherited-without-explicit-request",
+                &log
+            )
+            .display()
+        );
+        let _ = write_test_log(
+            "ambient-command-trace-env-is-not-inherited-without-explicit-request",
+            &log,
+        );
+    }
+
+    #[test]
+    fn explicit_command_trace_env_is_preserved_for_recorder_injection() {
+        let explicit_env: Vec<(String, String)> = ambient_command_trace_env_keys()
+            .iter()
+            .map(|key| ((*key).to_string(), "explicit".to_string()))
+            .collect();
+        let mut log = String::new();
+        log.push_str("explicit command-trace env inheritance decisions\n");
+
+        for key in ambient_command_trace_env_keys() {
+            let should_inherit =
+                should_inherit_ambient_env_var(std::ffi::OsStr::new(key), &explicit_env);
+            log.push_str(&format!("{key}: {should_inherit}\n"));
+            assert!(
+                should_inherit,
+                "explicit {key} must remain available for intentional recorder injection; log={}",
+                write_test_log(
+                    "explicit-command-trace-env-is-preserved-for-recorder-injection",
+                    &log
+                )
+                .display()
+            );
+        }
+        let _ = write_test_log(
+            "explicit-command-trace-env-is-preserved-for-recorder-injection",
+            &log,
+        );
+    }
 
     /// Verifies TerminalState processes data and updates screen contents.
     #[test]

@@ -184,6 +184,7 @@ pub struct TuiTestRunner {
     screenshot_dir: PathBuf,
     vt100_parser: vt100::Parser,
     session: expectrl::session::Session,
+    last_child_status: Option<String>,
     _exit_tx: tokio::sync::mpsc::UnboundedSender<i32>,
     exit_rx: tokio::sync::mpsc::UnboundedReceiver<i32>,
 }
@@ -286,6 +287,7 @@ impl TuiTestRunner {
             screenshot_dir,
             vt100_parser,
             session,
+            last_child_status: None,
             _exit_tx: exit_tx,
             exit_rx,
         })
@@ -467,9 +469,31 @@ impl TuiTestRunner {
 
     /// Return whether the spawned child process is still alive.
     pub fn child_is_alive(&mut self) -> bool {
-        use expectrl::process::Healthcheck;
+        match self.session.status() {
+            Ok(status) => {
+                let status = format!("{status:?}");
+                if status == "StillAlive" {
+                    true
+                } else {
+                    self.last_child_status.get_or_insert(status);
+                    false
+                }
+            }
+            Err(err) => {
+                self.last_child_status.get_or_insert(format!("error: {err}"));
+                false
+            }
+        }
+    }
 
-        self.session.is_alive().unwrap_or(false)
+    /// Return the operating-system process id for the spawned child.
+    pub fn child_pid(&self) -> i32 {
+        self.session.pid().as_raw()
+    }
+
+    /// Return the last child status observed by [`Self::child_is_alive`].
+    pub fn child_last_status(&self) -> Option<&str> {
+        self.last_child_status.as_deref()
     }
 
     /// Drain all currently-buffered PTY output into the vt100 parser.

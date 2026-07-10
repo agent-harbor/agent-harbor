@@ -512,37 +512,65 @@ async fn write_prompt_stdin_file(home_dir: &Path, prompt: &str) -> AgentResult<P
 }
 
 fn wrap_command_with_prompt_stdin(original: Command, prompt_file: &Path) -> Command {
-    let program = original.as_std().get_program().to_os_string();
-    let args: Vec<OsString> = original.as_std().get_args().map(|arg| arg.to_os_string()).collect();
-    let current_dir = original.as_std().get_current_dir().map(PathBuf::from);
-    let envs: Vec<(OsString, Option<OsString>)> = original
-        .as_std()
-        .get_envs()
-        .map(|(key, value)| (key.to_os_string(), value.map(|value| value.to_os_string())))
-        .collect();
-
-    let mut wrapped = Command::new("sh");
-    if let Some(current_dir) = current_dir {
-        wrapped.current_dir(current_dir);
-    }
-    for (key, value) in envs {
-        if let Some(value) = value {
-            wrapped.env(key, value);
-        } else {
-            wrapped.env_remove(key);
+    // Windows: bypass the `sh -c` wrapper. MSYS bash mangles argv when
+    // re-executing a Windows exe with args containing embedded double quotes;
+    // see the detailed rationale in `codex::wrap_command_with_prompt_stdin`.
+    #[cfg(windows)]
+    {
+        // `tokio::process::Command::stdin` takes `&mut self`; rebind `original`
+        // as mutable so the redirect can be installed on the owned value we
+        // ultimately return.
+        let mut original = original;
+        match std::fs::File::open(prompt_file) {
+            Ok(file) => {
+                original.stdin(std::process::Stdio::from(file));
+            }
+            Err(e) => {
+                warn!(
+                    prompt_file = %prompt_file.display(),
+                    error = %e,
+                    "Failed to open Gemini prompt file for stdin redirection"
+                );
+            }
         }
+        return original;
     }
 
-    wrapped
-        .arg("-c")
-        .arg(
-            r#"prompt_file=$1; shift; trap 'rm -f -- "$prompt_file"' EXIT HUP INT TERM; "$@" < "$prompt_file"; status=$?; exit "$status""#,
-        )
-        .arg("ah-gemini-stdin-prompt")
-        .arg(prompt_file)
-        .arg(program)
-        .args(args);
-    wrapped
+    #[cfg(not(windows))]
+    {
+        let program = original.as_std().get_program().to_os_string();
+        let args: Vec<OsString> =
+            original.as_std().get_args().map(|arg| arg.to_os_string()).collect();
+        let current_dir = original.as_std().get_current_dir().map(PathBuf::from);
+        let envs: Vec<(OsString, Option<OsString>)> = original
+            .as_std()
+            .get_envs()
+            .map(|(key, value)| (key.to_os_string(), value.map(|value| value.to_os_string())))
+            .collect();
+
+        let mut wrapped = Command::new("sh");
+        if let Some(current_dir) = current_dir {
+            wrapped.current_dir(current_dir);
+        }
+        for (key, value) in envs {
+            if let Some(value) = value {
+                wrapped.env(key, value);
+            } else {
+                wrapped.env_remove(key);
+            }
+        }
+
+        wrapped
+            .arg("-c")
+            .arg(
+                r#"prompt_file=$1; shift; trap 'rm -f -- "$prompt_file"' EXIT HUP INT TERM; "$@" < "$prompt_file"; status=$?; exit "$status""#,
+            )
+            .arg("ah-gemini-stdin-prompt")
+            .arg(prompt_file)
+            .arg(program)
+            .args(args);
+        wrapped
+    }
 }
 
 impl Default for GeminiAgent {
@@ -789,7 +817,15 @@ impl AgentExecutor for GeminiAgent {
 
         if let Some(prompt_file) = prompt_file {
             cmd = wrap_command_with_prompt_stdin(cmd, &prompt_file);
-            cmd.stdin(Stdio::piped());
+            // On Windows the wrap already set stdin to the prompt file via
+            // `Stdio::from(File)`; overriding it with `Stdio::piped()` would
+            // clobber that redirection. On Unix the wrap creates a fresh outer
+            // `sh` command whose stdin is unused, so setting piped is harmless.
+            // See `codex::wrap_command_with_prompt_stdin` for the underlying
+            // rationale.
+            if !cfg!(windows) {
+                cmd.stdin(Stdio::piped());
+            }
             cmd.stdout(Stdio::piped());
             cmd.stderr(Stdio::piped());
         }

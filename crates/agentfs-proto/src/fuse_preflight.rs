@@ -153,7 +153,181 @@ fn probe_impl() -> FusePreflight {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// On Windows, the `agentfs-fuse` provider name is a cross-platform alias
+/// for "AgentFS using the kernel-mount overlay backend", which is **WinFsp**
+/// on Windows (see `crates/ah-cli/src/sandbox.rs` where the `AgentfsFuse`
+/// arm's docstring pins this contract).  A "FUSE" preflight on Windows must
+/// therefore probe for **WinFsp**, not fail hard as "FUSE unsupported"
+/// (which was the state that made `ah agent sandbox --fs-snapshots
+/// agentfs-fuse` unreachable on Windows).
+///
+/// WinFsp's installer drops a launcher exe (`launcher-x64.exe` on x64,
+/// `launcher-a64.exe` on arm64) plus a registry key at
+/// `HKLM\SOFTWARE\WOW6432Node\WinFsp\InstallDir` (or `HKLM\SOFTWARE\WinFsp`).
+/// The registry key is the definitive signal; fall back to a Program Files
+/// probe when it isn't present.  Mirrors the detection in
+/// `bench/ah_bench.py::_agentfs_fuse_available`.
+#[cfg(target_os = "windows")]
+fn probe_impl() -> FusePreflight {
+    use std::path::PathBuf;
+
+    fn arch_launcher_name() -> &'static str {
+        // arm64 tag `a64`, everything else `x64` — matches the WinFsp
+        // installer's naming.
+        match std::env::consts::ARCH {
+            "aarch64" => "launcher-a64.exe",
+            _ => "launcher-x64.exe",
+        }
+    }
+
+    let launcher = arch_launcher_name();
+
+    // Registry lookup — WOW6432Node holds the definitive InstallDir on
+    // 64-bit hosts (WinFsp registers its keys under the 32-bit view).
+    let reg_paths = [r"SOFTWARE\WOW6432Node\WinFsp", r"SOFTWARE\WinFsp"];
+    for subkey in reg_paths {
+        if let Some(install_dir) = read_winfsp_install_dir(subkey) {
+            let candidate = PathBuf::from(&install_dir).join("bin").join(launcher);
+            if candidate.exists() {
+                return FusePreflight::ok();
+            }
+        }
+    }
+
+    // Program Files fallback.
+    for env_var in ["PROGRAMFILES(X86)", "PROGRAMFILES"] {
+        if let Ok(base) = std::env::var(env_var) {
+            let candidate = PathBuf::from(base).join("WinFsp").join("bin").join(launcher);
+            if candidate.exists() {
+                return FusePreflight::ok();
+            }
+        }
+    }
+
+    FusePreflight::unusable(
+        "WinFsp is not installed (required to mount AgentFS on Windows — the \
+         cross-platform `agentfs-fuse` provider maps to WinFsp on this host)",
+        "Install WinFsp from https://winfsp.dev/ (or run `just diy-sync-windows` \
+         to install it via the DIY toolchain).",
+    )
+}
+
+/// Read `InstallDir` from `HKLM\<subkey>`.  Returns `None` on any failure
+/// (missing key, missing value, or wrong value type).  Uses raw Win32 rather
+/// than the `winreg` crate to keep this preflight probe dependency-free.
+#[cfg(target_os = "windows")]
+fn read_winfsp_install_dir(subkey: &str) -> Option<String> {
+    use std::ffi::OsString;
+    use std::iter::once;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    // Bind the Win32 API surface via the `windows-sys` crate re-exported by
+    // `windows`, if available; otherwise fall back to raw FFI.  The crate is
+    // already in the dep graph via other Windows-only crates, but this
+    // module compiles standalone, so declare the extern block locally.
+    #[allow(non_snake_case)]
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: isize,
+            lpSubKey: *const u16,
+            ulOptions: u32,
+            samDesired: u32,
+            phkResult: *mut isize,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hKey: isize,
+            lpValueName: *const u16,
+            lpReserved: *mut u32,
+            lpType: *mut u32,
+            lpData: *mut u8,
+            lpcbData: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+    const HKEY_LOCAL_MACHINE: isize = 0x80000002_u32 as i32 as isize;
+    const KEY_READ: u32 = 0x20019;
+    const ERROR_SUCCESS: i32 = 0;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+
+    let subkey_wide: Vec<u16> = std::ffi::OsStr::new(subkey).encode_wide().chain(once(0)).collect();
+    let value_wide: Vec<u16> =
+        std::ffi::OsStr::new("InstallDir").encode_wide().chain(once(0)).collect();
+
+    let mut hkey: isize = 0;
+    // SAFETY: FFI call to advapi32 with valid null-terminated wide strings
+    // and out-pointers.  We check the error code before dereferencing.
+    let rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey_wide.as_ptr(),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return None;
+    }
+    struct Guard(isize);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            unsafe {
+                RegCloseKey(self.0);
+            }
+        }
+    }
+    let _guard = Guard(hkey);
+
+    // First query the size.
+    let mut cb: u32 = 0;
+    let mut ty: u32 = 0;
+    // SAFETY: valid handle, valid pointer to value name, and null data
+    // pointer to request size.
+    let rc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            value_wide.as_ptr(),
+            std::ptr::null_mut(),
+            &mut ty,
+            std::ptr::null_mut(),
+            &mut cb,
+        )
+    };
+    if rc != ERROR_SUCCESS || (ty != REG_SZ && ty != REG_EXPAND_SZ) || cb == 0 {
+        return None;
+    }
+
+    let mut buf = vec![0u8; cb as usize];
+    let mut cb_read: u32 = cb;
+    // SAFETY: buffer is allocated to hold cb bytes.
+    let rc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            value_wide.as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            buf.as_mut_ptr(),
+            &mut cb_read,
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return None;
+    }
+
+    // Reinterpret as UTF-16 code units (little-endian on Windows), trim
+    // trailing NUL terminator(s).
+    let ucs: Vec<u16> = buf
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|&u| u != 0)
+        .collect();
+    let os = OsString::from_wide(&ucs);
+    os.into_string().ok()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn probe_impl() -> FusePreflight {
     FusePreflight::unusable(
         "FUSE-backed AgentFS is not supported on this platform",

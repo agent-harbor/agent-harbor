@@ -492,30 +492,7 @@ impl AgentFsClient {
     pub fn snapshot_export_release(&mut self, cleanup_token: &str) -> Result<()> {
         let response =
             self.send_request(Request::snapshot_export_release(cleanup_token.to_string()))?;
-        match response {
-            Response::SnapshotExportRelease(SnapshotExportReleaseResponse {
-                cleanup_token: returned,
-            }) => {
-                if let Ok(token) = String::from_utf8(returned.clone()) {
-                    if token != cleanup_token {
-                        return Err(anyhow!(
-                            "AgentFS snapshot_export_release returned mismatched token (expected {}, got {})",
-                            cleanup_token,
-                            token
-                        ));
-                    }
-                }
-                Ok(())
-            }
-            Response::Error(err) => Err(anyhow!(
-                "AgentFS snapshot_export_release failed: {}",
-                String::from_utf8_lossy(&err.error)
-            )),
-            other => Err(anyhow!(
-                "unexpected response for snapshot_export_release: {:?}",
-                other
-            )),
-        }
+        validate_snapshot_export_release_response(response, cleanup_token)
     }
 
     /// Create a branch from an existing snapshot.
@@ -799,4 +776,82 @@ fn build_handshake(config: &ClientConfig) -> Result<HandshakeMessage> {
 fn bytes_to_string(bytes: Vec<u8>) -> String {
     String::from_utf8(bytes.clone())
         .unwrap_or_else(|_| bytes.into_iter().map(|b| format!("{:02x}", b)).collect::<String>())
+}
+
+fn validate_snapshot_export_release_response(
+    response: Response,
+    cleanup_token: &str,
+) -> Result<()> {
+    match response {
+        Response::SnapshotExportRelease(SnapshotExportReleaseResponse {
+            cleanup_token: returned,
+        }) => {
+            if let Ok(token) = String::from_utf8(returned.clone()) {
+                if token != cleanup_token {
+                    return Err(anyhow!(
+                        "AgentFS snapshot_export_release returned mismatched cleanup token"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Response::Error(err) => Err(anyhow!(
+            "AgentFS snapshot_export_release failed: {}",
+            String::from_utf8_lossy(&err.error)
+        )),
+        other => Err(anyhow!(
+            "unexpected response for snapshot_export_release: {:?}",
+            other
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    #[test]
+    fn snapshot_export_release_mismatched_response_redacts_tokens() {
+        let log_path = create_test_log("snapshot-export-release-mismatch-redacts-tokens");
+        let expected = "agentfs-export-expected-secret-token";
+        let returned = "agentfs-export-returned-secret-token";
+
+        let err = validate_snapshot_export_release_response(
+            Response::snapshot_export_release(returned.to_string()),
+            expected,
+        )
+        .expect_err("mismatched cleanup token should fail");
+
+        fs::write(&log_path, format!("error={err}\n")).expect("write agentfs-client test log");
+        let log_size = fs::metadata(&log_path).map(|meta| meta.len()).unwrap_or(0);
+
+        assert!(
+            !err.to_string().contains(expected),
+            "client mismatch errors must not expose expected cleanup token; log={} ({} bytes)",
+            log_path.display(),
+            log_size
+        );
+        assert!(
+            !err.to_string().contains(returned),
+            "client mismatch errors must not expose returned cleanup token; log={} ({} bytes)",
+            log_path.display(),
+            log_size
+        );
+    }
+
+    fn create_test_log(name: &str) -> PathBuf {
+        let dir = PathBuf::from("target/test-logs/agentfs-client");
+        fs::create_dir_all(&dir).expect("create agentfs-client test log dir");
+        dir.join(format!(
+            "{}-{}-{}.log",
+            name,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system time")
+                .as_nanos()
+        ))
+    }
 }

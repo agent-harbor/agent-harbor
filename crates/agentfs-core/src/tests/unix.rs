@@ -735,11 +735,36 @@ fn test_u18_fd_open_control_plane_logic() {
             Err(e) => panic!("fd_open should succeed for small file: {}", e),
         }
 
-        // Test fd_open on large file (should fail due to size limit)
+        // Test fd_open on a large read-only file. This should not copy the
+        // file into the backstore; the daemon can pass the lower fd directly.
         let large_path = lower_dir.join("large.txt");
         let result = core.fd_open(1, &large_path, libc::O_RDONLY as u32, 0o644);
         match result {
-            Ok(_) => panic!("fd_open should fail for large file"),
+            Ok(fd) => {
+                use std::io::Read;
+                use std::os::unix::io::FromRawFd;
+
+                let backstore_path = temp_dir.path().join("backstore1/large.txt");
+                assert!(
+                    !backstore_path.exists(),
+                    "large read-only lower file should not be copied to backstore"
+                );
+
+                let mut file = unsafe { std::fs::File::from_raw_fd(fd as libc::c_int) };
+                let mut buf = [0u8; 8];
+                file.read_exact(&mut buf).unwrap();
+                assert_eq!(&buf, b"xxxxxxxx");
+            }
+            Err(e) => panic!("fd_open should direct-open large read-only file: {}", e),
+        }
+
+        // A large write open still requires copy-up and must respect the size limit.
+        let result = core.fd_open(1, &large_path, libc::O_RDWR as u32, 0o644);
+        match result {
+            Ok(fd) => {
+                unsafe { libc::close(fd as libc::c_int) };
+                panic!("fd_open should fail for large write copy-up")
+            }
             Err(e) => assert!(
                 e.contains("too large"),
                 "Should fail with size error: {}",
@@ -1289,6 +1314,69 @@ fn test_fd_open_write_copyup_from_lower() {
     );
 }
 
+/// Regression for concurrent AgentFS interpose readers. One reader can
+/// materialize the upper file while another is still in fd_open's lower-file
+/// copy-up branch; the second open must treat the existing upper as success.
+#[test]
+fn test_fd_open_readonly_tolerates_existing_upper_copyup() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("lower");
+    let backstore_dir = temp_dir.path().join("backstore");
+    std::fs::create_dir_all(&lower_dir).unwrap();
+    std::fs::create_dir_all(&backstore_dir).unwrap();
+
+    let lower_file = lower_dir.join("source.c");
+    let upper_file = backstore_dir.join("source.c");
+    std::fs::write(&lower_file, b"int main(void) { return 0; }\n").unwrap();
+    std::fs::write(&upper_file, b"int main(void) { return 0; }\n").unwrap();
+
+    let config = FsConfig {
+        case_sensitivity: CaseSensitivity::Sensitive,
+        memory: MemoryPolicy {
+            max_bytes_in_memory: Some(1024 * 1024),
+            spill_directory: None,
+        },
+        limits: FsLimits {
+            max_open_handles: 1000,
+            max_branches: 100,
+            max_snapshots: 1000,
+        },
+        cache: CachePolicy::default(),
+        enable_xattrs: true,
+        enable_ads: false,
+        track_events: false,
+        security: crate::config::SecurityPolicy::default(),
+        backstore: BackstoreMode::HostFs {
+            root: backstore_dir,
+            prefer_native_snapshots: false,
+        },
+        overlay: OverlayConfig {
+            enabled: true,
+            lower_root: Some(lower_dir.clone()),
+            copyup_mode: crate::config::CopyUpMode::Lazy,
+            visible_subdir: None,
+            ..Default::default()
+        },
+        interpose: InterposeConfig {
+            enabled: true,
+            max_copy_bytes: 64 * 1024 * 1024,
+            require_reflink: false,
+            allow_windows_reparse: false,
+            safety_net_subst: true,
+        },
+    };
+
+    let core = FsCore::new(config).unwrap();
+    let fd = core
+        .fd_open(4242, &lower_file, libc::O_RDONLY as u32, 0)
+        .expect("fd_open must open an upper file created by a concurrent copy-up");
+    let mut buf = [0u8; 32];
+    let n = unsafe { libc::read(fd as libc::c_int, buf.as_mut_ptr().cast(), buf.len()) };
+    unsafe { libc::close(fd as libc::c_int) };
+    assert!(n > 0, "fd_open returned an unreadable fd");
+    assert_eq!(&buf[..n as usize], b"int main(void) { return 0; }\n");
+}
+
 /// Test fd_open follows relative symlink targets with parent traversal using normalized paths.
 #[test]
 fn test_fd_open_relative_symlink_parent_traversal_uses_passthrough_when_outside_workspace() {
@@ -1757,10 +1845,12 @@ fn test_stat_lower_only_file_uses_interpose_vfs_path() {
 
     writeln!(
         log,
-        "stat_size={} lstat_size={} expected={}",
+        "stat_size={} lstat_size={} expected={} stat_mode={:#o} lstat_mode={:#o}",
         stat.st_size,
         lstat.st_size,
-        payload.len()
+        payload.len(),
+        stat.st_mode,
+        lstat.st_mode
     )
     .unwrap();
     assert_eq!(
@@ -1773,6 +1863,18 @@ fn test_stat_lower_only_file_uses_interpose_vfs_path() {
         lstat.st_size,
         payload.len() as u64,
         "lstat should report lower file size; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        stat.st_mode & 0o777,
+        0o644,
+        "stat should preserve lower file permission bits; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        lstat.st_mode & 0o777,
+        0o644,
+        "lstat should preserve lower file permission bits; log={}",
         log_path.display()
     );
 }
@@ -2534,6 +2636,52 @@ fn test_fd_open_recovers_existing_hostfs_upper_file_when_lower_misses() {
         contents.contains("remote \"origin\""),
         "fd_open should read the existing upper .git/config, got {contents:?}"
     );
+}
+
+/// Regression for toolchain artifacts created directly in the HostFs upper
+/// layer. The bench-nim csources step builds `bin/nim` with the shim disabled,
+/// so the file exists in the backstore while the daemon has no VFS node for it.
+/// Later intercepted `stat("bin/nim")` / `lstat("bin/nim")` calls must recover
+/// that upper entry instead of reporting ENOENT.
+#[test]
+fn test_stat_recovers_existing_hostfs_upper_file_when_lower_misses() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("workspace");
+    let lower_bin = lower_dir.join("bin");
+    std::fs::create_dir_all(&lower_bin).unwrap();
+
+    let core = FsCore::new(bench_nim_like_config(&lower_dir, vec![])).unwrap();
+    let my_uid = unsafe { libc::geteuid() };
+    let my_gid = unsafe { libc::getegid() };
+    core.register_process(4242, 0, my_uid, my_gid);
+    let pid = PID::new(4242);
+
+    let backstore_nim = temp_dir.path().join("agentfs-backstore").join("bin/nim");
+    std::fs::create_dir_all(backstore_nim.parent().unwrap()).unwrap();
+    std::fs::write(&backstore_nim, b"#!/bin/sh\nexit 0\n").unwrap();
+    let mut perms = std::fs::metadata(&backstore_nim).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&backstore_nim, perms).unwrap();
+
+    let workspace_nim = lower_bin.join("nim");
+    assert!(
+        !workspace_nim.exists(),
+        "regression requires the lower workspace bin/nim to be absent"
+    );
+
+    let stat = core
+        .stat(&pid, &workspace_nim)
+        .expect("stat must recover existing HostFs upper file");
+    let lstat = core
+        .lstat(&pid, &workspace_nim)
+        .expect("lstat must recover existing HostFs upper file");
+
+    assert_eq!(stat.st_size, 17);
+    assert_eq!(lstat.st_size, 17);
+    assert_eq!(stat.st_mode & 0o111, 0o111);
+    assert_eq!(lstat.st_mode & 0o111, 0o111);
 }
 
 /// Regression for nested `git init` after the `.git` directory itself was

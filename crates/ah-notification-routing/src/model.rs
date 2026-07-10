@@ -132,6 +132,31 @@ pub enum NotificationKind {
     PrMerged,
     ExecutorUnhealthy,
     QuotaExceeded,
+
+    /// Level-triggered (condition-mirrored): a standing set of resources
+    /// the reaper considers prime cleanup candidates (abandoned branches,
+    /// quarantined orphans past their age guard, reclaimable leaks).  See
+    /// `Task-Resource-Management.md` §6 and the "Level-triggered
+    /// (condition-mirrored) notifications" section of this spec: published
+    /// with a stable `correlation_id` so each reconcile pass updates the
+    /// item in place, and `retract_by_correlation`-ed when the set clears.
+    ResourceCleanupSuggested,
+}
+
+impl NotificationKind {
+    /// Whether this kind is **level-triggered** (condition-mirrored): the
+    /// item is a live mirror of a standing condition, published under a
+    /// stable `correlation_id`, updated in place each evaluation pass, and
+    /// retracted when the condition clears.  A response to such an item is
+    /// an *action on the current condition* (e.g. "clean up the selected
+    /// subset"), NOT a terminal acknowledgement — so the response path must
+    /// persist the item as the live mirror of the *remaining* condition
+    /// rather than driving it to [`NotificationState::Completed`].  See
+    /// [`crate::router::record_level_triggered_response`].
+    #[must_use]
+    pub fn is_level_triggered(&self) -> bool {
+        matches!(self, Self::ResourceCleanupSuggested)
+    }
 }
 
 /// Urgency level — drives quiet-hours overrides and FanoutMode defaults.
@@ -294,6 +319,13 @@ pub enum NotificationState {
     Completed,
     Failed,
     Expired,
+    /// Source-initiated retraction (see "Level-triggered (condition-mirrored)
+    /// notifications"): the standing condition the notification mirrored has
+    /// cleared, so the source called `retract_by_correlation`.  Every
+    /// non-terminal delivery is `Sink::retract`ed and the parent lands here —
+    /// distinct from `Completed` (a response resolved it) and `Expired` (a TTL
+    /// elapsed).
+    Retracted,
 }
 
 impl NotificationState {
@@ -308,6 +340,7 @@ impl NotificationState {
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Expired => "expired",
+            Self::Retracted => "retracted",
         }
     }
 
@@ -321,8 +354,19 @@ impl NotificationState {
             "completed" => Self::Completed,
             "failed" => Self::Failed,
             "expired" => Self::Expired,
+            "retracted" => Self::Retracted,
             _ => return None,
         })
+    }
+
+    /// Whether this is a terminal parent state (no further transitions).
+    /// A level-triggered publish treats a notification in any non-terminal
+    /// state as the live item to update in place.
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::Failed | Self::Expired | Self::Retracted
+        )
     }
 }
 
@@ -870,6 +914,7 @@ mod tests {
             PrMerged,
             ExecutorUnhealthy,
             QuotaExceeded,
+            ResourceCleanupSuggested,
         ]
     }
 

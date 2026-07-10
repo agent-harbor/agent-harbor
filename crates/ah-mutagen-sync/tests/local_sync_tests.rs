@@ -51,6 +51,48 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::process::Command;
 
+#[path = "support/mutagen_cli.rs"]
+mod mutagen_cli;
+
+use mutagen_cli::{MutagenTestEnvironment, is_short_isolated_data_dir};
+
+fn status_mentions_watching(status: &str) -> bool {
+    status.to_ascii_lowercase().contains("watching")
+}
+
+async fn wait_for_watching_status<F, Fut>(
+    mut load_status: F,
+    timeout: Duration,
+) -> Result<String, String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<String, String>>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_status = None;
+
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            let last_status = last_status.as_deref().unwrap_or("<status was not queried>");
+            return Err(format!(
+                "Mutagen session did not report watching within {timeout:?}; last status:\n{last_status}"
+            ));
+        }
+
+        match load_status().await {
+            Ok(status) if status_mentions_watching(&status) => return Ok(status),
+            Ok(status) => {
+                last_status = Some(status);
+            }
+            Err(error) => {
+                last_status = Some(format!("status query failed: {error}"));
+            }
+        }
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 /// Check if Mutagen binary is available.
 async fn is_mutagen_available() -> bool {
     match Command::new("mutagen")
@@ -72,6 +114,8 @@ async fn is_mutagen_available() -> bool {
 struct LocalMutagenSession {
     /// Name of the sync session
     name: String,
+    /// Isolated Mutagen daemon state for this test session.
+    mutagen: MutagenTestEnvironment,
     /// Source (alpha) directory
     alpha_path: PathBuf,
     /// Target (beta) directory
@@ -83,6 +127,7 @@ impl LocalMutagenSession {
     fn new(name: &str, alpha: &TempDir, beta: &TempDir) -> Self {
         Self {
             name: name.to_string(),
+            mutagen: MutagenTestEnvironment::new("ah-mutagen-local-"),
             alpha_path: alpha.path().to_path_buf(),
             beta_path: beta.path().to_path_buf(),
         }
@@ -90,7 +135,9 @@ impl LocalMutagenSession {
 
     /// Start the sync session using `mutagen sync create`.
     async fn start(&self) -> Result<(), String> {
-        let output = Command::new("mutagen")
+        let output = self
+            .mutagen
+            .command()
             .args([
                 "sync",
                 "create",
@@ -133,7 +180,8 @@ impl LocalMutagenSession {
     async fn flush(&self, timeout: Duration) -> Result<(), String> {
         let result = tokio::time::timeout(
             timeout,
-            Command::new("mutagen")
+            self.mutagen
+                .command()
                 .args(["sync", "flush", &self.name])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -159,7 +207,9 @@ impl LocalMutagenSession {
     ///
     /// Uses the session name as a positional argument to target the specific session.
     async fn status(&self) -> Result<String, String> {
-        let output = Command::new("mutagen")
+        let output = self
+            .mutagen
+            .command()
             .args(["sync", "list", &self.name])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -179,7 +229,9 @@ impl LocalMutagenSession {
     ///
     /// Uses the session name as a positional argument to target the specific session.
     async fn terminate(&self) -> Result<(), String> {
-        let output = Command::new("mutagen")
+        let output = self
+            .mutagen
+            .command()
             .args(["sync", "terminate", &self.name])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -199,6 +251,19 @@ impl LocalMutagenSession {
             }
         }
     }
+}
+
+#[test]
+fn local_mutagen_session_uses_test_owned_daemon_state() {
+    let source_dir = TempDir::new().expect("create source temp dir");
+    let target_dir = TempDir::new().expect("create target temp dir");
+    let session = LocalMutagenSession::new("ah-mutagen-isolation-check", &source_dir, &target_dir);
+
+    assert!(
+        is_short_isolated_data_dir(session.mutagen.data_dir()),
+        "Mutagen tests must not use the shared ~/.mutagen daemon state: {}",
+        session.mutagen.data_dir().display()
+    );
 }
 
 /// Integration test: Mutagen sync from orchestrator (alpha) to local follower (beta).
@@ -291,17 +356,13 @@ async fn test_mutagen_sync_to_local_follower() {
     );
 
     // Check sync status
-    match session.status().await {
+    match wait_for_watching_status(|| session.status(), Duration::from_secs(5)).await {
         Ok(status) => {
             println!("Sync status:\n{}", status);
-            // Status should indicate watching state after successful flush
-            assert!(
-                status.contains("Watching") || status.contains("watching"),
-                "Session should be in watching state after flush"
-            );
         }
         Err(e) => {
-            eprintln!("Warning: Could not get status: {}", e);
+            let _ = session.terminate().await;
+            panic!("Session should be in watching state after flush: {e}");
         }
     }
 
@@ -604,11 +665,10 @@ async fn test_mutagen_sync_to_container() {
     );
 
     // Verify sync status shows healthy state
-    let status = session.status().await.expect("Failed to get status");
-    assert!(
-        status.contains("Watching") || status.contains("watching"),
-        "Session should be watching after successful sync"
-    );
+    let status = wait_for_watching_status(|| session.status(), Duration::from_secs(5))
+        .await
+        .expect("Session should be watching after successful sync");
+    println!("Container sync status:\n{}", status);
 
     // Cleanup
     session.terminate().await.expect("Failed to terminate session");
@@ -619,6 +679,7 @@ async fn test_mutagen_sync_to_container() {
 /// Helper for container sync sessions (similar to LocalMutagenSession but named for clarity).
 struct ContainerSyncSession {
     name: String,
+    mutagen: MutagenTestEnvironment,
     alpha_path: PathBuf,
     beta_path: PathBuf,
 }
@@ -627,13 +688,16 @@ impl ContainerSyncSession {
     fn new(name: &str, alpha: &Path, beta: &Path) -> Self {
         Self {
             name: name.to_string(),
+            mutagen: MutagenTestEnvironment::new("ah-mutagen-container-"),
             alpha_path: alpha.to_path_buf(),
             beta_path: beta.to_path_buf(),
         }
     }
 
     async fn start(&self) -> Result<(), String> {
-        let output = Command::new("mutagen")
+        let output = self
+            .mutagen
+            .command()
             .args([
                 "sync",
                 "create",
@@ -672,7 +736,8 @@ impl ContainerSyncSession {
     async fn flush(&self, timeout: Duration) -> Result<(), String> {
         let result = tokio::time::timeout(
             timeout,
-            Command::new("mutagen")
+            self.mutagen
+                .command()
                 .args(["sync", "flush", &self.name])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -695,7 +760,9 @@ impl ContainerSyncSession {
     }
 
     async fn status(&self) -> Result<String, String> {
-        let output = Command::new("mutagen")
+        let output = self
+            .mutagen
+            .command()
             .args(["sync", "list", &self.name])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -712,7 +779,9 @@ impl ContainerSyncSession {
     }
 
     async fn terminate(&self) -> Result<(), String> {
-        let output = Command::new("mutagen")
+        let output = self
+            .mutagen
+            .command()
             .args(["sync", "terminate", &self.name])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

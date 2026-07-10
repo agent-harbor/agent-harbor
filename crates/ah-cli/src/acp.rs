@@ -107,6 +107,7 @@ pub struct AcpClientArgs {
     pub acp_agent_cmd: String,
 
     /// Task prompt (optional in interactive mode, required with --non-interactive)
+    #[arg(long = "prompt")]
     pub prompt: Option<String>,
 
     #[command(flatten)]
@@ -333,6 +334,35 @@ mod tests {
     #[cfg(unix)]
     use tokio::net::UnixStream;
     use tokio_tungstenite::tungstenite::Message;
+
+    #[test]
+    fn acp_client_accepts_named_prompt_before_agent_command() {
+        #[derive(clap::Parser, Debug)]
+        struct Wrapper {
+            #[command(subcommand)]
+            command: AcpSubcommands,
+        }
+
+        let parsed = <Wrapper as clap::Parser>::try_parse_from([
+            "ah-acp-test",
+            "client",
+            "--no-sandbox",
+            "--prompt",
+            "implement the task",
+            "--acp-agent-cmd",
+            "mock-agent --scenario scenario.yaml",
+        ])
+        .expect("parse ah acp client");
+
+        let AcpSubcommands::Client(args) = parsed.command else {
+            panic!("expected client subcommand");
+        };
+        assert_eq!(args.prompt.as_deref(), Some("implement the task"));
+        assert_eq!(
+            args.acp_agent_cmd, "mock-agent --scenario scenario.yaml",
+            "ACP bridge command should parse independently from the task prompt"
+        );
+    }
 
     /// Verifies default ACP transport auto-discovers Unix domain socket.
     #[test]
@@ -773,6 +803,8 @@ mod tests {
             forked_from: None,
             agentfs_branch_id: None,
             base_snapshot: None,
+            starting_point_selection: None,
+            starting_point_fallback_reason: None,
             head_snapshot: None,
             links: ah_rest_api_contract::SessionLinks {
                 self_link: "self".into(),

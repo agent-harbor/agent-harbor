@@ -112,6 +112,10 @@ impl ScenarioHarness {
         self.daemon.pid()
     }
 
+    pub fn daemon_liveness_summary(&self) -> String {
+        self.daemon.liveness_summary()
+    }
+
     pub fn daemon_pid_file(&self) -> &Path {
         self.daemon.pid_file()
     }

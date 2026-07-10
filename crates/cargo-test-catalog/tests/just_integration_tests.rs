@@ -123,16 +123,19 @@ fn read_justfile(workspace_root: &Path) -> anyhow::Result<String> {
 ///
 /// Returns the trimmed first non-comment indented line that follows the
 /// recipe header (the actual command). Returns `None` if the recipe is not
-/// declared. The matcher is intentionally minimal — it only looks for a
-/// line starting with `<name>:` or `<name> *args:` (followed by optional
-/// whitespace and end-of-line), which is what every catalog recipe uses.
+/// declared. The matcher is intentionally minimal — it only looks for an
+/// unindented line starting with `<name>` followed by `:` or a recipe argument
+/// list ending in `:` (possibly with prerequisites after the colon).
 fn recipe_body(justfile: &str, recipe_name: &str) -> Option<String> {
     let mut lines = justfile.lines();
-    let header_prefixes = [format!("{recipe_name}:"), format!("{recipe_name} *args:")];
 
     while let Some(line) = lines.next() {
         let trimmed = line.trim_end();
-        if header_prefixes.iter().any(|p| trimmed == p) {
+        let is_recipe_header = !line.starts_with([' ', '\t'])
+            && trimmed
+                .strip_prefix(recipe_name)
+                .is_some_and(|rest| rest == ":" || (rest.starts_with(' ') && rest.contains(':')));
+        if is_recipe_header {
             // Found the recipe header. Walk forward to the first indented
             // non-blank, non-comment line — that is the recipe body.
             for body_line in lines.by_ref() {
@@ -159,6 +162,203 @@ fn recipe_body(justfile: &str, recipe_name: &str) -> Option<String> {
 /// integration test in the binary's crate.
 fn cargo_test_catalog_bin() -> &'static str {
     env!("CARGO_BIN_EXE_cargo-test-catalog")
+}
+
+/// Verifies that `just test-rust-package-focused` keeps the repo's test
+/// wrapper while avoiding the heavyweight global helper-binary pre-build.
+#[test]
+fn just_test_rust_package_focused_omits_global_helper_pre_build() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let log = unique_log(&tmp, "just-test-rust-package-focused");
+
+    append_to_log(&log, "Testing test-rust-package-focused recipe shape...")?;
+
+    let workspace_root = match find_workspace_root() {
+        Ok(root) => root,
+        Err(e) => {
+            append_to_log(&log, &format!("ERROR: Could not find workspace root: {e}"))?;
+            panic_with_log("workspace root is required for this test", &log);
+        }
+    };
+    let justfile = read_justfile(&workspace_root)?;
+    let header = "test-rust-package-focused pkg *args: clean-ci-skipped-tests";
+    assert!(
+        justfile.contains(header),
+        "focused package test recipe must clean skip state without depending on \
+         build-rust-test-binaries; expected header `{header}`; log={} ({} bytes)",
+        log.display(),
+        fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
+    );
+
+    let body = recipe_body(&justfile, "test-rust-package-focused").unwrap_or_else(|| {
+        let _ = append_to_log(
+            &log,
+            "ERROR: test-rust-package-focused recipe not found in Justfile",
+        );
+        panic_with_log(
+            "test-rust-package-focused recipe not found in Justfile",
+            &log,
+        );
+    });
+    append_to_log(&log, &format!("recipe body: {body}"))?;
+
+    assert!(
+        body.contains("scripts/run-test-suite.sh")
+            && body.contains("scripts/rust-test-binary-env.sh")
+            && body.contains("cargo nextest run -p {{pkg}}")
+            && body.contains("--profile single"),
+        "focused package test recipe must preserve the standard resource/logging \
+         wrapper while running a package-scoped nextest command; got: {body}; \
+         log={} ({} bytes)",
+        log.display(),
+        fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
+    );
+    assert!(
+        !body.contains("build-rust-test-binaries"),
+        "focused package test recipe must not cold-build the global helper-binary \
+         set; got: {body}; log={} ({} bytes)",
+        log.display(),
+        fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
+    );
+
+    Ok(())
+}
+
+/// Verifies that the integration-test binary wrapper points spawned helpers at
+/// the active Cargo target directory, including relative target dirs used by
+/// focused campaign runs.
+#[test]
+fn rust_test_binary_env_respects_cargo_target_dir() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let log = unique_log(&tmp, "rust-test-binary-env-cargo-target-dir");
+
+    append_to_log(
+        &log,
+        "Testing rust-test-binary-env.sh CARGO_TARGET_DIR handling...",
+    )?;
+
+    let workspace_root = match find_workspace_root() {
+        Ok(root) => root,
+        Err(e) => {
+            append_to_log(&log, &format!("ERROR: Could not find workspace root: {e}"))?;
+            panic_with_log("workspace root is required for this regression test", &log);
+        }
+    };
+    let script = workspace_root.join("scripts/rust-test-binary-env.sh");
+
+    let relative_target = "target/catalog-script-contract";
+    let absolute_target = tmp.path().join("absolute-target");
+    let cases = [
+        (
+            "relative",
+            relative_target.to_owned(),
+            workspace_root.join(relative_target),
+        ),
+        (
+            "absolute",
+            absolute_target.to_string_lossy().into_owned(),
+            absolute_target.clone(),
+        ),
+    ];
+
+    for (case_name, target_dir, expected_target_root) in cases {
+        append_to_log(
+            &log,
+            &format!("case={case_name} CARGO_TARGET_DIR={target_dir}"),
+        )?;
+
+        // Windows cannot execute a shell script directly (no shebang
+        // dispatch, os error 193 "not a valid Win32 application"). Route
+        // the `.sh` fixture through `bash`, which the Nix / MSYS dev
+        // environment always provides on the PATH.
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("bash");
+            c.arg(&script);
+            c
+        } else {
+            Command::new(&script)
+        };
+        let output = cmd
+            .arg("env")
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .current_dir(tmp.path())
+            .output()?;
+        append_to_log(
+            &log,
+            &format!(
+                "status={}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        )?;
+
+        if !output.status.success() {
+            panic_with_log("rust-test-binary-env.sh env should exit successfully", &log);
+        }
+
+        let stdout = String::from_utf8(output.stdout)?;
+        let expected_debug = expected_target_root.join("debug");
+        // rust-test-binary-env.sh appends `.exe` on Windows so
+        // `CARGO_BIN_EXE_*` resolves to a real executable path that
+        // `assert_cmd`'s `is_executable_file` check accepts. It also
+        // routes the whole prefix through `cygpath -w`, so mixed
+        // `PathBuf::join` output (which preserves the input separator
+        // style) must be normalized to backslashes before comparison.
+        let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
+        let normalize = |p: std::path::PathBuf| -> String {
+            let s = p.display().to_string();
+            if cfg!(windows) {
+                s.replace('/', "\\")
+            } else {
+                s
+            }
+        };
+        let expected_ah = format!("{}{exe_suffix}", normalize(expected_debug.join("ah")));
+        let expected_mock_agent = format!(
+            "{}{exe_suffix}",
+            normalize(expected_debug.join("mock-agent"))
+        );
+        let expected_llm_api_proxy = format!(
+            "{}{exe_suffix}",
+            normalize(expected_debug.join("llm-api-proxy"))
+        );
+
+        for (key, expected) in [
+            ("AH_CLI_BINARY", expected_ah.as_str()),
+            ("CARGO_BIN_EXE_ah", expected_ah.as_str()),
+            ("CARGO_BIN_EXE_mock-agent", expected_mock_agent.as_str()),
+            ("LLM_API_PROXY_BIN", expected_llm_api_proxy.as_str()),
+            (
+                "CARGO_BIN_EXE_llm-api-proxy",
+                expected_llm_api_proxy.as_str(),
+            ),
+        ] {
+            let Some(actual) =
+                stdout.lines().find_map(|line| line.strip_prefix(&format!("{key}=")))
+            else {
+                append_to_log(&log, &format!("ERROR: missing {key} in env output"))?;
+                panic_with_log("rust-test-binary-env.sh should inject binary path", &log);
+            };
+
+            if actual != expected {
+                let msg = format!("ERROR: {key} expected {expected:?}, got {actual:?}");
+                append_to_log(&log, &msg)?;
+                panic!(
+                    "rust-test-binary-env.sh used wrong target root; {msg}; log={} ({} bytes)",
+                    log.display(),
+                    fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
+                );
+            }
+        }
+    }
+
+    append_to_log(
+        &log,
+        "rust_test_binary_env_respects_cargo_target_dir: PASSED",
+    )?;
+
+    Ok(())
 }
 
 /// Verifies the pre-commit hook runner used by Justfile recipes matches the
@@ -231,7 +431,7 @@ fn just_build_rust_test_binaries_includes_required_tui_helpers() -> anyhow::Resu
         &format!("CARGO_BUILD_RUST_TEST_BINARIES={shared_flags}"),
     )?;
 
-    for package in ["mock-tui-dashboard", "mock-session-viewer"] {
+    for package in ["llm-api-proxy", "mock-tui-dashboard", "mock-session-viewer"] {
         let expected_flag = format!("-p {package}");
         if !includes_package_flag(&shared_flags, package) {
             append_to_log(
@@ -257,7 +457,7 @@ fn just_build_rust_test_binaries_includes_required_tui_helpers() -> anyhow::Resu
     // `cfg(unix)`-gated. Asserting the helpers on the unix-only platform list
     // matches that real coverage matrix.
     #[cfg(unix)]
-    for package in ["mock-tui-dashboard", "mock-session-viewer"] {
+    for package in ["llm-api-proxy", "mock-tui-dashboard", "mock-session-viewer"] {
         let expected_flag = format!("-p {package}");
         if !includes_package_flag(&platform_flags, package) {
             append_to_log(

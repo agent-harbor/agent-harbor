@@ -107,11 +107,16 @@ Useful narrower targets while iterating on one failure:
 
 ```bash
 just test-rust-package <crate>          # single crate, skips workspace enumeration
+just test-rust-package-focused <crate>  # pure crate tests; skips global helper pre-build
 just test-rust-rerun-failed             # re-run only what failed last time
 just test-rust-single <substring>       # run one test by name substring
 just test-rust-verbose                  # full output (this is what CI's `ci-test` mirrors)
 just test-rust-shard <n> <total>        # reproduce a specific CI shard
 ```
+
+Use `just test-rust-package-focused` only when the selected tests do not spawn
+Agent Harbor helper binaries from `target/debug`. Use `just test-rust-package`
+when in doubt; it performs the global helper-binary pre-build first.
 
 CI shards the suite (3 Linux shards, 1 macOS) and gates on a single
 `Rust tests` job. To reproduce a CI shard exactly:

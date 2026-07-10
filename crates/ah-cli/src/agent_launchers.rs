@@ -41,6 +41,8 @@
 //! - Unified E2E test (tests/unified-e2e/) passes with the new flow
 //! - `ah agent start --agent codex` continues to work (backward compatibility)
 
+#[cfg(unix)]
+use std::path::Path;
 use std::{
     net::{SocketAddr, ToSocketAddrs},
     path::PathBuf,
@@ -52,6 +54,14 @@ use ah_core::task_manager_wire::task_manager_socket_path;
 use ah_domain_types::AgentSoftware;
 
 use crate::common_agent_flags::CommonAgentFlags;
+
+pub(crate) const REVIEW_ACCEPTED_REPORT_FILE_ENV: &str = "AH_REVIEW_ACCEPTED_REPORT_FILE";
+#[cfg(unix)]
+const REVIEW_ACCEPTED_REPORT_STABLE_SECONDS: u64 = 5;
+#[cfg(unix)]
+const REVIEW_ACCEPTED_REPORT_POLL_SECONDS: u64 = 2;
+#[cfg(unix)]
+const REVIEW_ACCEPTED_REPORT_CLEANUP_SECONDS: u64 = 5;
 
 /// Compute an auto-generated AHR recording output path.
 ///
@@ -124,6 +134,144 @@ fn build_no_record_command_from_args(
     }
 
     (program, env_args)
+}
+
+#[cfg(unix)]
+fn wrap_no_record_command_for_review_report_acceptance(
+    command: &str,
+    args: &[String],
+) -> Option<(String, Vec<String>)> {
+    let report_file = std::env::var_os(REVIEW_ACCEPTED_REPORT_FILE_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)?;
+    let child_command = shell_join_command(command, args);
+    Some((
+        "sh".to_string(),
+        vec![
+            "-lc".to_string(),
+            build_review_accepted_report_wrapper_script(&child_command, &report_file),
+        ],
+    ))
+}
+
+#[cfg(not(unix))]
+fn wrap_no_record_command_for_review_report_acceptance(
+    _command: &str,
+    _args: &[String],
+) -> Option<(String, Vec<String>)> {
+    None
+}
+
+#[cfg(unix)]
+pub(crate) fn build_review_accepted_report_wrapper_script(
+    child_command: &str,
+    report_file: &Path,
+) -> String {
+    format!(
+        r#"collect_review_process_tree() {{
+  root_pid="$1"
+  seen="$root_pid"
+  frontier="$root_pid"
+  while [ -n "$frontier" ]; do
+    next_frontier=
+    for parent_pid in $frontier; do
+      children=$(pgrep -P "$parent_pid" 2>/dev/null || true)
+      for child_pid in $children; do
+        case " $seen " in
+          *" $child_pid "*) ;;
+          *)
+            seen="$seen $child_pid"
+            next_frontier="$next_frontier $child_pid"
+            ;;
+        esac
+      done
+    done
+    frontier="$next_frontier"
+  done
+  printf '%s\n' $seen
+}}
+terminate_review_process_tree() {{
+  root_pid="$1"
+  tracked=$(collect_review_process_tree "$root_pid" | tr '\n' ' ')
+  for pid in $tracked; do
+    kill "$pid" 2>/dev/null || true
+  done
+  cleanup_start=$(date +%s)
+  cleanup_timeout_seconds={cleanup_timeout_seconds}
+  while :; do
+    fresh=$(collect_review_process_tree "$root_pid" | tr '\n' ' ')
+    tracked="$tracked $fresh"
+    survivors=
+    for pid in $tracked; do
+      case " $survivors " in
+        *" $pid "*) continue ;;
+      esac
+      if kill -0 "$pid" 2>/dev/null; then
+        survivors="$survivors $pid"
+      fi
+    done
+    if [ -z "$survivors" ]; then
+      break
+    fi
+    now=$(date +%s)
+    if [ $((now - cleanup_start)) -ge "$cleanup_timeout_seconds" ]; then
+      for pid in $survivors; do
+        kill -KILL "$pid" 2>/dev/null || true
+      done
+      break
+    fi
+    sleep 1
+  done
+  wait "$root_pid" 2>/dev/null || true
+}}
+unset {report_env}
+{child_command} &
+review_child_pid=$!
+status=
+while kill -0 "$review_child_pid" 2>/dev/null; do
+  if [ -s {report_file} ]; then
+    report_size_before=$(wc -c < {report_file} 2>/dev/null || printf '0')
+    sleep {stable_seconds}
+    report_size_after=$(wc -c < {report_file} 2>/dev/null || printf '0')
+    if [ "$report_size_before" = "$report_size_after" ] && [ "$report_size_after" -gt 0 ]; then
+      terminate_review_process_tree "$review_child_pid"
+      status=0
+      break
+    fi
+  else
+    sleep {poll_seconds}
+  fi
+done
+if [ -z "$status" ]; then
+  wait "$review_child_pid"
+  status=$?
+fi
+exit "$status""#,
+        report_env = REVIEW_ACCEPTED_REPORT_FILE_ENV,
+        child_command = child_command,
+        report_file = shell_escape(&report_file.display().to_string()),
+        stable_seconds = REVIEW_ACCEPTED_REPORT_STABLE_SECONDS,
+        poll_seconds = REVIEW_ACCEPTED_REPORT_POLL_SECONDS,
+        cleanup_timeout_seconds = REVIEW_ACCEPTED_REPORT_CLEANUP_SECONDS,
+    )
+}
+
+#[cfg(unix)]
+fn shell_join_command(command: &str, args: &[String]) -> String {
+    let mut rendered = shell_escape(command);
+    for arg in args {
+        rendered.push(' ');
+        rendered.push_str(&shell_escape(arg));
+    }
+    rendered
+}
+
+#[cfg(unix)]
+fn shell_escape(value: &str) -> String {
+    if value.is_empty() {
+        return "''".to_string();
+    }
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn recording_env_vars_for_agent(agent: AgentSoftware) -> Vec<String> {
@@ -227,6 +375,12 @@ fn recording_workspace_provider() -> Option<String> {
         .and_then(non_blank_recording_metadata)
 }
 
+fn recording_remote_starting_point() -> Option<String> {
+    std::env::var("AH_RECORD_REMOTE_STARTING_POINT")
+        .ok()
+        .and_then(non_blank_recording_metadata)
+}
+
 fn non_blank_recording_metadata(value: String) -> Option<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -256,38 +410,23 @@ pub(crate) fn request_capture_default_routes(agent: AgentSoftware) -> Vec<String
         _ => route.to_string(),
     };
 
-    match agent {
-        AgentSoftware::Claude => vec![with_backend("api.anthropic.com=https://api.anthropic.com")],
-        AgentSoftware::Codex | AgentSoftware::CloudCodex => {
-            vec![
-                with_backend("api.openai.com=https://api.openai.com"),
-                with_backend("chatgpt.com=https://chatgpt.com"),
-            ]
-        }
-        AgentSoftware::CursorCli => {
-            vec![with_backend("api2.cursor.sh=https://api2.cursor.sh")]
-        }
-        AgentSoftware::Gemini => vec![
-            with_backend("cloudcode-pa.googleapis.com=https://cloudcode-pa.googleapis.com"),
-            with_backend(
-                "generativelanguage.googleapis.com=https://generativelanguage.googleapis.com",
-            ),
-        ],
-        AgentSoftware::Opencode => vec![
-            with_backend("opencode.ai=https://opencode.ai"),
-            with_backend("api.openai.com=https://api.openai.com"),
-            with_backend("api.anthropic.com=https://api.anthropic.com"),
-        ],
-        AgentSoftware::Qwen | AgentSoftware::Goose => {
-            vec![with_backend("api.openai.com=https://api.openai.com")]
-        }
-        AgentSoftware::Grok => vec![
-            with_backend("cli-chat-proxy.grok.com=https://cli-chat-proxy.grok.com"),
-            with_backend("api.x.ai=https://api.x.ai"),
-            "auth.x.ai=https://auth.x.ai".to_string(),
-        ],
-        _ => Vec::new(),
-    }
+    // Derive the connect-redirect route set from the agent's provider model
+    // (`AgentSoftware::provider_model`, the single source of truth), redirecting
+    // exactly the `Production`-scoped hosts this launch path actively targets.
+    // Forward-only hosts (e.g. Grok's `auth.x.ai`) keep their OAuth/bootstrap
+    // traffic on the upstream — no scripted inference backend is attached.
+    agent
+        .provider_model()
+        .production_redirect_hosts()
+        .map(|provider_host| {
+            let route = format!("{host}=https://{host}", host = provider_host.host);
+            if provider_host.forward_only {
+                route
+            } else {
+                with_backend(&route)
+            }
+        })
+        .collect()
 }
 
 pub(crate) fn request_capture_routes(agent: AgentSoftware) -> Vec<String> {
@@ -620,9 +759,17 @@ fn find_node_connect_shim() -> Option<PathBuf> {
 }
 
 fn request_capture_node_connect_shim(agent: AgentSoftware) -> Option<PathBuf> {
-    matches!(agent, AgentSoftware::CursorCli | AgentSoftware::Gemini)
-        .then(find_node_connect_shim)
-        .flatten()
+    // Node.js-based clients need the Node connect-redirection shim (the native
+    // LD_PRELOAD connect hook does not reliably intercept Node's libuv TLS path).
+    // qwen-code is a fork of gemini-cli (same Node stack) and defaults to Alibaba's
+    // Qwen Coding Plan endpoint (coding[-intl].dashscope.aliyuncs.com); without the
+    // Node shim its connect escapes to the real provider.
+    matches!(
+        agent,
+        AgentSoftware::CursorCli | AgentSoftware::Gemini | AgentSoftware::Qwen
+    )
+    .then(find_node_connect_shim)
+    .flatten()
 }
 
 fn scan_for_command_trace_shim(dir: &std::path::Path) -> Option<PathBuf> {
@@ -765,6 +912,65 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
         notification_socket.to_string_lossy().to_string(),
         "--inherit-child-stdio".to_string(),
     ];
+    // NATIVE-TUI single-wrapper-hop (this proxy launches the AGENT directly, NO
+    // intermediate `ah tui acp-client`): strip the command-trace passthrough
+    // skip-guard from the agent child so the agent's OWN tool commands are still
+    // rewritten to the remote command-exec service, while the proxy's launch of
+    // the agent itself is NOT re-routed (the agent runs locally under the MITM
+    // connect-redirect). For the ACP two-hop chain (`--agent acp`) the guard must
+    // SURVIVE to the acp-client and `spawn_and_initialize` strips it at the final
+    // hop, so this is NOT emitted for Acp.
+    // @spec specs/Public/SSH-Remote-Sessions.md §4.5
+    if !matches!(agent, AgentSoftware::Acp) {
+        wrapper_args.push("--strip-cmdtrace-skip-guard".to_string());
+    }
+    // Proxy-Driven-Command-Routing (M20): the proxy-sourced per-command allowlist
+    // is the SINGLE native routing mechanism (route-everything is retired). For a
+    // native agent whose launch machinery re-execs a runtime and forks local-only
+    // helper probes, route-everything was wrong — those must run LOCAL while only
+    // the declared tool command routes to the remote. The wrapped proxy OWNS a
+    // per-command allowlist and populates it from the model's `tool_use`
+    // (happens-before the response reaching the agent), exporting
+    // `AH_CMDTRACE_ALLOWLIST_SOCKET` so the agent's shim runs in allowlist mode: its
+    // runtime relaunch / launch helpers match NOTHING → run LOCAL, and only the
+    // declared tool command matches → routes remote and is consumed once. With the
+    // socket set, an exec whose command was never inserted correctly runs LOCAL
+    // (fail-safe) instead of route-everything.
+    //
+    // Shapes this covers (steps 4-6):
+    //   - gemini-cli: Node runtime self-relaunch + hardware-probe helpers.
+    //   - grok-native: static-pie binary whose WHOLE process got remoted under
+    //     route-everything, so the provider env never propagated and it hung. Under
+    //     the allowlist its launcher/relaunch are NOT tool commands → they run
+    //     LOCAL, so grok's HTTP(S)_PROXY env reaches the local MITM directly (no
+    //     remote-spawn env propagation needed). Orthogonal/additive to grok's
+    //     static-pie HTTP(S)_PROXY + HTTP/1.1 provider redirect below — keep both.
+    //   - cursor-native: its launch helpers (`$(realpath …)` / `$(dirname …)`) had
+    //     their stdout eaten by the remote PTY, collapsing the launch. Under the
+    //     allowlist those helpers run LOCAL → their stdout returns to the wrapper's
+    //     `$(…)` → cursor launches; only cursor's self-exec shell tool command
+    //     routes remote. Additive to cursor's connect-redirect + CA injection (M19).
+    //   - qwen-native (step 6): DashScope is OpenAI-compatible, so the MITM extracts
+    //     qwen's `run_shell_command` from the response `tool_calls[].function
+    //     .arguments`. qwen's Node/git/ripgrep startup probes match NOTHING → run
+    //     LOCAL; only its declared shell tool command routes remote.
+    //   - codex-native (step 6): the Responses wire delivers codex's shell tool as a
+    //     `function_call`, extracted the same way. codex's startup probes run LOCAL;
+    //     only the declared tool command routes remote.
+    // ACP agents own their own allowlist in the ACP client (populated from
+    // `session/update` frames), so the native gate does not fire for `Acp`.
+    // @spec specs/Public/Proxy-Driven-Command-Routing.md
+    if matches!(
+        agent,
+        AgentSoftware::Gemini
+            | AgentSoftware::Grok
+            | AgentSoftware::CursorCli
+            | AgentSoftware::Qwen
+            | AgentSoftware::Codex
+            | AgentSoftware::CloudCodex
+    ) {
+        wrapper_args.push("--populate-command-allowlist".to_string());
+    }
     if inject_node_ca {
         wrapper_args.push("--inject-node-extra-ca".to_string());
     }
@@ -778,12 +984,17 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
         wrapper_args.push("--child-env-template".to_string());
         wrapper_args.push("ANTHROPIC_BASE_URL={mitm_url}".to_string());
     }
-    if matches!(agent, AgentSoftware::Grok) {
-        // The packaged Grok Build binary is static-pie linked, so Linux
-        // LD_PRELOAD cannot interpose its own connect(2) calls. It does honor
-        // proxy env vars, so route the static network path through the same
-        // raw MITM listener while retaining the native shim for dynamic wrapper
-        // processes and command tracing.
+    // Grok is static-pie linked (Linux LD_PRELOAD cannot interpose its
+    // connect(2)); it honors proxy env vars instead. This is true whether grok
+    // is launched natively (`--agent grok`) OR over ACP (`--agent acp
+    // --acp-agent-cmd "grok … stdio"`). In the ACP case `agent` is `Acp`, so we
+    // additionally sniff the wrapped `--acp-agent-cmd` for a grok binary and
+    // apply the same static-network routing to the grok subprocess (it inherits
+    // the wrapper child env through `ah tui acp-client`).
+    if matches!(agent, AgentSoftware::Grok) || acp_wrapped_command_is_grok(&args) {
+        // Route the static network path through the same raw MITM listener while
+        // retaining the native shim for dynamic wrapper processes and command
+        // tracing.
         //
         // Its CONNECT+HTTP/2 streaming path currently wedges the raw MITM before
         // the /v1/responses capture is published, so keep only Grok on HTTP/1.1.
@@ -865,6 +1076,37 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
     ))
 }
 
+/// Detect whether an `--agent acp` launch wraps the static-pie Grok Build
+/// binary. The ACP launcher (`ah_agents::acp::prepare_launch`) passes the real
+/// agent command as `--acp-agent-cmd "<binary> <args…>"`, so we find that flag's
+/// value and check whether its first (program) token has basename `grok`
+/// (`grok`/`grok.exe`). When true, the grok subprocess — which inherits the
+/// wrapper child env through `ah tui acp-client` — must get the same
+/// proxy-env/static-network routing as a native grok launch, because its
+/// static-pie binary ignores the LD_PRELOAD connect-redirect shim.
+fn acp_wrapped_command_is_grok(args: &[String]) -> bool {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let cmd_str = if let Some(rest) = arg.strip_prefix("--acp-agent-cmd=") {
+            Some(rest.to_string())
+        } else if arg == "--acp-agent-cmd" {
+            iter.next().cloned()
+        } else {
+            None
+        };
+        if let Some(cmd_str) = cmd_str {
+            if let Some(program) = cmd_str.split_whitespace().next() {
+                let basename = std::path::Path::new(program)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                return matches!(basename, "grok" | "grok.exe");
+            }
+        }
+    }
+    false
+}
+
 fn request_capture_codex_api_key() -> String {
     std::env::var("AH_REQUEST_CAPTURE_CODEX_API_KEY")
         .ok()
@@ -909,7 +1151,7 @@ enum RecordingBackend {
 }
 
 fn recording_backend_for(
-    _headless: bool,
+    headless: bool,
     _hooks_available: bool,
     _initial_input: Option<&str>,
 ) -> RecordingBackend {
@@ -917,6 +1159,25 @@ fn recording_backend_for(
     // agents need that IPC; unhooked agents need the bridge. Passthrough is
     // intentionally not selected by direct agent launchers because recorded
     // agent sessions must preserve snapshot indicators in every mode.
+    //
+    // Windows exception: the full recorder spawns the recorded child through
+    // portable-pty's ConPTY backend, which does not reliably execute a
+    // headless (`--non-interactive`) child on Windows — the recorder gets
+    // stuck before the child produces any output, and `ah <agent>
+    // --non-interactive` hangs indefinitely (see
+    // launcher-commands-e2e::launcher_basic). The passthrough backend uses a
+    // dedicated piped-stdio path on Windows
+    // (`ah_recorder::passthrough_recorder::spawn_piped_backend`) that mirrors
+    // the ConPTY event stream without depending on ConPTY. For headless runs
+    // — which is what non-interactive direct launchers use — the shim-based
+    // snapshot indicators are already off (the recorder does not attach a
+    // command-trace shim in the piped backend), so nothing is lost by taking
+    // this route. Interactive Windows sessions still use the full recorder.
+    #[cfg(windows)]
+    if headless {
+        return RecordingBackend::PassthroughApi;
+    }
+    let _ = headless;
     RecordingBackend::FullRecorder
 }
 
@@ -992,7 +1253,13 @@ macro_rules! define_agent_launcher {
                 prompt: Option<String>,
             ) -> anyhow::Result<()> {
                 let session_id = uuid::Uuid::new_v4().to_string();
-                let (command, args) = build_no_record_command();
+                let (mut command, mut args) = build_no_record_command();
+                if let Some((wrapped_command, wrapped_args)) =
+                    wrap_no_record_command_for_review_report_acceptance(&command, &args)
+                {
+                    command = wrapped_command;
+                    args = wrapped_args;
+                }
                 let out_file = std::env::var_os("AH_RECORD_OUT_FILE")
                     .map(PathBuf::from)
                     .or_else(|| compute_ahr_path(Some(&session_id)));
@@ -1015,6 +1282,7 @@ macro_rules! define_agent_launcher {
                 let agent_model = self.common.model.clone();
                 let task_prompt = recording_task_prompt(prompt);
                 let workspace_provider = recording_workspace_provider();
+                let remote_starting_point = recording_remote_starting_point();
 
                 let mut env_vars = recording_env_vars_for_agent($agent);
                 env_vars.extend(recording_infrastructure_env_vars_for_session(&session_id));
@@ -1049,7 +1317,7 @@ macro_rules! define_agent_launcher {
                     env_vars.push(format!("{key}={value}"));
                 }
 
-                let record_args = ah_tui::record::RecordArgs {
+                let mut record_args = ah_tui::record::RecordArgs {
                     command,
                     args,
                     env_vars,
@@ -1080,13 +1348,50 @@ macro_rules! define_agent_launcher {
                         .ok()
                         .and_then(|value| value.parse::<u64>().ok())
                         .unwrap_or(750),
+                    initial_input_submit_delay_ms: std::env::var(
+                        "AH_RECORD_INITIAL_INPUT_SUBMIT_DELAY_MS",
+                    )
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(500),
                     task_prompt,
                     workspace_provider,
+                    // Native-TUI question pipe (Agent-Question-Automation M12):
+                    // unattended auto-answer is opt-in via env for background /
+                    // `--auto-answer` runs; otherwise the recorder still parks +
+                    // surfaces a rendered question for a human to answer.
+                    native_tui_auto_answer: std::env::var("AH_RECORD_NATIVE_TUI_AUTO_ANSWER")
+                        .ok()
+                        .map(|value| {
+                            matches!(value.trim(), "1" | "true" | "yes" | "on")
+                        })
+                        .unwrap_or(false),
+                    remote_starting_point,
                 };
 
                 if recording_backend == RecordingBackend::PassthroughApi {
                     // Simple headless mode: use the passthrough API when the
                     // run does not need recorder-owned IPC or PTY injection.
+                    //
+                    // When we default to PassthroughApi purely to work around the
+                    // Windows ConPTY headless-child limitation
+                    // (see `recording_backend_for`), no ambient daemon is wired
+                    // — the caller only expected local AHR file recording. Clear
+                    // the auto-derived task-manager socket so
+                    // `execute_with_passthrough_api` does not try to open a
+                    // `DaemonSessionClient` against a socket path that resolves
+                    // to a daemon that was never spawned. `close()` on that
+                    // client uses the 120 s daemon-discovery budget and would
+                    // hang the whole recording session for the full launch
+                    // timeout otherwise (see
+                    // `ah_daemon::recorder::DaemonSessionClient::close`).
+                    if std::env::var("AH_TASK_MANAGER_SOCKET")
+                        .ok()
+                        .filter(|value| !value.is_empty())
+                        .is_none()
+                    {
+                        record_args.task_manager_socket = None;
+                    }
                     ah_tui::record::execute_with_passthrough_api(record_args).await
                 } else {
                     // Full recorder mode: need TuiDependencies.
@@ -1163,6 +1468,10 @@ define_agent_launcher!(GrokArgs, AgentSoftware::Grok, "Launch Grok Build agent")
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
+    #[cfg(unix)]
+    use std::process::Stdio;
+    #[cfg(unix)]
+    use std::time::{Duration, Instant};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     struct EnvGuard {
@@ -1238,6 +1547,62 @@ mod tests {
         format!("test log: {} ({size} bytes)", path.display())
     }
 
+    #[cfg(unix)]
+    fn wait_for_text_file(path: &Path, timeout: Duration) -> Option<String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match std::fs::read_to_string(path) {
+                Ok(contents) if !contents.trim().is_empty() => return Some(contents),
+                Ok(_) | Err(_) => {}
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_for_child_exit(
+        child: &mut std::process::Child,
+        timeout: Duration,
+        log: &Path,
+    ) -> std::process::ExitStatus {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return status,
+                Ok(None) => {}
+                Err(err) => {
+                    panic!(
+                        "failed to poll child status: {err}; {}",
+                        log_failure_hint(log)
+                    );
+                }
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("child did not exit; {}", log_failure_hint(log));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[cfg(unix)]
+    fn process_is_live(pid: libc::pid_t) -> bool {
+        let output = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .expect("ps should run");
+        if !output.status.success() {
+            return false;
+        }
+        let state = String::from_utf8_lossy(&output.stdout);
+        let state = state.trim();
+        !state.is_empty() && !state.starts_with('Z')
+    }
+
     fn existing_test_file() -> String {
         std::env::current_exe()
             .expect("current test executable")
@@ -1279,6 +1644,65 @@ mod tests {
                 "/tmp/review.prompt.md".to_string(),
             ],
             "argv0 must be removed before inserting --no-record; {}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_accepted_report_wrapper_exits_zero_and_cleans_child_process_tree() {
+        let log = write_test_log(
+            "review-accepted-report-wrapper-cleanup",
+            "verifies the review report wrapper exits 0 after stable report acceptance and cleans child processes\n",
+        );
+        let dir = tempfile::tempdir().expect("temp dir");
+        let report_file = dir.path().join("ah-review-security.json");
+        let child_pid_file = dir.path().join("reviewer-child.pid");
+        let child_command = format!(
+            "sleep 30 & child=$!; printf '%s\\n' \"$child\" > {}; wait \"$child\"",
+            shell_escape(&child_pid_file.display().to_string())
+        );
+        let child_command = shell_join_command("sh", &["-c".to_string(), child_command]);
+        let script = build_review_accepted_report_wrapper_script(&child_command, &report_file);
+        let output = std::fs::OpenOptions::new().append(true).open(&log).expect("open log");
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(output.try_clone().expect("clone stdout log")))
+            .stderr(Stdio::from(output))
+            .spawn()
+            .expect("spawn wrapper");
+
+        let child_pid_text = wait_for_text_file(&child_pid_file, Duration::from_secs(5))
+            .unwrap_or_else(|| {
+                panic!(
+                    "reviewer child pid file was not written; {}",
+                    log_failure_hint(&log)
+                )
+            });
+        let child_pid: libc::pid_t = child_pid_text.trim().parse().unwrap_or_else(|err| {
+            panic!(
+                "reviewer child pid should parse: {err}; {}",
+                log_failure_hint(&log)
+            )
+        });
+
+        std::fs::write(
+            &report_file,
+            r#"{"reviewer":"security","verdict":"pass","blocking_issues":[]}"#,
+        )
+        .expect("write stable report");
+
+        let status = wait_for_child_exit(&mut child, Duration::from_secs(15), &log);
+        assert!(
+            status.success(),
+            "stable report wrapper should exit 0; {}",
+            log_failure_hint(&log)
+        );
+        assert!(
+            !process_is_live(child_pid),
+            "stable report wrapper must terminate child process {child_pid}; {}",
             log_failure_hint(&log)
         );
     }
@@ -1531,21 +1955,36 @@ mod tests {
 
     #[test]
     fn recording_backend_keeps_full_recorder_when_hooks_need_snapshot_ipc() {
-        assert_eq!(
-            recording_backend_for(true, false, None),
-            RecordingBackend::FullRecorder
-        );
+        // Non-headless calls always resolve to the full recorder — no
+        // platform exception applies because interactive sessions have a
+        // controlling terminal and ConPTY works fine there.
         assert_eq!(
             recording_backend_for(false, false, None),
             RecordingBackend::FullRecorder
         );
+
+        // Headless behaviour is platform-dependent: Windows explicitly
+        // downgrades to `PassthroughApi` because the ConPTY-backed full
+        // recorder cannot reliably execute a headless child (see the
+        // `recording_backend_for` doc-comment and the fix in commit
+        // `3cd7e8166`). Encode that explicitly so the invariant does not
+        // silently drift again.
+        let expected_for_headless = if cfg!(windows) {
+            RecordingBackend::PassthroughApi
+        } else {
+            RecordingBackend::FullRecorder
+        };
+        assert_eq!(
+            recording_backend_for(true, false, None),
+            expected_for_headless
+        );
         assert_eq!(
             recording_backend_for(true, true, None),
-            RecordingBackend::FullRecorder
+            expected_for_headless
         );
         assert_eq!(
             recording_backend_for(true, false, Some("prompt\\r")),
-            RecordingBackend::FullRecorder
+            expected_for_headless
         );
     }
 

@@ -85,37 +85,78 @@ async fn write_prompt_stdin_file(home_dir: &Path, prompt: &str) -> AgentResult<P
 }
 
 fn wrap_command_with_prompt_stdin(original: Command, prompt_file: &Path) -> Command {
-    let program = original.as_std().get_program().to_os_string();
-    let args: Vec<OsString> = original.as_std().get_args().map(|arg| arg.to_os_string()).collect();
-    let current_dir = original.as_std().get_current_dir().map(PathBuf::from);
-    let envs: Vec<(OsString, Option<OsString>)> = original
-        .as_std()
-        .get_envs()
-        .map(|(key, value)| (key.to_os_string(), value.map(|v| v.to_os_string())))
-        .collect();
-
-    let mut wrapped = Command::new("sh");
-    if let Some(current_dir) = current_dir {
-        wrapped.current_dir(current_dir);
-    }
-    for (key, value) in envs {
-        if let Some(value) = value {
-            wrapped.env(key, value);
-        } else {
-            wrapped.env_remove(key);
+    // Windows: bypass the `sh -c` wrapper entirely.
+    //
+    // MSYS bash re-parses the Windows command line when re-executing a native
+    // Windows exe. It mangles argv when the wrapped process is passed args
+    // containing embedded double quotes — which is exactly what codex's `-c`
+    // TOML overrides look like, e.g.
+    //   `-c model_providers.agent_harbor={ name = "agent_harbor", base_url = "http://…" }`
+    // — because the trailing `"` gets absorbed into the next argv token,
+    // producing errors like `unexpected argument '=' found` from codex's clap
+    // parser (or `Model provider `\agent_harbor" --skip-git-repo-check …` not
+    // found` when the `-c model_provider="agent_harbor"` arg is what leaks).
+    //
+    // Instead, open the prompt file directly and hand it to std::process::Stdio.
+    // The file's ownership moves into the child's stdin handle, so it stays
+    // valid across spawn. Cleanup happens when the session home dir is torn
+    // down (the sh wrapper's `trap 'rm -f'` cleanup is Unix-only anyway).
+    #[cfg(windows)]
+    {
+        // `tokio::process::Command::stdin` takes `&mut self`; rebind `original`
+        // as mutable so the redirect can be installed on the owned value we
+        // ultimately return.
+        let mut original = original;
+        match std::fs::File::open(prompt_file) {
+            Ok(file) => {
+                original.stdin(std::process::Stdio::from(file));
+            }
+            Err(e) => {
+                warn!(
+                    prompt_file = %prompt_file.display(),
+                    error = %e,
+                    "Failed to open Codex prompt file for stdin redirection"
+                );
+            }
         }
+        return original;
     }
 
-    wrapped
-        .arg("-c")
-        .arg(
-            r#"prompt_file=$1; shift; trap 'rm -f -- "$prompt_file"' EXIT HUP INT TERM; "$@" < "$prompt_file"; status=$?; exit "$status""#,
-        )
-        .arg("ah-codex-stdin-prompt")
-        .arg(prompt_file)
-        .arg(program)
-        .args(args);
-    wrapped
+    #[cfg(not(windows))]
+    {
+        let program = original.as_std().get_program().to_os_string();
+        let args: Vec<OsString> =
+            original.as_std().get_args().map(|arg| arg.to_os_string()).collect();
+        let current_dir = original.as_std().get_current_dir().map(PathBuf::from);
+        let envs: Vec<(OsString, Option<OsString>)> = original
+            .as_std()
+            .get_envs()
+            .map(|(key, value)| (key.to_os_string(), value.map(|v| v.to_os_string())))
+            .collect();
+
+        let mut wrapped = Command::new("sh");
+        if let Some(current_dir) = current_dir {
+            wrapped.current_dir(current_dir);
+        }
+        for (key, value) in envs {
+            if let Some(value) = value {
+                wrapped.env(key, value);
+            } else {
+                wrapped.env_remove(key);
+            }
+        }
+
+        wrapped
+            .arg("-c")
+            .arg(
+                r#"prompt_file=$1; shift; trap 'rm -f -- "$prompt_file"' EXIT HUP INT TERM; "$@" < "$prompt_file"; status=$?; exit "$status""#,
+            )
+            .arg("ah-codex-stdin-prompt")
+            .arg(prompt_file)
+            .arg(program)
+            .args(args);
+        wrapped
+    }
 }
 
 /// Credential paths for Codex CLI and codex-acp.
@@ -170,6 +211,14 @@ pub async fn prepare_session_codex_home(
     // refreshed in the user's home). This is safe because we're copying FROM the user's
     // credentials TO the session directory, not the other way around.
     if copy_credentials {
+        if let Some(source_codex_home) = explicit_codex_home() {
+            if source_codex_home != codex_home
+                && copy_from_explicit_codex_home(&source_codex_home, &codex_home).await?
+            {
+                return Ok(codex_home);
+            }
+        }
+
         if let Some(system_home) = ah_core::resolve_real_user_home() {
             if system_home != session_home {
                 let paths = credential_paths();
@@ -186,6 +235,55 @@ pub async fn prepare_session_codex_home(
     }
 
     Ok(codex_home)
+}
+
+fn explicit_codex_home() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+}
+
+async fn copy_from_explicit_codex_home(
+    source_codex_home: &Path,
+    destination_codex_home: &Path,
+) -> AgentResult<bool> {
+    let files = ["auth.json", "config.toml"];
+    let mut copied_any = false;
+
+    for file in files {
+        let src_path = source_codex_home.join(file);
+        if !src_path.exists() {
+            debug!(
+                source = %src_path.display(),
+                "Explicit CODEX_HOME file does not exist, skipping"
+            );
+            continue;
+        }
+
+        fs::create_dir_all(destination_codex_home).await.map_err(|e| {
+            AgentError::CredentialCopyFailed(format!(
+                "Failed to create CODEX_HOME directory {:?}: {}",
+                destination_codex_home, e
+            ))
+        })?;
+
+        let dst_path = destination_codex_home.join(file);
+        fs::copy(&src_path, &dst_path).await.map_err(|e| {
+            AgentError::CredentialCopyFailed(format!(
+                "Failed to copy explicit CODEX_HOME file {:?} to {:?}: {}",
+                src_path, dst_path, e
+            ))
+        })?;
+
+        copied_any = true;
+        debug!(
+            source = %src_path.display(),
+            destination = %dst_path.display(),
+            "Copied explicit CODEX_HOME file into session home"
+        );
+    }
+
+    Ok(copied_any)
 }
 
 /// Codex CLI agent executor
@@ -1079,13 +1177,23 @@ impl AgentExecutor for CodexAgent {
             );
         }
 
+        let has_stdin_prompt_wrap = prompt_file.is_some();
         if let Some(prompt_file) = prompt_file {
             cmd = wrap_command_with_prompt_stdin(cmd, &prompt_file);
         }
 
         // Configure stdio for piped I/O
+        //
+        // On Windows the wrap above sets stdin directly to the prompt file
+        // via `Stdio::from(File)`; overriding it with `Stdio::piped()` here
+        // would clobber that redirection and leave codex waiting on an empty
+        // stdin. On Unix the wrap creates a fresh outer `sh` command whose
+        // stdin is unused (sh redirects codex's stdin from the file via `<`),
+        // so setting piped is harmless.
         use std::process::Stdio;
-        cmd.stdin(Stdio::piped());
+        if !(cfg!(windows) && has_stdin_prompt_wrap) {
+            cmd.stdin(Stdio::piped());
+        }
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 
@@ -1399,6 +1507,54 @@ mod tests {
         let home = PathBuf::from("/home/user");
         let config = agent.config_dir(&home);
         assert_eq!(config, PathBuf::from("/home/user/.config/codex"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn prepare_session_codex_home_prefers_explicit_codex_home_profile() {
+        use tempfile::TempDir;
+
+        let host_home = TempDir::new().unwrap();
+        let profile_home = TempDir::new().unwrap();
+        let session_home = TempDir::new().unwrap();
+        let _test_home = EnvVarGuard::set("_AH_TEST_HOME", host_home.path().as_os_str());
+        let _codex_home = EnvVarGuard::set("CODEX_HOME", profile_home.path().as_os_str());
+
+        let default_codex_home = host_home.path().join(".codex");
+        fs::create_dir_all(&default_codex_home).await.unwrap();
+        fs::write(
+            default_codex_home.join("auth.json"),
+            r#"{"auth_mode":"apikey","OPENAI_API_KEY":"bad-default"}"#,
+        )
+        .await
+        .unwrap();
+        fs::write(
+            default_codex_home.join("config.toml"),
+            "model = \"bad-default\"\n",
+        )
+        .await
+        .unwrap();
+
+        fs::write(
+            profile_home.path().join("auth.json"),
+            r#"{"tokens":{"access_token":"profile-token"}}"#,
+        )
+        .await
+        .unwrap();
+        fs::write(
+            profile_home.path().join("config.toml"),
+            "model = \"profile-model\"\n",
+        )
+        .await
+        .unwrap();
+
+        let codex_home = prepare_session_codex_home(session_home.path(), true).await.unwrap();
+
+        let copied_auth = fs::read_to_string(codex_home.join("auth.json")).await.unwrap();
+        let copied_config = fs::read_to_string(codex_home.join("config.toml")).await.unwrap();
+        assert!(copied_auth.contains("profile-token"));
+        assert!(!copied_auth.contains("bad-default"));
+        assert_eq!(copied_config, "model = \"profile-model\"\n");
     }
 
     /// Verifies effort-suffixed model ids are stripped when using ChatGPT OAuth auth.

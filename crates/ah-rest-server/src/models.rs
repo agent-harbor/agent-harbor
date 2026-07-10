@@ -5,16 +5,17 @@
 
 use crate::ahr_events::AhrEventWriterRegistry;
 use crate::auto_snapshot;
-use ah_core::observed_events::ObservedEventTimeline;
+use ah_core::{EventStoragePolicy, observed_events::ObservedEventTimeline};
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild, LogLevel};
 use ah_local_db::{
-    Database, SessionRecord, SessionStore as DbSessionStore, TaskLaunchParamsRecord,
-    TaskLaunchParamsStore as DbTaskStore, TenantContext, TenantId,
+    Database, RecordingsIndexStore, SessionEventStore, SessionRecord,
+    SessionStore as DbSessionStore, TaskLaunchParamsRecord, TaskLaunchParamsStore as DbTaskStore,
+    TenantContext, TenantId,
 };
 use ah_rest_api_contract::*;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tracing::{debug, warn};
@@ -40,7 +41,7 @@ fn write_event_to_ahr(
     session_id: &str,
     event: &SessionEvent,
     event_idx: u32,
-) {
+) -> bool {
     if let Some(writers) = writers {
         if let Err(e) = writers.write_event(session_id, event, event_idx) {
             warn!(
@@ -48,6 +49,7 @@ fn write_event_to_ahr(
                 error = %e,
                 "Failed to write event to AHR"
             );
+            return false;
         }
 
         // Flush (but don't finalize) the AHR writer when session reaches a
@@ -59,7 +61,111 @@ fn write_event_to_ahr(
             debug!(session_id = %session_id, "Flushing AHR writer on terminal status");
             writers.flush_session(session_id);
         }
+
+        return true;
     }
+
+    false
+}
+
+fn durable_session_event_kind(event: &SessionEvent) -> anyhow::Result<(String, String)> {
+    let value = serde_json::to_value(event)?;
+    let kind = value
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    Ok((kind, serde_json::to_string(&value)?))
+}
+
+fn merge_durable_session_events_with_cache(
+    durable_events: Vec<SessionEvent>,
+    cached_events: Vec<SessionEvent>,
+) -> Vec<SessionEvent> {
+    if durable_events.is_empty() {
+        return cached_events;
+    }
+    if cached_events.is_empty() {
+        return durable_events;
+    }
+
+    let durable_latest_timestamp =
+        durable_events.iter().map(SessionEvent::timestamp).max().unwrap_or(0);
+    let mut durable_status_counts = session_status_counts(&durable_events);
+    let mut durable_event_counts = session_event_counts(&durable_events);
+    let mut merged = durable_events;
+
+    for event in cached_events {
+        if let SessionEvent::Status(status) = &event {
+            if consume_session_status_count(&mut durable_status_counts, &status.status) {
+                continue;
+            }
+            if status.timestamp <= durable_latest_timestamp {
+                continue;
+            }
+        }
+
+        if let Some(key) = session_event_key(&event) {
+            if let Some(count) = durable_event_counts.get_mut(&key) {
+                if *count > 0 {
+                    *count -= 1;
+                    if *count == 0 {
+                        durable_event_counts.remove(&key);
+                    }
+                    continue;
+                }
+            }
+        }
+
+        merged.push(event);
+    }
+
+    merged
+}
+
+fn session_status_counts(events: &[SessionEvent]) -> Vec<(SessionStatus, usize)> {
+    let mut counts = Vec::new();
+    for event in events {
+        let SessionEvent::Status(status) = event else {
+            continue;
+        };
+        if let Some((_, count)) =
+            counts.iter_mut().find(|(candidate, _)| candidate == &status.status)
+        {
+            *count += 1;
+        } else {
+            counts.push((status.status.clone(), 1));
+        }
+    }
+    counts
+}
+
+fn consume_session_status_count(
+    counts: &mut Vec<(SessionStatus, usize)>,
+    status: &SessionStatus,
+) -> bool {
+    let Some((_, count)) = counts.iter_mut().find(|(candidate, _)| candidate == status) else {
+        return false;
+    };
+    *count -= 1;
+    if *count == 0 {
+        counts.retain(|(_, count)| *count > 0);
+    }
+    true
+}
+
+fn session_event_counts(events: &[SessionEvent]) -> HashMap<String, usize> {
+    let mut counts = HashMap::new();
+    for event in events {
+        if let Some(key) = session_event_key(event) {
+            *counts.entry(key).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+fn session_event_key(event: &SessionEvent) -> Option<String> {
+    serde_json::to_string(event).ok()
 }
 
 /// Internal session model with additional fields
@@ -96,6 +202,80 @@ fn starting_point_snapshot_reference(id: &str) -> SnapshotReference {
         id: id.to_string(),
         content_id: String::new(),
     }
+}
+
+fn starting_point_selection_from_snapshot(
+    snapshot: &SnapshotReference,
+    fallback_reason: Option<String>,
+) -> Option<StartingPointSelection> {
+    let selected_artifact_identity =
+        (!snapshot.content_id.is_empty()).then(|| snapshot.content_id.clone());
+    match snapshot.kind.as_str() {
+        "starting-point-image" => Some(StartingPointSelection::image_backed(
+            snapshot.id.clone(),
+            snapshot.content_id.clone(),
+            fallback_reason,
+        )),
+        "starting-point" => Some(StartingPointSelection::filesystem(
+            snapshot.id.clone(),
+            selected_artifact_identity,
+            fallback_reason,
+        )),
+        _ => None,
+    }
+}
+
+fn starting_point_selection_kind_from_api_kind(kind: &StartingPointSelectionKind) -> &'static str {
+    match kind {
+        StartingPointSelectionKind::ImageBacked => "image-backed",
+        StartingPointSelectionKind::Filesystem => "filesystem",
+    }
+}
+
+fn starting_point_selection_kind_from_snapshot(snapshot: &SnapshotReference) -> Option<String> {
+    match snapshot.kind.as_str() {
+        "starting-point-image" => Some("image-backed".to_string()),
+        "starting-point" => Some("filesystem".to_string()),
+        _ => None,
+    }
+}
+
+fn starting_point_selection_from_persisted_parts(
+    starting_point_id: Option<&str>,
+    selection_kind: Option<&str>,
+    selected_artifact_identity: Option<&str>,
+    fallback_reason: Option<&str>,
+) -> Option<StartingPointSelection> {
+    let starting_point_id = starting_point_id?;
+    match selection_kind {
+        Some("image-backed") => {
+            return Some(StartingPointSelection::image_backed(
+                starting_point_id,
+                selected_artifact_identity.unwrap_or_default(),
+                fallback_reason.map(ToString::to_string),
+            ));
+        }
+        Some("filesystem") => {
+            return Some(StartingPointSelection::filesystem(
+                starting_point_id,
+                None,
+                fallback_reason.map(ToString::to_string),
+            ));
+        }
+        Some(_) => return None,
+        None => {}
+    }
+
+    if let Some(identity) = selected_artifact_identity.filter(|identity| !identity.is_empty()) {
+        return Some(StartingPointSelection::image_backed(
+            starting_point_id,
+            identity,
+            fallback_reason.map(ToString::to_string),
+        ));
+    }
+    fallback_reason.map(|reason| {
+        StartingPointSelection::filesystem(starting_point_id, None, Some(reason.to_string()))
+    })
 }
 
 #[derive(Debug, Default)]
@@ -196,6 +376,15 @@ fn parse_task_labels(raw: Option<&str>) -> HashMap<String, String> {
         labels.insert("task".to_string(), raw.to_string());
         labels
     })
+}
+
+fn session_role_from_labels(labels: &HashMap<String, String>) -> Option<String> {
+    labels
+        .get("sdk.role")
+        .or_else(|| labels.get("role"))
+        .map(|role| role.trim())
+        .filter(|role| !role.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 /// Session store interface
@@ -359,19 +548,12 @@ fn is_legacy_unscoped_session_tenant(tenant_id: &str) -> bool {
     tenant_id == "default" || TenantId::new(tenant_id).is_err()
 }
 
-fn session_record_matches_status_filter(record: &SessionRecord, filters: &FilterQuery) -> bool {
-    filters
-        .status
-        .as_ref()
-        .is_none_or(|status_filter| record.status.eq_ignore_ascii_case(status_filter.as_str()))
-}
-
 /// In-memory session store implementation (for development/testing)
 pub struct InMemorySessionStore {
     sessions: tokio::sync::RwLock<HashMap<String, InternalSession>>,
     broadcasters: tokio::sync::RwLock<HashMap<String, broadcast::Sender<SessionEvent>>>,
-    /// Maps child_session_id -> parent_session_id for event fan-out
-    parent_registry: tokio::sync::RwLock<HashMap<String, String>>,
+    /// Maps child_session_id -> parent_session_ids for event fan-out.
+    parent_registry: tokio::sync::RwLock<HashMap<String, BTreeSet<String>>>,
     /// Optional AHR event writer for persisting events to AHR files.
     ahr_event_writers: Option<Arc<AhrEventWriterRegistry>>,
 }
@@ -428,6 +610,11 @@ impl SessionStore for InMemorySessionStore {
                     format!("{}-{}-{}", uuid::Uuid::new_v4(), agent_index, instance)
                 };
 
+                let base_snapshot =
+                    request.from_snapshot.as_deref().map(starting_point_snapshot_reference);
+                let starting_point_selection = base_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| starting_point_selection_from_snapshot(snapshot, None));
                 let session = Session {
                     id: session_id.clone(),
                     tenant_id: request.tenant_id.clone(),
@@ -466,10 +653,9 @@ impl SessionStore for InMemorySessionStore {
                     continues_from: None,
                     forked_from: None,
                     agentfs_branch_id: None,
-                    base_snapshot: request
-                        .from_snapshot
-                        .as_deref()
-                        .map(starting_point_snapshot_reference),
+                    base_snapshot,
+                    starting_point_selection,
+                    starting_point_fallback_reason: None,
                     head_snapshot: None,
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
@@ -574,9 +760,15 @@ impl SessionStore for InMemorySessionStore {
     }
 
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
-        let mut sessions = self.sessions.write().await;
-        sessions.remove(session_id);
+        {
+            let mut sessions = self.sessions.write().await;
+            sessions.remove(session_id);
+        }
         self.broadcasters.write().await.remove(session_id);
+        self.parent_registry.write().await.retain(|child_id, parent_ids| {
+            parent_ids.remove(session_id);
+            child_id != session_id && !parent_ids.is_empty()
+        });
         Ok(())
     }
 
@@ -688,15 +880,34 @@ impl SessionStore for InMemorySessionStore {
         }
 
         if !matches!(event, SessionEvent::SubAgent(_)) {
-            if let Some(parent_id) = self.parent_registry.read().await.get(session_id).cloned() {
-                let wrapped = SessionEvent::sub_agent(
-                    session_id.to_string(),
-                    parent_id.clone(),
-                    serde_json::to_string(&event).unwrap_or_default(),
-                    event.timestamp(),
-                );
-                if let Some(tx) = self.broadcasters.read().await.get(&parent_id).cloned() {
-                    let _ = tx.send(wrapped);
+            let parent_ids = self.parent_registry.read().await.get(session_id).cloned();
+            if let Some(parent_ids) = parent_ids {
+                for parent_id in parent_ids {
+                    let wrapped = SessionEvent::sub_agent(
+                        session_id.to_string(),
+                        parent_id.clone(),
+                        serde_json::to_string(&event).unwrap_or_default(),
+                        event.timestamp(),
+                    );
+                    let mut sessions = self.sessions.write().await;
+                    let mut parent_event_idx = None;
+                    if let Some(parent) = sessions.get_mut(&parent_id) {
+                        parent_event_idx = Some(parent.events.len() as u32);
+                        parent.events.push(wrapped.clone());
+                        parent.updated_at = Utc::now();
+                    }
+                    drop(sessions);
+                    if let Some(idx) = parent_event_idx {
+                        write_event_to_ahr(
+                            self.ahr_event_writers.as_ref(),
+                            &parent_id,
+                            &wrapped,
+                            idx,
+                        );
+                    }
+                    if let Some(tx) = self.broadcasters.read().await.get(&parent_id).cloned() {
+                        let _ = tx.send(wrapped);
+                    }
                 }
             }
         }
@@ -744,7 +955,9 @@ impl SessionStore for InMemorySessionStore {
         self.parent_registry
             .write()
             .await
-            .insert(child_session_id.to_string(), parent_session_id.to_string());
+            .entry(child_session_id.to_string())
+            .or_default()
+            .insert(parent_session_id.to_string());
         Ok(())
     }
 }
@@ -797,30 +1010,38 @@ impl InMemorySessionStore {
         // Fan-out to parent session (if registered)
         // Don't fan out SubAgent events to avoid infinite recursion
         if !matches!(event, SessionEvent::SubAgent(_)) {
-            if let Some(parent_id) = self.parent_registry.read().await.get(session_id).cloned() {
-                let wrapped = SessionEvent::sub_agent(
-                    session_id.to_string(),
-                    parent_id.clone(),
-                    serde_json::to_string(&event).unwrap_or_default(),
-                    event.timestamp(),
-                );
-                // Store in parent's event list
-                let mut sessions = self.sessions.write().await;
-                let mut parent_event_idx = None;
-                if let Some(parent) = sessions.get_mut(&parent_id) {
-                    parent_event_idx = Some(parent.events.len() as u32);
-                    parent.events.push(wrapped.clone());
-                    parent.updated_at = Utc::now();
-                }
-                drop(sessions);
-                if let Some(idx) = parent_event_idx {
-                    write_event_to_ahr(self.ahr_event_writers.as_ref(), &parent_id, &wrapped, idx);
-                }
-                // Broadcast to parent's subscribers
-                if let Some(tx) =
-                    self.broadcasters.try_read().ok().and_then(|m| m.get(&parent_id).cloned())
-                {
-                    let _ = tx.send(wrapped);
+            let parent_ids = self.parent_registry.read().await.get(session_id).cloned();
+            if let Some(parent_ids) = parent_ids {
+                for parent_id in parent_ids {
+                    let wrapped = SessionEvent::sub_agent(
+                        session_id.to_string(),
+                        parent_id.clone(),
+                        serde_json::to_string(&event).unwrap_or_default(),
+                        event.timestamp(),
+                    );
+                    // Store in parent's event list
+                    let mut sessions = self.sessions.write().await;
+                    let mut parent_event_idx = None;
+                    if let Some(parent) = sessions.get_mut(&parent_id) {
+                        parent_event_idx = Some(parent.events.len() as u32);
+                        parent.events.push(wrapped.clone());
+                        parent.updated_at = Utc::now();
+                    }
+                    drop(sessions);
+                    if let Some(idx) = parent_event_idx {
+                        write_event_to_ahr(
+                            self.ahr_event_writers.as_ref(),
+                            &parent_id,
+                            &wrapped,
+                            idx,
+                        );
+                    }
+                    // Broadcast to parent's subscribers
+                    if let Some(tx) =
+                        self.broadcasters.try_read().ok().and_then(|m| m.get(&parent_id).cloned())
+                    {
+                        let _ = tx.send(wrapped);
+                    }
                 }
             }
         }
@@ -878,10 +1099,12 @@ pub struct DatabaseSessionStore {
     /// This cache preserves the original values from session creation so that get_session returns
     /// the correct configuration rather than hardcoded defaults.
     sessions: tokio::sync::RwLock<HashMap<String, InternalSession>>,
-    /// Maps child_session_id -> parent_session_id for event fan-out
-    parent_registry: tokio::sync::RwLock<HashMap<String, String>>,
+    /// Maps child_session_id -> parent_session_ids for event fan-out.
+    parent_registry: tokio::sync::RwLock<HashMap<String, BTreeSet<String>>>,
     /// Optional AHR event writer for persisting events to AHR files.
     ahr_event_writers: Option<Arc<AhrEventWriterRegistry>>,
+    /// Controls whether the REST store mirrors session events into SQLite.
+    event_storage_policy: EventStoragePolicy,
 }
 
 impl DatabaseSessionStore {
@@ -894,6 +1117,7 @@ impl DatabaseSessionStore {
             sessions: tokio::sync::RwLock::new(HashMap::new()),
             parent_registry: tokio::sync::RwLock::new(HashMap::new()),
             ahr_event_writers: None,
+            event_storage_policy: EventStoragePolicy::default(),
         }
     }
 
@@ -902,6 +1126,7 @@ impl DatabaseSessionStore {
         db: Arc<Database>,
         ahr_event_writers: Arc<AhrEventWriterRegistry>,
     ) -> Self {
+        let event_storage_policy = ahr_event_writers.policy();
         Self {
             db,
             events: tokio::sync::RwLock::new(HashMap::new()),
@@ -910,6 +1135,7 @@ impl DatabaseSessionStore {
             sessions: tokio::sync::RwLock::new(HashMap::new()),
             parent_registry: tokio::sync::RwLock::new(HashMap::new()),
             ahr_event_writers: Some(ahr_event_writers),
+            event_storage_policy,
         }
     }
 
@@ -950,9 +1176,38 @@ impl DatabaseSessionStore {
 
     /// Convert InternalSession to SessionRecord for database storage
     fn internal_session_to_record(session: &InternalSession) -> SessionRecord {
+        let starting_point_selection = session.session.starting_point_selection.as_ref();
+        let base_snapshot = session.session.base_snapshot.as_ref();
+        let base_snapshot_id = base_snapshot.map(|snapshot| snapshot.id.clone()).or_else(|| {
+            starting_point_selection.map(|selection| selection.starting_point_id.clone())
+        });
+        let starting_point_selection_kind =
+            base_snapshot.and_then(starting_point_selection_kind_from_snapshot).or_else(|| {
+                starting_point_selection.map(|selection| {
+                    starting_point_selection_kind_from_api_kind(&selection.kind).to_string()
+                })
+            });
+        let starting_point_artifact_identity = base_snapshot
+            .filter(|snapshot| snapshot.kind == "starting-point-image")
+            .map(|snapshot| snapshot.content_id.clone())
+            .filter(|content_id| !content_id.is_empty())
+            .or_else(|| {
+                starting_point_selection.and_then(|selection| {
+                    (selection.kind == StartingPointSelectionKind::ImageBacked)
+                        .then(|| selection.selected_artifact_identity.clone())
+                        .flatten()
+                })
+            });
+        let starting_point_fallback_reason =
+            session.session.starting_point_fallback_reason.clone().or_else(|| {
+                starting_point_selection.and_then(|selection| selection.fallback_reason.clone())
+            });
+
         SessionRecord {
             id: session.session.id.clone(),
-            task_id: None,                              // TODO: Link to parent task
+            task_id: None, // TODO: Link to parent task
+            role: session_role_from_labels(&session.session.task.labels),
+            project_id: session.session.project_id.clone(),
             repo_id: None,                              // TODO: Implement repo lookup
             workspace_id: None,                         // TODO: Implement workspace lookup
             agent_id: None,                             // TODO: Implement agent lookup
@@ -993,16 +1248,15 @@ impl DatabaseSessionStore {
                 .as_ref()
                 .map(|fork| fork.snapshot.id.clone()),
             agentfs_branch_id: session.session.agentfs_branch_id.clone(),
-            base_snapshot_id: session
-                .session
-                .base_snapshot
-                .as_ref()
-                .map(|snapshot| snapshot.id.clone()),
+            base_snapshot_id,
             head_snapshot_id: session
                 .session
                 .head_snapshot
                 .as_ref()
                 .map(|snapshot| snapshot.id.clone()),
+            starting_point_selection_kind,
+            starting_point_artifact_identity,
+            starting_point_fallback_reason,
         }
     }
 
@@ -1055,10 +1309,40 @@ impl DatabaseSessionStore {
             }),
             _ => None,
         };
-        let base_snapshot = record.base_snapshot_id.as_ref().map(|snapshot_id| SnapshotReference {
-            kind: "snapshot".to_string(),
-            id: snapshot_id.clone(),
-            content_id: String::new(),
+        let starting_point_selection = starting_point_selection_from_persisted_parts(
+            record.base_snapshot_id.as_deref(),
+            record.starting_point_selection_kind.as_deref(),
+            record.starting_point_artifact_identity.as_deref(),
+            record.starting_point_fallback_reason.as_deref(),
+        );
+        let is_filesystem_starting_point = matches!(
+            starting_point_selection.as_ref().map(|selection| &selection.kind),
+            Some(StartingPointSelectionKind::Filesystem)
+        );
+        let is_image_backed_starting_point = matches!(
+            starting_point_selection.as_ref().map(|selection| &selection.kind),
+            Some(StartingPointSelectionKind::ImageBacked)
+        );
+        let base_snapshot = record.base_snapshot_id.as_ref().map(|snapshot_id| {
+            if is_image_backed_starting_point {
+                SnapshotReference {
+                    kind: "starting-point-image".to_string(),
+                    id: snapshot_id.clone(),
+                    content_id: record.starting_point_artifact_identity.clone().unwrap_or_default(),
+                }
+            } else if is_filesystem_starting_point {
+                SnapshotReference {
+                    kind: "starting-point".to_string(),
+                    id: snapshot_id.clone(),
+                    content_id: String::new(),
+                }
+            } else {
+                SnapshotReference {
+                    kind: "snapshot".to_string(),
+                    id: snapshot_id.clone(),
+                    content_id: String::new(),
+                }
+            }
         });
         let head_snapshot = record.head_snapshot_id.as_ref().map(|snapshot_id| SnapshotReference {
             kind: "snapshot".to_string(),
@@ -1069,7 +1353,7 @@ impl DatabaseSessionStore {
             session: Session {
                 id: record.id,
                 tenant_id: persisted.tenant_id,
-                project_id: persisted.project_id,
+                project_id: record.project_id.clone().or(persisted.project_id),
                 task: task_info,
                 agent: record
                     .agent_config
@@ -1117,6 +1401,8 @@ impl DatabaseSessionStore {
                 forked_from,
                 agentfs_branch_id: record.agentfs_branch_id,
                 base_snapshot,
+                starting_point_selection,
+                starting_point_fallback_reason: record.starting_point_fallback_reason,
                 head_snapshot,
                 links: SessionLinks {
                     self_link: format!("/api/v1/sessions/{}", session_id),
@@ -1133,6 +1419,163 @@ impl DatabaseSessionStore {
         }
     }
 
+    fn merge_cached_session_with_persisted(
+        mut cached: InternalSession,
+        persisted: InternalSession,
+    ) -> InternalSession {
+        cached.session.status = persisted.session.status;
+        cached.session.started_at = persisted.session.started_at.or(cached.session.started_at);
+        cached.session.ended_at = persisted.session.ended_at;
+
+        if persisted.session.tenant_id.is_some() {
+            cached.session.tenant_id = persisted.session.tenant_id;
+        }
+        if persisted.session.project_id.is_some() {
+            cached.session.project_id = persisted.session.project_id;
+        }
+        if !persisted.session.parent_session_ids.is_empty() {
+            cached.session.parent_session_ids = persisted.session.parent_session_ids;
+        }
+        if persisted.session.continues_from.is_some() {
+            cached.session.continues_from = persisted.session.continues_from;
+        }
+        if persisted.session.forked_from.is_some() {
+            cached.session.forked_from = persisted.session.forked_from;
+        }
+        if persisted.session.agentfs_branch_id.is_some() {
+            cached.session.agentfs_branch_id = persisted.session.agentfs_branch_id;
+        }
+        if persisted.session.base_snapshot.is_some() {
+            cached.session.base_snapshot = persisted.session.base_snapshot;
+        }
+        if persisted.session.head_snapshot.is_some() {
+            cached.session.head_snapshot = persisted.session.head_snapshot;
+        }
+        cached
+    }
+
+    async fn load_persisted_session_from_db(
+        &self,
+        session_id: &str,
+        tenant: &TenantContext,
+    ) -> anyhow::Result<Option<InternalSession>> {
+        let session_store = DbSessionStore::new(self.db.pool(), tenant);
+        let Some(record) = session_store.get(session_id).await? else {
+            return Ok(None);
+        };
+        let task_store = DbTaskStore::new(self.db.pool(), tenant);
+        let task_record = task_store.get_by_session(session_id).await?;
+        Ok(Some(Self::record_to_internal_session(record, task_record)))
+    }
+
+    async fn refresh_cached_session_from_db(
+        &self,
+        session_id: &str,
+        cached_session: InternalSession,
+        tenant: &TenantContext,
+    ) -> anyhow::Result<InternalSession> {
+        let persisted_session = if let Some(persisted) =
+            self.load_persisted_session_from_db(session_id, tenant).await?
+        {
+            persisted
+        } else {
+            let owner_tenant = self
+                .tenant_context_for_session_record(session_id, Some(&cached_session))
+                .await?;
+            if owner_tenant.tenant_id() == tenant.tenant_id() {
+                return Ok(cached_session);
+            }
+            let Some(persisted) =
+                self.load_persisted_session_from_db(session_id, &owner_tenant).await?
+            else {
+                return Ok(cached_session);
+            };
+            persisted
+        };
+        let refreshed =
+            Self::merge_cached_session_with_persisted(cached_session, persisted_session);
+        self.sessions.write().await.insert(session_id.to_string(), refreshed.clone());
+        Ok(refreshed)
+    }
+
+    async fn merge_persisted_records_over_cache(
+        &self,
+        records: Vec<SessionRecord>,
+        task_store: &DbTaskStore<'_>,
+        tenant_id: Option<&str>,
+    ) -> anyhow::Result<HashMap<String, Session>> {
+        let cached_sessions = self.sessions.read().await.clone();
+        let session_ids = records.iter().map(|record| record.id.clone()).collect::<Vec<_>>();
+        let task_records = task_store.list_by_sessions(&session_ids).await?;
+
+        let mut sessions_map = HashMap::new();
+        let mut refreshed_cache = HashMap::new();
+        for record in records {
+            let session_id = record.id.clone();
+            let task_record = task_records.get(&session_id).cloned();
+            let persisted = Self::record_to_internal_session(record, task_record);
+            let mut internal = if let Some(cached) = cached_sessions.get(&session_id).cloned() {
+                Self::merge_cached_session_with_persisted(cached, persisted)
+            } else {
+                persisted
+            };
+
+            if let Some(tenant_id) = tenant_id {
+                internal.session.tenant_id = Some(tenant_id.to_string());
+            }
+
+            sessions_map.insert(session_id.clone(), internal.session.clone());
+            refreshed_cache.insert(session_id, internal);
+        }
+
+        if !refreshed_cache.is_empty() {
+            self.sessions.write().await.extend(refreshed_cache);
+        }
+
+        Ok(sessions_map)
+    }
+
+    async fn cached_sessions_by_id(&self) -> HashMap<String, InternalSession> {
+        self.sessions.read().await.clone()
+    }
+
+    fn apply_session_filters(sessions: &mut Vec<Session>, filters: &FilterQuery) {
+        if let Some(status_filter) = &filters.status {
+            sessions.retain(|session| session.status.to_string().to_lowercase() == *status_filter);
+        }
+        if let Some(project_id) = &filters.project_id {
+            sessions.retain(|session| session.project_id.as_ref() == Some(project_id));
+        }
+        if let Some(tenant_id) = &filters.tenant_id {
+            sessions.retain(|session| session.tenant_id.as_ref() == Some(tenant_id));
+        }
+    }
+
+    fn add_cached_sessions_not_in_db(
+        sessions_map: &mut HashMap<String, Session>,
+        cached_sessions: HashMap<String, InternalSession>,
+        task_session_ids: Option<&std::collections::HashSet<String>>,
+        tenant_id: Option<&str>,
+        allow_unscoped: bool,
+    ) {
+        for (id, internal) in cached_sessions {
+            if sessions_map.contains_key(&id) {
+                continue;
+            }
+            if let Some(allowed) = task_session_ids {
+                if !allowed.contains(&id) {
+                    continue;
+                }
+            }
+            if let Some(tenant_id) = tenant_id {
+                if !session_matches_tenant(&internal.session, tenant_id, allow_unscoped) {
+                    continue;
+                }
+            }
+            sessions_map.insert(id, internal.session);
+        }
+    }
+
     fn tenant_context(tenant_id: &str) -> anyhow::Result<TenantContext> {
         let tenant_id =
             TenantId::new(tenant_id).map_err(|err| anyhow::anyhow!("invalid tenant id: {err}"))?;
@@ -1145,6 +1588,9 @@ impl DatabaseSessionStore {
         session: Option<&InternalSession>,
     ) -> anyhow::Result<TenantContext> {
         if let Some(tenant_id) = session.and_then(|session| session.session.tenant_id.as_deref()) {
+            if is_legacy_unscoped_session_tenant(tenant_id) {
+                return Ok(TenantContext::default());
+            }
             return Self::tenant_context(tenant_id);
         }
 
@@ -1179,13 +1625,17 @@ impl DatabaseSessionStore {
             event_idx = entry.len() as u32;
             entry.push(event.clone());
         }
+        {
+            let mut sessions = self.sessions.write().await;
+            if let Some(session) = sessions.get_mut(session_id) {
+                session.events.push(event.clone());
+                session.updated_at = Utc::now();
+            }
+        }
 
-        write_event_to_ahr(
-            self.ahr_event_writers.as_ref(),
-            session_id,
-            &event,
-            event_idx,
-        );
+        self.persist_event_to_sqlite(session_id, &event).await?;
+
+        self.write_event_to_ahr_and_index(session_id, &event, event_idx).await;
 
         if let Some(sender) = self.broadcasters.read().await.get(session_id) {
             let receiver_count = sender.receiver_count();
@@ -1213,36 +1663,137 @@ impl DatabaseSessionStore {
         // Fan-out to parent session (if registered). SubAgent events are not
         // fanned out again to avoid recursive wrapping.
         if !matches!(event, SessionEvent::SubAgent(_)) {
-            if let Some(parent_id) = self.parent_registry.read().await.get(session_id).cloned() {
-                let wrapped = SessionEvent::sub_agent(
-                    session_id.to_string(),
-                    parent_id.clone(),
-                    serde_json::to_string(&event).unwrap_or_default(),
-                    event.timestamp(),
-                );
+            let parent_ids = self.parent_registry.read().await.get(session_id).cloned();
+            if let Some(parent_ids) = parent_ids {
+                for parent_id in parent_ids {
+                    let wrapped = SessionEvent::sub_agent(
+                        session_id.to_string(),
+                        parent_id.clone(),
+                        serde_json::to_string(&event).unwrap_or_default(),
+                        event.timestamp(),
+                    );
 
-                let parent_event_idx;
-                {
-                    let mut events = self.events.write().await;
-                    let entry = events.entry(parent_id.clone()).or_default();
-                    parent_event_idx = entry.len() as u32;
-                    entry.push(wrapped.clone());
-                }
+                    let parent_event_idx;
+                    {
+                        let mut events = self.events.write().await;
+                        let entry = events.entry(parent_id.clone()).or_default();
+                        parent_event_idx = entry.len() as u32;
+                        entry.push(wrapped.clone());
+                    }
+                    {
+                        let mut sessions = self.sessions.write().await;
+                        if let Some(parent) = sessions.get_mut(&parent_id) {
+                            parent.events.push(wrapped.clone());
+                            parent.updated_at = Utc::now();
+                        }
+                    }
 
-                write_event_to_ahr(
-                    self.ahr_event_writers.as_ref(),
-                    &parent_id,
-                    &wrapped,
-                    parent_event_idx,
-                );
+                    self.persist_event_to_sqlite(&parent_id, &wrapped).await?;
 
-                if let Some(sender) = self.broadcasters.read().await.get(&parent_id) {
-                    let _ = sender.send(wrapped);
+                    self.write_event_to_ahr_and_index(&parent_id, &wrapped, parent_event_idx).await;
+
+                    if let Some(sender) = self.broadcasters.read().await.get(&parent_id) {
+                        let _ = sender.send(wrapped);
+                    }
                 }
             }
         }
 
         Ok(())
+    }
+
+    async fn write_event_to_ahr_and_index(
+        &self,
+        session_id: &str,
+        event: &SessionEvent,
+        event_idx: u32,
+    ) {
+        let Some(writers) = self.ahr_event_writers.as_ref() else {
+            return;
+        };
+
+        if !write_event_to_ahr(Some(writers), session_id, event, event_idx) {
+            return;
+        }
+
+        let event_seq = i64::from(event_idx) + 1;
+        let events_path = crate::ahr_events::events_ahr_path(writers.recordings_dir(), session_id)
+            .to_string_lossy()
+            .to_string();
+        let store = RecordingsIndexStore::new(self.db.pool());
+
+        let update_result: anyhow::Result<()> = async {
+            store.ensure_row(session_id, &events_path).await?;
+            store.bump_acknowledged_seq(session_id, event_seq).await?;
+            if is_terminal_status_event(event) {
+                store
+                    .mark_finalized(session_id, event_seq, &chrono::Utc::now().to_rfc3339())
+                    .await?;
+            }
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = update_result {
+            warn!(
+                session_id = %session_id,
+                event_seq,
+                error = %err,
+                "Failed to update recordings_index for REST session event"
+            );
+        }
+    }
+
+    async fn persist_event_to_sqlite(
+        &self,
+        session_id: &str,
+        event: &SessionEvent,
+    ) -> anyhow::Result<()> {
+        if !self.event_storage_policy.writes_to_sqlite() {
+            return Ok(());
+        }
+
+        let (kind, payload) = durable_session_event_kind(event)?;
+        SessionEventStore::new(self.db.pool())
+            .append(session_id, &kind, Some(&payload))
+            .await?;
+        Ok(())
+    }
+
+    async fn load_session_events_from_sqlite(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Vec<SessionEvent>> {
+        let rows = SessionEventStore::new(self.db.pool()).read_after(session_id, 0).await?;
+        let mut events = Vec::with_capacity(rows.len());
+        for row in rows {
+            let Some(payload) = row.payload else {
+                continue;
+            };
+            match serde_json::from_str::<SessionEvent>(&payload) {
+                Ok(event) => events.push(event),
+                Err(err) => warn!(
+                    session_id = %session_id,
+                    seq = row.seq,
+                    kind = %row.kind,
+                    error = %err,
+                    "failed to decode durable session event payload"
+                ),
+            }
+        }
+        Ok(events)
+    }
+
+    async fn cached_session_events(&self, session_id: &str) -> Vec<SessionEvent> {
+        self.events.read().await.get(session_id).cloned().unwrap_or_default()
+    }
+
+    async fn replace_cached_session_events(&self, session_id: &str, events: &[SessionEvent]) {
+        self.events.write().await.insert(session_id.to_string(), events.to_vec());
+        if let Some(session) = self.sessions.write().await.get_mut(session_id) {
+            session.events = events.to_vec();
+            session.updated_at = Utc::now();
+        }
     }
 }
 
@@ -1273,6 +1824,11 @@ impl SessionStore for DatabaseSessionStore {
                 let now = Utc::now();
                 let now_ms = now.timestamp_millis() as u64;
                 let status_event = SessionEvent::status(SessionStatus::Queued, now_ms);
+                let base_snapshot =
+                    request.from_snapshot.as_deref().map(starting_point_snapshot_reference);
+                let starting_point_selection = base_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| starting_point_selection_from_snapshot(snapshot, None));
                 let internal_session = InternalSession {
                     session: Session {
                         id: session_id.clone(),
@@ -1312,10 +1868,9 @@ impl SessionStore for DatabaseSessionStore {
                         continues_from: None,
                         forked_from: None,
                         agentfs_branch_id: None,
-                        base_snapshot: request
-                            .from_snapshot
-                            .as_deref()
-                            .map(starting_point_snapshot_reference),
+                        base_snapshot,
+                        starting_point_selection,
+                        starting_point_fallback_reason: None,
                         head_snapshot: None,
                         links: SessionLinks {
                             self_link: format!("/api/v1/sessions/{}", session_id),
@@ -1345,12 +1900,8 @@ impl SessionStore for DatabaseSessionStore {
                     events.insert(session_id.clone(), vec![status_event.clone()]);
                 }
                 self.broadcasters.write().await.insert(session_id.clone(), tx);
-                write_event_to_ahr(
-                    self.ahr_event_writers.as_ref(),
-                    &session_id,
-                    &status_event,
-                    0,
-                );
+                self.write_event_to_ahr_and_index(&session_id, &status_event, 0).await;
+                self.persist_event_to_sqlite(&session_id, &status_event).await?;
                 if let Some(sender) = self.broadcasters.read().await.get(&session_id) {
                     let _ = sender.send(status_event);
                 }
@@ -1364,6 +1915,8 @@ impl SessionStore for DatabaseSessionStore {
                     let session_record = SessionRecord {
                         id: session_id.clone(),
                         task_id: None, // TODO: Link to parent task
+                        role: session_role_from_labels(&request.labels),
+                        project_id: request.project_id.clone(),
                         repo_id: None,
                         workspace_id: None,
                         agent_id: None,
@@ -1396,6 +1949,12 @@ impl SessionStore for DatabaseSessionStore {
                         agentfs_branch_id: None,
                         base_snapshot_id: request.from_snapshot.clone(),
                         head_snapshot_id: None,
+                        starting_point_selection_kind: request
+                            .from_snapshot
+                            .as_ref()
+                            .map(|_| "filesystem".to_string()),
+                        starting_point_artifact_identity: None,
+                        starting_point_fallback_reason: None,
                     };
                     session_store.insert(&session_record).await?;
 
@@ -1443,12 +2002,8 @@ impl SessionStore for DatabaseSessionStore {
         let (tx, _) = broadcast::channel(128);
         for (idx, event) in session.events.iter().enumerate() {
             let _ = tx.send(event.clone());
-            write_event_to_ahr(
-                self.ahr_event_writers.as_ref(),
-                &session_id,
-                event,
-                idx as u32,
-            );
+            self.persist_event_to_sqlite(&session_id, event).await?;
+            self.write_event_to_ahr_and_index(&session_id, event, idx as u32).await;
         }
         self.broadcasters.write().await.insert(session_id.clone(), tx);
         self.events.write().await.insert(session_id.clone(), session.events.clone());
@@ -1480,12 +2035,8 @@ impl SessionStore for DatabaseSessionStore {
         let (tx, _) = broadcast::channel(128);
         for (idx, event) in session.events.iter().enumerate() {
             let _ = tx.send(event.clone());
-            write_event_to_ahr(
-                self.ahr_event_writers.as_ref(),
-                &session_id,
-                event,
-                idx as u32,
-            );
+            self.persist_event_to_sqlite(&session_id, event).await?;
+            self.write_event_to_ahr_and_index(&session_id, event, idx as u32).await;
         }
         self.broadcasters.write().await.insert(session_id.clone(), tx);
         self.events.write().await.insert(session_id, session.events.clone());
@@ -1504,14 +2055,20 @@ impl SessionStore for DatabaseSessionStore {
             "get_session: checking cache"
         );
 
-        if let Some(cached_session) = cache.get(session_id) {
+        if let Some(cached_session) = cache.get(session_id).cloned() {
             let snapshot_provider = &cached_session.session.workspace.snapshot_provider;
             tracing::debug!(
                 session_id = %session_id,
                 snapshot_provider = %snapshot_provider,
                 "get_session: CACHE HIT"
             );
-            return Ok(Some(cached_session.clone()));
+            drop(cache);
+            let tenant = self
+                .tenant_context_for_session_record(session_id, Some(&cached_session))
+                .await?;
+            return Ok(Some(
+                self.refresh_cached_session_from_db(session_id, cached_session, &tenant).await?,
+            ));
         }
         drop(cache);
 
@@ -1520,15 +2077,11 @@ impl SessionStore for DatabaseSessionStore {
             "get_session: CACHE MISS - falling back to DB"
         );
 
-        // Fall back to database for sessions created before this server instance
-        let tenant = ah_local_db::TenantContext::default();
-        let session_store = DbSessionStore::new(self.db.pool(), &tenant);
-        let tenant = ah_local_db::TenantContext::default();
-        let task_store = DbTaskStore::new(self.db.pool(), &tenant);
-
-        if let Some(session_record) = session_store.get(session_id).await? {
-            let task_record = task_store.get_by_session(session_id).await?;
-            let internal_session = Self::record_to_internal_session(session_record, task_record);
+        // Fall back to database for sessions created before this server instance.
+        let tenant = self.tenant_context_for_session_record(session_id, None).await?;
+        if let Some(internal_session) =
+            self.load_persisted_session_from_db(session_id, &tenant).await?
+        {
             let snapshot_provider = &internal_session.session.workspace.snapshot_provider;
             tracing::debug!(
                 session_id = %session_id,
@@ -1548,21 +2101,27 @@ impl SessionStore for DatabaseSessionStore {
         allow_unscoped: bool,
     ) -> anyhow::Result<Option<InternalSession>> {
         let cache = self.sessions.read().await;
-        if let Some(cached_session) = cache.get(session_id) {
+        if let Some(cached_session) = cache.get(session_id).cloned() {
             if session_matches_tenant(&cached_session.session, tenant_id, allow_unscoped) {
-                return Ok(Some(cached_session.clone()));
+                drop(cache);
+                let tenant = Self::tenant_context(tenant_id)?;
+                let mut refreshed = self
+                    .refresh_cached_session_from_db(session_id, cached_session, &tenant)
+                    .await?;
+                if !allow_unscoped {
+                    refreshed.session.tenant_id = Some(tenant_id.to_string());
+                }
+                return Ok(Some(refreshed));
             }
         }
         drop(cache);
 
         let tenant = Self::tenant_context(tenant_id)?;
-        let session_store = DbSessionStore::new(self.db.pool(), &tenant);
-        let task_store = DbTaskStore::new(self.db.pool(), &tenant);
-        let Some(session_record) = session_store.get(session_id).await? else {
+        let Some(mut internal_session) =
+            self.load_persisted_session_from_db(session_id, &tenant).await?
+        else {
             return Ok(None);
         };
-        let task_record = task_store.get_by_session(session_id).await?;
-        let mut internal_session = Self::record_to_internal_session(session_record, task_record);
         internal_session.session.tenant_id = Some(tenant_id.to_string());
         Ok(Some(internal_session))
     }
@@ -1624,6 +2183,13 @@ impl SessionStore for DatabaseSessionStore {
                 if record.head_snapshot_id.is_none() {
                     record.head_snapshot_id = existing.head_snapshot_id;
                 }
+                if record.starting_point_artifact_identity.is_none() {
+                    record.starting_point_artifact_identity =
+                        existing.starting_point_artifact_identity;
+                }
+                if record.starting_point_fallback_reason.is_none() {
+                    record.starting_point_fallback_reason = existing.starting_point_fallback_reason;
+                }
             }
             session_store.update(&record).await?;
         }
@@ -1648,10 +2214,10 @@ impl SessionStore for DatabaseSessionStore {
         self.broadcasters.write().await.remove(session_id);
         self.events.write().await.remove(session_id);
         self.observed_timelines.write().await.remove(session_id);
-        self.parent_registry
-            .write()
-            .await
-            .retain(|child_id, parent_id| child_id != session_id && parent_id != session_id);
+        self.parent_registry.write().await.retain(|child_id, parent_ids| {
+            parent_ids.remove(session_id);
+            child_id != session_id && !parent_ids.is_empty()
+        });
 
         let tenant = self
             .tenant_context_for_session_record(session_id, removed_session.as_ref())
@@ -1662,81 +2228,45 @@ impl SessionStore for DatabaseSessionStore {
     }
 
     async fn list_sessions(&self, filters: &FilterQuery) -> anyhow::Result<Vec<Session>> {
-        // IMPORTANT: Check in-memory cache first to avoid race condition with create_session().
+        // IMPORTANT: Merge in-memory cache with persisted rows to avoid the create_session race
+        // while still making the SQLite lifecycle row authoritative once it exists.
         //
         // Race condition: create_session() caches the session BEFORE inserting to DB.
         // If the executor's poll loop calls list_sessions() between these two operations,
         // reading only from DB would miss newly created sessions that are already in cache.
-        //
-        // Solution: Merge sessions from both cache and DB, preferring cache for sessions
-        // that exist in both (since cache has the most up-to-date data).
-        let cache = self.sessions.read().await;
+        let cached_sessions = self.cached_sessions_by_id().await;
 
         // When filtering by task_id, first get the set of session IDs belonging to
         // that task from the DB, then restrict both cache and DB lookups to that set.
-        let task_session_ids: Option<std::collections::HashSet<String>> = if let Some(ref task_id) =
-            filters.task_id
-        {
-            let tenant = ah_local_db::TenantContext::default();
-            let session_store = DbSessionStore::new(self.db.pool(), &tenant);
-            let records = session_store.list_by_task(&ah_local_db::TaskId(task_id.clone())).await?;
-            Some(records.into_iter().map(|r| r.id).collect())
-        } else {
-            None
-        };
-
-        let mut sessions_map: std::collections::HashMap<String, Session> =
-            std::collections::HashMap::new();
-
-        // Add all cached sessions first (they have the most current data)
-        for (id, internal) in cache.iter() {
-            if let Some(ref allowed) = task_session_ids {
-                if !allowed.contains(id) {
-                    continue;
-                }
-            }
-            sessions_map.insert(id.clone(), internal.session.clone());
-        }
-
-        // Only fall back to DB for sessions not in cache
         let tenant = ah_local_db::TenantContext::default();
         let session_store = DbSessionStore::new(self.db.pool(), &tenant);
         let task_store = DbTaskStore::new(self.db.pool(), &tenant);
 
         let session_records = if let Some(ref task_id) = filters.task_id {
             session_store.list_by_task(&ah_local_db::TaskId(task_id.clone())).await?
-        } else if let Some(ref status) = filters.status {
-            session_store.list_by_status(&status.to_lowercase()).await?
         } else {
             session_store.list().await?
         };
+        let task_session_ids = filters.task_id.as_ref().map(|_| {
+            session_records
+                .iter()
+                .map(|record| record.id.clone())
+                .collect::<std::collections::HashSet<_>>()
+        });
 
-        let missing_records = session_records
-            .into_iter()
-            .filter(|record| {
-                !sessions_map.contains_key(&record.id)
-                    && session_record_matches_status_filter(record, filters)
-            })
-            .collect::<Vec<_>>();
-        let missing_session_ids =
-            missing_records.iter().map(|record| record.id.clone()).collect::<Vec<_>>();
-        let task_records = task_store.list_by_sessions(&missing_session_ids).await?;
-
-        for record in missing_records {
-            let task_record = task_records.get(&record.id).cloned();
-            let internal_session = Self::record_to_internal_session(record, task_record);
-            sessions_map.insert(
-                internal_session.session.id.clone(),
-                internal_session.session,
-            );
-        }
+        let mut sessions_map = self
+            .merge_persisted_records_over_cache(session_records, &task_store, None)
+            .await?;
+        Self::add_cached_sessions_not_in_db(
+            &mut sessions_map,
+            cached_sessions,
+            task_session_ids.as_ref(),
+            None,
+            true,
+        );
 
         let mut sessions: Vec<Session> = sessions_map.into_values().collect();
-
-        // Apply filters (simplified implementation)
-        if let Some(status_filter) = &filters.status {
-            sessions.retain(|s| s.status.to_string().to_lowercase() == *status_filter);
-        }
+        Self::apply_session_filters(&mut sessions, filters);
 
         Ok(sessions)
     }
@@ -1750,67 +2280,36 @@ impl SessionStore for DatabaseSessionStore {
         let tenant = Self::tenant_context(tenant_id)?;
         let session_store = DbSessionStore::new(self.db.pool(), &tenant);
         let task_store = DbTaskStore::new(self.db.pool(), &tenant);
+        let cached_sessions = self.cached_sessions_by_id().await;
 
-        let task_session_ids: Option<std::collections::HashSet<String>> = if let Some(ref task_id) =
-            filters.task_id
-        {
-            let records = session_store.list_by_task(&ah_local_db::TaskId(task_id.clone())).await?;
-            Some(records.into_iter().map(|record| record.id).collect())
-        } else {
-            None
-        };
-
-        let cache = self.sessions.read().await;
-        let mut sessions_map: std::collections::HashMap<String, Session> =
-            std::collections::HashMap::new();
-        for (id, internal) in cache.iter() {
-            if let Some(ref allowed) = task_session_ids {
-                if !allowed.contains(id) {
-                    continue;
-                }
-            }
-            if session_matches_tenant(&internal.session, tenant_id, allow_unscoped) {
-                sessions_map.insert(id.clone(), internal.session.clone());
-            }
-        }
-        drop(cache);
-
+        // Query all persisted rows in scope, then apply the status filter after
+        // merging. Otherwise a stale cached Running status can survive a
+        // `?status=running` query even when SQLite has already marked it terminal.
         let session_records = if let Some(ref task_id) = filters.task_id {
             session_store.list_by_task(&ah_local_db::TaskId(task_id.clone())).await?
-        } else if let Some(ref status) = filters.status {
-            session_store.list_by_status(&status.to_lowercase()).await?
         } else {
             session_store.list().await?
         };
+        let task_session_ids = filters.task_id.as_ref().map(|_| {
+            session_records
+                .iter()
+                .map(|record| record.id.clone())
+                .collect::<std::collections::HashSet<_>>()
+        });
 
-        let missing_records = session_records
-            .into_iter()
-            .filter(|record| {
-                !sessions_map.contains_key(&record.id)
-                    && session_record_matches_status_filter(record, filters)
-            })
-            .collect::<Vec<_>>();
-        let missing_session_ids =
-            missing_records.iter().map(|record| record.id.clone()).collect::<Vec<_>>();
-        let task_records = task_store.list_by_sessions(&missing_session_ids).await?;
-
-        for record in missing_records {
-            let task_record = task_records.get(&record.id).cloned();
-            let mut internal_session = Self::record_to_internal_session(record, task_record);
-            internal_session.session.tenant_id = Some(tenant_id.to_string());
-            sessions_map.insert(
-                internal_session.session.id.clone(),
-                internal_session.session,
-            );
-        }
+        let mut sessions_map = self
+            .merge_persisted_records_over_cache(session_records, &task_store, Some(tenant_id))
+            .await?;
+        Self::add_cached_sessions_not_in_db(
+            &mut sessions_map,
+            cached_sessions,
+            task_session_ids.as_ref(),
+            Some(tenant_id),
+            allow_unscoped,
+        );
 
         let mut sessions: Vec<Session> = sessions_map.into_values().collect();
-        if let Some(status_filter) = &filters.status {
-            sessions.retain(|session| session.status.to_string().to_lowercase() == *status_filter);
-        }
-        if let Some(project_id) = &filters.project_id {
-            sessions.retain(|session| session.project_id.as_ref() == Some(project_id));
-        }
+        Self::apply_session_filters(&mut sessions, filters);
         Ok(sessions)
     }
 
@@ -1847,23 +2346,45 @@ impl SessionStore for DatabaseSessionStore {
         Ok(())
     }
 
-    async fn add_session_log(&self, _session_id: &str, _log: LogEntry) -> anyhow::Result<()> {
-        // TODO: Implement log storage in database
-        Ok(())
+    async fn add_session_log(&self, session_id: &str, log: LogEntry) -> anyhow::Result<()> {
+        let timestamp = log.ts.timestamp_millis() as u64;
+        let level = map_log_level(log.level.clone());
+        let message = log.message.clone();
+        {
+            let mut sessions = self.sessions.write().await;
+            if let Some(session) = sessions.get_mut(session_id) {
+                session.logs.push(log);
+                session.updated_at = Utc::now();
+            }
+        }
+        self.push_event(
+            session_id,
+            SessionEvent::log(level, message, None, timestamp),
+        )
+        .await
     }
 
     async fn get_session_logs(
         &self,
-        _session_id: &str,
+        session_id: &str,
         _query: &LogQuery,
     ) -> anyhow::Result<Vec<LogEntry>> {
-        // TODO: Implement log retrieval from database
-        Ok(vec![])
+        let sessions = self.sessions.read().await;
+        Ok(sessions.get(session_id).map(|session| session.logs.clone()).unwrap_or_default())
     }
 
-    async fn get_session_events(&self, _session_id: &str) -> anyhow::Result<Vec<SessionEvent>> {
-        let events = self.events.read().await;
-        Ok(events.get(_session_id).cloned().unwrap_or_default())
+    async fn get_session_events(&self, session_id: &str) -> anyhow::Result<Vec<SessionEvent>> {
+        let cached_events = self.cached_session_events(session_id).await;
+        if !self.event_storage_policy.writes_to_sqlite() {
+            return Ok(cached_events);
+        }
+
+        let durable_events = self.load_session_events_from_sqlite(session_id).await?;
+        let events = merge_durable_session_events_with_cache(durable_events, cached_events);
+        if !events.is_empty() {
+            self.replace_cached_session_events(session_id, &events).await;
+        }
+        Ok(events)
     }
 
     async fn publish_session_event(
@@ -1885,15 +2406,27 @@ impl SessionStore for DatabaseSessionStore {
         }
 
         if !matches!(event, SessionEvent::SubAgent(_)) {
-            if let Some(parent_id) = self.parent_registry.read().await.get(session_id).cloned() {
-                let wrapped = SessionEvent::sub_agent(
-                    session_id.to_string(),
-                    parent_id.clone(),
-                    serde_json::to_string(&event).unwrap_or_default(),
-                    event.timestamp(),
-                );
-                if let Some(sender) = self.broadcasters.read().await.get(&parent_id) {
-                    let _ = sender.send(wrapped);
+            let parent_ids = self.parent_registry.read().await.get(session_id).cloned();
+            if let Some(parent_ids) = parent_ids {
+                for parent_id in parent_ids {
+                    let wrapped = SessionEvent::sub_agent(
+                        session_id.to_string(),
+                        parent_id.clone(),
+                        serde_json::to_string(&event).unwrap_or_default(),
+                        event.timestamp(),
+                    );
+                    let parent_event_idx;
+                    {
+                        let mut events = self.events.write().await;
+                        let entry = events.entry(parent_id.clone()).or_default();
+                        parent_event_idx = entry.len() as u32;
+                        entry.push(wrapped.clone());
+                    }
+                    self.persist_event_to_sqlite(&parent_id, &wrapped).await?;
+                    self.write_event_to_ahr_and_index(&parent_id, &wrapped, parent_event_idx).await;
+                    if let Some(sender) = self.broadcasters.read().await.get(&parent_id) {
+                        let _ = sender.send(wrapped);
+                    }
                 }
             }
         }
@@ -1934,7 +2467,9 @@ impl SessionStore for DatabaseSessionStore {
         self.parent_registry
             .write()
             .await
-            .insert(child_session_id.to_string(), parent_session_id.to_string());
+            .entry(child_session_id.to_string())
+            .or_default()
+            .insert(parent_session_id.to_string());
         Ok(())
     }
 }
@@ -1942,7 +2477,6 @@ impl SessionStore for DatabaseSessionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ah_core::EventStoragePolicy;
     use ah_local_db::Database;
     use std::{
         fs::{File, metadata},
@@ -2045,6 +2579,18 @@ mod tests {
         Ok(DatabaseSessionStore::with_ahr_writers(db, writers))
     }
 
+    async fn recording_store_with_policy(
+        db: Arc<Database>,
+        recordings_dir: &Path,
+        policy: EventStoragePolicy,
+    ) -> DatabaseSessionStore {
+        let writers = Arc::new(AhrEventWriterRegistry::new(
+            recordings_dir.to_path_buf(),
+            policy,
+        ));
+        DatabaseSessionStore::with_ahr_writers(db, writers)
+    }
+
     fn statuses(events: &[SessionEvent]) -> Vec<SessionStatus> {
         events
             .iter()
@@ -2053,6 +2599,33 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    async fn mark_persisted_session_status(
+        db: &Database,
+        session_id: &str,
+        status: &str,
+        ended_at: Option<DateTime<Utc>>,
+    ) -> anyhow::Result<()> {
+        let tenant = TenantContext::default();
+        let db_store = DbSessionStore::new(db.pool(), &tenant);
+        let mut record = db_store.get(session_id).await?.expect("session record");
+        record.status = status.to_string();
+        record.ended_at = ended_at.map(|timestamp| timestamp.to_rfc3339());
+        db_store.update(&record).await?;
+        Ok(())
+    }
+
+    async fn mark_cached_session_status(
+        store: &DatabaseSessionStore,
+        session_id: &str,
+        status: SessionStatus,
+        ended_at: Option<DateTime<Utc>>,
+    ) {
+        let mut sessions = store.sessions.write().await;
+        let session = sessions.get_mut(session_id).expect("cached session");
+        session.session.status = status;
+        session.session.ended_at = ended_at;
     }
 
     #[tokio::test]
@@ -2077,6 +2650,394 @@ mod tests {
         let db_store = DbSessionStore::new(db.pool(), &tenant);
         let record = db_store.get(&session_id).await?.expect("session record");
         assert_eq!(record.base_snapshot_id.as_deref(), Some("clean"));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn database_store_round_trips_filesystem_starting_point_selection_after_cold_reload()
+    -> anyhow::Result<()> {
+        let mut log = TestLog::new("filesystem-starting-point-selection-cold-reload")?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let mut request = test_request(None);
+        request.from_snapshot = Some("clean".to_string());
+
+        let session_id = store.create_session(&request).await?.pop().expect("session id");
+        log.record(format!(
+            "created filesystem starting-point session {session_id}"
+        ))?;
+
+        let tenant = TenantContext::default();
+        let db_store = DbSessionStore::new(db.pool(), &tenant);
+        let record = db_store.get(&session_id).await?.expect("session record");
+        assert_eq!(record.base_snapshot_id.as_deref(), Some("clean"));
+        assert_eq!(
+            record.starting_point_selection_kind.as_deref(),
+            Some("filesystem"),
+            "filesystem starting-point selection kind must be durable without artifact/fallback fields"
+        );
+        assert!(
+            record.starting_point_artifact_identity.is_none(),
+            "filesystem starting points should not invent image artifact metadata"
+        );
+        assert!(
+            record.starting_point_fallback_reason.is_none(),
+            "clean filesystem starts should not require a fallback reason to be identifiable"
+        );
+
+        let cold_store = DatabaseSessionStore::new(Arc::clone(&db));
+        let restored = cold_store.get_session(&session_id).await?.expect("restored session");
+        let base = restored
+            .session
+            .base_snapshot
+            .as_ref()
+            .expect("cold reload should preserve baseSnapshot");
+        assert_eq!(base.kind, "starting-point");
+        assert_eq!(base.id, "clean");
+        assert_eq!(base.content_id, "");
+
+        let selection = restored
+            .session
+            .starting_point_selection
+            .as_ref()
+            .expect("cold reload should preserve startingPointSelection");
+        assert_eq!(selection.kind, StartingPointSelectionKind::Filesystem);
+        assert_eq!(selection.starting_point_id, "clean");
+        assert!(selection.selected_artifact_identity.is_none());
+        assert!(selection.fallback_reason.is_none());
+
+        let json = serde_json::to_value(&restored.session)?;
+        assert_eq!(
+            json.pointer("/baseSnapshot/kind").and_then(|value| value.as_str()),
+            Some("starting-point"),
+            "legacy baseSnapshot.kind should continue to identify filesystem starting points"
+        );
+        assert_eq!(
+            json.pointer("/startingPointSelection/kind").and_then(|value| value.as_str()),
+            Some("filesystem"),
+            "REST Session JSON must expose first-class filesystem selection metadata"
+        );
+        assert!(
+            json.pointer("/startingPointSelection/selectedArtifactIdentity").is_none(),
+            "filesystem selections without artifacts should omit selectedArtifactIdentity"
+        );
+        assert!(
+            json.pointer("/startingPointSelection/fallbackReason").is_none(),
+            "clean filesystem selections should not require fallbackReason"
+        );
+        assert!(
+            json.get("startingPointFallbackReason").is_none(),
+            "legacy fallback field should remain absent when no fallback occurred"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn database_store_persists_starting_point_fallback_reason_to_rest_session()
+    -> anyhow::Result<()> {
+        let mut log = TestLog::new("starting-point-fallback-reason-rest-session")?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let reason = "no matching image-backed clean starting point artifact found; using filesystem snapshot selector";
+        let mut request = test_request(None);
+        request.from_snapshot = Some("clean".to_string());
+
+        let session_id = store.create_session(&request).await?.pop().expect("session id");
+        let mut cached = store.get_session(&session_id).await?.expect("cached session");
+        cached.session.starting_point_fallback_reason = Some(reason.to_string());
+        store.update_session(&session_id, &cached).await?;
+        log.record(format!("persisted fallback reason for {session_id}"))?;
+
+        let tenant = TenantContext::default();
+        let db_store = DbSessionStore::new(db.pool(), &tenant);
+        let record = db_store.get(&session_id).await?.expect("session record");
+        assert_eq!(
+            record.starting_point_selection_kind.as_deref(),
+            Some("filesystem")
+        );
+        assert_eq!(
+            record.starting_point_fallback_reason.as_deref(),
+            Some(reason)
+        );
+
+        let cold_store = DatabaseSessionStore::new(Arc::clone(&db));
+        let restored = cold_store.get_session(&session_id).await?.expect("restored session");
+        assert_eq!(
+            restored.session.starting_point_fallback_reason.as_deref(),
+            Some(reason)
+        );
+
+        let json = serde_json::to_value(&restored.session)?;
+        assert_eq!(
+            json.get("startingPointFallbackReason").and_then(|value| value.as_str()),
+            Some(reason),
+            "REST Session JSON must expose the first-class fallback reason field"
+        );
+        assert_eq!(
+            json.pointer("/startingPointSelection/kind").and_then(|value| value.as_str()),
+            Some("filesystem"),
+            "fallback-only persisted starting-point metadata should restore filesystem selection"
+        );
+        assert_eq!(
+            json.pointer("/startingPointSelection/fallbackReason")
+                .and_then(|value| value.as_str()),
+            Some(reason),
+            "REST Session JSON must expose fallback reason inside startingPointSelection"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn database_store_round_trips_starting_point_selection_to_rest_session_after_cold_reload()
+    -> anyhow::Result<()> {
+        let mut log = TestLog::new("starting-point-selection-rest-session-cold-reload")?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let starting_point_id = "sp-m64-image-selected";
+        let selected_artifact_identity = "sp-artifact-sha256-m64-selected";
+        let fallback_reason =
+            "selected image artifact came from fallback clean starting-point resolution";
+
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        let mut cached = store.get_session(&session_id).await?.expect("cached session");
+        cached.session.base_snapshot = Some(SnapshotReference {
+            kind: "starting-point-image".to_string(),
+            id: starting_point_id.to_string(),
+            content_id: selected_artifact_identity.to_string(),
+        });
+        cached.session.starting_point_fallback_reason = Some(fallback_reason.to_string());
+        store.update_session(&session_id, &cached).await?;
+        log.record(format!(
+            "persisted image-backed starting-point selection for {session_id}"
+        ))?;
+
+        let tenant = TenantContext::default();
+        let db_store = DbSessionStore::new(db.pool(), &tenant);
+        let record = db_store.get(&session_id).await?.expect("session record");
+        assert_eq!(record.base_snapshot_id.as_deref(), Some(starting_point_id));
+        assert_eq!(
+            record.starting_point_selection_kind.as_deref(),
+            Some("image-backed")
+        );
+        assert_eq!(
+            record.starting_point_artifact_identity.as_deref(),
+            Some(selected_artifact_identity)
+        );
+        assert_eq!(
+            record.starting_point_fallback_reason.as_deref(),
+            Some(fallback_reason)
+        );
+
+        let cold_store = DatabaseSessionStore::new(Arc::clone(&db));
+        let restored = cold_store.get_session(&session_id).await?.expect("restored session");
+        let selection = restored
+            .session
+            .starting_point_selection
+            .as_ref()
+            .expect("cold reload should restore starting-point selection metadata");
+        assert_eq!(selection.kind, StartingPointSelectionKind::ImageBacked);
+        assert_eq!(selection.starting_point_id, starting_point_id);
+        assert_eq!(
+            selection.selected_artifact_identity.as_deref(),
+            Some(selected_artifact_identity)
+        );
+        assert_eq!(selection.fallback_reason.as_deref(), Some(fallback_reason));
+
+        let json = serde_json::to_value(&restored.session)?;
+        assert_eq!(
+            json.pointer("/baseSnapshot/contentId").and_then(|value| value.as_str()),
+            Some(selected_artifact_identity),
+            "legacy baseSnapshot.contentId should remain backward compatible"
+        );
+        assert_eq!(
+            json.get("startingPointFallbackReason").and_then(|value| value.as_str()),
+            Some(fallback_reason),
+            "legacy startingPointFallbackReason should remain backward compatible"
+        );
+        assert_eq!(
+            json.pointer("/startingPointSelection/kind").and_then(|value| value.as_str()),
+            Some("image-backed")
+        );
+        assert_eq!(
+            json.pointer("/startingPointSelection/startingPointId")
+                .and_then(|value| value.as_str()),
+            Some(starting_point_id)
+        );
+        assert_eq!(
+            json.pointer("/startingPointSelection/selectedArtifactIdentity")
+                .and_then(|value| value.as_str()),
+            Some(selected_artifact_identity)
+        );
+        assert_eq!(
+            json.pointer("/startingPointSelection/fallbackReason")
+                .and_then(|value| value.as_str()),
+            Some(fallback_reason)
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn task_session_info_serializes_starting_point_selection_metadata() -> anyhow::Result<()> {
+        let mut log = TestLog::new("task-session-info-starting-point-selection")?;
+        let starting_point_id = "sp-m64-task-session";
+        let selected_artifact_identity = "sp-artifact-sha256-task-session";
+        let fallback_reason = "task session list preserved starting-point fallback metadata";
+        let info = TaskSessionInfo {
+            id: "session-with-starting-point-selection".to_string(),
+            task_id: Some("task-with-starting-point-selection".to_string()),
+            agent: Some("codex".to_string()),
+            role: Some("implementation".to_string()),
+            iteration: Some(1),
+            status: "running".to_string(),
+            started_at: "2026-07-04T09:00:00Z".to_string(),
+            ended_at: None,
+            parent_session_ids: Vec::new(),
+            continues_from: None,
+            forked_from: None,
+            agentfs_branch_id: None,
+            base_snapshot: Some(SnapshotReference {
+                kind: "starting-point-image".to_string(),
+                id: starting_point_id.to_string(),
+                content_id: selected_artifact_identity.to_string(),
+            }),
+            starting_point_selection: Some(StartingPointSelection::image_backed(
+                starting_point_id,
+                selected_artifact_identity,
+                Some(fallback_reason.to_string()),
+            )),
+            starting_point_fallback_reason: Some(fallback_reason.to_string()),
+            head_snapshot: None,
+            prompt: Some("verify task session selection metadata".to_string()),
+            labels: HashMap::new(),
+        };
+        log.record("serialized TaskSessionInfo with startingPointSelection")?;
+
+        let json = serde_json::to_value(&info)?;
+        assert_eq!(
+            json.pointer("/startingPointSelection/kind").and_then(|value| value.as_str()),
+            Some("image-backed")
+        );
+        assert_eq!(
+            json.pointer("/startingPointSelection/startingPointId")
+                .and_then(|value| value.as_str()),
+            Some(starting_point_id)
+        );
+        assert_eq!(
+            json.pointer("/startingPointSelection/selectedArtifactIdentity")
+                .and_then(|value| value.as_str()),
+            Some(selected_artifact_identity)
+        );
+        assert_eq!(
+            json.pointer("/startingPointSelection/fallbackReason")
+                .and_then(|value| value.as_str()),
+            Some(fallback_reason)
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn database_store_get_session_refreshes_stale_cached_lifecycle_from_db()
+    -> anyhow::Result<()> {
+        let mut log = TestLog::new("get-session-refreshes-stale-cache")?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        let ended_at = DateTime::parse_from_rfc3339("2026-07-06T00:02:20Z")?.with_timezone(&Utc);
+        log.record(format!("created session {session_id}"))?;
+
+        mark_persisted_session_status(db.as_ref(), &session_id, "completed", Some(ended_at))
+            .await?;
+        mark_cached_session_status(&store, &session_id, SessionStatus::Provisioning, None).await;
+
+        let loaded = store.get_session(&session_id).await?.expect("session should be readable");
+        assert_eq!(loaded.session.status, SessionStatus::Completed);
+        assert_eq!(loaded.session.ended_at, Some(ended_at));
+
+        let cached = store
+            .sessions
+            .read()
+            .await
+            .get(&session_id)
+            .expect("refreshed cache should be present")
+            .clone();
+        assert_eq!(cached.session.status, SessionStatus::Completed);
+        assert_eq!(cached.session.ended_at, Some(ended_at));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn database_store_get_session_for_tenant_refreshes_stale_unscoped_cache_from_db()
+    -> anyhow::Result<()> {
+        let mut log = TestLog::new("get-session-for-tenant-refreshes-stale-cache")?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        let ended_at = DateTime::parse_from_rfc3339("2026-07-06T00:03:20Z")?.with_timezone(&Utc);
+        log.record(format!("created unscoped session {session_id}"))?;
+
+        mark_persisted_session_status(db.as_ref(), &session_id, "completed", Some(ended_at))
+            .await?;
+        mark_cached_session_status(&store, &session_id, SessionStatus::Running, None).await;
+
+        let tenant = TenantContext::default();
+        let loaded = store
+            .get_session_for_tenant(&session_id, tenant.tenant_id().as_str(), true)
+            .await?
+            .expect("single-user tenant lookup should read unscoped session");
+        assert_eq!(loaded.session.status, SessionStatus::Completed);
+        assert_eq!(loaded.session.ended_at, Some(ended_at));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn database_store_list_sessions_for_tenant_filters_after_refreshing_stale_cache()
+    -> anyhow::Result<()> {
+        let mut log = TestLog::new("list-sessions-for-tenant-refreshes-stale-cache")?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        let ended_at = DateTime::parse_from_rfc3339("2026-07-06T00:04:20Z")?.with_timezone(&Utc);
+        log.record(format!("created session {session_id}"))?;
+
+        mark_persisted_session_status(db.as_ref(), &session_id, "completed", Some(ended_at))
+            .await?;
+        mark_cached_session_status(&store, &session_id, SessionStatus::Running, None).await;
+
+        let tenant = TenantContext::default();
+        let running_filter = FilterQuery {
+            status: Some("running".to_string()),
+            ..FilterQuery::default()
+        };
+        let running = store
+            .list_sessions_for_tenant(&running_filter, tenant.tenant_id().as_str(), true)
+            .await?;
+        assert!(
+            running.is_empty(),
+            "stale cached running status must not survive tenant list filtering: {running:?}"
+        );
+
+        let completed_filter = FilterQuery {
+            status: Some("completed".to_string()),
+            ..FilterQuery::default()
+        };
+        let completed = store
+            .list_sessions_for_tenant(&completed_filter, tenant.tenant_id().as_str(), true)
+            .await?;
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].id, session_id);
+        assert_eq!(completed[0].status, SessionStatus::Completed);
+        assert_eq!(completed[0].ended_at, Some(ended_at));
 
         Ok(())
     }
@@ -2141,6 +3102,8 @@ mod tests {
                 forked_from: None,
                 agentfs_branch_id: None,
                 base_snapshot: None,
+                starting_point_selection: None,
+                starting_point_fallback_reason: None,
                 head_snapshot: None,
                 links: SessionLinks {
                     self_link: format!("/api/v1/sessions/{session_id}"),
@@ -2294,6 +3257,187 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn database_store_indexes_session_events_for_default_policy() -> anyhow::Result<()> {
+        let mut log = TestLog::new("indexes-session-events-default-policy")?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let tmp = tempfile::tempdir()?;
+        let store =
+            recording_store_with_policy(Arc::clone(&db), tmp.path(), EventStoragePolicy::default())
+                .await;
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        log.record(format!("created session {session_id}"))?;
+
+        store
+            .add_session_event(
+                &session_id,
+                SessionEvent::log(
+                    SessionLogLevel::Warn,
+                    "sqlite durable log mirrors REST events".into(),
+                    None,
+                    100,
+                ),
+            )
+            .await?;
+
+        let rows = SessionEventStore::new(db.pool()).read_after(&session_id, 0).await?;
+        assert_eq!(
+            rows.len(),
+            2,
+            "queued status and log event should be indexed"
+        );
+        assert_eq!(rows[0].seq, 1);
+        assert_eq!(rows[0].kind, "status");
+        assert_eq!(rows[1].seq, 2);
+        assert_eq!(rows[1].kind, "log");
+
+        let status_payload = rows[0].payload.as_deref().expect("status payload");
+        let status_event: SessionEvent = serde_json::from_str(status_payload)?;
+        assert!(
+            matches!(status_event, SessionEvent::Status(status) if status.status == SessionStatus::Queued),
+            "status payload should round-trip as a typed SessionEvent: {status_payload}"
+        );
+
+        let log_payload = rows[1].payload.as_deref().expect("log payload");
+        let log_event: SessionEvent = serde_json::from_str(log_payload)?;
+        assert!(
+            matches!(log_event, SessionEvent::Log(log) if log.level == SessionLogLevel::Warn && log.message == b"sqlite durable log mirrors REST events"),
+            "log payload should round-trip as a typed SessionEvent: {log_payload}"
+        );
+
+        let ahr_events = crate::ahr_events::reconstruct_session_events(
+            &crate::ahr_events::events_ahr_path(tmp.path(), &session_id),
+        )?;
+        assert_eq!(
+            ahr_events.len(),
+            rows.len(),
+            "default policy should keep AHR and the durable SQLite event log aligned"
+        );
+
+        store
+            .add_session_event(
+                &session_id,
+                SessionEvent::status(SessionStatus::Completed, 200),
+            )
+            .await?;
+
+        let rows = SessionEventStore::new(db.pool()).read_after(&session_id, 0).await?;
+        assert_eq!(
+            rows.len(),
+            3,
+            "terminal status should be persisted after queued status and log"
+        );
+
+        let recording_index = RecordingsIndexStore::new(db.pool())
+            .get(&session_id)
+            .await?
+            .expect("recordings_index row should be maintained for REST AHR writes");
+        let expected_events_path = crate::ahr_events::events_ahr_path(tmp.path(), &session_id)
+            .to_string_lossy()
+            .to_string();
+        assert_eq!(recording_index.events_ahr_path, expected_events_path);
+        assert_eq!(recording_index.acknowledged_seq, 3);
+        assert!(recording_index.finalized);
+        assert_eq!(recording_index.final_event_seq, Some(3));
+        assert!(
+            recording_index.finalized_at.is_some(),
+            "finalized recording index rows should carry finalized_at"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn database_store_get_session_events_prefers_durable_sqlite_history_over_stale_cache()
+    -> anyhow::Result<()> {
+        let mut log = TestLog::new("get-session-events-prefers-durable-history")?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        log.record(format!("created session {session_id}"))?;
+
+        let sqlite_store = SessionEventStore::new(db.pool());
+        for event in [
+            SessionEvent::status(SessionStatus::Provisioning, 1_783_302_414_254),
+            SessionEvent::status(SessionStatus::Running, 1_783_302_414_281),
+        ] {
+            let (kind, payload) = durable_session_event_kind(&event)?;
+            sqlite_store.append(&session_id, &kind, Some(&payload)).await?;
+        }
+
+        let cached_before = store.cached_session_events(&session_id).await;
+        assert_eq!(
+            statuses(&cached_before),
+            vec![SessionStatus::Queued],
+            "the repro needs a stale in-memory event cache before reading durable history"
+        );
+
+        let loaded = store.get_session_events(&session_id).await?;
+        assert_eq!(
+            statuses(&loaded),
+            vec![
+                SessionStatus::Queued,
+                SessionStatus::Provisioning,
+                SessionStatus::Running,
+            ],
+            "session detail reconciliation must see durable lifecycle events, not stale cache-only status"
+        );
+
+        let cached_after = store.cached_session_events(&session_id).await;
+        assert_eq!(
+            statuses(&cached_after),
+            statuses(&loaded),
+            "reading durable history should repair the in-memory event cache"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn database_store_keeps_sqlite_event_log_empty_for_ahr_only_policy() -> anyhow::Result<()>
+    {
+        let mut log = TestLog::new("ahr-only-sqlite-event-log-empty")?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let tmp = tempfile::tempdir()?;
+        let store =
+            recording_store_with_policy(Arc::clone(&db), tmp.path(), EventStoragePolicy::AhrOnly)
+                .await;
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        log.record(format!("created AHR-only session {session_id}"))?;
+
+        store
+            .add_session_event(
+                &session_id,
+                SessionEvent::log(
+                    SessionLogLevel::Info,
+                    "AHR-only should not populate session_events".into(),
+                    None,
+                    101,
+                ),
+            )
+            .await?;
+
+        let rows = SessionEventStore::new(db.pool()).read_after(&session_id, 0).await?;
+        assert!(
+            rows.is_empty(),
+            "AhrOnly policy should not populate SQLite session_events: {rows:?}"
+        );
+
+        let ahr_events = crate::ahr_events::reconstruct_session_events(
+            &crate::ahr_events::events_ahr_path(tmp.path(), &session_id),
+        )?;
+        assert_eq!(
+            ahr_events.len(),
+            2,
+            "AhrOnly should still persist queued status and log events to AHR"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn database_store_delete_session_removes_cached_tenant_session() -> anyhow::Result<()> {
         let mut log = TestLog::new("delete-session-removes-cached-tenant-session")?;
         let db = Arc::new(Database::open_in_memory().await?);
@@ -2369,6 +3513,175 @@ mod tests {
         assert!(
             parent_events.iter().any(|event| matches!(event, SessionEvent::SubAgent(_))),
             "parent AHR should contain the fanned-out SubAgent event: {parent_events:?}"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn database_store_add_session_log_preserves_history_and_activity() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = recording_store(tmp.path()).await?;
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        let before = store
+            .get_session(&session_id)
+            .await?
+            .expect("cached session before log")
+            .updated_at;
+        let log_ts = DateTime::parse_from_rfc3339("2026-07-05T20:39:00Z")?.with_timezone(&Utc);
+
+        store
+            .add_session_log(
+                &session_id,
+                LogEntry {
+                    level: LogLevel::Warn,
+                    message: "inner loop reached focused verification".to_string(),
+                    ts: log_ts,
+                },
+            )
+            .await?;
+
+        let logs = store
+            .get_session_logs(
+                &session_id,
+                &LogQuery {
+                    tail: None,
+                    level: None,
+                    since: None,
+                },
+            )
+            .await?;
+        assert_eq!(logs.len(), 1, "database store should retain session logs");
+        assert_eq!(logs[0].level, LogLevel::Warn);
+        assert_eq!(logs[0].message, "inner loop reached focused verification");
+        assert_eq!(logs[0].ts, log_ts);
+
+        let cached = store.get_session(&session_id).await?.expect("cached session after log");
+        assert!(
+            cached.updated_at > before,
+            "live log activity should refresh cached session.updated_at"
+        );
+
+        let events = store.get_session_events(&session_id).await?;
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                SessionEvent::Log(log)
+                    if log.level == SessionLogLevel::Warn
+                        && log.message == b"inner loop reached focused verification"
+                        && log.timestamp == log_ts.timestamp_millis() as u64
+            )),
+            "database event history should expose log events for /sessions/:id/logs: {events:?}"
+        );
+
+        let ahr_events = crate::ahr_events::reconstruct_session_events(
+            &crate::ahr_events::events_ahr_path(tmp.path(), &session_id),
+        )?;
+        assert!(
+            ahr_events.iter().any(|event| matches!(event, SessionEvent::Log(_))),
+            "log events should be durable in AHR history: {ahr_events:?}"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn database_store_persists_published_parent_fanout_events_to_history_and_ahr()
+    -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = recording_store(tmp.path()).await?;
+        let parent_id = store
+            .create_session(&test_request(None))
+            .await?
+            .pop()
+            .expect("parent session id");
+        let child_id = store
+            .create_session(&test_request(Some(parent_id.clone())))
+            .await?
+            .pop()
+            .expect("child session id");
+        store.register_parent_session(&child_id, &parent_id).await?;
+
+        store
+            .publish_session_event(
+                &child_id,
+                SessionEvent::log(
+                    SessionLogLevel::Info,
+                    "published child recording event".into(),
+                    None,
+                    43,
+                ),
+            )
+            .await?;
+
+        let parent_history = store.get_session_events(&parent_id).await?;
+        assert!(
+            parent_history.iter().any(|event| matches!(
+                event,
+                SessionEvent::SubAgent(sub_agent)
+                    if sub_agent.sub_agent_id == child_id.as_bytes()
+                        && sub_agent.parent_session_id == parent_id.as_bytes()
+            )),
+            "published child events must be durable in parent history: {parent_history:?}"
+        );
+
+        let parent_events = crate::ahr_events::reconstruct_session_events(
+            &crate::ahr_events::events_ahr_path(tmp.path(), &parent_id),
+        )?;
+        assert!(
+            parent_events.iter().any(|event| matches!(event, SessionEvent::SubAgent(_))),
+            "published child events must be durable in parent AHR: {parent_events:?}"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn database_store_delete_preserves_remaining_parent_fanout() -> anyhow::Result<()> {
+        let mut log = TestLog::new("delete-preserves-remaining-parent-fanout")?;
+        let tmp = tempfile::tempdir()?;
+        let store = recording_store(tmp.path()).await?;
+        let deleted_parent_id = store
+            .create_session(&test_request(None))
+            .await?
+            .pop()
+            .expect("deleted parent id");
+        let retained_parent_id = store
+            .create_session(&test_request(None))
+            .await?
+            .pop()
+            .expect("retained parent id");
+        let child_id = store.create_session(&test_request(None)).await?.pop().expect("child id");
+        store.register_parent_session(&child_id, &deleted_parent_id).await?;
+        store.register_parent_session(&child_id, &retained_parent_id).await?;
+        log.record(format!(
+            "child={child_id} deleted_parent={deleted_parent_id} retained_parent={retained_parent_id}"
+        ))?;
+
+        store.delete_session(&deleted_parent_id).await?;
+
+        store
+            .add_session_event(
+                &child_id,
+                SessionEvent::log(
+                    SessionLogLevel::Info,
+                    "child log after deleting one parent".into(),
+                    None,
+                    84,
+                ),
+            )
+            .await?;
+
+        let retained_parent_events = store.get_session_events(&retained_parent_id).await?;
+        assert!(
+            retained_parent_events.iter().any(|event| matches!(
+                event,
+                SessionEvent::SubAgent(sub_agent)
+                    if sub_agent.sub_agent_id == child_id.as_bytes()
+                        && sub_agent.parent_session_id == retained_parent_id.as_bytes()
+            )),
+            "deleting one parent must not remove fan-out to remaining parents: {retained_parent_events:?}"
         );
 
         Ok(())

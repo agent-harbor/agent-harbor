@@ -100,6 +100,98 @@ local function session_status(session)
   return get(session, "status") or "unknown"
 end
 
+local function latest_event_status_for_session(session)
+  local sid = session_id(session)
+  if not sid then
+    return nil
+  end
+  local latest_status = nil
+  local latest_timestamp = nil
+  for _, event in ipairs(state.session_events[sid] or {}) do
+    local effective = timeline.effective_event(event)
+    if timeline.text_field("type", effective) == "status" then
+      local timestamp = timeline.event_timestamp(event)
+      if latest_timestamp == nil or timestamp >= latest_timestamp then
+        latest_timestamp = timestamp
+        latest_status = timeline.text_field("status", effective)
+      end
+    end
+  end
+  return latest_status
+end
+
+local function effective_session_status(session)
+  return latest_event_status_for_session(session) or session_status(session)
+end
+
+local function is_active_session(session)
+  local status = effective_session_status(session)
+  return status == "running" or status == "queued" or status == "provisioning" or status == "paused"
+end
+
+local function session_role(session)
+  return get(session, "role")
+end
+
+local function is_startup_session(session)
+  return session_role(session) == "startup"
+end
+
+local function normalized_session_role(session)
+  local role = session_role(session)
+  if type(role) ~= "string" then
+    return ""
+  end
+  return role:gsub("[%-%. ]", "_"):lower()
+end
+
+local function session_role_priority(session)
+  local role = normalized_session_role(session)
+  if role == "implementation" or role == "implementer" then
+    return 1
+  elseif role == "manager" or role == "manager_agent" then
+    return 2
+  elseif role == "coordinator" then
+    return 3
+  elseif role == "reviewer" or role:match("^reviewer_") then
+    return 4
+  elseif role == "supervisor" then
+    return 5
+  end
+  return 100
+end
+
+local function preferred_role_session(sessions, predicate)
+  local best = nil
+  local best_priority = nil
+  for _, session in ipairs(sessions) do
+    if predicate == nil or predicate(session) then
+      local priority = session_role_priority(session)
+      if best == nil or priority < best_priority then
+        best = session
+        best_priority = priority
+      end
+    end
+  end
+  return best
+end
+
+local function session_has_timeline(session)
+  local sid = session_id(session)
+  if not sid then
+    return false
+  end
+  return #(state.session_events[sid] or {}) > 0 or (state.session_history_counts[sid] or 0) > 0
+end
+
+local function is_failure_status(status)
+  return status == "failed" or status == "cancelled" or status == "stopped"
+end
+
+local function is_terminal_status(status)
+  return status == "completed" or is_failure_status(status)
+end
+
 local function task_sessions_for(id)
   return state.task_sessions[id] or {}
 end
@@ -204,8 +296,40 @@ local function selected_session_id()
       end
     end
   end
+  local non_startup_sessions = {}
   for _, session in ipairs(sessions) do
-    if session_status(session) == "running" or session_status(session) == "queued" then
+    if not is_startup_session(session) then
+      table.insert(non_startup_sessions, session)
+    end
+  end
+  for _, session in ipairs(non_startup_sessions) do
+    if is_active_session(session) and session_has_timeline(session) then
+      return session_id(session)
+    end
+  end
+  for _, session in ipairs(non_startup_sessions) do
+    if is_active_session(session) then
+      return session_id(session)
+    end
+  end
+  local preferred_with_timeline = preferred_role_session(non_startup_sessions, session_has_timeline)
+  if preferred_with_timeline then
+    return session_id(preferred_with_timeline)
+  end
+  for _, session in ipairs(non_startup_sessions) do
+    if session_has_timeline(session) then
+      return session_id(session)
+    end
+  end
+  local preferred = preferred_role_session(non_startup_sessions, nil)
+  if preferred then
+    return session_id(preferred)
+  end
+  if #non_startup_sessions > 0 then
+    return session_id(non_startup_sessions[#non_startup_sessions])
+  end
+  for _, session in ipairs(sessions) do
+    if is_active_session(session) then
       return session_id(session)
     end
   end
@@ -332,8 +456,9 @@ end
 
 local function task_status(task)
   local id = task_id(task)
+  local raw = get(task, "status") or "unknown"
   local event_state = id and latest_event_status_for_task(id) or nil
-  if event_state then
+  if is_failure_status(event_state) then
     return event_state
   end
 
@@ -345,6 +470,12 @@ local function task_status(task)
     if status == "failed" or status == "cancelled" or status == "stopped" then
       return status
     end
+  end
+  if is_terminal_status(raw) then
+    return raw
+  end
+  if event_state then
+    return event_state
   end
   for _, status in ipairs(statuses) do
     if status == "running" or status == "provisioning" then
@@ -360,7 +491,6 @@ local function task_status(task)
       return "completed"
     end
   end
-  local raw = get(task, "status") or "unknown"
   if raw == "pending" then
     for _, status in ipairs(statuses) do
       if status == "completed" then
@@ -1457,6 +1587,25 @@ function M.select_task(id)
       do_focus(branch_id_for_task(id))
     end, { timeout_ms = 5000 })
   end, { timeout_ms = 5000 })
+end
+
+function M.focus_task_session(id, session_id_value, sessions)
+  if not id then
+    return nil
+  end
+  state.selected_task_id = id
+  state.task_sessions[id] = sessions or state.task_sessions[id] or {}
+  state.selected_stream_session_id = nil
+  state.accordion_collapsed = false
+  M.refresh()
+  for _, sid in ipairs(session_ids_for_task(id)) do
+    if sid == session_id_value then
+      state.selected_stream_session_id = session_id_value
+      M.render()
+      return session_id_value
+    end
+  end
+  return nil
 end
 
 function M.select_stream(session_id_value)

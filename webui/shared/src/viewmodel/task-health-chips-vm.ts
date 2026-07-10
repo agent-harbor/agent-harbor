@@ -223,7 +223,11 @@ export function formatHaltsPreventedLabel(count: number): string {
 
 /** Formats the changes-recorded chip label (no icon glyph), e.g. `5 changes recorded · 412 MB`. */
 export function formatChangesRecordedLabel(count: number, diskBytes: number): string {
-  return `${count} changes recorded · ${formatSnapshotSize(diskBytes)}`;
+  if (count === 0) {
+    return `0 snapshots recorded · ${formatSnapshotSize(diskBytes)}`;
+  }
+  const noun = count === 1 ? 'change' : 'changes';
+  return `${count} ${noun} recorded · ${formatSnapshotSize(diskBytes)}`;
 }
 
 /**

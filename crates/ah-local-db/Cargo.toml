@@ -27,6 +27,7 @@ chrono = { version = "0.4", features = ["serde"] }
 # M8.f: in-flight session counter for PerSessionAccount capacity gating.
 # DashMap gives lock-free increment/decrement and concurrent reads.
 dashmap = { workspace = true }
+fs2 = { workspace = true }
 # M8.f: RequiredFeature.version_req needs semver for the matcher's
 # version-range checks. Re-uses the same dep ah-domain-types pulls in.
 semver = { version = "1", features = ["serde"] }

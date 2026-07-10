@@ -264,6 +264,29 @@ impl GrokSessionWatcher {
 
             match file.read(&mut buffer).await {
                 Ok(0) => {
+                    if let Ok(metadata) = tokio::fs::metadata(&session_path).await {
+                        if metadata.len() < current_offset {
+                            debug!("GrokSessionWatcher: File truncated, resetting");
+                            offset.store(0, Ordering::Relaxed);
+                            parser.reset(0);
+
+                            if let Ok(f) = File::open(&session_path).await {
+                                file = f;
+                            }
+                        } else if metadata.len() > current_offset {
+                            debug!(
+                                path = %session_path.display(),
+                                path_len = metadata.len(),
+                                current_offset,
+                                "GrokSessionWatcher: path grew while open handle was at EOF, reopening"
+                            );
+
+                            if let Ok(f) = File::open(&session_path).await {
+                                file = f;
+                            }
+                        }
+                    }
+
                     tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
                 }
                 Ok(bytes_read) => {
@@ -428,11 +451,54 @@ impl SessionFileWatcher for GrokSessionWatcher {
 mod tests {
     use super::*;
     use std::path::Path;
+    use tempfile::TempDir;
+    use tokio::fs;
+    use tokio::time::{Duration, timeout};
 
     const FIXTURE: &str = include_str!("../../tests/fixtures/grok/chat_history.jsonl");
 
     fn fixture_line(index: usize) -> String {
         FIXTURE.lines().nth(index).expect("fixture line").to_string()
+    }
+
+    #[tokio::test]
+    async fn test_watcher_reopens_after_atomic_replacement_at_eof() {
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let session_path = temp_dir.path().join("chat_history.jsonl");
+
+        fs::write(&session_path, "").await.expect("Failed to create empty session file");
+
+        let mut watcher = GrokSessionWatcher::new(session_path.clone());
+        let mut rx = watcher.start(false).await.expect("Failed to start watcher");
+
+        tokio::time::sleep(DEFAULT_POLL_INTERVAL * 3).await;
+
+        let replacement_path = temp_dir.path().join("chat_history.replacement.jsonl");
+        fs::write(&replacement_path, format!("{}\n", fixture_line(3)))
+            .await
+            .expect("Failed to write replacement session file");
+        fs::rename(&replacement_path, &session_path)
+            .await
+            .expect("Failed to replace session file");
+
+        let mut saw_tool_use = false;
+        for _ in 0..3 {
+            let event = timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("Timeout waiting for replaced-file event")
+                .expect("Watcher channel closed");
+            if matches!(event.entry_type, SessionEntryType::ToolUse { .. }) {
+                saw_tool_use = true;
+                break;
+            }
+        }
+
+        assert!(
+            saw_tool_use,
+            "Grok watcher should reopen an EOF handle when the session path is atomically replaced"
+        );
+
+        watcher.stop().await.expect("Failed to stop watcher");
     }
 
     #[test]

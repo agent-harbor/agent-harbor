@@ -183,6 +183,23 @@ impl VmOrchestrator for HetznerCloudOrchestrator {
     fn list_images(&self) -> Result<Vec<String>, VmError> {
         Ok(vec![])
     }
+    fn delete_image(&self, image: &str) -> Result<(), VmError> {
+        let url = format!("{}/images/{image}", self.endpoint);
+        let resp = self
+            .auth(self.http.delete(&url))
+            .send()
+            .map_err(|e| VmError::OperationFailed(format!("hetzner delete image: {e}")))?;
+        let status = resp.status();
+        if status.as_u16() == 404 {
+            return Err(VmError::NotFound(image.to_string()));
+        }
+        if !status.is_success() {
+            return Err(VmError::OperationFailed(format!(
+                "hetzner DELETE /images/{image} HTTP {status}"
+            )));
+        }
+        Ok(())
+    }
     fn create_vm(&self, opts: &VmCreateOptions) -> Result<VmId, VmError> {
         let payload = crate::aws::stub_bootstrap(opts);
         self.create_vm_with_bootstrap(opts, &payload, &std::collections::BTreeMap::new())
@@ -281,6 +298,46 @@ impl VmOrchestrator for HetznerCloudOrchestrator {
     }
     fn ssh_endpoint(&self, _vm: &VmId) -> Result<SshEndpoint, VmError> {
         Err(VmError::NotAvailable(self.id()))
+    }
+    fn image_digest(&self, image: &str) -> Result<String, VmError> {
+        let url = format!("{}/images/{image}", self.endpoint);
+        let resp = self
+            .auth(self.http.get(&url))
+            .send()
+            .map_err(|e| VmError::OperationFailed(format!("hetzner get image: {e}")))?;
+        let status = resp.status();
+        if status.as_u16() == 404 {
+            return Err(VmError::NotFound(image.to_string()));
+        }
+        if !status.is_success() {
+            return Err(VmError::OperationFailed(format!(
+                "hetzner GET /images/{image} HTTP {status}"
+            )));
+        }
+        let body: serde_json::Value = resp
+            .json()
+            .map_err(|e| VmError::OperationFailed(format!("decode image: {e}")))?;
+        let Some(image_body) = body.get("image").and_then(|value| value.as_object()) else {
+            return Err(VmError::OperationFailed(format!(
+                "hetzner GET /images/{image} returned no image object"
+            )));
+        };
+        let resolved_id = provider_id_to_string(image_body.get("id")).ok_or_else(|| {
+            VmError::OperationFailed(format!("hetzner GET /images/{image} returned no image id"))
+        })?;
+        if resolved_id != image {
+            return Err(VmError::OperationFailed(format!(
+                "hetzner GET /images/{image} returned different image id '{resolved_id}'"
+            )));
+        }
+        if let Some(image_type) = image_body.get("type").and_then(|value| value.as_str()) {
+            if image_type != "snapshot" {
+                return Err(VmError::OperationFailed(format!(
+                    "hetzner image '{image}' has type '{image_type}', not snapshot"
+                )));
+            }
+        }
+        Ok(resolved_id)
     }
 }
 
@@ -410,6 +467,22 @@ impl CloudOrchestrator for HetznerCloudOrchestrator {
         Ok(out)
     }
 
+    /// Hetzner snapshots are account-scoped image records. GC may pass the
+    /// configured location from durable metadata, but any other explicit scope
+    /// is refused before calling the global `DELETE /images/{id}` API.
+    fn delete_image_in_region(&self, image: &str, region: Option<&str>) -> Result<(), VmError> {
+        let requested_region = region.map(str::trim).filter(|region| !region.is_empty());
+        if let Some(region) = requested_region {
+            if region != self.location {
+                return Err(VmError::OperationFailed(format!(
+                    "hetzner image deletion for '{image}' requested scope '{region}', but orchestrator location is '{}'",
+                    self.location
+                )));
+            }
+        }
+        self.delete_image(image)
+    }
+
     /// SC29 (AF 4.2): Hetzner has no native URL-import API, so this is the
     /// §5.2 "per-tenant import via adapter helper" pattern. The expensive
     /// part — boot a temp server, `dd` the §6 fallback artifact, snapshot,
@@ -537,6 +610,13 @@ fn hetzner_status_to_vmstate(status: &str) -> VmState {
     }
 }
 
+fn provider_id_to_string(value: Option<&serde_json::Value>) -> Option<String> {
+    value
+        .and_then(|value| value.as_u64().map(|id| id.to_string()))
+        .or_else(|| value.and_then(|value| value.as_str().map(str::to_string)))
+        .filter(|id| !id.is_empty())
+}
+
 /// Minimal percent-encoding for a Hetzner `label_selector` query value.
 fn urlencode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -568,6 +648,117 @@ mod tests {
         let orch = make_orch("http://localhost:0");
         assert_eq!(orch.location(), "fsn1");
         assert_eq!(orch.id(), "hetzner-cloud");
+    }
+
+    #[test]
+    fn image_digest_gets_snapshot_with_bearer_auth() {
+        let server = MockServer::start();
+        server.route(Method::Get, "/images/4242", |_| {
+            CannedResponse::ok_json(serde_json::json!({
+                "image": {
+                    "id": 4242,
+                    "type": "snapshot",
+                    "description": "agent-harbor-base-x86_64-2026.06.10"
+                }
+            }))
+        });
+
+        let orch = make_orch(&server.base_url);
+        let digest = orch.image_digest("4242").expect("resolve image digest");
+
+        assert_eq!(digest, "4242");
+        let captured = server.captured();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].method, Method::Get);
+        assert_eq!(captured[0].uri, "/images/4242");
+        assert_eq!(
+            captured[0].headers.get("authorization").map(String::as_str),
+            Some("Bearer TESTTOKEN")
+        );
+    }
+
+    #[test]
+    fn image_digest_maps_404_to_not_found() {
+        let server = MockServer::start();
+        server.route(Method::Get, "/images/4242", |_| CannedResponse {
+            status: 404,
+            body: String::new(),
+            content_type: "application/json",
+        });
+
+        let orch = make_orch(&server.base_url);
+        let err = orch.image_digest("4242").expect_err("missing snapshot should be NotFound");
+
+        assert!(matches!(err, VmError::NotFound(image) if image == "4242"));
+    }
+
+    #[test]
+    fn delete_image_deletes_snapshot_with_bearer_auth() {
+        let server = MockServer::start();
+        server.route(Method::Delete, "/images/4242", |_| CannedResponse {
+            status: 204,
+            body: String::new(),
+            content_type: "application/json",
+        });
+
+        let orch = make_orch(&server.base_url);
+        orch.delete_image("4242").expect("delete snapshot");
+
+        let captured = server.captured();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].method, Method::Delete);
+        assert_eq!(captured[0].uri, "/images/4242");
+        assert_eq!(
+            captured[0].headers.get("authorization").map(String::as_str),
+            Some("Bearer TESTTOKEN")
+        );
+    }
+
+    #[test]
+    fn delete_image_maps_404_to_not_found() {
+        let server = MockServer::start();
+        server.route(Method::Delete, "/images/4242", |_| CannedResponse {
+            status: 404,
+            body: String::new(),
+            content_type: "application/json",
+        });
+
+        let orch = make_orch(&server.base_url);
+        let err = orch.delete_image("4242").expect_err("missing snapshot should be NotFound");
+
+        assert!(matches!(err, VmError::NotFound(image) if image == "4242"));
+        let captured = server.captured();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].method, Method::Delete);
+        assert_eq!(captured[0].uri, "/images/4242");
+        assert_eq!(
+            captured[0].headers.get("authorization").map(String::as_str),
+            Some("Bearer TESTTOKEN")
+        );
+    }
+
+    #[test]
+    fn delete_image_in_region_allows_configured_location_only() {
+        let server = MockServer::start();
+        server.route(Method::Delete, "/images/4242", |_| CannedResponse {
+            status: 204,
+            body: String::new(),
+            content_type: "application/json",
+        });
+
+        let orch = make_orch(&server.base_url);
+        orch.delete_image_in_region("4242", Some("fsn1"))
+            .expect("configured location scope should be allowed");
+        let err = orch
+            .delete_image_in_region("4242", Some("nbg1"))
+            .expect_err("unrelated location scope should fail closed");
+
+        assert!(format!("{err}").contains("requested scope 'nbg1'"));
+        assert_eq!(
+            server.captured().len(),
+            1,
+            "unrelated scope must not call DELETE"
+        );
     }
 
     /// S7-cloud synthetic-id: a create response without `server.id` must yield

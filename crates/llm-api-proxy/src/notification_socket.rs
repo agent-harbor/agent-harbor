@@ -108,6 +108,80 @@ pub enum ExpectedEventRequest {
     /// occurrence counts, direction, and a non-sensitive reason. See
     /// `specs/Public/AHR-Event-Fusion.md` → *Outbound Secret Shielding Events*.
     Shielding(ShieldingEventData),
+    /// An agent-initiated **question** the proxy extracted from a genuine
+    /// question tool call (`request_user_input`, `AskUserQuestion`, `ask_user`,
+    /// …) BEFORE the agent rendered it (the "earliest signal" of
+    /// `specs/Public/AHR-Event-Fusion.md`).
+    ///
+    /// This carries the FULL question content (prompt, kind, options,
+    /// `tool_use_id`) so the native-TUI question pipe can park with the
+    /// authoritative content from the proxy rather than screen-scraping it. The
+    /// recorder's recognizer is then only responsible for readiness (when the
+    /// question is on screen) and confirmation.
+    QuestionAsked(QuestionEventData),
+}
+
+/// Kind discriminator for [`QuestionEventData::kind`], mirroring the contract
+/// `SessionAgentQuestionKind`.
+pub mod question_kinds {
+    /// Free-form text answer.
+    pub const FREE_FORM: u8 = 0;
+    /// Single-choice selection.
+    pub const SINGLE_CHOICE: u8 = 1;
+    /// Multi-choice selection.
+    pub const MULTI_CHOICE: u8 = 2;
+    /// Yes/no confirmation.
+    pub const CONFIRMATION: u8 = 3;
+}
+
+/// The authoritative content of an agent-initiated question, extracted by the
+/// proxy from the genuine question tool call.
+///
+/// `options_json` is a JSON-encoded array of option objects
+/// (`[{ "id"?, "label", "description"? }, …]`); it is empty for free-form /
+/// confirmation questions. Keeping the options as a JSON blob avoids growing the
+/// SSZ union with a nested variable-length option list while still carrying the
+/// exact labels the pipe surfaces.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct QuestionEventData {
+    /// Session identifier (UTF-8 encoded).
+    pub session_id: Vec<u8>,
+    /// The genuine question tool's name (UTF-8, e.g. `request_user_input`).
+    pub tool_name: Vec<u8>,
+    /// Tool use / question id correlating this content with the rendered
+    /// question (UTF-8).
+    pub tool_use_id: Vec<u8>,
+    /// Question kind (see [`question_kinds`]).
+    pub kind: u8,
+    /// The exact prompt text (UTF-8).
+    pub prompt: Vec<u8>,
+    /// JSON-encoded option array (see the struct docs). Empty for free-form /
+    /// confirmation.
+    pub options_json: Vec<u8>,
+    /// Timestamp when the question was extracted (ns since Unix epoch).
+    pub received_at_ns: u64,
+}
+
+impl QuestionEventData {
+    /// Get the session ID as a string.
+    pub fn session_id_str(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.session_id)
+    }
+
+    /// Get the tool name as a string.
+    pub fn tool_name_str(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.tool_name)
+    }
+
+    /// Get the tool use id as a string.
+    pub fn tool_use_id_str(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.tool_use_id)
+    }
+
+    /// Get the prompt as a string.
+    pub fn prompt_str(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.prompt)
+    }
 }
 
 /// Kind discriminator for [`ShieldingEventData`].
@@ -780,6 +854,27 @@ pub fn send_shielding_event(
     event: ShieldingEventData,
 ) -> Result<(), ExpectedEventSendError> {
     let request = ExpectedEventRequest::Shielding(event);
+    match tx.send(request) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            if tx.receiver_count() == 0 {
+                Ok(())
+            } else {
+                Err(Box::new(e))
+            }
+        }
+    }
+}
+
+/// Send an agent-question notification through the broadcast channel.
+///
+/// No-subscriber is treated as success (the proxy may run before any recorder
+/// connects).
+pub fn send_question_event(
+    tx: &broadcast::Sender<ExpectedEventRequest>,
+    event: QuestionEventData,
+) -> Result<(), ExpectedEventSendError> {
+    let request = ExpectedEventRequest::QuestionAsked(event);
     match tx.send(request) {
         Ok(_) => Ok(()),
         Err(e) => {

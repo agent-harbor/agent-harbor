@@ -484,6 +484,20 @@ export interface TaskResponse {
   elapsed_ms?: number;
 }
 
+/**
+ * Response from GET /api/v1/tasks.
+ *
+ * Contains task rows with loop-driver metadata when available.
+ */
+export interface TaskListResponse {
+  /** List of tasks matching the query */
+  tasks: TaskResponse[];
+  /** Total number of tasks matching the filter before pagination */
+  total: number;
+  /** Link to the next page of results, if available */
+  next_page?: string;
+}
+
 // =============================================================================
 // Session Types
 // =============================================================================
@@ -505,6 +519,203 @@ export type SessionStatus =
   | 'completed'
   | 'failed'
   | 'cancelled';
+
+/**
+ * Starting-point selection mode exposed by REST sessions.
+ */
+export type StartingPointSelectionKind = 'image-backed' | 'filesystem';
+
+/**
+ * First-class starting-point selection metadata for a session.
+ *
+ * This mirrors metadata already persisted on sessions and intentionally avoids
+ * provider-native runtime launch details that are not available yet.
+ */
+export interface StartingPointSelection {
+  /** Whether the selected starting point was image-backed or filesystem-backed. */
+  kind: StartingPointSelectionKind;
+  /** Starting-point ID selected for this session. */
+  startingPointId: string;
+  /** Artifact identity selected for image-backed starts, when known. */
+  selectedArtifactIdentity?: string;
+  /** Human-readable fallback reason, when image-backed resolution fell back. */
+  fallbackReason?: string;
+}
+
+export type StartingPointArtifactKind =
+  | 'filesystem-snapshot'
+  | 'oci-image'
+  | 'local-vm-image'
+  | 'cloud-vm-image';
+
+export type StartingPointExecutionEnvironmentKind =
+  | 'local-host'
+  | 'devcontainer'
+  | 'local-vm'
+  | 'cloud-vm'
+  | 'remote-host'
+  | 'custom';
+
+export type BranchMaintenanceOutcome = 'built' | 'already-current' | 'failed' | 'backing-off';
+
+export type BranchMaintenanceRefreshTrigger = 'scheduled' | 'manual' | 'webhook' | string;
+
+export interface TrackedExecutionEnvironmentConfig {
+  kind: string;
+  name: string;
+  os: string;
+  arch: string;
+  variant?: string | null;
+  'artifact-kind': string;
+}
+
+export interface TrackedRefConfig {
+  project: string;
+  'repo-url': string;
+  ref: string;
+  'execution-environments': TrackedExecutionEnvironmentConfig[];
+  'refresh-cadence'?: string | null;
+  'stale-after'?: string | null;
+  retention?: Record<string, unknown> | null;
+}
+
+export interface StartingPointExecutionEnvironment {
+  kind: StartingPointExecutionEnvironmentKind | string;
+  name: string;
+}
+
+export interface StartingPointArchitecture {
+  os: string;
+  arch: string;
+  variant?: string | null;
+}
+
+export interface BranchMaintenanceKey {
+  project: string;
+  repo_url: string;
+  ref_name: string;
+  environment: StartingPointExecutionEnvironment;
+  architecture: StartingPointArchitecture;
+  artifact_kind: StartingPointArtifactKind | string;
+}
+
+export interface Layer4ArtifactSummary {
+  artifact_identity: string;
+  resolved_source_commit: string;
+  source_ref?: string | null;
+  created_at: string;
+}
+
+export interface BranchMaintenanceInFlight {
+  trigger: BranchMaintenanceRefreshTrigger;
+  started_at: string;
+}
+
+export interface BranchMaintenanceResult {
+  outcome: BranchMaintenanceOutcome;
+  trigger: BranchMaintenanceRefreshTrigger;
+  resolved_source_commit?: string | null;
+  artifact?: Layer4ArtifactSummary | null;
+  previous_valid_artifact?: Layer4ArtifactSummary | null;
+  message: string;
+  completed_at: string;
+}
+
+export interface BranchMaintenanceStatus {
+  key: BranchMaintenanceKey;
+  in_flight?: BranchMaintenanceInFlight | null;
+  last_result?: BranchMaintenanceResult | null;
+  previous_valid_artifact?: Layer4ArtifactSummary | null;
+  next_retry_at?: string | null;
+  consecutive_failures: number;
+}
+
+export interface BranchMaintenanceStatusResponse {
+  configuredTrackedRefs: TrackedRefConfig[];
+  statuses: BranchMaintenanceStatus[];
+  count: number;
+}
+
+export interface StartingPointImageArtifactStatus {
+  startingPointId: string;
+  repoUrl: string;
+  recordKind: string;
+  artifactKind: StartingPointArtifactKind | string;
+  artifactIdentity: string | null;
+  parentArtifactIdentity: string | null;
+  provider: string | null;
+  providerReference: string | null;
+  providerMetadata: Record<string, string>;
+  resolvedSourceCommit: string | null;
+  sourceRef: string | null;
+  recipeCacheKey: string | null;
+  retentionClass: string | null;
+  sizeBytes: number | null;
+  actualSizeBytes: number | null;
+  logicalSizeBytes: number | null;
+  cloudStorageCostMicros: number | null;
+  artifactCreatedAt: string | null;
+  artifactLastUsedAt: string | null;
+  artifactUseCount: number | null;
+}
+
+export interface StartingPointImageArtifactGroup {
+  artifactKind: StartingPointArtifactKind | string;
+  provider: string | null;
+  count: number;
+  providerNativeReferenceCount: number;
+  missingProviderNativeReferenceCount: number;
+  totalSizeBytes: number;
+  totalActualSizeBytes: number;
+  totalLogicalSizeBytes: number;
+  totalCloudStorageCostMicros: number;
+  artifacts: StartingPointImageArtifactStatus[];
+}
+
+export interface StartingPointGcAvailability {
+  status: 'succeeded' | 'failed' | 'unavailable' | 'not-run' | string;
+  message: string;
+  runId?: string;
+  source?: string;
+  startedAt?: string;
+  finishedAt?: string;
+  dryRun?: boolean;
+  adoptedInFlightBuilds?: number;
+  deletedOrphanedCloudImages?: number;
+  staleLocksRemoved?: number;
+  partialFinalizationsRemoved?: number;
+  staleCreateIntentsRemoved?: number;
+  reclaimedCloudStorageCostMicros?: number;
+  errorMessage?: string;
+}
+
+export interface StartingPointImageIntentStatusCount {
+  status: string;
+  count: number;
+}
+
+export interface StartingPointImageIntentProviderStatus {
+  provider: string;
+  count: number;
+  statuses: StartingPointImageIntentStatusCount[];
+}
+
+export interface StartingPointImageIntentTrackingStatus {
+  status: 'available' | 'partial' | 'unavailable' | string;
+  unfinishedCount: number;
+  malformedCount: number;
+  unfinishedByProvider: StartingPointImageIntentProviderStatus[];
+  message: string | null;
+}
+
+export interface StartingPointImageGcStatusResponse {
+  activeImageArtifactCount: number;
+  activeProviderNativeReferenceCount: number;
+  missingProviderNativeReferenceCount: number;
+  groups: StartingPointImageArtifactGroup[];
+  intentTracking: StartingPointImageIntentTrackingStatus;
+  lastReconciliation: StartingPointGcAvailability;
+}
 
 /**
  * Version control system configuration for a session.
@@ -577,8 +788,12 @@ export interface Session {
   agentfsBranchId?: string;
   /** Snapshot used as this session branch's base filesystem state. */
   baseSnapshot?: SnapshotReference;
+  /** First-class starting-point selection metadata, when this session used one. */
+  startingPointSelection?: StartingPointSelection;
   /** Current head snapshot for the backing AgentFS branch when known. */
   headSnapshot?: SnapshotReference;
+  /** Reason the starting-point launch fell back from the selected artifact, when applicable. */
+  startingPointFallbackReason?: string;
   /** HATEOAS links for related resources */
   links: {
     /** Link to this session */
@@ -631,8 +846,12 @@ export interface TaskSessionInfo {
   agentfsBranchId?: string;
   /** Snapshot used as this session branch's base filesystem state. */
   baseSnapshot?: SnapshotReference;
+  /** First-class starting-point selection metadata, when this session used one. */
+  startingPointSelection?: StartingPointSelection;
   /** Current head snapshot for the backing AgentFS branch when known. */
   headSnapshot?: SnapshotReference;
+  /** Reason the starting-point launch fell back from the selected artifact, when applicable. */
+  startingPointFallbackReason?: string;
 }
 
 /**
@@ -861,6 +1080,12 @@ export interface OrchestrationEvent {
   type: 'orchestration';
   kind:
     | 'session_metadata'
+    | 'session_log_info'
+    | 'session_log_warn'
+    | 'session_log_error'
+    | 'session_log_debug'
+    | 'tool_started'
+    | 'tool_finished'
     | 'task_created'
     | 'session_created'
     | 'prompt_sent'

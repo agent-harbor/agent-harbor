@@ -8,6 +8,7 @@ use ah_config_types::repositories::RepositoriesConfig;
 use ah_core::WorkingCopyMode;
 use ah_core::editor::edit_content_interactive_with_hint;
 use ah_core::repository::{RepositoryRegistry, RepositoryRegistryConfig};
+use ah_core::starting_point_selector::encode_starting_point_mode_selector;
 use ah_core::task_manager::StartingPoint;
 use ah_core::{
     AgentTasks, DatabaseManager, EditorError, PushHandler, PushOptions, TaskLaunchParams,
@@ -22,6 +23,11 @@ use ah_domain_types::{
 use ah_fs_snapshots::PreparedWorkspace;
 use ah_local_db::{SessionRecord, TaskLaunchParamsRecord, connection::Database};
 use ah_repo::VcsRepo;
+use ah_rest_api_contract::{
+    CreateTaskRequest, CreateTaskResponse, OutputConfig as RestOutputConfig, OutputFlavorConfig,
+    OutputFormatConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType, TaskExecutorRequest,
+};
+use ah_rest_client::{AuthConfig, RestClient};
 use ah_rest_mock_client::MockRestClient;
 use ah_tui_multiplexer::{
     MultiplexerChoice, SessionLauncher, build_multiplexer, create_task_manager_no_recording,
@@ -47,6 +53,15 @@ static VOICE_TRANSCRIPTION_PROVIDER_OVERRIDE: std::sync::Mutex<
 > = std::sync::Mutex::new(None);
 
 const VOICE_TASK_CONFIG_ENV: &str = "AH_VOICE_TASK_CONFIG";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+#[value(rename_all = "kebab-case")]
+pub enum TaskWorkingCopyMode {
+    /// Let Agent Harbor choose the default isolated workspace behavior.
+    Auto,
+    /// Run the task directly in the current working copy.
+    InPlace,
+}
 
 /// Idle timeout (seconds) handed to the remote-session daemon for a
 /// `ah task --remote` run. After the locally-launched agent (which runs detached
@@ -452,6 +467,14 @@ pub struct TaskCreateArgs {
     #[arg(long = "sandbox", value_name = "TYPE", default_value = "none")]
     pub sandbox: String,
 
+    /// Working-copy mode for the launched task.
+    ///
+    /// `auto` preserves the normal isolated task workspace behavior. `in-place`
+    /// runs the agent directly in the current working copy, which is useful for
+    /// local dogfooding campaigns that intentionally operate on dirty state.
+    #[arg(long = "working-copy", value_enum, default_value = "auto")]
+    pub working_copy: TaskWorkingCopyMode,
+
     /// Allow internet access in sandbox
     #[arg(long = "allow-network", value_name = "BOOL", default_value = "no")]
     pub allow_network: String,
@@ -688,6 +711,7 @@ impl Default for TaskCreateArgs {
             agent_ui_style: AgentUiStyle::Native,
             auto_answer: None,
             sandbox: "none".to_string(),
+            working_copy: TaskWorkingCopyMode::Auto,
             allow_network: "no".to_string(),
             allow_containers: "no".to_string(),
             allow_kvm: "no".to_string(),
@@ -760,7 +784,8 @@ struct AgentSelection {
 /// The resolution priority is:
 /// 1. `--from-snapshot <id>` maps to [`StartingPoint::FilesystemSnapshot`].
 /// 2. `--starting-point <mode|id>` maps according to the [`StartingPointMode`] value:
-///    - `Auto` falls through to the default `RepositoryBranch` path.
+///    - `Auto` maps to the well-known `auto:<repo>` selector so downstream
+///      launch code can consider warmed image-backed artifacts.
 ///    - `Clean` / `Dirty` encode the mode as a `FilesystemSnapshot` with a
 ///      well-known prefix (`clean:` / `dirty:`) so that the downstream
 ///      provisioning layer can recognise it.
@@ -769,7 +794,7 @@ struct AgentSelection {
 ///    [`StartingPoint::RepositoryBranch`].
 ///
 /// The `repository` and `branch` parameters are used only for the default
-/// `RepositoryBranch` fallback and for the `clean:` / `dirty:` prefix.
+/// `RepositoryBranch` fallback and for repository-qualified mode selectors.
 pub(crate) fn resolve_starting_point_from_args(
     from_snapshot: &Option<String>,
     starting_point_mode: &Option<StartingPointMode>,
@@ -785,26 +810,9 @@ pub(crate) fn resolve_starting_point_from_args(
 
     // --starting-point <mode|id>
     if let Some(mode) = starting_point_mode {
-        match mode {
-            StartingPointMode::Auto => {
-                // Auto falls through to the default RepositoryBranch path.
-            }
-            StartingPointMode::Clean => {
-                return StartingPoint::FilesystemSnapshot {
-                    snapshot_id: format!("clean:{repository}"),
-                };
-            }
-            StartingPointMode::Dirty => {
-                return StartingPoint::FilesystemSnapshot {
-                    snapshot_id: format!("dirty:{repository}"),
-                };
-            }
-            StartingPointMode::Specific(id) => {
-                return StartingPoint::FilesystemSnapshot {
-                    snapshot_id: id.as_str().to_owned(),
-                };
-            }
-        }
+        return StartingPoint::FilesystemSnapshot {
+            snapshot_id: encode_starting_point_mode_selector(mode, repository),
+        };
     }
 
     // Default: start from the repository branch.
@@ -826,7 +834,7 @@ impl TaskCommands {
     ) -> Result<()> {
         match self {
             TaskCommands::Create(args) => {
-                (*args).run(global_config, repo_override, fs_snapshots).await
+                (*args).run(global_config, repo_override, fs_snapshots, json).await
             }
             TaskCommands::Get(args) => args.run(global_config, config, json).await,
             TaskCommands::Sessions(args) => args.run_sessions(config, json).await,
@@ -858,12 +866,192 @@ impl TaskCreateArgs {
         crate::auto_answer::resolve_auto_answer(self.auto_answer.clone(), self.effective_engine())
     }
 
+    fn task_tracking_database_url() -> Result<String> {
+        let db_path = ah_daemon::recorder::default_daemon_db_path();
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "Failed to create task tracking database directory {}",
+                    parent.display()
+                )
+            })?;
+        }
+        Ok(format!("sqlite:{}", db_path.display()))
+    }
+
+    async fn open_task_tracking_db_manager() -> Result<DatabaseManager> {
+        let db_url = Self::task_tracking_database_url()?;
+        DatabaseManager::with_path(&db_url)
+            .await
+            .with_context(|| format!("Failed to open task tracking database at {db_url}"))
+    }
+
+    fn prompt_suggests_loop_driver(prompt: &str) -> bool {
+        let prompt = prompt.to_lowercase();
+        let has_green_test_goal =
+            prompt.contains("green") && (prompt.contains("test") || prompt.contains("baseline"));
+        (prompt.contains("issue-fixing") && prompt.contains("campaign"))
+            || prompt.contains("dogfooding campaign")
+            || prompt.contains("repeated focused passes")
+            || prompt.contains("fix all failing tests")
+            || prompt.contains("fix all test failures")
+            || prompt.contains("fix all failures")
+            || (prompt.contains("until") && has_green_test_goal)
+            || (prompt.contains("drive") && has_green_test_goal)
+    }
+
+    fn rest_output_config(&self) -> RestOutputConfig {
+        RestOutputConfig {
+            format: match self.output_format {
+                OutputFormat::Text => OutputFormatConfig::Text,
+                OutputFormat::BasicText => OutputFormatConfig::BasicText,
+                OutputFormat::Json => OutputFormatConfig::Json,
+                OutputFormat::StreamJson => OutputFormatConfig::StreamJson,
+            },
+            flavor: match self.agent_ui_style {
+                AgentUiStyle::Native => OutputFlavorConfig::Native,
+                AgentUiStyle::Ah => OutputFlavorConfig::Ah,
+            },
+            non_interactive: self.non_interactive,
+        }
+    }
+
+    fn rest_working_copy_mode(mode: ah_fs_snapshots::WorkingCopyMode) -> &'static str {
+        match mode {
+            ah_fs_snapshots::WorkingCopyMode::InPlace => "in_place",
+            ah_fs_snapshots::WorkingCopyMode::Worktree => "git_worktree",
+            ah_fs_snapshots::WorkingCopyMode::CowOverlay => "overlay",
+            ah_fs_snapshots::WorkingCopyMode::Isolated => "snapshot",
+        }
+    }
+
+    fn build_loop_driver_task_request(
+        &self,
+        prompt: &str,
+        prepared_workspace: &PreparedWorkspace,
+        agent_choices: &[AgentChoice],
+        labels: &[(String, String)],
+    ) -> CreateTaskRequest {
+        CreateTaskRequest {
+            tenant_id: None,
+            project_id: None,
+            prompt: prompt.to_string(),
+            repo: RepoConfig {
+                mode: RepoMode::None,
+                url: None,
+                branch: None,
+                commit: None,
+            },
+            runtime: RuntimeConfig {
+                runtime_type: RuntimeType::Local,
+                devcontainer_path: None,
+                resources: None,
+            },
+            workspace: None,
+            workspace_path: Some(prepared_workspace.exec_path.to_string_lossy().to_string()),
+            working_copy_mode: Some(
+                Self::rest_working_copy_mode(prepared_workspace.working_copy).to_string(),
+            ),
+            sandbox: None,
+            secret_shielding: None,
+            sudo: None,
+            agents: agent_choices.to_vec(),
+            llm_provider: None,
+            statistics: None,
+            delivery: None,
+            output: self.rest_output_config(),
+            task_executor: Some(TaskExecutorRequest::agent_harbor()),
+            manager: None,
+            labels: labels.iter().cloned().collect(),
+            webhooks: vec![],
+            fleet: None,
+            from_snapshot: None,
+            context_files: None,
+            task_context_files: None,
+            with_desktop: None,
+            allow_desktop_sharing: false,
+            parent_session_id: None,
+        }
+    }
+
+    async fn launch_loop_driver_task_via_rest(
+        &self,
+        request: &CreateTaskRequest,
+    ) -> Result<CreateTaskResponse> {
+        let base_url = Self::loop_driver_rest_base_url().await?;
+        let client = RestClient::from_url(&base_url, AuthConfig::default())
+            .with_context(|| format!("Failed to create REST client for {base_url}"))?;
+        client
+            .create_task(request)
+            .await
+            .with_context(|| format!("Failed to create loop-driver task via {base_url}"))
+    }
+
+    fn loop_driver_rest_base_url_from_env() -> Option<String> {
+        ["AH_REMOTE_SERVER", "AH_REST_BASE_URL"]
+            .into_iter()
+            .filter_map(|key| std::env::var(key).ok())
+            .map(|value| value.trim().to_string())
+            .find(|value| !value.is_empty())
+    }
+
+    async fn loop_driver_rest_base_url() -> Result<String> {
+        if let Some(base_url) = Self::loop_driver_rest_base_url_from_env() {
+            return Ok(base_url);
+        }
+
+        let server_port = ah_core::server_lifecycle::ensure_server_running(None)
+            .await
+            .context("Failed to start local REST server for loop-driver task")?;
+        Ok(format!("http://127.0.0.1:{server_port}"))
+    }
+
+    fn format_loop_driver_create_output(
+        response: &CreateTaskResponse,
+        follow: bool,
+        json: bool,
+    ) -> Result<Option<String>> {
+        if json {
+            return Ok(Some(serde_json::to_string_pretty(response)?));
+        }
+
+        if follow {
+            return Ok(Some(
+                if let Some(session_id) = response.session_ids.first() {
+                    format!(
+                        "Task {} started via loop driver. Follow startup session: ah session show {}",
+                        response.task_id, session_id
+                    )
+                } else {
+                    format!(
+                        "Task {} started via loop driver. Follow it with: ah task get {}",
+                        response.task_id, response.task_id
+                    )
+                },
+            ));
+        }
+
+        Ok(None)
+    }
+
+    fn write_loop_driver_create_output(
+        response: &CreateTaskResponse,
+        follow: bool,
+        json: bool,
+    ) -> Result<()> {
+        if let Some(output) = Self::format_loop_driver_create_output(response, follow, json)? {
+            write_stdout_line(output)?;
+        }
+        Ok(())
+    }
+
     /// Execute the task creation
     pub async fn run(
         self,
         global_config: Option<&str>,
         repo_override: Option<String>,
         fs_snapshots: crate::tui::FsSnapshotsType,
+        json: bool,
     ) -> Result<()> {
         // Validate mutually exclusive options
         let prompt_sources = [
@@ -924,6 +1112,13 @@ impl TaskCreateArgs {
         let resolved_config = self
             .load_config(global_config, repo.root())
             .context("Failed to load configuration layers")?;
+
+        // Validate remote starting-point selector boundaries before branch or
+        // workspace side effects. `ah ssh`, `ah winrm`, and `ah task --remote`
+        // all arrive here through TaskCreateArgs, and the helper below delegates
+        // to the shared remote resolver/validator.
+        let _remote_starting_point_metadata =
+            self.validate_remote_starting_point_boundary(&resolved_config.json)?;
 
         // Parse agent flags into structured selections (applies defaults + config)
         let agent_selections = self.resolve_agents(&resolved_config.json)?;
@@ -989,7 +1184,7 @@ impl TaskCreateArgs {
         let cleanup_branch_on_error = start_new_branch;
 
         let task_result: Result<()> = async {
-            if create_task_files || create_metadata_commits {
+            if self.should_require_clean_working_tree(create_task_files, create_metadata_commits) {
                 self.ensure_clean_working_tree(&repo)?;
             }
 
@@ -1040,8 +1235,11 @@ impl TaskCreateArgs {
                 .await?;
             let working_copy_mode = Self::map_working_copy_mode(prepared_workspace.working_copy);
 
-            // Initialize database manager
-            let db_manager = DatabaseManager::new().await.context("Failed to initialize database")?;
+            // Initialize the daemon-backed tracking database so task launches are
+            // immediately visible through `ah session`, REST, and the WebUI.
+            let db_manager = Self::open_task_tracking_db_manager()
+                .await
+                .context("Failed to initialize task tracking database")?;
 
             // Get or create repository record
             let repo_id = db_manager
@@ -1208,26 +1406,54 @@ impl TaskCreateArgs {
                 .build()
                 .map_err(|e| anyhow::anyhow!("Invalid launch parameters: {}", e))?;
 
-            // Launch task via task manager (local with mock fallback)
+            // Launch task via the local task manager unless tests explicitly
+            // request the mock manager. A real local launch failure must stay
+            // visible; otherwise callers such as `ah repo init` can report
+            // success without actually opening an agent pane.
             let force_mock = std::env::var("AH_TASK_FORCE_MOCK_MANAGER")
                 .map(|v| v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("yes"))
                 .unwrap_or(false);
-            let mut manager: Arc<dyn CoreTaskManager> = if force_mock {
+            if Self::prompt_suggests_loop_driver(&processed_prompt) && !force_mock {
+                let request = self.build_loop_driver_task_request(
+                    &processed_prompt,
+                    &prepared_workspace,
+                    &agent_choices,
+                    &label_vec,
+                );
+                let response = self.launch_loop_driver_task_via_rest(&request).await?;
+
+                tracing::info!(
+                    task_id = %response.task_id,
+                    session_ids = ?response.session_ids,
+                    "Created loop-driver task through REST"
+                );
+
+                self.handle_push_with_delivery(
+                    &repo,
+                    &actual_branch_name,
+                    push_preference,
+                    delivery.as_str(),
+                    self.target_branch.as_deref(),
+                )
+                .await?;
+
+                Self::write_loop_driver_create_output(&response, self.follow, json)?;
+
+                return Ok(());
+            }
+
+            let manager: Arc<dyn CoreTaskManager> = if force_mock {
                 Arc::new(MockRestClient::new())
             } else {
                 create_task_manager_no_recording()
                     .await
-                    .map_err(|e| anyhow::anyhow!(e))
-                    .unwrap_or_else(|err| {
-                        tracing::warn!(error = %err, "Falling back to mock task manager");
-                        Arc::new(MockRestClient::new()) as Arc<dyn CoreTaskManager>
-                    })
+                    .map_err(|err| anyhow::anyhow!("Failed to create local task manager: {err}"))?
             };
 
             // M13c Pass D: the headless task manager no longer drives the
             // multiplexer; build a `SessionLauncher` here using the same
             // auto-detection flow that `tui.rs` uses, and route the launch
-            // through it. The mock-task-manager fallback path keeps using
+            // through it. The explicit mock-task-manager path keeps using
             // `launch_task` directly (mocks never need a real multiplexer).
             let session_launcher: Option<
                 SessionLauncher<Box<dyn ah_mux_core::Multiplexer + Send + Sync>>,
@@ -1242,27 +1468,37 @@ impl TaskCreateArgs {
                         ah_domain_types::MultiplexerType::Tmux
                     }
                 };
-                match build_multiplexer(mux_pref) {
-                    Ok(mux) => Some(SessionLauncher::new(mux, None)),
-                    Err(err) => {
-                        tracing::warn!(error = %err, "Failed to build multiplexer; falling back to direct launch_task");
-                        None
+                let mux = match build_multiplexer(mux_pref.clone()) {
+                    Ok(mux) => mux,
+                    Err(err) if mux_pref != ah_domain_types::MultiplexerType::Tmux => {
+                        tracing::warn!(
+                            multiplexer_type = ?mux_pref,
+                            error = %err,
+                            "Failed to build auto-detected task multiplexer; falling back to tmux"
+                        );
+                        build_multiplexer(ah_domain_types::MultiplexerType::Tmux).map_err(
+                            |tmux_err| {
+                                anyhow::anyhow!(
+                                    "Failed to build task multiplexer {mux_pref:?}: {err}; \
+                                     tmux fallback also failed: {tmux_err}"
+                                )
+                            },
+                        )?
                     }
-                }
+                    Err(err) => {
+                        return Err(anyhow::anyhow!("Failed to build task multiplexer: {err}"));
+                    }
+                };
+                Some(SessionLauncher::new(mux, None))
             };
 
-            let mut launch_result = if let Some(launcher) = session_launcher.as_ref() {
+            let launch_result = if let Some(launcher) = session_launcher.as_ref() {
                 launcher
                     .launch_via_task_manager(&*manager, launch_params.clone())
                     .await
             } else {
                 manager.launch_task(launch_params.clone()).await
             };
-            if matches!(launch_result, TaskLaunchResult::Failure { .. }) && !force_mock {
-                let fallback = Arc::new(MockRestClient::new()) as Arc<dyn CoreTaskManager>;
-                launch_result = fallback.launch_task(launch_params.clone()).await;
-                manager = fallback;
-            }
 
             let session_ids = match launch_result {
                 TaskLaunchResult::Success { ref session_ids, .. } if !session_ids.is_empty() => {
@@ -1291,7 +1527,14 @@ impl TaskCreateArgs {
 
             let session_record = SessionRecord {
                 id: effective_session_id.clone(),
-                task_id: None, // Legacy: task_launch_params are session-centric
+                task_id: Some(session_id.clone()),
+                role: labels
+                    .get("sdk.role")
+                    .or_else(|| labels.get("role"))
+                    .map(|role| role.trim())
+                    .filter(|role| !role.is_empty())
+                    .map(ToOwned::to_owned),
+                project_id: None,
                 repo_id: Some(repo_id),
                 workspace_id: None, // No remote workspaces yet
                 agent_id: Some(agent_id),
@@ -1302,7 +1545,7 @@ impl TaskCreateArgs {
                 pane_left: None,
                 pane_right: None,
                 pid_agent: None,
-                status: "created".to_string(),
+                status: "running".to_string(),
                 log_path: None,
                 workspace_path: Some(prepared_workspace.exec_path.to_string_lossy().to_string()),
                 started_at: chrono::Utc::now().to_rfc3339(),
@@ -1317,7 +1560,33 @@ impl TaskCreateArgs {
                 agentfs_branch_id: None,
                 base_snapshot_id: None,
                 head_snapshot_id: None,
+                starting_point_selection_kind: None,
+                starting_point_artifact_identity: None,
+                starting_point_fallback_reason: None,
             };
+
+            let tenant_ctx = ah_local_db::TenantContext::default();
+            let task_id = ah_local_db::TaskId::from_string(session_id.clone());
+            let task_store = ah_local_db::TaskStore::new(db_manager.database().pool(), &tenant_ctx);
+            task_store
+                .create(&ah_local_db::CreateTaskParams {
+                    id: Some(task_id.clone()),
+                    prompt: processed_prompt.clone(),
+                    workspace_path: Some(prepared_workspace.exec_path.to_string_lossy().to_string()),
+                    created_by_user_id: None,
+                })
+                .await
+                .context("Failed to create task record")?;
+            task_store
+                .update(
+                    &task_id,
+                    &ah_local_db::UpdateTaskParams {
+                        status: Some("running".to_string()),
+                        workspace_path: None,
+                    },
+                )
+                .await
+                .context("Failed to mark task record running")?;
 
             db_manager
                 .create_session(&session_record)
@@ -1376,7 +1645,7 @@ impl TaskCreateArgs {
 
         if let Err(err) = task_result {
             if cleanup_branch_on_error {
-                self.cleanup_branch(&repo, &actual_branch_name);
+                self.cleanup_branch(&repo, &actual_branch_name, &orig_branch);
             }
             return Err(err);
         }
@@ -1599,6 +1868,29 @@ impl TaskCreateArgs {
     }
 
     /// Ensure working tree is clean before creating commits or task files.
+    fn should_require_clean_working_tree(
+        &self,
+        create_task_files: bool,
+        create_metadata_commits: bool,
+    ) -> bool {
+        if !(create_task_files || create_metadata_commits) {
+            return false;
+        }
+
+        // Explicit dirty starting points are for "continue from this exact
+        // working copy" workflows. Task-file commits are path-limited by
+        // `AgentTasks::record_initial_task` / `append_task`, so existing user
+        // changes remain staged/unstaged instead of being swept into the task
+        // metadata commit. Metadata-only commits are not path-limited and must
+        // keep the clean-tree guard.
+        if matches!(self.starting_point, Some(StartingPointMode::Dirty)) && create_task_files {
+            return false;
+        }
+
+        true
+    }
+
+    /// Ensure working tree is clean before creating commits or task files.
     fn ensure_clean_working_tree(&self, repo: &VcsRepo) -> Result<()> {
         let status = repo.working_copy_status().context("Failed to read repository status")?;
         if !status.trim().is_empty() {
@@ -1632,6 +1924,37 @@ impl TaskCreateArgs {
             );
         }
         Ok(())
+    }
+
+    /// Resolve the remote session, if any, and apply the shared remote
+    /// starting-point boundary. This runs early to reject unsupported selectors
+    /// before local branch/workspace side effects.
+    fn validate_remote_starting_point_boundary(
+        &self,
+        config_json: &serde_json::Value,
+    ) -> Result<Option<crate::remote::RemoteStartingPointMetadata>> {
+        use crate::remote;
+
+        let defaults = remote::RemoteConfigDefaults::from_config_json(config_json);
+        let password_from_env = std::env::var("AH_REMOTE_PASSWORD").ok();
+        let resolved = remote::resolve_remote_session(
+            self.remote.transport,
+            &self.remote,
+            &self.remote.mode,
+            &defaults,
+            password_from_env,
+        )?;
+        let Some(resolved) = resolved else {
+            return Ok(None);
+        };
+
+        remote::validate_remote_starting_point_behavior(
+            &resolved,
+            &self.from_snapshot,
+            &self.starting_point,
+        )
+        .map(Some)
+        .map_err(Into::into)
     }
 
     /// SSH Remote Sessions (M4): resolve `--remote*` flags (layered over config
@@ -1669,6 +1992,13 @@ impl TaskCreateArgs {
             Some(r) => r,
             None => return Ok(None),
         };
+
+        let remote_starting_point_metadata = remote::validate_remote_starting_point_behavior(
+            &resolved,
+            &self.from_snapshot,
+            &self.starting_point,
+        )?;
+
         let remote::ResolvedRemoteSession {
             transport,
             target,
@@ -1803,6 +2133,11 @@ impl TaskCreateArgs {
             &command_redirect,
             Some(shim_path.as_path()),
         );
+        let mut env_vars = env_vars;
+        env_vars.push((
+            remote::AH_RECORD_REMOTE_STARTING_POINT_ENV.to_string(),
+            remote_starting_point_metadata.to_record_env_value()?,
+        ));
 
         Ok(Some((env_vars, DetachedRemoteSession::new(session))))
     }
@@ -1813,6 +2148,23 @@ impl TaskCreateArgs {
         repo_root: &Path,
         fs_snapshots: crate::tui::FsSnapshotsType,
     ) -> Result<PreparedWorkspace> {
+        if self.working_copy == TaskWorkingCopyMode::InPlace {
+            let prepared_workspace = PreparedWorkspace {
+                exec_path: repo_root.to_path_buf(),
+                working_copy: ah_fs_snapshots::WorkingCopyMode::InPlace,
+                provider: ah_fs_snapshots::SnapshotProviderKind::Disable,
+                cleanup_token: ah_fs_snapshots::generate_unique_id(),
+            };
+            tracing::info!(
+                provider = ?prepared_workspace.provider,
+                working_copy = ?prepared_workspace.working_copy,
+                exec_path = %prepared_workspace.exec_path.display(),
+                "Prepared in-place task workspace"
+            );
+
+            return Ok(prepared_workspace);
+        }
+
         let prepared_workspace =
             prepare_workspace_with_fallback(repo_root, fs_snapshots, None, None)
                 .await
@@ -2373,9 +2725,9 @@ impl TaskCreateArgs {
     }
 
     /// Cleanup a branch that was created but task recording failed
-    fn cleanup_branch(&self, repo: &VcsRepo, branch_name: &str) {
+    fn cleanup_branch(&self, repo: &VcsRepo, branch_name: &str, restore_branch: &str) {
         // Try to switch back to original branch first
-        let _ = repo.checkout_branch(repo.default_branch());
+        let _ = repo.checkout_branch(restore_branch);
 
         // Try to delete the branch (ignore errors)
         let _ = std::process::Command::new("git")
@@ -2821,6 +3173,7 @@ impl TaskResumeArgs {
 #[allow(clippy::disallowed_methods, clippy::items_after_test_module)]
 mod tests {
     use super::*;
+    use ah_fs_snapshots::FsSnapshotProvider;
     use clap::Parser;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -2869,6 +3222,216 @@ mod tests {
         }
     }
 
+    async fn open_task_tracking_database_for_test() -> Database {
+        let db_url =
+            TaskCreateArgs::task_tracking_database_url().expect("resolve task tracking DB URL");
+        Database::open(&db_url, &Default::default())
+            .await
+            .expect("open isolated task tracking database")
+    }
+
+    struct TestFsSnapshotsDaemon {
+        socket_path: PathBuf,
+        child: Option<std::process::Child>,
+        log_path: PathBuf,
+    }
+
+    impl TestFsSnapshotsDaemon {
+        fn existing(socket_path: PathBuf) -> Self {
+            let log_path = socket_path
+                .parent()
+                .unwrap_or_else(|| Path::new(""))
+                .join("logs")
+                .join("ah-fs-snapshots-daemon.log");
+            Self {
+                socket_path,
+                child: None,
+                log_path,
+            }
+        }
+
+        fn start(socket_path: PathBuf, log_dir: &Path, allowed_zfs_dataset: &str) -> Result<Self> {
+            let daemon_bin = sibling_target_binary("ah-fs-snapshots-daemon");
+            assert!(
+                daemon_bin.exists(),
+                "ah-fs-snapshots-daemon binary not found at {}",
+                daemon_bin.display()
+            );
+
+            if let Some(parent) = socket_path.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("create daemon socket dir {}", parent.display()))?;
+            }
+            if socket_path.exists() {
+                fs::remove_file(&socket_path).with_context(|| {
+                    format!("remove stale daemon socket {}", socket_path.display())
+                })?;
+            }
+            for sidecar in [
+                socket_path.with_extension("pid"),
+                socket_path.with_extension("unit"),
+            ] {
+                if sidecar.exists() {
+                    fs::remove_file(&sidecar).with_context(|| {
+                        format!("remove stale daemon sidecar {}", sidecar.display())
+                    })?;
+                }
+            }
+
+            fs::create_dir_all(log_dir)
+                .with_context(|| format!("create daemon log dir {}", log_dir.display()))?;
+            let log_path = log_dir.join("ah-fs-snapshots-daemon.log");
+            let stdout = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .with_context(|| format!("open daemon log {}", log_path.display()))?;
+            let stderr = stdout
+                .try_clone()
+                .with_context(|| format!("clone daemon log {}", log_path.display()))?;
+
+            let mut child = Command::new(&daemon_bin)
+                .arg("--socket-path")
+                .arg(&socket_path)
+                .arg("--log-dir")
+                .arg(log_dir)
+                .arg("--log-level")
+                .arg("debug")
+                .arg("--allowed-zfs-dataset")
+                .arg(allowed_zfs_dataset)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::from(stdout))
+                .stderr(std::process::Stdio::from(stderr))
+                .spawn()
+                .with_context(|| {
+                    format!("spawn ah-fs-snapshots-daemon {}", daemon_bin.display())
+                })?;
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                if daemon_socket_responds(&socket_path) {
+                    return Ok(Self {
+                        socket_path,
+                        child: Some(child),
+                        log_path,
+                    });
+                }
+                if let Some(status) = child.try_wait().context("poll daemon child")? {
+                    anyhow::bail!(
+                        "ah-fs-snapshots-daemon exited before accepting connections ({status}); log={}",
+                        log_path.display()
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!(
+                "ah-fs-snapshots-daemon did not accept connections at {} within 10s; log={}",
+                socket_path.display(),
+                log_path.display()
+            )
+        }
+
+        fn socket_path(&self) -> &Path {
+            &self.socket_path
+        }
+
+        fn log_path(&self) -> &Path {
+            &self.log_path
+        }
+    }
+
+    impl Drop for TestFsSnapshotsDaemon {
+        fn drop(&mut self) {
+            if let Some(child) = &mut self.child {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_file(&self.socket_path);
+                let _ = fs::remove_file(self.socket_path.with_extension("pid"));
+                let _ = fs::remove_file(self.socket_path.with_extension("unit"));
+            }
+        }
+    }
+
+    struct ZfsSnapshotCleanup {
+        snapshot_ids: Vec<String>,
+    }
+
+    impl ZfsSnapshotCleanup {
+        fn new(snapshot_ids: Vec<String>) -> Self {
+            Self { snapshot_ids }
+        }
+    }
+
+    impl Drop for ZfsSnapshotCleanup {
+        fn drop(&mut self) {
+            let provider = ah_fs_snapshots::ZfsProvider::new();
+            for snapshot_id in &self.snapshot_ids {
+                let _ = provider.cleanup(snapshot_id);
+            }
+        }
+    }
+
+    fn sibling_target_binary(name: &str) -> PathBuf {
+        get_ah_binary_path()
+            .parent()
+            .expect("ah binary should have a target dir")
+            .join(name)
+    }
+
+    fn daemon_socket_responds(socket_path: &Path) -> bool {
+        Command::new(sibling_target_binary("ah-fs-snapshots-daemonctl"))
+            .arg("--socket-path")
+            .arg(socket_path)
+            .arg("ping")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    fn ensure_zfs_snapshot_daemon(
+        log_dir: &Path,
+        allowed_zfs_dataset: &str,
+    ) -> Result<TestFsSnapshotsDaemon> {
+        let socket_path = std::env::var_os("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(ah_domain_types::get_default_socket_path);
+
+        if daemon_socket_responds(&socket_path) {
+            return Ok(TestFsSnapshotsDaemon::existing(socket_path));
+        }
+
+        TestFsSnapshotsDaemon::start(socket_path, log_dir, allowed_zfs_dataset)
+    }
+
+    fn unique_task_test_log_dir(test_name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time before epoch")
+            .as_nanos();
+        let dir = PathBuf::from("target/test-logs/ah-cli-task").join(format!(
+            "{}-{}-{}",
+            test_name,
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).expect("create task test log dir");
+        dir
+    }
+
+    fn zfs_snapshot_ids_for(path: &Path) -> Result<HashSet<String>> {
+        let provider = ah_fs_snapshots::ZfsProvider::new();
+        provider
+            .list_snapshots(path)
+            .map(|snapshots| snapshots.into_iter().map(|snapshot| snapshot.snapshot.id).collect())
+            .map_err(|error| anyhow::anyhow!(error))
+    }
+
     fn base_task_args() -> TaskCreateArgs {
         TaskCreateArgs {
             branch: None,
@@ -2884,6 +3447,7 @@ mod tests {
             agent_ui_style: AgentUiStyle::Native,
             auto_answer: None,
             sandbox: "none".to_string(),
+            working_copy: TaskWorkingCopyMode::Auto,
             allow_network: "no".to_string(),
             allow_containers: "no".to_string(),
             allow_kvm: "no".to_string(),
@@ -2990,8 +3554,8 @@ mod tests {
     }
 
     // Use `serial(env)` (not the default `serial` key) because this test
-    // mutates `AH_HOME` via `reset_ah_home()` and the eventual
-    // `Database::open_default()` re-reads `AH_HOME` at call time. Tests in
+    // mutates `AH_HOME`/`AH_DAEMON_DB_PATH` via `reset_ah_home()` and the
+    // task tracking DB helper re-reads those env vars at call time. Tests in
     // `agent_launchers.rs` use `#[serial_test::serial(env)]` for the same
     // reason, and unifying the key serialises this test against every
     // env-mutating sibling in the crate. The default `serial` key shared
@@ -3042,6 +3606,7 @@ mod tests {
             None,
             Some(repo_dir.path().to_string_lossy().to_string()),
             crate::tui::FsSnapshotsType::Disable,
+            false,
         )
         .await
         .unwrap_or_else(|err| {
@@ -3051,7 +3616,7 @@ mod tests {
             )
         });
 
-        let db = Database::open_default().await.expect("open isolated AH database");
+        let db = open_task_tracking_database_for_test().await;
         let tenant = ah_local_db::TenantContext::default();
         let sessions = ah_local_db::SessionStore::new(db.pool(), &tenant)
             .list()
@@ -3073,7 +3638,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
+    #[serial_test::serial(env)]
     async fn voice_prompt_file_transcription_failure_does_not_route_to_manager() {
         let ah_home_dir = reset_ah_home().expect("reset AH_HOME for voice failure test");
         let (_temp_home, repo_dir, _remote_dir) =
@@ -3114,6 +3679,7 @@ mod tests {
                 None,
                 Some(repo_dir.path().to_string_lossy().to_string()),
                 crate::tui::FsSnapshotsType::Disable,
+                false,
             )
             .await
             .expect_err("transcription failure must abort before launch routing");
@@ -3124,7 +3690,7 @@ mod tests {
             "unexpected transcription error: {message}; log={}",
             log_path.display()
         );
-        let db = Database::open_default().await.expect("open isolated AH database");
+        let db = open_task_tracking_database_for_test().await;
         let tenant = ah_local_db::TenantContext::default();
         assert_eq!(
             ah_local_db::SessionStore::new(db.pool(), &tenant)
@@ -3255,6 +3821,8 @@ kind = "fixture"
             "branch",
             "--target-branch",
             "main",
+            "--working-copy",
+            "in-place",
             "--follow",
             "--yes",
             "--notifications",
@@ -3273,6 +3841,7 @@ kind = "fixture"
                 assert_eq!(args.instances, vec![2]);
                 assert_eq!(args.delivery, Some(DeliveryMethod::Branch));
                 assert_eq!(args.target_branch.as_deref(), Some("main"));
+                assert_eq!(args.working_copy, TaskWorkingCopyMode::InPlace);
                 assert!(args.follow);
                 assert!(args.assume_yes);
                 assert_eq!(args.notifications, "no");
@@ -3385,6 +3954,140 @@ kind = "fixture"
         }
     }
 
+    #[tokio::test]
+    async fn plan_workspace_in_place_uses_repo_root_without_snapshot_provider() {
+        let repo_dir = TempDir::new().expect("temp repo dir");
+        let args = TaskCreateArgs {
+            working_copy: TaskWorkingCopyMode::InPlace,
+            ..base_task_args()
+        };
+
+        let prepared = args
+            .plan_workspace(repo_dir.path(), crate::tui::FsSnapshotsType::Auto)
+            .await
+            .expect("in-place workspace planning should succeed");
+
+        assert_eq!(prepared.exec_path, repo_dir.path());
+        assert_eq!(
+            prepared.working_copy,
+            ah_fs_snapshots::WorkingCopyMode::InPlace
+        );
+        assert_eq!(
+            prepared.provider,
+            ah_fs_snapshots::SnapshotProviderKind::Disable
+        );
+    }
+
+    #[test]
+    fn loop_driver_prompt_detection_matches_issue_fixing_campaigns() {
+        assert!(TaskCreateArgs::prompt_suggests_loop_driver(
+            "Run an issue-fixing dogfooding campaign in repeated focused passes until the test baseline is green."
+        ));
+        assert!(TaskCreateArgs::prompt_suggests_loop_driver(
+            "Fix all failing tests and keep going until green."
+        ));
+        assert!(!TaskCreateArgs::prompt_suggests_loop_driver(
+            "Fix the typo in the README."
+        ));
+    }
+
+    #[test]
+    fn loop_driver_rest_request_preserves_codex_agent_and_in_place_workspace() {
+        let workspace = TempDir::new().expect("temp workspace");
+        let prepared = PreparedWorkspace {
+            exec_path: workspace.path().to_path_buf(),
+            working_copy: ah_fs_snapshots::WorkingCopyMode::InPlace,
+            provider: ah_fs_snapshots::SnapshotProviderKind::Disable,
+            cleanup_token: "test-cleanup".to_string(),
+        };
+        let mut args = base_task_args();
+        args.agent_ui_style = AgentUiStyle::Ah;
+        args.output_format = OutputFormat::StreamJson;
+        args.non_interactive = true;
+        let agents = vec![AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Codex,
+                version: "latest".to_string(),
+            },
+            model: "gpt-5.5".to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+        }];
+        let labels = vec![("campaign".to_string(), "issue-fixing".to_string())];
+
+        let request = args.build_loop_driver_task_request(
+            "Fix all failing tests until green.",
+            &prepared,
+            &agents,
+            &labels,
+        );
+
+        assert_eq!(
+            request.task_executor.as_ref().map(|te| te.engine),
+            Some(ah_rest_api_contract::TaskExecutorEngineConfig::AgentHarbor)
+        );
+        assert_eq!(request.agents[0].agent.software, AgentSoftware::Codex);
+        assert_eq!(request.agents[0].model, "gpt-5.5");
+        assert_eq!(
+            request.workspace_path.as_deref(),
+            Some(workspace.path().to_string_lossy().as_ref())
+        );
+        assert_eq!(request.working_copy_mode.as_deref(), Some("in_place"));
+        assert_eq!(request.output.format, OutputFormatConfig::StreamJson);
+        assert_eq!(request.output.flavor, OutputFlavorConfig::Ah);
+        assert!(request.output.non_interactive);
+        assert_eq!(
+            request.labels.get("campaign").map(String::as_str),
+            Some("issue-fixing")
+        );
+    }
+
+    #[test]
+    fn loop_driver_task_create_json_outputs_created_task_response() {
+        let response = CreateTaskResponse {
+            task_id: "task-json".to_string(),
+            session_ids: vec!["startup-session".to_string()],
+            status: ah_rest_api_contract::SessionStatus::Running,
+            links: ah_rest_api_contract::TaskLinks {
+                self_link: "/api/v1/tasks/task-json".to_string(),
+                events: "/api/v1/tasks/task-json/events".to_string(),
+                logs: "/api/v1/tasks/task-json/logs".to_string(),
+            },
+            fleet: None,
+            phase: Some("startup".to_string()),
+            executive_summary: None,
+            elapsed_ms: Some(12),
+        };
+
+        let output = TaskCreateArgs::format_loop_driver_create_output(&response, true, true)
+            .expect("format JSON output")
+            .expect("json mode prints a response");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&output).expect("loop-driver create output is JSON");
+
+        assert_eq!(parsed["task_id"], "task-json");
+        assert_eq!(
+            parsed["session_ids"],
+            serde_json::json!(["startup-session"])
+        );
+        assert_eq!(parsed["phase"], "startup");
+        assert!(!output.contains("Follow startup session"));
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn loop_driver_rest_base_url_prefers_campaign_remote_env() {
+        let _remote = EnvVarGuard::set_str("AH_REMOTE_SERVER", "http://127.0.0.1:3125");
+        let _rest = EnvVarGuard::set_str("AH_REST_BASE_URL", "http://127.0.0.1:3001");
+
+        assert_eq!(
+            TaskCreateArgs::loop_driver_rest_base_url_from_env().as_deref(),
+            Some("http://127.0.0.1:3125")
+        );
+    }
+
     /// Tests parse_push_to_remote_flag handles truthy values (1, true, yes, y).
     #[test]
     fn test_parse_push_to_remote_flag_truthy() {
@@ -3417,6 +4120,7 @@ kind = "fixture"
 
     /// Tests task create records workspace metadata in database.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn integration_task_records_workspace_metadata() -> Result<()> {
         let ah_home_dir = reset_ah_home()?; // Isolated AH_HOME for DB inspection
         let (_temp_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
@@ -3436,13 +4140,27 @@ kind = "fixture"
 
         assert!(status.success());
 
-        let db = ah_local_db::Database::open_default().await?;
+        let db = open_task_tracking_database_for_test().await;
         let tenant_ctx = ah_local_db::TenantContext::default();
         let session_store = ah_local_db::SessionStore::new(db.pool(), &tenant_ctx);
 
         // Query all sessions and get the first one
         let sessions = session_store.list().await?;
         let session = sessions.first().expect("session exists");
+        assert_eq!(session.status, "running");
+        let task_id = session
+            .task_id
+            .clone()
+            .expect("session should be linked to a REST-visible task");
+        let task_store = ah_local_db::TaskStore::new(db.pool(), &tenant_ctx);
+        let task = task_store
+            .get(&ah_local_db::TaskId::from_string(task_id.clone()))
+            .await?
+            .expect("linked task exists in tracking database");
+        assert_eq!(task.id.as_ref(), task_id);
+        assert_eq!(task.status, "running");
+        assert_eq!(task.prompt, "metadata prompt");
+        assert_eq!(task_store.get_sessions(&task.id).await?.len(), 1);
 
         let agent_config = session.agent_config.as_deref().unwrap_or("");
         let runtime_config = session.runtime_config.as_deref().unwrap_or("");
@@ -4053,6 +4771,7 @@ Ensure MFA is enforced
             agent_ui_style: AgentUiStyle::Native,
             auto_answer: None,
             sandbox: "none".to_string(),
+            working_copy: TaskWorkingCopyMode::Auto,
             allow_network: "no".to_string(),
             allow_containers: "no".to_string(),
             allow_kvm: "no".to_string(),
@@ -4211,6 +4930,7 @@ Ensure MFA is enforced
             agent_ui_style: AgentUiStyle::Native,
             auto_answer: None,
             sandbox: "none".to_string(),
+            working_copy: TaskWorkingCopyMode::Auto,
             allow_network: "no".to_string(),
             allow_containers: "no".to_string(),
             allow_kvm: "no".to_string(),
@@ -4636,6 +5356,7 @@ exit {}
         // Set AH_HOME for database operations if provided
         if let Some(ah_home_path) = ah_home {
             cmd.env("AH_HOME", ah_home_path);
+            cmd.env("AH_DAEMON_DB_PATH", ah_home_path.join("daemon.sqlite"));
         }
 
         if let Some(prompt_text) = prompt {
@@ -5030,6 +5751,116 @@ exit {}
         let status_after = String::from_utf8(status_output_after.stdout)?;
         assert_eq!(status_before, status_after);
 
+        let current_branch = Command::new("git")
+            .args(["branch", "--show-current"])
+            .current_dir(&repo_dir)
+            .output()?;
+        assert_eq!(
+            String::from_utf8(current_branch.stdout)?.trim(),
+            "main",
+            "failed task creation should restore the original branch"
+        );
+
+        let leftover_branch = Command::new("git")
+            .args(["branch", "--list", "s1"])
+            .current_dir(&repo_dir)
+            .output()?;
+        assert!(
+            String::from_utf8(leftover_branch.stdout)?.trim().is_empty(),
+            "failed task creation should delete the empty task branch"
+        );
+
+        Ok(())
+    }
+
+    /// Tests explicit dirty starting-point mode accepts a dirty repo without
+    /// sweeping pre-existing staged changes into the task metadata commit.
+    #[test]
+    fn integration_test_dirty_starting_point_preserves_staged_changes() -> Result<()> {
+        let ah_home_dir = reset_ah_home()?; // Set up isolated AH_HOME for this test
+        let _mock_manager_guard = EnvVarGuard::set_str("AH_TASK_FORCE_MOCK_MANAGER", "1");
+        use std::process::Command;
+
+        let log_dir = std::env::temp_dir().join("agent-harbor-test-logs/ah-cli-task");
+        fs::create_dir_all(&log_dir)?;
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time after epoch")
+            .as_nanos();
+        let log_path = log_dir.join(format!(
+            "integration_test_dirty_starting_point_preserves_staged_changes-{}-{timestamp}.log",
+            std::process::id(),
+        ));
+
+        let (_temp_home, repo_dir, remote_dir) = setup_git_repo_integration()?;
+
+        fs::write(repo_dir.path().join("foo.txt"), "foo")?;
+        Command::new("git").args(["add", "foo.txt"]).current_dir(&repo_dir).output()?;
+
+        let status_before_output = Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(&repo_dir)
+            .output()?;
+        let status_before = String::from_utf8(status_before_output.stdout)?;
+
+        let output = Command::new(get_ah_binary_path())
+            .args([
+                "task",
+                "create",
+                "dirty-starting-point",
+                "--prompt",
+                "task",
+                "--push-to-remote",
+                "false",
+                "--starting-point",
+                "dirty",
+                "--non-interactive",
+                "--yes",
+            ])
+            .current_dir(repo_dir.path())
+            .env_remove("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "echo")
+            .env("SSH_ASKPASS", "echo")
+            .env("AH_HOME", ah_home_dir.path())
+            .output()?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        fs::write(
+            &log_path,
+            format!(
+                "status={:?}\nstdout:\n{}\nstderr:\n{}",
+                output.status, stdout, stderr
+            ),
+        )?;
+
+        assert!(
+            output.status.success(),
+            "dirty starting point should allow dirty task creation; log={}",
+            log_path.display()
+        );
+
+        let status_after_output = Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(&repo_dir)
+            .output()?;
+        let status_after = String::from_utf8(status_after_output.stdout)?;
+        assert_eq!(
+            status_before,
+            status_after,
+            "pre-existing staged changes must be preserved; log={}",
+            log_path.display()
+        );
+
+        assert_task_branch_created_integration(
+            repo_dir.path(),
+            remote_dir.path(),
+            "dirty-starting-point",
+            false,
+        )?;
+
         Ok(())
     }
 
@@ -5074,6 +5905,29 @@ exit {}
         assert_eq!(status_before, status_after);
 
         Ok(())
+    }
+
+    /// Verifies clean-tree guard policy for explicit dirty starting points.
+    #[test]
+    fn test_dirty_starting_point_clean_tree_guard_policy() {
+        let dirty_args = TaskCreateArgs {
+            starting_point: Some(StartingPointMode::Dirty),
+            ..base_task_args()
+        };
+        assert!(
+            !dirty_args.should_require_clean_working_tree(true, true),
+            "path-limited task-file commits should allow explicit dirty starting points"
+        );
+        assert!(
+            dirty_args.should_require_clean_working_tree(false, true),
+            "metadata-only commits must still require a clean tree"
+        );
+
+        let default_args = base_task_args();
+        assert!(
+            default_args.should_require_clean_working_tree(true, true),
+            "default task creation should preserve the existing clean-tree guard"
+        );
     }
 
     /// Tests --devshell option creates task with specified nix shell.
@@ -5487,6 +6341,7 @@ exit {}
     #[test]
     fn integration_test_agent_start_fs_snapshots() -> Result<()> {
         let ah_home_dir = reset_ah_home()?; // Set up isolated AH_HOME for this test
+        let log_dir = unique_task_test_log_dir("integration_test_agent_start_fs_snapshots");
 
         // Get the ZFS test filesystem mount point (platform-specific)
         let zfs_test_mount = match crate::test_config::get_zfs_test_mount_point() {
@@ -5497,6 +6352,11 @@ exit {}
                 return Ok(());
             }
         };
+        let zfs_dataset = crate::test_config::zfs::dataset_path();
+        let daemon = ensure_zfs_snapshot_daemon(&log_dir, &zfs_dataset)?;
+        let _daemon_socket_env =
+            EnvVarGuard::set("AH_FS_SNAPSHOTS_DAEMON_SOCKET", daemon.socket_path());
+        let _snapshot_provider_env = EnvVarGuard::set_str("AH_SNAPSHOT_PROVIDER", "zfs");
 
         // Create a subdirectory for this test
         let repo_dir = zfs_test_mount.join("agent_start_fs_test");
@@ -5508,6 +6368,7 @@ exit {}
         // Initialize git repo using the shared helper
         ah_repo::test_helpers::initialize_git_repo(&repo_dir)
             .map_err(|e| anyhow::anyhow!("Failed to initialize git repo: {}", e))?;
+        let baseline_snapshot_ids = zfs_snapshot_ids_for(&repo_dir)?;
 
         // Build the checkpoint command with full path to ah binary
         let ah_binary_path = get_ah_binary_path().to_string_lossy().to_string();
@@ -5546,18 +6407,28 @@ exit {}
         // Set AH_HOME for database operations
         cmd.env("AH_HOME", ah_home_dir.path());
 
-        // Pass the daemon socket path from the test's worktree context.
-        // Without this, the subprocess would try to find a daemon socket based on
-        // the test repo's path (agent_start_fs_test), which doesn't have its own daemon.
-        // We want it to use the daemon running for this development worktree.
-        let daemon_socket = ah_domain_types::get_default_socket_path();
-        cmd.env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", &daemon_socket);
-        eprintln!("Using daemon socket: {}", daemon_socket.display());
+        // Force the checkpoint hook to exercise the ZFS provider under the
+        // test-owned daemon. Leaving provider selection on `auto` can silently
+        // fall back to Git when the privileged daemon is absent, while this
+        // test verifies the ZFS-backed snapshot path specifically.
+        cmd.env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", daemon.socket_path());
+        cmd.env("AH_SNAPSHOT_PROVIDER", "zfs");
+        eprintln!(
+            "Using daemon socket: {} (daemon log: {})",
+            daemon.socket_path().display(),
+            daemon.log_path().display()
+        );
 
         let output = cmd.output()?;
         let status = output.status;
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        let stdout_log = log_dir.join("mock-agent.stdout.log");
+        let stderr_log = log_dir.join("mock-agent.stderr.log");
+        fs::write(&stdout_log, &output.stdout)
+            .with_context(|| format!("write {}", stdout_log.display()))?;
+        fs::write(&stderr_log, &output.stderr)
+            .with_context(|| format!("write {}", stderr_log.display()))?;
 
         // Check if test should be skipped due to missing Python dependencies
         if stderr.contains("PyYAML not available") || stdout.contains("PyYAML not available") {
@@ -5570,7 +6441,10 @@ exit {}
         // The command should succeed
         assert!(
             status.success(),
-            "Agent start with FS snapshots should succeed, stderr: {}",
+            "Agent start with FS snapshots should succeed (stdout log: {}, stderr log: {}, daemon log: {}), stderr: {}",
+            stdout_log.display(),
+            stderr_log.display(),
+            daemon.log_path().display(),
             stderr
         );
 
@@ -5588,56 +6462,53 @@ exit {}
             "hello.py should contain expected content from demo scenario"
         );
 
-        // Verify that snapshots were created during agent execution
-        // The demo scenario should create 2 checkpoints (one for each agentToolUse step)
-        let provider = ah_fs_snapshots::provider_for(&repo_dir)?;
+        // Verify that the demo scenario created two new ZFS checkpoints (one
+        // for each agentToolUse step), and don't count stale snapshots that
+        // were already present on the shared test dataset.
+        let provider = ah_fs_snapshots::ZfsProvider::new();
+        let snapshots = provider.list_snapshots(&repo_dir)?;
+        let new_snapshots: Vec<_> = snapshots
+            .into_iter()
+            .filter(|snapshot| !baseline_snapshot_ids.contains(&snapshot.snapshot.id))
+            .collect();
+        let cleanup_ids: Vec<String> =
+            new_snapshots.iter().map(|snapshot| snapshot.snapshot.id.clone()).collect();
+        let _snapshot_cleanup = ZfsSnapshotCleanup::new(cleanup_ids);
 
-        // Try to list snapshots - this requires the daemon to be running
-        match provider.list_snapshots(&repo_dir) {
-            Ok(snapshots) => {
-                eprintln!("Found {} snapshots for the session", snapshots.len());
+        eprintln!(
+            "Found {} new ZFS snapshots for the session (baseline={}, log={})",
+            new_snapshots.len(),
+            baseline_snapshot_ids.len(),
+            log_dir.display()
+        );
 
-                // The demo scenario creates snapshots for agentToolUse events
-                // With the daemon running, it may create additional snapshots (initial, etc.)
-                assert!(
-                    snapshots.len() >= 2,
-                    "Demo scenario should create at least 2 snapshots, found {}. \
-                    Make sure the daemon is running: just restart-ah-fs-snapshots-daemon",
-                    snapshots.len()
-                );
+        assert!(
+            new_snapshots.len() >= 2,
+            "Demo scenario should create at least 2 new ZFS snapshots, found {} \
+             (baseline={}, stdout log: {}, stderr log: {}, daemon log: {})",
+            new_snapshots.len(),
+            baseline_snapshot_ids.len(),
+            stdout_log.display(),
+            stderr_log.display(),
+            daemon.log_path().display()
+        );
 
-                // Verify that all snapshots have proper metadata
-                for snapshot in &snapshots {
-                    use ah_fs_snapshots::SnapshotProviderKind;
-                    assert_eq!(
-                        snapshot.snapshot.provider,
-                        SnapshotProviderKind::Zfs,
-                        "All snapshots should be ZFS snapshots"
-                    );
-                    assert!(
-                        snapshot.snapshot.id.contains("AH_test_zfs/test_dataset"),
-                        "Snapshot ID should contain the dataset name"
-                    );
-                    assert!(
-                        snapshot.created_at > 0,
-                        "Snapshot should have a valid creation timestamp"
-                    );
-                }
-
-                eprintln!(
-                    "✓ Verified {} ZFS snapshots created during agent execution",
-                    snapshots.len()
-                );
-            }
-            Err(e) => {
-                eprintln!(
-                    "⚠️  Could not verify snapshots (daemon may not be running): {}",
-                    e
-                );
-                eprintln!(
-                    "✓ Agent execution completed successfully, but snapshot verification skipped"
-                );
-            }
+        for snapshot in &new_snapshots {
+            use ah_fs_snapshots::SnapshotProviderKind;
+            assert_eq!(
+                snapshot.snapshot.provider,
+                SnapshotProviderKind::Zfs,
+                "All new snapshots should be ZFS snapshots"
+            );
+            assert!(
+                snapshot.snapshot.id.starts_with(&format!("{zfs_dataset}@")),
+                "Snapshot ID should belong to dataset {zfs_dataset}: {}",
+                snapshot.snapshot.id
+            );
+            assert!(
+                snapshot.created_at > 0,
+                "Snapshot should have a valid creation timestamp"
+            );
         }
 
         // Cleanup: remove the test directory
@@ -6547,10 +7418,23 @@ exit {}
         }
     }
 
-    /// Verify `--starting-point auto` falls back to the default
-    /// `RepositoryBranch` starting point.
+    /// Verify `--starting-point auto` is preserved as an explicit selector
+    /// so launch code can consider image-backed artifacts.
     #[test]
-    fn test_cli_task_starting_point_auto_falls_back_to_repo_branch() {
+    fn test_cli_task_starting_point_auto_preserves_selector() {
+        let log_dir = std::env::temp_dir().join("agent-harbor-test-logs/ah-cli-task");
+        fs::create_dir_all(&log_dir).expect("create task test log directory");
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time after epoch")
+            .as_nanos();
+        let log_path = log_dir.join(format!(
+            "test_cli_task_starting_point_auto_preserves_selector-{}-{timestamp}.log",
+            std::process::id(),
+        ));
+        fs::write(&log_path, b"starting-point auto selector preservation\n")
+            .expect("write task test log");
+
         let sp = resolve_starting_point_from_args(
             &None,
             &Some(StartingPointMode::Auto),
@@ -6558,15 +7442,22 @@ exit {}
             "main",
         );
         match sp {
-            StartingPoint::RepositoryBranch { repository, branch } => {
-                assert_eq!(repository, "/repos/my-project");
-                assert_eq!(branch, "main");
+            StartingPoint::FilesystemSnapshot { snapshot_id } => {
+                assert_eq!(
+                    snapshot_id,
+                    "auto:/repos/my-project",
+                    "log={}",
+                    log_path.display()
+                );
             }
             other => panic!(
-                "Expected RepositoryBranch for --starting-point auto, got: {:?}",
-                other
+                "Expected FilesystemSnapshot selector for --starting-point auto, got: {:?}; log={}",
+                other,
+                log_path.display()
             ),
         }
+        fs::write(&log_path, b"resolved_snapshot_id=auto:/repos/my-project\n")
+            .expect("write task test result log");
     }
 
     /// Verify the default (no flags) produces `RepositoryBranch`.
@@ -6890,6 +7781,7 @@ fn save_viewer_golden_snapshot(scenario_name: &str, step_name: &str, content: &s
 fn reset_ah_home() -> Result<tempfile::TempDir> {
     let temp_dir = tempfile::TempDir::new()?;
     std::env::set_var("AH_HOME", temp_dir.path());
+    std::env::set_var("AH_DAEMON_DB_PATH", temp_dir.path().join("daemon.sqlite"));
     Ok(temp_dir)
 }
 

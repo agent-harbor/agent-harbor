@@ -99,6 +99,30 @@ impl AgentLauncher {
         })
     }
 
+    fn configure_opencode_process_dirs(&self, cmd: &mut Command) -> Result<()> {
+        let xdg_dirs = [
+            ("XDG_CONFIG_HOME", self.working_dir.join(".config")),
+            ("XDG_DATA_HOME", self.working_dir.join(".local/share")),
+            ("XDG_STATE_HOME", self.working_dir.join(".local/state")),
+        ];
+
+        for (_, path) in &xdg_dirs {
+            std::fs::create_dir_all(path)
+                .with_context(|| format!("creating OpenCode XDG dir {}", path.display()))?;
+        }
+
+        // OpenCode resolves data/config/state from XDG on Unix and can fall
+        // back to HOME/USERPROFILE on other platforms. Keep all of those
+        // locations inside the per-test working directory so first-run SQLite
+        // migrations and plugin/model caches cannot collide across tests.
+        cmd.env("HOME", &self.working_dir).env("USERPROFILE", &self.working_dir);
+        for (key, path) in xdg_dirs {
+            cmd.env(key, path);
+        }
+
+        Ok(())
+    }
+
     /// Get a list of all available agent types
     ///
     /// This checks which agent binaries are present in PATH and returns
@@ -172,6 +196,22 @@ impl AgentLauncher {
             AgentType::ClaudeCode => self.spawn_claude_code_agent(proxy_port, session_id).await,
             AgentType::Goose => self.spawn_goose_agent(proxy_port, session_id).await,
             AgentType::Grok => self.spawn_grok_agent(proxy_port, session_id).await,
+            AgentType::Gemini => anyhow::bail!(
+                "Gemini is only driven through its native TUI in this harness (RA-Gemini), \
+                 not the ACP launcher"
+            ),
+            AgentType::Qwen => anyhow::bail!(
+                "Qwen is only driven through its native TUI in this harness (RA-Qwen), \
+                 not the ACP launcher"
+            ),
+            AgentType::Copilot => anyhow::bail!(
+                "Copilot is only driven through its native TUI in this harness (RA-Copilot), \
+                 not the ACP launcher"
+            ),
+            AgentType::Amp => anyhow::bail!(
+                "Amp is only driven through its native TUI in this harness (RA-Amp), \
+                 not the ACP launcher"
+            ),
             AgentType::MockAgent => {
                 anyhow::bail!(
                     "MockAgent requires scenario path. Use spawn_mock_agent() instead of spawn_agent()"
@@ -247,13 +287,8 @@ impl AgentLauncher {
 
         // Build command with config environment variable
         let mut cmd = Command::new(self.resolve_agent_binary(AgentType::OpenCode)?);
-        cmd.arg("acp")
-            .arg("--print-logs")
-            // OpenCode resolves its data/config dirs from `HOME` on Unix and
-            // `USERPROFILE` on Windows; set both for cross-platform isolation.
-            .env("HOME", &self.working_dir)
-            .env("USERPROFILE", &self.working_dir)
-            .current_dir(&self.working_dir);
+        cmd.arg("acp").arg("--print-logs").current_dir(&self.working_dir);
+        self.configure_opencode_process_dirs(&mut cmd)?;
         for (key, value) in config_gen::opencode_test_env(&config_path) {
             cmd.env(key, value);
         }
@@ -601,6 +636,18 @@ impl AgentLauncher {
             AgentType::Grok => {
                 self.spawn_grok_agent_resume(proxy_port, session_id, session_file_path).await
             }
+            AgentType::Gemini => {
+                anyhow::bail!("Gemini is native-TUI only in this harness; no ACP resume")
+            }
+            AgentType::Qwen => {
+                anyhow::bail!("Qwen is native-TUI only in this harness; no ACP resume")
+            }
+            AgentType::Copilot => {
+                anyhow::bail!("Copilot is native-TUI only in this harness; no ACP resume")
+            }
+            AgentType::Amp => {
+                anyhow::bail!("Amp is native-TUI only in this harness; no ACP resume")
+            }
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not support resume mode")
             }
@@ -637,11 +684,8 @@ impl AgentLauncher {
         cmd.arg("acp")
             .arg("--print-logs")
             .env("OPENCODE_SESSION_FILE", session_file_path)
-            // OpenCode resolves its data/config dirs from `HOME` on Unix and
-            // `USERPROFILE` on Windows; set both for cross-platform isolation.
-            .env("HOME", &self.working_dir)
-            .env("USERPROFILE", &self.working_dir)
             .current_dir(&self.working_dir);
+        self.configure_opencode_process_dirs(&mut cmd)?;
         for (key, value) in config_gen::opencode_test_env(&config_path) {
             cmd.env(key, value);
         }
@@ -1208,6 +1252,50 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let launcher = AgentLauncher::new(temp_dir.path());
         assert_eq!(launcher.working_dir, temp_dir.path());
+    }
+
+    #[tokio::test]
+    async fn test_opencode_process_dirs_are_isolated_under_working_dir() {
+        use std::ffi::OsStr;
+
+        let temp_dir = TempDir::new().unwrap();
+        let launcher = AgentLauncher::new(temp_dir.path());
+        let mut cmd = Command::new("opencode-local");
+
+        launcher.configure_opencode_process_dirs(&mut cmd).unwrap();
+
+        let env = cmd
+            .as_std()
+            .get_envs()
+            .map(|(key, value)| (key.to_os_string(), value.map(|v| v.to_os_string())))
+            .collect::<Vec<_>>();
+        let env_path = |name: &str| {
+            env.iter()
+                .find_map(|(key, value)| {
+                    (key.as_os_str() == OsStr::new(name))
+                        .then(|| PathBuf::from(value.as_ref().expect("env value")))
+                })
+                .expect("env var present")
+        };
+
+        assert_eq!(env_path("HOME"), temp_dir.path());
+        assert_eq!(env_path("USERPROFILE"), temp_dir.path());
+        assert_eq!(env_path("XDG_CONFIG_HOME"), temp_dir.path().join(".config"));
+        assert_eq!(
+            env_path("XDG_DATA_HOME"),
+            temp_dir.path().join(".local/share")
+        );
+        assert_eq!(
+            env_path("XDG_STATE_HOME"),
+            temp_dir.path().join(".local/state")
+        );
+
+        for path in [".config", ".local/share", ".local/state"] {
+            assert!(
+                temp_dir.path().join(path).is_dir(),
+                "missing isolated OpenCode dir {path}"
+            );
+        }
     }
 
     /// Tests detect_available_agents returns valid list without panicking.

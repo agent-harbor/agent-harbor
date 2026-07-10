@@ -46,13 +46,39 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::{Output, Stdio};
+use std::sync::Arc;
 
-use ah_local_db::{Database, StartingPointRecord, StartingPointStore, TenantContext};
-use anyhow::{Context, Result};
+use ah_cloud_vm::azure::AzureVmConfig;
+use ah_cloud_vm::gcp::GcpComputeConfig;
+use ah_cloud_vm::{
+    AwsEc2Orchestrator, AzureVmOrchestrator, CloudImageOperationMapper, CloudOrchestrator,
+    DigitalOceanOrchestrator, GcpComputeOrchestrator, HetznerCloudOrchestrator,
+    ProviderCloudImageOperationMapper, ProviderImageLookup, ProviderImageSource,
+};
+use ah_domain_types::starting_point::{
+    ProviderNativeArtifactRef, StartingPointArtifact, StartingPointArtifactKind,
+    StartingPointRetentionClass,
+};
+use ah_fs_snapshots::cleanup::{GcDisposition, gc_providers};
+use ah_fs_snapshots::resource_provider::local_resource_providers;
+use ah_local_db::{Database, SessionStore, StartingPointRecord, StartingPointStore, TenantContext};
+use ah_starting_point::{
+    CloudImageArtifact, CloudImageCreateRequest, CloudImageCreateResult, CloudImageDeleteOutcome,
+    CloudImageIntent, CloudImageIntentStatus, CloudImageIntentStore, CloudImageNativeKind,
+    CloudImageOperationStatus, CloudImageOperations, CloudImageOrphanPolicy, CloudImageQuota,
+    CloudImageReplicaState, CloudImageReplicaStatus, CloudImageResolveRequest,
+    ImageAdapterReconcileOptions, LimaImageAdapter, OciImageAdapter, Qcow2ImageAdapter,
+    StartingPointImageAdapter, SystemImageCommandRunner, TartImageAdapter,
+    cloud_vm_create_mapping_request, cloud_vm_delete_mapping_request,
+    cloud_vm_resolve_mapping_request, decode_cloud_image_replicas_metadata,
+};
+use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use serde::Serialize;
+use sqlx::Row;
 use tracing::{debug, info, warn};
 
+use crate::agent::cloud_vm_session_launcher::async_safe_cloud_orchestrator;
 use crate::starting_points::{format_bytes, format_size};
 
 // ---------------------------------------------------------------------------
@@ -111,6 +137,12 @@ pub trait InUseChecker: Send + Sync {
     /// Returns `true` if the starting point with the given ID is currently
     /// being used by an active session and must not be removed.
     async fn is_in_use(&self, id: &str) -> bool;
+
+    /// Returns `true` if an artifact identity is referenced by an active or
+    /// resumable session and must not be removed.
+    async fn is_artifact_in_use(&self, _artifact_identity: &str) -> bool {
+        false
+    }
 }
 
 /// Default in-use checker that reports no starting points as in use.
@@ -124,6 +156,1079 @@ impl InUseChecker for DefaultInUseChecker {
     async fn is_in_use(&self, _id: &str) -> bool {
         false
     }
+}
+
+/// Production in-use checker backed by the local session store.
+pub struct SessionStoreInUseChecker<'a> {
+    sessions: SessionStore<'a>,
+}
+
+impl<'a> SessionStoreInUseChecker<'a> {
+    pub fn new(db: &'a Database, tenant: &'a TenantContext) -> Self {
+        Self {
+            sessions: SessionStore::new(db.pool(), tenant),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl InUseChecker for SessionStoreInUseChecker<'_> {
+    async fn is_in_use(&self, id: &str) -> bool {
+        self.sessions.starting_point_in_use(id).await.unwrap_or_else(|err| {
+            warn!(
+                error = %err,
+                starting_point_id = %id,
+                "failed to query session starting-point references; treating as in use"
+            );
+            true
+        })
+    }
+
+    async fn is_artifact_in_use(&self, artifact_identity: &str) -> bool {
+        self.sessions
+            .starting_point_artifact_in_use(artifact_identity)
+            .await
+            .unwrap_or_else(|err| {
+                warn!(
+                    error = %err,
+                    artifact_identity = %artifact_identity,
+                    "failed to query session artifact references; treating as in use"
+                );
+                true
+            })
+    }
+}
+
+/// Provider-neutral backend for image artifact cleanup.
+#[async_trait::async_trait]
+pub trait ImageGcBackend: Send + Sync {
+    /// Reconcile interrupted image builds and remove stale local lock/temp
+    /// artifacts before retention deletion runs.
+    async fn reconcile(
+        &self,
+        active_refs: &[ProviderNativeArtifactRef],
+        dry_run: bool,
+    ) -> Result<ImageGcReconcileOutcome>;
+
+    /// Delete one image-backed artifact. Implementations must treat missing
+    /// provider-native resources as idempotent success.
+    async fn delete_artifact(
+        &self,
+        artifact: &StartingPointArtifact,
+        reason: &str,
+        dry_run: bool,
+    ) -> Result<ImageGcDeleteOutcome>;
+}
+
+/// Default image GC backend used when no provider-native adapters are wired.
+pub struct DefaultImageGcBackend;
+
+#[async_trait::async_trait]
+impl ImageGcBackend for DefaultImageGcBackend {
+    async fn reconcile(
+        &self,
+        _active_refs: &[ProviderNativeArtifactRef],
+        _dry_run: bool,
+    ) -> Result<ImageGcReconcileOutcome> {
+        Ok(ImageGcReconcileOutcome::default())
+    }
+
+    async fn delete_artifact(
+        &self,
+        artifact: &StartingPointArtifact,
+        _reason: &str,
+        dry_run: bool,
+    ) -> Result<ImageGcDeleteOutcome> {
+        if !dry_run && artifact.kind != StartingPointArtifactKind::FilesystemSnapshot {
+            bail!(
+                "no provider-native image GC backend configured for {} artifact '{}' (provider '{}', reference '{}')",
+                artifact.kind.as_str(),
+                artifact.id,
+                artifact.provider_native_artifact_ref.provider,
+                artifact.provider_native_artifact_ref.reference,
+            );
+        }
+        Ok(ImageGcDeleteOutcome::default())
+    }
+}
+
+/// Production image GC backend for local provider-native image adapters.
+pub struct LocalImageGcBackend {
+    adapters: Vec<Arc<dyn StartingPointImageAdapter>>,
+}
+
+impl LocalImageGcBackend {
+    pub fn new(adapters: Vec<Arc<dyn StartingPointImageAdapter>>) -> Self {
+        Self { adapters }
+    }
+
+    pub fn with_default_local_adapters() -> Result<Self> {
+        let runner = Arc::new(SystemImageCommandRunner);
+        let image_root = Database::default_base_dir()
+            .context("resolve AH base directory for local image GC")?
+            .join("images");
+        Ok(Self::new(vec![
+            Arc::new(Qcow2ImageAdapter::new(image_root.join("qcow2"))),
+            Arc::new(OciImageAdapter::new("docker", runner.clone())),
+            Arc::new(TartImageAdapter::new(runner.clone())),
+            Arc::new(LimaImageAdapter::new(runner)),
+        ]))
+    }
+
+    fn adapter_for(
+        &self,
+        artifact: &StartingPointArtifact,
+    ) -> Option<&dyn StartingPointImageAdapter> {
+        self.adapters
+            .iter()
+            .find(|adapter| adapter.provider() == artifact.provider_native_artifact_ref.provider)
+            .map(|adapter| adapter.as_ref())
+    }
+}
+
+#[async_trait::async_trait]
+impl ImageGcBackend for LocalImageGcBackend {
+    async fn reconcile(
+        &self,
+        active_refs: &[ProviderNativeArtifactRef],
+        dry_run: bool,
+    ) -> Result<ImageGcReconcileOutcome> {
+        if dry_run {
+            return Ok(ImageGcReconcileOutcome::default());
+        }
+
+        let mut outcome = ImageGcReconcileOutcome::default();
+        for adapter in &self.adapters {
+            let adapter_active_refs = active_refs
+                .iter()
+                .filter(|reference| reference.provider == adapter.provider())
+                .cloned()
+                .collect();
+            let report = adapter
+                .reconcile(ImageAdapterReconcileOptions {
+                    active_refs: adapter_active_refs,
+                    ..ImageAdapterReconcileOptions::default()
+                })
+                .await
+                .with_context(|| {
+                    format!(
+                        "reconcile local image adapter provider '{}'",
+                        adapter.provider()
+                    )
+                })?;
+            outcome.stale_locks_removed += report.stale_locks_removed.len() as u64;
+            outcome.partial_finalizations_removed +=
+                report.interrupted_finalizations_removed.len() as u64;
+            outcome.stale_create_intents_removed +=
+                report.stale_create_intents_removed.len() as u64;
+        }
+        Ok(outcome)
+    }
+
+    async fn delete_artifact(
+        &self,
+        artifact: &StartingPointArtifact,
+        _reason: &str,
+        dry_run: bool,
+    ) -> Result<ImageGcDeleteOutcome> {
+        if artifact.kind == StartingPointArtifactKind::FilesystemSnapshot {
+            return Ok(ImageGcDeleteOutcome::default());
+        }
+
+        if dry_run {
+            return Ok(ImageGcDeleteOutcome::default());
+        }
+
+        let Some(adapter) = self.adapter_for(artifact) else {
+            bail!(
+                "no provider-native image GC backend configured for {} artifact '{}' (provider '{}', reference '{}')",
+                artifact.kind.as_str(),
+                artifact.id,
+                artifact.provider_native_artifact_ref.provider,
+                artifact.provider_native_artifact_ref.reference,
+            );
+        };
+
+        let outcome =
+            adapter.delete(&artifact.provider_native_artifact_ref).await.with_context(|| {
+                format!(
+                    "delete {} image reference '{}:{}'",
+                    artifact.kind.as_str(),
+                    artifact.provider_native_artifact_ref.provider,
+                    artifact.provider_native_artifact_ref.reference,
+                )
+            })?;
+
+        Ok(ImageGcDeleteOutcome {
+            deleted: outcome.deleted,
+            reclaimed_actual_size_bytes: outcome
+                .deleted
+                .then_some(())
+                .and(artifact.actual_size_bytes),
+            reclaimed_logical_size_bytes: outcome
+                .deleted
+                .then_some(())
+                .and(artifact.logical_size_bytes),
+            reclaimed_cloud_storage_cost_micros: None,
+        })
+    }
+}
+
+/// SQLite-backed durable store for cloud image create/delete intents.
+///
+/// This implements the provider-neutral starting-point adapter's intent store
+/// against the daemon DB. The table is tenant-scoped so multi-tenant daemon
+/// deployments do not reconcile another tenant's unfinished image mutations.
+#[derive(Clone)]
+pub struct SqliteCloudImageIntentStore {
+    pool: sqlx::AnyPool,
+    tenant: TenantContext,
+}
+
+impl SqliteCloudImageIntentStore {
+    pub fn new(pool: &sqlx::AnyPool, tenant: &TenantContext) -> Self {
+        Self {
+            pool: pool.clone(),
+            tenant: tenant.clone(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl CloudImageIntentStore for SqliteCloudImageIntentStore {
+    async fn put_intent(&self, intent: CloudImageIntent) -> Result<()> {
+        let intent_json = serde_json::to_string(&intent)?;
+        sqlx::query(
+            r#"
+            INSERT INTO cloud_image_intents
+                (tenant_id, logical_artifact_id, intent_json, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(tenant_id, logical_artifact_id)
+            DO UPDATE SET
+                intent_json = excluded.intent_json,
+                updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(self.tenant.tenant_id().as_str())
+        .bind(&intent.logical_artifact_id)
+        .bind(intent_json)
+        .bind(intent.updated_at.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_intent(&self, logical_artifact_id: &str) -> Result<Option<CloudImageIntent>> {
+        let row = sqlx::query(
+            r#"
+            SELECT intent_json
+            FROM cloud_image_intents
+            WHERE tenant_id = ? AND logical_artifact_id = ?
+            "#,
+        )
+        .bind(self.tenant.tenant_id().as_str())
+        .bind(logical_artifact_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.map(|row| {
+            let json: String = row.try_get(0)?;
+            Ok(serde_json::from_str(&json)?)
+        })
+        .transpose()
+    }
+
+    async fn list_unfinished_intents(&self) -> Result<Vec<CloudImageIntent>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT intent_json
+            FROM cloud_image_intents
+            WHERE tenant_id = ?
+            ORDER BY updated_at ASC, logical_artifact_id ASC
+            "#,
+        )
+        .bind(self.tenant.tenant_id().as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut intents = Vec::new();
+        for row in rows {
+            let json: String = row.try_get(0)?;
+            let intent: CloudImageIntent = serde_json::from_str(&json)?;
+            if !matches!(
+                intent.status,
+                CloudImageIntentStatus::Ready
+                    | CloudImageIntentStatus::Deleted
+                    | CloudImageIntentStatus::Failed
+            ) {
+                intents.push(intent);
+            }
+        }
+        Ok(intents)
+    }
+}
+
+/// Provider-specific cloud image operations registered with image GC.
+#[async_trait::async_trait]
+pub trait ProviderCloudImageOperations: CloudImageOperations {
+    /// Provider id this implementation can safely mutate, such as `aws-ec2`.
+    fn provider(&self) -> &str;
+}
+
+/// Provider-native cloud image operations backed by an `ah-cloud-vm`
+/// orchestrator.
+///
+/// This adapter deliberately exposes only the operations that the live
+/// orchestrator surface can execute safely today. Create-from-VM, direct
+/// resolution, and provider image deletion use `finalize_as_image`,
+/// `image_digest`, and `delete_image`; unsupported creation flows and async
+/// operation handles fail closed so GC does not drop durable ownership rows
+/// before a provider mutation is proven.
+pub struct CloudOrchestratorImageOperations {
+    provider: &'static str,
+    native_kind: CloudImageNativeKind,
+    orchestrator: Arc<dyn CloudOrchestrator + Send + Sync>,
+    mapper: ProviderCloudImageOperationMapper,
+}
+
+impl CloudOrchestratorImageOperations {
+    pub fn new(orchestrator: Arc<dyn CloudOrchestrator + Send + Sync>) -> Result<Self> {
+        let provider = orchestrator.cloud_id();
+        let native_kind = cloud_image_native_kind_for_provider(provider).ok_or_else(|| {
+            anyhow::anyhow!(
+                "cloud provider '{provider}' has no production cloud image operations adapter"
+            )
+        })?;
+        Ok(Self {
+            provider,
+            native_kind,
+            orchestrator,
+            mapper: ProviderCloudImageOperationMapper,
+        })
+    }
+
+    fn artifact(
+        &self,
+        reference: String,
+        target_name: String,
+        primary_region: String,
+        digest: Option<String>,
+    ) -> CloudImageArtifact {
+        let mut metadata = std::collections::BTreeMap::from([
+            ("name".to_string(), target_name.clone()),
+            ("region".to_string(), primary_region.clone()),
+        ]);
+        if let Some(digest) = digest {
+            metadata.insert("digest".to_string(), digest);
+        }
+        CloudImageArtifact {
+            kind: StartingPointArtifactKind::CloudVmImage,
+            provider_native_ref: ProviderNativeArtifactRef {
+                provider: self.provider.to_string(),
+                reference: reference.clone(),
+                metadata,
+            },
+            native_kind: self.native_kind,
+            primary_region: primary_region.clone(),
+            replicas: vec![CloudImageReplicaStatus {
+                region: primary_region.clone(),
+                state: CloudImageReplicaState::Available,
+                provider_native_id: Some(reference.clone()),
+                message: None,
+            }],
+            provider_native_ids: std::collections::BTreeMap::from([(primary_region, reference)]),
+            cost: Default::default(),
+            size_bytes: None,
+            created_at: None,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl CloudImageOperations for CloudOrchestratorImageOperations {
+    async fn check_quota(&self, _request: &CloudImageCreateRequest) -> Result<CloudImageQuota> {
+        Ok(CloudImageQuota::default())
+    }
+
+    async fn create_image(&self, intent: &CloudImageIntent) -> Result<CloudImageCreateResult> {
+        let operation = self
+            .mapper
+            .map_create_image(&cloud_vm_create_mapping_request(&intent.request))
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        let request = operation.request();
+        if request.replica_regions.is_empty() {
+            match &request.source {
+                ProviderImageSource::VmId(vm_id) => {
+                    let image_id = self
+                        .orchestrator
+                        .finalize_as_image(vm_id, &request.image_name)
+                        .map_err(|err| anyhow::anyhow!("{err}"))?;
+                    let digest = self.orchestrator.image_digest(&image_id).ok();
+                    let artifact = self.artifact(
+                        image_id,
+                        request.image_name.clone(),
+                        request.region.clone(),
+                        digest,
+                    );
+                    return Ok(CloudImageCreateResult::Ready(Box::new(artifact)));
+                }
+                ProviderImageSource::NativeReference(native_id) => {
+                    let resolve_request = CloudImageResolveRequest {
+                        provider: intent.request.provider.clone(),
+                        target_name: request.image_name.clone(),
+                        primary_region: request.region.clone(),
+                        reference: Some(ProviderNativeArtifactRef {
+                            provider: intent.request.provider.clone(),
+                            reference: native_id.clone(),
+                            metadata: std::collections::BTreeMap::from([
+                                ("name".to_string(), request.image_name.clone()),
+                                ("region".to_string(), request.region.clone()),
+                            ]),
+                        }),
+                    };
+                    if let Some(artifact) = self.resolve_image(&resolve_request).await? {
+                        return Ok(CloudImageCreateResult::Ready(Box::new(artifact)));
+                    }
+                    bail!(
+                        "provider {} could not resolve existing cloud image reference '{}'",
+                        self.provider,
+                        native_id
+                    );
+                }
+                ProviderImageSource::Url { .. }
+                | ProviderImageSource::VolumeSnapshotId(_)
+                | ProviderImageSource::ContainerDiskPullSpec(_) => {}
+            }
+        }
+        bail!(
+            "provider {} cloud image create operation '{}' is not wired to a live API for source {:?}",
+            self.provider,
+            request.operation,
+            request.source
+        )
+    }
+
+    async fn resolve_image(
+        &self,
+        request: &CloudImageResolveRequest,
+    ) -> Result<Option<CloudImageArtifact>> {
+        let operation = self
+            .mapper
+            .map_resolve_image(&cloud_vm_resolve_mapping_request(request))
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        let provider_request = operation.request();
+        let lookup = match &provider_request.lookup {
+            ProviderImageLookup::ByName(name)
+            | ProviderImageLookup::ByNativeId(name)
+            | ProviderImageLookup::ByFamily(name) => name,
+        };
+        match self.orchestrator.image_digest(lookup) {
+            Ok(digest) => {
+                let reference = request
+                    .reference
+                    .as_ref()
+                    .map(|reference| reference.reference.clone())
+                    .unwrap_or_else(|| lookup.clone());
+                Ok(Some(self.artifact(
+                    reference,
+                    request.target_name.clone(),
+                    request.primary_region.clone(),
+                    Some(digest),
+                )))
+            }
+            Err(ah_vm::VmError::NotFound(_)) => Ok(None),
+            Err(err) => Err(anyhow::anyhow!("{err}")),
+        }
+    }
+
+    async fn wait_operation(&self, operation_handle: &str) -> Result<CloudImageOperationStatus> {
+        bail!(
+            "provider {} cloud image async operation wait is not wired for handle '{}'",
+            self.provider,
+            operation_handle
+        )
+    }
+
+    async fn delete_image(
+        &self,
+        reference: &ProviderNativeArtifactRef,
+    ) -> Result<CloudImageDeleteOutcome> {
+        let delete_request = self
+            .mapper
+            .map_delete_image(&cloud_vm_delete_mapping_request(reference))
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        match self.orchestrator.delete_image_in_region(
+            &delete_request.request().native_id,
+            delete_request.request().region.as_deref(),
+        ) {
+            Ok(()) => Ok(CloudImageDeleteOutcome { deleted: true }),
+            Err(ah_vm::VmError::NotFound(_)) => Ok(CloudImageDeleteOutcome { deleted: false }),
+            Err(err) => Err(anyhow::anyhow!("{err}")),
+        }
+    }
+}
+
+impl ProviderCloudImageOperations for CloudOrchestratorImageOperations {
+    fn provider(&self) -> &str {
+        self.provider
+    }
+}
+
+fn cloud_image_native_kind_for_provider(provider: &str) -> Option<CloudImageNativeKind> {
+    match provider {
+        "aws-ec2" => Some(CloudImageNativeKind::AwsAmi),
+        "gcp-compute" => Some(CloudImageNativeKind::GcpCustomImage),
+        "azure-vm" | "azure-managed-image" => Some(CloudImageNativeKind::AzureManagedImage),
+        "hetzner-cloud" => Some(CloudImageNativeKind::HetznerSnapshot),
+        "digitalocean" => Some(CloudImageNativeKind::DigitalOceanCustomImage),
+        _ => None,
+    }
+}
+
+pub fn default_provider_cloud_image_operations() -> Vec<Arc<dyn ProviderCloudImageOperations>> {
+    let mut operations: Vec<Arc<dyn ProviderCloudImageOperations>> = Vec::new();
+
+    match AwsEc2Orchestrator::from_default_chain() {
+        Ok(orchestrator) => {
+            match CloudOrchestratorImageOperations::new(async_safe_cloud_orchestrator(orchestrator))
+            {
+                Ok(adapter) => operations.push(Arc::new(adapter)),
+                Err(err) => warn!("AWS cloud image GC adapter unavailable: {err:#}"),
+            }
+        }
+        Err(err) => debug!("AWS cloud image GC adapter not configured: {err}"),
+    }
+
+    if let Ok(project) =
+        std::env::var("GOOGLE_CLOUD_PROJECT").or_else(|_| std::env::var("GCP_PROJECT"))
+    {
+        let bearer_token = std::env::var("GOOGLE_OAUTH_ACCESS_TOKEN")
+            .ok()
+            .or_else(|| std::env::var("GCP_BEARER_TOKEN").ok())
+            .filter(|token| !token.is_empty());
+        let endpoint_override = std::env::var("GCP_COMPUTE_ENDPOINT")
+            .ok()
+            .filter(|endpoint| !endpoint.is_empty());
+        if bearer_token.is_some() {
+            let zone = std::env::var("GCP_ZONE").unwrap_or_else(|_| "us-central1-a".to_string());
+            let mut config = GcpComputeConfig::new(project, zone);
+            config.bearer_token = bearer_token;
+            config.endpoint_override = endpoint_override;
+            match GcpComputeOrchestrator::new(config) {
+                Ok(orchestrator) => match CloudOrchestratorImageOperations::new(
+                    async_safe_cloud_orchestrator(orchestrator),
+                ) {
+                    Ok(adapter) => operations.push(Arc::new(adapter)),
+                    Err(err) => warn!("GCP cloud image GC adapter unavailable: {err:#}"),
+                },
+                Err(err) => warn!("GCP cloud image GC adapter unavailable: {err}"),
+            }
+        } else {
+            debug!(
+                "GCP cloud image GC adapter not configured: GOOGLE_OAUTH_ACCESS_TOKEN or GCP_BEARER_TOKEN not set"
+            );
+        }
+    } else {
+        debug!(
+            "GCP cloud image GC adapter not configured: GOOGLE_CLOUD_PROJECT or GCP_PROJECT not set"
+        );
+    }
+
+    let azure_subscription = std::env::var("AZURE_SUBSCRIPTION_ID")
+        .ok()
+        .filter(|subscription| !subscription.is_empty());
+    let azure_token = std::env::var("AZURE_ACCESS_TOKEN").ok().filter(|token| !token.is_empty());
+    match (azure_subscription, azure_token) {
+        (Some(subscription_id), Some(token)) => {
+            let resource_group =
+                std::env::var("AZURE_RESOURCE_GROUP").unwrap_or_else(|_| "ah-rg".to_string());
+            let location = std::env::var("AZURE_LOCATION").unwrap_or_else(|_| "eastus".to_string());
+            let endpoint_override =
+                std::env::var("AZURE_ENDPOINT").ok().filter(|endpoint| !endpoint.is_empty());
+            let mut config = AzureVmConfig::new(subscription_id, resource_group, location);
+            config.endpoint_override = endpoint_override;
+            config.bearer_token = Some(token);
+            match AzureVmOrchestrator::new(config) {
+                Ok(orchestrator) => match CloudOrchestratorImageOperations::new(
+                    async_safe_cloud_orchestrator(orchestrator),
+                ) {
+                    Ok(adapter) => operations.push(Arc::new(adapter)),
+                    Err(err) => warn!("Azure managed image GC adapter unavailable: {err:#}"),
+                },
+                Err(err) => warn!("Azure managed image GC adapter unavailable: {err}"),
+            }
+        }
+        _ => debug!(
+            "Azure managed image GC adapter not configured: AZURE_SUBSCRIPTION_ID and AZURE_ACCESS_TOKEN must be set"
+        ),
+    }
+
+    match std::env::var("HCLOUD_TOKEN").ok().filter(|token| !token.is_empty()) {
+        Some(token) => {
+            let location = std::env::var("HCLOUD_LOCATION").unwrap_or_else(|_| "fsn1".to_string());
+            let orchestrator =
+                match std::env::var("HCLOUD_ENDPOINT").ok().filter(|endpoint| !endpoint.is_empty())
+                {
+                    Some(endpoint) => {
+                        HetznerCloudOrchestrator::with_endpoint(token, location, endpoint)
+                    }
+                    None => HetznerCloudOrchestrator::new(token, location),
+                };
+            match CloudOrchestratorImageOperations::new(async_safe_cloud_orchestrator(orchestrator))
+            {
+                Ok(adapter) => operations.push(Arc::new(adapter)),
+                Err(err) => warn!("Hetzner Cloud image GC adapter unavailable: {err:#}"),
+            }
+        }
+        None => debug!("Hetzner Cloud image GC adapter not configured: HCLOUD_TOKEN not set"),
+    }
+
+    match std::env::var("DIGITALOCEAN_TOKEN").ok().filter(|token| !token.is_empty()) {
+        Some(token) => {
+            let region = std::env::var("DO_REGION").unwrap_or_else(|_| "nyc3".to_string());
+            let orchestrator = match std::env::var("DO_ENDPOINT")
+                .ok()
+                .filter(|endpoint| !endpoint.is_empty())
+            {
+                Some(endpoint) => DigitalOceanOrchestrator::with_endpoint(token, region, endpoint),
+                None => DigitalOceanOrchestrator::new(token, region),
+            };
+            match CloudOrchestratorImageOperations::new(async_safe_cloud_orchestrator(orchestrator))
+            {
+                Ok(adapter) => operations.push(Arc::new(adapter)),
+                Err(err) => warn!("DigitalOcean image GC adapter unavailable: {err:#}"),
+            }
+        }
+        None => debug!("DigitalOcean image GC adapter not configured: DIGITALOCEAN_TOKEN not set"),
+    }
+
+    operations
+}
+
+/// Production cloud image GC and restart reconciliation backend.
+pub struct CloudImageGcBackend<S> {
+    store: S,
+    operations: Vec<Arc<dyn ProviderCloudImageOperations>>,
+    orphan_policy: CloudImageOrphanPolicy,
+    max_reconcile_intents: usize,
+}
+
+impl<S> CloudImageGcBackend<S> {
+    pub fn new(store: S, operations: Vec<Arc<dyn ProviderCloudImageOperations>>) -> Self {
+        Self {
+            store,
+            operations,
+            orphan_policy: CloudImageOrphanPolicy::Delete,
+            max_reconcile_intents: 100,
+        }
+    }
+
+    pub fn with_orphan_policy(mut self, orphan_policy: CloudImageOrphanPolicy) -> Self {
+        self.orphan_policy = orphan_policy;
+        self
+    }
+
+    pub fn with_max_reconcile_intents(mut self, max_reconcile_intents: usize) -> Self {
+        self.max_reconcile_intents = max_reconcile_intents.max(1);
+        self
+    }
+
+    pub fn configured_provider_count(&self) -> usize {
+        self.operations.len()
+    }
+
+    fn operation_for(&self, provider: &str) -> Option<&dyn ProviderCloudImageOperations> {
+        self.operations
+            .iter()
+            .find(|operation| operation.provider() == provider)
+            .map(|operation| operation.as_ref())
+    }
+}
+
+#[async_trait::async_trait]
+impl<S> ImageGcBackend for CloudImageGcBackend<S>
+where
+    S: CloudImageIntentStore,
+{
+    async fn reconcile(
+        &self,
+        active_refs: &[ProviderNativeArtifactRef],
+        dry_run: bool,
+    ) -> Result<ImageGcReconcileOutcome> {
+        if dry_run {
+            return Ok(ImageGcReconcileOutcome::default());
+        }
+
+        let mut outcome = ImageGcReconcileOutcome::default();
+        let intents = self.store.list_unfinished_intents().await?;
+        for mut intent in intents.into_iter().take(self.max_reconcile_intents) {
+            let provider = intent.request.provider.clone();
+            let operations = self.operation_for(&provider).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no provider-native cloud image operations configured for unfinished intent '{}' (provider '{}')",
+                    intent.logical_artifact_id,
+                    provider
+                )
+            })?;
+            reconcile_cloud_image_intent(
+                &self.store,
+                operations,
+                active_refs,
+                self.orphan_policy,
+                &mut intent,
+                &mut outcome,
+            )
+            .await?;
+        }
+        Ok(outcome)
+    }
+
+    async fn delete_artifact(
+        &self,
+        artifact: &StartingPointArtifact,
+        _reason: &str,
+        dry_run: bool,
+    ) -> Result<ImageGcDeleteOutcome> {
+        if artifact.kind == StartingPointArtifactKind::FilesystemSnapshot {
+            return Ok(ImageGcDeleteOutcome::default());
+        }
+        if artifact.kind != StartingPointArtifactKind::CloudVmImage {
+            bail!(
+                "cloud image GC backend cannot delete {} artifact '{}' (provider '{}')",
+                artifact.kind.as_str(),
+                artifact.id,
+                artifact.provider_native_artifact_ref.provider,
+            );
+        }
+
+        let provider = &artifact.provider_native_artifact_ref.provider;
+        if dry_run {
+            return Ok(ImageGcDeleteOutcome::default());
+        }
+
+        let operations = self.operation_for(provider).ok_or_else(|| {
+            anyhow::anyhow!(
+                "no provider-native cloud image operations configured for cloud artifact '{}' (provider '{}', reference '{}')",
+                artifact.id,
+                provider,
+                artifact.provider_native_artifact_ref.reference,
+            )
+        })?;
+
+        let deleted =
+            delete_cloud_artifact_refs(operations, artifact).await.with_context(|| {
+                format!(
+                    "delete cloud image reference '{}:{}'",
+                    artifact.provider_native_artifact_ref.provider,
+                    artifact.provider_native_artifact_ref.reference,
+                )
+            })?;
+
+        Ok(ImageGcDeleteOutcome {
+            deleted,
+            reclaimed_actual_size_bytes: deleted.then_some(()).and(artifact.actual_size_bytes),
+            reclaimed_logical_size_bytes: deleted.then_some(()).and(artifact.logical_size_bytes),
+            reclaimed_cloud_storage_cost_micros: deleted.then_some(()).and(
+                artifact
+                    .cloud_storage_cost
+                    .as_ref()
+                    .and_then(|cost| cost.estimated_monthly_storage_cost_micros),
+            ),
+        })
+    }
+}
+
+/// Production image GC backend that routes local and cloud artifacts to their
+/// provider-native operation surfaces.
+pub struct ProductionImageGcBackend<S> {
+    local: LocalImageGcBackend,
+    cloud: CloudImageGcBackend<S>,
+}
+
+impl<S> ProductionImageGcBackend<S> {
+    pub fn new(local: LocalImageGcBackend, cloud: CloudImageGcBackend<S>) -> Self {
+        Self { local, cloud }
+    }
+
+    pub fn configured_cloud_provider_count(&self) -> usize {
+        self.cloud.configured_provider_count()
+    }
+}
+
+impl ProductionImageGcBackend<SqliteCloudImageIntentStore> {
+    pub fn with_default_backends(db: &Database, tenant: &TenantContext) -> Result<Self> {
+        Self::with_default_backends_from_pool(db.pool().clone(), tenant.clone())
+    }
+
+    pub fn with_default_backends_from_pool(
+        pool: sqlx::AnyPool,
+        tenant: TenantContext,
+    ) -> Result<Self> {
+        Ok(Self::new(
+            LocalImageGcBackend::with_default_local_adapters()?,
+            CloudImageGcBackend::new(
+                SqliteCloudImageIntentStore::new(&pool, &tenant),
+                default_provider_cloud_image_operations(),
+            ),
+        ))
+    }
+
+    pub async fn with_default_backends_async(
+        db: &Database,
+        tenant: &TenantContext,
+    ) -> Result<Self> {
+        let pool = db.pool().clone();
+        let tenant = tenant.clone();
+        tokio::task::spawn_blocking(move || Self::with_default_backends_from_pool(pool, tenant))
+            .await
+            .context("constructing production image GC backend on blocking worker")?
+    }
+}
+
+#[async_trait::async_trait]
+impl<S> ImageGcBackend for ProductionImageGcBackend<S>
+where
+    S: CloudImageIntentStore,
+{
+    async fn reconcile(
+        &self,
+        active_refs: &[ProviderNativeArtifactRef],
+        dry_run: bool,
+    ) -> Result<ImageGcReconcileOutcome> {
+        let mut outcome = self.local.reconcile(active_refs, dry_run).await?;
+        merge_reconcile_outcome(
+            &mut outcome,
+            self.cloud.reconcile(active_refs, dry_run).await?,
+        );
+        Ok(outcome)
+    }
+
+    async fn delete_artifact(
+        &self,
+        artifact: &StartingPointArtifact,
+        reason: &str,
+        dry_run: bool,
+    ) -> Result<ImageGcDeleteOutcome> {
+        match artifact.kind {
+            StartingPointArtifactKind::FilesystemSnapshot => Ok(ImageGcDeleteOutcome::default()),
+            StartingPointArtifactKind::CloudVmImage => {
+                self.cloud.delete_artifact(artifact, reason, dry_run).await
+            }
+            StartingPointArtifactKind::OciImage | StartingPointArtifactKind::LocalVmImage => {
+                self.local.delete_artifact(artifact, reason, dry_run).await
+            }
+        }
+    }
+}
+
+fn merge_reconcile_outcome(into: &mut ImageGcReconcileOutcome, other: ImageGcReconcileOutcome) {
+    into.adopted_in_flight_builds += other.adopted_in_flight_builds;
+    into.deleted_orphaned_cloud_images += other.deleted_orphaned_cloud_images;
+    into.stale_locks_removed += other.stale_locks_removed;
+    into.partial_finalizations_removed += other.partial_finalizations_removed;
+    into.stale_create_intents_removed += other.stale_create_intents_removed;
+    if let Some(cost) = other.reclaimed_cloud_storage_cost_micros {
+        into.reclaimed_cloud_storage_cost_micros =
+            Some(into.reclaimed_cloud_storage_cost_micros.unwrap_or(0) + cost);
+    }
+}
+
+async fn reconcile_cloud_image_intent<S>(
+    store: &S,
+    operations: &dyn ProviderCloudImageOperations,
+    active_refs: &[ProviderNativeArtifactRef],
+    orphan_policy: CloudImageOrphanPolicy,
+    intent: &mut CloudImageIntent,
+    outcome: &mut ImageGcReconcileOutcome,
+) -> Result<()>
+where
+    S: CloudImageIntentStore,
+{
+    if let Some(handle) = intent.operation_handle.clone() {
+        match operations.wait_operation(&handle).await? {
+            CloudImageOperationStatus::InProgress => return Ok(()),
+            CloudImageOperationStatus::Failed(message) => {
+                intent.status = CloudImageIntentStatus::Failed;
+                intent.last_error = Some(message);
+                intent.updated_at = chrono::Utc::now();
+                store.put_intent(intent.clone()).await?;
+                return Ok(());
+            }
+            CloudImageOperationStatus::Ready(artifact) => {
+                return reconcile_resolved_cloud_image(
+                    store,
+                    operations,
+                    active_refs,
+                    orphan_policy,
+                    intent,
+                    *artifact,
+                    outcome,
+                )
+                .await;
+            }
+        }
+    }
+
+    let request = CloudImageResolveRequest {
+        provider: intent.request.provider.clone(),
+        target_name: intent.request.target_name.clone(),
+        primary_region: intent.request.primary_region.clone(),
+        reference: intent.artifact.as_ref().map(|artifact| artifact.provider_native_ref.clone()),
+    };
+    if let Some(artifact) = operations.resolve_image(&request).await? {
+        reconcile_resolved_cloud_image(
+            store,
+            operations,
+            active_refs,
+            orphan_policy,
+            intent,
+            artifact,
+            outcome,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn reconcile_resolved_cloud_image<S>(
+    store: &S,
+    operations: &dyn ProviderCloudImageOperations,
+    active_refs: &[ProviderNativeArtifactRef],
+    orphan_policy: CloudImageOrphanPolicy,
+    intent: &mut CloudImageIntent,
+    artifact: CloudImageArtifact,
+    outcome: &mut ImageGcReconcileOutcome,
+) -> Result<()>
+where
+    S: CloudImageIntentStore,
+{
+    if active_refs.iter().any(|reference| {
+        reference.provider == artifact.provider_native_ref.provider
+            && reference.reference == artifact.provider_native_ref.reference
+    }) || orphan_policy == CloudImageOrphanPolicy::Adopt
+    {
+        intent.status = CloudImageIntentStatus::Ready;
+        intent.operation_handle = None;
+        intent.artifact = Some(artifact);
+        intent.last_error = None;
+        intent.updated_at = chrono::Utc::now();
+        store.put_intent(intent.clone()).await?;
+        outcome.adopted_in_flight_builds += 1;
+        return Ok(());
+    }
+
+    let deleted = delete_cloud_artifact_refs_from_cloud_artifact(operations, &artifact).await?;
+    intent.status = CloudImageIntentStatus::Deleted;
+    intent.artifact = Some(artifact);
+    intent.updated_at = chrono::Utc::now();
+    store.put_intent(intent.clone()).await?;
+    if deleted {
+        outcome.deleted_orphaned_cloud_images += 1;
+    }
+    Ok(())
+}
+
+async fn delete_cloud_artifact_refs(
+    operations: &dyn ProviderCloudImageOperations,
+    artifact: &StartingPointArtifact,
+) -> Result<bool> {
+    let mut deleted = false;
+    for replica_ref in replica_refs_from_starting_point_artifact(artifact)? {
+        deleted |= operations.delete_image(&replica_ref).await?.deleted;
+    }
+    deleted |= operations.delete_image(&artifact.provider_native_artifact_ref).await?.deleted;
+    Ok(deleted)
+}
+
+async fn delete_cloud_artifact_refs_from_cloud_artifact(
+    operations: &dyn ProviderCloudImageOperations,
+    artifact: &CloudImageArtifact,
+) -> Result<bool> {
+    let mut deleted = false;
+    for replica_ref in replica_refs_from_cloud_image_artifact(artifact)? {
+        deleted |= operations.delete_image(&replica_ref).await?.deleted;
+    }
+    deleted |= operations.delete_image(&artifact.provider_native_ref).await?.deleted;
+    Ok(deleted)
+}
+
+fn replica_refs_from_starting_point_artifact(
+    artifact: &StartingPointArtifact,
+) -> Result<Vec<ProviderNativeArtifactRef>> {
+    let replicas =
+        decode_cloud_image_replicas_metadata(&artifact.provider_native_artifact_ref.metadata)?;
+    replica_refs(
+        &artifact.provider_native_artifact_ref.provider,
+        &artifact.provider_native_artifact_ref.reference,
+        &artifact.provider_native_artifact_ref.metadata,
+        replicas,
+    )
+}
+
+fn replica_refs_from_cloud_image_artifact(
+    artifact: &CloudImageArtifact,
+) -> Result<Vec<ProviderNativeArtifactRef>> {
+    replica_refs(
+        &artifact.provider_native_ref.provider,
+        &artifact.provider_native_ref.reference,
+        &artifact.provider_native_ref.metadata,
+        artifact.replicas.clone(),
+    )
+}
+
+fn replica_refs(
+    provider: &str,
+    primary_reference: &str,
+    primary_metadata: &std::collections::BTreeMap<String, String>,
+    replicas: Vec<ah_starting_point::CloudImageReplicaStatus>,
+) -> Result<Vec<ProviderNativeArtifactRef>> {
+    let mut refs = Vec::new();
+    for replica in replicas {
+        let Some(native_id) = replica.provider_native_id else {
+            if matches!(
+                replica.state,
+                ah_starting_point::CloudImageReplicaState::Available
+                    | ah_starting_point::CloudImageReplicaState::Replicating
+            ) {
+                bail!(
+                    "cloud image replica in region '{}' is {:?} but has no provider-native id",
+                    replica.region,
+                    replica.state
+                );
+            }
+            continue;
+        };
+        if native_id == primary_reference {
+            continue;
+        }
+        let mut metadata = primary_metadata.clone();
+        metadata.insert("region".to_string(), replica.region);
+        refs.push(ProviderNativeArtifactRef {
+            provider: provider.to_string(),
+            reference: native_id,
+            metadata,
+        });
+    }
+    Ok(refs)
+}
+
+/// Provider-native image reconciliation result.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ImageGcReconcileOutcome {
+    pub adopted_in_flight_builds: u64,
+    pub deleted_orphaned_cloud_images: u64,
+    pub stale_locks_removed: u64,
+    pub partial_finalizations_removed: u64,
+    pub stale_create_intents_removed: u64,
+    pub reclaimed_cloud_storage_cost_micros: Option<u64>,
+}
+
+/// Provider-native image delete result.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ImageGcDeleteOutcome {
+    pub deleted: bool,
+    pub reclaimed_actual_size_bytes: Option<u64>,
+    pub reclaimed_logical_size_bytes: Option<u64>,
+    pub reclaimed_cloud_storage_cost_micros: Option<u64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -201,6 +1306,18 @@ pub struct GcResult {
     pub total_space_reclaimed_bytes: i64,
     /// Starting points that were skipped because they are in use.
     pub skipped_in_use: Vec<String>,
+    /// Starting points skipped because their artifact retention class is protected.
+    pub skipped_protected: Vec<String>,
+    /// Provider-native image artifacts deleted alongside stale DB records.
+    pub deleted_image_artifacts: Vec<GcEntry>,
+    /// Reconciliation and stale-local-artifact cleanup performed by image backends.
+    pub image_reconcile: ImageGcReconcileOutcome,
+    /// Total actual provider storage bytes reclaimed from image backends.
+    pub total_actual_image_bytes_reclaimed: u64,
+    /// Total logical provider image bytes reclaimed from image backends.
+    pub total_logical_image_bytes_reclaimed: u64,
+    /// Estimated monthly cloud storage cost reclaimed in micros, where known.
+    pub total_cloud_storage_cost_reclaimed_micros: Option<u64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -223,6 +1340,108 @@ pub enum GcCommands {
     /// Inspect or remove AH-created ZFS temporary snapshots and clones
     #[command(name = "zfs-snapshots")]
     ZfsSnapshots(GcZfsSnapshotsArgs),
+    /// Unified provider-aware GC over every local resource provider.
+    ///
+    /// Inventories AH-owned resources (FSKit attachments, ZFS clones/snapshots,
+    /// FUSE mounts, devcontainers), **previews by default**, destroys children
+    /// before parents, and applies a creation-time age guard — sharing the same
+    /// provider `destroy` paths the inbox cleanup action and `ah branch rm`
+    /// invoke. Subsumes `ah gc zfs-snapshots` + the FSKit cleanup/reset flow.
+    #[command(name = "resources")]
+    Resources(GcResourcesArgs),
+}
+
+/// Arguments for `ah gc resources` (the unified provider-aware sweep).
+#[derive(Debug, Clone, Args)]
+pub struct GcResourcesArgs {
+    /// Actually destroy matching resources. Without this flag the command is a
+    /// preview (dry run) — nothing is destroyed.
+    #[arg(long)]
+    pub apply: bool,
+
+    /// Only destroy resources at least this many hours old. Resources newer than
+    /// this (or with an unknown creation time) are protected even under --apply.
+    #[arg(long, default_value_t = DEFAULT_ZFS_GC_MIN_AGE_HOURS)]
+    pub min_age_hours: u32,
+
+    /// Output a machine-readable report.
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl GcResourcesArgs {
+    /// Execute the unified provider sweep against this host's local providers.
+    pub async fn run(&self) -> Result<()> {
+        let deployment_id =
+            std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "local".to_string());
+        let providers = local_resource_providers();
+        let min_age = std::time::Duration::from_secs(u64::from(self.min_age_hours) * 3600);
+        let report = gc_providers(
+            &providers,
+            &deployment_id,
+            min_age,
+            std::time::SystemTime::now(),
+            self.apply,
+        )
+        .await
+        .context("unified provider GC failed")?;
+
+        if self.json {
+            let entries: Vec<_> = report
+                .entries
+                .iter()
+                .map(|e| {
+                    serde_json::json!({
+                        "provider": e.provider.as_tag(),
+                        "identity": e.identity,
+                        "resource_kind": e.resource_kind,
+                        "disposition": match &e.disposition {
+                            GcDisposition::Delete => "delete",
+                            GcDisposition::ProtectedTooNew { .. } => "protected_too_new",
+                            GcDisposition::ProtectedUnknownAge => "protected_unknown_age",
+                        },
+                        "destroyed": e.destroyed,
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "applied": report.applied,
+                    "to_delete": report.to_delete(),
+                    "protected": report.protected(),
+                    "entries": entries,
+                }))?
+            );
+        } else if report.entries.is_empty() {
+            println!("No AH-owned resources found.");
+        } else {
+            let mode = if report.applied {
+                "Reclaimed"
+            } else {
+                "Preview (dry run)"
+            };
+            println!("{mode}: {} resource(s) inventoried", report.entries.len());
+            for e in &report.entries {
+                let verb = match &e.disposition {
+                    GcDisposition::Delete if report.applied && e.destroyed => "destroyed",
+                    GcDisposition::Delete => "would delete",
+                    GcDisposition::ProtectedTooNew { .. } => "protected (too new)",
+                    GcDisposition::ProtectedUnknownAge => "protected (age unknown)",
+                };
+                println!(
+                    "  [{}] {} ({}) — {verb}",
+                    e.provider.as_tag(),
+                    e.identity,
+                    e.resource_kind
+                );
+            }
+            if !report.applied {
+                println!("\nRe-run with --apply to destroy the deletable resources.");
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Arguments for `ah gc starting-points`.
@@ -263,6 +1482,10 @@ pub struct GcStartingPointsArgs {
 #[derive(Debug, Clone, Args)]
 pub struct GcZfsSnapshotsArgs {
     /// Actually destroy matching resources. Without this flag the command is a dry run.
+    ///
+    /// Destructive mode still honors `--min-age-hours`; resources that are too
+    /// recent or have missing/unparseable creation times are reported as
+    /// protected instead of being destroyed.
     #[arg(long)]
     pub apply: bool,
 
@@ -270,9 +1493,20 @@ pub struct GcZfsSnapshotsArgs {
     ///
     /// These may be legitimate time-travel snapshots when recorded in the AH
     /// database, so the default sweep only includes temporary workspace
-    /// snapshots (`ah_snapshot_*`) plus AH clone datasets.
+    /// snapshots (`ah_snapshot_*`) plus temporary AH clone datasets.
     #[arg(long)]
     pub include_session_snapshots: bool,
+
+    /// Also include persistent `-ah_branch_` ZFS clone datasets.
+    ///
+    /// Branch clone datasets may be reused by later AH branch operations, so
+    /// they are excluded from the default temporary-resource sweep.
+    #[arg(long)]
+    pub include_branch_clones: bool,
+
+    /// Only destroy resources at least this many hours old. Use 0 for immediate cleanup.
+    #[arg(long, default_value_t = DEFAULT_ZFS_GC_MIN_AGE_HOURS)]
+    pub min_age_hours: u32,
 
     /// Restrict matching resources to this ZFS dataset prefix. Repeatable.
     #[arg(long = "dataset-prefix")]
@@ -289,6 +1523,7 @@ impl GcArgs {
         match self.command {
             GcCommands::StartingPoints(args) => args.run().await,
             GcCommands::ZfsSnapshots(args) => args.run().await,
+            GcCommands::Resources(args) => args.run().await,
         }
     }
 }
@@ -307,8 +1542,11 @@ impl GcStartingPointsArgs {
     /// implementations.
     pub async fn run_with_db(&self, db: &Database) -> Result<()> {
         let verifier = DefaultSnapshotVerifier;
-        let checker = DefaultInUseChecker;
-        self.run_with_db_and_deps(db, &verifier, &checker).await
+        let tenant = TenantContext::default();
+        let checker = SessionStoreInUseChecker::new(db, &tenant);
+        let image_backend =
+            ProductionImageGcBackend::with_default_backends_async(db, &tenant).await?;
+        self.run_with_db_and_deps(db, &verifier, &checker, &image_backend).await
     }
 
     /// Execute GC with full dependency injection for testability.
@@ -321,6 +1559,7 @@ impl GcStartingPointsArgs {
         db: &Database,
         verifier: &dyn SnapshotVerifier,
         checker: &dyn InUseChecker,
+        image_backend: &dyn ImageGcBackend,
     ) -> Result<()> {
         let config = GcConfig {
             tombstone_retention_days: self.tombstone_retention,
@@ -334,7 +1573,8 @@ impl GcStartingPointsArgs {
         let tenant = TenantContext::default();
         let store = StartingPointStore::new(db.pool(), &tenant);
 
-        let result = run_gc(&store, &config, verifier, checker).await?;
+        let result =
+            run_gc_with_image_backend(&store, &config, verifier, checker, image_backend).await?;
 
         if self.json {
             let output = format_gc_json(&result)?;
@@ -353,6 +1593,7 @@ impl GcStartingPointsArgs {
 // ---------------------------------------------------------------------------
 
 const AH_ZFS_TEMP_MOUNT_ROOT: &str = "/tmp/ah-zfs-clones";
+const DEFAULT_ZFS_GC_MIN_AGE_HOURS: u32 = 24;
 
 trait ZfsGcCommandRunner {
     fn zfs_list(&self, resource_type: &str) -> Result<String>;
@@ -452,7 +1693,15 @@ impl ZfsGcCommandRunner for SystemZfsGcCommandRunner {
     fn zfs_list(&self, resource_type: &str) -> Result<String> {
         let output = self
             .run_zfs_command(
-                &["list", "-H", "-t", resource_type, "-o", "name,used"],
+                &[
+                    "list",
+                    "-H",
+                    "-p",
+                    "-t",
+                    resource_type,
+                    "-o",
+                    "name,used,creation",
+                ],
                 ZfsCommandStdout::Piped,
             )
             .map_err(|err| {
@@ -478,7 +1727,15 @@ pub struct ZfsGcResource {
     pub kind: ZfsGcResourceKind,
     pub name: String,
     pub used: Option<String>,
+    pub creation: Option<String>,
+    pub creation_epoch: Option<i64>,
     pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ZfsGcProtectedResource {
+    pub resource: ZfsGcResource,
+    pub protection: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -492,8 +1749,11 @@ pub struct ZfsGcError {
 pub struct ZfsGcReport {
     pub dry_run: bool,
     pub include_session_snapshots: bool,
+    pub include_branch_clones: bool,
+    pub min_age_hours: u32,
     pub dataset_prefixes: Vec<String>,
     pub candidates: Vec<ZfsGcResource>,
+    pub protected: Vec<ZfsGcProtectedResource>,
     pub destroyed: Vec<ZfsGcResource>,
     pub errors: Vec<ZfsGcError>,
 }
@@ -515,11 +1775,18 @@ fn run_zfs_snapshot_gc(
     args: &GcZfsSnapshotsArgs,
     runner: &dyn ZfsGcCommandRunner,
 ) -> Result<ZfsGcReport> {
+    let resources = collect_zfs_gc_candidates(args, runner)?;
+    let (candidates, protected) =
+        partition_zfs_gc_resources_by_age(resources, args.min_age_hours, chrono::Utc::now())?;
+
     let mut report = ZfsGcReport {
         dry_run: !args.apply,
         include_session_snapshots: args.include_session_snapshots,
+        include_branch_clones: args.include_branch_clones,
+        min_age_hours: args.min_age_hours,
         dataset_prefixes: args.dataset_prefixes.clone(),
-        candidates: collect_zfs_gc_candidates(args, runner)?,
+        candidates,
+        protected,
         destroyed: Vec::new(),
         errors: Vec::new(),
     };
@@ -570,34 +1837,92 @@ fn run_zfs_snapshot_gc(
     Ok(report)
 }
 
+fn partition_zfs_gc_resources_by_age(
+    resources: Vec<ZfsGcResource>,
+    min_age_hours: u32,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(Vec<ZfsGcResource>, Vec<ZfsGcProtectedResource>)> {
+    if min_age_hours == 0 {
+        return Ok((resources, Vec::new()));
+    }
+
+    let cutoff = now
+        .checked_sub_signed(chrono::Duration::hours(i64::from(min_age_hours)))
+        .with_context(|| format!("--min-age-hours {min_age_hours} is too large"))?;
+
+    let mut candidates = Vec::new();
+    let mut protected = Vec::new();
+
+    for resource in resources {
+        match zfs_resource_creation_time(&resource) {
+            Some(creation) if creation <= cutoff => candidates.push(resource),
+            Some(creation) => protected.push(ZfsGcProtectedResource {
+                resource,
+                protection: format!(
+                    "creation time {} is newer than --min-age-hours {}",
+                    creation.to_rfc3339(),
+                    min_age_hours
+                ),
+            }),
+            None => {
+                let protection = match resource.creation.as_deref() {
+                    Some(raw) => format!(
+                        "creation time {raw:?} is unparseable; use --min-age-hours 0 for explicit immediate cleanup"
+                    ),
+                    None => {
+                        "creation time is missing; use --min-age-hours 0 for explicit immediate cleanup"
+                            .to_string()
+                    }
+                };
+                protected.push(ZfsGcProtectedResource {
+                    resource,
+                    protection,
+                });
+            }
+        }
+    }
+
+    Ok((candidates, protected))
+}
+
+fn zfs_resource_creation_time(resource: &ZfsGcResource) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::<chrono::Utc>::from_timestamp(resource.creation_epoch?, 0)
+}
+
 fn collect_zfs_gc_candidates(
     args: &GcZfsSnapshotsArgs,
     runner: &dyn ZfsGcCommandRunner,
 ) -> Result<Vec<ZfsGcResource>> {
     let mut candidates = Vec::new();
 
-    for (name, used) in parse_zfs_list_output(&runner.zfs_list("filesystem")?) {
-        let Some(base_dataset) = zfs_clone_base_dataset(&name) else {
+    for entry in parse_zfs_list_output(&runner.zfs_list("filesystem")?) {
+        let Some((base_dataset, clone_kind)) = zfs_clone_base_dataset(&entry.name) else {
             continue;
         };
         if !matches_dataset_prefix(base_dataset, &args.dataset_prefixes) {
             continue;
         }
-        let reason = if name.contains("-ah_branch_") {
-            "AH branch clone dataset".to_string()
-        } else {
-            "AH temporary workspace clone dataset".to_string()
+        if clone_kind == ZfsCloneDatasetKind::Branch && !args.include_branch_clones {
+            continue;
+        }
+        let reason = match clone_kind {
+            ZfsCloneDatasetKind::TemporaryWorkspace => {
+                "AH temporary workspace clone dataset".to_string()
+            }
+            ZfsCloneDatasetKind::Branch => "AH branch clone dataset".to_string(),
         };
         candidates.push(ZfsGcResource {
             kind: ZfsGcResourceKind::Clone,
-            name,
-            used,
+            name: entry.name,
+            used: entry.used,
+            creation: entry.creation,
+            creation_epoch: entry.creation_epoch,
             reason,
         });
     }
 
-    for (name, used) in parse_zfs_list_output(&runner.zfs_list("snapshot")?) {
-        let Some((dataset, snapshot_name)) = name.split_once('@') else {
+    for entry in parse_zfs_list_output(&runner.zfs_list("snapshot")?) {
+        let Some((dataset, snapshot_name)) = entry.name.split_once('@') else {
             continue;
         };
         if !matches_dataset_prefix(dataset, &args.dataset_prefixes) {
@@ -615,8 +1940,10 @@ fn collect_zfs_gc_candidates(
         if let Some(reason) = reason {
             candidates.push(ZfsGcResource {
                 kind: ZfsGcResourceKind::Snapshot,
-                name,
-                used,
+                name: entry.name,
+                used: entry.used,
+                creation: entry.creation,
+                creation_epoch: entry.creation_epoch,
                 reason,
             });
         }
@@ -628,6 +1955,12 @@ fn collect_zfs_gc_candidates(
     Ok(candidates)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZfsCloneDatasetKind {
+    TemporaryWorkspace,
+    Branch,
+}
+
 fn zfs_kind_sort_key(kind: ZfsGcResourceKind) -> u8 {
     match kind {
         ZfsGcResourceKind::Clone => 0,
@@ -635,28 +1968,40 @@ fn zfs_kind_sort_key(kind: ZfsGcResourceKind) -> u8 {
     }
 }
 
-fn parse_zfs_list_output(output: &str) -> Vec<(String, Option<String>)> {
-    output
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let name = fields.next()?.trim();
-            if name.is_empty() {
-                return None;
-            }
-            let used = fields.next().map(|value| value.trim().to_string());
-            Some((name.to_string(), used))
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ZfsListEntry {
+    name: String,
+    used: Option<String>,
+    creation: Option<String>,
+    creation_epoch: Option<i64>,
+}
+
+fn parse_zfs_list_output(output: &str) -> Vec<ZfsListEntry> {
+    // Delegate to the canonical parser in `ah-fs-snapshots` so the reaper
+    // (Task-Resource-Management M2) and this GC command share one source of
+    // truth for the ZFS naming convention rather than each keeping a copy.
+    ah_fs_snapshots::resource_provider::zfs_identity::parse_zfs_list_output(output)
+        .into_iter()
+        .map(|entry| ZfsListEntry {
+            name: entry.name,
+            used: entry.used,
+            creation: entry.creation,
+            creation_epoch: entry.creation_epoch,
         })
         .collect()
 }
 
-fn zfs_clone_base_dataset(name: &str) -> Option<&str> {
-    for marker in ["-ah_clone_", "-ah_branch_"] {
-        if let Some(index) = name.find(marker) {
-            return Some(&name[..index]);
-        }
-    }
-    None
+fn zfs_clone_base_dataset(name: &str) -> Option<(&str, ZfsCloneDatasetKind)> {
+    // Canonical marker detection lives in `ah-fs-snapshots`; map its kind onto
+    // this command's local enum.
+    use ah_fs_snapshots::resource_provider::zfs_identity::ZfsCloneKind;
+    let (base, kind) =
+        ah_fs_snapshots::resource_provider::zfs_identity::zfs_clone_base_dataset(name)?;
+    let kind = match kind {
+        ZfsCloneKind::TemporaryWorkspace => ZfsCloneDatasetKind::TemporaryWorkspace,
+        ZfsCloneKind::Branch => ZfsCloneDatasetKind::Branch,
+    };
+    Some((base, kind))
 }
 
 fn matches_dataset_prefix(dataset: &str, prefixes: &[String]) -> bool {
@@ -693,11 +2038,19 @@ pub fn format_zfs_gc_text(report: &ZfsGcReport) -> String {
     if report.dry_run {
         out.push_str("ZFS Snapshot GC Dry Run\n");
         out.push_str("=======================\n");
-        out.push_str("(no changes were made; pass --apply to destroy candidates)\n\n");
+        out.push_str(
+            "(no changes were made; eligible candidates would be destroyed by --apply; \
+             protected resources would be skipped)\n\n",
+        );
     } else {
         out.push_str("ZFS Snapshot GC Report\n");
         out.push_str("======================\n\n");
     }
+
+    out.push_str(&format!(
+        "Minimum age for destruction: {} hour(s)\n\n",
+        report.min_age_hours
+    ));
 
     if !report.dataset_prefixes.is_empty() {
         out.push_str("Dataset prefixes:\n");
@@ -707,23 +2060,28 @@ pub fn format_zfs_gc_text(report: &ZfsGcReport) -> String {
         out.push('\n');
     }
 
-    if report.candidates.is_empty() {
+    if report.candidates.is_empty() && report.protected.is_empty() {
         out.push_str("No AH-created ZFS temporary snapshots or clones matched.\n");
     } else {
-        out.push_str(&format!("Candidates: {}\n", report.candidates.len()));
+        out.push_str(&format!(
+            "Eligible candidates: {}\n",
+            report.candidates.len()
+        ));
         for candidate in &report.candidates {
-            let kind = match candidate.kind {
-                ZfsGcResourceKind::Clone => "clone",
-                ZfsGcResourceKind::Snapshot => "snapshot",
-            };
-            let used =
-                candidate.used.as_deref().map(|value| format!(" ({value})")).unwrap_or_default();
-            out.push_str(&format!(
-                "  - {kind}: {}{} — {}\n",
-                candidate.name, used, candidate.reason
-            ));
+            out.push_str(&format_zfs_gc_resource_line(candidate, None));
         }
         out.push('\n');
+
+        if !report.protected.is_empty() {
+            out.push_str(&format!("Protected/skipped: {}\n", report.protected.len()));
+            for protected in &report.protected {
+                out.push_str(&format_zfs_gc_resource_line(
+                    &protected.resource,
+                    Some(&protected.protection),
+                ));
+            }
+            out.push('\n');
+        }
     }
 
     if !report.destroyed.is_empty() {
@@ -741,6 +2099,20 @@ pub fn format_zfs_gc_text(report: &ZfsGcReport) -> String {
              needed for time-travel.\n",
         );
     }
+    if !report.include_branch_clones {
+        out.push_str(
+            "Note: -ah_branch_ clone datasets are excluded by default; pass \
+             --include-branch-clones only after confirming persistent branch \
+             workspaces are disposable.\n",
+        );
+    }
+    if report.min_age_hours > 0 {
+        out.push_str(
+            "Note: resources newer than the configured minimum age, or with \
+             missing/unparseable creation times, are protected. Use \
+             --min-age-hours 0 only for explicit immediate cleanup.\n",
+        );
+    }
 
     if !report.errors.is_empty() {
         out.push('\n');
@@ -754,6 +2126,25 @@ pub fn format_zfs_gc_text(report: &ZfsGcReport) -> String {
     }
 
     out
+}
+
+fn format_zfs_gc_resource_line(resource: &ZfsGcResource, protection: Option<&str>) -> String {
+    let kind = match resource.kind {
+        ZfsGcResourceKind::Clone => "clone",
+        ZfsGcResourceKind::Snapshot => "snapshot",
+    };
+    let used = resource.used.as_deref().map(|value| format!(" ({value})")).unwrap_or_default();
+    let creation = resource
+        .creation
+        .as_deref()
+        .map(|value| format!(" created={value}"))
+        .unwrap_or_default();
+    let protection = protection.map(|value| format!("; protected: {value}")).unwrap_or_default();
+
+    format!(
+        "  - {kind}: {}{}{} - {}{}\n",
+        resource.name, used, creation, resource.reason, protection
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -780,7 +2171,23 @@ pub async fn run_gc(
     verifier: &dyn SnapshotVerifier,
     checker: &dyn InUseChecker,
 ) -> Result<GcResult> {
+    let image_backend = DefaultImageGcBackend;
+    run_gc_with_image_backend(store, config, verifier, checker, &image_backend).await
+}
+
+/// Run garbage collection with an explicit provider-native image backend.
+pub async fn run_gc_with_image_backend(
+    store: &StartingPointStore<'_>,
+    config: &GcConfig,
+    verifier: &dyn SnapshotVerifier,
+    checker: &dyn InUseChecker,
+    image_backend: &dyn ImageGcBackend,
+) -> Result<GcResult> {
     let mut result = GcResult::default();
+
+    info!("Phase 0: Reconciling in-flight image builds and stale image artifacts");
+    result.image_reconcile =
+        reconcile_image_artifacts(store, image_backend, config.dry_run).await?;
 
     // Phase 1: Reconciliation sweep — verify all active records against
     // their backing snapshots. Tombstone any whose snapshot is missing.
@@ -792,12 +2199,12 @@ pub async fn run_gc(
         "Phase 2: Purging tombstoned records older than {} days",
         config.tombstone_retention_days
     );
-    purge_expired_tombstones(store, config, &mut result).await?;
+    purge_expired_tombstones(store, config, checker, image_backend, &mut result).await?;
 
     // Phase 3: Remove orphaned starting points (no associated repository).
     if !config.known_repos.is_empty() {
         info!("Phase 3: Removing orphaned starting points");
-        remove_orphaned(store, config, checker, &mut result).await?;
+        remove_orphaned(store, config, checker, image_backend, &mut result).await?;
     } else {
         debug!("Phase 3: Skipping orphan detection (no --known-repos provided)");
     }
@@ -807,19 +2214,19 @@ pub async fn run_gc(
         "Phase 4: Removing starting points older than {} days",
         config.max_age_days
     );
-    remove_stale(store, config, checker, &mut result).await?;
+    remove_stale(store, config, checker, image_backend, &mut result).await?;
 
     // Phase 5: Detect and remove corrupted/incomplete starting points.
     info!("Phase 5: Detecting corrupted/incomplete starting points");
-    remove_corrupted(store, config, checker, &mut result).await?;
+    remove_corrupted(store, config, checker, image_backend, &mut result).await?;
 
     // Phase 6: LRU eviction if total cache exceeds threshold.
     info!("Phase 6: LRU eviction check");
-    lru_eviction(store, config, checker, &mut result).await?;
+    lru_eviction(store, config, checker, image_backend, &mut result).await?;
 
     // Phase 7: Per-repo quota eviction.
     info!("Phase 7: Per-repo quota eviction check");
-    per_repo_quota_eviction(store, config, checker, &mut result).await?;
+    per_repo_quota_eviction(store, config, checker, image_backend, &mut result).await?;
 
     Ok(result)
 }
@@ -843,7 +2250,7 @@ async fn reconciliation_sweep(
         .context("Failed to list active starting points for reconciliation")?;
 
     for record in &active_records {
-        if checker.is_in_use(&record.id).await {
+        if should_skip_for_in_use(record, checker).await {
             debug!(
                 "Skipping in-use starting point {} during reconciliation",
                 record.id
@@ -892,39 +2299,56 @@ async fn reconciliation_sweep(
 async fn purge_expired_tombstones(
     store: &StartingPointStore<'_>,
     config: &GcConfig,
+    checker: &dyn InUseChecker,
+    image_backend: &dyn ImageGcBackend,
     result: &mut GcResult,
 ) -> Result<()> {
-    if config.dry_run {
-        // In dry-run mode, count how many would be purged without actually purging.
-        // We inspect all tombstoned records to determine which ones are past retention.
-        let all_records = store
-            .list_all_including_tombstoned()
-            .await
-            .context("Failed to list all records for dry-run tombstone count")?;
+    let all_records = store
+        .list_all_including_tombstoned()
+        .await
+        .context("Failed to list all records for tombstone purge")?;
 
-        let cutoff =
-            chrono::Utc::now() - chrono::Duration::days(i64::from(config.tombstone_retention_days));
-        let cutoff_str = cutoff.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    let cutoff =
+        chrono::Utc::now() - chrono::Duration::days(i64::from(config.tombstone_retention_days));
+    let cutoff_str = cutoff.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
-        let mut count = 0u64;
-        for record in &all_records {
-            if record.status == "tombstone" {
-                if let Some(ref tombstoned_at) = record.tombstoned_at {
-                    if tombstoned_at <= &cutoff_str {
-                        count += 1;
-                    }
-                }
-            }
+    let mut purged = 0u64;
+    for record in &all_records {
+        if record.status != "tombstone" {
+            continue;
         }
-        result.purged_tombstones = count;
-    } else {
-        let purged = store
-            .purge_tombstoned(config.tombstone_retention_days)
-            .await
-            .context("Failed to purge expired tombstones")?;
-        result.purged_tombstones = purged;
-        info!("Purged {} expired tombstoned records", purged);
+        if record
+            .tombstoned_at
+            .as_ref()
+            .is_none_or(|tombstoned_at| tombstoned_at > &cutoff_str)
+        {
+            continue;
+        }
+        if should_skip_for_in_use(record, checker).await {
+            result.skipped_in_use.push(record.id.clone());
+            continue;
+        }
+        if should_skip_for_retention(record, result) {
+            continue;
+        }
+
+        delete_image_artifact_for_record(
+            record,
+            "expired-tombstone",
+            config,
+            image_backend,
+            result,
+        )
+        .await?;
+        if !config.dry_run {
+            store.delete(&record.id).await.with_context(|| {
+                format!("Failed to purge tombstoned starting point '{}'", record.id)
+            })?;
+        }
+        purged += 1;
     }
+    result.purged_tombstones = purged;
+    info!("Purged {} expired tombstoned records", purged);
 
     Ok(())
 }
@@ -938,6 +2362,7 @@ async fn remove_orphaned(
     store: &StartingPointStore<'_>,
     config: &GcConfig,
     checker: &dyn InUseChecker,
+    image_backend: &dyn ImageGcBackend,
     result: &mut GcResult,
 ) -> Result<()> {
     let active_records = store
@@ -947,9 +2372,12 @@ async fn remove_orphaned(
 
     for record in &active_records {
         if !config.known_repos.contains(&record.repo_url) {
-            if checker.is_in_use(&record.id).await {
+            if should_skip_for_in_use(record, checker).await {
                 debug!("Skipping in-use orphaned starting point {}", record.id);
                 result.skipped_in_use.push(record.id.clone());
+                continue;
+            }
+            if should_skip_for_retention(record, result) {
                 continue;
             }
 
@@ -968,9 +2396,14 @@ async fn remove_orphaned(
             };
 
             if !config.dry_run {
+                delete_image_artifact_for_record(record, "orphaned", config, image_backend, result)
+                    .await?;
                 store.delete(&record.id).await.with_context(|| {
                     format!("Failed to delete orphaned starting point '{}'", record.id)
                 })?;
+            } else {
+                delete_image_artifact_for_record(record, "orphaned", config, image_backend, result)
+                    .await?;
             }
 
             result.total_space_reclaimed_bytes += record.disk_usage_bytes;
@@ -990,6 +2423,7 @@ async fn remove_stale(
     store: &StartingPointStore<'_>,
     config: &GcConfig,
     checker: &dyn InUseChecker,
+    image_backend: &dyn ImageGcBackend,
     result: &mut GcResult,
 ) -> Result<()> {
     let active_records = store
@@ -1002,9 +2436,12 @@ async fn remove_stale(
 
     for record in &active_records {
         if record.created_at <= cutoff_str {
-            if checker.is_in_use(&record.id).await {
+            if should_skip_for_in_use(record, checker).await {
                 debug!("Skipping in-use stale starting point {}", record.id);
                 result.skipped_in_use.push(record.id.clone());
+                continue;
+            }
+            if should_skip_for_retention(record, result) {
                 continue;
             }
 
@@ -1020,9 +2457,14 @@ async fn remove_stale(
             };
 
             if !config.dry_run {
+                delete_image_artifact_for_record(record, "stale", config, image_backend, result)
+                    .await?;
                 store.delete(&record.id).await.with_context(|| {
                     format!("Failed to delete stale starting point '{}'", record.id)
                 })?;
+            } else {
+                delete_image_artifact_for_record(record, "stale", config, image_backend, result)
+                    .await?;
             }
 
             result.total_space_reclaimed_bytes += record.disk_usage_bytes;
@@ -1048,6 +2490,7 @@ async fn remove_corrupted(
     store: &StartingPointStore<'_>,
     config: &GcConfig,
     checker: &dyn InUseChecker,
+    image_backend: &dyn ImageGcBackend,
     result: &mut GcResult,
 ) -> Result<()> {
     let active_records = store
@@ -1057,7 +2500,7 @@ async fn remove_corrupted(
 
     for record in &active_records {
         if let Some(reason) = detect_corruption(record) {
-            if checker.is_in_use(&record.id).await {
+            if should_skip_for_in_use(record, checker).await {
                 debug!("Skipping in-use corrupted starting point {}", record.id);
                 result.skipped_in_use.push(record.id.clone());
                 continue;
@@ -1075,9 +2518,26 @@ async fn remove_corrupted(
             };
 
             if !config.dry_run {
+                delete_image_artifact_for_record(
+                    record,
+                    "corrupted",
+                    config,
+                    image_backend,
+                    result,
+                )
+                .await?;
                 store.delete(&record.id).await.with_context(|| {
                     format!("Failed to delete corrupted starting point '{}'", record.id)
                 })?;
+            } else {
+                delete_image_artifact_for_record(
+                    record,
+                    "corrupted",
+                    config,
+                    image_backend,
+                    result,
+                )
+                .await?;
             }
 
             result.total_space_reclaimed_bytes += record.disk_usage_bytes;
@@ -1106,10 +2566,12 @@ pub fn detect_corruption(record: &StartingPointRecord) -> Option<String> {
         Err(_) => return Some("storage_json is not valid JSON".to_string()),
     };
 
-    // Check 2: storage_json must contain a snapshot_id somewhere in its structure.
-    // The expected format is either `{"FsSnapshot": {"snapshot_id": "..."}}` or
-    // `{"snapshot_id": "..."}`.
+    // Check 2: storage_json must contain either filesystem snapshot metadata
+    // or the image-artifact ownership fields used by image-backed records.
     if !json_contains_key(&storage, "snapshot_id") {
+        if is_valid_image_artifact_storage(&storage) {
+            return None;
+        }
         return Some("storage_json missing snapshot_id".to_string());
     }
 
@@ -1144,6 +2606,180 @@ fn json_contains_key(value: &serde_json::Value, key: &str) -> bool {
     }
 }
 
+fn is_valid_image_artifact_storage(value: &serde_json::Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    object.get("type").and_then(serde_json::Value::as_str) == Some("image-artifact")
+        && object.get("artifact_identity").and_then(serde_json::Value::as_str).is_some()
+        && object.get("provider").and_then(serde_json::Value::as_str).is_some()
+        && object.get("reference").and_then(serde_json::Value::as_str).is_some()
+}
+
+async fn active_image_refs(
+    store: &StartingPointStore<'_>,
+) -> Result<Vec<ProviderNativeArtifactRef>> {
+    let records = store
+        .list_all()
+        .await
+        .context("Failed to list active starting points for image reconciliation")?;
+    let mut refs = Vec::new();
+    for record in &records {
+        if let Some(artifact) = starting_point_record_artifact(record) {
+            if artifact.kind != StartingPointArtifactKind::FilesystemSnapshot {
+                refs.push(artifact.provider_native_artifact_ref);
+            }
+        }
+    }
+    Ok(refs)
+}
+
+/// Run only provider-native image artifact reconciliation for a starting-point
+/// store. Daemon startup uses this narrower hook before admitting new work.
+pub async fn reconcile_image_artifacts(
+    store: &StartingPointStore<'_>,
+    image_backend: &dyn ImageGcBackend,
+    dry_run: bool,
+) -> Result<ImageGcReconcileOutcome> {
+    let active_refs = active_image_refs(store).await?;
+    image_backend
+        .reconcile(&active_refs, dry_run)
+        .await
+        .context("Failed to reconcile image artifacts")
+}
+
+async fn should_skip_for_in_use(record: &StartingPointRecord, checker: &dyn InUseChecker) -> bool {
+    if checker.is_in_use(&record.id).await {
+        return true;
+    }
+    match record.artifact_identity.as_deref() {
+        Some(artifact_identity) => checker.is_artifact_in_use(artifact_identity).await,
+        None => false,
+    }
+}
+
+fn should_skip_for_retention(record: &StartingPointRecord, result: &mut GcResult) -> bool {
+    if record_retention_class(record) == Some(StartingPointRetentionClass::Protected) {
+        debug!(
+            "Skipping protected starting point {} during retention cleanup",
+            record.id
+        );
+        result.skipped_protected.push(record.id.clone());
+        return true;
+    }
+    false
+}
+
+async fn delete_image_artifact_for_record(
+    record: &StartingPointRecord,
+    reason: &str,
+    config: &GcConfig,
+    image_backend: &dyn ImageGcBackend,
+    result: &mut GcResult,
+) -> Result<()> {
+    let artifact = match parse_record_artifact(record)? {
+        Some(artifact) => artifact,
+        None if record_declares_image_artifact(record) => {
+            bail!(
+                "starting point '{}' is image-backed but has no parseable artifact metadata; refusing to delete DB ownership row",
+                record.id
+            );
+        }
+        None => return Ok(()),
+    };
+    if artifact.kind == StartingPointArtifactKind::FilesystemSnapshot {
+        return Ok(());
+    }
+
+    if config.dry_run {
+        result.deleted_image_artifacts.push(GcEntry {
+            id: record.id.clone(),
+            repo_url: record.repo_url.clone(),
+            disk_usage_bytes: record.disk_usage_bytes,
+            reason: format!("image artifact would be deleted: {reason}"),
+        });
+        return Ok(());
+    }
+
+    let outcome = image_backend
+        .delete_artifact(&artifact, reason, config.dry_run)
+        .await
+        .with_context(|| {
+            format!(
+                "Failed to delete image artifact '{}' for starting point '{}'",
+                artifact.id, record.id
+            )
+        })?;
+
+    if outcome.deleted {
+        result.deleted_image_artifacts.push(GcEntry {
+            id: record.id.clone(),
+            repo_url: record.repo_url.clone(),
+            disk_usage_bytes: record.disk_usage_bytes,
+            reason: format!("image artifact deleted: {reason}"),
+        });
+    }
+    if let Some(bytes) = outcome.reclaimed_actual_size_bytes {
+        result.total_actual_image_bytes_reclaimed += bytes;
+    }
+    if let Some(bytes) = outcome.reclaimed_logical_size_bytes {
+        result.total_logical_image_bytes_reclaimed += bytes;
+    }
+    if let Some(cost) = outcome.reclaimed_cloud_storage_cost_micros {
+        result.total_cloud_storage_cost_reclaimed_micros =
+            Some(result.total_cloud_storage_cost_reclaimed_micros.unwrap_or(0) + cost);
+    }
+
+    Ok(())
+}
+
+fn starting_point_record_artifact(record: &StartingPointRecord) -> Option<StartingPointArtifact> {
+    record.artifact_json.as_deref().and_then(|json| serde_json::from_str(json).ok())
+}
+
+fn parse_record_artifact(record: &StartingPointRecord) -> Result<Option<StartingPointArtifact>> {
+    match record.artifact_json.as_deref() {
+        Some(json) => serde_json::from_str(json)
+            .with_context(|| {
+                format!(
+                    "Failed to parse artifact metadata for starting point '{}'",
+                    record.id
+                )
+            })
+            .map(Some),
+        None => Ok(None),
+    }
+}
+
+fn record_declares_image_artifact(record: &StartingPointRecord) -> bool {
+    if record
+        .artifact_kind
+        .as_deref()
+        .is_some_and(|kind| kind != StartingPointArtifactKind::FilesystemSnapshot.as_str())
+    {
+        return true;
+    }
+
+    record
+        .storage_json
+        .parse::<serde_json::Value>()
+        .ok()
+        .and_then(|value| value.get("type").and_then(serde_json::Value::as_str).map(str::to_owned))
+        .is_some_and(|storage_type| storage_type == "image-artifact")
+}
+
+fn record_retention_class(record: &StartingPointRecord) -> Option<StartingPointRetentionClass> {
+    if let Some(artifact) = starting_point_record_artifact(record) {
+        return Some(artifact.retention_class);
+    }
+    match record.retention_class.as_deref() {
+        Some("ephemeral") => Some(StartingPointRetentionClass::Ephemeral),
+        Some("cache") => Some(StartingPointRetentionClass::Cache),
+        Some("protected") => Some(StartingPointRetentionClass::Protected),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Phase 6: LRU eviction
 // ---------------------------------------------------------------------------
@@ -1158,6 +2794,7 @@ async fn lru_eviction(
     store: &StartingPointStore<'_>,
     config: &GcConfig,
     checker: &dyn InUseChecker,
+    image_backend: &dyn ImageGcBackend,
     result: &mut GcResult,
 ) -> Result<()> {
     let active_records = store
@@ -1202,12 +2839,15 @@ async fn lru_eviction(
             break;
         }
 
-        if checker.is_in_use(&record.id).await {
+        if should_skip_for_in_use(record, checker).await {
             debug!(
                 "Skipping in-use starting point {} during LRU eviction",
                 record.id
             );
             result.skipped_in_use.push(record.id.clone());
+            continue;
+        }
+        if should_skip_for_retention(record, result) {
             continue;
         }
 
@@ -1228,12 +2868,17 @@ async fn lru_eviction(
         };
 
         if !config.dry_run {
+            delete_image_artifact_for_record(record, "lru-eviction", config, image_backend, result)
+                .await?;
             store.delete(&record.id).await.with_context(|| {
                 format!(
                     "Failed to delete starting point '{}' during LRU eviction",
                     record.id
                 )
             })?;
+        } else {
+            delete_image_artifact_for_record(record, "lru-eviction", config, image_backend, result)
+                .await?;
         }
 
         current_total -= record.disk_usage_bytes;
@@ -1254,6 +2899,7 @@ async fn per_repo_quota_eviction(
     store: &StartingPointStore<'_>,
     config: &GcConfig,
     checker: &dyn InUseChecker,
+    image_backend: &dyn ImageGcBackend,
     result: &mut GcResult,
 ) -> Result<()> {
     let active_records = store
@@ -1296,12 +2942,15 @@ async fn per_repo_quota_eviction(
                 break;
             }
 
-            if checker.is_in_use(&record.id).await {
+            if should_skip_for_in_use(record, checker).await {
                 debug!(
                     "Skipping in-use starting point {} during per-repo eviction",
                     record.id
                 );
                 result.skipped_in_use.push(record.id.clone());
+                continue;
+            }
+            if should_skip_for_retention(record, result) {
                 continue;
             }
 
@@ -1322,12 +2971,29 @@ async fn per_repo_quota_eviction(
             };
 
             if !config.dry_run {
+                delete_image_artifact_for_record(
+                    record,
+                    "per-repo-quota",
+                    config,
+                    image_backend,
+                    result,
+                )
+                .await?;
                 store.delete(&record.id).await.with_context(|| {
                     format!(
                         "Failed to delete starting point '{}' during per-repo quota eviction",
                         record.id
                     )
                 })?;
+            } else {
+                delete_image_artifact_for_record(
+                    record,
+                    "per-repo-quota",
+                    config,
+                    image_backend,
+                    result,
+                )
+                .await?;
             }
 
             current_repo_total -= record.disk_usage_bytes;
@@ -1362,6 +3028,36 @@ pub fn format_gc_text(result: &GcResult, dry_run: bool) -> String {
     }
 
     // Phase 1: Reconciliation
+    let image_reconcile_total = result.image_reconcile.adopted_in_flight_builds
+        + result.image_reconcile.deleted_orphaned_cloud_images
+        + result.image_reconcile.stale_locks_removed
+        + result.image_reconcile.partial_finalizations_removed
+        + result.image_reconcile.stale_create_intents_removed;
+    if image_reconcile_total > 0 {
+        out.push_str("Image reconciliation:\n");
+        out.push_str(&format!(
+            "  - adopted in-flight builds: {}\n",
+            result.image_reconcile.adopted_in_flight_builds
+        ));
+        out.push_str(&format!(
+            "  - deleted orphaned cloud images: {}\n",
+            result.image_reconcile.deleted_orphaned_cloud_images
+        ));
+        out.push_str(&format!(
+            "  - stale locks removed: {}\n",
+            result.image_reconcile.stale_locks_removed
+        ));
+        out.push_str(&format!(
+            "  - partial finalizations removed: {}\n",
+            result.image_reconcile.partial_finalizations_removed
+        ));
+        out.push_str(&format!(
+            "  - stale create intents removed: {}\n",
+            result.image_reconcile.stale_create_intents_removed
+        ));
+        out.push('\n');
+    }
+
     if !result.tombstoned_missing_snapshots.is_empty() {
         out.push_str(&format!(
             "Tombstoned (missing snapshots): {}\n",
@@ -1468,6 +3164,23 @@ pub fn format_gc_text(result: &GcResult, dry_run: bool) -> String {
         out.push('\n');
     }
 
+    // Image-backed artifacts deleted alongside records.
+    if !result.deleted_image_artifacts.is_empty() {
+        out.push_str(&format!(
+            "Deleted image artifacts: {}\n",
+            result.deleted_image_artifacts.len()
+        ));
+        for entry in &result.deleted_image_artifacts {
+            out.push_str(&format!(
+                "  - {} ({}, {})\n",
+                entry.id,
+                entry.repo_url,
+                format_size(entry.disk_usage_bytes)
+            ));
+        }
+        out.push('\n');
+    }
+
     // Skipped in-use
     if !result.skipped_in_use.is_empty() {
         out.push_str(&format!(
@@ -1480,6 +3193,17 @@ pub fn format_gc_text(result: &GcResult, dry_run: bool) -> String {
         out.push('\n');
     }
 
+    if !result.skipped_protected.is_empty() {
+        out.push_str(&format!(
+            "Skipped (protected retention): {}\n",
+            result.skipped_protected.len()
+        ));
+        for id in &result.skipped_protected {
+            out.push_str(&format!("  - {id}\n"));
+        }
+        out.push('\n');
+    }
+
     // Summary
     let any_action = !result.tombstoned_missing_snapshots.is_empty()
         || result.purged_tombstones > 0
@@ -1487,7 +3211,9 @@ pub fn format_gc_text(result: &GcResult, dry_run: bool) -> String {
         || !result.removed_stale.is_empty()
         || !result.removed_corrupted.is_empty()
         || !result.evicted_lru.is_empty()
-        || !result.evicted_per_repo_quota.is_empty();
+        || !result.evicted_per_repo_quota.is_empty()
+        || !result.deleted_image_artifacts.is_empty()
+        || image_reconcile_total > 0;
 
     if any_action {
         out.push_str(&format!(
@@ -1495,6 +3221,25 @@ pub fn format_gc_text(result: &GcResult, dry_run: bool) -> String {
             format_size(result.total_space_reclaimed_bytes),
             result.total_space_reclaimed_bytes
         ));
+        if result.total_actual_image_bytes_reclaimed > 0 {
+            out.push_str(&format!(
+                "Actual image storage reclaimed: {} ({} bytes)\n",
+                format_bytes(result.total_actual_image_bytes_reclaimed),
+                result.total_actual_image_bytes_reclaimed
+            ));
+        }
+        if result.total_logical_image_bytes_reclaimed > 0 {
+            out.push_str(&format!(
+                "Logical image storage reclaimed: {} ({} bytes)\n",
+                format_bytes(result.total_logical_image_bytes_reclaimed),
+                result.total_logical_image_bytes_reclaimed
+            ));
+        }
+        if let Some(cost) = result.total_cloud_storage_cost_reclaimed_micros {
+            out.push_str(&format!(
+                "Cloud storage cost reclaimed: {cost} micros/month\n"
+            ));
+        }
     } else {
         out.push_str("No starting points needed cleanup.\n");
     }
@@ -1623,7 +3368,7 @@ for arg in "$@"; do
 done
 printf '\n' >> "$AH_FAKE_ZFS_ARGV_LOG"
 if [ "$1" = "-n" ] && [ "$2" = "zfs" ] && [ "$3" = "list" ]; then
-  printf 'pool/work@ah_snapshot_sudo\t4K\n'
+  printf 'pool/work@ah_snapshot_sudo\t4K\t1\n'
   exit 0
 fi
 if [ "$1" = "-n" ] && [ "$2" = "zfs" ] && [ "$3" = "destroy" ]; then
@@ -1643,6 +3388,26 @@ exit 1
         make_executable(&zfs_path);
         make_executable(&sudo_path);
         std::fs::write(argv_log, "").expect("initialize argv log");
+    }
+
+    fn old_zfs_creation_epoch() -> i64 {
+        (chrono::Utc::now() - chrono::Duration::hours(i64::from(DEFAULT_ZFS_GC_MIN_AGE_HOURS) + 1))
+            .timestamp()
+    }
+
+    fn recent_zfs_creation_epoch() -> i64 {
+        (chrono::Utc::now() - chrono::Duration::hours(1)).timestamp()
+    }
+
+    fn default_zfs_gc_args(apply: bool) -> GcZfsSnapshotsArgs {
+        GcZfsSnapshotsArgs {
+            apply,
+            include_session_snapshots: false,
+            include_branch_clones: false,
+            min_age_hours: DEFAULT_ZFS_GC_MIN_AGE_HOURS,
+            dataset_prefixes: Vec::new(),
+            json: false,
+        }
     }
 
     #[cfg(unix)]
@@ -1665,15 +3430,17 @@ exit 1
             &format!("output={output:?}\nargv=\n{argv}"),
         );
 
-        assert_eq!(output, "pool/work@ah_snapshot_sudo\t4K\n");
+        assert_eq!(output, "pool/work@ah_snapshot_sudo\t4K\t1\n");
         assert!(
-            argv.lines().any(|line| line == "zfs\tlist\t-H\t-t\tsnapshot\t-o\tname,used"),
+            argv.lines()
+                .any(|line| line == "zfs\tlist\t-H\t-p\t-t\tsnapshot\t-o\tname,used,creation"),
             "direct zfs list should be attempted first; log={}",
             test_log_path.display()
         );
         assert!(
-            argv.lines()
-                .any(|line| line == "sudo\t-n\tzfs\tlist\t-H\t-t\tsnapshot\t-o\tname,used"),
+            argv.lines().any(|line| {
+                line == "sudo\t-n\tzfs\tlist\t-H\t-p\t-t\tsnapshot\t-o\tname,used,creation"
+            }),
             "sudo -n fallback should retry zfs list; log={}",
             test_log_path.display()
         );
@@ -1710,61 +3477,100 @@ exit 1
     }
 
     #[test]
-    fn zfs_gc_default_excludes_session_snapshots() {
-        let _log = test_log("default-excludes-session");
+    fn zfs_gc_default_excludes_session_snapshots_and_branch_clones() {
+        let _log = test_log("default-excludes-session-and-branch");
+        let old = old_zfs_creation_epoch();
         let runner = FakeZfsRunner::default()
             .with_list(
                 "filesystem",
-                "rpool/ds-ah_clone_ah_1\t128K\nrpool/ds-ah_branch_ah_2\t256K\nrpool/ds-normal\t512K\n",
+                &format!(
+                    "rpool/ds-ah_clone_ah_1\t128K\t{old}\n\
+                     rpool/ds-ah_branch_ah_2\t256K\t{old}\n\
+                     rpool/ds-normal\t512K\t{old}\n"
+                ),
             )
             .with_list(
                 "snapshot",
-                "rpool/ds@ah_snapshot_ah_1\t4K\nrpool/ds@ah_session_ah_2\t8K\nrpool/ds@manual\t16K\n",
+                &format!(
+                    "rpool/ds@ah_snapshot_ah_1\t4K\t{old}\n\
+                     rpool/ds@ah_session_ah_2\t8K\t{old}\n\
+                     rpool/ds@manual\t16K\t{old}\n"
+                ),
             );
-        let args = GcZfsSnapshotsArgs {
-            apply: false,
-            include_session_snapshots: false,
-            dataset_prefixes: Vec::new(),
-            json: false,
-        };
+        let args = default_zfs_gc_args(false);
 
         let report = run_zfs_snapshot_gc(&args, &runner).expect("gc report");
         let names: Vec<&str> = report.candidates.iter().map(|c| c.name.as_str()).collect();
 
         assert_eq!(
             names,
-            vec![
-                "rpool/ds-ah_branch_ah_2",
-                "rpool/ds-ah_clone_ah_1",
-                "rpool/ds@ah_snapshot_ah_1",
-            ]
+            vec!["rpool/ds-ah_clone_ah_1", "rpool/ds@ah_snapshot_ah_1"]
         );
         assert!(
             !names.iter().any(|name| name.contains("@ah_session_")),
             "session snapshots must require --include-session-snapshots"
+        );
+        assert!(
+            !names.iter().any(|name| name.contains("-ah_branch_")),
+            "branch clone datasets must require --include-branch-clones"
+        );
+        assert!(
+            report.protected.is_empty(),
+            "old default candidates should not be age-protected: {:?}",
+            report.protected
         );
         assert!(report.dry_run);
         assert!(runner.commands().is_empty());
     }
 
     #[test]
-    fn zfs_gc_dataset_prefix_filters_candidates() {
-        let _log = test_log("dataset-prefix");
+    fn zfs_gc_include_branch_clones_includes_branch_clone_datasets() {
+        let _log = test_log("include-branch-clones");
+        let old = old_zfs_creation_epoch();
         let runner = FakeZfsRunner::default()
             .with_list(
                 "filesystem",
-                "rpool/keep-ah_clone_ah_1\t128K\nrpool/drop-ah_clone_ah_2\t256K\n",
+                &format!(
+                    "rpool/ds-ah_clone_ah_1\t128K\t{old}\n\
+                     rpool/ds-ah_branch_ah_2\t256K\t{old}\n"
+                ),
+            )
+            .with_list("snapshot", "");
+        let mut args = default_zfs_gc_args(false);
+        args.include_branch_clones = true;
+
+        let report = run_zfs_snapshot_gc(&args, &runner).expect("gc report");
+        let names: Vec<&str> = report.candidates.iter().map(|c| c.name.as_str()).collect();
+
+        assert_eq!(
+            names,
+            vec!["rpool/ds-ah_branch_ah_2", "rpool/ds-ah_clone_ah_1"]
+        );
+        assert!(report.protected.is_empty());
+        assert!(runner.commands().is_empty());
+    }
+
+    #[test]
+    fn zfs_gc_dataset_prefix_filters_candidates() {
+        let _log = test_log("dataset-prefix");
+        let old = old_zfs_creation_epoch();
+        let runner = FakeZfsRunner::default()
+            .with_list(
+                "filesystem",
+                &format!(
+                    "rpool/keep-ah_clone_ah_1\t128K\t{old}\n\
+                     rpool/drop-ah_clone_ah_2\t256K\t{old}\n"
+                ),
             )
             .with_list(
                 "snapshot",
-                "rpool/keep@ah_snapshot_ah_1\t4K\nrpool/drop@ah_snapshot_ah_2\t8K\n",
+                &format!(
+                    "rpool/keep@ah_snapshot_ah_1\t4K\t{old}\n\
+                     rpool/drop@ah_snapshot_ah_2\t8K\t{old}\n"
+                ),
             );
-        let args = GcZfsSnapshotsArgs {
-            apply: false,
-            include_session_snapshots: false,
-            dataset_prefixes: vec!["rpool/keep".to_string()],
-            json: false,
-        };
+        let mut args = default_zfs_gc_args(false);
+        args.dataset_prefixes = vec!["rpool/keep".to_string()];
 
         let report = run_zfs_snapshot_gc(&args, &runner).expect("gc report");
         let names: Vec<&str> = report.candidates.iter().map(|c| c.name.as_str()).collect();
@@ -1778,21 +3584,28 @@ exit 1
     #[test]
     fn zfs_gc_apply_destroys_clones_before_snapshots() {
         let _log = test_log("destroy-order");
+        let old = old_zfs_creation_epoch();
         let runner = FakeZfsRunner::default()
-            .with_list("filesystem", "rpool/ds-ah_clone_ah_1\t128K\n")
-            .with_list("snapshot", "rpool/ds@ah_snapshot_ah_1\t4K\n");
-        let args = GcZfsSnapshotsArgs {
-            apply: true,
-            include_session_snapshots: false,
-            dataset_prefixes: Vec::new(),
-            json: false,
-        };
+            .with_list(
+                "filesystem",
+                &format!("rpool/ds-ah_clone_ah_1\t128K\t{old}\n"),
+            )
+            .with_list(
+                "snapshot",
+                &format!("rpool/ds@ah_snapshot_ah_1\t4K\t{old}\n"),
+            );
+        let args = default_zfs_gc_args(true);
 
         let report = run_zfs_snapshot_gc(&args, &runner).expect("gc report");
         assert!(
             report.errors.is_empty(),
             "unexpected errors: {:?}",
             report.errors
+        );
+        assert!(
+            report.protected.is_empty(),
+            "old resources should not be protected: {:?}",
+            report.protected
         );
         assert_eq!(
             runner.commands(),
@@ -1809,6 +3622,123 @@ exit 1
                 .map(|resource| resource.name.as_str())
                 .collect::<Vec<_>>(),
             vec!["rpool/ds-ah_clone_ah_1", "rpool/ds@ah_snapshot_ah_1"]
+        );
+    }
+
+    #[test]
+    fn zfs_gc_apply_skips_too_recent_resources() {
+        let _log = test_log("apply-skips-too-recent");
+        let old = old_zfs_creation_epoch();
+        let recent = recent_zfs_creation_epoch();
+        let runner = FakeZfsRunner::default()
+            .with_list(
+                "filesystem",
+                &format!(
+                    "rpool/ds-ah_clone_old\t128K\t{old}\n\
+                     rpool/ds-ah_clone_recent\t256K\t{recent}\n"
+                ),
+            )
+            .with_list(
+                "snapshot",
+                &format!("rpool/ds@ah_snapshot_recent\t4K\t{recent}\n"),
+            );
+        let args = default_zfs_gc_args(true);
+
+        let report = run_zfs_snapshot_gc(&args, &runner).expect("gc report");
+        assert!(
+            report.errors.is_empty(),
+            "unexpected errors: {:?}",
+            report.errors
+        );
+        assert_eq!(
+            runner.commands(),
+            vec![
+                vec!["unmount", "rpool/ds-ah_clone_old"],
+                vec!["destroy", "-r", "rpool/ds-ah_clone_old"],
+            ]
+        );
+        assert_eq!(
+            report
+                .destroyed
+                .iter()
+                .map(|resource| resource.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["rpool/ds-ah_clone_old"]
+        );
+        assert_eq!(
+            report
+                .protected
+                .iter()
+                .map(|protected| protected.resource.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["rpool/ds-ah_clone_recent", "rpool/ds@ah_snapshot_recent"]
+        );
+    }
+
+    #[test]
+    fn zfs_gc_apply_protects_missing_or_unparseable_creation_times() {
+        let _log = test_log("apply-protects-missing-unparseable");
+        let runner = FakeZfsRunner::default()
+            .with_list("filesystem", "rpool/ds-ah_clone_missing\t128K\n")
+            .with_list(
+                "snapshot",
+                "rpool/ds@ah_snapshot_bad\t4K\tnot-a-timestamp\n",
+            );
+        let args = default_zfs_gc_args(true);
+
+        let report = run_zfs_snapshot_gc(&args, &runner).expect("gc report");
+        assert!(report.candidates.is_empty());
+        assert!(report.destroyed.is_empty());
+        assert!(runner.commands().is_empty());
+        assert_eq!(
+            report
+                .protected
+                .iter()
+                .map(|protected| protected.resource.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["rpool/ds-ah_clone_missing", "rpool/ds@ah_snapshot_bad"]
+        );
+        assert!(
+            report
+                .protected
+                .iter()
+                .all(|protected| protected.protection.contains("--min-age-hours 0")),
+            "protected resources should explain the explicit cleanup override: {:?}",
+            report.protected
+        );
+    }
+
+    #[test]
+    fn zfs_gc_min_age_zero_allows_immediate_destruction() {
+        let _log = test_log("min-age-zero");
+        let runner = FakeZfsRunner::default()
+            .with_list("filesystem", "rpool/ds-ah_clone_now\t128K\tbad-creation\n")
+            .with_list("snapshot", "rpool/ds@ah_snapshot_now\t4K\n");
+        let mut args = default_zfs_gc_args(true);
+        args.min_age_hours = 0;
+
+        let report = run_zfs_snapshot_gc(&args, &runner).expect("gc report");
+        assert!(
+            report.errors.is_empty(),
+            "unexpected errors: {:?}",
+            report.errors
+        );
+        assert!(report.protected.is_empty());
+        assert_eq!(
+            runner.commands(),
+            vec![
+                vec!["unmount", "rpool/ds-ah_clone_now"],
+                vec!["destroy", "-r", "rpool/ds-ah_clone_now"],
+                vec!["destroy", "rpool/ds@ah_snapshot_now"],
+            ]
+        );
+        assert_eq!(
+            report
+                .destroyed
+                .iter()
+                .map(|resource| resource.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["rpool/ds-ah_clone_now", "rpool/ds@ah_snapshot_now"]
         );
     }
 }

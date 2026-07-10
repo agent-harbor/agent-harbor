@@ -40,6 +40,7 @@ import type {
 } from '~/lib/api';
 import {
   useActivityTimeline,
+  activityCardDedupKey,
   convertSessionEventToCard,
   convertEventsToCards,
   createTimelineFromEvents,
@@ -59,7 +60,7 @@ interface ThoughtContent {
 interface RanContent {
   command: string;
   output: string;
-  exitCode: number;
+  exitCode?: number;
   duration: number;
   pipelineStages?: Array<{
     command: string;
@@ -404,6 +405,16 @@ describe('useActivityTimeline - Event Conversion', () => {
         expect((card!.content as RanContent).exitCode).toBe(1);
       });
 
+      it('test_started_tool_without_exit_code_stays_running', () => {
+        const event = createToolExecutionEvent('bash', { command: 'sleep 60' });
+        const card = convertSessionEventToCard(event);
+
+        const content = card!.content as RanContent;
+        expect(content.command).toBe('sleep 60');
+        expect(content.exitCode).toBeUndefined();
+        expect(Object.prototype.hasOwnProperty.call(content, 'exitCode')).toBe(false);
+      });
+
       it('test_tool_pipeline_stages_captured', () => {
         const event = createToolExecutionEvent(
           'bash',
@@ -625,11 +636,17 @@ describe('useActivityTimeline - Event Conversion', () => {
         expect(card).toBeNull();
       });
 
-      it('test_log_event_returns_null', () => {
+      it('test_log_event_maps_to_orchestration_card_for_live_agent_output', () => {
         const event = createLogEvent('Test log message');
         const card = convertSessionEventToCard(event);
 
-        expect(card).toBeNull();
+        expect(card).not.toBeNull();
+        expect(card!.type).toBe('orchestration');
+        expect(card!.content).toEqual({
+          kind: 'session_log_info',
+          description: 'Test log message',
+          targetSessionId: 'test-session',
+        } satisfies OrchestrationContent);
       });
 
       it('test_plan_event_returns_null', () => {
@@ -660,10 +677,11 @@ describe('useActivityTimeline - Event Conversion', () => {
 
       const cards = convertEventsToCards(events);
 
-      expect(cards).toHaveLength(3);
+      expect(cards).toHaveLength(4);
       expect(cards[0]?.type).toBe('thought');
       expect(cards[1]?.type).toBe('thought');
       expect(cards[2]?.type).toBe('orchestration');
+      expect(cards[3]?.type).toBe('orchestration');
     });
 
     it('test_preserves_event_order', () => {
@@ -690,7 +708,6 @@ describe('useActivityTimeline - Event Conversion', () => {
     it('test_all_non_mappable_events', () => {
       const events: SessionEvent[] = [
         createStatusEvent('running'),
-        createLogEvent('Log 1'),
         createPlanEvent(),
         createDiffEvent('/path'),
       ];
@@ -745,7 +762,7 @@ describe('useActivityTimeline - Event Conversion', () => {
 
       const vm = createTimelineFromEvents(events);
 
-      expect(vm.cardCount).toBe(1);
+      expect(vm.cardCount).toBe(2);
     });
 
     it('test_sse_events_flow_to_viewmodel: SSE events update ActivityTimelineVM state', () => {
@@ -828,6 +845,32 @@ describe('useActivityTimeline - Event Conversion', () => {
 // =============================================================================
 
 describe('useActivityTimeline - Card ID Generation', () => {
+  it('test_activity_card_dedup_key_matches_durable_and_live_log_records', () => {
+    const message = 'Agent process failed: agent process exited unsuccessfully: exit status: 1';
+    const timestamp = 1783347648742;
+    const durableEvent = {
+      type: 'orchestration',
+      kind: 'session_log_info',
+      targetSessionId: 'test-session',
+      description: message,
+      timestamp,
+    } satisfies OrchestrationEvent;
+    const liveEvent: LogEvent = {
+      type: 'log',
+      sessionId: 'test-session',
+      level: 'error',
+      message,
+      ts: new Date(timestamp).toISOString(),
+    };
+
+    const durableCard = convertSessionEventToCard(durableEvent);
+    const liveCard = convertSessionEventToCard(liveEvent);
+
+    expect(durableCard).not.toBeNull();
+    expect(liveCard).not.toBeNull();
+    expect(activityCardDedupKey(durableCard!)).toBe(activityCardDedupKey(liveCard!));
+  });
+
   it('test_unique_ids_for_same_event_type', () => {
     const event1 = createThinkingEvent('First thought');
     const event2 = createThinkingEvent('Second thought');
@@ -1036,11 +1079,12 @@ describe('useActivityTimeline - Integration Scenarios', () => {
 
     const vm = createTimelineFromEvents(events);
 
-    // Only thinking, tool, and edit events should create cards
-    expect(vm.cardCount).toBe(3);
+    // Status events are filtered; log, thinking, tool, and edit events create cards.
+    expect(vm.cardCount).toBe(5);
     expect(vm.getCardCountByType('thought')).toBe(1);
     expect(vm.getCardCountByType('ran')).toBe(1);
     expect(vm.getCardCountByType('edited')).toBe(1);
+    expect(vm.getCardCountByType('orchestration')).toBe(2);
   });
 
   it('test_initial_events_accessor_hydrates_after_mount', async () => {
@@ -1062,6 +1106,52 @@ describe('useActivityTimeline - Integration Scenarios', () => {
             expect(result.timeline().cardCount).toBe(1);
             expect(result.timeline().getCardAt(0)?.type).toBe('orchestration');
             expect(result.isLoading()).toBe(false);
+            dispose();
+            resolve();
+          } catch (error) {
+            dispose();
+            reject(error);
+          }
+        });
+      });
+    });
+  });
+
+  it('test_live_sse_replay_does_not_duplicate_hydrated_log_card', async () => {
+    await new Promise<void>((resolve, reject) => {
+      createRoot(dispose => {
+        const message = 'Agent process failed: agent process exited unsuccessfully: exit status: 1';
+        const timestamp = 1783347648742;
+        let emit: ((event: SessionEvent) => void) | undefined;
+        const result = useActivityTimeline(() => 'test-session', {
+          initialEvents: [
+            {
+              type: 'orchestration',
+              kind: 'session_log_info',
+              targetSessionId: 'test-session',
+              description: message,
+              timestamp,
+            } satisfies OrchestrationEvent,
+          ],
+          subscribeToSessionEvents: (_sessionId, handler) => {
+            emit = handler;
+            return () => undefined;
+          },
+        });
+
+        queueMicrotask(() => {
+          try {
+            expect(emit).toBeDefined();
+            emit?.({
+              type: 'log',
+              sessionId: 'test-session',
+              level: 'error',
+              message,
+              ts: new Date(timestamp).toISOString(),
+            } satisfies LogEvent);
+
+            expect(result.timeline().cardCount).toBe(1);
+            expect(result.timeline().getCardAt(0)?.type).toBe('orchestration');
             dispose();
             resolve();
           } catch (error) {

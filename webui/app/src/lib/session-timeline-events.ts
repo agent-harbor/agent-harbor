@@ -14,7 +14,7 @@ import type { SessionEvent, SessionTimelineResponse } from './api';
 
 type SessionMoment = SessionTimelineResponse['moments'][number];
 
-function eventTimestampSeconds(moment: SessionMoment): number {
+function eventTimestampValue(moment: SessionMoment): number {
   if (typeof moment.eventTimestamp === 'number' && Number.isFinite(moment.eventTimestamp)) {
     return moment.eventTimestamp;
   }
@@ -22,6 +22,11 @@ function eventTimestampSeconds(moment: SessionMoment): number {
     return moment.ts;
   }
   return Math.floor(Date.now() / 1000);
+}
+
+function eventTimestampMillis(moment: SessionMoment): number {
+  const value = eventTimestampValue(moment);
+  return Math.abs(value) >= 1_000_000_000_000 ? value : value * 1000;
 }
 
 function statusFromMoment(moment: SessionMoment): string {
@@ -32,6 +37,8 @@ function statusFromMoment(moment: SessionMoment): string {
 }
 
 function orchestrationKindFromMoment(moment: SessionMoment): string {
+  if (moment.type === 'tool_use') return 'tool_started';
+  if (moment.type === 'tool_result') return 'tool_finished';
   const match = moment.label.match(/^Orchestration\s+(\S+)/i);
   if (match?.[1]) return match[1];
   if (moment.type && moment.type !== 'event') return moment.type;
@@ -51,26 +58,30 @@ export function timelineMomentsToSessionEvents(
   return timeline.moments
     .filter(
       moment =>
-        moment.type === 'status' || moment.type === 'orchestration' || moment.type === 'log',
+        moment.type === 'status' ||
+        moment.type === 'orchestration' ||
+        moment.type === 'log' ||
+        moment.type === 'tool_use' ||
+        moment.type === 'tool_result',
     )
     .map((moment): SessionEvent => {
-      const timestampSeconds = eventTimestampSeconds(moment);
+      const timestampValue = eventTimestampValue(moment);
       if (moment.type === 'status') {
         return {
           type: 'status',
           sessionId: timeline.sessionId,
           status: statusFromMoment(moment),
-          ts: new Date(timestampSeconds * 1000).toISOString(),
+          ts: new Date(eventTimestampMillis(moment)).toISOString(),
         };
       }
 
       if (moment.type === 'log') {
         return {
           type: 'orchestration',
-          kind: 'session_metadata',
+          kind: 'session_log_info',
           targetSessionId: timeline.sessionId,
           description: moment.description ?? moment.label,
-          timestamp: timestampSeconds,
+          timestamp: timestampValue,
         };
       }
 
@@ -79,7 +90,7 @@ export function timelineMomentsToSessionEvents(
         kind: orchestrationKindFromMoment(moment),
         targetSessionId: timeline.sessionId,
         description: moment.description ?? moment.label,
-        timestamp: timestampSeconds,
+        timestamp: timestampValue,
       } as SessionEvent;
     });
 }

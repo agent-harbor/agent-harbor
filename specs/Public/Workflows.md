@@ -94,6 +94,85 @@ Workflow commands can accept arguments:
 - Quoted arguments preserve spaces and special characters
 - Arguments are passed as separate parameters to the script
 
+## Multi-Turn Playbooks
+
+Agent Harbor can script the interaction with a live session over
+multiple turns: `ah session prompt <SESSION_ID> --message <TEXT>`
+(REST: `POST /api/v1/sessions/{id}/prompt`, ACP: `session/prompt`)
+delivers the next prompt to an existing session exactly the way a
+human operator sends a follow-up message. Multi-turn playbooks exploit
+this to defend against a systematic agent failure mode: **agents
+under-deliver on crammed prompts.** A prompt that asks for eight
+deliverables reliably yields shallow versions of three of them; the
+same eight requests delivered as eight consecutive turns, each with a
+single deliverable and its completion criteria, yield full depth on
+all eight. Human operators discover this by having to send "and now do
+X properly" messages; a playbook encodes that message sequence up
+front, and a driver — a script over `ah session prompt`, a
+[Scheduled Task](Scheduled-Tasks.md), or the
+[Manager Agent](Manager-Agent.md) — delivers stage N+1 when stage N's
+artifact exists (and withholds it when it doesn't, which is the
+quality gate).
+
+A playbook file holds the ordered stage prompts separated by
+`--- STAGE ---` delimiter lines; the driver splits on the delimiter
+and sends one segment per turn, inspecting the previous stage's
+deliverable before each send — so it can retry a stage with feedback
+or abort the sequence instead of blindly advancing.
+
+Authoring rules for ah-lib playbooks (prompt templates that span
+multiple turns):
+
+1. **One deliverable per turn.** Each stage segment names exactly one
+   output artifact and its acceptance bar. If a stage description
+   needs the word "also", split it.
+2. **Forbid running ahead.** The initial segment states that depth on
+   the current deliverable beats breadth across stages; later stages
+   must not be attempted early (their prompts arrive with the next
+   turn).
+3. **Each stage is self-sufficient.** The agent may have compacted or
+   lost earlier context; every stage names its input artifacts by
+   path (the previous stages' deliverables) rather than assuming
+   in-context memory. This is the same external-state discipline the
+   Manager Agent uses.
+4. **Reference skills and templates, don't inline them.** Stages load
+   `ah-lib/skills/*` for judgment rules and fill
+   `ah-lib/workflows/*` templates for sub-agent prompts, so the
+   playbook stays a thin sequencing script.
+5. **Gate substantive deliverables with independent review.** Agents
+   don't get specs right on the first try — that is why the
+   iterative-refinement pattern exists
+   (`ah-lib/guides/Iterative-Planning-Pattern.md`,
+   [Iterative-Planning](Iterative-Planning.md)). A playbook stage
+   whose deliverable feeds later decisions (research briefs, options
+   analyses, personas) is followed by a review stage that launches
+   independent reviewer sub-agents (e.g. the
+   `ah-lib/workflows/research-review.md` template: factual
+   spot-checks against live sources, consistency, missing angles,
+   inference quality) plus, where useful, an expansion sub-agent
+   hunting for what the first pass missed. The driver feeds findings
+   back as a fix-it turn before advancing.
+6. **Model and mode are the user's choice, not the playbook's.**
+   Stage prompts are service-agnostic. Each stage may declare a
+   _capability class_ it benefits from — `deep-research` (research
+   sweeps; e.g. ChatGPT Pro / Gemini Deep Research–grade services),
+   `frontier-reasoning` (options analysis, adversarial review),
+   `mechanical` (formatting, collation) — and the user's
+   configuration maps classes to concrete models/services per
+   workspace or per run (the same knob surface as `ah plan
+--service`). Playbooks never hardcode a vendor or model name.
+
+Example: `ah-lib/workflows/commercialization-playbook.md` — an
+eight-stage sequence (product understanding → competitive research →
+precedent research → options → personas → one-pagers → blind test →
+fixes/rollout) in which every stage was originally a separate human
+message in the session that developed the process.
+
+The Manager Agent may also generate follow-up sequences dynamically —
+delivering the next stage prompt when the previous stage's artifact
+lands — which is the same pattern with the script chosen at run time
+instead of authoring time.
+
 ## Environment Setup Directives
 
 ### Syntax

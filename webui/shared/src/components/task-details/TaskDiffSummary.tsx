@@ -9,7 +9,7 @@
  * data directly or fetch it via taskId + apiClient.
  */
 
-import { Show, createResource } from 'solid-js';
+import { Show, createEffect, createSignal } from 'solid-js';
 
 import type { SessionDiffResponse } from '../../api.js';
 import {
@@ -32,23 +32,34 @@ export type TaskDiffSummaryProps =
 export const TaskDiffSummary = (props: TaskDiffSummaryProps) => {
   // If sessionId is provided, fetch the diff data; otherwise use the provided data
   const hasSessionId = () => 'sessionId' in props;
+  const [fetchedData, setFetchedData] = createSignal<SessionDiffResponse | null>(null);
+  let fetchRequestSeq = 0;
 
-  const [fetchedData] = createResource(
-    () => (hasSessionId() ? (props as { sessionId: string }).sessionId : null),
-    async (id: string): Promise<SessionDiffResponse | null> => {
-      const fetchSessionDiff = 'fetchSessionDiff' in props ? props.fetchSessionDiff : undefined;
-      if (!fetchSessionDiff) return null;
-      try {
-        return await fetchSessionDiff(id);
-      } catch {
-        return null;
-      }
-    },
-  );
+  createEffect(() => {
+    const requestSeq = ++fetchRequestSeq;
+    setFetchedData(null);
+    if (!hasSessionId()) return;
+
+    const sessionId = (props as { sessionId: string }).sessionId;
+    const fetchSessionDiff = 'fetchSessionDiff' in props ? props.fetchSessionDiff : undefined;
+    if (!fetchSessionDiff) return;
+
+    void fetchSessionDiff(sessionId)
+      .then(data => {
+        if (requestSeq === fetchRequestSeq) {
+          setFetchedData(data);
+        }
+      })
+      .catch(() => {
+        if (requestSeq === fetchRequestSeq) {
+          setFetchedData(null);
+        }
+      });
+  });
 
   const diffData = (): DiffSummaryStats | null => {
     if ('data' in props) return props.data;
-    return fetchedData() ?? null;
+    return fetchedData();
   };
 
   const vm = () => new TaskDiffSummaryVM(diffData());

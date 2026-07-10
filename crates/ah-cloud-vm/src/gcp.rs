@@ -201,6 +201,25 @@ impl GcpComputeOrchestrator {
         }
         serde_json::from_str(&text).or_else(|_| Ok(serde_json::json!({"raw": text})))
     }
+
+    fn delete_json(&self, url: &str) -> Result<serde_json::Value, VmError> {
+        let mut req = self.http.delete(url);
+        if let Some(tok) = &self.bearer_token {
+            req = req.header("Authorization", format!("Bearer {tok}"));
+        }
+        let resp = req.send().map_err(|e| VmError::OperationFailed(format!("gcp delete: {e}")))?;
+        let status = resp.status();
+        let text = resp.text().map_err(|e| VmError::OperationFailed(format!("read body: {e}")))?;
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(VmError::NotFound(url.to_string()));
+        }
+        if !status.is_success() {
+            return Err(VmError::OperationFailed(format!(
+                "gcp delete returned HTTP {status}: {text}"
+            )));
+        }
+        serde_json::from_str(&text).or_else(|_| Ok(serde_json::json!({"raw": text})))
+    }
 }
 
 impl VmOrchestrator for GcpComputeOrchestrator {
@@ -255,18 +274,17 @@ impl VmOrchestrator for GcpComputeOrchestrator {
 
     fn delete_vm(&self, vm: &VmId, _force: bool) -> Result<(), VmError> {
         let url = self.instances_url(&format!("/{vm}"));
-        let mut req = self.http.delete(&url);
-        if let Some(tok) = &self.bearer_token {
-            req = req.header("Authorization", format!("Bearer {tok}"));
-        }
-        let resp = req.send().map_err(|e| VmError::OperationFailed(format!("gcp delete: {e}")))?;
-        if !resp.status().is_success() {
-            return Err(VmError::OperationFailed(format!(
-                "gcp delete returned HTTP {}",
-                resp.status()
-            )));
-        }
+        self.delete_json(&url)?;
         self.cache.lock().unwrap().remove(vm);
+        Ok(())
+    }
+
+    fn delete_image(&self, image: &str) -> Result<(), VmError> {
+        let url = format!(
+            "{}/projects/{}/global/images/{image}",
+            self.endpoint, self.project
+        );
+        self.delete_json(&url)?;
         Ok(())
     }
 
@@ -350,6 +368,27 @@ impl VmOrchestrator for GcpComputeOrchestrator {
 impl CloudOrchestrator for GcpComputeOrchestrator {
     fn cloud_id(&self) -> &'static str {
         "gcp-compute"
+    }
+
+    fn delete_image_in_region(&self, image: &str, region: Option<&str>) -> Result<(), VmError> {
+        let Some(region) = region.map(str::trim).filter(|region| !region.is_empty()) else {
+            return self.delete_image(image);
+        };
+
+        // GCP Compute custom images are project-global. AH image metadata may
+        // still carry the requested launch zone/region from creation, so allow
+        // the configured zone, its derived region, or the literal global scope.
+        // Any other explicit scope is a mismatch and must not silently become a
+        // global project delete.
+        let configured_region = self.zone.rsplit_once('-').map(|(region, _)| region);
+        if region == "global" || region == self.zone || configured_region == Some(region) {
+            return self.delete_image(image);
+        }
+
+        Err(VmError::OperationFailed(format!(
+            "gcp-compute images are project-global; refusing to delete '{image}' for requested scope '{region}' with orchestrator zone '{}'",
+            self.zone
+        )))
     }
 
     fn create_vm_with_bootstrap(
@@ -935,6 +974,76 @@ mod tests {
         assert!(uris.iter().any(|u| u.ends_with("/start")));
         assert!(uris.iter().any(|u| u.ends_with("/stop")));
         assert!(uris.iter().any(|u| u.ends_with("/vm-1")));
+    }
+
+    #[test]
+    fn delete_image_sends_compute_image_delete_with_auth() {
+        let server = MockServer::start();
+        server.route(
+            Method::Delete,
+            "/projects/ah-test/global/images/custom-delete-me",
+            |_| CannedResponse::ok_json(serde_json::json!({"status": "DONE"})),
+        );
+
+        let orch = make_orch(&server.base_url);
+        orch.delete_image("custom-delete-me").expect("delete image");
+
+        let captured = server.captured();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].method, Method::Delete);
+        assert_eq!(
+            captured[0].uri,
+            "/projects/ah-test/global/images/custom-delete-me"
+        );
+        assert!(
+            captured[0]
+                .headers
+                .get("authorization")
+                .map(|s| s == "Bearer TESTTOKEN")
+                .unwrap_or(false),
+            "auth header missing"
+        );
+    }
+
+    #[test]
+    fn delete_image_in_region_allows_global_image_scope() {
+        let server = MockServer::start();
+        server.route(
+            Method::Delete,
+            "/projects/ah-test/global/images/custom-global-image",
+            |_| CannedResponse::ok_json(serde_json::json!({"status": "DONE"})),
+        );
+
+        let orch = make_orch(&server.base_url);
+        orch.delete_image_in_region("custom-global-image", Some("us-central1"))
+            .expect("configured region should map to global image delete");
+
+        let captured = server.captured();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].method, Method::Delete);
+        assert_eq!(
+            captured[0].uri,
+            "/projects/ah-test/global/images/custom-global-image"
+        );
+    }
+
+    #[test]
+    fn delete_image_in_region_rejects_unrelated_gcp_scope() {
+        let server = MockServer::start();
+        let orch = make_orch(&server.base_url);
+
+        let err = orch
+            .delete_image_in_region("custom-global-image", Some("europe-west1"))
+            .expect_err("unrelated explicit scope should fail closed");
+
+        assert!(
+            matches!(err, VmError::OperationFailed(ref message) if message.contains("project-global")),
+            "unexpected error: {err}"
+        );
+        assert!(
+            server.captured().is_empty(),
+            "rejected scope must not issue a global delete"
+        );
     }
 
     /// S5: GCP `requestId` must be a valid RFC 4122 UUID derived DETERMINISTICALLY

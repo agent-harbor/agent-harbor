@@ -24,6 +24,8 @@ endpoints:
     scenarios: [complete-rest-m1-task-details-prompt-and-stop]
   - endpoint: GET /api/v1/tasks/{id}/sessions
     scenarios: [complete-rest-m1-task-details-prompt-and-stop]
+  - endpoint: GET /api/v1/tasks/{id}/events
+    scenarios: [complete-rest-m1-task-details-prompt-and-stop]
   - endpoint: POST /api/v1/tasks/{id}/pause
     scenarios: [complete-rest-m2-pause-resume-task, complete-rest-m18-cli-blackbox-against-server]
   - endpoint: POST /api/v1/tasks/{id}/resume
@@ -377,6 +379,14 @@ endpoints:
     scenarios: [complete-rest-starting-points]
   - endpoint: DELETE /api/v1/starting-points/{id}
     scenarios: [complete-rest-starting-points]
+  - endpoint: GET /api/v1/starting-points/gc/status
+    scenarios: [complete-rest-starting-point-maintenance-status]
+  - endpoint: GET /api/v1/starting-points/branch-maintenance/status
+    scenarios: [complete-rest-starting-point-maintenance-status]
+  - endpoint: POST /api/v1/starting-points/branch-maintenance/refresh
+    scenarios: [complete-rest-starting-point-maintenance-refresh]
+  - endpoint: POST /api/v1/starting-points/branch-maintenance/webhook
+    scenarios: [complete-rest-starting-point-maintenance-refresh]
   - endpoint: GET /api/v1/platform/capabilities
     scenarios: [complete-rest-harness-foundation]
   - endpoint: GET /api/v1/analytics

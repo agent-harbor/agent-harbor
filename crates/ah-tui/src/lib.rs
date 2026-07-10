@@ -14,6 +14,7 @@ pub mod error;
 pub mod event;
 pub mod golden;
 pub mod msg;
+pub mod native_tui_question_pipe;
 pub mod record;
 pub mod replay;
 pub mod scheduled_tasks;

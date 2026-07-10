@@ -488,6 +488,10 @@ class MockAdapter {
   async *startDeepResearch(frame, prompt, options) {
     yield* this.submitPrompt(frame, prompt, options);
   }
+
+  conversationIdFromUrl(url) {
+    return new URL(url).pathname.split('/').filter(Boolean).at(-1) ?? null;
+  }
 }
 
 export class ChatServiceAdapter {}
@@ -2051,6 +2055,74 @@ test.describe('modern browser automation path', () => {
       }
 
       expect(state.paintInvalidations).toBe(2);
+      expect(state.capturePageCalls).toBe(0);
+    });
+  });
+
+  test('sessionEvalScript can prefer Playwright screenshots for waited offscreen captures', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('screenshot-profile-playwright');
+      const stalePaintBytes = Buffer.from('stale-loading-frame');
+      const screenshotBytes = Buffer.from('playwright-current-dom-frame');
+      state.paintFrameQueue.push(variedPaintFrame(stalePaintBytes));
+      (
+        server as {
+          attachPlaywrightToBrowserInstance: () => Promise<unknown>;
+        }
+      ).attachPlaywrightToBrowserInstance = async () => ({
+        waitForLoadState: async () => undefined,
+        screenshot: async () => screenshotBytes,
+        $: async () => null,
+      });
+
+      try {
+        const openMessages = await invokeRpc(
+          server,
+          'sessionOpen',
+          {
+            profile: profilePath,
+            options: {
+              startUrl: 'about:blank',
+              headless: true,
+              timeout: 300000,
+            },
+          },
+          115,
+        );
+        const openResponse = rpcResponse(openMessages, 115);
+        expect(openResponse.result).toEqual(expect.any(String));
+
+        const evalMessages = await invokeRpc(
+          server,
+          'sessionEvalScript',
+          {
+            instance_id: openResponse.result,
+            profile: { name: 'screenshot-profile-playwright', root: profilePath },
+            script:
+              'const shot = await browser.screenshot("shot.png", { preferPlaywright: true }); return shot.path;',
+            options: { timeoutMs: 1000 },
+          },
+          116,
+        );
+
+        const evalResponse = rpcResponse(evalMessages, 116);
+        expect(evalResponse.result).toMatchObject({
+          result: 'shot.png',
+          artifacts: [
+            {
+              path: 'shot.png',
+              mime: 'image/png',
+              bytes: screenshotBytes.length,
+              body_base64: screenshotBytes.toString('base64'),
+            },
+          ],
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      expect(state.paintInvalidations).toBe(0);
       expect(state.capturePageCalls).toBe(0);
     });
   });

@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
@@ -54,6 +55,10 @@ pub struct PostedTask {
 pub struct TaskHistory {
     pub session_ids: Vec<String>,
     pub total_events: usize,
+    pub event_count_by_session: HashMap<String, usize>,
+    pub statuses_by_session: HashMap<String, Vec<String>>,
+    pub text_by_session: HashMap<String, String>,
+    pub card_kinds_by_session: HashMap<String, HashSet<ActivityCardKind>>,
     pub statuses: Vec<String>,
     pub decoded_text: String,
 }
@@ -66,6 +71,7 @@ pub struct TaskHistoryBySession {
     pub decoded_text: String,
     pub event_count_by_session: HashMap<String, usize>,
     pub text_by_session: HashMap<String, String>,
+    pub roles_by_session: HashMap<String, String>,
     pub branch_ids: HashSet<String>,
 }
 
@@ -217,44 +223,138 @@ pub async fn parse_all_page_objects(host: &mut dyn EditorHost) -> Result<PageObj
     })
 }
 
+fn selected_session_id(parsed: &PageObjectParse) -> Result<&str> {
+    parsed
+        .panel
+        .selected_session_id
+        .as_deref()
+        .context("panel did not expose selectedSessionId")
+}
+
+fn selected_timeline_event_count(parsed: &PageObjectParse, daemon: &TaskHistory) -> Result<usize> {
+    let selected_session_id = selected_session_id(parsed)?;
+    daemon
+        .event_count_by_session
+        .get(selected_session_id)
+        .copied()
+        .with_context(|| {
+            format!(
+                "selected session {selected_session_id} missing from daemon history counts: {:?}",
+                daemon.event_count_by_session
+            )
+        })
+}
+
+fn selected_session_statuses<'a>(
+    parsed: &PageObjectParse,
+    daemon: &'a TaskHistory,
+) -> Result<&'a [String]> {
+    let selected_session_id = selected_session_id(parsed)?;
+    daemon
+        .statuses_by_session
+        .get(selected_session_id)
+        .map(Vec::as_slice)
+        .with_context(|| {
+            format!(
+                "selected session {selected_session_id} missing from daemon status map: {:?}",
+                daemon.statuses_by_session
+            )
+        })
+}
+
+fn selected_session_text<'a>(parsed: &PageObjectParse, daemon: &'a TaskHistory) -> Result<&'a str> {
+    let selected_session_id = selected_session_id(parsed)?;
+    daemon
+        .text_by_session
+        .get(selected_session_id)
+        .map(String::as_str)
+        .with_context(|| {
+            format!(
+                "selected session {selected_session_id} missing from daemon text map: {:?}",
+                daemon.text_by_session.keys().collect::<Vec<_>>()
+            )
+        })
+}
+
+fn selected_session_card_kinds<'a>(
+    parsed: &PageObjectParse,
+    daemon: &'a TaskHistory,
+) -> Result<&'a HashSet<ActivityCardKind>> {
+    let selected_session_id = selected_session_id(parsed)?;
+    daemon.card_kinds_by_session.get(selected_session_id).with_context(|| {
+        format!(
+            "selected session {selected_session_id} missing from daemon kind map: {:?}",
+            daemon.card_kinds_by_session.keys().collect::<Vec<_>>()
+        )
+    })
+}
+
 /// Re-parse the editor page objects and re-snapshot the daemon history until
-/// the panel's rendered timeline `event_count` matches the daemon's
-/// `total_events`, returning both once they converge.
+/// the panel's rendered timeline `event_count` matches the selected daemon
+/// session's history count, returning both once they converge.
 ///
 /// Sub-agent fan-out (child sessions wrapping their events into the parent
 /// session via `register_parent_session`) is asynchronous, so the parent's
 /// `total_count` keeps growing for a fraction of a second after the terminal
-/// status event lands, and the editor panel needs at least one refresh cycle
-/// to render each new burst. A single parse/snapshot pair therefore races
-/// against both sides and can observe the panel mid-render (e.g. `parsed=55,
-/// daemon=66`). Polling both until they agree pins the comparison to the
-/// converged state without weakening the equality assertion. The deadline is
-/// the same generous budget used for the rest of this pipeline so a loaded CI
-/// host still converges.
+/// status event lands, and the editor panel needs at least one refresh cycle to
+/// render each new burst. The side panel intentionally renders only the
+/// selected stream in its timeline while task rows expose every task session, so
+/// the convergence target is the selected session count rather than the
+/// task-wide aggregate. A single parse/snapshot pair still races against both
+/// sides and can observe the panel mid-render. Polling until they agree pins the
+/// comparison to the converged state without weakening the stream assertion.
+/// The deadline is the same generous budget used for the rest of this pipeline
+/// so a loaded CI host still converges.
 pub async fn parse_until_timeline_matches_daemon(
     host: &mut RealPanelHost,
     harness: &ScenarioHarness,
     task_id: &str,
 ) -> Result<(PageObjectParse, TaskHistory)> {
     let deadline = Instant::now() + Duration::from_millis(PANEL_CONVERGENCE_TIMEOUT_MS);
+    let mut last_missing_selected_session = None;
     loop {
         // Snapshot the daemon first, then the panel. The panel reads its
         // timeline live, so parsing after the daemon snapshot means the panel
-        // can only be at or ahead of `daemon.total_events` — never behind it
-        // for a reason other than not-yet-rendered events.
+        // can observe a newer selected stream than this daemon snapshot
+        // contains. Treat that as another convergence state and retry with a
+        // fresh task-session snapshot instead of failing the first miss.
         let daemon = all_task_history(harness, task_id).await?;
         // Force a fresh editor query each iteration; `read_state` memoises.
         host.invalidate_cache();
         let parsed = parse_all_page_objects(host).await?;
-        if parsed.activity_timeline.event_count == daemon.total_events {
+        let selected_session = parsed.panel.selected_session_id.clone();
+        let expected_events = match selected_timeline_event_count(&parsed, &daemon) {
+            Ok(expected_events) => expected_events,
+            Err(err) => {
+                last_missing_selected_session = Some(format!("{err:#}"));
+                if Instant::now() >= deadline {
+                    bail!(
+                        "timed out waiting for selected panel session to appear in daemon history: \
+                         selected_session={selected_session:?}, daemon_sessions={:?}, last_error={}",
+                        daemon.session_ids,
+                        last_missing_selected_session.as_deref().unwrap_or("unknown")
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+        };
+        let focused_status = parsed.focused_task.status.clone();
+        if parsed.activity_timeline.event_count == expected_events
+            && focused_status.as_deref() == Some("completed")
+        {
             return Ok((parsed, daemon));
         }
         if Instant::now() >= deadline {
             bail!(
                 "timed out waiting for panel timeline to catch up to daemon history: \
-                 parsed={}, daemon={}",
+                 parsed={}, selected_daemon={}, task_daemon={}, selected_session={:?}, focused_status={:?}, last_missing_selected_session={:?}",
                 parsed.activity_timeline.event_count,
-                daemon.total_events
+                expected_events,
+                daemon.total_events,
+                selected_session,
+                focused_status,
+                last_missing_selected_session
             );
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -580,6 +680,7 @@ pub async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Resul
     let client = http_client()?;
     let deadline = Instant::now() + TASK_HISTORY_TERMINAL_TIMEOUT;
     loop {
+        let task_status = task_status(&client, harness, task_id).await?;
         let sessions: Value = client
             .get(format!(
                 "{}/api/v1/tasks/{task_id}/sessions",
@@ -587,7 +688,12 @@ pub async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Resul
             ))
             .send()
             .await
-            .context("requesting task sessions")?
+            .with_context(|| {
+                format!(
+                    "requesting task sessions ({})",
+                    harness.daemon_liveness_summary()
+                )
+            })?
             .error_for_status()
             .context("task sessions status")?
             .json()
@@ -605,6 +711,10 @@ pub async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Resul
 
         let mut decoded_text_parts = Vec::new();
         let mut statuses = Vec::new();
+        let mut event_count_by_session = HashMap::new();
+        let mut statuses_by_session = HashMap::new();
+        let mut text_by_session = HashMap::new();
+        let mut card_kinds_by_session = HashMap::new();
         let mut total_events = 0usize;
         let mut terminal = false;
         for session_id in &session_ids {
@@ -622,35 +732,82 @@ pub async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Resul
                 .json()
                 .await
                 .with_context(|| format!("parsing history for {session_id}"))?;
-            total_events += history["total_count"].as_u64().unwrap_or_default() as usize;
+            let count = history["total_count"].as_u64().unwrap_or_default() as usize;
+            event_count_by_session.insert(session_id.clone(), count);
+            total_events += count;
+            let mut session_statuses = Vec::new();
+            let mut session_text_parts = Vec::new();
+            let mut session_card_kinds = HashSet::new();
             for event in history["events"].as_array().into_iter().flatten() {
                 collect_decoded_text(event, &mut decoded_text_parts);
-                if event["type"].as_str() == Some("status") {
-                    if let Some(status) = event["status"].as_str() {
+                collect_decoded_text(event, &mut session_text_parts);
+                let effective_event = effective_session_event(event);
+                if let Some(event_type) = effective_event["type"].as_str() {
+                    session_card_kinds.insert(ActivityCardKind::from_event_type(event_type));
+                }
+                if effective_event["type"].as_str() == Some("status") {
+                    if let Some(status) = effective_event["status"].as_str() {
                         if !statuses.iter().any(|existing| existing == status) {
                             statuses.push(status.to_owned());
+                        }
+                        if !session_statuses.iter().any(|existing| existing == status) {
+                            session_statuses.push(status.to_owned());
                         }
                         terminal |=
                             matches!(status, "completed" | "failed" | "cancelled" | "stopped");
                     }
                 }
             }
+            statuses_by_session.insert(session_id.clone(), session_statuses);
+            text_by_session.insert(session_id.clone(), session_text_parts.join("\n"));
+            card_kinds_by_session.insert(session_id.clone(), session_card_kinds);
         }
 
         let output = TaskHistory {
             session_ids,
             total_events,
+            event_count_by_session,
+            statuses_by_session,
+            text_by_session,
+            card_kinds_by_session,
             statuses,
             decoded_text: decoded_text_parts.join("\n"),
         };
-        if output.total_events > 0 && terminal {
+        if output.total_events > 0 && terminal && is_terminal_task_status(&task_status) {
             return Ok(output);
         }
         if Instant::now() >= deadline {
-            bail!("timed out waiting for daemon task history; last={output:?}");
+            bail!(
+                "timed out waiting for daemon task history; task_status={task_status:?}, last={output:?}"
+            );
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+async fn task_status(
+    client: &reqwest::Client,
+    harness: &ScenarioHarness,
+    task_id: &str,
+) -> Result<String> {
+    let task: Value = client
+        .get(format!(
+            "{}/api/v1/tasks/{task_id}",
+            harness.daemon_base_url()
+        ))
+        .send()
+        .await
+        .with_context(|| format!("requesting task {task_id} for history convergence"))?
+        .error_for_status()
+        .with_context(|| format!("task status for {task_id}"))?
+        .json()
+        .await
+        .with_context(|| format!("parsing task {task_id} status"))?;
+    Ok(task.get("status").and_then(Value::as_str).unwrap_or("").to_owned())
+}
+
+fn is_terminal_task_status(status: &str) -> bool {
+    matches!(status, "completed" | "failed" | "cancelled" | "stopped")
 }
 
 pub async fn task_history_until(
@@ -779,7 +936,12 @@ pub async fn task_history_observing(
             ))
             .send()
             .await
-            .context("requesting task sessions")?
+            .with_context(|| {
+                format!(
+                    "requesting task sessions ({})",
+                    harness.daemon_liveness_summary()
+                )
+            })?
             .error_for_status()
             .context("task sessions status")?
             .json()
@@ -788,12 +950,16 @@ pub async fn task_history_observing(
 
         let mut session_ids = Vec::new();
         let mut branch_ids = HashSet::new();
+        let mut roles_by_session = HashMap::new();
         for session in sessions["sessions"]
             .as_array()
             .context("task sessions did not contain sessions[]")?
         {
             if let Some(id) = session["id"].as_str() {
                 session_ids.push(id.to_owned());
+                if let Some(role) = session["role"].as_str().filter(|role| !role.is_empty()) {
+                    roles_by_session.insert(id.to_owned(), role.to_owned());
+                }
             }
             if let Some(branch) = session["agentfsBranchId"]
                 .as_str()
@@ -856,6 +1022,7 @@ pub async fn task_history_observing(
             decoded_text: decoded_text_parts.join("\n"),
             event_count_by_session,
             text_by_session,
+            roles_by_session,
             branch_ids,
         };
         let has_sessions = output.session_ids.len() >= min_sessions;
@@ -888,13 +1055,49 @@ pub async fn task_sessions(harness: &ScenarioHarness, task_id: &str) -> Result<V
         ))
         .send()
         .await
-        .context("requesting task sessions")?
+        .with_context(|| {
+            format!(
+                "requesting task sessions ({})",
+                harness.daemon_liveness_summary()
+            )
+        })?
         .error_for_status()
         .context("task sessions status")?
         .json()
         .await
         .context("parsing task sessions")?;
     Ok(value["sessions"].clone())
+}
+
+pub async fn task_status_until(
+    harness: &ScenarioHarness,
+    task_id: &str,
+    expected_status: &str,
+) -> Result<Value> {
+    let client = http_client()?;
+    let deadline = Instant::now() + TASK_HISTORY_OBSERVING_TIMEOUT;
+    loop {
+        let task: Value = client
+            .get(format!(
+                "{}/api/v1/tasks/{task_id}",
+                harness.daemon_base_url()
+            ))
+            .send()
+            .await
+            .with_context(|| format!("requesting task {task_id}"))?
+            .error_for_status()
+            .with_context(|| format!("task status for {task_id}"))?
+            .json()
+            .await
+            .with_context(|| format!("parsing task {task_id}"))?;
+        if task.get("status").and_then(Value::as_str) == Some(expected_status) {
+            return Ok(task);
+        }
+        if Instant::now() >= deadline {
+            bail!("timed out waiting for task {task_id} status {expected_status}; last={task}");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 pub async fn task_diff_files(harness: &ScenarioHarness, task_id: &str) -> Result<Vec<String>> {
@@ -947,11 +1150,14 @@ pub fn assert_page_objects_match_daemon(
         "focused task status should be completed: {:?}",
         parsed.focused_task
     );
+    let expected_timeline_events = selected_timeline_event_count(parsed, daemon)?;
     ensure!(
-        parsed.activity_timeline.event_count == daemon.total_events,
-        "timeline event count should match daemon history: parsed={}, daemon={}",
+        parsed.activity_timeline.event_count == expected_timeline_events,
+        "timeline event count should match selected daemon stream history: parsed={}, selected_daemon={}, task_daemon={}, selected_session={:?}",
         parsed.activity_timeline.event_count,
-        daemon.total_events
+        expected_timeline_events,
+        daemon.total_events,
+        parsed.panel.selected_session_id
     );
 
     let daemon_session_ids: HashSet<_> = daemon.session_ids.iter().map(String::as_str).collect();
@@ -973,10 +1179,10 @@ pub fn assert_page_objects_match_daemon(
         .filter(|card| card.event_type == "status")
         .filter_map(|card| card.summary.strip_prefix("Status: "))
         .collect::<HashSet<_>>();
-    for expected_status in &daemon.statuses {
+    for expected_status in selected_session_statuses(parsed, daemon)? {
         ensure!(
             rendered_statuses.contains(expected_status.as_str()),
-            "rendered statuses should include daemon status {expected_status}: {:?}",
+            "rendered statuses should include selected daemon status {expected_status}: {:?}",
             rendered_statuses
         );
     }
@@ -987,29 +1193,29 @@ pub fn assert_page_objects_match_daemon(
         .iter()
         .map(|card| card.kind.clone())
         .collect::<HashSet<_>>();
-    for expected_kind in [
-        ActivityCardKind::Edited,
-        ActivityCardKind::Log,
-        ActivityCardKind::Status,
-        ActivityCardKind::ToolResult,
-    ] {
+    for expected_kind in selected_session_card_kinds(parsed, daemon)? {
         ensure!(
-            card_kinds.contains(&expected_kind),
-            "missing expected card kind {expected_kind:?}: {card_kinds:?}"
+            card_kinds.contains(expected_kind),
+            "missing selected-stream card kind {expected_kind:?}: {card_kinds:?}"
         );
     }
 
-    parsed.activity_timeline.assert_card_sequence(&[
+    let scenario_snippets = [
         "implementation-review pipeline",
         EXPECTED_FILE,
         "Review approved",
         "Supervisor marked ide-task-single-001",
-    ])?;
-    for snippet in [
-        EXPECTED_FILE,
-        "Review approved",
-        "Supervisor marked ide-task-single-001",
-    ] {
+    ];
+    let selected_text = selected_session_text(parsed, daemon)?;
+    let selected_snippets = scenario_snippets
+        .iter()
+        .copied()
+        .filter(|snippet| selected_text.contains(snippet))
+        .collect::<Vec<_>>();
+    if !selected_snippets.is_empty() {
+        parsed.activity_timeline.assert_card_sequence(&selected_snippets)?;
+    }
+    for snippet in scenario_snippets {
         ensure!(
             daemon.decoded_text.contains(snippet),
             "daemon history should contain scenario snippet {snippet:?}"
@@ -1144,17 +1350,10 @@ async fn run_emacs_side_panel_state(
     let tmp_dir = repo.join(".tmp").join("codex-tmp");
     std::fs::create_dir_all(&tmp_dir).with_context(|| format!("creating {}", tmp_dir.display()))?;
 
-    // The Emacs side-panel parser asserts a card-sequence that includes the
-    // reviewer's "Review approved" and the supervisor's "Supervisor marked …"
-    // outputs. `agent-harbor-e2e-wait-single` only blocks until
-    // `focusedStatus == "completed"` — which can flip as soon as the very
-    // first session-level "completed" status lands, well before all of the
-    // expected timeline cards have been rendered. Use the more general
-    // `agent-harbor-e2e--wait-state` (the same primitive the page-object
-    // Neovim variant uses) and require the same timeline snippets that
-    // `assert_page_objects_match_daemon` later checks for, so this fetch
-    // returns only after the panel has converged on the full event stream.
-    let required_texts: &[&str] = &["Review approved", "Supervisor marked ide-task-single-001"];
+    // The side panel renders the currently-selected stream in the timeline;
+    // cross-stream scenario snippets are asserted against daemon history below
+    // and by the dedicated stream-switching scenarios.
+    let required_texts: &[&str] = &[];
     let required_texts_lisp = format!(
         "'({})",
         required_texts
@@ -1392,8 +1591,7 @@ pub async fn run_emacs_stream_states(
    (vconcat
     (mapcar
      (lambda (session-id)
-       (agent-harbor-sidebar-select-stream session-id)
-       (agent-harbor-test-side-panel-state))
+       (agent-harbor-e2e-wait-selected-stream {task_id_json} session-id 15.0))
      {session_ids_lisp}))))
 "#,
         task_id_json = serde_json::to_string(task_id)?,
@@ -1489,7 +1687,7 @@ pub async fn run_emacs_stream_states_after_status(
              (lambda (stream-check)
                (let ((session-id (car stream-check))
                      (expected-text (cdr stream-check)))
-               (agent-harbor-sidebar-select-stream session-id)
+                 (agent-harbor-e2e-wait-selected-stream {task_id_json} session-id 15.0)
                  (agent-harbor-e2e--wait-state
                   20.0
                   (lambda (candidate)
@@ -1552,7 +1750,7 @@ async fn run_neovim_side_panel_state(
         evidence_dir,
         task_id,
         expected_file,
-        &["Review approved", "Supervisor marked ide-task-single-001"],
+        &[],
         "page-object-neovim.lua",
     )
     .await
@@ -2424,6 +2622,25 @@ fn collect_decoded_text(value: &Value, out: &mut Vec<String>) {
         }
         _ => {}
     }
+}
+
+fn effective_session_event(event: &Value) -> Cow<'_, Value> {
+    if event["type"].as_str() == Some("sub_agent") {
+        if let Some(inner) = decode_inner_event(event) {
+            return Cow::Owned(inner);
+        }
+    }
+    Cow::Borrowed(event)
+}
+
+fn decode_inner_event(event: &Value) -> Option<Value> {
+    let raw = event.get("innerEvent").or_else(|| event.get("inner_event"))?;
+    let json = match raw {
+        Value::String(text) => text.clone(),
+        Value::Array(items) => bytes_to_string(items)?,
+        _ => return None,
+    };
+    serde_json::from_str(&json).ok()
 }
 
 fn bytes_to_string(items: &[Value]) -> Option<String> {

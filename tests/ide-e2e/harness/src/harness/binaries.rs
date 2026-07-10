@@ -105,18 +105,6 @@ pub(crate) fn resolve_or_build_workspace_binary(name: &str) -> Result<PathBuf> {
     let spec = workspace_binary(name)
         .with_context(|| format!("no workspace binary specification for `{name}`"))?;
 
-    if let Some(path) = std::env::var_os(spec.env_var) {
-        let path = PathBuf::from(path);
-        if is_executable_file(&path) {
-            return Ok(path);
-        }
-        bail!(
-            "{} points to a missing or non-executable path: {}",
-            spec.env_var,
-            path.display()
-        );
-    }
-
     let cargo_env = cargo_bin_env_name(spec.bin);
     if let Some(path) = std::env::var_os(&cargo_env) {
         let path = PathBuf::from(path);
@@ -125,6 +113,18 @@ pub(crate) fn resolve_or_build_workspace_binary(name: &str) -> Result<PathBuf> {
         }
         bail!(
             "{cargo_env} points to a missing or non-executable path: {}",
+            path.display()
+        );
+    }
+
+    if let Some(path) = std::env::var_os(spec.env_var) {
+        let path = PathBuf::from(path);
+        if is_executable_file(&path) {
+            return Ok(path);
+        }
+        bail!(
+            "{} points to a missing or non-executable path: {}",
+            spec.env_var,
             path.display()
         );
     }
@@ -173,4 +173,61 @@ fn build_workspace_binary(spec: WorkspaceBinary) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+    use std::sync::{Mutex, OnceLock};
+
+    use anyhow::Result;
+
+    use super::*;
+
+    fn env_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    fn write_executable(path: &Path) -> Result<()> {
+        fs::write(path, "#!/bin/sh\nexit 0\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = fs::metadata(path)?.permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(path, permissions)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_prefers_cargo_bin_for_current_checkout_over_ambient_override() -> Result<()> {
+        let _guard = env_lock().lock().expect("env lock poisoned");
+        let temp = tempfile::tempdir()?;
+        let ambient = temp.path().join("ambient-ah");
+        let cargo = temp.path().join("cargo-ah");
+        write_executable(&ambient)?;
+        write_executable(&cargo)?;
+
+        let original_ah_bin = std::env::var_os("AH_BIN");
+        let original_cargo_bin = std::env::var_os("CARGO_BIN_EXE_ah");
+        std::env::set_var("AH_BIN", &ambient);
+        std::env::set_var("CARGO_BIN_EXE_ah", &cargo);
+
+        let resolved = resolve_or_build_workspace_binary("ah");
+
+        match original_ah_bin {
+            Some(value) => std::env::set_var("AH_BIN", value),
+            None => std::env::remove_var("AH_BIN"),
+        }
+        match original_cargo_bin {
+            Some(value) => std::env::set_var("CARGO_BIN_EXE_ah", value),
+            None => std::env::remove_var("CARGO_BIN_EXE_ah"),
+        }
+
+        assert_eq!(resolved?, cargo);
+        Ok(())
+    }
 }

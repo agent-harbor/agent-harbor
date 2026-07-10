@@ -5,7 +5,7 @@
 
 use ah_rest_server::{
     DeploymentMode, Server, ServerConfig, config::PlatformConfig,
-    mock_dependencies::MockServerDependencies,
+    mock_dependencies::MockServerDependencies, state::HostedPlatformStore,
 };
 use reqwest::{Client, StatusCode, header, redirect::Policy};
 use serde_json::{Value, json};
@@ -14,6 +14,7 @@ use std::{
     fs::{File, metadata},
     io::Write,
     path::PathBuf,
+    sync::Arc,
     time::Duration,
 };
 use tokio::task::JoinHandle;
@@ -88,6 +89,17 @@ async fn spawn_hosted_server() -> (String, JoinHandle<()>) {
 }
 
 async fn spawn_hosted_webui_server() -> (String, JoinHandle<()>, tempfile::TempDir) {
+    let (base_url, handle, webui_dir, _hosted_platform) =
+        spawn_hosted_webui_server_with_store().await;
+    (base_url, handle, webui_dir)
+}
+
+async fn spawn_hosted_webui_server_with_store() -> (
+    String,
+    JoinHandle<()>,
+    tempfile::TempDir,
+    Arc<HostedPlatformStore>,
+) {
     let webui_dir = tempfile::tempdir().expect("webui tempdir");
     std::fs::write(
         webui_dir.path().join("index.html"),
@@ -105,8 +117,9 @@ async fn spawn_hosted_webui_server() -> (String, JoinHandle<()>, tempfile::TempD
         ah_rest_server::webui_assets::AH_WEBUI_DIR_ENV,
         webui_dir.path(),
     );
-    let (base_url, handle) = spawn_hosted_server_with_options(true, true).await;
-    (base_url, handle, webui_dir)
+    let (base_url, handle, hosted_platform) =
+        spawn_hosted_server_with_options_and_store(true, true).await;
+    (base_url, handle, webui_dir, hosted_platform)
 }
 
 async fn spawn_hosted_server_with_fixtures(
@@ -119,6 +132,16 @@ async fn spawn_hosted_server_with_options(
     local_identity_fixtures_enabled: bool,
     enable_webui: bool,
 ) -> (String, JoinHandle<()>) {
+    let (base_url, handle, _hosted_platform) =
+        spawn_hosted_server_with_options_and_store(local_identity_fixtures_enabled, enable_webui)
+            .await;
+    (base_url, handle)
+}
+
+async fn spawn_hosted_server_with_options_and_store(
+    local_identity_fixtures_enabled: bool,
+    enable_webui: bool,
+) -> (String, JoinHandle<()>, Arc<HostedPlatformStore>) {
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().expect("dynamic loopback bind addr"),
         deployment_mode: DeploymentMode::MultiTenant,
@@ -136,7 +159,9 @@ async fn spawn_hosted_server_with_options(
         ..Default::default()
     };
     let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
-    let server = Server::with_state(config, deps.into_state()).await.expect("server");
+    let state = deps.into_state();
+    let hosted_platform = state.hosted_platform.clone();
+    let server = Server::with_state(config, state).await.expect("server");
     let bound = server.bind().await.expect("bind server");
     let addr = bound.local_addr();
     let base_url = format!("http://{}", addr);
@@ -144,7 +169,7 @@ async fn spawn_hosted_server_with_options(
         bound.serve().await.expect("server run");
     });
     wait_for_health(&base_url).await;
-    (base_url, handle)
+    (base_url, handle, hosted_platform)
 }
 
 async fn wait_for_health(base_url: &str) {
@@ -2437,19 +2462,28 @@ fn totp_code(secret_base32: &str) -> String {
 #[serial(hosted_env)]
 async fn test_two_factor_required_for_admin_roles() {
     let mut log = TestLog::new("hosted-2fa-required-admin-roles");
-    let (base_url, handle, _webui_dir) = spawn_hosted_webui_server().await;
+    let (base_url, handle, _webui_dir, hosted_platform) =
+        spawn_hosted_webui_server_with_store().await;
     let client = Client::new();
 
     for role in ["owner", "billing_admin", "platform_admin", "staff"] {
         let session = signup_and_signin(&client, &base_url, &mut log).await;
+        let user_id = session.body["user"]["id"]
+            .as_str()
+            .expect("auth response includes user id")
+            .to_string();
+        hosted_platform
+            .set_user_roles(&user_id, vec!["user".to_string(), role.to_string()])
+            .await
+            .expect("test setup can promote user roles in-process");
 
-        // Promote the user to a privileged role (privilege change → must rotate +
-        // now requires 2FA).
+        // The trusted control plane changed roles; the browser can only request
+        // session id rotation for the resulting privilege transition.
         let rotate = client
             .post(format!("{base_url}/api/v1/auth/session/rotate"))
             .header(header::COOKIE, &session.cookie_header)
             .header("x-csrf-token", &session.csrf_token)
-            .json(&json!({ "event": "privilege_change", "roles": ["user", role] }))
+            .json(&json!({ "event": "privilege_change" }))
             .send()
             .await
             .expect("promote role");
@@ -2816,6 +2850,51 @@ async fn hosted_refresh_token_reuse_revokes_family() {
         .await
         .expect("refresh after revoke");
     assert_eq!(after.status(), StatusCode::UNAUTHORIZED);
+
+    handle.abort();
+}
+
+/// Security regression: a browser caller may rotate its session id, but it must
+/// not be able to mass-assign its own roles during that rotation.
+#[tokio::test]
+async fn hosted_session_rotate_rejects_client_supplied_roles() {
+    let mut log = TestLog::new("hosted-session-rotate-role-mass-assignment");
+    let (base_url, handle) = spawn_hosted_server().await;
+    let client = Client::new();
+    let session = signup_and_signin(&client, &base_url, &mut log).await;
+
+    let attack = client
+        .post(format!("{base_url}/api/v1/auth/session/rotate"))
+        .header(header::COOKIE, &session.cookie_header)
+        .header("x-csrf-token", &session.csrf_token)
+        .json(&json!({
+            "event": "privilege_change",
+            "roles": ["user", "platform_admin"]
+        }))
+        .send()
+        .await
+        .expect("session rotate attack");
+    let attack_status = attack.status();
+    let attack_body = attack.text().await.expect("attack body");
+    log.record(format!(
+        "role mass-assignment attack response: {attack_status} {attack_body}"
+    ));
+    assert_eq!(attack_status, StatusCode::FORBIDDEN);
+    assert!(
+        !attack_body.contains("platform_admin"),
+        "denial body must not echo the requested privileged role"
+    );
+
+    let me = client
+        .get(format!("{base_url}/api/v1/user/me"))
+        .header(header::COOKIE, &session.cookie_header)
+        .send()
+        .await
+        .expect("current user after rejected role attack");
+    assert_eq!(me.status(), StatusCode::OK);
+    let me_body: Value = me.json().await.expect("current user json");
+    assert_eq!(me_body["isPlatformAdmin"], false);
+    assert_eq!(me_body["roles"], json!(["user"]));
 
     handle.abort();
 }

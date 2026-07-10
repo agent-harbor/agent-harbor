@@ -16,9 +16,11 @@
 //! See the *Session Starting Points* specification for full design rationale:
 //! `specs/Public/Session-Starting-Points.md`
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 // ---------------------------------------------------------------------------
 // StartingPointId
@@ -85,6 +87,462 @@ pub enum StartingPointKind {
     /// Captured from in-progress development (may include uncommitted
     /// changes, untracked files, build artifacts, etc.).
     Dirty,
+}
+
+// ---------------------------------------------------------------------------
+// StartingPointArtifact
+// ---------------------------------------------------------------------------
+
+/// Opaque, deterministic identifier for a starting-point backing artifact.
+///
+/// The identifier is derived from the immutable artifact selectors: artifact
+/// kind, parent layer, recipe cache key, source commit/ref, execution
+/// environment, architecture, and provider-native artifact reference. Mutable
+/// lifecycle metadata such as size, timestamps, usage counters, and retention
+/// class are intentionally excluded.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+#[serde(transparent)]
+pub struct StartingPointArtifactId(pub String);
+
+impl StartingPointArtifactId {
+    /// Create a new artifact ID from any string-like value.
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    /// Return the inner string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for StartingPointArtifactId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Provider-neutral kind of artifact that backs a starting point.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum StartingPointArtifactKind {
+    /// A local filesystem snapshot managed by ZFS, Btrfs, AgentFS, Git, or
+    /// another filesystem snapshot provider.
+    FilesystemSnapshot,
+
+    /// An OCI image or OCI-compatible root filesystem image.
+    OciImage,
+
+    /// A local VM disk image such as QCOW2, raw, VHDX, or a backend-native
+    /// local VM image reference.
+    LocalVmImage,
+
+    /// A cloud provider VM image such as an AMI, GCE custom image, Azure
+    /// gallery image version, or OpenStack Glance image.
+    CloudVmImage,
+}
+
+impl StartingPointArtifactKind {
+    /// Return the canonical kebab-case wire value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FilesystemSnapshot => "filesystem-snapshot",
+            Self::OciImage => "oci-image",
+            Self::LocalVmImage => "local-vm-image",
+            Self::CloudVmImage => "cloud-vm-image",
+        }
+    }
+}
+
+/// Retention policy class for a starting-point artifact.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum StartingPointRetentionClass {
+    /// Temporary artifact that can be removed as soon as no active session uses it.
+    Ephemeral,
+
+    /// Cache artifact managed by regular LRU/age/pressure cleanup.
+    #[default]
+    Cache,
+
+    /// User or policy-protected artifact that later GC must not evict
+    /// automatically.
+    Protected,
+}
+
+impl StartingPointRetentionClass {
+    /// Return the canonical kebab-case wire value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ephemeral => "ephemeral",
+            Self::Cache => "cache",
+            Self::Protected => "protected",
+        }
+    }
+}
+
+/// Provider-neutral execution environment selector for an artifact.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct StartingPointExecutionEnvironment {
+    /// Environment family.
+    pub kind: StartingPointExecutionEnvironmentKind,
+
+    /// Stable environment name within the family, for example `host`,
+    /// `default-devcontainer`, `lima-default`, or a cloud profile name.
+    pub name: String,
+}
+
+impl StartingPointExecutionEnvironment {
+    /// Default selector for the current local host execution environment.
+    pub fn local_host() -> Self {
+        Self {
+            kind: StartingPointExecutionEnvironmentKind::LocalHost,
+            name: "host".to_string(),
+        }
+    }
+}
+
+/// Coarse execution environment family.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum StartingPointExecutionEnvironmentKind {
+    /// The local developer host or a host-local sandbox.
+    LocalHost,
+
+    /// A devcontainer or compatible long-lived container environment.
+    Devcontainer,
+
+    /// A local VM environment managed by Lima, QEMU/KVM, Hyper-V, or similar.
+    LocalVm,
+
+    /// A cloud VM environment.
+    CloudVm,
+
+    /// A remote host reached through SSH or another remote execution adapter.
+    RemoteHost,
+
+    /// Adapter-defined environment family.
+    Custom,
+}
+
+/// Architecture selector for an artifact.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct StartingPointArchitecture {
+    /// Operating system family, for example `linux`, `macos`, or `windows`.
+    pub os: String,
+
+    /// CPU architecture, for example `x86_64`, `aarch64`, or `arm`.
+    pub arch: String,
+
+    /// Optional architecture variant, such as an ARM version or ABI flavor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+}
+
+impl StartingPointArchitecture {
+    /// Architecture selector for the currently running binary.
+    pub fn current() -> Self {
+        Self {
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            variant: None,
+        }
+    }
+}
+
+/// Provider-native artifact reference retained for launch, cleanup, and
+/// reconciliation. The `provider` and `reference` fields are part of artifact
+/// identity; `metadata` is also included and therefore must contain only
+/// immutable selector metadata.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ProviderNativeArtifactRef {
+    /// Provider family or adapter name, such as `zfs`, `btrfs`, `oci`,
+    /// `qcow2`, `aws-ec2`, or `gcp-compute`.
+    pub provider: String,
+
+    /// Provider-native artifact reference, such as a snapshot ID, image tag,
+    /// local image path, AMI ID, or cloud image self-link.
+    pub reference: String,
+
+    /// Additional immutable provider-native selectors needed to resolve the
+    /// artifact without provider-specific logic in higher layers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, String>,
+}
+
+/// First-class artifact metadata for a starting point.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct StartingPointArtifact {
+    /// Deterministic artifact identity.
+    pub id: StartingPointArtifactId,
+
+    /// Provider-neutral artifact kind.
+    pub kind: StartingPointArtifactKind,
+
+    /// Optional parent layer identity used to build this artifact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_layer: Option<StartingPointArtifactId>,
+
+    /// Recipe cache key that produced this artifact, when recipe-driven.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe_cache_key: Option<String>,
+
+    /// Resolved source commit materialized in the artifact.
+    pub resolved_source_commit: String,
+
+    /// Source ref requested before resolution, for example `refs/heads/main`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ref: Option<String>,
+
+    /// Execution environment this artifact is valid for.
+    pub execution_environment: StartingPointExecutionEnvironment,
+
+    /// OS/CPU architecture this artifact is valid for.
+    pub architecture: StartingPointArchitecture,
+
+    /// Provider-native artifact reference.
+    pub provider_native_artifact_ref: ProviderNativeArtifactRef,
+
+    /// Logical or provider-reported artifact size in bytes.
+    pub size_bytes: u64,
+
+    /// Actual bytes consumed by the backend artifact, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_size_bytes: Option<u64>,
+
+    /// Logical or virtual artifact size in bytes, when reported separately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_size_bytes: Option<u64>,
+
+    /// Provider-reported or AH-estimated recurring cloud storage cost, when
+    /// this artifact is backed by a cloud image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_storage_cost: Option<StartingPointCloudStorageCost>,
+
+    /// Wall-clock build/capture duration.
+    #[serde(with = "serde_duration_millis")]
+    pub build_duration: Duration,
+
+    /// Timestamp when this artifact was created.
+    pub created_at: chrono::DateTime<chrono::Utc>,
+
+    /// Timestamp of the most recent use of this artifact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
+
+    /// Number of times this artifact has been used to launch sessions.
+    #[serde(default)]
+    pub use_count: u64,
+
+    /// Retention class used by later GC work.
+    #[serde(default)]
+    pub retention_class: StartingPointRetentionClass,
+}
+
+impl StartingPointArtifact {
+    /// Build artifact metadata for a filesystem snapshot starting point.
+    pub fn filesystem_snapshot(
+        snapshot_id: impl Into<String>,
+        provider_kind: crate::fs_snapshots::SnapshotProviderKind,
+        snapshot_meta: &HashMap<String, String>,
+        resolved_source_commit: impl Into<String>,
+        size_bytes: u64,
+        build_duration: Duration,
+        created_at: chrono::DateTime<chrono::Utc>,
+    ) -> Self {
+        let snapshot_id = snapshot_id.into();
+        let provider = snapshot_provider_name(&provider_kind);
+        let provider_native_artifact_ref = ProviderNativeArtifactRef {
+            provider,
+            reference: snapshot_id,
+            metadata: snapshot_meta
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        };
+
+        Self::new(StartingPointArtifactInit {
+            kind: StartingPointArtifactKind::FilesystemSnapshot,
+            parent_layer: None,
+            recipe_cache_key: None,
+            resolved_source_commit: resolved_source_commit.into(),
+            source_ref: None,
+            execution_environment: StartingPointExecutionEnvironment::local_host(),
+            architecture: StartingPointArchitecture::current(),
+            provider_native_artifact_ref,
+            size_bytes,
+            actual_size_bytes: None,
+            logical_size_bytes: None,
+            cloud_storage_cost: None,
+            build_duration,
+            created_at,
+            last_used_at: None,
+            use_count: 0,
+            retention_class: StartingPointRetentionClass::Cache,
+        })
+    }
+
+    /// Construct artifact metadata and compute its deterministic identity.
+    pub fn new(init: StartingPointArtifactInit) -> Self {
+        let id = Self::compute_identity(StartingPointArtifactIdentityInput {
+            kind: init.kind,
+            parent_layer: init.parent_layer.as_ref(),
+            recipe_cache_key: init.recipe_cache_key.as_deref(),
+            resolved_source_commit: &init.resolved_source_commit,
+            source_ref: init.source_ref.as_deref(),
+            execution_environment: &init.execution_environment,
+            architecture: &init.architecture,
+            provider_native_artifact_ref: &init.provider_native_artifact_ref,
+        });
+
+        Self {
+            id,
+            kind: init.kind,
+            parent_layer: init.parent_layer,
+            recipe_cache_key: init.recipe_cache_key,
+            resolved_source_commit: init.resolved_source_commit,
+            source_ref: init.source_ref,
+            execution_environment: init.execution_environment,
+            architecture: init.architecture,
+            provider_native_artifact_ref: init.provider_native_artifact_ref,
+            size_bytes: init.size_bytes,
+            actual_size_bytes: init.actual_size_bytes,
+            logical_size_bytes: init.logical_size_bytes,
+            cloud_storage_cost: init.cloud_storage_cost,
+            build_duration: init.build_duration,
+            created_at: init.created_at,
+            last_used_at: init.last_used_at,
+            use_count: init.use_count,
+            retention_class: init.retention_class,
+        }
+    }
+
+    /// Compute the deterministic identity for immutable artifact selectors.
+    pub fn compute_identity(
+        input: StartingPointArtifactIdentityInput<'_>,
+    ) -> StartingPointArtifactId {
+        let payload = ArtifactIdentityPayload {
+            schema_version: 1,
+            kind: input.kind,
+            parent_layer: input.parent_layer,
+            recipe_cache_key: input.recipe_cache_key,
+            resolved_source_commit: input.resolved_source_commit,
+            source_ref: input.source_ref,
+            execution_environment: input.execution_environment,
+            architecture: input.architecture,
+            provider_native_artifact_ref: input.provider_native_artifact_ref,
+        };
+        let payload = serde_json::to_vec(&payload)
+            .expect("artifact identity payload contains only serializable values");
+        let mut hasher = Sha256::new();
+        hasher.update(b"ah-starting-point-artifact/v1\0");
+        hasher.update(payload);
+        StartingPointArtifactId::new(format!(
+            "sp-artifact-sha256-{}",
+            hex_lower(&hasher.finalize())
+        ))
+    }
+
+    /// Recompute the identity for this artifact from its current immutable
+    /// selector fields.
+    pub fn expected_identity(&self) -> StartingPointArtifactId {
+        Self::compute_identity(StartingPointArtifactIdentityInput {
+            kind: self.kind,
+            parent_layer: self.parent_layer.as_ref(),
+            recipe_cache_key: self.recipe_cache_key.as_deref(),
+            resolved_source_commit: &self.resolved_source_commit,
+            source_ref: self.source_ref.as_deref(),
+            execution_environment: &self.execution_environment,
+            architecture: &self.architecture,
+            provider_native_artifact_ref: &self.provider_native_artifact_ref,
+        })
+    }
+}
+
+/// Initialization data for [`StartingPointArtifact::new`].
+#[derive(Clone, Debug)]
+pub struct StartingPointArtifactInit {
+    pub kind: StartingPointArtifactKind,
+    pub parent_layer: Option<StartingPointArtifactId>,
+    pub recipe_cache_key: Option<String>,
+    pub resolved_source_commit: String,
+    pub source_ref: Option<String>,
+    pub execution_environment: StartingPointExecutionEnvironment,
+    pub architecture: StartingPointArchitecture,
+    pub provider_native_artifact_ref: ProviderNativeArtifactRef,
+    pub size_bytes: u64,
+    pub actual_size_bytes: Option<u64>,
+    pub logical_size_bytes: Option<u64>,
+    pub cloud_storage_cost: Option<StartingPointCloudStorageCost>,
+    pub build_duration: Duration,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub use_count: u64,
+    pub retention_class: StartingPointRetentionClass,
+}
+
+/// Provider-reported or AH-estimated cloud storage cost for an image-backed
+/// starting-point artifact.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct StartingPointCloudStorageCost {
+    /// ISO 4217 currency code, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+
+    /// Estimated monthly storage cost in micros of `currency`, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_monthly_storage_cost_micros: Option<u64>,
+
+    /// Billable GiB-month quantity used by the estimate, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_gib_month: Option<u64>,
+
+    /// Source for the estimate, such as a provider billing API or price sheet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+/// Borrowed input used by the artifact identity function.
+#[derive(Clone, Copy, Debug)]
+pub struct StartingPointArtifactIdentityInput<'a> {
+    pub kind: StartingPointArtifactKind,
+    pub parent_layer: Option<&'a StartingPointArtifactId>,
+    pub recipe_cache_key: Option<&'a str>,
+    pub resolved_source_commit: &'a str,
+    pub source_ref: Option<&'a str>,
+    pub execution_environment: &'a StartingPointExecutionEnvironment,
+    pub architecture: &'a StartingPointArchitecture,
+    pub provider_native_artifact_ref: &'a ProviderNativeArtifactRef,
+}
+
+#[derive(Serialize)]
+struct ArtifactIdentityPayload<'a> {
+    schema_version: u8,
+    kind: StartingPointArtifactKind,
+    parent_layer: Option<&'a StartingPointArtifactId>,
+    recipe_cache_key: Option<&'a str>,
+    resolved_source_commit: &'a str,
+    source_ref: Option<&'a str>,
+    execution_environment: &'a StartingPointExecutionEnvironment,
+    architecture: &'a StartingPointArchitecture,
+    provider_native_artifact_ref: &'a ProviderNativeArtifactRef,
+}
+
+fn snapshot_provider_name(provider_kind: &crate::fs_snapshots::SnapshotProviderKind) -> String {
+    serde_json::to_value(provider_kind)
+        .ok()
+        .and_then(|value| value.as_str().map(ToOwned::to_owned))
+        .unwrap_or_else(|| format!("{provider_kind:?}"))
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -164,6 +622,12 @@ pub struct StartingPoint {
     /// Storage backend metadata describing where the snapshot data lives.
     pub storage: StorageBackend,
 
+    /// Provider-neutral artifact metadata. New starting points always set this
+    /// field. It remains optional so serialized records created before the
+    /// image-backed artifact model continue to deserialize.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<StartingPointArtifact>,
+
     /// Timestamp at which this starting point was created.
     pub created_at: chrono::DateTime<chrono::Utc>,
 
@@ -189,6 +653,32 @@ pub struct StartingPoint {
     /// serialized data without this field will deserialize with `0`.
     #[serde(default)]
     pub use_count: u64,
+}
+
+impl StartingPoint {
+    /// Return explicit artifact metadata, or derive a filesystem-snapshot
+    /// artifact for older records that predate M57.
+    pub fn artifact_or_derived(&self) -> Option<StartingPointArtifact> {
+        if let Some(artifact) = &self.artifact {
+            return Some(artifact.clone());
+        }
+
+        match &self.storage {
+            StorageBackend::FsSnapshot {
+                snapshot_id,
+                provider_kind,
+                snapshot_meta,
+            } => Some(StartingPointArtifact::filesystem_snapshot(
+                snapshot_id.clone(),
+                provider_kind.clone(),
+                snapshot_meta,
+                self.base_commit.clone(),
+                self.disk_usage_bytes,
+                self.creation_duration,
+                self.created_at,
+            )),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -556,6 +1046,7 @@ mod tests {
                 provider_kind: crate::fs_snapshots::SnapshotProviderKind::Zfs,
                 snapshot_meta: HashMap::new(),
             },
+            artifact: None,
             created_at: chrono::Utc::now(),
             disk_usage_bytes: 1024,
             creation_duration: std::time::Duration::from_secs(30),
@@ -592,6 +1083,7 @@ mod tests {
                 provider_kind: crate::fs_snapshots::SnapshotProviderKind::Btrfs,
                 snapshot_meta: HashMap::new(),
             },
+            artifact: None,
             created_at: chrono::Utc::now(),
             disk_usage_bytes: 2048,
             creation_duration: std::time::Duration::from_millis(1500),
@@ -612,6 +1104,7 @@ mod tests {
         assert_eq!(roundtripped.creation_duration, sp.creation_duration);
         assert_eq!(roundtripped.last_used_at, sp.last_used_at);
         assert_eq!(roundtripped.use_count, sp.use_count);
+        assert!(roundtripped.artifact.is_none());
     }
 
     /// Verify that `StartingPoint` JSON deserialization is backward compatible
@@ -644,6 +1137,16 @@ mod tests {
             "missing last_used_at should default to None"
         );
         assert_eq!(sp.use_count, 0, "missing use_count should default to 0");
+        assert!(
+            sp.artifact.is_none(),
+            "missing artifact should default to None"
+        );
+        assert_eq!(
+            sp.artifact_or_derived()
+                .expect("legacy filesystem snapshot should derive artifact")
+                .kind,
+            StartingPointArtifactKind::FilesystemSnapshot
+        );
     }
 
     /// Verify that `last_used_at` is omitted from JSON when it is `None`
@@ -661,6 +1164,7 @@ mod tests {
                 provider_kind: crate::fs_snapshots::SnapshotProviderKind::Git,
                 snapshot_meta: HashMap::new(),
             },
+            artifact: None,
             created_at: chrono::Utc::now(),
             disk_usage_bytes: 0,
             creation_duration: std::time::Duration::ZERO,
@@ -677,6 +1181,138 @@ mod tests {
         assert!(
             json.contains("use_count"),
             "use_count should always be present"
+        );
+    }
+
+    #[test]
+    fn test_starting_point_artifact_json_round_trip() {
+        let created_at = chrono::DateTime::parse_from_rfc3339("2026-06-30T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let artifact = StartingPointArtifact::new(StartingPointArtifactInit {
+            kind: StartingPointArtifactKind::OciImage,
+            parent_layer: Some(StartingPointArtifactId::new("sp-artifact-parent")),
+            recipe_cache_key: Some("recipe-v1-linux-x86_64".to_string()),
+            resolved_source_commit: "0123456789abcdef".to_string(),
+            source_ref: Some("refs/heads/main".to_string()),
+            execution_environment: StartingPointExecutionEnvironment {
+                kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                name: "default-devcontainer".to_string(),
+            },
+            architecture: StartingPointArchitecture {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                variant: None,
+            },
+            provider_native_artifact_ref: ProviderNativeArtifactRef {
+                provider: "oci".to_string(),
+                reference: "registry.example.com/repo/startingpoint:main".to_string(),
+                metadata: BTreeMap::from([("digest".to_string(), "sha256:abcdef".to_string())]),
+            },
+            size_bytes: 123_456,
+            actual_size_bytes: Some(98_765),
+            logical_size_bytes: Some(123_456),
+            cloud_storage_cost: None,
+            build_duration: Duration::from_millis(9_876),
+            created_at,
+            last_used_at: Some(created_at),
+            use_count: 3,
+            retention_class: StartingPointRetentionClass::Cache,
+        });
+
+        let json = serde_json::to_string(&artifact).expect("serialize artifact");
+        let roundtripped: StartingPointArtifact =
+            serde_json::from_str(&json).expect("deserialize artifact");
+
+        assert_eq!(roundtripped, artifact);
+        assert_eq!(roundtripped.kind.as_str(), "oci-image");
+        assert_eq!(roundtripped.retention_class.as_str(), "cache");
+        assert_eq!(roundtripped.id, roundtripped.expected_identity());
+    }
+
+    #[test]
+    fn test_starting_point_artifact_identity_changes_on_immutable_inputs() {
+        let created_at = chrono::DateTime::parse_from_rfc3339("2026-06-30T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let base = StartingPointArtifact::new(StartingPointArtifactInit {
+            kind: StartingPointArtifactKind::CloudVmImage,
+            parent_layer: Some(StartingPointArtifactId::new("parent-a")),
+            recipe_cache_key: Some("recipe-a".to_string()),
+            resolved_source_commit: "commit-a".to_string(),
+            source_ref: Some("refs/heads/main".to_string()),
+            execution_environment: StartingPointExecutionEnvironment {
+                kind: StartingPointExecutionEnvironmentKind::CloudVm,
+                name: "aws-prod-us-east-1".to_string(),
+            },
+            architecture: StartingPointArchitecture {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                variant: None,
+            },
+            provider_native_artifact_ref: ProviderNativeArtifactRef {
+                provider: "aws-ec2".to_string(),
+                reference: "ami-1234567890abcdef0".to_string(),
+                metadata: BTreeMap::from([("region".to_string(), "us-east-1".to_string())]),
+            },
+            size_bytes: 10,
+            actual_size_bytes: Some(8),
+            logical_size_bytes: Some(10),
+            cloud_storage_cost: Some(StartingPointCloudStorageCost {
+                currency: Some("USD".to_string()),
+                estimated_monthly_storage_cost_micros: Some(1_250_000),
+                storage_gib_month: Some(10),
+                source: Some("test-price-sheet".to_string()),
+            }),
+            build_duration: Duration::from_secs(1),
+            created_at,
+            last_used_at: None,
+            use_count: 0,
+            retention_class: StartingPointRetentionClass::Cache,
+        });
+
+        let mut changed_parent = base.clone();
+        changed_parent.parent_layer = Some(StartingPointArtifactId::new("parent-b"));
+        assert_ne!(base.id, changed_parent.expected_identity());
+
+        let mut changed_recipe = base.clone();
+        changed_recipe.recipe_cache_key = Some("recipe-b".to_string());
+        assert_ne!(base.id, changed_recipe.expected_identity());
+
+        let mut changed_commit = base.clone();
+        changed_commit.resolved_source_commit = "commit-b".to_string();
+        assert_ne!(base.id, changed_commit.expected_identity());
+
+        let mut changed_ref = base.clone();
+        changed_ref.source_ref = Some("refs/heads/release".to_string());
+        assert_ne!(base.id, changed_ref.expected_identity());
+
+        let mut changed_env = base.clone();
+        changed_env.execution_environment.name = "aws-prod-eu-west-1".to_string();
+        assert_ne!(base.id, changed_env.expected_identity());
+
+        let mut changed_arch = base.clone();
+        changed_arch.architecture.arch = "aarch64".to_string();
+        assert_ne!(base.id, changed_arch.expected_identity());
+
+        let mut changed_provider_ref = base.clone();
+        changed_provider_ref.provider_native_artifact_ref.reference =
+            "ami-fedcba09876543210".to_string();
+        assert_ne!(base.id, changed_provider_ref.expected_identity());
+
+        let mut changed_lifecycle = base.clone();
+        changed_lifecycle.size_bytes += 1;
+        changed_lifecycle.actual_size_bytes = Some(9);
+        changed_lifecycle.logical_size_bytes = Some(11);
+        changed_lifecycle.build_duration += Duration::from_secs(1);
+        changed_lifecycle.created_at += chrono::Duration::seconds(1);
+        changed_lifecycle.last_used_at = Some(created_at);
+        changed_lifecycle.use_count += 1;
+        changed_lifecycle.retention_class = StartingPointRetentionClass::Protected;
+        assert_eq!(
+            base.id,
+            changed_lifecycle.expected_identity(),
+            "mutable lifecycle metadata must not change artifact identity"
         );
     }
 

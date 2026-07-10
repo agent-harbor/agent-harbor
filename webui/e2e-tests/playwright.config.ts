@@ -212,6 +212,8 @@ export default defineConfig({
         '**/complete-rest-m11-binary-file-preview.spec.ts',
         '**/complete-rest-m12-time-travel-and-branch.spec.ts',
         '**/complete-rest-m13-open-ide-modes.spec.ts',
+        '**/complete-rest-m66-task-details-starting-points.spec.ts',
+        '**/complete-rest-m66-task-details-ah-browser.spec.ts',
         '**/complete-rest-m17-custom-form-feedback.spec.ts',
         '**/share-task.spec.ts',
         '**/spec-suggestions.spec.ts',

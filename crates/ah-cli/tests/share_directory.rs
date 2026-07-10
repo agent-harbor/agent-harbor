@@ -187,12 +187,19 @@ fn credentials_dir(ah_home: &std::path::Path) -> std::path::PathBuf {
 
 /// Run `ah <args>` with `AH_HOME`/`HOME` isolated to `ah_home`.
 fn run_ah(ah_home: &std::path::Path, passphrase: &str, args: &[&str]) -> (bool, String, String) {
+    let xdg_config_home = ah_home.join(".xdg-config");
+    let xdg_data_home = ah_home.join(".xdg-data");
+    let xdg_state_home = ah_home.join(".xdg-state");
     let output = Command::new(assert_cmd::cargo::cargo_bin("ah"))
         .args(args)
         .env("AH_HOME", ah_home)
         .env("HOME", ah_home)
+        .env("XDG_CONFIG_HOME", &xdg_config_home)
+        .env("XDG_DATA_HOME", &xdg_data_home)
+        .env("XDG_STATE_HOME", &xdg_state_home)
         .env_remove("AH_REMOTE_SERVER")
         .env_remove("AH_REST_BASE_URL")
+        .env_remove("AH_DAEMON_DB_PATH")
         .env("AH_VAULT_PASSPHRASE", passphrase)
         .output()
         .expect("spawn ah");
@@ -204,10 +211,15 @@ fn run_ah(ah_home: &std::path::Path, passphrase: &str, args: &[&str]) -> (bool, 
 }
 
 fn creds_config(ah_home: &std::path::Path) -> ah_credentials::CredentialsConfig {
-    ah_credentials::CredentialsConfig {
-        ah_home_override: Some(ah_home.to_path_buf()),
-        ..Default::default()
-    }
+    let mut config =
+        ah_credentials::CredentialsConfig::default().with_base_config_dir(ah_home.to_path_buf());
+    config.ah_home_override = Some(ah_home.to_path_buf());
+    assert_eq!(
+        config.storage_dir().expect("test credentials storage dir"),
+        ah_home.join("credentials"),
+        "test setup must use the same isolated AH_HOME that the spawned CLI receives"
+    );
+    config
 }
 
 /// Register a plaintext account + write its credential file, exactly as

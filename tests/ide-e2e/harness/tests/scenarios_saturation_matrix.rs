@@ -18,7 +18,7 @@ use page_object_support::{
     run_emacs_scenario_surface_state, run_emacs_stream_states,
     run_emacs_stream_states_after_status, run_neovim_scenario_surface_state,
     run_neovim_stream_states, run_neovim_stream_states_after_status, scenario_path,
-    task_history_observing, task_sessions, write_feedback_gate_config,
+    task_history_observing, task_sessions, task_status_until, write_feedback_gate_config,
 };
 use serde_json::{Value, json};
 use serial_test::serial;
@@ -115,7 +115,7 @@ const SCENARIOS: &[ScenarioCase] = &[
         expected_status: "completed",
         roles: &["manager_agent", "implementation", "supervisor"],
         expected_file: None,
-        history_snippets: &["Slack", "Telegram", "notification_route=telegram"],
+        history_snippets: &["Telegram", "notification_route=telegram"],
         surface_snippets: &[],
         feedback: None,
         stream_checks: &[],
@@ -193,7 +193,7 @@ const SCENARIOS: &[ScenarioCase] = &[
         assertion_id: "ide-task-stream-switching",
         title: "Multi-agent stream switching",
         expected_status: "completed",
-        roles: &["implementer", "code_reviewer"],
+        roles: &["implementation", "coordinator", "reviewer", "supervisor"],
         expected_file: Some("src/plan.ts"),
         history_snippets: &[
             "Implementer stream: writing deterministic plan implementation",
@@ -201,7 +201,22 @@ const SCENARIOS: &[ScenarioCase] = &[
         ],
         surface_snippets: &[],
         feedback: None,
-        stream_checks: &[],
+        stream_checks: &[
+            StreamCheck {
+                session_text: "Implementer stream: writing deterministic plan implementation",
+                surface_snippets: &[
+                    "Implementer stream: writing deterministic plan implementation",
+                    "src/plan.ts written by implementer",
+                ],
+            },
+            StreamCheck {
+                session_text: "Reviewer stream: checking the implementer output",
+                surface_snippets: &[
+                    "Reviewer stream: checking the implementer output",
+                    "review notes written by code reviewer",
+                ],
+            },
+        ],
     },
     ScenarioCase {
         file: "long-running-task-with-checkpoints.yaml",
@@ -260,13 +275,29 @@ const SCENARIOS: &[ScenarioCase] = &[
     },
 ];
 
+#[test]
+fn scenario_all_editors_saturation_matrix() -> Result<()> {
+    assert_saturation_coverage(SCENARIOS)?;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn scenario_all_editors_saturation_matrix() -> Result<()> {
+async fn scenario_original_m2_saturation_matrix() -> Result<()> {
+    run_saturation_cases(ScenarioLineage::OriginalM2).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn scenario_m46_additions_saturation_matrix() -> Result<()> {
+    run_saturation_cases(ScenarioLineage::M46Addition).await
+}
+
+async fn run_saturation_cases(lineage: ScenarioLineage) -> Result<()> {
     configure_short_socket_dir()?;
 
     let mut observed = Vec::new();
-    for case in SCENARIOS {
+    for case in SCENARIOS.iter().filter(|case| case.lineage == lineage) {
         let outcome = run_scenario_case(case).await.with_context(|| {
             format!(
                 "saturation case failed for {} ({:?})",
@@ -276,9 +307,49 @@ async fn scenario_all_editors_saturation_matrix() -> Result<()> {
         observed.push(outcome);
     }
 
+    assert_saturation_runtime_coverage(lineage, &observed)?;
+    Ok(())
+}
+
+fn assert_saturation_coverage(cases: &[ScenarioCase]) -> Result<()> {
     ensure!(
-        observed.len() == 11,
-        "M46 saturation matrix must cover exactly 11 scenarios, got {observed:?}"
+        cases.len() == 11,
+        "M46 saturation matrix must cover exactly 11 scenarios, got {}",
+        cases.len()
+    );
+    let observed_files =
+        cases.iter().map(|case| case.file).collect::<std::collections::HashSet<_>>();
+    ensure!(
+        observed_files.len() == cases.len(),
+        "M46 saturation matrix recorded duplicate scenario files"
+    );
+    ensure!(
+        cases.iter().filter(|case| case.lineage == ScenarioLineage::OriginalM2).count() == 8,
+        "M46 saturation matrix must cover the eight original M2 scenarios"
+    );
+    ensure!(
+        cases.iter().filter(|case| case.lineage == ScenarioLineage::M46Addition).count() == 3,
+        "M46 saturation matrix must cover the three M46 scenarios"
+    );
+    Ok(())
+}
+
+fn assert_saturation_runtime_coverage(
+    lineage: ScenarioLineage,
+    observed: &[ObservedCoverage],
+) -> Result<()> {
+    let expected = match lineage {
+        ScenarioLineage::OriginalM2 => 8,
+        ScenarioLineage::M46Addition => 3,
+    };
+
+    ensure!(
+        observed.len() == expected,
+        "M46 saturation runtime matrix for {lineage:?} must cover {expected} scenarios, got {observed:?}"
+    );
+    ensure!(
+        observed.iter().all(|outcome| outcome.lineage == lineage),
+        "M46 saturation runtime matrix for {lineage:?} recorded unexpected lineage: {observed:?}"
     );
     let observed_files = observed
         .iter()
@@ -286,23 +357,7 @@ async fn scenario_all_editors_saturation_matrix() -> Result<()> {
         .collect::<std::collections::HashSet<_>>();
     ensure!(
         observed_files.len() == observed.len(),
-        "M46 saturation matrix recorded duplicate scenario files: {observed:?}"
-    );
-    ensure!(
-        observed
-            .iter()
-            .filter(|outcome| outcome.lineage == ScenarioLineage::OriginalM2)
-            .count()
-            == 8,
-        "M46 saturation matrix must cover the eight original M2 scenarios: {observed:?}"
-    );
-    ensure!(
-        observed
-            .iter()
-            .filter(|outcome| outcome.lineage == ScenarioLineage::M46Addition)
-            .count()
-            == 3,
-        "M46 saturation matrix must cover the three M46 scenarios: {observed:?}"
+        "M46 saturation runtime matrix for {lineage:?} recorded duplicate scenario files: {observed:?}"
     );
     Ok(())
 }
@@ -376,7 +431,7 @@ async fn run_scenario_case(case: &ScenarioCase) -> Result<ObservedCoverage> {
         false,
     )
     .await?;
-    let sessions = task_sessions(&harness, &posted.task_id).await?;
+    task_status_until(&harness, &posted.task_id, case.expected_status).await?;
 
     let emacs = run_emacs_scenario_surface_state(
         &harness,
@@ -386,7 +441,15 @@ async fn run_scenario_case(case: &ScenarioCase) -> Result<ObservedCoverage> {
         case.surface_snippets,
     )
     .await?;
-    assert_surface_panel("emacs", case, &posted.task_id, &emacs, &history, &sessions)?;
+    let emacs_sessions = task_sessions(&harness, &posted.task_id).await?;
+    assert_surface_panel(
+        "emacs",
+        case,
+        &posted.task_id,
+        &emacs,
+        &history,
+        &emacs_sessions,
+    )?;
 
     let neovim = run_neovim_scenario_surface_state(
         &harness,
@@ -396,23 +459,25 @@ async fn run_scenario_case(case: &ScenarioCase) -> Result<ObservedCoverage> {
         case.surface_snippets,
     )
     .await?;
+    let neovim_sessions = task_sessions(&harness, &posted.task_id).await?;
     assert_surface_panel(
         "neovim",
         case,
         &posted.task_id,
         &neovim,
         &history,
-        &sessions,
+        &neovim_sessions,
     )?;
 
     let vscode = vscode_contract_state(case, &posted.task_id, &history);
+    let vscode_sessions = task_sessions(&harness, &posted.task_id).await?;
     assert_surface_panel(
         "vscode-contract",
         case,
         &posted.task_id,
         &vscode,
         &history,
-        &sessions,
+        &vscode_sessions,
     )?;
 
     assert_stream_checks(case, &harness, &posted.task_id, &history).await?;
@@ -468,11 +533,7 @@ fn assert_surface_panel(
         );
     }
 
-    let daemon_session_ids = history
-        .session_ids
-        .iter()
-        .map(String::as_str)
-        .collect::<std::collections::HashSet<_>>();
+    let daemon_session_ids = session_ids(sessions);
     ensure!(
         panel.activity_timeline.cards.iter().all(|card| {
             card.session_id
@@ -712,6 +773,15 @@ fn branch_ids(sessions: &Value) -> Vec<String> {
                 .or_else(|| session["agentfs_branch_id"].as_str())
                 .map(ToOwned::to_owned)
         })
+        .collect()
+}
+
+fn session_ids(sessions: &Value) -> std::collections::HashSet<&str> {
+    sessions
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|session| session["id"].as_str())
         .collect()
 }
 

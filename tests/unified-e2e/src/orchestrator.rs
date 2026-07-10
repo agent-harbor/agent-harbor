@@ -144,6 +144,8 @@ fn describe_event(event: &TimelineEvent) -> String {
         TimelineEvent::SessionStart { .. } => "sessionStart".to_string(),
         TimelineEvent::AgentPlan { .. } => "agentPlan".to_string(),
         TimelineEvent::SetMode { .. } => "setMode".to_string(),
+        TimelineEvent::EnterPlanMode { .. } => "enterPlanMode".to_string(),
+        TimelineEvent::EnterMode { .. } => "enterMode".to_string(),
         TimelineEvent::SetModel { .. } => "setModel".to_string(),
         TimelineEvent::UserCancelSession { .. } => "userCancelSession".to_string(),
         TimelineEvent::AgentFileReads { .. } => "agentFileReads".to_string(),

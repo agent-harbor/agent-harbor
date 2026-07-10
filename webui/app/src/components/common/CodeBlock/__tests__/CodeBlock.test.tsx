@@ -15,7 +15,12 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent } from '@solidjs/testing-library';
+import { Suspense } from 'solid-js';
 import { CodeBlock, type CodeBlockProps } from '../CodeBlock';
+
+vi.mock('@agent-harbor/webui-shared/lib/syntax-highlighter.js', () => ({
+  highlightCode: vi.fn(() => new Promise<string>(() => {})),
+}));
 
 // =============================================================================
 // Test Fixtures
@@ -68,6 +73,17 @@ describe('CodeBlock Component', () => {
       renderCodeBlock();
 
       expect(screen.getByTestId('code-block')).toBeInTheDocument();
+    });
+
+    it('test_renders_plain_code_without_suspending_for_pending_highlight', () => {
+      const { container } = render(() => (
+        <Suspense fallback={<div data-testid="outer-suspense">Suspended</div>}>
+          <CodeBlock code="const x = 1;" language="typescript" />
+        </Suspense>
+      ));
+
+      expect(screen.queryByTestId('outer-suspense')).toBeNull();
+      expect(container.textContent).toContain('const x = 1;');
     });
 
     it('test_renders_header_by_default: renders header section', () => {

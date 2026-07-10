@@ -74,10 +74,171 @@ fn test_tui_question_recognizer_detects_and_drives() {
     codex_single_choice();
     claude_single_choice();
     claude_multi_choice();
-    cline_single_choice();
     gemini_multi_choice();
-    aider_confirmation();
-    aider_free_form();
+    qwen_single_choice();
+    no_native_tui_surface_agents_have_no_recognizer();
+    copilot_numbered_tool_approval();
+    opencode_permission_dialog_approval();
+    amp_approval_required_dialog();
+}
+
+/// RA-Amp: Amp's genuine tool-approval consent surface is a boxed
+/// "Approval Required" dialog with a VERTICAL option list whose focused row is
+/// prefixed with the triangular-bullet focus marker `‣` (U+2023). Captured
+/// first-hand from amp-cli 0.0.1782120930-g64087b driven to its permission `ask`
+/// gate under a PTY (crates/amp-poc-backend: real amp received a server
+/// `tool_lease` for `Bash: touch <marker>`, its permission rule resolved to
+/// `ask`, and it rendered this dialog; answering "Allow Once" made the SAME amp
+/// run the gated tool and the marker landed). Unlike a plain numbered choice this
+/// carries the "Approval Required" title + amp's fixed option labels, so the
+/// recognizer keys on those and returns a structured single-select `Choice`.
+fn amp_approval_required_dialog() {
+    // The real approval layout, verbatim from the captured amp.cap screen.
+    let frame = "\
+╭─ Approval Required ──────────────────────────────────────────────────────╮
+│                                                                          │
+│ Bash:                                                                    │
+│   touch /tmp/amp-poc/marker                                              │
+│                                                                          │
+│ Matches user permissions rule 0: ask Bash                                │
+│                                                                          │
+│ ‣ Allow Once                                                             │
+│   Reject with feedback                                                   │
+│   Allow All for This Session                                             │
+│   Allow All for Every Session                                            │
+╰──────────────────────────────────────────────────────────────────────────╯
+";
+    let parser = render_sized(frame, 100, 30);
+    let recognized = recognize(QuestionAgent::Amp, parser.screen())
+        .expect("Amp must recognize its Approval Required dialog");
+    assert_eq!(recognized.agent, QuestionAgent::Amp);
+    match &recognized.kind {
+        RecognizedKind::Choice {
+            options,
+            multi_select,
+        } => {
+            assert!(!multi_select, "the approval gate is single-select");
+            assert_eq!(options.len(), 4, "four fixed amp approval options");
+            assert_eq!(options[0].label, "Allow Once");
+            assert_eq!(options[1].label, "Reject with feedback");
+            // Default focus is the affirmative "Allow Once".
+            assert_eq!(recognized.focused_index(), Some(0));
+        }
+        other => panic!("expected a structured choice, got {other:?}"),
+    }
+
+    // The DRIVER answers "Allow Once": it is already focused, so a bare Enter
+    // confirms (no navigation). This matches how the live dialog was answered.
+    let question = parse_question(
+        r#"  - agentQuestion:
+      questions:
+        - id: amp_approval
+          prompt: "Approval Required"
+          kind: single_choice
+          options:
+            - id: allow
+              label: "Allow Once"
+            - id: reject
+              label: "Reject with feedback"
+          expectedAnswer:
+            optionLabels: ["Allow Once"]"#,
+    );
+    let keystrokes = drive(&recognized, &question.questions[0]);
+    assert_eq!(keystrokes, vec![Keystroke::Enter]);
+}
+
+/// RA-OpenCode: opencode's genuine tool-approval consent surface is a boxed
+/// "△ Permission required" dialog with a HORIZONTAL button row
+/// "Allow once / Allow always / Reject" (captured first-hand from opencode 1.14.31
+/// under a PTY: the model called `bash`, gated by `permission: { bash: "ask" }`).
+/// Unlike Copilot's numbered list this has no `N.` prefixes and no y/N marker, so
+/// the generic heuristics never match it; the dedicated recognizer keys on the
+/// "Permission required" title + the "Allow …"/"Reject" button pair. The default
+/// focus is "Allow once" and a bare Enter confirms it — verified by answering the
+/// live dialog (the SAME opencode continued to run the gated bash → notes.md
+/// gained the marker). The recognizer must MATCH this approval (so AH can answer
+/// it) while still returning None on a plain choice list (asserted in
+/// `no_native_tui_surface_agents_have_no_recognizer`).
+fn opencode_permission_dialog_approval() {
+    // The real approval layout: a "△ Permission required" title, a section label
+    // naming the pending action, the command, then the horizontal button row.
+    let frame = "\
+╭───────────────────────────────────────────────────────────╮
+│  △ Permission required                                     │
+│                                                            │
+│  # Shell command                                           │
+│                                                            │
+│  echo \"Implementing JWT authentication\" >> notes.md        │
+│                                                            │
+│  Allow once   Allow always   Reject      ⇆ select  enter confirm
+╰───────────────────────────────────────────────────────────╯
+";
+    let parser = render_sized(frame, 110, 24);
+    let recognized = recognize(QuestionAgent::OpenCode, parser.screen())
+        .expect("OpenCode must recognize its Permission-required approval dialog");
+    assert_eq!(recognized.agent, QuestionAgent::OpenCode);
+    assert_eq!(
+        recognized.kind,
+        RecognizedKind::Confirmation,
+        "a tool-approval gate is a Confirmation, not a structured choice"
+    );
+    assert!(
+        recognized.prompt.to_ascii_lowercase().contains("shell")
+            || recognized.prompt.to_ascii_lowercase().contains("command")
+            || recognized.prompt.to_ascii_lowercase().contains("permission"),
+        "the recognized prompt should carry the pending-action label; got {:?}",
+        recognized.prompt
+    );
+
+    // The DRIVER answers "allow" via the Confirmation path (`y` + Enter). OpenCode
+    // ignores the stray `y` (focus stays on the default "Allow once" button) and
+    // Enter confirms — verified first-hand against the live dialog. Recognition is
+    // what gates whether AH can answer; the keystroke driving is exercised by the
+    // recorder pipe and the RA-OpenCode round-trip.
+}
+
+/// RA-Copilot: GitHub Copilot CLI's genuine tool-approval consent surface is a
+/// boxed, NUMBERED approval dialog (captured first-hand from github-copilot-cli
+/// 1.0.40 under a PTY). The FIRST focused option is an affirmative "Yes"/"Allow"
+/// and a later option is "No" (often `(Esc)`). Copilot has NO structured question
+/// tool, so this approval gate — recognized as a Confirmation — IS its consent
+/// surface. The recognizer must MATCH this numbered approval (so AH can answer it)
+/// while still returning None on a non-approval numbered CHOICE list (asserted in
+/// `no_native_tui_surface_agents_have_no_recognizer`).
+fn copilot_numbered_tool_approval() {
+    // The real approval layout: a title line describing the pending action, then a
+    // numbered option list with a focus cursor on the affirmative option.
+    let frame = "\
+╭──────────────────────────────────────────────╮
+│ Allow Copilot to run bash?                     │
+│                                                │
+│ echo \"Implementing JWT authentication\" >> notes.md
+│                                                │
+│ ❯ 1. Yes                                        │
+│   2. Yes, and approve bash for this session    │
+│   3. No, and tell Copilot what to do (Esc)     │
+╰──────────────────────────────────────────────╯
+";
+    let parser = render_sized(frame, 100, 24);
+    let recognized = recognize(QuestionAgent::Copilot, parser.screen())
+        .expect("Copilot must recognize its numbered tool-approval dialog");
+    assert_eq!(recognized.agent, QuestionAgent::Copilot);
+    assert_eq!(
+        recognized.kind,
+        RecognizedKind::Confirmation,
+        "a tool-approval gate is a Confirmation, not a structured choice"
+    );
+    assert!(
+        recognized.prompt.to_ascii_lowercase().contains("bash")
+            || recognized.prompt.to_ascii_lowercase().contains("allow"),
+        "the recognized prompt should carry the pending-action title; got {:?}",
+        recognized.prompt
+    );
+
+    // The DRIVER answers "allow" by selecting the focused affirmative (option 1) —
+    // Enter with no navigation, since Copilot focuses "Yes" by default.
+    // (The keystroke-level driving is exercised by the recorder pipe; here we only
+    // assert the recognition half, which is what gates whether AH can answer.)
 }
 
 /// Codex numbered list: cursor starts on option 2 (`Session cookies`); the
@@ -211,12 +372,18 @@ fn claude_multi_choice() {
     );
 }
 
-/// Cline numbered list, cursor on option 1 (`JWT`); expected answer selects
-/// `Session cookies` (option 2) → one Down + Enter.
-fn cline_single_choice() {
-    let parser = golden_parser("cline_single_choice");
+/// Qwen Code's `ask_user_question` renders a BOXED, NUMBERED variant of Claude's
+/// `AskUserQuestion` picker (`❯ N. Label` inside a `│…│` box), NOT Gemini's
+/// `●`/`○` radio — so it has its own recognizer. Focus on `JWT`; expected answer
+/// selects `Session cookies` (option 2) → one Down + Enter. Includes the box
+/// border to exercise border-stripping. (Layout verified from real qwen-code
+/// 0.14.5.)
+fn qwen_single_choice() {
+    let frame = "│ Which auth method?                │\n│                                   │\n\
+                 │ \u{276f} 1. JWT                       │\n│   2. Session cookies              │\n";
+    let parser = render_sized(frame, 80, 24);
     let recognized =
-        recognize(QuestionAgent::Cline, parser.screen()).expect("cline question detected");
+        recognize(QuestionAgent::Qwen, parser.screen()).expect("qwen question detected");
     assert_eq!(recognized.prompt, "Which auth method?");
     assert_eq!(recognized.focused_index(), Some(0));
     let question = parse_question(
@@ -232,6 +399,49 @@ fn cline_single_choice() {
     );
     let keystrokes = drive(&recognized, &question.questions[0]);
     assert_eq!(keystrokes, vec![Keystroke::Down, Keystroke::Enter]);
+}
+
+/// The honest verdict for agents with no structured multi-option question tool:
+/// NONE of them yields a structured choice list from a choice-style frame. The
+/// tool-result asker Grok and the schema-form elicitor Goose have no native-TUI
+/// layout at all; the approval-gate agents (Copilot/Cursor/Amp, and OpenCode via
+/// its "Permission required" dialog) have only an on-screen approval prompt, which
+/// is NOT a structured choice — so all six return `None` on a choice frame. Never
+/// a faked structured recognizer.
+fn no_native_tui_surface_agents_have_no_recognizer() {
+    // A Codex-style CHOICE frame that WOULD be recognized for Codex — proving the
+    // None below is the agent verdict, not an empty screen.
+    let frame = "Which auth method?\n\n  1. JWT (Recommended)\n\u{203a} 2. Session cookies\n";
+    let parser = render_sized(frame, 80, 24);
+    for agent in [
+        QuestionAgent::Grok,
+        QuestionAgent::OpenCode,
+        QuestionAgent::Goose,
+        QuestionAgent::Copilot,
+        QuestionAgent::Cursor,
+        QuestionAgent::Amp,
+    ] {
+        assert!(
+            recognize(agent, parser.screen()).is_none(),
+            "{} must not recognize a structured choice list (no structured question tool)",
+            agent.label()
+        );
+    }
+
+    // The approval-gate agents DO recognize their genuine consent surface — an
+    // on-screen y/n approval prompt — via the documented fallback heuristic.
+    let confirm_frame = "Apply the changes? (Y)es/(N)o [Yes]:\n";
+    let cparser = render_sized(confirm_frame, 80, 24);
+    for agent in [
+        QuestionAgent::Copilot,
+        QuestionAgent::Cursor,
+        QuestionAgent::Amp,
+    ] {
+        let got = recognize(agent, cparser.screen()).unwrap_or_else(|| {
+            panic!("{} should recognize its y/n approval prompt", agent.label())
+        });
+        assert_eq!(got.kind, RecognizedKind::Confirmation, "{}", agent.label());
+    }
 }
 
 /// Gemini checkbox list, all unchecked, focus on Rust; expected answer selects
@@ -279,46 +489,332 @@ fn gemini_multi_choice() {
     );
 }
 
-/// Aider confirmation prompt, `confirm: false` → type `n` + Enter.
-fn aider_confirmation() {
-    let parser = golden_parser("aider_confirmation");
-    let driver = QuestionDriver::new(QuestionAgent::Aider);
-    let recognized = driver.detect(parser.screen()).expect("aider confirm detected");
-    assert_eq!(recognized.kind, RecognizedKind::Confirmation);
-    assert!(recognized.prompt.contains("Commit the changes"));
-    let question = parse_question(
-        r#"  - agentQuestion:
-      questions:
-        - prompt: "Commit the changes to git?"
-          kind: confirmation
-          expectedAnswer:
-            confirm: false"#,
-    );
-    let keystrokes = driver.keystrokes(&recognized, &question.questions[0]);
-    assert_eq!(
-        keystrokes,
-        vec![Keystroke::Type("n".into()), Keystroke::Enter]
-    );
-    assert_eq!(keystrokes_to_bytes(&keystrokes), b"n\r");
+// ---------------------------------------------------------------------------
+// Screen-size adaptivity (Agent-Question-Automation M13).
+//
+// The recognizer operates on a `vt100::Screen`, so the SAME question rendered
+// at different terminal geometries must recognize identically. The golden
+// fixtures above are fixed 24x80 captures; here we RE-RENDER each agent's
+// option list at several sizes (wide, tall, narrow, square) and assert the
+// recognizer detects the question and the driver computes the same answer
+// keystrokes at every size — proving detection is size-adaptive, not pinned to
+// 80x24. Where a real capture at a size isn't available, the frame is
+// synthesized faithfully to the agent's on-screen format (spec §Robustness).
+// ---------------------------------------------------------------------------
+
+/// The screen geometries every per-agent recognizer must handle. Chosen wide
+/// enough that the short synthesized labels never reflow, so a genuine
+/// recognition failure (not an artificial wrap) is what a broken recognizer
+/// would surface.
+const ADAPTIVE_SIZES: &[(u16, u16)] = &[(80, 24), (120, 40), (100, 30), (60, 20), (80, 50)];
+
+/// Render `text` (LF line endings) into a settled vt100 screen at `cols`x`rows`.
+/// A tall geometry pushes short content to the top; content that would sit below
+/// `rows` in a real capture is exercised by the pipe-level tests — here the goal
+/// is to prove the recognizer itself is geometry-agnostic.
+fn render_sized(text: &str, cols: u16, rows: u16) -> Parser {
+    let mut parser = Parser::new(rows, cols, 0);
+    let crlf: Vec<u8> = text
+        .bytes()
+        .flat_map(|b| {
+            if b == b'\n' {
+                vec![b'\r', b'\n']
+            } else {
+                vec![b]
+            }
+        })
+        .collect();
+    parser.process(&crlf);
+    parser
 }
 
-/// Aider free-form prompt → type the text + Enter.
-fn aider_free_form() {
-    let parser = golden_parser("aider_free_form");
-    let recognized =
-        recognize(QuestionAgent::Aider, parser.screen()).expect("aider free-form detected");
-    assert_eq!(recognized.kind, RecognizedKind::FreeForm);
+#[test]
+fn test_recognizer_adapts_across_screen_sizes() {
+    codex_adapts_across_sizes();
+    claude_adapts_across_sizes();
+    gemini_adapts_across_sizes();
+    qwen_adapts_across_sizes();
+}
+
+/// Codex `request_user_input`: numbered list, `›` cursor on option 2.
+fn codex_adapts_across_sizes() {
+    // `›` is U+203A.
+    let frame = "Which auth method?\n\n  1. JWT (Recommended)\n\u{203a} 2. Session cookies\n\nPress arrows to move\n";
     let question = parse_question(
         r#"  - agentQuestion:
       questions:
-        - prompt: "What should the service be named?"
-          kind: free_form
+        - id: auth_method
+          prompt: "Which auth method?"
+          kind: single_choice
+          options:
+            - id: jwt
+              label: "JWT (Recommended)"
+            - id: session
+              label: "Session cookies"
           expectedAnswer:
-            text: "billing-api""#,
+            optionIds: [jwt]"#,
     );
-    let keystrokes = drive(&recognized, &question.questions[0]);
-    assert_eq!(
-        keystrokes,
-        vec![Keystroke::Type("billing-api".into()), Keystroke::Enter]
+    for &(cols, rows) in ADAPTIVE_SIZES {
+        let parser = render_sized(frame, cols, rows);
+        let recognized = recognize(QuestionAgent::Codex, parser.screen())
+            .unwrap_or_else(|| panic!("codex not recognized at {cols}x{rows}"));
+        assert_eq!(recognized.prompt, "Which auth method?", "{cols}x{rows}");
+        assert_eq!(recognized.focused_index(), Some(1), "{cols}x{rows}");
+        // Answer JWT (option 1) from the cursor on option 2 -> Up + Enter.
+        let keystrokes = drive(&recognized, &question.questions[0]);
+        assert_eq!(
+            keystrokes,
+            vec![Keystroke::Up, Keystroke::Enter],
+            "codex keystrokes at {cols}x{rows}"
+        );
+    }
+}
+
+/// Claude `AskUserQuestion`: `❯` cursor on the first option, indented siblings.
+fn claude_adapts_across_sizes() {
+    let frame = "Which auth method?\n\n\u{276f} JWT (Recommended)\n  Session cookies\n  Other\n";
+    let question = parse_question(
+        r#"  - agentQuestion:
+      questions:
+        - prompt: "Which auth method?"
+          kind: single_choice
+          options:
+            - label: "JWT (Recommended)"
+            - label: "Session cookies"
+          expectedAnswer:
+            optionLabels: ["Session cookies"]"#,
     );
+    for &(cols, rows) in ADAPTIVE_SIZES {
+        let parser = render_sized(frame, cols, rows);
+        let recognized = recognize(QuestionAgent::Claude, parser.screen())
+            .unwrap_or_else(|| panic!("claude not recognized at {cols}x{rows}"));
+        assert_eq!(recognized.prompt, "Which auth method?", "{cols}x{rows}");
+        assert_eq!(recognized.focused_index(), Some(0), "{cols}x{rows}");
+        // Answer "Session cookies" (option 2) from cursor on option 1 -> Down + Enter.
+        let keystrokes = drive(&recognized, &question.questions[0]);
+        assert_eq!(
+            keystrokes,
+            vec![Keystroke::Down, Keystroke::Enter],
+            "claude keystrokes at {cols}x{rows}"
+        );
+    }
+}
+
+/// Gemini `ask_user`: `●`/`○` radio list.
+fn gemini_adapts_across_sizes() {
+    let frame = "Which auth method?\n\u{25cf} JWT\n\u{25cb} Session cookies\n";
+    let question = parse_question(
+        r#"  - agentQuestion:
+      questions:
+        - prompt: "Which auth method?"
+          kind: single_choice
+          options:
+            - label: "JWT"
+            - label: "Session cookies"
+          expectedAnswer:
+            optionLabels: ["Session cookies"]"#,
+    );
+    for &(cols, rows) in ADAPTIVE_SIZES {
+        let parser = render_sized(frame, cols, rows);
+        let recognized = recognize(QuestionAgent::Gemini, parser.screen())
+            .unwrap_or_else(|| panic!("gemini not recognized at {cols}x{rows}"));
+        assert_eq!(recognized.prompt, "Which auth method?", "{cols}x{rows}");
+        // The selected radio (JWT) is the focus; answering the 2nd option -> Down + Enter.
+        assert_eq!(recognized.focused_index(), Some(0), "{cols}x{rows}");
+        let keystrokes = drive(&recognized, &question.questions[0]);
+        assert_eq!(
+            keystrokes,
+            vec![Keystroke::Down, Keystroke::Enter],
+            "gemini keystrokes at {cols}x{rows}"
+        );
+    }
+}
+
+/// Qwen Code's `ask_user_question` renders the boxed, numbered `❯ N.` picker; the
+/// same question reflowed at every geometry recognizes identically — proving the
+/// Qwen recognizer is size-adaptive.
+fn qwen_adapts_across_sizes() {
+    let frame = "Which auth method?\n\n\u{276f} 1. JWT\n  2. Session cookies\n";
+    let question = parse_question(
+        r#"  - agentQuestion:
+      questions:
+        - prompt: "Which auth method?"
+          kind: single_choice
+          options:
+            - label: "JWT"
+            - label: "Session cookies"
+          expectedAnswer:
+            optionLabels: ["Session cookies"]"#,
+    );
+    for &(cols, rows) in ADAPTIVE_SIZES {
+        let parser = render_sized(frame, cols, rows);
+        let recognized = recognize(QuestionAgent::Qwen, parser.screen())
+            .unwrap_or_else(|| panic!("qwen not recognized at {cols}x{rows}"));
+        assert_eq!(recognized.prompt, "Which auth method?", "{cols}x{rows}");
+        assert_eq!(recognized.focused_index(), Some(0), "{cols}x{rows}");
+        let keystrokes = drive(&recognized, &question.questions[0]);
+        assert_eq!(
+            keystrokes,
+            vec![Keystroke::Down, Keystroke::Enter],
+            "qwen keystrokes at {cols}x{rows}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M13 per-agent native-TUI recognizer verdict (full supported set).
+//
+// Every supported agent gets an EXPLICIT verdict: it either has a native-TUI
+// structured-question recognizer that detects a faithfully-rendered question
+// frame (Codex/Claude/Gemini, and the Gemini-lineage Qwen), OR it is honestly
+// marked as having NO native-TUI structured-question surface (Grok/OpenCode ask
+// over a tool result, Goose via a schema-form elicitation, Copilot/Cursor/Amp
+// via an approval gate only) — in which case `recognize` returns `None`. No
+// agent is silently skipped and none is faked.
+// ---------------------------------------------------------------------------
+
+/// The native-TUI recognizer verdict for one agent (M13, full supported set).
+#[derive(Debug, PartialEq, Eq)]
+enum RecognizerVerdict {
+    /// Has a structured native-TUI choice recognizer; the paired choice frame
+    /// must be detected as a `Choice`.
+    StructuredChoice,
+    /// No structured question tool; the genuine consent surface is an on-screen
+    /// y/n approval prompt, recognized via the documented fallback heuristic. The
+    /// paired confirmation frame is detected as `Confirmation`, but a structured
+    /// choice frame is NOT (returns `None`).
+    ApprovalPromptOnly,
+    /// No native-TUI question surface at all (asks over a tool result / schema
+    /// form). `recognize` returns `None` on every frame.
+    NoNativeTuiSurface,
+}
+
+#[test]
+fn test_native_tui_recognizer_per_supported_agent() {
+    use RecognizerVerdict::*;
+    // Faithfully-rendered frames per recognizer family.
+    let codex_frame = "Which auth method?\n\n  1. JWT (Recommended)\n\u{203a} 2. Session cookies\n";
+    let claude_frame = "Which auth method?\n\n\u{276f} JWT (Recommended)\n  Session cookies\n";
+    // Qwen's ask_user_question: boxed, NUMBERED `❯ N.` picker.
+    let qwen_frame = "│ Which auth method?          │\n│ \u{276f} 1. JWT (Recommended)   │\n│   2. Session cookies        │\n";
+    let radio_frame = "Which auth method?\n\u{25cf} JWT\n\u{25cb} Session cookies\n";
+    let confirm_frame = "Apply the changes? (Y)es/(N)o [Yes]:\n";
+    // OpenCode's genuine consent surface is its "△ Permission required" dialog with
+    // an "Allow once / Allow always / Reject" button row (not a y/N line), captured
+    // first-hand from opencode 1.14.31. It is ApprovalPromptOnly but keys on this
+    // dialog rather than the generic y/N heuristic, so it gets its own confirm frame.
+    let opencode_permission_frame = "△ Permission required\n\n# Shell command\n\necho hi >> notes.md\n\nAllow once   Allow always   Reject\n";
+
+    // Every supported agent gets EXACTLY ONE explicit verdict + the choice frame
+    // used to exercise it + the confirmation frame its consent surface uses.
+    let table: &[(QuestionAgent, RecognizerVerdict, &str, &str)] = &[
+        (
+            QuestionAgent::Codex,
+            StructuredChoice,
+            codex_frame,
+            confirm_frame,
+        ),
+        (
+            QuestionAgent::Claude,
+            StructuredChoice,
+            claude_frame,
+            confirm_frame,
+        ),
+        (
+            QuestionAgent::Gemini,
+            StructuredChoice,
+            radio_frame,
+            confirm_frame,
+        ),
+        // Qwen's ask_user_question renders the boxed, numbered `❯ N.` picker.
+        (
+            QuestionAgent::Qwen,
+            StructuredChoice,
+            qwen_frame,
+            confirm_frame,
+        ),
+        (
+            QuestionAgent::Copilot,
+            ApprovalPromptOnly,
+            codex_frame,
+            confirm_frame,
+        ),
+        (
+            QuestionAgent::Cursor,
+            ApprovalPromptOnly,
+            codex_frame,
+            confirm_frame,
+        ),
+        (
+            QuestionAgent::Amp,
+            ApprovalPromptOnly,
+            codex_frame,
+            confirm_frame,
+        ),
+        // OpenCode dropped its `question` tool in the tested build, but its native
+        // TUI renders a genuine "Permission required" tool-approval dialog — an
+        // ApprovalPromptOnly consent surface exercised by the RA-OpenCode round-trip.
+        (
+            QuestionAgent::OpenCode,
+            ApprovalPromptOnly,
+            codex_frame,
+            opencode_permission_frame,
+        ),
+        (
+            QuestionAgent::Grok,
+            NoNativeTuiSurface,
+            codex_frame,
+            confirm_frame,
+        ),
+        (
+            QuestionAgent::Goose,
+            NoNativeTuiSurface,
+            codex_frame,
+            confirm_frame,
+        ),
+    ];
+
+    // Every supported agent must have exactly one verdict row.
+    for agent in QuestionAgent::ALL {
+        assert!(
+            table.iter().filter(|(a, _, _, _)| a == agent).count() == 1,
+            "{} must have exactly one M13 native-TUI recognizer verdict",
+            agent.label()
+        );
+    }
+
+    for (agent, verdict, choice_frame, agent_confirm_frame) in table {
+        let choice = render_sized(choice_frame, 80, 24);
+        let on_choice = recognize(*agent, choice.screen());
+        match verdict {
+            StructuredChoice => assert!(
+                matches!(
+                    on_choice.as_ref().map(|r| &r.kind),
+                    Some(RecognizedKind::Choice { .. })
+                ),
+                "{} is StructuredChoice but did not detect a choice: {on_choice:?}",
+                agent.label()
+            ),
+            ApprovalPromptOnly => {
+                assert!(
+                    on_choice.is_none(),
+                    "{} is ApprovalPromptOnly but matched a structured choice: {on_choice:?}",
+                    agent.label()
+                );
+                let confirm = render_sized(agent_confirm_frame, 110, 24);
+                let on_confirm = recognize(*agent, confirm.screen());
+                assert_eq!(
+                    on_confirm.as_ref().map(|r| &r.kind),
+                    Some(&RecognizedKind::Confirmation),
+                    "{} must recognize its y/n approval prompt",
+                    agent.label()
+                );
+            }
+            NoNativeTuiSurface => assert!(
+                on_choice.is_none(),
+                "{} is NoNativeTuiSurface but a recognizer fired: {on_choice:?}",
+                agent.label()
+            ),
+        }
+    }
 }

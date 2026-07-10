@@ -61,8 +61,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::{
-    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmOrchestrator,
-    VmState,
+    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmImageSize, VmInfo,
+    VmOrchestrator, VmState,
 };
 
 // ---------------------------------------------------------------------------
@@ -78,6 +78,8 @@ struct MockVm {
     info: VmInfo,
     /// Image used to create this VM.
     image: String,
+    /// Caller-provided cloud-init user-data, captured for deterministic tests.
+    cloud_init_user_data: Option<String>,
     /// Named snapshots stored for this VM, keyed by snapshot name.
     /// The value is the snapshot identifier string returned to callers.
     snapshots: HashMap<String, String>,
@@ -124,6 +126,8 @@ pub struct MockVmOrchestrator {
     /// orchestrator's birth-time for images added via the cheaper
     /// [`MockVmOrchestrator::with_image`] helper.
     image_created_at: Arc<Mutex<HashMap<String, chrono::DateTime<chrono::Utc>>>>,
+    /// Provider-reported image sizes.
+    image_sizes: Arc<Mutex<HashMap<String, VmImageSize>>>,
     /// Recorded method calls, in chronological order.
     calls: Arc<Mutex<Vec<MethodCall>>>,
     /// Pre-configured exec responses, consumed in FIFO order.
@@ -148,6 +152,7 @@ impl MockVmOrchestrator {
             vms: Arc::new(Mutex::new(HashMap::new())),
             images: Arc::new(Mutex::new(Vec::new())),
             image_created_at: Arc::new(Mutex::new(HashMap::new())),
+            image_sizes: Arc::new(Mutex::new(HashMap::new())),
             calls: Arc::new(Mutex::new(Vec::new())),
             exec_responses: Arc::new(Mutex::new(Vec::new())),
             start_error: Arc::new(Mutex::new(None)),
@@ -171,6 +176,13 @@ impl MockVmOrchestrator {
             .lock()
             .expect("lock poisoned")
             .insert(image.to_owned(), chrono::Utc::now());
+        self.image_sizes.lock().expect("lock poisoned").insert(
+            image.to_owned(),
+            VmImageSize {
+                actual_bytes: Some(1024),
+                logical_bytes: Some(1024),
+            },
+        );
         self
     }
 
@@ -183,6 +195,24 @@ impl MockVmOrchestrator {
             .lock()
             .expect("lock poisoned")
             .insert(image.to_owned(), created_at);
+        self.image_sizes.lock().expect("lock poisoned").insert(
+            image.to_owned(),
+            VmImageSize {
+                actual_bytes: Some(1024),
+                logical_bytes: Some(1024),
+            },
+        );
+        self
+    }
+
+    /// Add an image with controllable size metadata.
+    pub fn with_image_size(self, image: &str, size: VmImageSize) -> Self {
+        self.images.lock().expect("lock poisoned").push(image.to_owned());
+        self.image_created_at
+            .lock()
+            .expect("lock poisoned")
+            .insert(image.to_owned(), chrono::Utc::now());
+        self.image_sizes.lock().expect("lock poisoned").insert(image.to_owned(), size);
         self
     }
 
@@ -234,6 +264,19 @@ impl MockVmOrchestrator {
     /// Get the number of VMs currently managed by this mock orchestrator.
     pub fn vm_count(&self) -> usize {
         self.vms.lock().expect("lock poisoned").len()
+    }
+
+    /// Return the caller-provided cloud-init user-data captured at VM creation.
+    ///
+    /// The mock stores this separately from method-call logs because user-data
+    /// can contain bootstrap material. Tests that need to inspect it can do so
+    /// explicitly without flooding normal call-output assertions.
+    pub fn cloud_init_user_data_for_vm(&self, vm: &VmId) -> Option<String> {
+        self.vms
+            .lock()
+            .expect("lock poisoned")
+            .get(vm)
+            .and_then(|mock_vm| mock_vm.cloud_init_user_data.clone())
     }
 
     /// Record a method call with the given name and arguments.
@@ -331,6 +374,13 @@ impl VmOrchestrator for MockVmOrchestrator {
             .lock()
             .expect("lock poisoned")
             .insert(alias.to_owned(), chrono::Utc::now());
+        self.image_sizes.lock().expect("lock poisoned").insert(
+            alias.to_owned(),
+            VmImageSize {
+                actual_bytes: Some(1024),
+                logical_bytes: Some(1024),
+            },
+        );
         Ok(alias.to_owned())
     }
 
@@ -342,6 +392,7 @@ impl VmOrchestrator for MockVmOrchestrator {
         };
         images.remove(index);
         self.image_created_at.lock().expect("lock poisoned").remove(image);
+        self.image_sizes.lock().expect("lock poisoned").remove(image);
         Ok(())
     }
 
@@ -416,9 +467,12 @@ impl VmOrchestrator for MockVmOrchestrator {
             }),
         };
 
+        let cloud_init_user_data =
+            opts.cloud_init.and_then(|path| std::fs::read_to_string(path).ok());
         let mock_vm = MockVm {
             info,
             image: opts.image.to_owned(),
+            cloud_init_user_data,
             snapshots: HashMap::new(),
         };
 
@@ -642,6 +696,10 @@ impl VmOrchestrator for MockVmOrchestrator {
         let mut timestamps = self.image_created_at.lock().expect("lock poisoned");
         let src_ts = timestamps.get(image).copied().unwrap_or_else(chrono::Utc::now);
         timestamps.insert(tag.to_owned(), src_ts);
+        let mut sizes = self.image_sizes.lock().expect("lock poisoned");
+        if let Some(size) = sizes.get(image).copied() {
+            sizes.insert(tag.to_owned(), size);
+        }
         Ok(())
     }
 
@@ -650,6 +708,16 @@ impl VmOrchestrator for MockVmOrchestrator {
     fn image_created_at(&self, image: &str) -> Result<chrono::DateTime<chrono::Utc>, VmError> {
         self.record("image_created_at", vec![image.to_owned()]);
         self.image_created_at
+            .lock()
+            .expect("lock poisoned")
+            .get(image)
+            .copied()
+            .ok_or_else(|| VmError::NotFound(image.to_owned()))
+    }
+
+    fn image_size(&self, image: &str) -> Result<VmImageSize, VmError> {
+        self.record("image_size", vec![image.to_owned()]);
+        self.image_sizes
             .lock()
             .expect("lock poisoned")
             .get(image)

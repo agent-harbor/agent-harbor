@@ -84,7 +84,7 @@ impl std::fmt::Display for TaskState {
 }
 
 /// Log levels for task events and CLI configuration
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[cfg_attr(feature = "clap", derive(ValueEnum))]
 #[serde(rename_all = "lowercase")]
@@ -99,6 +99,21 @@ pub enum LogLevel {
     Debug,
     /// Show all log levels including trace
     Trace,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LogLevel;
+    use std::collections::HashSet;
+
+    #[test]
+    fn log_level_can_key_deduplicated_log_rows() {
+        let mut seen = HashSet::new();
+
+        assert!(seen.insert((LogLevel::Info, "message".to_string())));
+        assert!(!seen.insert((LogLevel::Info, "message".to_string())));
+        assert!(seen.insert((LogLevel::Warn, "message".to_string())));
+    }
 }
 
 impl std::fmt::Display for LogLevel {

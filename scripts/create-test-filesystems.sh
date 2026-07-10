@@ -314,14 +314,22 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
 
   # Create sparse APFS image if it doesn't exist
   if [ ! -f "$APFS_FILE" ]; then
+    # A prior aborted run can leave stale attachments of a since-deleted
+    # apfs_backing.sparseimage (and duplicate `AH_test_apfs` volumes) that make
+    # `hdiutil create` fail with "Resource busy". Detach any such leftovers
+    # first so creation starts from a clean slate.
+    "$SCRIPT_DIR/detach-cache-image-attachments.sh" || true
     echo "Creating ${AH_TEST_FS_SIZE} APFS sparse image..."
     hdiutil create -size "${AH_TEST_FS_SIZE,,}" -type SPARSE -fs APFS -volname "$APFS_VOLNAME" "$APFS_FILE"
   else
     echo "APFS sparse image already exists."
   fi
 
-  # Attach the image if not already attached
-  if ! hdiutil info | grep -q "$APFS_VOLNAME"; then
+  # Attach the image if this specific backing file is not already attached.
+  # Match on the backing-file path (image-path) rather than the volume name:
+  # a leftover duplicate `AH_test_apfs` volume from another attachment would
+  # otherwise make the check falsely pass and skip attaching the real image.
+  if ! hdiutil info | grep -q "$APFS_FILE"; then
     echo "Attaching APFS image..."
     hdiutil attach "$APFS_FILE"
   else
@@ -358,6 +366,11 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     AH_BIN="$REPO_ROOT/target/debug/ah"
 
     # --- FSKit InMemory mount ---------------------------------------------
+    # Allocate a UNIQUE per-mount path so a leaked phantom livefsd registration
+    # at a prior path can never collide with this fresh mount (M6, §3.2), then
+    # record it in the current-mount pointer so tests/tooling can discover it.
+    FSKIT_MOUNT_POINT="$(allocate_fskit_mount_point "$FSKIT_MOUNT_BASE")"
+    mkdir -p "$FSKIT_MOUNT_POINT"
     "$AH_BIN" system create-fskit-image \
       --backstore in-memory \
       --capacity-mb 20480 \
@@ -366,6 +379,7 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
       --image "$FSKIT_FILE" \
       --mount-point "$FSKIT_MOUNT_POINT" \
       --device-file "$FSKIT_DEVICE_FILE"
+    write_fskit_mount_pointer "$FSKIT_MOUNT_POINTER" "$FSKIT_MOUNT_POINT"
     # AgentFS uses synthetic inodes; chown -R confuses it. Set ownership on
     # the mount point only.
     sudo chown "$USER:$GID" "$FSKIT_MOUNT_POINT" 2>/dev/null || true
@@ -374,6 +388,9 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     # --- FSKit BumpAllocator mount (kernel-assisted I/O) ------------------
     echo ""
     echo "Setting up FSKit/AgentFS BumpAllocator test filesystem..."
+    # Unique per-mount path + pointer, as for the InMemory mount above (M6).
+    FSKIT_BUMP_MOUNT_POINT="$(allocate_fskit_mount_point "$FSKIT_BUMP_MOUNT_BASE")"
+    mkdir -p "$FSKIT_BUMP_MOUNT_POINT"
     "$AH_BIN" system create-fskit-image \
       --backstore default \
       --capacity-mb 20480 \
@@ -382,6 +399,7 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
       --image "$FSKIT_BUMP_FILE" \
       --mount-point "$FSKIT_BUMP_MOUNT_POINT" \
       --device-file "$FSKIT_BUMP_DEVICE_FILE"
+    write_fskit_mount_pointer "$FSKIT_BUMP_MOUNT_POINTER" "$FSKIT_BUMP_MOUNT_POINT"
     sudo chown "$USER:$GID" "$FSKIT_BUMP_MOUNT_POINT" 2>/dev/null || true
     # Configure the BumpAllocator backstore via the user.afs.backstore xattr.
     # Uses "capacity" mode (a temp-file-backed bump allocator created

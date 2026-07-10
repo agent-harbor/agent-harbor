@@ -90,7 +90,17 @@ impl SessionStore for MockControlSessionStore {
                     runtime: request.runtime.clone(),
                     workspace: ah_rest_api_contract::WorkspaceInfo {
                         snapshot_provider: "git".to_string(),
-                        mount_path: "/tmp/workspace".to_string(),
+                        // Honour the request's workspace_path so downstream
+                        // endpoints (fs-snapshots, moments, seek) get an
+                        // absolute path. Falling back to "/tmp/workspace"
+                        // when unset breaks on Windows, where Rust's
+                        // Path::is_absolute() rejects "/tmp/workspace" and
+                        // /sessions/{id}/fs-snapshots 400s with
+                        // "workspace path '/tmp/workspace' must be absolute".
+                        mount_path: request
+                            .workspace_path
+                            .clone()
+                            .unwrap_or_else(|| "/tmp/workspace".to_string()),
                         host: None,
                         devcontainer_details: None,
                     },
@@ -109,6 +119,8 @@ impl SessionStore for MockControlSessionStore {
                     forked_from: None,
                     agentfs_branch_id: None,
                     base_snapshot: None,
+                    starting_point_selection: None,
+                    starting_point_fallback_reason: None,
                     head_snapshot: None,
                     links: ah_rest_api_contract::SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
@@ -460,6 +472,8 @@ mod tests {
                 forked_from: None,
                 agentfs_branch_id: None,
                 base_snapshot: None,
+                starting_point_selection: None,
+                starting_point_fallback_reason: None,
                 head_snapshot: None,
                 links: ah_rest_api_contract::SessionLinks {
                     self_link: format!("/api/v1/sessions/{session_id}"),

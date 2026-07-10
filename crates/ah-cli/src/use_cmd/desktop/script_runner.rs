@@ -873,14 +873,32 @@ mod tests {
         status: &str,
         body: &str,
     ) -> Result<(), String> {
-        use std::io::Write;
+        use std::io::{Read, Write};
 
         write!(
             stream,
             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
-        .map_err(|err| format!("write response: {err}"))
+        .map_err(|err| format!("write response: {err}"))?;
+        stream.flush().map_err(|err| format!("flush response: {err}"))?;
+        // Close only the write half so the peer sees FIN (graceful) rather
+        // than RST (which Windows delivers when the socket is dropped with
+        // data still queued or an unread inbound half). Node's `http` module
+        // treats RST as `ECONNRESET` and fails the response even though the
+        // full body was delivered. After the shutdown, drain any leftover
+        // request bytes so the closing sequence completes cleanly.
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(250)));
+        let mut sink = [0_u8; 512];
+        loop {
+            match stream.read(&mut sink) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+        Ok(())
     }
 
     fn accept_request(

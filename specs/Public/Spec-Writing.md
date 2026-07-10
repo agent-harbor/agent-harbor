@@ -316,16 +316,19 @@ requirements are never re-derived ad hoc or injected as free text.
 
 ### Tier 5: Go-to-Market Documents (deepspec only)
 
-| Document                  | Description                            |
-| ------------------------- | -------------------------------------- |
-| `GTM-Plan.md`             | Audience, channels, timing, messaging  |
-| `Launch-Brief.md`         | External narrative for press/marketing |
-| `Product-Messaging.md`    | Claims and proof points                |
-| `FAQ.md`                  | External and internal Q&A              |
-| `Sales-Enablement.md`     | Value props, objection handling        |
-| `Battlecards.md`          | Competitive positioning                |
-| `Pricing-Packaging.md`    | How to quote, edge cases               |
-| `Onboarding-Materials.md` | Guides, checklists, templates          |
+| Document                  | Description                                                                                                                         |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `GTM-Plan.md`             | Audience, channels, timing, messaging                                                                                               |
+| `Launch-Brief.md`         | External narrative for press/marketing                                                                                              |
+| `Product-Messaging.md`    | Claims and proof points                                                                                                             |
+| `FAQ.md`                  | External and internal Q&A                                                                                                           |
+| `Sales-Enablement.md`     | Value props, objection handling                                                                                                     |
+| `Battlecards.md`          | Competitive positioning                                                                                                             |
+| `Pricing-Packaging.md`    | How to quote, edge cases                                                                                                            |
+| `Onboarding-Materials.md` | Guides, checklists, templates                                                                                                       |
+| `Product-One-Pagers.md`   | One self-contained pitch per offering — the blind-test artifacts (see [Market Validation](#market-validation-and-the-stage-ladder)) |
+| `Website-IA.md`           | Design-handoff information architecture: full sitemap with URLs, page templates, nav spec, user flows                               |
+| `Legal-Readiness.md`      | Launch-phased legal document plan (ToS, DPA, certificates/claims review) with spend gates                                           |
 
 ## Document Status Lifecycle
 
@@ -787,6 +790,122 @@ Research/
 ├── Regulatory-Requirements.md
 └── Sources.md  # Bibliography of all sources consulted
 ```
+
+### Evidence Discipline
+
+Business and market research feeds decisions with financial
+consequences, so every load-bearing number carries a provenance tag at
+the point of use — **(disclosed)** for primary sources (the company's
+own pricing page, filings, regulation text; linked) and **(estimate)**
+for media reports and inferences (attributed). An untagged number is a
+defect.
+
+Three registers accompany the research documents:
+
+- **Corrections register** — when later scrutiny falsifies an earlier
+  claim, log the claim, the correction, and the source. Failed claims
+  are method feedback, not content to silently delete.
+- **Rejection register** — options considered and rejected, with
+  reasons, so the same idea is not re-litigated each cycle.
+- **Anchor re-verification** — external prices, fees, and regulation
+  dates rot; each is re-checked against the live source (check date
+  recorded) before it is reused in a new decision, publication, or
+  validation round.
+
+Every commercialization recommendation is checked against the
+organization's standing operating constraints (team size, capital
+posture, ops model) read from the org's own specs — see the
+`commercialization-research` skill in `ah-lib/skills/` for the full
+discipline, including unit-economics and cash gates for
+bootstrap-style organizations.
+
+The research sub-agent prompts are standard ah-lib workflow templates,
+so every project runs market research with the same evidence
+discipline baked into the prompt rather than re-derived per session:
+
+- `ah-lib/workflows/market-research-competitive.md` — current
+  competitive landscape and pricing for a product category
+  (placeholders: `PRODUCT_CATEGORY`, `COMPETITOR_LIST`,
+  `NORMALIZATION_UNITS`). The competitor list is the coverage
+  contract the coordinator audits the brief against.
+- `ah-lib/workflows/market-research-precedents.md` — proven economics
+  of companies with a comparable model, including mandatory failure
+  cases (placeholders: `BUSINESS_MODEL_DESCRIPTION`,
+  `PRECEDENT_LIST`).
+
+The full end-to-end process (understanding → research → review →
+options → personas → one-pagers → blind test → rollout) ships as a
+**multi-turn playbook** at
+`ah-lib/workflows/commercialization-playbook.md`, one deliverable per
+turn, stage prompts delivered to the live session via `ah session
+prompt` — see [Workflows.md](Workflows.md) §Multi-Turn Playbooks for
+why long processes must not be delivered as a single crammed prompt.
+Two further rules from that section apply with special force to
+research: substantive deliverables are **gated by independent review
+sub-agents** (`ah-lib/workflows/research-review.md` — factual
+spot-checks against live sources, consistency, missing angles,
+inference quality) plus an expansion pass, because first-pass research
+is reliably incomplete; and stages are **service-agnostic** — research
+stages declare the `deep-research` capability class and the user's
+configuration decides which model or deep-research mode executes them.
+
+## Market Validation and the Stage Ladder
+
+Generated go-to-market documents are hypotheses until validated. The
+validation instrument depends on the product's maturity stage, and
+**simulated results never override empirical data once it exists**:
+
+| Stage | Maturity                                    | Validation instrument                                                                                 |
+| ----- | ------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| S0    | Concept/spec only                           | Blind persona testing (simulated buyers), competitive research                                        |
+| S1    | Artifacts exist (samples, demo); pre-launch | Persona rounds with artifacts attached; design-partner interviews (real humans); waitlist smoke tests |
+| S2    | Launched, self-serve funnel live            | A/B tests, analytics funnels, user interviews — simulation retired                                    |
+| S3    | Established, traffic-rich                   | Full experimentation program                                                                          |
+
+At S0–S1, positioning artifacts (`Product-One-Pagers.md`, landing
+copy) are pressure-tested with the `blind-persona-testing` skill in
+`ah-lib/skills/`: isolated, web-armed persona sub-agents that see only
+the artifact — never the specs — and judge it as hostile buyers under
+a time budget. The persona-agent prompt is the standard template at
+`ah-lib/workflows/persona-blind-test.md` (placeholders:
+`PERSONA_BIO`, `EXTRA_ITEMS`, `ONE_PAGER_TEXT`); persona bios and
+pairings are project-specific and live in the project's own
+`Personas.md`. Round reports feed copy fixes back into the GTM
+documents and route product-level findings to the owning specs with
+`[status:proposed]` decisions.
+
+The stop criterion is **objection migration**: when a page's remaining
+persona objections all demand artifacts or product decisions rather
+than wording changes, copy-only iteration has hit its information
+ceiling — promote the product up the ladder instead of running more
+simulated rounds.
+
+Process learnings from validation rounds (doctrine, method rules,
+stage transitions) are captured in the project's versioned spec
+documents — never in an agent's private memory — so any fresh session
+can re-run the process from the specs alone.
+
+## Ongoing Marketing Operations
+
+Once a product is positioned and launched, its marketing and PR run
+as a **continuous, human-approved agent operation** — see the
+`marketing-operations` skill in `ah-lib/skills/`. The operating model
+(monitor channels → draft → human approves → act → learn), the
+publication-approval boundary, the self-built-tooling pattern
+(agents author their own channel monitors/posters via
+`desktop-automation` where no API exists), and the cadence engine
+([Scheduled-Tasks](Scheduled-Tasks.md)) are **universal** and live in
+ah-lib. What is **per-product** is the knowledge base the engine runs
+on — a spec-like wiki in the product's repo under `Marketing/Ops/`
+(`Thesis.md`, `Positioning.md`, `Claims.md` with evidence tags,
+`Do-Not-Say.md`, `Channels.md`, `Competitors.md`, campaigns, FAQ,
+ops log, and versioned `tools/`). The upstream positioning artifacts
+(offering map, personas, blind-test learnings) feed directly into
+this knowledge base. Outward actions are gated by the
+`publication.approve` grant ([Organizational-Context](Organizational-Context.md));
+the human's recurring cost is approving and steering, not producing —
+matching the small-team constraint. The recurring loop is driven by
+`ah-lib/workflows/marketing-ops-cycle.md`.
 
 ## Document Templates
 

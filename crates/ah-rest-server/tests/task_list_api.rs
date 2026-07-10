@@ -7,7 +7,10 @@ use std::{
     time::Duration,
 };
 
-use ah_local_db::{CreateTaskParams, TaskId, TaskStore, TenantContext, TenantId, UpdateTaskParams};
+use ah_local_db::{
+    CreateTaskParams, TaskId, TaskStore, TenantContext, TenantId, UpdateTaskParams,
+    test_insert_minimal_session_row,
+};
 use ah_rest_server::{
     DeploymentMode, Server, ServerConfig, mock_dependencies::MockServerDependencies,
     state::AppState,
@@ -98,6 +101,17 @@ async fn list_tasks_is_tenant_scoped_and_reports_unpaginated_total() {
     assert!(ids.contains(&"aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaa1".to_string()));
     assert!(ids.contains(&"aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaa2".to_string()));
     assert!(!ids.contains(&"bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbb1".to_string()));
+    let tenant_a_task_one = task_by_id(&tenant_a_running, "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaa1");
+    assert_eq!(tenant_a_task_one["session_count"].as_i64(), Some(2));
+    assert_eq!(
+        loop_session_ids(tenant_a_task_one),
+        vec!["session-a-1".to_string(), "session-a-2".to_string()]
+    );
+    assert_eq!(
+        task_by_id(&tenant_a_running, "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaa2")["session_count"]
+            .as_i64(),
+        Some(0)
+    );
 
     let tenant_a_page = client
         .get(format!(
@@ -139,6 +153,12 @@ async fn list_tasks_is_tenant_scoped_and_reports_unpaginated_total() {
     assert_eq!(
         task_ids(&tenant_b_running),
         vec!["bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbb1".to_string()]
+    );
+    let tenant_b_task = task_by_id(&tenant_b_running, "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbb1");
+    assert_eq!(tenant_b_task["session_count"].as_i64(), Some(1));
+    assert_eq!(
+        loop_session_ids(tenant_b_task),
+        vec!["session-b-1".to_string()]
     );
 
     server.stop().await;
@@ -190,6 +210,30 @@ async fn seeded_state(tenant_a: &str, tenant_b: &str) -> AppState {
         Some("/workspace/b/one"),
     )
     .await;
+    seed_task_session(
+        &state,
+        tenant_a,
+        "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaa1",
+        "session-a-2",
+        "2026-07-05T01:00:00.000Z",
+    )
+    .await;
+    seed_task_session(
+        &state,
+        tenant_a,
+        "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaa1",
+        "session-a-1",
+        "2026-07-05T02:00:00.000Z",
+    )
+    .await;
+    seed_task_session(
+        &state,
+        tenant_b,
+        "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbb1",
+        "session-b-1",
+        "2026-07-05T03:00:00.000Z",
+    )
+    .await;
 
     state
 }
@@ -224,6 +268,26 @@ async fn seed_task(
         )
         .await
         .expect("update seeded task");
+}
+
+async fn seed_task_session(
+    state: &AppState,
+    tenant_id: &str,
+    task_id: &str,
+    session_id: &str,
+    started_at: &str,
+) {
+    test_insert_minimal_session_row(state.db.pool(), session_id, tenant_id)
+        .await
+        .expect("insert seeded session");
+    sqlx::query("UPDATE sessions SET task_id = ?, started_at = ? WHERE id = ? AND tenant_id = ?")
+        .bind(task_id)
+        .bind(started_at)
+        .bind(session_id)
+        .bind(tenant_id)
+        .execute(state.db.pool())
+        .await
+        .expect("attach seeded session to task");
 }
 
 async fn start_server(state: &mut AppState) -> RunningServer {
@@ -281,5 +345,23 @@ fn task_ids(value: &Value) -> Vec<String> {
         .expect("tasks array")
         .iter()
         .map(|task| task["id"].as_str().expect("task ID").to_string())
+        .collect()
+}
+
+fn task_by_id<'a>(value: &'a Value, task_id: &str) -> &'a Value {
+    value["tasks"]
+        .as_array()
+        .expect("tasks array")
+        .iter()
+        .find(|task| task["id"].as_str() == Some(task_id))
+        .expect("task in list response")
+}
+
+fn loop_session_ids(task: &Value) -> Vec<String> {
+    task["loop_state"]["sessionIds"]
+        .as_array()
+        .expect("loop_state.sessionIds array")
+        .iter()
+        .map(|session_id| session_id.as_str().expect("session id string").to_string())
         .collect()
 }

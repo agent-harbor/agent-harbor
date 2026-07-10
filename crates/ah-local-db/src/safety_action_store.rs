@@ -271,9 +271,26 @@ fn sanitize(id: &str) -> String {
 }
 
 /// `fsync` a directory so a freshly-created/renamed entry is durable.
+///
+/// POSIX-only: on Windows `File::open` on a directory returns
+/// `PermissionDenied` (opening a directory handle needs
+/// `FILE_FLAG_BACKUP_SEMANTICS`, which `std::fs::OpenOptions` doesn't
+/// expose), and `FlushFileBuffers` on a directory handle isn't a
+/// meaningful durability primitive there — NTFS journals directory
+/// entries on file close, not on a separate directory fsync — so
+/// skipping the call is a no-behavior-loss substitute rather than a
+/// silent weakening.
 fn fsync_dir(dir: &Path) -> std::io::Result<()> {
-    let f = std::fs::File::open(dir)?;
-    f.sync_all()
+    #[cfg(unix)]
+    {
+        let f = std::fs::File::open(dir)?;
+        f.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
 }
 
 /// Atomically (and durably) write `bytes` to `path`, returning `false` without

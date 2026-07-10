@@ -283,7 +283,7 @@ impl AgentSoftware {
             "codex" | "codexacp" => Some(AgentSoftware::Codex),
             "claude" | "claudecode" | "claudecodeacp" => Some(AgentSoftware::Claude),
             "copilot" | "githubcopilot" => Some(AgentSoftware::Copilot),
-            "gemini" | "googlegemini" => Some(AgentSoftware::Gemini),
+            "gemini" | "geminicli" | "googlegemini" => Some(AgentSoftware::Gemini),
             "opencode" | "opencodelocal" => Some(AgentSoftware::Opencode),
             "qwen" | "qwencode" => Some(AgentSoftware::Qwen),
             "cursor" | "cursorcli" => Some(AgentSoftware::CursorCli),
@@ -533,6 +533,106 @@ impl AgentSoftware {
         }
     }
 
+    /// The provider/subscription model this agent ships with.
+    ///
+    /// Most agents bundle their OWN hosted LLM provider/subscription — a fixed
+    /// production host Agent Harbor targets via connect-redirect (claude →
+    /// `api.anthropic.com`, codex → `api.openai.com`, grok → `api.x.ai`, …).
+    /// This is the single source of truth for "which provider host(s) to
+    /// connect-redirect", replacing the ad-hoc per-agent host maps that were
+    /// duplicated in the request-capture matrix and the production launcher.
+    ///
+    /// A few agents have NO hosted vendor subscription of their own —
+    /// bring-your-own-endpoint clients (e.g. Charmbracelet's **Crush**, which
+    /// dials whatever provider endpoint the user configures and sends nothing to
+    /// a vendor host), the generic ACP bridge, and the cloud browser-automation
+    /// adapters whose provider auth happens in the browser. For those,
+    /// `BringYourOwnEndpoint` means no provider connect-redirect applies, and
+    /// test-matrix cells must skip provider-redirect setup entirely.
+    ///
+    /// Each host carries a [`ProviderHostScope`] so both the production launcher
+    /// (which redirects only the `Production` hosts it actively targets) and the
+    /// hermetic test matrix (which redirects the full superset so an un-gated
+    /// cell can never escape to a real provider) derive from ONE table without
+    /// changing behavior.
+    pub fn provider_model(&self) -> ProviderModel {
+        // Ordered host tables. Order is load-bearing: it must match the legacy
+        // per-agent route order in `ah_cli::agent_launchers::request_capture_default_routes`
+        // and the request-capture matrix's `capture_route_hosts`.
+        use ProviderHostScope::{HermeticTestOnly as TestOnly, Production as Prod};
+
+        const CLAUDE: &[ProviderHost] = &[ProviderHost::new("api.anthropic.com", Prod)];
+        // CloudCodex drives the same OpenAI provider hosts as Codex.
+        const CODEX: &[ProviderHost] = &[
+            ProviderHost::new("api.openai.com", Prod),
+            ProviderHost::new("chatgpt.com", Prod),
+        ];
+        const CURSOR: &[ProviderHost] = &[ProviderHost::new("api2.cursor.sh", Prod)];
+        const GEMINI: &[ProviderHost] = &[
+            ProviderHost::new("cloudcode-pa.googleapis.com", Prod),
+            ProviderHost::new("generativelanguage.googleapis.com", Prod),
+        ];
+        const OPENCODE: &[ProviderHost] = &[
+            ProviderHost::new("opencode.ai", Prod),
+            ProviderHost::new("api.openai.com", Prod),
+            ProviderHost::new("api.anthropic.com", Prod),
+        ];
+        // Qwen's production plan is Alibaba's Qwen Coding Plan (Model Studio /
+        // DashScope): qwen-code defaults to the dedicated *coding* subdomain
+        // `coding[-intl].dashscope.aliyuncs.com`. Production today only
+        // connect-redirects the OpenAI-compatible fallback host; the matrix
+        // additionally redirects every DashScope host so a real qwen run stays
+        // hermetic. The DashScope hosts are therefore `HermeticTestOnly`.
+        const QWEN: &[ProviderHost] = &[
+            ProviderHost::new("coding.dashscope.aliyuncs.com", TestOnly),
+            ProviderHost::new("coding-intl.dashscope.aliyuncs.com", TestOnly),
+            ProviderHost::new("dashscope.aliyuncs.com", TestOnly),
+            ProviderHost::new("dashscope-intl.aliyuncs.com", TestOnly),
+            ProviderHost::new("api.openai.com", Prod),
+        ];
+        // Goose dials the OpenAI-compatible host.
+        const GOOSE: &[ProviderHost] = &[ProviderHost::new("api.openai.com", Prod)];
+        const GROK: &[ProviderHost] = &[
+            ProviderHost::new("cli-chat-proxy.grok.com", Prod),
+            ProviderHost::new("api.x.ai", Prod),
+            // OAuth/bootstrap host: forward-only (no scripted inference backend),
+            // so it is redirected to the loopback MITM but requests are forwarded
+            // upstream.
+            ProviderHost::forward_only("auth.x.ai", Prod),
+        ];
+        // Amp speaks its own Rivet wire on `ampcode.com`; production does not
+        // connect-redirect it yet (the matrix cell is `#[ignore]`d) so its host
+        // is `HermeticTestOnly` — routed only to keep un-gated cells hermetic.
+        const AMP: &[ProviderHost] = &[ProviderHost::new("ampcode.com", TestOnly)];
+        // Copilot is GitHub-hosted; production does not connect-redirect it yet
+        // (the matrix cell is `#[ignore]`d), so its hosts are `HermeticTestOnly`.
+        const COPILOT: &[ProviderHost] = &[
+            ProviderHost::new("api.githubcopilot.com", TestOnly),
+            ProviderHost::new("api.openai.com", TestOnly),
+        ];
+
+        match self {
+            AgentSoftware::Claude => ProviderModel::HostedSubscription { hosts: CLAUDE },
+            AgentSoftware::Codex | AgentSoftware::CloudCodex => {
+                ProviderModel::HostedSubscription { hosts: CODEX }
+            }
+            AgentSoftware::CursorCli => ProviderModel::HostedSubscription { hosts: CURSOR },
+            AgentSoftware::Gemini => ProviderModel::HostedSubscription { hosts: GEMINI },
+            AgentSoftware::Opencode => ProviderModel::HostedSubscription { hosts: OPENCODE },
+            AgentSoftware::Qwen => ProviderModel::HostedSubscription { hosts: QWEN },
+            AgentSoftware::Goose => ProviderModel::HostedSubscription { hosts: GOOSE },
+            AgentSoftware::Grok => ProviderModel::HostedSubscription { hosts: GROK },
+            AgentSoftware::Amp => ProviderModel::HostedSubscription { hosts: AMP },
+            AgentSoftware::Copilot => ProviderModel::HostedSubscription { hosts: COPILOT },
+            // Generic ACP bridge and cloud browser-automation adapters have no
+            // local provider host to connect-redirect at this layer.
+            AgentSoftware::Acp
+            | AgentSoftware::CloudCopilot
+            | AgentSoftware::CloudCursor
+            | AgentSoftware::CloudJules => ProviderModel::BringYourOwnEndpoint,
+        }
+    }
+
     /// Get all agent software variants that support ACP.
     pub fn acp_capable_variants() -> &'static [AgentSoftware] {
         &[
@@ -677,6 +777,105 @@ pub struct CredentialSwitchingCapability {
     pub requires_fixed_version_impersonation: bool,
     pub verified_version: &'static str,
     pub last_verified: &'static str,
+}
+
+/// The provider/subscription model an agent ships with.
+///
+/// See [`AgentSoftware::provider_model`] for the per-agent population and the
+/// design rationale. This drives:
+///
+/// - **Command behavior** — whether provider connect-redirect routing applies
+///   and which provider host(s) to redirect (production launch path).
+/// - **Test-matrix behavior** — which cells/paths apply. A
+///   `BringYourOwnEndpoint` agent needs no provider connect-redirect, so its
+///   cells skip the MITM / connect-redirect setup entirely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderModel {
+    /// The agent bundles its OWN hosted LLM provider/subscription: a fixed
+    /// production host set Agent Harbor targets via connect-redirect. `hosts` is
+    /// the ordered, canonical connect-redirect set — the single source of truth
+    /// for provider routing.
+    HostedSubscription {
+        /// Ordered provider hosts, each tagged with the scope at which Agent
+        /// Harbor redirects it (`Production` vs `HermeticTestOnly`).
+        hosts: &'static [ProviderHost],
+    },
+    /// The agent has NO hosted vendor subscription of its own: a
+    /// bring-your-own-endpoint client (e.g. Crush) that dials whatever provider
+    /// the user configures, or an internal bridge / cloud adapter with no local
+    /// provider connect-redirect. No provider connect-redirect applies.
+    BringYourOwnEndpoint,
+}
+
+impl ProviderModel {
+    /// The full ordered connect-redirect host set (empty for
+    /// `BringYourOwnEndpoint`). This is the hermetic *superset*: every host the
+    /// test matrix redirects so an un-gated cell can never escape to a real
+    /// provider.
+    pub fn connect_redirect_hosts(&self) -> &'static [ProviderHost] {
+        match self {
+            ProviderModel::HostedSubscription { hosts } => hosts,
+            ProviderModel::BringYourOwnEndpoint => &[],
+        }
+    }
+
+    /// The subset of connect-redirect hosts Agent Harbor actively targets on the
+    /// production launch path (`ProviderHostScope::Production`). This excludes
+    /// hosts that exist only to keep hermetic test cells from escaping.
+    pub fn production_redirect_hosts(&self) -> impl Iterator<Item = &'static ProviderHost> {
+        self.connect_redirect_hosts()
+            .iter()
+            .filter(|h| h.scope == ProviderHostScope::Production)
+    }
+
+    /// Whether this agent bundles a hosted vendor subscription.
+    pub fn has_hosted_subscription(&self) -> bool {
+        matches!(self, ProviderModel::HostedSubscription { .. })
+    }
+}
+
+/// A single provider host in an agent's connect-redirect set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderHost {
+    /// The bare hostname (no scheme/port), e.g. `api.anthropic.com`.
+    pub host: &'static str,
+    /// The scope at which Agent Harbor connect-redirects this host.
+    pub scope: ProviderHostScope,
+    /// Forward-only bootstrap/OAuth host (e.g. `auth.x.ai`): the connect is
+    /// redirected to the loopback MITM, but requests are forwarded upstream with
+    /// no scripted inference backend attached.
+    pub forward_only: bool,
+}
+
+impl ProviderHost {
+    /// A backend-serviced provider host at the given scope.
+    pub const fn new(host: &'static str, scope: ProviderHostScope) -> Self {
+        Self {
+            host,
+            scope,
+            forward_only: false,
+        }
+    }
+
+    /// A forward-only bootstrap/OAuth provider host at the given scope.
+    pub const fn forward_only(host: &'static str, scope: ProviderHostScope) -> Self {
+        Self {
+            host,
+            scope,
+            forward_only: true,
+        }
+    }
+}
+
+/// When Agent Harbor connect-redirects a given provider host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderHostScope {
+    /// Host Agent Harbor actively connect-redirects on the production launch path.
+    Production,
+    /// Host redirected ONLY for hermetic test safety — part of the test-matrix
+    /// superset so an un-gated cell can never reach the real provider, but not
+    /// part of the production connect-redirect set.
+    HermeticTestOnly,
 }
 
 /// Software and version combination for an agent
@@ -1315,6 +1514,168 @@ mod tests {
             copilot.subscription_protocol,
             SubscriptionCredentialProtocol::FixedVersionGitHubCopilotBearer
         );
+    }
+
+    fn host_names(hosts: &[ProviderHost]) -> Vec<&'static str> {
+        hosts.iter().map(|h| h.host).collect()
+    }
+
+    fn prod_host_names(model: &ProviderModel) -> Vec<&'static str> {
+        model.production_redirect_hosts().map(|h| h.host).collect()
+    }
+
+    #[test]
+    fn provider_model_hosted_subscription_host_sets() {
+        // The canonical connect-redirect superset per agent (test-matrix view).
+        assert_eq!(
+            host_names(AgentSoftware::Claude.provider_model().connect_redirect_hosts()),
+            vec!["api.anthropic.com"]
+        );
+        assert_eq!(
+            host_names(AgentSoftware::Codex.provider_model().connect_redirect_hosts()),
+            vec!["api.openai.com", "chatgpt.com"]
+        );
+        assert_eq!(
+            host_names(AgentSoftware::CloudCodex.provider_model().connect_redirect_hosts()),
+            vec!["api.openai.com", "chatgpt.com"]
+        );
+        assert_eq!(
+            host_names(AgentSoftware::CursorCli.provider_model().connect_redirect_hosts()),
+            vec!["api2.cursor.sh"]
+        );
+        assert_eq!(
+            host_names(AgentSoftware::Gemini.provider_model().connect_redirect_hosts()),
+            vec![
+                "cloudcode-pa.googleapis.com",
+                "generativelanguage.googleapis.com"
+            ]
+        );
+        assert_eq!(
+            host_names(AgentSoftware::Opencode.provider_model().connect_redirect_hosts()),
+            vec!["opencode.ai", "api.openai.com", "api.anthropic.com"]
+        );
+        assert_eq!(
+            host_names(AgentSoftware::Qwen.provider_model().connect_redirect_hosts()),
+            vec![
+                "coding.dashscope.aliyuncs.com",
+                "coding-intl.dashscope.aliyuncs.com",
+                "dashscope.aliyuncs.com",
+                "dashscope-intl.aliyuncs.com",
+                "api.openai.com",
+            ]
+        );
+        assert_eq!(
+            host_names(AgentSoftware::Goose.provider_model().connect_redirect_hosts()),
+            vec!["api.openai.com"]
+        );
+        assert_eq!(
+            host_names(AgentSoftware::Grok.provider_model().connect_redirect_hosts()),
+            vec!["cli-chat-proxy.grok.com", "api.x.ai", "auth.x.ai"]
+        );
+        assert_eq!(
+            host_names(AgentSoftware::Amp.provider_model().connect_redirect_hosts()),
+            vec!["ampcode.com"]
+        );
+        assert_eq!(
+            host_names(AgentSoftware::Copilot.provider_model().connect_redirect_hosts()),
+            vec!["api.githubcopilot.com", "api.openai.com"]
+        );
+    }
+
+    #[test]
+    fn provider_model_bring_your_own_endpoint_agents_have_no_hosts() {
+        // Crush is the archetypal bring-your-own-endpoint client (no vendor host).
+        // It is not yet a first-class AgentSoftware variant; the internal ACP
+        // bridge and cloud browser-automation adapters carry the same model.
+        for agent in [
+            AgentSoftware::Acp,
+            AgentSoftware::CloudCopilot,
+            AgentSoftware::CloudCursor,
+            AgentSoftware::CloudJules,
+        ] {
+            let model = agent.provider_model();
+            assert_eq!(model, ProviderModel::BringYourOwnEndpoint, "{agent:?}");
+            assert!(!model.has_hosted_subscription(), "{agent:?}");
+            assert!(model.connect_redirect_hosts().is_empty(), "{agent:?}");
+            assert_eq!(prod_host_names(&model), Vec::<&str>::new(), "{agent:?}");
+        }
+    }
+
+    #[test]
+    fn provider_model_production_redirect_hosts_match_launcher_defaults() {
+        // The `Production`-scoped subset must reproduce the exact host membership
+        // of `ah_cli::agent_launchers::request_capture_default_routes` — no
+        // behavior change for hosted-subscription agents.
+        assert_eq!(
+            prod_host_names(&AgentSoftware::Claude.provider_model()),
+            vec!["api.anthropic.com"]
+        );
+        assert_eq!(
+            prod_host_names(&AgentSoftware::Codex.provider_model()),
+            vec!["api.openai.com", "chatgpt.com"]
+        );
+        assert_eq!(
+            prod_host_names(&AgentSoftware::CloudCodex.provider_model()),
+            vec!["api.openai.com", "chatgpt.com"]
+        );
+        assert_eq!(
+            prod_host_names(&AgentSoftware::CursorCli.provider_model()),
+            vec!["api2.cursor.sh"]
+        );
+        assert_eq!(
+            prod_host_names(&AgentSoftware::Gemini.provider_model()),
+            vec![
+                "cloudcode-pa.googleapis.com",
+                "generativelanguage.googleapis.com"
+            ]
+        );
+        assert_eq!(
+            prod_host_names(&AgentSoftware::Opencode.provider_model()),
+            vec!["opencode.ai", "api.openai.com", "api.anthropic.com"]
+        );
+        // Production redirects only the OpenAI-compatible fallback for Qwen; the
+        // DashScope hosts are hermetic-test-only.
+        assert_eq!(
+            prod_host_names(&AgentSoftware::Qwen.provider_model()),
+            vec!["api.openai.com"]
+        );
+        assert_eq!(
+            prod_host_names(&AgentSoftware::Goose.provider_model()),
+            vec!["api.openai.com"]
+        );
+        assert_eq!(
+            prod_host_names(&AgentSoftware::Grok.provider_model()),
+            vec!["cli-chat-proxy.grok.com", "api.x.ai", "auth.x.ai"]
+        );
+        // Amp and Copilot are not connect-redirected in production yet.
+        assert_eq!(
+            prod_host_names(&AgentSoftware::Amp.provider_model()),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            prod_host_names(&AgentSoftware::Copilot.provider_model()),
+            Vec::<&str>::new()
+        );
+    }
+
+    #[test]
+    fn provider_model_grok_oauth_host_is_forward_only() {
+        let grok = AgentSoftware::Grok.provider_model();
+        let auth = grok
+            .connect_redirect_hosts()
+            .iter()
+            .find(|h| h.host == "auth.x.ai")
+            .expect("grok exposes auth.x.ai");
+        assert!(auth.forward_only, "auth.x.ai must be forward-only");
+        // Inference hosts are backend-serviced.
+        for host in ["cli-chat-proxy.grok.com", "api.x.ai"] {
+            let h = grok
+                .connect_redirect_hosts()
+                .iter()
+                .find(|h| h.host == host)
+                .expect("inference host present");
+            assert!(!h.forward_only, "{host} must be backend-serviced");
+        }
     }
 
     #[test]

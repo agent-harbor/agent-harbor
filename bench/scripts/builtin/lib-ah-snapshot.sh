@@ -167,7 +167,10 @@ ah_snapshot() {
   # Capture both streams: snapshot failures are interesting for debugging
   # but must not abort the benchmark.
   local rc
-  if ah agent fs snapshot --label "$label" >/tmp/ah-bench-snap.out 2>/tmp/ah-bench-snap.err; then
+  local snap_tmp="${TMPDIR:-/tmp}"
+  local snap_out="$snap_tmp/ah-bench-snap.out"
+  local snap_err="$snap_tmp/ah-bench-snap.err"
+  if ah agent fs snapshot --label "$label" >"$snap_out" 2>"$snap_err"; then
     rc=0
   else
     rc=$?
@@ -186,13 +189,13 @@ ah_snapshot() {
     # the figure to the phase that just ended without needing to track
     # which snapshot ID belonged to which phase.
     local usage_line
-    usage_line=$(grep '^snapshot-usage:' /tmp/ah-bench-snap.out 2>/dev/null | head -1)
+    usage_line=$(grep '^snapshot-usage:' "$snap_out" 2>/dev/null | head -1)
     if [ -n "$usage_line" ]; then
       local trailing="${usage_line#snapshot-usage:}"
       printf 'AH_BENCH_PHASE_SNAP_USAGE=%s %s\n' "$label" "$trailing"
     fi
   else
-    _ah_bench_log_snapshot "fail rc=$rc: $label :: $(head -c 200 /tmp/ah-bench-snap.err 2>/dev/null | tr -d '\n')"
+    _ah_bench_log_snapshot "fail rc=$rc: $label :: $(head -c 200 "$snap_err" 2>/dev/null | tr -d '\n')"
   fi
   # Always succeed so the script keeps going even when snapshot creation
   # failed for some environmental reason.

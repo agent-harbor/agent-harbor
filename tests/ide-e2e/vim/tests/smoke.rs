@@ -146,6 +146,358 @@ os.exit(0)
     Ok(())
 }
 
+#[tokio::test]
+async fn neovim_selected_session_prefers_agent_stream_over_startup_anchor() -> Result<()> {
+    let value = run_standalone_neovim_json(
+        "neovim-selected-session-skips-startup-anchor",
+        r#"
+local panel = require("agent-harbor.panel")
+local state = panel.state
+state.tasks = {
+  { id = "task-1", status = "completed", prompt = "Startup anchor" },
+}
+state.tasks_loaded = true
+state.selected_task_id = "task-1"
+state.selected_stream_session_id = nil
+state.task_sessions = {
+  ["task-1"] = {
+    { id = "coordinator", role = "coordinator", status = "completed" },
+    { id = "supervisor", role = "supervisor", status = "completed" },
+    { id = "reviewer", role = "reviewer", status = "completed" },
+    { id = "startup", role = "startup", status = "running" },
+    { id = "implementation", role = "implementation", status = "completed" },
+  },
+}
+state.session_events = {
+  startup = {
+    { type = "status", status = "running", timestamp = 1 },
+  },
+  coordinator = {
+    { type = "status", status = "completed", timestamp = 2 },
+    { type = "log", message = "coordinator finished", timestamp = 3 },
+  },
+  implementation = {
+    { type = "status", status = "completed", timestamp = 4 },
+    { type = "log", message = "implementation finished", timestamp = 5 },
+  },
+}
+state.session_history_counts = {
+  startup = 1,
+  coordinator = 2,
+  supervisor = 1,
+  reviewer = 1,
+  implementation = 2,
+}
+state.history_loaded = {
+  startup = true,
+  coordinator = true,
+  supervisor = true,
+  reviewer = true,
+  implementation = true,
+}
+local payload = panel.side_panel_state()
+print("AH_JSON_BEGIN")
+print(vim.json.encode(payload))
+print("AH_JSON_END")
+os.exit(0)
+"#,
+    )
+    .await?;
+
+    assert_eq!(
+        value["selectedSessionId"].as_str(),
+        Some("implementation"),
+        "automatic stream selection should skip startup anchors once an agent stream exists: {value}"
+    );
+    assert_eq!(
+        value["timelineEventCount"].as_u64(),
+        Some(2),
+        "timeline count should come from the selected agent stream: {value}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn neovim_selected_session_uses_event_status_for_active_streams() -> Result<()> {
+    let value = run_standalone_neovim_json(
+        "neovim-selected-session-event-status",
+        r#"
+local panel = require("agent-harbor.panel")
+local state = panel.state
+state.tasks = {
+  { id = "task-1", status = "running", prompt = "Immediate feedback approval" },
+}
+state.tasks_loaded = true
+state.selected_task_id = "task-1"
+state.selected_stream_session_id = nil
+state.task_sessions = {
+  ["task-1"] = {
+    { id = "coordinator", role = "coordinator", status = "running" },
+    { id = "supervisor", role = "supervisor", status = "paused" },
+    { id = "startup", role = "startup", status = "running" },
+  },
+}
+state.session_events = {
+  coordinator = {
+    { type = "status", status = "running", timestamp = 1 },
+    { type = "status", status = "completed", timestamp = 2 },
+    { type = "log", message = "coordinator finished", timestamp = 3 },
+  },
+  supervisor = {
+    { type = "status", status = "running", timestamp = 4 },
+    { type = "log", message = "feedback-immediate-001", timestamp = 5 },
+    { type = "status", status = "paused", timestamp = 6 },
+  },
+  startup = {
+    { type = "status", status = "running", timestamp = 7 },
+  },
+}
+state.session_history_counts = {
+  coordinator = 3,
+  supervisor = 3,
+  startup = 1,
+}
+state.history_loaded = {
+  coordinator = true,
+  supervisor = true,
+  startup = true,
+}
+local payload = panel.side_panel_state()
+print("AH_JSON_BEGIN")
+print(vim.json.encode(payload))
+print("AH_JSON_END")
+os.exit(0)
+"#,
+    )
+    .await?;
+
+    assert_eq!(
+        value["selectedSessionId"].as_str(),
+        Some("supervisor"),
+        "automatic stream selection should not treat stale running summaries as active once terminal events arrive: {value}"
+    );
+    assert_eq!(
+        value["timelineEventCount"].as_u64(),
+        Some(3),
+        "timeline count should come from the active supervisor stream: {value}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn neovim_timeline_unwraps_nested_sub_agent_events() -> Result<()> {
+    let value = run_standalone_neovim_json(
+        "neovim-timeline-nested-sub-agent",
+        r#"
+local timeline = require("agent-harbor.timeline")
+local function bytes(text)
+  local out = {}
+  for index = 1, #text do
+    table.insert(out, string.byte(text, index))
+  end
+  return out
+end
+local inner = {
+  type = "log",
+  timestamp = 3,
+  message = "Checkpoint phase 3 complete",
+}
+local middle = {
+  type = "sub_agent",
+  timestamp = 2,
+  innerEvent = bytes(vim.json.encode(inner)),
+}
+local outer = {
+  type = "sub_agent",
+  timestamp = 1,
+  innerEvent = bytes(vim.json.encode(middle)),
+}
+local object_outer = {
+  type = "sub_agent",
+  timestamp = 4,
+  innerEvent = {
+    type = "sub_agent",
+    timestamp = 5,
+    innerEvent = inner,
+  },
+}
+local cards = timeline.cards({
+  { sessionId = "supervisor", events = { outer, object_outer } },
+})
+print("AH_JSON_BEGIN")
+print(vim.json.encode({ cards = cards }))
+print("AH_JSON_END")
+os.exit(0)
+"#,
+    )
+    .await?;
+
+    let cards = value["cards"].as_array().context("cards should be an array")?;
+    let visible_text = cards
+        .iter()
+        .filter_map(|card| card["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        cards.len(),
+        2,
+        "fixture should render both nested payload shapes: {value}"
+    );
+    for card in cards {
+        assert_eq!(
+            card["eventType"].as_str(),
+            Some("log"),
+            "nested sub-agent card should expose the innermost event type: {value}"
+        );
+    }
+    assert_eq!(
+        visible_text.matches("Checkpoint phase 3 complete").count(),
+        2,
+        "nested sub-agent cards should render the innermost event text: {value}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn neovim_uri_task_link_selects_branch_session_stream() -> Result<()> {
+    let value = run_standalone_neovim_json(
+        "neovim-uri-task-link-selects-branch-session",
+        r#"
+local ah = require("agent-harbor")
+ah.setup({
+  daemon = { auto_start = false },
+  panel = { refresh_interval_ms = 1000 },
+})
+local daemon = require("agent-harbor.daemon")
+local rest = require("agent-harbor.rest")
+local panel = require("agent-harbor.panel")
+local workspace = require("agent-harbor.workspace")
+
+daemon.state = "connected"
+daemon.endpoint = "http://127.0.0.1:1"
+panel.state.tasks = {
+  { id = "task-1", status = "running", prompt = "URI task" },
+}
+panel.state.tasks_loaded = true
+panel.state.task_sessions = {}
+panel.state.selected_task_id = nil
+panel.state.selected_stream_session_id = nil
+panel.refresh = function() end
+panel.render = function() end
+
+local sessions = {
+  { id = "implementation", status = "running" },
+  { id = "reviewer", status = "completed", agentfsBranchId = "branch-reviewer" },
+}
+local branches = {
+  { id = "branch-reviewer", sessionId = "reviewer", workspacePath = "/tmp/branch-reviewer" },
+}
+local focused = nil
+rest.task_sessions = function(_endpoint, _task_id, _opts)
+  return sessions
+end
+rest.list_branches = function(_endpoint, _opts)
+  return branches
+end
+workspace.focus = function(task_id, opts)
+  focused = { taskId = task_id, branchId = opts and opts.branch_id or nil }
+  return focused
+end
+
+local result = require("agent-harbor.uri").open("agent-harbor://task/task-1")
+local state = panel.side_panel_state()
+print("AH_JSON_BEGIN")
+print(vim.json.encode({
+  result = result,
+  selectedTaskId = state.selectedTaskId,
+  selectedSessionId = state.selectedSessionId,
+  selectedStreamOverride = panel.state.selected_stream_session_id,
+  focused = focused,
+}))
+print("AH_JSON_END")
+os.exit(0)
+"#,
+    )
+    .await?;
+
+    assert_eq!(
+        value["selectedTaskId"].as_str(),
+        Some("task-1"),
+        "URI task route should focus the linked task: {value}"
+    );
+    assert_eq!(
+        value["selectedStreamOverride"].as_str(),
+        Some("reviewer"),
+        "URI task route should set the panel stream override: {value}"
+    );
+    assert_eq!(
+        value["selectedSessionId"].as_str(),
+        Some("reviewer"),
+        "URI task route should keep the branch-owning session selected: {value}"
+    );
+    assert_eq!(
+        value["result"]["sessionId"].as_str(),
+        Some("reviewer"),
+        "URI result should report the branch-owning session: {value}"
+    );
+    assert_eq!(
+        value["focused"]["branchId"].as_str(),
+        Some("branch-reviewer"),
+        "URI task route should focus the branch associated with the selected session: {value}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn neovim_task_status_prefers_terminal_task_over_running_child_session() -> Result<()> {
+    let value = run_standalone_neovim_json(
+        "neovim-task-status-terminal-task",
+        r#"
+local panel = require("agent-harbor.panel")
+local state = panel.state
+state.tasks = {
+  { id = "task-1", status = "completed", prompt = "Two milestones with fleet" },
+}
+state.tasks_loaded = true
+state.selected_task_id = "task-1"
+state.task_sessions = {
+  ["task-1"] = {
+    { id = "manager", status = "completed" },
+    { id = "implementation", status = "running" },
+  },
+}
+state.session_events = {
+  manager = {
+    { type = "status", status = "completed", timestamp = 1 },
+  },
+  implementation = {
+    { type = "status", status = "running", timestamp = 2 },
+  },
+}
+state.session_history_counts = {
+  manager = 1,
+  implementation = 1,
+}
+local payload = panel.side_panel_state()
+print("AH_JSON_BEGIN")
+print(vim.json.encode(payload))
+print("AH_JSON_END")
+os.exit(0)
+"#,
+    )
+    .await?;
+
+    assert_eq!(
+        value["focusedStatus"], "completed",
+        "completed task status should outrank a later running child session: {value}"
+    );
+    assert_eq!(
+        value["tasks"][0]["status"], "completed",
+        "task row status should match the focused status: {value}"
+    );
+    Ok(())
+}
+
 async fn run_neovim_json(harness: &ScenarioHarness, lua_source: &str) -> Result<Value> {
     let repo = repo_root()?;
     let plugin_dir = repo.join("ide-plugins").join("nvim");

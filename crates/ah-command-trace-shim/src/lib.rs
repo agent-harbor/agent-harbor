@@ -40,6 +40,14 @@ pub mod hook_safe_io;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod net_redirect;
 /// Passthrough recorder rewrite helpers (shim-side).
+///
+/// Uses the POSIX `environ` symbol (via `extern "C" static mut environ`) to
+/// read the ambient process environment when `envp` is null; MSVC's C runtime
+/// doesn't export a plain `environ` symbol, and the same interception hooks
+/// (execve/posix_spawn) don't have Windows equivalents. Gate the module to
+/// unix so the Windows build links. It is only referenced from `posix`
+/// (also unix-gated) and from unix-only platform modules.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod passthrough;
 /// Shared POSIX functionality
 #[cfg(any(target_os = "macos", target_os = "linux"))]

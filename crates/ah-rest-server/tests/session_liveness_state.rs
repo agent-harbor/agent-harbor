@@ -148,15 +148,17 @@ async fn test_session_state_persisted_and_exposed() {
         "queued session must expose liveness=dormant; body={body}"
     );
 
-    // Explicit resume materializes a live process and persists Running; the
-    // REST liveness projection surfaces that as Live.
+    // Explicit resume runs the M2 continuation path and adopts a fresh live
+    // handle under the same session id. Once the handler returns, the persisted
+    // REST projection is Running / Live rather than the internal transient
+    // Resuming state.
     post_lifecycle(&client, &base_url, &session_id, "resume").await;
     let (_, body) = get_session(&client, &base_url, &session_id).await;
     assert_eq!(body["status"].as_str(), Some("running"));
     assert_eq!(
         body["liveness"].as_str(),
         Some("live"),
-        "running session must expose liveness=live; body={body}"
+        "resumed session must expose liveness=live; body={body}"
     );
 
     // Parking the session returns it to Dormant; it stays addressable.

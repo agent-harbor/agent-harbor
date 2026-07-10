@@ -3,7 +3,7 @@
 
 //! Detached child-process spawn primitive (Unix `setsid()` + null stdio).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 
 use anyhow::{Context, Result};
 
@@ -21,7 +21,8 @@ pub fn spawn_detached(args: Vec<OsString>, env: Vec<(OsString, OsString)>) -> Re
     for arg in iter {
         cmd.arg(arg);
     }
-    cmd.envs(env).stdin(Stdio::null()).stdout(Stdio::null()).stderr(stderr);
+    configure_detached_daemon_env(&mut cmd, env);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(stderr);
 
     unsafe {
         cmd.pre_exec(|| {
@@ -58,8 +59,8 @@ pub fn spawn_detached(args: Vec<OsString>, env: Vec<(OsString, OsString)>) -> Re
     for arg in iter {
         cmd.arg(arg);
     }
-    cmd.envs(env)
-        .stdin(Stdio::null())
+    configure_detached_daemon_env(&mut cmd, env);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr)
         .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
@@ -90,4 +91,98 @@ fn stderr_for_log_file(args: &[OsString]) -> Result<std::process::Stdio> {
         .open(&log_file)
         .with_context(|| format!("opening daemon stderr log {}", log_file.display()))?;
     Ok(std::process::Stdio::from(file))
+}
+
+#[cfg(any(unix, windows))]
+fn configure_detached_daemon_env(cmd: &mut std::process::Command, env: Vec<(OsString, OsString)>) {
+    cmd.env_clear();
+    cmd.envs(sanitized_detached_daemon_env(std::env::vars_os(), env));
+}
+
+#[cfg(any(unix, windows))]
+fn sanitized_detached_daemon_env<I, J>(inherited: I, explicit: J) -> Vec<(OsString, OsString)>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+    J: IntoIterator<Item = (OsString, OsString)>,
+{
+    inherited
+        .into_iter()
+        .chain(explicit)
+        .filter(|(key, _)| !is_recorder_scoped_env_key(key))
+        .collect()
+}
+
+#[cfg(any(unix, windows))]
+fn is_recorder_scoped_env_key(key: &OsStr) -> bool {
+    let key = key.to_string_lossy();
+    key.starts_with("AH_CMDTRACE_")
+        || matches!(
+            key.as_ref(),
+            "AH_RECORDER_IPC_SOCKET"
+                | "LD_PRELOAD"
+                | "DYLD_INSERT_LIBRARIES"
+                | "STACKABLE_HOOKS_LOG"
+                | "STACKABLE_HOOKS_FORK_PROBE_DIR"
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitized_detached_daemon_env;
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+
+    fn os_pair(key: &str, value: &str) -> (OsString, OsString) {
+        (OsString::from(key), OsString::from(value))
+    }
+
+    #[test]
+    fn detached_daemon_spawn_strips_recorder_trace_environment() {
+        let env = sanitized_detached_daemon_env(
+            [
+                os_pair("AH_CMDTRACE_SOCKET", "/tmp/session-cmdtrace.sock"),
+                os_pair("AH_RECORDER_IPC_SOCKET", "/tmp/recorder.sock"),
+                os_pair("LD_PRELOAD", "/tmp/libah_command_trace_shim.so"),
+                os_pair("STACKABLE_HOOKS_LOG", "0"),
+                os_pair("AH_DAEMON_DB_PATH", "/tmp/daemon.sqlite"),
+            ],
+            [
+                os_pair("AH_CMDTRACE_LOG", "1"),
+                os_pair(
+                    "DYLD_INSERT_LIBRARIES",
+                    "/tmp/libah_command_trace_shim.dylib",
+                ),
+                os_pair("AH_DAEMON_READY_TOKEN", "ready-token"),
+                os_pair("CUSTOM_DAEMON_ENV", "kept"),
+            ],
+        );
+        let env = env.into_iter().collect::<HashMap<_, _>>();
+
+        for stripped in [
+            "AH_CMDTRACE_SOCKET",
+            "AH_CMDTRACE_LOG",
+            "AH_RECORDER_IPC_SOCKET",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "STACKABLE_HOOKS_LOG",
+        ] {
+            assert!(
+                !env.contains_key(OsString::from(stripped).as_os_str()),
+                "detached daemon must not inherit per-session recorder env {stripped}"
+            );
+        }
+
+        assert_eq!(
+            env.get(OsString::from("AH_DAEMON_DB_PATH").as_os_str()),
+            Some(&OsString::from("/tmp/daemon.sqlite"))
+        );
+        assert_eq!(
+            env.get(OsString::from("AH_DAEMON_READY_TOKEN").as_os_str()),
+            Some(&OsString::from("ready-token"))
+        );
+        assert_eq!(
+            env.get(OsString::from("CUSTOM_DAEMON_ENV").as_os_str()),
+            Some(&OsString::from("kept"))
+        );
+    }
 }

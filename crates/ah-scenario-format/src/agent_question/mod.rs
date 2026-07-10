@@ -29,13 +29,23 @@
 
 mod answer;
 pub mod capabilities;
+pub mod modes;
 mod translation;
 pub mod tui;
+pub mod upkeep;
 
 pub use answer::{StructuredAnswer, build_answer};
 pub use capabilities::{
-    AgentCapability, AgentMode, AnswerTransport, InvalidReason, QuestionAgent, QuestionMechanism,
-    QuestionTransport, QuestionValidity, REGISTRY, VersionScope, capability_for, classify,
-    classify_native, classify_question,
+    AgentCapability, AgentMode, AnswerTransport, InvalidReason, ModeEntryMechanism, ModeResolution,
+    QuestionAgent, QuestionMechanism, QuestionTransport, QuestionValidity, REGISTRY, VersionScope,
+    capability_for, classify, classify_native, classify_question, resolve_mode_entry,
+};
+pub use modes::{
+    AgentModeDescriptor, ApprovalBehavior, FeatureResolution, MODES, ModeFacets, mode_descriptor,
+    mode_offers_tool, modes_for, question_available_in_mode, resolve_feature,
 };
 pub use translation::{ShapedOption, ShapedQuestion, ToolCall, build_tool_call};
+pub use upkeep::{
+    GateDecision, Proposal, TrackingRecord, UpkeepTestReport, detect_new_versions, landing_gate,
+    propose_model_update,
+};

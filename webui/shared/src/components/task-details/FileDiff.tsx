@@ -5,7 +5,7 @@
 
 import { getStatusBadge, type ModifiedFile } from './file-types.js';
 import { DiffViewer } from './DiffViewer.js';
-import { Show } from 'solid-js';
+import { For, Show, onCleanup, onMount } from 'solid-js';
 
 export type FilePreviewState = {
   loading: boolean;
@@ -27,11 +27,20 @@ type FileDiffProps = {
   totalFiles: number;
   onNavigate: (direction: 'prev' | 'next', currentIndex: number) => void;
   onLoadFullFile?: (file: ModifiedFile) => void;
+  onLoadDiff?: ((file: ModifiedFile) => void) | undefined;
   diffContent: string;
+  diffState?:
+    | {
+        loading?: boolean | undefined;
+        error?: string | undefined;
+      }
+    | undefined;
   preview?: FilePreviewState;
 };
 
 export const FileDiff = (props: FileDiffProps) => {
+  let root: HTMLDivElement | undefined;
+  let requestedDiffPath: string | undefined;
   const file = () => props.file;
   const anchorId = () => {
     const currentFile = file();
@@ -39,10 +48,35 @@ export const FileDiff = (props: FileDiffProps) => {
   };
   const badge = () => getStatusBadge(file().status);
   const handleLoadFullFile = () => props.onLoadFullFile?.(file());
+  const requestDiff = (force = false) => {
+    const currentFile = file();
+    if (!props.onLoadDiff) return;
+    if (!force) {
+      if (props.diffContent) return;
+      if (props.diffState?.loading) return;
+      if (requestedDiffPath === currentFile.path) return;
+    }
+    requestedDiffPath = currentFile.path;
+    props.onLoadDiff(currentFile);
+  };
   const preview = () => props.preview;
+
+  onMount(() => {
+    if (!root || !props.onLoadDiff || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      entries => {
+        if (!entries.some(entry => entry.isIntersecting)) return;
+        requestDiff();
+      },
+      { rootMargin: '480px 0px' },
+    );
+    observer.observe(root);
+    onCleanup(() => observer.disconnect());
+  });
 
   return (
     <div
+      ref={root}
       id={anchorId()}
       class={`
         border-b border-bdr
@@ -69,11 +103,20 @@ export const FileDiff = (props: FileDiffProps) => {
               {badge().icon} {badge().label}
             </span>
             <h3
-              class="min-w-[12rem] flex-1 basis-[18rem] break-all font-mono text-sm font-semibold text-heading"
+              class="min-w-[12rem] flex-1 basis-[18rem] break-words font-mono text-sm font-semibold leading-snug text-heading"
               data-testid="file-diff-path"
               title={file().path}
             >
-              {file().path}
+              <For each={file().path.split('/')}>
+                {(segment, index) => (
+                  <>
+                    <Show when={index() > 0}>
+                      /<wbr />
+                    </Show>
+                    {segment}
+                  </>
+                )}
+              </For>
             </h3>
             <span class="flex-none whitespace-nowrap text-sm text-secondary">
               {file().binary ? (
@@ -132,7 +175,41 @@ export const FileDiff = (props: FileDiffProps) => {
 
       <div class="p-4">
         <div class="overflow-x-auto rounded-lg bg-surface-card">
-          <DiffViewer content={props.diffContent} filePath={props.file.path} />
+          <Show
+            when={props.diffContent || !props.onLoadDiff}
+            fallback={
+              <div
+                class="flex min-h-24 flex-col items-start justify-center gap-2 px-4 py-3 text-sm text-secondary"
+                data-testid={`file-diff-lazy-placeholder-${anchorId()}`}
+              >
+                <Show
+                  when={props.diffState?.error}
+                  fallback={
+                    <span data-testid={`file-diff-loading-state-${anchorId()}`}>
+                      {props.diffState?.loading ? 'Loading diff...' : 'Diff not loaded'}
+                    </span>
+                  }
+                >
+                  {error => (
+                    <span class="text-status-error" data-testid={`file-diff-error-${anchorId()}`}>
+                      {error()}
+                    </span>
+                  )}
+                </Show>
+                <button
+                  type="button"
+                  class="rounded border border-bdr-subtle px-2 py-1 text-xs font-medium text-muted transition-colors hover:border-brand/50 hover:text-brand disabled:cursor-not-allowed disabled:opacity-50"
+                  disabled={props.diffState?.loading}
+                  onClick={() => requestDiff(true)}
+                  data-testid={`load-diff-${anchorId()}`}
+                >
+                  {props.diffState?.loading ? 'Loading...' : 'Load diff'}
+                </button>
+              </div>
+            }
+          >
+            <DiffViewer content={props.diffContent} filePath={props.file.path} />
+          </Show>
         </div>
         <Show when={preview()}>
           {state => (

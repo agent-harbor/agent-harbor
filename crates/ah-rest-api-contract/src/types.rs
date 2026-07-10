@@ -297,6 +297,67 @@ impl From<ah_domain_types::TaskState> for SessionStatus {
     }
 }
 
+/// Derivable starting-point selection metadata for a session.
+///
+/// This lets clients understand the selected starting point without decoding
+/// the legacy `baseSnapshot` reference. It intentionally includes only
+/// selection metadata that is already persisted on sessions; runtime/provider
+/// launch details are not populated until provider-native launches exist.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct StartingPointSelection {
+    /// Whether the selected starting point was image-backed or filesystem-backed.
+    pub kind: StartingPointSelectionKind,
+    /// Starting-point ID selected for this session.
+    pub starting_point_id: String,
+    /// Artifact identity selected for image-backed starts, when known.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub selected_artifact_identity: Option<String>,
+    /// Human-readable reason why resolution fell back from an image artifact.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub fallback_reason: Option<String>,
+}
+
+/// Starting-point selection mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum StartingPointSelectionKind {
+    ImageBacked,
+    Filesystem,
+}
+
+impl StartingPointSelection {
+    pub fn image_backed(
+        starting_point_id: impl Into<String>,
+        selected_artifact_identity: impl Into<String>,
+        fallback_reason: Option<String>,
+    ) -> Self {
+        Self {
+            kind: StartingPointSelectionKind::ImageBacked,
+            starting_point_id: starting_point_id.into(),
+            selected_artifact_identity: Some(selected_artifact_identity.into())
+                .filter(|identity| !identity.is_empty()),
+            fallback_reason,
+        }
+    }
+
+    pub fn filesystem(
+        starting_point_id: impl Into<String>,
+        selected_artifact_identity: Option<String>,
+        fallback_reason: Option<String>,
+    ) -> Self {
+        Self {
+            kind: StartingPointSelectionKind::Filesystem,
+            starting_point_id: starting_point_id.into(),
+            selected_artifact_identity: selected_artifact_identity
+                .filter(|identity| !identity.is_empty()),
+            fallback_reason,
+        }
+    }
+}
+
 /// Session log level - SSZ-compatible version of LogLevel for IPC communication
 #[derive(
     Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
@@ -1387,6 +1448,22 @@ pub struct Session {
         default
     )]
     pub base_snapshot: Option<SnapshotReference>,
+    /// First-class starting-point selection metadata derived from the selected
+    /// starting point, artifact identity, and fallback reason.
+    #[serde(
+        rename = "startingPointSelection",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub starting_point_selection: Option<StartingPointSelection>,
+    /// Human-readable reason why the starting-point resolver fell back away
+    /// from an image-backed artifact.
+    #[serde(
+        rename = "startingPointFallbackReason",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub starting_point_fallback_reason: Option<String>,
     /// Current head snapshot for the backing AgentFS branch when known.
     #[serde(
         rename = "headSnapshot",
@@ -4500,6 +4577,12 @@ pub type LoopTaskSessionsResponse = TaskSessionsResponse;
 pub struct TaskSessionInfo {
     /// Session ID
     pub id: String,
+    /// Task ID that owns this session.
+    #[serde(rename = "task_id", skip_serializing_if = "Option::is_none", default)]
+    pub task_id: Option<String>,
+    /// Agent software used for this task session, when known.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub agent: Option<String>,
     /// Role of this session in the loop (startup, implementation, coordinator, reviewer, supervisor)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
@@ -4558,6 +4641,22 @@ pub struct TaskSessionInfo {
         default
     )]
     pub base_snapshot: Option<SnapshotReference>,
+    /// First-class starting-point selection metadata derived from the selected
+    /// starting point, artifact identity, and fallback reason.
+    #[serde(
+        rename = "startingPointSelection",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub starting_point_selection: Option<StartingPointSelection>,
+    /// Human-readable reason why the starting-point resolver fell back away
+    /// from an image-backed artifact.
+    #[serde(
+        rename = "startingPointFallbackReason",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub starting_point_fallback_reason: Option<String>,
     /// Current head snapshot for the backing AgentFS branch when known.
     #[serde(
         rename = "headSnapshot",

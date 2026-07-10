@@ -313,12 +313,20 @@ async fn register_session(harness: &Harness, session_id: &str) {
 }
 
 async fn create_session_via_rest(client: &Client, harness: &Harness) -> String {
+    // The REST server validates that `workspace_path` is absolute. `/tmp/...`
+    // is absolute on POSIX but not on Windows, where the equivalent lives
+    // under `%LOCALAPPDATA%\Temp\...`. Use the platform temp directory so
+    // the request passes the same validation everywhere.
+    let workspace_path = std::env::temp_dir()
+        .join("ah-recording-append-live-sse")
+        .to_string_lossy()
+        .into_owned();
     let response = client
         .post(format!("{}/api/v1/sessions", harness.base_url))
         .bearer_auth(create_jwt_token(DEFAULT_TENANT_ID))
         .json(&serde_json::json!({
             "prompt": "recording append live SSE regression",
-            "workspace_path": "/tmp/ah-recording-append-live-sse"
+            "workspace_path": workspace_path,
         }))
         .send()
         .await

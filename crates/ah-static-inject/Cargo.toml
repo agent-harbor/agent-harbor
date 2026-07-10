@@ -1,0 +1,30 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-static-inject"
+description = "SBI-M2: ptrace suspended-start driver for injecting a PIC blob into a statically-linked (LD_PRELOAD-immune) target on x86_64-linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+
+[dependencies]
+libc.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+libc.workspace = true
+# The integration test builds and injects into a real static ELF target.
+tempfile.workspace = true
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+nix = { workspace = true, features = [
+  "ptrace",
+  "personality",
+  "process",
+  "signal",
+] }

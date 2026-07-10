@@ -264,6 +264,13 @@ impl MockServerDependencies {
         let channel_router =
             crate::dependencies::build_initial_channel_router_from_store(channel_store.as_ref())
                 .await;
+        let branch_maintenance_tracked_refs = std::sync::Arc::new(
+            config
+                .starting_point
+                .as_ref()
+                .and_then(|starting_point| starting_point.tracked_refs.clone())
+                .unwrap_or_default(),
+        );
         let db_for_m2 = Arc::clone(&db);
         let state = AppState {
             db,
@@ -277,6 +284,9 @@ impl MockServerDependencies {
             starting_point_ownership: std::sync::Arc::new(
                 crate::state::StartingPointOwnershipRegistry::new(),
             ),
+            branch_maintenance_service: None,
+            branch_maintenance_tracked_refs,
+            branch_maintenance_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
             host_registry: Arc::new(
                 crate::fleet_assignment::DynamicHostRegistry::with_standard_hosts(),
             ),
@@ -587,7 +597,18 @@ impl SessionStore for ScenarioSessionStore {
                     runtime: request.runtime.clone(),
                     workspace: WorkspaceInfo {
                         snapshot_provider: "git".to_string(),
-                        mount_path: "/tmp/workspace".to_string(),
+                        // Prefer the request's workspace_path so downstream
+                        // endpoints (fs-snapshots, moments, seek) get an
+                        // absolute path. The old literal "/tmp/workspace"
+                        // fallback is not absolute on Windows and made every
+                        // /sessions/{id}/fs-snapshots call 400 with
+                        // "workspace path '/tmp/workspace' must be absolute"
+                        // even when the client passed a real absolute path
+                        // in POST /tasks.
+                        mount_path: request
+                            .workspace_path
+                            .clone()
+                            .unwrap_or_else(|| "/tmp/workspace".to_string()),
                         host: None,
                         devcontainer_details: None,
                     },
@@ -606,6 +627,8 @@ impl SessionStore for ScenarioSessionStore {
                     forked_from: None,
                     agentfs_branch_id: None,
                     base_snapshot: None,
+                    starting_point_selection: None,
+                    starting_point_fallback_reason: None,
                     head_snapshot: None,
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
@@ -1117,6 +1140,28 @@ impl ScenarioSessionStore {
                     ),
                 )?;
             }
+            PlaybackEventKind::EnterMode {
+                data,
+                is_plan_sugar,
+                meta: _,
+            } => {
+                // Native mode-transition (Agent-Capability-Model CM0). The mock
+                // playback backend has no native TUI to drive; record it for
+                // visibility. The native-TUI recorder path resolves + executes the
+                // agent-restricted native entry via EnterModeData::dispatch.
+                self.push_event(
+                    session_id,
+                    SessionEvent::log(
+                        SessionLogLevel::Info,
+                        format!(
+                            "enter mode: {:?} (plan_sugar={})",
+                            data.mode_id, is_plan_sugar
+                        ),
+                        None,
+                        timestamp_ms,
+                    ),
+                )?;
+            }
             PlaybackEventKind::Cancel => {
                 self.push_event(
                     session_id,
@@ -1587,6 +1632,14 @@ impl SessionStore for AcpBridgeSessionStore {
         self.inner.store.update_session(session_id, session).await
     }
 
+    async fn cache_persisted_session(
+        &self,
+        session: InternalSession,
+        task_id: Option<String>,
+    ) -> anyhow::Result<()> {
+        self.inner.store.cache_persisted_session(session, task_id).await
+    }
+
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
         // Stop the agent if running
         let _ = self.inner.bridge.stop_agent(session_id).await;
@@ -1693,6 +1746,9 @@ impl RealAgentDependencies {
             starting_point_ownership: std::sync::Arc::new(
                 crate::state::StartingPointOwnershipRegistry::new(),
             ),
+            branch_maintenance_service: None,
+            branch_maintenance_tracked_refs: std::sync::Arc::new(Vec::new()),
+            branch_maintenance_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
             host_registry: Arc::new(
                 crate::fleet_assignment::DynamicHostRegistry::with_standard_hosts(),
             ),

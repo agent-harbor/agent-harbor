@@ -83,16 +83,33 @@ provisioned unit (cloud VM, devcontainer, pod, Nomad alloc, local VM). It
 is the single source of truth for cleanup and the join key for
 reconciliation.
 
-Local filesystem resources use the same safety invariants even when they are
-not represented by this exact table in the first release. A ZFS isolated
-workspace creates at least a snapshot and a clone dataset, both of which can
-consume disk indefinitely after a crash. The filesystem provider therefore has
-to record the planned resource names before creation, expose enough metadata to
-match them back to the owning session/snapshot, and provide an inventory/reap
-path. The local operator surface is `ah gc zfs-snapshots`, which inventories
-AH-owned ZFS resource names, previews by default, destroys clones before their
-backing snapshots, and requires explicit opt-in before considering
-`ah_session_*` time-travel snapshots.
+**Local resources follow the same invariants via a general model.** The
+abstraction behind I1–I3 — persist intent before allocation, make every resource
+self-describing for substrate-native discovery, and confirm before terminal —
+applies to every substrate AH provisions, not just cloud VMs. It is specified
+substrate-independently in
+[Task-Resource-Management.md](Task-Resource-Management.md); this section is the
+cloud/HA instantiation of that model. Two local providers realize it today:
+
+- **ZFS/Btrfs isolated workspaces** create at least a snapshot and a clone
+  dataset, each of which can consume disk indefinitely after a crash. The
+  provider records planned resource names before creation, exposes metadata to
+  match them back to the owning session/snapshot, and provides an inventory/reap
+  path. The operator surface is `ah gc zfs-snapshots`: it inventories AH-owned
+  ZFS resource names, previews by default, destroys clones before their backing
+  snapshots, and applies a conservative creation-time age guard. The default
+  sweep considers temporary `-ah_clone_` clones and `ah_snapshot_*` snapshots
+  only; persistent `-ah_branch_` clones and `ah_session_*` time-travel snapshots
+  need explicit opt-in. Resources with missing/unparseable creation times stay
+  protected unless the age guard is explicitly disabled.
+- **AgentFS on macOS FSKit** additionally owns a _shared, crash-fragile control
+  plane_ (`fskitd`) that one bad teardown can wedge for every mount; its
+  resources (disk-image attachments, `livefsd` mount registrations, descriptor
+  pins) and the gated reboot-free `recover()` (reset `fskitd`) are specified in
+  [AgentFS/FsKit-Resource-Management.md](AgentFS/FsKit-Resource-Management.md).
+
+The local privileged daemon runs the same startup + periodic reconcile against
+local inventory for these providers.
 
 ```sql
 CREATE TABLE instance_leases (
@@ -1280,6 +1297,20 @@ reconnect. See
 [Durable-Execution-State-and-HA.milestones.org](Durable-Execution-State-and-HA.milestones.org)
 M6 and [Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md) Phase 4b.
 
+**Non-cooperative crash and the agent-level fence.** When a replica crashes
+_without_ publishing a successor or extending the window, the same path runs at
+the **default** salvage window: the shard `lease_deadline` expires in DB time, a
+peer claims + bumps the epoch and reconciles, and the revived crashed server is
+fenced by executor-side epoch validation. This server-level story does **not** by
+itself prevent split-brain _among the agents_ a crashed (or merely unreachable)
+server was running: restarting or resuming an agent — and recreating its VM —
+must fence the prior instance (bump a per-session execution epoch), STONITH its
+substrate before spawning a replacement, and resume from a fenced snapshot. That
+actor-level model is specified in
+[Task-Resource-Management.md](Task-Resource-Management.md) §8 (split-brain-safe
+restart) and §9 (the non-cooperative handoff), which build on the fencing and
+salvage machinery here.
+
 ## 7. Autoscaling decision
 
 **AH does not build a custom node/VM autoscaler.** Rationale:
@@ -1389,6 +1420,10 @@ cases in the milestones all execute here.
 
 ## Cross-links
 
+- [Task-Resource-Management.md](Task-Resource-Management.md) — the abstract,
+  substrate-independent resource-lifecycle model (R1–R3, reaper, provider
+  `recover()`, branch abandonment) that this spec is the cloud/HA instantiation
+  of; the home for the local/FSKit/ZFS provider details.
 - [State-Persistence.md](State-Persistence.md) — the schema home for the
   lease/shards/server-node tables; session→instance binding is now
   durable, not "volatile by design."

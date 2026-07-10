@@ -158,9 +158,11 @@
            (string< (agent-harbor-uri--branch-updated-at right)
                     (agent-harbor-uri--branch-updated-at left))))))
 
-(defun agent-harbor-uri--task-branch (task-id)
-  "Return (BRANCH . SESSION-ID) for TASK-ID."
-  (let* ((sessions (agent-harbor-rest-task-sessions task-id))
+(defun agent-harbor-uri--task-branch (task-id &optional sessions)
+  "Return (BRANCH . SESSION-ID) for TASK-ID.
+
+When SESSIONS is non-nil, use it instead of fetching task sessions."
+  (let* ((sessions (or sessions (agent-harbor-rest-task-sessions task-id)))
          (session-ids (delq nil (mapcar #'agent-harbor-uri--session-id sessions)))
          (branches (agent-harbor-uri--branches-for-sessions session-ids)))
     (or
@@ -174,6 +176,17 @@
              (throw 'found (cons branch (agent-harbor-uri--session-id session)))))))
      (when-let ((branch (agent-harbor-uri--newest-branch branches)))
        (cons branch (agent-harbor-uri--branch-session-id branch))))))
+
+(defun agent-harbor-uri--focus-task-session (task-id session-id sessions)
+  "Focus TASK-ID in the sidebar and select SESSION-ID from SESSIONS."
+  (agent-harbor-sidebar-open)
+  (puthash task-id sessions agent-harbor-sidebar--task-sessions)
+  (agent-harbor-sidebar-focus-task task-id)
+  (when (and session-id
+             (member session-id
+                     (delq nil (mapcar #'agent-harbor-uri--session-id sessions))))
+    (setq agent-harbor-sidebar--selected-stream-session-id session-id)
+    (agent-harbor-sidebar-render)))
 
 (defun agent-harbor-uri--open-directory (root)
   "Open ROOT with the local editor's normal directory surface."
@@ -237,17 +250,17 @@
   (pcase (agent-harbor-uri--get "kind" route)
     ('task
      (let* ((task-id (agent-harbor-uri--get "taskId" route))
-            (target (agent-harbor-uri--task-branch task-id))
+            (sessions (agent-harbor-rest-task-sessions task-id))
+            (target (agent-harbor-uri--task-branch task-id sessions))
             (branch (car-safe target))
             (session-id (cdr-safe target))
             (branch-id (and branch (agent-harbor-uri--get "id" branch)))
             (root (and branch (agent-harbor-uri--branch-root branch))))
        (unless (and branch-id root)
          (user-error "task %s does not have a local AgentFS branch path" task-id))
-       (agent-harbor-sidebar-open)
-       (agent-harbor-sidebar-focus-task task-id)
+       (agent-harbor-uri--focus-task-session task-id session-id sessions)
        (agent-harbor-workspace-reroot task-id (mapcar #'agent-harbor-uri--session-id
-                                                      (agent-harbor-rest-task-sessions task-id))
+                                                      sessions)
                                       branch-id)
        `((kind . task) (taskId . ,task-id) (sessionId . ,session-id)
          (branchId . ,branch-id) (root . ,root))))

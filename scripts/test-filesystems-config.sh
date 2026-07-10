@@ -60,8 +60,7 @@ APFS_VOLNAME="AH_test_apfs"
 # FSKit/AgentFS configuration (macOS only) — InMemory backstore
 FSKIT_FILE="$CACHE_DIR/fskit_backing.dmg"
 FSKIT_DEVICE_FILE="$CACHE_DIR/fskit_device.txt" # Stores the disk device path
-FSKIT_MOUNT_POINT="$CACHE_DIR/fskit_mount"
-FSKIT_FS_TYPE="AgentHarborFS" # Must match FSShortName in Info.plist
+FSKIT_FS_TYPE="AgentHarborFS"                   # Must match FSShortName in Info.plist
 
 # FUSE/AgentFS mount (persistent agentfs-fuse-host process)
 FUSE_MOUNT_POINT="$CACHE_DIR/fuse_mount"
@@ -72,7 +71,63 @@ FUSE_CONFIG_FILE="$CACHE_DIR/fuse_config.json"
 # Larger backing image since BumpAllocator stores file content on the device.
 FSKIT_BUMP_FILE="$CACHE_DIR/fskit_bump_backing.dmg"
 FSKIT_BUMP_DEVICE_FILE="$CACHE_DIR/fskit_bump_device.txt"
-FSKIT_BUMP_MOUNT_POINT="$CACHE_DIR/fskit_bump_mount"
+
+# --- FSKit reusable-mount dynamic-path resolution (M6) ----------------------
+#
+# The `livefsd` registry is keyed by the `mountedOn` PATH, so a phantom
+# registration left at a FIXED path blocks any future mount there (LiveFS 516;
+# see specs/Public/AgentFS/FsKit-Resource-Management.md §3.2). The reusable
+# test/dev mounts historically lived at the fixed `fskit_mount` /
+# `fskit_bump_mount` paths and so were the usual victims.
+#
+# M6 gives each provisioning a UNIQUE per-mount path under a base dir and records
+# it in a small "current mount pointer" file. Consumers resolve the CURRENT mount
+# through the pointer instead of a hard-coded path; a stale or missing pointer
+# falls back to the legacy fixed path, so pre-M6 consumers keep working. This
+# mirrors the canonical, unit-tested resolver in
+# `crates/ah-fs-snapshots/src/fskit_mount_paths.rs`.
+FSKIT_MOUNT_BASE="$CACHE_DIR/fskit_mounts"
+FSKIT_BUMP_MOUNT_BASE="$CACHE_DIR/fskit_bump_mounts"
+FSKIT_MOUNT_POINTER="$CACHE_DIR/fskit_mount.current"
+FSKIT_BUMP_MOUNT_POINTER="$CACHE_DIR/fskit_bump_mount.current"
+# Legacy fixed paths: backward-compat fallback and what pre-M6 tooling used.
+FSKIT_MOUNT_POINT_LEGACY="$CACHE_DIR/fskit_mount"
+FSKIT_BUMP_MOUNT_POINT_LEGACY="$CACHE_DIR/fskit_bump_mount"
+
+# Allocate a fresh, unique per-mount path under a base dir. Prints the path; does
+# not create it (the caller mounts onto it, then records it via the pointer).
+allocate_fskit_mount_point() {
+  local base="$1"
+  printf '%s/mount-%s' "$base" "$(date +%s)-$$-${RANDOM}${RANDOM}"
+}
+
+# Atomically record the current mount path in a pointer file.
+write_fskit_mount_pointer() {
+  local pointer="$1" path="$2"
+  mkdir -p "$(dirname "$pointer")"
+  printf '%s\n' "$path" >"$pointer.tmp"
+  mv -f "$pointer.tmp" "$pointer"
+}
+
+# Resolve the current mount path: the pointer target if it exists and is a live
+# directory, else the legacy fixed path, else empty. Mirrors
+# `fskit_mount_paths::resolve_current_mount_point`.
+resolve_fskit_mount_point() {
+  local pointer="$1" legacy="$2" line
+  if [ -f "$pointer" ]; then
+    line="$(head -n1 "$pointer" 2>/dev/null || true)"
+    if [ -n "$line" ] && [ -d "$line" ]; then
+      printf '%s' "$line"
+      return 0
+    fi
+  fi
+  printf '%s' "$legacy"
+}
+
+# Backward-compatible variables: existing consumers that read FSKIT_MOUNT_POINT /
+# FSKIT_BUMP_MOUNT_POINT keep working; they now resolve through the pointer.
+FSKIT_MOUNT_POINT="$(resolve_fskit_mount_point "$FSKIT_MOUNT_POINTER" "$FSKIT_MOUNT_POINT_LEGACY")"
+FSKIT_BUMP_MOUNT_POINT="$(resolve_fskit_mount_point "$FSKIT_BUMP_MOUNT_POINTER" "$FSKIT_BUMP_MOUNT_POINT_LEGACY")"
 
 # WinFsp/AgentFS configuration (Windows only)
 WIN_TEST_DRIVE="${AH_WIN_TEST_DRIVE:-T:}"

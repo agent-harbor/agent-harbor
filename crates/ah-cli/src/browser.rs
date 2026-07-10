@@ -39,8 +39,54 @@ const EXIT_TIMEOUT: i32 = 124;
 const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 60;
 const MIN_COMMAND_TIMEOUT_SECS: u64 = 5;
 const MAX_NETWORK_DURATION_SECS: u64 = 120;
+const ELECTRON_WORKER_TIMEOUT_GRACE: Duration = Duration::from_secs(2);
+const DEFAULT_BROWSER_VIEWPORT_WIDTH: u32 = 1280;
+const DEFAULT_BROWSER_VIEWPORT_HEIGHT: u32 = 900;
+const MAX_BROWSER_VIEWPORT_DIMENSION: u32 = 8192;
+const WAITED_SCREENSHOT_SETTLE_MS: u64 = 1000;
 const LOCAL_SCRIPT_RUNTIME: &str = include_str!("browser_local_runtime.js");
+const PLAYWRIGHT_SCRIPT_RUNTIME: &str = include_str!("browser_playwright_runtime.js");
 const USAGE_SCRIPT_RUNTIME: &str = include_str!("browser_usage_runtime.js");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrowserViewport {
+    width: u32,
+    height: u32,
+}
+
+impl Default for BrowserViewport {
+    fn default() -> Self {
+        Self {
+            width: DEFAULT_BROWSER_VIEWPORT_WIDTH,
+            height: DEFAULT_BROWSER_VIEWPORT_HEIGHT,
+        }
+    }
+}
+
+impl std::str::FromStr for BrowserViewport {
+    type Err = String;
+
+    fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
+        let (width, height) = raw.trim().split_once(['x', 'X']).ok_or_else(|| {
+            "--viewport-size must be WIDTHxHEIGHT, for example 390x844".to_string()
+        })?;
+        let width = parse_browser_viewport_dimension(width.trim(), "width")?;
+        let height = parse_browser_viewport_dimension(height.trim(), "height")?;
+        Ok(Self { width, height })
+    }
+}
+
+fn parse_browser_viewport_dimension(raw: &str, label: &str) -> std::result::Result<u32, String> {
+    let value: u32 = raw
+        .parse()
+        .map_err(|_| format!("--viewport-size {label} must be a positive integer"))?;
+    if value == 0 || value > MAX_BROWSER_VIEWPORT_DIMENSION {
+        return Err(format!(
+            "--viewport-size {label} must be between 1 and {MAX_BROWSER_VIEWPORT_DIMENSION}"
+        ));
+    }
+    Ok(value)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DoctorCanaryMode {
@@ -326,6 +372,10 @@ pub struct RunScriptArgs {
     #[arg(long)]
     pub headed: bool,
 
+    /// Browser viewport size as WIDTHxHEIGHT, for example 390x844
+    #[arg(long, value_name = "WxH")]
+    pub viewport_size: Option<BrowserViewport>,
+
     /// Per-command timeout in seconds
     #[arg(long, default_value_t = DEFAULT_COMMAND_TIMEOUT_SECS)]
     pub timeout: u64,
@@ -364,6 +414,10 @@ pub struct ScreenshotArgs {
     /// Request a headed browser window when a fresh instance is created
     #[arg(long)]
     pub headed: bool,
+
+    /// Browser viewport size as WIDTHxHEIGHT, for example 390x844
+    #[arg(long, value_name = "WxH")]
+    pub viewport_size: Option<BrowserViewport>,
 
     /// Capture the full scroll extent
     #[arg(long)]
@@ -416,6 +470,10 @@ pub struct DomArgs {
     #[arg(long)]
     pub selector: Option<String>,
 
+    /// Browser viewport size as WIDTHxHEIGHT, for example 390x844
+    #[arg(long, value_name = "WxH")]
+    pub viewport_size: Option<BrowserViewport>,
+
     /// Wait for a CSS selector, or text=<literal>, before dumping DOM
     #[arg(long)]
     pub wait_for: Option<String>,
@@ -463,6 +521,10 @@ pub struct EvalArgs {
     #[arg(long)]
     pub wait_for: Option<String>,
 
+    /// Browser viewport size as WIDTHxHEIGHT, for example 390x844
+    #[arg(long, value_name = "WxH")]
+    pub viewport_size: Option<BrowserViewport>,
+
     /// Per-command timeout in seconds
     #[arg(long, default_value_t = DEFAULT_COMMAND_TIMEOUT_SECS)]
     pub timeout: u64,
@@ -497,6 +559,10 @@ pub struct NetworkArgs {
     /// Regex used to filter captured request URLs
     #[arg(long)]
     pub filter: Option<String>,
+
+    /// Browser viewport size as WIDTHxHEIGHT, for example 390x844
+    #[arg(long, value_name = "WxH")]
+    pub viewport_size: Option<BrowserViewport>,
 
     /// Include base64 request/response bodies where supported
     #[arg(long)]
@@ -869,6 +935,7 @@ impl RunScriptArgs {
             new_instance: self.new,
             headed: self.headed,
             timeout,
+            viewport: self.viewport_size.unwrap_or_default(),
         })
         .await?;
 
@@ -894,20 +961,13 @@ impl ScreenshotArgs {
         ensure_output_can_be_created(&self.output)?;
         let output_dir = output_parent_dir(&self.output)?;
         let artifact_name = output_file_name(&self.output)?;
-        let wait = packaged_wait_for(self.wait_for.as_deref(), timeout)?;
-        let script = format!(
-            r#"
-await browser.goto({url}, {{ waitUntil: "domcontentloaded", timeout: {timeout_ms} }});
-{wait}
-const shot = await browser.screenshot({artifact_name}, {{ fullPage: {full_page} }});
-return {{ path: shot.path, full_page: {full_page} }};
-"#,
-            url = js_string(&self.url)?,
-            timeout_ms = timeout.as_millis(),
-            wait = wait,
-            artifact_name = js_string(&artifact_name)?,
-            full_page = self.full_page,
-        );
+        let script = screenshot_command_script(
+            &self.url,
+            timeout,
+            self.wait_for.as_deref(),
+            &artifact_name,
+            self.full_page,
+        )?;
         let mut run = BrowserCommandRun::prepare(CommandRunOptions {
             command: "screenshot",
             profile: self.profile,
@@ -916,6 +976,7 @@ return {{ path: shot.path, full_page: {full_page} }};
             new_instance: self.new,
             headed: self.headed,
             timeout,
+            viewport: self.viewport_size.unwrap_or_default(),
         })
         .await?;
         let execution = execute_browser_script(&run, &script, BrowserScriptOptions::default())
@@ -993,6 +1054,7 @@ return {{
             new_instance: self.new,
             headed: false,
             timeout,
+            viewport: self.viewport_size.unwrap_or_default(),
         })
         .await?;
         let execution = execute_browser_script(&run, &script, BrowserScriptOptions::default())
@@ -1044,6 +1106,7 @@ return {{ value, kind: "json" }};
             new_instance: self.new,
             headed: false,
             timeout,
+            viewport: self.viewport_size.unwrap_or_default(),
         })
         .await?;
         let execution = execute_browser_script(&run, &script, BrowserScriptOptions::default())
@@ -1095,6 +1158,7 @@ return {{ entries, duration_ms: {duration_ms}, truncated: false }};
             new_instance: self.new,
             headed: false,
             timeout,
+            viewport: self.viewport_size.unwrap_or_default(),
         })
         .await?;
         let execution = execute_browser_script(
@@ -1162,6 +1226,7 @@ struct CommandRunOptions {
     new_instance: bool,
     headed: bool,
     timeout: Duration,
+    viewport: BrowserViewport,
 }
 
 struct BrowserCommandRun {
@@ -1171,6 +1236,7 @@ struct BrowserCommandRun {
     instance: Entity,
     instance_created: bool,
     timeout: Duration,
+    viewport: BrowserViewport,
     started_at: chrono::DateTime<Utc>,
     started_instant: Instant,
 }
@@ -1187,6 +1253,7 @@ struct ElectronBrowserScriptRequest {
     profile_path: PathBuf,
     script: String,
     timeout: Duration,
+    viewport: BrowserViewport,
     options: BrowserScriptOptions,
 }
 
@@ -1286,6 +1353,7 @@ impl BrowserCommandRun {
             instance,
             instance_created,
             timeout: options.timeout,
+            viewport: options.viewport,
             started_at: Utc::now(),
             started_instant: Instant::now(),
         })
@@ -1374,6 +1442,18 @@ impl BrowserScriptExecution {
     }
 }
 
+fn electron_ready_timeout_execution(
+    error: &anyhow::Error,
+    timeout: Duration,
+) -> Option<BrowserScriptExecution> {
+    error
+        .chain()
+        .any(|cause| {
+            cause.to_string().contains(crate::cloud_coding::ELECTRON_READY_TIMEOUT_MESSAGE)
+        })
+        .then(|| BrowserScriptExecution::timeout(timeout))
+}
+
 fn format_duration(duration: Duration) -> String {
     let millis = duration.as_millis();
     if millis.is_multiple_of(1000) {
@@ -1388,13 +1468,33 @@ async fn execute_browser_script(
     script: &str,
     options: BrowserScriptOptions,
 ) -> Result<BrowserScriptExecution> {
-    if std::env::var("AH_BROWSER_SCRIPT_BACKEND").as_deref() == Ok("local") {
-        return execute_browser_script_local(run, script, options);
+    match std::env::var("AH_BROWSER_SCRIPT_BACKEND").as_deref() {
+        Ok("local") => {
+            return execute_browser_script_node_runtime(
+                "local",
+                LOCAL_SCRIPT_RUNTIME,
+                run,
+                script,
+                options,
+            );
+        }
+        Ok("playwright") => {
+            return execute_browser_script_node_runtime(
+                "playwright",
+                PLAYWRIGHT_SCRIPT_RUNTIME,
+                run,
+                script,
+                options,
+            );
+        }
+        _ => {}
     }
     execute_browser_script_electron(run, script, options).await
 }
 
-fn execute_browser_script_local(
+fn execute_browser_script_node_runtime(
+    label: &str,
+    runtime_source: &str,
     run: &BrowserCommandRun,
     script: &str,
     options: BrowserScriptOptions,
@@ -1402,12 +1502,12 @@ fn execute_browser_script_local(
     let node = std::env::var("AH_BROWSER_LOCAL_NODE").unwrap_or_else(|_| "node".to_string());
     let mut child = Command::new(&node)
         .arg("-e")
-        .arg(LOCAL_SCRIPT_RUNTIME)
+        .arg(runtime_source)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("spawning local browser script runtime via {node}"))?;
+        .with_context(|| format!("spawning {label} browser script runtime via {node}"))?;
 
     let request = json!({
         "method": "sessionEvalScript",
@@ -1421,13 +1521,17 @@ fn execute_browser_script_local(
             "timeoutMs": run.timeout.as_millis() as u64,
             "includeBody": options.include_body,
             "memoryCapBytes": options.memory_cap_bytes,
-        }
+        },
+        "viewport": {
+            "width": run.viewport.width,
+            "height": run.viewport.height,
+        },
     });
     {
         let stdin = child
             .stdin
             .as_mut()
-            .ok_or_else(|| anyhow!("local browser script runtime stdin unavailable"))?;
+            .ok_or_else(|| anyhow!("{label} browser script runtime stdin unavailable"))?;
         serde_json::to_writer(&mut *stdin, &request)?;
         stdin.flush()?;
     }
@@ -1436,11 +1540,11 @@ fn execute_browser_script_local(
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| anyhow!("local browser script runtime stdout unavailable"))?;
+        .ok_or_else(|| anyhow!("{label} browser script runtime stdout unavailable"))?;
     let stderr = child
         .stderr
         .take()
-        .ok_or_else(|| anyhow!("local browser script runtime stderr unavailable"))?;
+        .ok_or_else(|| anyhow!("{label} browser script runtime stderr unavailable"))?;
     let stdout_reader = std::thread::spawn(move || -> Result<String> {
         let mut stdout = stdout;
         let mut body = String::new();
@@ -1465,15 +1569,15 @@ fn execute_browser_script_local(
 
     let stdout = stdout_reader
         .join()
-        .map_err(|_| anyhow!("local browser script stdout reader panicked"))??;
+        .map_err(|_| anyhow!("{label} browser script stdout reader panicked"))??;
     let stderr = stderr_reader
         .join()
-        .map_err(|_| anyhow!("local browser script stderr reader panicked"))??;
+        .map_err(|_| anyhow!("{label} browser script stderr reader panicked"))??;
     if !status.success() && stdout.trim().is_empty() {
-        bail!("local browser script runtime exited with {status}: {stderr}");
+        bail!("{label} browser script runtime exited with {status}: {stderr}");
     }
     let response: LocalRuntimeResponse = serde_json::from_str(stdout.trim())
-        .with_context(|| format!("parsing local browser runtime response: {stdout}"))?;
+        .with_context(|| format!("parsing {label} browser runtime response: {stdout}"))?;
     Ok(BrowserScriptExecution {
         result: response.result,
         artifacts: response.artifacts,
@@ -1492,6 +1596,7 @@ async fn execute_browser_script_electron(
         profile_path: run.profile.path.clone(),
         script: script.to_string(),
         timeout: run.timeout,
+        viewport: run.viewport,
         options,
     };
     execute_browser_script_electron_with_timeout(request)
@@ -1522,18 +1627,44 @@ fn receive_electron_browser_worker_result(
     match result_rx.recv_timeout(timeout) {
         Ok(result) => result,
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            match pid_rx.try_recv().or_else(|_| pid_rx.recv_timeout(Duration::from_millis(250))) {
-                Ok(pid) => terminate_electron_process_group(pid),
-                Err(err) => {
-                    tracing::debug!(error = %err, "Electron browser worker timed out before reporting a child pid");
-                }
-            }
-            Ok(BrowserScriptExecution::timeout(timeout))
+            receive_timed_out_electron_browser_worker(result_rx, pid_rx, timeout)
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => Err(anyhow!(
             "Electron browser script worker exited before returning a result"
         )),
     }
+}
+
+fn receive_timed_out_electron_browser_worker(
+    result_rx: mpsc::Receiver<Result<BrowserScriptExecution>>,
+    pid_rx: mpsc::Receiver<u32>,
+    timeout: Duration,
+) -> Result<BrowserScriptExecution> {
+    let pid = match pid_rx.try_recv() {
+        Ok(pid) => Some(pid),
+        Err(mpsc::TryRecvError::Empty) => match pid_rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(pid) => Some(pid),
+            Err(err) => {
+                tracing::debug!(error = %err, "Electron browser worker timed out before reporting a child pid");
+                None
+            }
+        },
+        Err(mpsc::TryRecvError::Disconnected) => None,
+    };
+
+    if let Some(pid) = pid {
+        match result_rx.recv_timeout(ELECTRON_WORKER_TIMEOUT_GRACE) {
+            Ok(result) => return result,
+            Err(mpsc::RecvTimeoutError::Timeout) => terminate_electron_process_group(pid),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(anyhow!(
+                    "Electron browser script worker exited before returning a result"
+                ));
+            }
+        }
+    }
+
+    Ok(BrowserScriptExecution::timeout(timeout))
 }
 
 fn execute_browser_script_electron_blocking(
@@ -1549,20 +1680,19 @@ fn execute_browser_script_electron_blocking(
         &request.profile_path,
         &display_session,
     )?;
-    let _ = pid_tx.send(client.process_id());
+    let electron_pid = client.process_id();
+    let _ = pid_tx.send(electron_pid);
     if let Err(err) = client.wait_for_ready(request.timeout.min(Duration::from_secs(30))) {
+        terminate_electron_process_group(electron_pid);
         let _ = client.shutdown();
+        if let Some(execution) = electron_ready_timeout_execution(&err, request.timeout) {
+            return Ok(execution);
+        }
         return Err(err);
     }
     let result = client.call_session_eval_script(
         &request.profile_path,
-        json!({
-            "headless": true,
-            "startUrl": "about:blank",
-            "timeout": request.timeout.as_millis() as u64,
-            "width": 1280,
-            "height": 900,
-        }),
+        electron_browser_session_options(request.timeout, request.viewport),
         json!({
             "script": request.script,
             "profile": {
@@ -1589,6 +1719,16 @@ fn execute_browser_script_electron_blocking(
         )?,
         events: value.get("events").and_then(Value::as_array).cloned().unwrap_or_default(),
         error: value.get("error").cloned().map(serde_json::from_value).transpose()?,
+    })
+}
+
+fn electron_browser_session_options(timeout: Duration, viewport: BrowserViewport) -> Value {
+    json!({
+        "headless": true,
+        "startUrl": "about:blank",
+        "timeout": timeout.as_millis() as u64,
+        "width": viewport.width,
+        "height": viewport.height,
     })
 }
 
@@ -1773,10 +1913,83 @@ await browser.waitForText({needle}, {{ timeout: {timeout_ms} }});
                 needle = js_string(text)?,
                 timeout_ms = timeout.as_millis(),
             ),
-            None => format!("await browser.waitFor({});", js_string(selector)?),
+            None => format!(
+                "await browser.waitFor({}, {{ state: \"visible\", timeout: {timeout_ms} }});",
+                js_string(selector)?,
+                timeout_ms = timeout.as_millis(),
+            ),
         },
         None => String::new(),
     })
+}
+
+fn screenshot_command_script(
+    url: &str,
+    timeout: Duration,
+    wait_for: Option<&str>,
+    artifact_name: &str,
+    full_page: bool,
+) -> Result<String> {
+    let wait = packaged_wait_for(wait_for, timeout)?;
+    let scroll_wait_target = screenshot_scroll_wait_target(wait_for, full_page)?;
+    let settle = if wait_for.is_some() {
+        format!(
+            r#"
+await browser.evaluate(async (settleMs) => {{
+  await new Promise(resolve => {{
+    if (typeof requestAnimationFrame === "function") {{
+      requestAnimationFrame(() => requestAnimationFrame(resolve));
+    }} else {{
+      setTimeout(resolve, 0);
+    }}
+  }});
+  await new Promise(resolve => setTimeout(resolve, settleMs));
+}}, {WAITED_SCREENSHOT_SETTLE_MS});
+"#
+        )
+    } else {
+        String::new()
+    };
+    let prefer_playwright = wait_for.is_some();
+    Ok(format!(
+        r#"
+await browser.goto({url}, {{ waitUntil: "domcontentloaded", timeout: {timeout_ms} }});
+{wait}
+{scroll_wait_target}
+{settle}
+const shot = await browser.screenshot({artifact_name}, {{ fullPage: {full_page}, preferPlaywright: {prefer_playwright} }});
+return {{ path: shot.path, full_page: {full_page} }};
+"#,
+        url = js_string(url)?,
+        timeout_ms = timeout.as_millis(),
+        wait = wait,
+        scroll_wait_target = scroll_wait_target,
+        settle = settle,
+        artifact_name = js_string(artifact_name)?,
+        full_page = full_page,
+        prefer_playwright = prefer_playwright,
+    ))
+}
+
+fn screenshot_scroll_wait_target(wait_for: Option<&str>, full_page: bool) -> Result<String> {
+    let Some(selector) = wait_for else {
+        return Ok(String::new());
+    };
+    if full_page || selector.strip_prefix("text=").is_some() {
+        return Ok(String::new());
+    }
+
+    Ok(format!(
+        r#"
+await browser.evaluate((selector) => {{
+  const el = document.querySelector(selector);
+  if (el && typeof el.scrollIntoView === "function") {{
+    el.scrollIntoView({{ block: "center", inline: "nearest" }});
+  }}
+}}, {});
+"#,
+        js_string(selector)?,
+    ))
 }
 
 fn eval_expression_script(js: &str) -> Result<String> {
@@ -2328,7 +2541,6 @@ fn acquire_profile_lock(
             Ok(mut file) => {
                 file.write_all(&serialized)
                     .with_context(|| format!("writing {}", lock_path.display()))?;
-                file.sync_all().with_context(|| format!("syncing {}", lock_path.display()))?;
                 return Ok(ReservedProfileLock {
                     path: lock_path.to_path_buf(),
                     instance_id: instance_id.to_string(),
@@ -2370,7 +2582,6 @@ fn rewrite_profile_lock(path: &Path, lock: &BrowserProfileLock) -> Result<()> {
         fs::File::create(&tmp_path).with_context(|| format!("creating {}", tmp_path.display()))?;
     file.write_all(&body)
         .with_context(|| format!("writing {}", tmp_path.display()))?;
-    file.sync_all().with_context(|| format!("syncing {}", tmp_path.display()))?;
     drop(file);
     if let Err(err) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
@@ -2621,12 +2832,131 @@ async fn check_electron_launch(canary_mode: DoctorCanaryMode) -> DoctorCheck {
     }
 
     match ah_core::nodejs_interpreter::find_electron_for_automation() {
-        Ok(config) => DoctorCheck::pass(
-            "electron_launcher",
-            format!("resolved Electron at {}", config.binary_path.display()),
-        ),
+        Ok(config) => match validate_electron_launcher_config(&config) {
+            Ok(()) => DoctorCheck::pass(
+                "electron_launcher",
+                format!("resolved Electron at {}", config.binary_path.display()),
+            ),
+            Err(err) => DoctorCheck::fail("electron_launcher", err.to_string()),
+        },
         Err(err) => DoctorCheck::fail("electron_launcher", err.to_string()),
     }
+}
+
+fn validate_electron_launcher_config(
+    config: &ah_core::nodejs_interpreter::ElectronLaunchConfig,
+) -> Result<()> {
+    if !is_bare_electron_path(&config.binary_path) {
+        return Ok(());
+    }
+
+    if let Some(app_entry) = unresolved_bare_electron_app_entry(&config.binary_path)? {
+        return Err(bare_electron_missing_app_error(
+            &config.binary_path,
+            &app_entry,
+        ));
+    }
+
+    if config.pre_args.is_empty() {
+        let app_entry = PathBuf::from("electron-app").join("dist-electron").join("index.js");
+        return Err(bare_electron_missing_app_error(
+            &config.binary_path,
+            &app_entry,
+        ));
+    }
+
+    for app_dir in &config.pre_args {
+        let app_entry = Path::new(app_dir).join("dist-electron").join("index.js");
+        if !app_entry.is_file() {
+            return Err(bare_electron_missing_app_error(
+                &config.binary_path,
+                &app_entry,
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn app_entry_for_node_modules_dir(node_modules_dir: &Path) -> Option<PathBuf> {
+    let package_root = node_modules_dir.parent()?;
+    if package_root.file_name().and_then(|name| name.to_str()) == Some("electron-app") {
+        return Some(package_root.join("dist-electron").join("index.js"));
+    }
+
+    Some(package_root.join("electron-app").join("dist-electron").join("index.js"))
+}
+
+fn unresolved_bare_electron_app_entry(binary_path: &Path) -> Result<Option<PathBuf>> {
+    if let Some(entry) = app_entry_for_node_modules_electron(binary_path) {
+        if !entry.is_file() {
+            return Ok(Some(entry));
+        }
+        // A node_modules-based Electron install with a built `dist-electron/
+        // index.js` co-located next to it is a complete launcher configuration
+        // on its own. Do NOT fall through to probe the current-directory
+        // ancestors for a missing repo-checkout entry: the resolved binary is
+        // self-sufficient and the checkout is irrelevant when the caller is
+        // running from a directory whose ancestors happen to include an
+        // `electron-app/` that hasn't been built.
+        return Ok(None);
+    }
+
+    let cwd = std::env::current_dir().context("resolving current directory")?;
+    if let Some(entry) = missing_app_entry_from_checkout(&cwd) {
+        return Ok(Some(entry));
+    }
+    if let Some(entry) = cwd.ancestors().skip(1).find_map(missing_app_entry_from_checkout) {
+        return Ok(Some(entry));
+    }
+
+    Ok(None)
+}
+
+fn missing_app_entry_from_checkout(dir: &Path) -> Option<PathBuf> {
+    let electron_app_dir = dir.join("electron-app");
+    if !electron_app_dir.is_dir() {
+        return None;
+    }
+
+    let app_entry = electron_app_dir.join("dist-electron").join("index.js");
+    (!app_entry.is_file()).then_some(app_entry)
+}
+
+fn app_entry_for_node_modules_electron(binary_path: &Path) -> Option<PathBuf> {
+    let electron_dir = binary_path.ancestors().find(|ancestor| {
+        ancestor.file_name().and_then(|name| name.to_str()) == Some("electron")
+            && ancestor
+                .parent()
+                .and_then(|parent| parent.file_name())
+                .and_then(|name| name.to_str())
+                == Some("node_modules")
+    })?;
+
+    app_entry_for_node_modules_dir(electron_dir.parent()?)
+}
+
+fn is_bare_electron_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| {
+            let name = name.to_ascii_lowercase();
+            name == "electron" || name == "electron.exe"
+        })
+        .unwrap_or(false)
+}
+
+fn bare_electron_missing_app_error(binary_path: &Path, app_entry: &Path) -> anyhow::Error {
+    let relative_hint = Path::new("electron-app").join("dist-electron").join("index.js");
+    anyhow!(
+        "Resolved bare Electron binary at {}, but no built Agent Harbor Electron app entry was \
+         found at {}. Browser automation needs either an installed Agent Harbor GUI application \
+         or a development checkout with {}. Run the Electron app build before using browser \
+         automation from a checkout.",
+        binary_path.display(),
+        app_entry.display(),
+        relative_hint.display()
+    )
 }
 
 async fn check_profile_canary(
@@ -2979,6 +3309,73 @@ mod tests {
     }
 
     #[test]
+    fn browser_viewport_parses_mobile_dimensions() {
+        let mut log = TestLog::new("browser_viewport_parses_mobile_dimensions");
+
+        let viewport: BrowserViewport = "390x844".parse().expect("parse mobile viewport");
+        log.record(format!("viewport={viewport:?}"));
+
+        assert_eq!(
+            viewport,
+            BrowserViewport {
+                width: 390,
+                height: 844,
+            },
+            "{}",
+            log.failure_context()
+        );
+    }
+
+    #[test]
+    fn browser_viewport_rejects_invalid_dimensions() {
+        let mut log = TestLog::new("browser_viewport_rejects_invalid_dimensions");
+
+        for raw in ["390", "0x844", "390x0", "8193x844", "390xabc"] {
+            let error =
+                raw.parse::<BrowserViewport>().expect_err("invalid viewport should be rejected");
+            log.record(format!("raw={raw} error={error}"));
+            assert!(
+                error.contains("--viewport-size"),
+                "unexpected error for {raw}: {error}; {}",
+                log.failure_context()
+            );
+        }
+    }
+
+    #[test]
+    fn electron_browser_session_options_uses_requested_viewport() {
+        let mut log = TestLog::new("electron_browser_session_options_uses_requested_viewport");
+
+        let options = electron_browser_session_options(
+            Duration::from_millis(1234),
+            BrowserViewport {
+                width: 390,
+                height: 844,
+            },
+        );
+        log.record(serde_json::to_string(&options).expect("serialize options"));
+
+        assert_eq!(
+            options["width"].as_u64(),
+            Some(390),
+            "{}",
+            log.failure_context()
+        );
+        assert_eq!(
+            options["height"].as_u64(),
+            Some(844),
+            "{}",
+            log.failure_context()
+        );
+        assert_eq!(
+            options["timeout"].as_u64(),
+            Some(1234),
+            "{}",
+            log.failure_context()
+        );
+    }
+
+    #[test]
     fn packaged_wait_for_uses_browser_selector_wait_for_css() {
         let mut log = TestLog::new("packaged_wait_for_uses_browser_selector_wait_for_css");
 
@@ -2994,6 +3391,16 @@ mod tests {
         assert!(
             script.contains("\"#task-card\""),
             "CSS selector should be string-escaped; {} script={script}",
+            log.failure_context()
+        );
+        assert!(
+            script.contains("state: \"visible\""),
+            "CSS selector waits should require visual readiness; {} script={script}",
+            log.failure_context()
+        );
+        assert!(
+            script.contains("timeout: 5000"),
+            "CSS selector waits should use the command timeout budget; {} script={script}",
             log.failure_context()
         );
         assert!(
@@ -3039,6 +3446,138 @@ mod tests {
     }
 
     #[test]
+    fn screenshot_command_script_scrolls_css_wait_target_before_viewport_capture() {
+        let mut log = TestLog::new(
+            "screenshot_command_script_scrolls_css_wait_target_before_viewport_capture",
+        );
+
+        let script = screenshot_command_script(
+            "http://127.0.0.1:3122/tasks/task-1",
+            Duration::from_secs(9),
+            Some("[data-testid=user-content-long-summary]"),
+            "task.png",
+            false,
+        )
+        .expect("build waited screenshot script");
+        log.record(&script);
+
+        assert!(
+            script.contains("browser.waitFor"),
+            "waited screenshots should preserve the selector wait; {} script={script}",
+            log.failure_context()
+        );
+        assert!(
+            script.contains("scrollIntoView"),
+            "viewport screenshots should bring the waited selector into frame; {} script={script}",
+            log.failure_context()
+        );
+        assert!(
+            script.contains("requestAnimationFrame(() => requestAnimationFrame(resolve))"),
+            "waited screenshots should wait for the page to paint after the DOM wait; {} script={script}",
+            log.failure_context()
+        );
+        assert!(
+            script.contains("setTimeout(resolve, settleMs)") && script.contains("}, 1000);"),
+            "waited screenshots should allow the visible page to paint; {} script={script}",
+            log.failure_context()
+        );
+        assert!(
+            script.contains("preferPlaywright: true"),
+            "waited screenshots should capture the settled page after the DOM wait; {} script={script}",
+            log.failure_context()
+        );
+    }
+
+    #[test]
+    fn screenshot_command_script_does_not_scroll_text_wait_target() {
+        let mut log = TestLog::new("screenshot_command_script_does_not_scroll_text_wait_target");
+
+        let script = screenshot_command_script(
+            "http://127.0.0.1:3122/tasks/task-1",
+            Duration::from_secs(9),
+            Some("text=Curated-Backlog"),
+            "task.png",
+            false,
+        )
+        .expect("build text-waited screenshot script");
+        log.record(&script);
+
+        assert!(
+            script.contains("browser.waitForText"),
+            "text waits should use text polling; {} script={script}",
+            log.failure_context()
+        );
+        assert!(
+            !script.contains("scrollIntoView"),
+            "text waits do not identify a single element to scroll; {} script={script}",
+            log.failure_context()
+        );
+        assert!(
+            script.contains("preferPlaywright: true"),
+            "waited screenshots should capture the settled page after the wait; {} script={script}",
+            log.failure_context()
+        );
+        assert!(
+            script.contains("requestAnimationFrame(() => requestAnimationFrame(resolve))"),
+            "text-waited screenshots should wait for a settled paint; {} script={script}",
+            log.failure_context()
+        );
+    }
+
+    #[test]
+    fn screenshot_command_script_keeps_default_paint_path_without_wait_condition() {
+        let mut log = TestLog::new(
+            "screenshot_command_script_keeps_default_paint_path_without_wait_condition",
+        );
+
+        let script = screenshot_command_script(
+            "http://127.0.0.1:3122/tasks/task-1",
+            Duration::from_secs(9),
+            None,
+            "task.png",
+            false,
+        )
+        .expect("build plain screenshot script");
+        log.record(&script);
+
+        assert!(
+            script.contains("preferPlaywright: false"),
+            "plain screenshots should keep the existing offscreen paint path; {} script={script}",
+            log.failure_context()
+        );
+        assert!(
+            !script.contains("browser.waitForText"),
+            "plain screenshots should not add wait logic; {} script={script}",
+            log.failure_context()
+        );
+    }
+
+    #[test]
+    fn electron_ready_timeout_maps_to_timeout_execution() {
+        let mut log = TestLog::new("electron_ready_timeout_maps_to_timeout_execution");
+        let error = anyhow::anyhow!(crate::cloud_coding::ELECTRON_READY_TIMEOUT_MESSAGE)
+            .context("waiting for Electron readiness");
+
+        let execution = electron_ready_timeout_execution(&error, Duration::from_secs(5))
+            .expect("readiness deadline should become a typed browser timeout");
+        log.record(format!("execution={execution:?}"));
+
+        let error = execution.error.expect("timeout execution should have an error");
+        assert_eq!(
+            error.code,
+            "TIMEOUT",
+            "unexpected error code; {}",
+            log.failure_context()
+        );
+        assert!(
+            error.message.contains("5s timeout"),
+            "timeout message should include the command budget; {} message={}",
+            log.failure_context(),
+            error.message
+        );
+    }
+
+    #[test]
     fn electron_browser_worker_timeout_returns_timeout_execution() {
         let mut log = TestLog::new("electron_browser_worker_timeout_returns_timeout_execution");
         let (_result_tx, result_rx) = mpsc::channel();
@@ -3070,6 +3609,83 @@ mod tests {
             "worker timeout should not hang the CLI; {} elapsed={elapsed:?}",
             log.failure_context()
         );
+    }
+
+    #[test]
+    fn validate_electron_launcher_accepts_electron_app_local_node_modules() {
+        let mut log =
+            TestLog::new("validate_electron_launcher_accepts_electron_app_local_node_modules");
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let electron_app = tempdir.path().join("electron-app");
+        let app_entry = electron_app.join("dist-electron").join("index.js");
+        fs::create_dir_all(app_entry.parent().expect("app entry parent"))
+            .expect("create app entry parent");
+        fs::write(&app_entry, "module.exports = {};").expect("write app entry");
+
+        let binary_name = if cfg!(windows) {
+            "electron.exe"
+        } else {
+            "electron"
+        };
+        let electron_binary = electron_app
+            .join("node_modules")
+            .join("electron")
+            .join("dist")
+            .join(binary_name);
+        fs::create_dir_all(electron_binary.parent().expect("electron binary parent"))
+            .expect("create electron binary parent");
+        fs::write(&electron_binary, "").expect("write electron binary");
+
+        log.record(format!("electron_binary={}", electron_binary.display()));
+        log.record(format!("app_entry={}", app_entry.display()));
+
+        assert_eq!(
+            app_entry_for_node_modules_electron(&electron_binary),
+            Some(app_entry.clone()),
+            "electron-app-local node_modules should map to the app root entry; {}",
+            log.failure_context()
+        );
+
+        let app_bundle_binary = electron_app
+            .join("node_modules")
+            .join("electron")
+            .join("dist")
+            .join("Electron.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("Electron");
+        fs::create_dir_all(app_bundle_binary.parent().expect("app bundle binary parent"))
+            .expect("create app bundle binary parent");
+        fs::write(&app_bundle_binary, "").expect("write app bundle binary");
+
+        assert_eq!(
+            app_entry_for_node_modules_electron(&app_bundle_binary),
+            Some(app_entry.clone()),
+            "macOS electron-app-local node_modules should map to the app root entry; {}",
+            log.failure_context()
+        );
+
+        let config = ah_core::nodejs_interpreter::ElectronLaunchConfig {
+            binary_path: electron_binary,
+            pre_args: vec![electron_app.to_string_lossy().into_owned()],
+        };
+        validate_electron_launcher_config(&config).unwrap_or_else(|err| {
+            panic!(
+                "built electron-app-local node_modules config should validate: {err:#}; {}",
+                log.failure_context()
+            )
+        });
+
+        let app_bundle_config = ah_core::nodejs_interpreter::ElectronLaunchConfig {
+            binary_path: app_bundle_binary,
+            pre_args: vec![electron_app.to_string_lossy().into_owned()],
+        };
+        validate_electron_launcher_config(&app_bundle_config).unwrap_or_else(|err| {
+            panic!(
+                "built macOS electron-app-local node_modules config should validate: {err:#}; {}",
+                log.failure_context()
+            )
+        });
     }
 
     #[test]

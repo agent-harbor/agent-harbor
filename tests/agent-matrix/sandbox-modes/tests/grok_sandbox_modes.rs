@@ -69,18 +69,38 @@ printf 'PWD=%s\n' "$(pwd)"
 
     #[cfg(windows)]
     {
+        // NOTE(cmd): Two Windows batch subtleties are load-bearing here:
+        //   1. `(sandbox-shim)` inside a parenthesised `if` block must have
+        //      its parens escaped with `^` — otherwise the cmd.exe parser
+        //      treats the inner `)` as the block terminator, which both
+        //      truncates the `--version` output AND silently skips the tail
+        //      of the file when the `if` branch is not taken.
+        //   2. `%*` prints the concatenated raw command line ("-p \"test
+        //      prompt\""), not each arg individually. The matrix cells and
+        //      the contract self-check assert the `<-p><test prompt>` shape,
+        //      so we walk the argument vector with `shift` and format each
+        //      value ourselves under `EnableDelayedExpansion`.
         fs::write(
             &binary_path,
             r#"@echo off
-if "%1"=="--version" (
-  echo grok 0.2.73 (sandbox-shim)
+if "%~1"=="--version" (
+  echo grok 0.2.73 ^(sandbox-shim^)
   exit /b 0
 )
 echo grok-sandbox-shim: OK
-echo ARGS=%*
+setlocal EnableDelayedExpansion
+set "ARGS_STR="
+:collect
+if "%~1"=="" goto after
+set "ARGS_STR=!ARGS_STR!<%~1>"
+shift
+goto collect
+:after
+echo ARGS=!ARGS_STR!
 echo GROK_HOME=%GROK_HOME%
 echo XAI_API_KEY=%XAI_API_KEY%
 echo PWD=%CD%
+endlocal
 "#,
         )?;
     }

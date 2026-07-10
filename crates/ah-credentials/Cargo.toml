@@ -38,6 +38,7 @@ rand = { version = "0.8", features = ["std"] }
 
 # Regular expressions
 regex = "1.10"
+reqwest = { workspace = true }
 
 # JSON Schema generation
 schemars = "0.8"
@@ -58,3 +59,4 @@ zeroize = { version = "1.6", features = ["zeroize_derive"] }
 config-core = { path = "../config-core" }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros"] }
+wiremock = "0.6"

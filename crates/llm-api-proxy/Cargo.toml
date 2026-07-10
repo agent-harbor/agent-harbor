@@ -13,6 +13,14 @@ repository.workspace = true
 [dependencies]
 
 # Additional utilities
+# Reusable amp RivetKit / thread-actor protocol server core (bootstrap +
+# BARE engine + thread-actor driver). Lets the proxy serve the amp approval
+# flow as a first-class backend, sharing the exact code the standalone
+# `amp-poc-backend` POC uses.
+amp-poc-backend = { workspace = true }
+ah-cmdtrace-allowlist = { workspace = true }
+ah-command-trace-proto = { workspace = true }
+ah-command-trace-server = { workspace = true }
 ah-config-types = { workspace = true }
 ah-core = { workspace = true }
 ah-credentials = { workspace = true }
@@ -20,6 +28,9 @@ ah-domain-types = { workspace = true }
 ah-ipc = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-scenario-format = { workspace = true }
+# SBI-M4b: LD_PRELOAD-immunity ELF sniff to gate the ptrace execve-supervisor
+# for static-pie agents (grok) launched under this wrapper.
+ah-static-inject = { workspace = true }
 
 # Multi-pattern exact-match tokenization for outbound secret shielding.
 aho-corasick = "1.1"
@@ -70,6 +81,7 @@ serde_yaml = "0.9"
 shellexpand = "3"
 ssz = { package = "ethereum_ssz", version = "0.8" }
 ssz_derive = { package = "ethereum_ssz_derive", version = "0.8" }
+tempfile = { workspace = true }
 thiserror = "2.0"
 # Core async and HTTP
 tokio = { version = "1.0", features = ["full"] }

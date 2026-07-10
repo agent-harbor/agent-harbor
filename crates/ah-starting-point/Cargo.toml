@@ -15,12 +15,15 @@ test-support = ["dep:agentfs-core", "dep:tempfile"]
 
 [dependencies]
 agentfs-core = { workspace = true, optional = true }
+ah-cloud-vm = { workspace = true }
+ah-config-types = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 tempfile = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -28,8 +31,14 @@ tracing = { workspace = true }
 wait-timeout = { workspace = true }
 
 [dev-dependencies]
+ah-local-db = { workspace = true }
 ci-skip-tracker = { workspace = true }
 serial_test = { workspace = true }
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio",
+  "sqlite",
+  "any",
+] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 

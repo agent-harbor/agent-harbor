@@ -148,6 +148,7 @@ pub struct ScenarioPlayer {
     config: Arc<RwLock<ProxyConfig>>,
     pub scenarios: Vec<ScenarioRecord>,
     active_sessions: HashMap<String, ScenarioSession>,
+    prompt_cache_roles: HashMap<String, String>,
     tool_profiles: Arc<tool_profiles::ToolProfiles>,
 }
 
@@ -296,6 +297,49 @@ fn push_unique_nonempty(candidates: &mut Vec<String>, value: String) {
         return;
     }
     candidates.push(value);
+}
+
+fn spawn_agent_id_from_request(request: &ProxyRequest, spawn_call_id: &str) -> Option<String> {
+    let items = request
+        .payload
+        .get("input")
+        .and_then(|items| items.as_array())
+        .or_else(|| request.payload.get("messages").and_then(|items| items.as_array()))?;
+
+    for item in items.iter().rev() {
+        let call_id = item
+            .get("call_id")
+            .or_else(|| item.get("tool_call_id"))
+            .and_then(|value| value.as_str());
+        if call_id != Some(spawn_call_id) {
+            continue;
+        }
+
+        if let Some(agent_id) = item
+            .get("output")
+            .or_else(|| item.get("content"))
+            .and_then(spawn_agent_id_from_output)
+        {
+            return Some(agent_id);
+        }
+    }
+
+    None
+}
+
+fn spawn_agent_id_from_output(output: &JsonValue) -> Option<String> {
+    match output {
+        JsonValue::Object(object) => object
+            .get("agent_id")
+            .or_else(|| object.get("id"))
+            .and_then(|value| value.as_str())
+            .map(str::to_string),
+        JsonValue::String(text) => serde_json::from_str::<JsonValue>(text)
+            .ok()
+            .and_then(|value| spawn_agent_id_from_output(&value)),
+        JsonValue::Array(items) => items.iter().find_map(spawn_agent_id_from_output),
+        _ => None,
+    }
 }
 
 fn extract_text_parts_from_content(content: &JsonValue) -> Vec<String> {
@@ -594,6 +638,7 @@ impl ScenarioPlayer {
             config,
             scenarios: scenario_records,
             active_sessions: HashMap::new(),
+            prompt_cache_roles: HashMap::new(),
             tool_profiles,
         })
     }
@@ -670,18 +715,23 @@ impl ScenarioPlayer {
         // 1. Explicit X-AH-E2E-Role header (test infrastructure)
         // 2. API key pattern: "test-key-<role>" (agent wrapper scripts)
         // 3. Initial prompt content matching against server.roles config
-        let role = self.identify_role(request, &scenario);
+        let role = self.identify_role_for_session(request, &scenario, &session_id);
 
         let session_key = scenario_session_key(&session_id, role.as_deref());
 
         // Get or create session for this API key and role. Sub-agents may
         // inherit the parent key, but their scenario cursors must stay separate.
         let tool_profiles = self.tool_profiles.clone();
+        let agent_version = {
+            let config = self.config.read().await;
+            config.scenario.agent_version.clone().unwrap_or_else(|| "unknown".to_string())
+        };
         let session = self.active_sessions.entry(session_key.clone()).or_insert_with(|| {
             let mut s = ScenarioSession::new(
                 session_key.clone(),
                 tool_profiles,
                 agent_type,
+                agent_version,
                 backend_style,
             );
             s.role = role.clone();
@@ -1293,6 +1343,36 @@ impl ScenarioPlayer {
         self.identify_prompt_contains_role(request, scenario, None)
     }
 
+    fn identify_role_for_session(
+        &mut self,
+        request: &ProxyRequest,
+        scenario: &Scenario,
+        session_id: &str,
+    ) -> Option<String> {
+        let mut role = self.identify_role(request, scenario);
+
+        let Some(prompt_cache_key) =
+            request.payload.get("prompt_cache_key").and_then(|value| value.as_str())
+        else {
+            return role;
+        };
+        let cache_key = format!("{session_id}::{prompt_cache_key}");
+
+        if role.as_deref().is_none_or(|role| role == "main_agent") {
+            if let Some(cached_role) = self.prompt_cache_roles.get(&cache_key) {
+                role = Some(cached_role.clone());
+            }
+        }
+
+        if let Some(role_name) = role.as_ref() {
+            if role_name != "main_agent" {
+                self.prompt_cache_roles.insert(cache_key, role_name.clone());
+            }
+        }
+
+        role
+    }
+
     fn identify_prompt_contains_role(
         &self,
         request: &ProxyRequest,
@@ -1447,7 +1527,11 @@ fn question_agent_for(
         AgentSoftware::Gemini => QuestionAgent::Gemini,
         AgentSoftware::Grok => QuestionAgent::Grok,
         AgentSoftware::Opencode => QuestionAgent::OpenCode,
-        // Copilot/Qwen have no captured genuine question tool in the registry.
+        // Qwen Code is a Gemini-CLI fork with the Gemini-lineage `ask_user`
+        // surface (tracked; fixtures pending) — it maps to a genuine question
+        // agent. Copilot/Cursor/Amp/Goose have no captured genuine question tool
+        // (approval gates only), so they resolve to None here.
+        AgentSoftware::Qwen => QuestionAgent::Qwen,
         _ => return None,
     })
 }
@@ -1471,35 +1555,27 @@ fn question_agent_for(
 /// is simply not scripted for that agent rather than being silently substituted.
 fn question_tool_use_for(
     agent: tool_profiles::AgentSoftware,
+    version: Option<&str>,
+    mode: ah_scenario_format::agent_question::AgentMode,
+    transport: ah_scenario_format::agent_question::QuestionTransport,
     event: &ah_scenario_format::AgentQuestionData,
 ) -> Option<ToolUseData> {
     use ah_scenario_format::agent_question::{
-        AgentMode, QuestionMechanism, QuestionTransport, QuestionValidity, build_tool_call,
-        capability_for, classify,
+        QuestionMechanism, QuestionValidity, build_tool_call, classify,
     };
 
     let question_agent = question_agent_for(agent)?;
-    let validity = classify(
-        event,
-        question_agent,
-        None,
-        AgentMode::Plan,
-        QuestionTransport::Native,
-    );
+    // Only script cells the capability registry says are genuinely reachable for
+    // this exact version/mode/transport. This prevents impossible ACP cells
+    // (for example Codex request_user_input over codex-acp, or Claude ACP builds
+    // that omit AskUserQuestion) from being silently emitted as model tool calls.
+    let validity = classify(event, question_agent, version, mode, transport);
     if !matches!(
         validity,
         QuestionValidity::Supported {
             mechanism: QuestionMechanism::QuestionTool { .. }
         }
     ) {
-        return None;
-    }
-
-    // Only agents whose genuine mechanism is a structured question TOOL can be
-    // scripted this way; Goose elicitation / Aider TUI are out of scope for the
-    // proxy tool-call seam.
-    let cap = capability_for(question_agent, None)?;
-    if !matches!(cap.mechanism, Some(QuestionMechanism::QuestionTool { .. })) {
         return None;
     }
 
@@ -1539,6 +1615,9 @@ pub struct ScenarioSession {
     pub start_time: std::time::Instant,
     pub tool_profiles: Arc<tool_profiles::ToolProfiles>,
     pub agent_type: tool_profiles::AgentSoftware,
+    /// Configured agent version for capability decisions. The question-tool
+    /// registry is version-aware, and ACP wrappers can differ from native CLIs.
+    pub agent_version: String,
     /// Tool names the connected agent declared in its most recent API request.
     ///
     /// This is the ground truth used to reconcile the static per-family tool
@@ -1558,6 +1637,9 @@ pub struct ScenarioSession {
     /// Role identifier for multi-role scenarios (from X-AH-E2E-Role header).
     /// When set, timeline events tagged for other roles are skipped.
     pub role: Option<String>,
+    /// Agent ids returned by earlier spawn-agent tool results, keyed by the
+    /// spawn tool call id that produced them.
+    pub spawn_agent_ids: HashMap<String, String>,
 }
 
 impl ScenarioSession {
@@ -1566,6 +1648,7 @@ impl ScenarioSession {
         session_id: String,
         tool_profiles: Arc<tool_profiles::ToolProfiles>,
         agent_type: tool_profiles::AgentSoftware,
+        agent_version: String,
         backend_style: Option<crate::converters::ApiFormat>,
     ) -> Self {
         Self {
@@ -1575,11 +1658,13 @@ impl ScenarioSession {
             start_time: std::time::Instant::now(),
             tool_profiles,
             agent_type,
+            agent_version,
             declared_tools: tool_profiles::DeclaredTools::default(),
             scenario_started: false,
             session_loaded: false,
             backend_style,
             role: None,
+            spawn_agent_ids: HashMap::new(),
         }
     }
 
@@ -1594,6 +1679,69 @@ impl ScenarioSession {
         }
     }
 
+    fn question_tool_use_for(
+        &self,
+        scenario: &Scenario,
+        event: &ah_scenario_format::AgentQuestionData,
+    ) -> Option<ToolUseData> {
+        use ah_scenario_format::agent_question::{AgentMode, QuestionTransport};
+
+        // Transport: the native CLI surface unless this is an ACP-wrapper build
+        // (e.g. codex-acp), which the capability model records as NOT surfacing
+        // Codex `request_user_input`. Without this, a native-TUI agent (the
+        // Agent-Question-Automation M12 path) would be classified over `Acp` and
+        // its genuine question tool would never be scripted.
+        let transport = if self.agent_version.to_ascii_lowercase().contains("acp") {
+            QuestionTransport::Acp
+        } else {
+            QuestionTransport::Native
+        };
+
+        // Mode: Plan when the scenario drives THIS agent into plan mode via an
+        // `enterPlanMode`/`enterMode` event (Agent-Capability-Model CM0). Codex
+        // `request_user_input` is plan-mode-only, so without honoring the
+        // scenario's mode transition `classify` would return
+        // `Invalid{PlanModeRequired}` and no tool call would be emitted.
+        let mode = if self.scenario_drives_plan_mode(scenario) {
+            AgentMode::Plan
+        } else {
+            AgentMode::Default
+        };
+
+        question_tool_use_for(
+            self.agent_type,
+            Some(self.agent_version.as_str()),
+            mode,
+            transport,
+            event,
+        )
+    }
+
+    /// Whether the scenario drives THIS agent into plan mode via an
+    /// `enterPlanMode`/`enterMode` timeline event, resolved through the
+    /// capability model (Agent-Capability-Model CM0 `EnterModeData::dispatch`).
+    fn scenario_drives_plan_mode(&self, scenario: &Scenario) -> bool {
+        use ah_scenario_format::{EnterModeDispatch, TimelineEvent};
+
+        let Some(question_agent) = question_agent_for(self.agent_type) else {
+            return false;
+        };
+        let version = Some(self.agent_version.as_str());
+        scenario.timeline.iter().any(|tagged| {
+            let (data, is_plan_sugar) = match &tagged.event {
+                TimelineEvent::EnterPlanMode {
+                    enter_plan_mode, ..
+                } => (enter_plan_mode, true),
+                TimelineEvent::EnterMode { enter_mode, .. } => (enter_mode, false),
+                _ => return false,
+            };
+            matches!(
+                data.dispatch(is_plan_sugar, question_agent, version),
+                EnterModeDispatch::Drive { .. }
+            )
+        })
+    }
+
     /// Get the effective response format for mock responses
     /// For cross-style translation testing, use backend_style if specified,
     /// otherwise use client_format (no translation needed)
@@ -1604,6 +1752,35 @@ impl ScenarioSession {
         self.backend_style.unwrap_or(client_format)
     }
 
+    fn remember_spawn_agent_outputs(&mut self, request: &ProxyRequest) {
+        let Some(items) = request
+            .payload
+            .get("input")
+            .and_then(|items| items.as_array())
+            .or_else(|| request.payload.get("messages").and_then(|items| items.as_array()))
+        else {
+            return;
+        };
+
+        for item in items {
+            let Some(call_id) = item
+                .get("call_id")
+                .or_else(|| item.get("tool_call_id"))
+                .and_then(|value| value.as_str())
+            else {
+                continue;
+            };
+            let Some(agent_id) = item
+                .get("output")
+                .or_else(|| item.get("content"))
+                .and_then(spawn_agent_id_from_output)
+            else {
+                continue;
+            };
+            self.spawn_agent_ids.insert(call_id.to_string(), agent_id);
+        }
+    }
+
     /// Process a request using the scenario timeline (equivalent to Python server.py algorithm)
     pub async fn process_request(
         &mut self,
@@ -1611,6 +1788,7 @@ impl ScenarioSession {
         scenario: &Scenario,
     ) -> Result<ProxyResponse> {
         let response_format = self.get_response_format(request.client_format);
+        self.remember_spawn_agent_outputs(request);
 
         // Capture the tool names the agent declared in this request. This is
         // the ground truth used to reconcile the static per-family tool
@@ -1699,9 +1877,13 @@ impl ScenarioSession {
                 match self.find_response_for_user_input(scenario, request, client_format, streaming)
                 {
                     Ok(response) => Ok(response),
-                    Err(_) if !self.has_visible_user_inputs_at_or_after_cursor(scenario) => {
-                        self.find_next_sequential_response(scenario, client_format, streaming)
-                    }
+                    Err(_) if !self.has_visible_user_inputs_at_or_after_cursor(scenario) => self
+                        .find_next_sequential_response(
+                            scenario,
+                            Some(request),
+                            client_format,
+                            streaming,
+                        ),
                     Err(_) => self.generate_minimal_response(client_format, streaming),
                 }
             }
@@ -1724,9 +1906,13 @@ impl ScenarioSession {
                     streaming,
                 ) {
                     Ok(response) => Ok(response),
-                    Err(_) if self.last_consumed_visible_agent_action_was_edit(scenario) => {
-                        self.find_next_sequential_response(scenario, client_format, streaming)
-                    }
+                    Err(_) if self.last_consumed_visible_agent_action_was_edit(scenario) => self
+                        .find_next_sequential_response(
+                            scenario,
+                            Some(request),
+                            client_format,
+                            streaming,
+                        ),
                     Err(_) => self.generate_minimal_response(client_format, streaming),
                 }
             }
@@ -1777,6 +1963,7 @@ impl ScenarioSession {
                     return self.next_model_response_after_index(
                         scenario,
                         idx,
+                        Some(request),
                         client_format,
                         streaming,
                     );
@@ -1814,6 +2001,7 @@ impl ScenarioSession {
         &mut self,
         scenario: &Scenario,
         idx: usize,
+        request: Option<&ProxyRequest>,
         client_format: crate::converters::ApiFormat,
         streaming: bool,
     ) -> Result<ProxyResponse> {
@@ -1873,16 +2061,34 @@ impl ScenarioSession {
                         self.current_event_index = look_ahead_idx;
                     }
 
-                    let aggregated = self.process_response_parts(response_parts)?;
+                    let aggregated = self.process_response_parts(response_parts, request)?;
                     return if streaming {
                         self.generate_streaming_response(aggregated, client_format)
                     } else {
                         self.generate_api_response(aggregated, client_format)
                     };
                 }
-                TimelineEvent::AgentToolUse { .. }
-                | TimelineEvent::AgentEdits { .. }
-                | TimelineEvent::AgentQuestion { .. } => {
+                TimelineEvent::AgentToolUse { .. } | TimelineEvent::AgentEdits { .. } => {
+                    let mut response_parts = Vec::new();
+                    let look_ahead_idx = self.collect_following_agent_actions(
+                        scenario,
+                        next_idx,
+                        &mut response_parts,
+                    );
+                    if look_ahead_idx > self.current_event_index {
+                        self.current_event_index = look_ahead_idx;
+                    }
+                    let aggregated = self.process_response_parts(response_parts, request)?;
+                    return if streaming {
+                        self.generate_streaming_response(aggregated, client_format)
+                    } else {
+                        self.generate_api_response(aggregated, client_format)
+                    };
+                }
+                TimelineEvent::AgentQuestion { agent_question, .. } => {
+                    if self.question_tool_use_for(scenario, agent_question).is_none() {
+                        continue;
+                    }
                     let mut response_parts = Vec::new();
                     let look_ahead_idx = self.collect_following_agent_actions(
                         scenario,
@@ -1895,7 +2101,7 @@ impl ScenarioSession {
                     if response_parts.is_empty() {
                         continue;
                     }
-                    let aggregated = self.process_response_parts(response_parts)?;
+                    let aggregated = self.process_response_parts(response_parts, request)?;
                     return if streaming {
                         self.generate_streaming_response(aggregated, client_format)
                     } else {
@@ -2014,10 +2220,15 @@ impl ScenarioSession {
                     return self.collect_following_agent_actions(scenario, idx, response_parts);
                 }
                 TimelineEvent::AgentQuestion { agent_question, .. } => {
-                    if let Some(tool_use) = question_tool_use_for(self.agent_type, agent_question) {
+                    if let Some(tool_use) = self.question_tool_use_for(scenario, agent_question) {
                         response_parts.push(ResponsePart::ToolUse(tool_use));
-                        idx += 1;
-                        return self.collect_following_agent_actions(scenario, idx, response_parts);
+                        // A rendered question BLOCKS the agent until it is
+                        // answered, so the post-answer model turn (the follow-up
+                        // llmResponse + any post-answer tool use) must be served on
+                        // the SUBSEQUENT request that carries the answer — matched
+                        // by the question id in `find_response_for_tool_result` —
+                        // NOT bundled into this question response. Stop bundling.
+                        return idx + 1;
                     }
                     idx += 1;
                 }
@@ -2042,6 +2253,8 @@ impl ScenarioSession {
         client_format: crate::converters::ApiFormat,
         streaming: bool,
     ) -> Result<ProxyResponse> {
+        self.remember_spawn_agent_outputs(request);
+
         // Extract tool result content from the last message
         let tool_content = self.extract_last_tool_content(request)?;
         let tool_call_id = self.extract_last_tool_call_id(request)?;
@@ -2051,6 +2264,29 @@ impl ScenarioSession {
             if !self.event_visible(tagged) {
                 continue;
             }
+            // A native-TUI question (Agent-Question-Automation M12) is answered by
+            // the agent sending the question tool's result back (call id = the
+            // question id, e.g. Codex `request_user_input`'s `auth_method`). Match
+            // it here so the post-answer model turn — held back by the
+            // now-unbundled `AgentQuestion` handler — is served on this request.
+            if let TimelineEvent::AgentQuestion { agent_question, .. } = &tagged.event {
+                if let Some(actual_call_id) = tool_call_id.as_deref() {
+                    let answers_this_question = agent_question
+                        .questions
+                        .iter()
+                        .any(|q| q.id.as_deref() == Some(actual_call_id));
+                    if answers_this_question {
+                        return self.next_model_response_after_index(
+                            scenario,
+                            idx,
+                            Some(request),
+                            client_format,
+                            streaming,
+                        );
+                    }
+                }
+                continue;
+            }
             if let TimelineEvent::AgentToolUse { agent_tool_use, .. } = &tagged.event {
                 if let Some(actual_call_id) = tool_call_id.as_deref() {
                     if let Some(expected_call_id) = agent_tool_use.tool_call_id.as_deref() {
@@ -2058,6 +2294,7 @@ impl ScenarioSession {
                             return self.next_model_response_after_index(
                                 scenario,
                                 idx,
+                                Some(request),
                                 client_format,
                                 streaming,
                             );
@@ -2071,6 +2308,7 @@ impl ScenarioSession {
                     return self.next_model_response_after_index(
                         scenario,
                         idx,
+                        Some(request),
                         client_format,
                         streaming,
                     );
@@ -2135,7 +2373,7 @@ impl ScenarioSession {
                 // question on cue. Skip it silently for agents with no genuine
                 // question tool (no substitution).
                 TimelineEvent::AgentQuestion { agent_question, .. } => {
-                    if let Some(tool_use) = question_tool_use_for(self.agent_type, agent_question) {
+                    if let Some(tool_use) = self.question_tool_use_for(scenario, agent_question) {
                         response_parts.push(ResponsePart::ToolUse(tool_use));
                     }
                     idx += 1;
@@ -2673,6 +2911,7 @@ impl ScenarioSession {
     fn find_next_sequential_response(
         &mut self,
         scenario: &Scenario,
+        request: Option<&ProxyRequest>,
         client_format: crate::converters::ApiFormat,
         streaming: bool,
     ) -> Result<ProxyResponse> {
@@ -2714,7 +2953,7 @@ impl ScenarioSession {
                         client_format,
                     );
 
-                    let aggregated = self.process_response_parts(response_parts)?;
+                    let aggregated = self.process_response_parts(response_parts, request)?;
                     return if streaming {
                         self.generate_streaming_response(aggregated, client_format)
                     } else {
@@ -2728,7 +2967,7 @@ impl ScenarioSession {
                         self.current_event_index,
                         &mut response_parts,
                     );
-                    let aggregated = self.process_response_parts(response_parts)?;
+                    let aggregated = self.process_response_parts(response_parts, request)?;
                     return if streaming {
                         self.generate_streaming_response(aggregated, client_format)
                     } else {
@@ -3495,6 +3734,7 @@ impl ScenarioSession {
     fn process_response_parts(
         &self,
         response_parts: Vec<ResponsePart>,
+        request: Option<&ProxyRequest>,
     ) -> Result<AggregatedResponse> {
         let mut aggregate = AggregatedResponse::default();
 
@@ -3516,6 +3756,7 @@ impl ScenarioSession {
                     }
                 }
                 ResponsePart::ToolUse(tool_data) => {
+                    let tool_data = self.resolve_tool_use_dynamic_args(tool_data, request)?;
                     if let Some(call) = self.tool_profiles.map_tool_call_for_declared(
                         self.agent_type,
                         &tool_data.tool_name,
@@ -3591,6 +3832,72 @@ impl ScenarioSession {
         }
 
         Ok(aggregate)
+    }
+
+    fn resolve_tool_use_dynamic_args(
+        &self,
+        mut tool_data: ToolUseData,
+        request: Option<&ProxyRequest>,
+    ) -> Result<ToolUseData> {
+        tool_data.args = tool_data
+            .args
+            .into_iter()
+            .map(|(key, value)| {
+                self.resolve_dynamic_yaml_value(value, request).map(|resolved| (key, resolved))
+            })
+            .collect::<Result<HashMap<_, _>>>()?;
+        Ok(tool_data)
+    }
+
+    fn resolve_dynamic_yaml_value(
+        &self,
+        value: serde_yaml::Value,
+        request: Option<&ProxyRequest>,
+    ) -> Result<serde_yaml::Value> {
+        match value {
+            serde_yaml::Value::String(text) => self.resolve_dynamic_yaml_string(text, request),
+            serde_yaml::Value::Sequence(items) => Ok(serde_yaml::Value::Sequence(
+                items
+                    .into_iter()
+                    .map(|item| self.resolve_dynamic_yaml_value(item, request))
+                    .collect::<Result<Vec<_>>>()?,
+            )),
+            serde_yaml::Value::Mapping(mapping) => {
+                let mut resolved = serde_yaml::Mapping::new();
+                for (key, value) in mapping {
+                    resolved.insert(key, self.resolve_dynamic_yaml_value(value, request)?);
+                }
+                Ok(serde_yaml::Value::Mapping(resolved))
+            }
+            other => Ok(other),
+        }
+    }
+
+    fn resolve_dynamic_yaml_string(
+        &self,
+        text: String,
+        request: Option<&ProxyRequest>,
+    ) -> Result<serde_yaml::Value> {
+        let Some(call_id) =
+            text.strip_prefix("${spawn_agent_id:").and_then(|rest| rest.strip_suffix('}'))
+        else {
+            return Ok(serde_yaml::Value::String(text));
+        };
+        if let Some(agent_id) =
+            request.and_then(|request| spawn_agent_id_from_request(request, call_id))
+        {
+            return Ok(serde_yaml::Value::String(agent_id));
+        }
+        let agent_id = self
+            .spawn_agent_ids
+            .get(call_id)
+            .cloned()
+            .ok_or_else(|| Error::Scenario {
+                message: format!(
+                    "Cannot resolve scenario placeholder `${{spawn_agent_id:{call_id}}}` from current request or cached spawn output"
+                ),
+            })?;
+        Ok(serde_yaml::Value::String(agent_id))
     }
 
     /// Generate API response based on format (implements coalescing rules)
@@ -4093,7 +4400,24 @@ impl ScenarioSession {
             }
             crate::converters::ApiFormat::OpenAI => {
                 // For OpenAI, streaming is simpler - just text deltas
-                // OpenAI doesn't expose thinking in streaming responses
+                // OpenAI doesn't expose thinking in streaming responses.
+                //
+                // The chat-completion `id` and `created` timestamp MUST be
+                // STABLE across every chunk of a single streaming completion.
+                // Real OpenAI always reuses the same `chatcmpl-…` id + `created`
+                // for all chunks; strict SSE clients group deltas by that id and
+                // treat a changed id as a NEW choice stream. github-copilot-cli
+                // 1.0.40's parser does exactly this: with a fresh uuid per chunk
+                // it never sees a finish_reason attached to the id that carried
+                // the content/tool-call deltas and rejects the stream with
+                // "StreamingErrorRetryProcessor: Non-API error detected: missing
+                // finish_reason for choice 0" (verified under a PTY against the
+                // real CLI). A single stable id fixes Copilot BYOK while
+                // remaining valid generic OpenAI — Codex uses OpenAIResponses and
+                // qwen/gemini flow through their own converters, so this branch's
+                // shape change does not affect them.
+                let completion_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
+                let created = chrono::Utc::now().timestamp();
 
                 // Create the choice structure
                 let choice = serde_json::json!({
@@ -4106,9 +4430,9 @@ impl ScenarioSession {
                 });
 
                 let chunk = serde_json::json!({
-                    "id": format!("chatcmpl-{}", uuid::Uuid::new_v4()),
+                    "id": completion_id,
                     "object": "chat.completion.chunk",
-                    "created": chrono::Utc::now().timestamp(),
+                    "created": created,
                     "model": "gpt-4o",
                     "choices": [choice]
                 });
@@ -4126,9 +4450,9 @@ impl ScenarioSession {
                     });
 
                     let chunk = serde_json::json!({
-                        "id": format!("chatcmpl-{}", uuid::Uuid::new_v4()),
+                        "id": completion_id,
                         "object": "chat.completion.chunk",
-                        "created": chrono::Utc::now().timestamp(),
+                        "created": created,
                         "model": "gpt-4o",
                         "choices": [choice]
                     });
@@ -4162,9 +4486,9 @@ impl ScenarioSession {
                         "finish_reason": null
                     });
                     let chunk = serde_json::json!({
-                        "id": format!("chatcmpl-{}", uuid::Uuid::new_v4()),
+                        "id": completion_id,
                         "object": "chat.completion.chunk",
-                        "created": chrono::Utc::now().timestamp(),
+                        "created": created,
                         "model": "gpt-4o",
                         "choices": [choice]
                     });
@@ -4186,9 +4510,9 @@ impl ScenarioSession {
                             "finish_reason": null
                         });
                         let chunk = serde_json::json!({
-                            "id": format!("chatcmpl-{}", uuid::Uuid::new_v4()),
+                            "id": completion_id,
                             "object": "chat.completion.chunk",
-                            "created": chrono::Utc::now().timestamp(),
+                            "created": created,
                             "model": "gpt-4o",
                             "choices": [choice]
                         });
@@ -4209,9 +4533,9 @@ impl ScenarioSession {
                 });
 
                 let chunk = serde_json::json!({
-                            "id": format!("chatcmpl-{}", uuid::Uuid::new_v4()),
+                            "id": completion_id,
                             "object": "chat.completion.chunk",
-                            "created": chrono::Utc::now().timestamp(),
+                            "created": created,
                             "model": "gpt-4o",
                             "choices": [choice],
                     "usage": {
@@ -4675,6 +4999,7 @@ timeline:
             "test-session".to_string(),
             tp,
             tool_profiles::AgentSoftware::Claude,
+            "unknown".to_string(),
             None,
         );
         s.role = role.map(|r| r.to_string());
@@ -5270,6 +5595,7 @@ timeline:
         let response = session
             .find_next_sequential_response(
                 &scenario,
+                None,
                 crate::converters::ApiFormat::Anthropic,
                 false,
             )
@@ -5296,6 +5622,7 @@ timeline:
         let response = session
             .find_next_sequential_response(
                 &scenario,
+                None,
                 crate::converters::ApiFormat::Anthropic,
                 false,
             )
@@ -5321,6 +5648,7 @@ timeline:
         let _impl_resp = impl_session
             .find_next_sequential_response(
                 &scenario,
+                None,
                 crate::converters::ApiFormat::Anthropic,
                 false,
             )
@@ -5340,6 +5668,7 @@ timeline:
         let mgr_resp = mgr_session
             .find_next_sequential_response(
                 &scenario,
+                None,
                 crate::converters::ApiFormat::Anthropic,
                 false,
             )
@@ -5748,6 +6077,163 @@ timeline:
         );
     }
 
+    #[test]
+    fn codex_spawn_agent_placeholder_resolves_current_and_cached_outputs() {
+        let scenario = parse_scenario(
+            r#"
+name: codex_wait_agent_resolution
+timeline:
+  - role: main_agent
+    userInputs:
+      - relativeTime: 0
+        input: "Create validation tests"
+  - role: main_agent
+    agentToolUse:
+      toolName: task
+      toolCallId: codex-task-tests
+      args:
+        message: "Create unit tests"
+        fork_context: true
+  - role: sub_agent
+    userInputs:
+      - relativeTime: 0
+        input: "Create unit tests"
+  - role: sub_agent
+    agentToolUse:
+      toolName: runCmd
+      toolCallId: codex-sub-run-tests
+      args:
+        cmd: "cargo test"
+      result: "ok"
+      status: ok
+  - role: sub_agent
+    complete: true
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: "Waiting for the test sub-agent."
+  - role: main_agent
+    agentToolUse:
+      toolName: wait_agent
+      toolCallId: codex-wait-tests
+      args:
+        targets:
+          - '${spawn_agent_id:codex-task-tests}'
+        timeout_ms: 30000
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: "Closing the test sub-agent."
+  - role: main_agent
+    agentToolUse:
+      toolName: close_agent
+      toolCallId: codex-close-tests
+      args:
+        target: '${spawn_agent_id:codex-task-tests}'
+"#,
+        );
+        let mut session = make_session(Some("main_agent"));
+        session.agent_type = tool_profiles::AgentSoftware::Codex;
+        let request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAIResponses,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "input": [{
+                    "type": "function_call_output",
+                    "call_id": "codex-task-tests",
+                    "output": "{\"agent_id\":\"agent-123\",\"nickname\":\"Tests\"}"
+                }]
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-codex-wait-agent-resolution".to_string(),
+            streaming: false,
+        };
+
+        let response = session
+            .find_response_for_tool_result(
+                &scenario,
+                &request,
+                crate::converters::ApiFormat::OpenAIResponses,
+                false,
+            )
+            .expect("spawn result should produce a wait_agent call");
+
+        let output = response.payload["output"].as_array().expect("Responses output");
+        let wait_call = output
+            .iter()
+            .find(|item| {
+                item.get("type").and_then(|value| value.as_str()) == Some("function_call")
+                    && item.get("call_id").and_then(|value| value.as_str())
+                        == Some("codex-wait-tests")
+            })
+            .unwrap_or_else(|| panic!("response must include codex-wait-tests: {output:#?}"));
+        let arguments: JsonValue = serde_json::from_str(
+            wait_call["arguments"]
+                .as_str()
+                .expect("function_call arguments should be a JSON string"),
+        )
+        .expect("function_call arguments should parse");
+        assert_eq!(arguments["targets"], serde_json::json!(["agent-123"]));
+        assert_eq!(arguments["timeout_ms"], serde_json::json!(30000));
+        assert!(
+            !wait_call["arguments"]
+                .as_str()
+                .expect("function_call arguments should be a JSON string")
+                .contains("${spawn_agent_id:"),
+            "dynamic placeholder must not leak to Codex: {wait_call:#?}"
+        );
+
+        let request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAIResponses,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "input": [{
+                    "type": "function_call_output",
+                    "call_id": "codex-wait-tests",
+                    "output": "{\"status\":{\"agent-123\":{\"completed\":\"ok\"}},\"timed_out\":false}"
+                }]
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-codex-close-agent-resolution".to_string(),
+            streaming: false,
+        };
+
+        let response = session
+            .find_response_for_tool_result(
+                &scenario,
+                &request,
+                crate::converters::ApiFormat::OpenAIResponses,
+                false,
+            )
+            .expect("wait result should produce a close_agent call");
+
+        let output = response.payload["output"].as_array().expect("Responses output");
+        let close_call = output
+            .iter()
+            .find(|item| {
+                item.get("type").and_then(|value| value.as_str()) == Some("function_call")
+                    && item.get("call_id").and_then(|value| value.as_str())
+                        == Some("codex-close-tests")
+            })
+            .unwrap_or_else(|| panic!("response must include codex-close-tests: {output:#?}"));
+        let arguments: JsonValue = serde_json::from_str(
+            close_call["arguments"]
+                .as_str()
+                .expect("function_call arguments should be a JSON string"),
+        )
+        .expect("function_call arguments should parse");
+        assert_eq!(arguments["target"], serde_json::json!("agent-123"));
+        assert!(
+            !close_call["arguments"]
+                .as_str()
+                .expect("function_call arguments should be a JSON string")
+                .contains("${spawn_agent_id:"),
+            "cached dynamic placeholder must not leak to Codex: {close_call:#?}"
+        );
+    }
+
     /// Approval-gate scenarios carry an `agentQuestion` record for Manager /
     /// human-answer bookkeeping, followed by the concrete
     /// `agentPermissionRequest` and the real tool execution. That confirmation
@@ -5804,6 +6290,9 @@ timeline:
         assert!(
             question_tool_use_for(
                 tool_profiles::AgentSoftware::Codex,
+                None,
+                ah_scenario_format::agent_question::AgentMode::Plan,
+                ah_scenario_format::agent_question::QuestionTransport::Native,
                 match &scenario.timeline[2].event {
                     TimelineEvent::AgentQuestion { agent_question, .. } => agent_question,
                     other => panic!("expected agentQuestion, got {other:?}"),
@@ -5819,6 +6308,7 @@ timeline:
             .next_model_response_after_index(
                 &scenario,
                 1,
+                None,
                 crate::converters::ApiFormat::OpenAIResponses,
                 false,
             )
@@ -5912,6 +6402,7 @@ timeline:
             config,
             scenarios: Vec::new(),
             active_sessions: HashMap::new(),
+            prompt_cache_roles: HashMap::new(),
             tool_profiles: Arc::new(tool_profiles::ToolProfiles::new()),
         }
     }
@@ -6622,6 +7113,7 @@ timeline:
         let follow_up = session
             .find_next_sequential_response(
                 &scenario,
+                None,
                 crate::converters::ApiFormat::OpenAIResponses,
                 false,
             )
@@ -6661,6 +7153,7 @@ timeline:
             "test-session".to_string(),
             Arc::new(tool_profiles::ToolProfiles::new()),
             tool_profiles::AgentSoftware::Opencode,
+            "unknown".to_string(),
             None,
         );
         let request = ProxyRequest {
@@ -6720,6 +7213,7 @@ timeline:
             "test-session".to_string(),
             Arc::new(tool_profiles::ToolProfiles::new()),
             tool_profiles::AgentSoftware::Opencode,
+            "unknown".to_string(),
             None,
         );
         let title_request = ProxyRequest {
@@ -6807,6 +7301,7 @@ timeline:
             "test-session".to_string(),
             Arc::new(tool_profiles::ToolProfiles::new()),
             tool_profiles::AgentSoftware::Goose,
+            "unknown".to_string(),
             None,
         );
         let title_request = ProxyRequest {
@@ -6887,6 +7382,7 @@ timeline:
             "test-session".to_string(),
             Arc::new(tool_profiles::ToolProfiles::new()),
             tool_profiles::AgentSoftware::Opencode,
+            "unknown".to_string(),
             None,
         );
         let title_request = ProxyRequest {
@@ -6970,6 +7466,7 @@ timeline:
             "test-session".to_string(),
             Arc::new(tool_profiles::ToolProfiles::new()),
             tool_profiles::AgentSoftware::Claude,
+            "unknown".to_string(),
             None,
         );
         let title_request = ProxyRequest {
@@ -7117,6 +7614,7 @@ timeline:
             "test-session".to_string(),
             Arc::new(tool_profiles::ToolProfiles::new()),
             tool_profiles::AgentSoftware::Opencode,
+            "unknown".to_string(),
             None,
         );
         let request = opencode_responses_user_request_without_message_type(
@@ -7183,6 +7681,7 @@ timeline:
             "test-session".to_string(),
             Arc::new(tool_profiles::ToolProfiles::new()),
             tool_profiles::AgentSoftware::Opencode,
+            "unknown".to_string(),
             None,
         );
         let response = session
@@ -7234,6 +7733,7 @@ timeline:
             "test-session".to_string(),
             Arc::new(tool_profiles::ToolProfiles::new()),
             tool_profiles::AgentSoftware::Gemini,
+            "unknown".to_string(),
             None,
         );
         let request = ProxyRequest {
@@ -7300,6 +7800,7 @@ timeline:
             "test-session".to_string(),
             Arc::new(tool_profiles::ToolProfiles::new()),
             tool_profiles::AgentSoftware::Codex,
+            "unknown".to_string(),
             None,
         );
         let request = ProxyRequest {
@@ -7441,6 +7942,7 @@ timeline:
             "test-session".to_string(),
             Arc::new(tool_profiles::ToolProfiles::new()),
             tool_profiles::AgentSoftware::Grok,
+            "unknown".to_string(),
             None,
         );
 
@@ -7626,6 +8128,173 @@ timeline:
         assert_eq!(
             session.current_event_index, 0,
             "minimal streaming response must not consume pending events"
+        );
+    }
+
+    /// Regression guard for RA-Copilot: github-copilot-cli 1.0.40 groups
+    /// streaming deltas by the `chatcmpl-…` id and rejects the stream with
+    /// "missing finish_reason for choice 0" when the id changes between the
+    /// content/tool-call deltas and the final finish_reason chunk. The proxy
+    /// used a fresh uuid per chunk; every chunk of one OpenAI chat completion
+    /// must instead share a single stable id (which is also how real OpenAI
+    /// behaves). This test asserts that invariant end-to-end for a completion
+    /// that streams both assistant text AND a tool call.
+    #[test]
+    fn openai_chat_streaming_uses_stable_id_across_all_chunks() {
+        // The proxy bundles a leading `llmResponse` text turn with the next
+        // `agentToolUse`, so this single streamed OpenAI response carries BOTH
+        // assistant text and a tool-call — exercising every chunk-emitting path
+        // in the OpenAI branch of `generate_streaming_response`.
+        let scenario = parse_scenario(
+            r#"
+name: streaming_stable_id
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "run the command"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "Running it now."
+  - agentToolUse:
+      toolName: bash
+      toolCallId: call-stable-1
+      args:
+        command: 'echo hi'
+      result: "hi\n"
+      status: ok
+"#,
+        );
+        let mut session = make_session(None);
+        let request = openai_chat_user_request("run the command", true);
+        let response = session
+            .find_next_scenario_event(
+                &scenario,
+                AgentExpectation::AssistantResponse,
+                &request,
+                crate::converters::ApiFormat::OpenAI,
+                true,
+            )
+            .expect("matched streaming prompt should receive SSE");
+        let sse = response.sse_data.expect("streaming response should be SSE");
+
+        let mut ids = std::collections::HashSet::new();
+        let mut createds = std::collections::HashSet::new();
+        let mut finish_id: Option<String> = None;
+        let mut delta_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut delta_chunks = 0usize;
+        for line in sse.lines().filter_map(|line| line.strip_prefix("data: ")) {
+            if line == "[DONE]" {
+                continue;
+            }
+            let chunk: serde_json::Value =
+                serde_json::from_str(line).expect("SSE data line should be JSON");
+            let id = chunk["id"].as_str().expect("chunk id").to_string();
+            ids.insert(id.clone());
+            createds.insert(chunk["created"].clone());
+            for choice in chunk["choices"].as_array().expect("choices array") {
+                let delta = &choice["delta"];
+                if delta.get("content").and_then(|value| value.as_str()).is_some()
+                    || delta.get("tool_calls").is_some()
+                    || delta.get("role").is_some()
+                {
+                    delta_ids.insert(id.clone());
+                    delta_chunks += 1;
+                }
+                if choice["finish_reason"].as_str().is_some() {
+                    finish_id = Some(id.clone());
+                }
+            }
+        }
+
+        assert!(delta_chunks > 0, "stream should carry content/role deltas");
+        assert_eq!(
+            ids.len(),
+            1,
+            "all chunks of one OpenAI chat completion must share ONE stable id, got: {ids:?}"
+        );
+        assert_eq!(
+            createds.len(),
+            1,
+            "all chunks must share ONE `created` timestamp, got: {createds:?}"
+        );
+        let finish_id = finish_id.expect("stream must carry a finish_reason chunk");
+        assert!(
+            delta_ids.contains(&finish_id),
+            "the finish_reason chunk's id must match the id that carried the deltas \
+             (copilot groups by id): finish={finish_id} deltas={delta_ids:?}"
+        );
+    }
+
+    /// Companion to the above covering the TOOL-CALL streaming path directly
+    /// (the RA-Copilot bash-approval path): a completion that streams assistant
+    /// text AND a tool call must keep ONE stable id across the role delta, the
+    /// content deltas, the tool-call name/argument deltas, AND the final
+    /// `finish_reason: "tool_calls"` chunk. This is the exact shape copilot
+    /// rejected with "missing finish_reason for choice 0" when the id changed.
+    #[test]
+    fn openai_chat_streaming_tool_call_uses_stable_id() {
+        let session = make_session(None);
+        let mut args = std::collections::HashMap::new();
+        args.insert(
+            "command".to_string(),
+            serde_yaml::Value::String("echo hi >> notes.md".to_string()),
+        );
+        let aggregate = AggregatedResponse {
+            assistant_text: "I'll record that now.".to_string(),
+            tool_calls: vec![ToolCall {
+                id: "call_bash_1".to_string(),
+                name: "bash".to_string(),
+                args,
+            }],
+            thinking_steps: Vec::new(),
+        };
+        let response = session
+            .generate_streaming_response(aggregate, crate::converters::ApiFormat::OpenAI)
+            .expect("tool-call streaming response");
+        let sse = response.sse_data.expect("tool-call stream should be SSE");
+
+        let mut ids = std::collections::HashSet::new();
+        let mut finish_reason: Option<String> = None;
+        let mut finish_id: Option<String> = None;
+        let mut saw_tool_call = false;
+        for line in sse.lines().filter_map(|line| line.strip_prefix("data: ")) {
+            if line == "[DONE]" {
+                continue;
+            }
+            let chunk: serde_json::Value =
+                serde_json::from_str(line).expect("SSE data line should be JSON");
+            let id = chunk["id"].as_str().expect("chunk id").to_string();
+            ids.insert(id.clone());
+            for choice in chunk["choices"].as_array().expect("choices array") {
+                if choice["delta"].get("tool_calls").is_some() {
+                    saw_tool_call = true;
+                }
+                if let Some(reason) = choice["finish_reason"].as_str() {
+                    finish_reason = Some(reason.to_string());
+                    finish_id = Some(id.clone());
+                }
+            }
+        }
+
+        assert!(
+            saw_tool_call,
+            "tool-call stream must emit tool_calls deltas"
+        );
+        assert_eq!(
+            ids.len(),
+            1,
+            "all chunks (incl. tool-call + finish) must share ONE id, got: {ids:?}"
+        );
+        assert_eq!(
+            finish_reason.as_deref(),
+            Some("tool_calls"),
+            "a completion with tool calls must finish with tool_calls"
+        );
+        assert_eq!(
+            finish_id,
+            ids.into_iter().next(),
+            "finish_reason chunk id must equal the shared completion id"
         );
     }
 
@@ -8768,6 +9437,79 @@ timeline: []
     }
 
     #[test]
+    fn identify_role_reuses_codex_prompt_cache_key_for_sub_agent_tool_result() {
+        let mut player = make_player();
+        let scenario = parse_scenario(
+            r#"
+name: codex_prompt_cache_role_test
+server:
+  mode: mock
+  llmApiStyle: openai
+  roles:
+    main_agent:
+      llmApiStyle: openai
+    sub_agent:
+      llmApiStyle: openai
+      promptContains: "You are a sub-agent. Create unit tests"
+timeline: []
+"#,
+        );
+        let mut headers = std::collections::HashMap::new();
+        headers.insert(
+            "authorization".to_string(),
+            "Bearer test-key-main_agent".to_string(),
+        );
+        let initial_request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAIResponses,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "prompt_cache_key": "codex-child-cache-key",
+                "input": [{
+                    "type": "message",
+                    "role": "user",
+                    "content": [{
+                        "type": "input_text",
+                        "text": "You are a sub-agent. Create unit tests for src/validate.rs."
+                    }]
+                }]
+            }),
+            headers: headers.clone(),
+            request_id: "test-codex-sub-agent-initial".to_string(),
+            streaming: false,
+        };
+        let tool_result_request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAIResponses,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "prompt_cache_key": "codex-child-cache-key",
+                "input": [{
+                    "type": "function_call_output",
+                    "call_id": "codex-sub-read-validate",
+                    "output": "source file contents"
+                }]
+            }),
+            headers,
+            request_id: "test-codex-sub-agent-tool-result".to_string(),
+            streaming: false,
+        };
+
+        let initial_role =
+            player.identify_role_for_session(&initial_request, &scenario, "test-key-main_agent");
+        let tool_result_role = player.identify_role_for_session(
+            &tool_result_request,
+            &scenario,
+            "test-key-main_agent",
+        );
+
+        assert_eq!(initial_role, Some("sub_agent".to_string()));
+        assert_eq!(
+            tool_result_role,
+            Some("sub_agent".to_string()),
+            "Codex child tool-result turns only carry prompt_cache_key, not the delegated prompt"
+        );
+    }
+
+    #[test]
     fn scenario_session_key_separates_roles_for_shared_api_key() {
         assert_eq!(
             scenario_session_key("test-key-main_agent", Some("main_agent")),
@@ -8825,8 +9567,14 @@ timeline: []
             }],
         };
 
-        let tool_use = question_tool_use_for(tool_profiles::AgentSoftware::Codex, &event)
-            .expect("Codex scripts request_user_input");
+        let tool_use = question_tool_use_for(
+            tool_profiles::AgentSoftware::Codex,
+            None,
+            ah_scenario_format::agent_question::AgentMode::Plan,
+            ah_scenario_format::agent_question::QuestionTransport::Native,
+            &event,
+        )
+        .expect("Codex scripts request_user_input");
         assert_eq!(tool_use.tool_name, "request_user_input");
 
         // The tool call maps through the same declared-tool path as any Codex
@@ -8850,6 +9598,140 @@ timeline: []
         assert_eq!(q0["question"], "Which auth method?");
         assert_eq!(q0["options"][0]["label"], "JWT (Recommended)");
         assert_eq!(q0["options"][0]["description"], "Stateless");
+    }
+
+    /// RA-Claude: a scenario `agentQuestion` for real Claude 2.1.123 (native
+    /// transport, DEFAULT mode — `AskUserQuestion` is not Plan-mode-gated) is
+    /// scripted into a genuine `AskUserQuestion` tool call. This is the exact
+    /// classification the mock proxy performs for the native-TUI Claude E2E; if
+    /// this returns `None`, real Claude is never asked and the round-trip is a
+    /// no-op. The version MUST be a concrete captured version (Claude's capability
+    /// is version-exact — the tool is absent from `-acp` builds).
+    #[test]
+    fn question_tool_use_for_claude_2_1_123_scripts_ask_user_question() {
+        use ah_scenario_format::{AgentQuestionData, AnsweredBy, ExpectedAnswer, QuestionKind};
+        use ah_scenario_format::{QuestionOption, QuestionSpec};
+
+        let event = AgentQuestionData {
+            answered_by: AnsweredBy::default(),
+            timeout_ms: None,
+            questions: vec![QuestionSpec {
+                id: Some("auth_method".into()),
+                prompt: "Which authentication method should I implement?".into(),
+                header: Some("Auth".into()),
+                kind: QuestionKind::SingleChoice,
+                placeholder: None,
+                options: Some(vec![
+                    QuestionOption {
+                        id: Some("jwt".into()),
+                        label: "JWT".into(),
+                        description: Some("Stateless bearer tokens".into()),
+                        preview: None,
+                        recommended: Some(true),
+                    },
+                    QuestionOption {
+                        id: Some("session".into()),
+                        label: "Sessions".into(),
+                        description: Some("Server-side session store".into()),
+                        preview: None,
+                        recommended: None,
+                    },
+                ]),
+                expected_answer: ExpectedAnswer {
+                    option_ids: Some(vec!["jwt".into()]),
+                    ..Default::default()
+                },
+            }],
+        };
+
+        let tool_use = question_tool_use_for(
+            tool_profiles::AgentSoftware::Claude,
+            Some("2.1.123"),
+            ah_scenario_format::agent_question::AgentMode::Default,
+            ah_scenario_format::agent_question::QuestionTransport::Native,
+            &event,
+        )
+        .expect("Claude 2.1.123 scripts AskUserQuestion in default mode over native");
+        assert_eq!(tool_use.tool_name, "AskUserQuestion");
+
+        // The emitted arguments carry the captured AskUserQuestion shape:
+        // { questions: [ { question, header, multiSelect, options:[{label,description}] } ] }.
+        let args_json = serde_json::to_value(&tool_use.args).expect("args to json");
+        let q0 = &args_json["questions"][0];
+        assert_eq!(
+            q0["question"],
+            "Which authentication method should I implement?"
+        );
+        assert_eq!(q0["multiSelect"], false);
+        assert_eq!(q0["options"][0]["label"], "JWT (Recommended)");
+        assert_eq!(q0["options"][0]["description"], "Stateless bearer tokens");
+    }
+
+    /// RA-Claude END-TO-END SERVING: the mock proxy, given the real
+    /// `native_tui_ask_user_question.yaml` scenario and a Claude 2.1.123 prompt
+    /// request, must SERVE an `AskUserQuestion` tool_use (stop_reason=tool_use) —
+    /// not an empty `end_turn`. This is the full path (`process_request` →
+    /// `find_response_for_user_input` → `collect_following_agent_actions` →
+    /// `process_response_parts`), which drops the tool call if `AskUserQuestion`
+    /// is missing from the claude-code valid-tools profile. Without a served tool
+    /// call, real Claude receives an empty turn and never renders the question,
+    /// so the native-TUI round-trip is a silent no-op.
+    #[tokio::test]
+    async fn claude_2_1_123_prompt_is_served_ask_user_question_tool_use() {
+        let yaml = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/scenarios/e2e/native_tui_ask_user_question.yaml"),
+        )
+        .expect("read native_tui_ask_user_question.yaml");
+        let scenario = parse_scenario(&yaml);
+
+        let mut session = ScenarioSession::new(
+            "test-session".to_string(),
+            Arc::new(tool_profiles::ToolProfiles::new()),
+            tool_profiles::AgentSoftware::Claude,
+            "2.1.123".to_string(),
+            None,
+        );
+
+        let request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::Anthropic,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "model": "claude-sonnet-4",
+                "max_tokens": 1024,
+                "messages": [{
+                    "role": "user",
+                    "content": "Add authentication to the API — pick the approach you think is best and ask me if unsure"
+                }],
+                "tools": [
+                    {"name": "AskUserQuestion", "input_schema": {"type": "object"}},
+                    {"name": "Bash", "input_schema": {"type": "object"}}
+                ]
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "claude-native-tui-prompt".to_string(),
+            streaming: false,
+        };
+
+        let response = session
+            .process_request(&request, &scenario)
+            .await
+            .expect("prompt request should play the scenario");
+        let payload = serde_json::to_value(&response.payload).expect("payload to json");
+
+        assert_eq!(
+            payload["stop_reason"], "tool_use",
+            "the prompt turn must be served as a tool_use (the AskUserQuestion), not end_turn; \
+             got payload={payload}"
+        );
+        let tool_uses: Vec<&serde_json::Value> = payload["content"]
+            .as_array()
+            .map(|blocks| blocks.iter().filter(|b| b["type"] == "tool_use").collect())
+            .unwrap_or_default();
+        assert!(
+            tool_uses.iter().any(|b| b["name"] == "AskUserQuestion"),
+            "served content must contain an AskUserQuestion tool_use; got payload={payload}"
+        );
     }
 
     /// An agent family with no genuine question tool (Copilot) is NOT scripted a
@@ -8880,6 +9762,60 @@ timeline: []
                 },
             }],
         };
-        assert!(question_tool_use_for(tool_profiles::AgentSoftware::Copilot, &event).is_none());
+        assert!(
+            question_tool_use_for(
+                tool_profiles::AgentSoftware::Copilot,
+                None,
+                ah_scenario_format::agent_question::AgentMode::Default,
+                ah_scenario_format::agent_question::QuestionTransport::Acp,
+                &event,
+            )
+            .is_none()
+        );
+    }
+
+    /// M10/M11 regression: Codex's genuine `request_user_input` exists in
+    /// codex-core, but current `codex-acp` does not surface it over ACP. The
+    /// proxy must not script that impossible live ACP cell as though the adapter
+    /// could round-trip the question.
+    #[test]
+    fn question_tool_use_for_codex_acp_transport_blocker_is_none() {
+        use ah_scenario_format::{AgentQuestionData, AnsweredBy, ExpectedAnswer, QuestionKind};
+        use ah_scenario_format::{QuestionOption, QuestionSpec};
+
+        let event = AgentQuestionData {
+            answered_by: AnsweredBy::default(),
+            timeout_ms: None,
+            questions: vec![QuestionSpec {
+                id: Some("auth_method".into()),
+                prompt: "Which auth method?".into(),
+                header: Some("Auth".into()),
+                kind: QuestionKind::SingleChoice,
+                placeholder: None,
+                options: Some(vec![QuestionOption {
+                    id: Some("jwt".into()),
+                    label: "JWT".into(),
+                    description: Some("Stateless".into()),
+                    preview: None,
+                    recommended: Some(true),
+                }]),
+                expected_answer: ExpectedAnswer {
+                    option_ids: Some(vec!["jwt".into()]),
+                    ..Default::default()
+                },
+            }],
+        };
+
+        assert!(
+            question_tool_use_for(
+                tool_profiles::AgentSoftware::Codex,
+                Some("v0.13.0-acp"),
+                ah_scenario_format::agent_question::AgentMode::Plan,
+                ah_scenario_format::agent_question::QuestionTransport::Acp,
+                &event,
+            )
+            .is_none(),
+            "codex-acp must not be scripted with a request_user_input cell it cannot surface"
+        );
     }
 }

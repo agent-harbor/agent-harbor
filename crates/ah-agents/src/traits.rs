@@ -367,9 +367,16 @@ pub trait AgentExecutor: Send + Sync {
         {
             // Windows has no execve-equivalent for replacing the current process.
             // Spawn the child attached to current stdio and mirror its exit code.
+            //
+            // Do NOT override stdin here: on Windows we cannot use the Unix
+            // `sh -c '"$@" < prompt_file'` wrapper (MSYS bash mangles argv with
+            // embedded quotes; see `codex::wrap_command_with_prompt_stdin`), so
+            // for non-interactive launches with a prompt file, prepare_launch
+            // already set stdin to `Stdio::from(File)` pointing at the prompt
+            // file. Overriding it to `inherit()` would clobber that redirection
+            // and leave the child hung waiting on ah's (empty) stdin.
             let status = cmd
                 .as_std_mut()
-                .stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit())
                 .status()

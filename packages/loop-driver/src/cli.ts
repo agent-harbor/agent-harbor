@@ -48,12 +48,13 @@ program
   .option('-a, --api-url <url>', 'REST API base URL', defaultApiBaseUrl())
   .option('-s, --status-file <path>', 'Path to .status.org or .milestones.org file')
   .option('--milestones-file <path>', 'Alias for --status-file')
-  .requiredOption(
+  .option(
     '--strategy <strategy>',
-    'Execution strategy (ONE_OFF, PLANNING, RESEARCH, CUSTOM, SPEC_WRITING)',
+    'Execution strategy (auto, ONE_OFF, PLANNING, RESEARCH, CUSTOM, SPEC_WRITING, SMART)',
+    'auto',
   )
   .option('--agent <type>', 'Agent type to use', 'opencode')
-  .option('--model <model>', 'Model to use', 'opencode/grok-code')
+  .option('--model <model>', 'Model to use')
   .option('--max-iterations <n>', 'Maximum iterations', '10')
   .option('--timeout <ms>', 'Session timeout in milliseconds', '600000')
   .option(
@@ -75,6 +76,8 @@ program
   .option('--llm-base-url <url>', 'LLM provider base URL')
   .option('--llm-api-key <key>', 'LLM provider API key')
   .option('--llm-model <model>', 'LLM provider model override')
+  .option('--task-id <id>', 'Root Agent Harbor task ID for task-bound sub-sessions')
+  .option('--task-title <title>', 'Human-facing title for task-bound sub-sessions')
   .option('--parent-session-id <id>', 'Parent session ID for event fan-out')
   // Curated-backlog overrides (test harnesses + advanced users)
   .option(
@@ -234,6 +237,8 @@ interface RunOptions {
   llmBaseUrl?: string;
   llmApiKey?: string;
   llmModel?: string;
+  taskId?: string;
+  taskTitle?: string;
   parentSessionId?: string;
   curatedBacklogPath?: string;
   curatedBacklogPrompt?: string;
@@ -272,14 +277,17 @@ async function runCommand(options: RunOptions): Promise<void> {
     throw error;
   }
 
-  // Validate strategy
+  // Validate strategy. `auto` leaves strategy selection to the loop driver's
+  // Start-Up decision path, which can classify loop-like prompts as CUSTOM.
   const validStrategies = ['ONE_OFF', 'PLANNING', 'RESEARCH', 'CUSTOM', 'SPEC_WRITING', 'SMART'];
-  if (!validStrategies.includes(options.strategy)) {
+  const strategyOption = options.strategy.toUpperCase();
+  if (strategyOption !== 'AUTO' && !validStrategies.includes(strategyOption)) {
     throw new Error(
-      `Invalid strategy: ${options.strategy}. Valid strategies: ${validStrategies.join(', ')}`,
+      `Invalid strategy: ${options.strategy}. Valid strategies: auto, ${validStrategies.join(', ')}`,
     );
   }
-  let forceStrategy = options.strategy as Strategy;
+  let forceStrategy: Strategy | undefined =
+    strategyOption === 'AUTO' ? undefined : (strategyOption as Strategy);
 
   // Resolve inner per-milestone strategy (Axis B).
   // When the operator requested 'backlog' or 'auto', we may switch the outer
@@ -344,6 +352,8 @@ async function runCommand(options: RunOptions): Promise<void> {
   const config: LoopConfig = {
     apiBaseUrl: options.apiUrl,
     workspace,
+    taskId: options.taskId,
+    taskTitle: options.taskTitle,
     prompt: options.prompt,
     dumpDir,
     statusFilePath,
@@ -383,8 +393,14 @@ async function runCommand(options: RunOptions): Promise<void> {
   console.log(`  Workspace: ${config.workspace}`);
   console.log(`  Prompt: ${config.prompt.slice(0, 80)}${config.prompt.length > 80 ? '...' : ''}`);
   console.log(`  API URL: ${config.apiBaseUrl}`);
+  if (config.taskId) {
+    console.log(`  Task ID: ${config.taskId}`);
+  }
+  if (config.taskTitle) {
+    console.log(`  Task Title: ${config.taskTitle}`);
+  }
   console.log(`  Agent: ${config.agentType}`);
-  console.log(`  Model: ${config.model}`);
+  console.log(`  Model: ${config.model ?? '(agent default)'}`);
   console.log(`  Working Copy Mode: ${config.workingCopyMode}`);
   console.log(`  Sandbox: ${config.noSandbox ? 'disabled (--no-sandbox)' : 'default'}`);
   if (config.dumpDir) {

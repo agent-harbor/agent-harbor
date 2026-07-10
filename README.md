@@ -226,19 +226,62 @@ The recommended path:
 # target/nextest/default/junit.xml, so `just test-results` works.
 just test-rust
 
+# Run the full heavy suite inside a guest VM. On Linux, select the local
+# QEMU VM recipe backend; JUnit XML lands at target/nextest/test-in-vm/junit.xml.
+AH_TEST_IN_VM_BACKEND=libvirt just test-in-vm
+
 # Iterate on focused failures.
 just test-rust-package ah-rest-server
 just test-rust-single some_test_name
+
+# Or scope to a single crate. Same isolation, fast feedback.
+AH_TEST_IN_VM_BACKEND=libvirt just test-in-vm agentfs
+AH_TEST_IN_VM_BACKEND=libvirt just test-in-vm electron-app
 
 # Use VM execution only when validating the VM isolation harness or
 # reproducing VM-specific behavior.
 just test-in-vm-dry-run
 ```
 
-`just test-in-vm` remains available for work on the VM isolation harness
-and for cases where guest execution is the thing being validated. Its JUnit
-XML lands at `target/nextest/test-in-vm/junit.xml`, which keeps it compatible
-with `just test-results`.
+How it works:
+
+1. The `just test-in-vm` recipe wraps the `ah-harness-vm-test` binary,
+   which implements the M35 test-isolation harness: build/start a VM
+   recipe → boot it → copy your working copy into the guest over SSH
+   without a writable host mount → exec `cargo nextest run` inside the
+   guest → pull the JUnit XML back to the host → tear the guest down.
+2. The harness refuses to proceed if the host's filesystem would be
+   mounted writable in the guest. This is the campaign-central safety
+   contract — see `crates/ah-harness-vm/src/test_isolation.rs`.
+3. The harness respects the M34 resource caps (8 vCPU / 16 GiB RAM /
+   160 GiB disk by default) and the M37 per-host-class tightenings;
+   see `specs/Public/AH-Test-Resource-Profile.md` for the per-host
+   knobs.
+4. The full-suite `just test-in-vm` recipe fails closed unless a real
+   backend is selected. On Linux, `AH_TEST_IN_VM_BACKEND=libvirt` uses
+   the local QEMU `bin/run-vm` recipe path. The default package is
+   `ah-test-guest` on aarch64 Linux and `ubuntu-2404-vm-with-nix-ci`
+   on x86_64 Linux; override with `AH_TEST_IN_VM_PACKAGE` or the
+   binary's `--vm-package` flag. The unprimed
+   `ubuntu-2404-vm-with-nix` package remains available for explicit
+   debugging. See
+   `nix/vm-recipes/ah-test-guest/README.md` for operator notes. The
+   harness never falls back to mock and never writes mock results to
+   `target/nextest/test-in-vm/junit.xml`.
+
+Mock mode is only for harness smoke testing. Use
+`just test-in-vm-smoke` when you need the in-memory backend; it writes
+to `target/nextest/test-in-vm-smoke/junit.xml` so the result cannot be
+mistaken for full-suite verification. Harness developers can also run
+the binary directly with `--backend mock --allow-mock-smoke`.
+
+For finer-grained iteration on a single crate that you've already
+proven safe on the host (e.g. a small library crate with no FUSE /
+heavy parallel cargo behaviour), `just test-rust-package <name>` runs
+directly on the host inside the Nix devshell — that's the right tool
+for unit-level work. For anything workspace-wide or involving AgentFS,
+electron, the sandbox helpers, or the loop driver, stay in
+`just test-in-vm`.
 
 `just test-all` is preserved for CI runners that already isolate the
 test invocation in their own container/VM/sandbox; on a developer

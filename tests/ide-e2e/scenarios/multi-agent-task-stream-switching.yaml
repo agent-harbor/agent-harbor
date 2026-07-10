@@ -23,6 +23,18 @@ server:
     code_reviewer:
       llmApiStyle: anthropic
       promptContains: 'You are the stream switching code reviewer'
+    implementation_m1_iter0:
+      llmApiStyle: anthropic
+      promptContains: '# Implementation Task'
+    coordinator_m1_iter0:
+      llmApiStyle: anthropic
+      promptContains: '# Coordinator Review Task'
+    reviewer_code_quality_m1_iter0:
+      llmApiStyle: anthropic
+      promptContains: '# code-quality Review Task'
+    supervisor_m1_iter0:
+      llmApiStyle: anthropic
+      promptContains: '# Supervisor Decision Task'
 
 timeline:
   - role: implementer
@@ -90,6 +102,138 @@ timeline:
           linesAdded: 2
           linesRemoved: 0
       verifyWrite: true
+
+  - role: implementation_m1_iter0
+    userInputs:
+      - relativeTime: 200
+        input: '# Implementation Task'
+        expectedResponse:
+          stopReason: tool_use
+  - role: implementation_m1_iter0
+    llmResponse:
+      - assistant:
+          - relativeTime: 220
+            content: 'Implementer stream: writing deterministic plan implementation.'
+  - role: implementation_m1_iter0
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: planning-stream-impl-write-plan
+      args:
+        path: src/plan.ts
+        content: |
+          export function plan() { return "implemented"; }
+      result: 'src/plan.ts written by implementer'
+      status: ok
+  - role: implementation_m1_iter0
+    agentEdits:
+      files:
+        - path: src/plan.ts
+          mode: create
+          content: |
+            export function plan() { return "implemented"; }
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
+
+  - role: coordinator_m1_iter0
+    userInputs:
+      - relativeTime: 300
+        input: '# Coordinator Review Task'
+        expectedResponse:
+          stopReason: tool_use
+  - role: coordinator_m1_iter0
+    llmResponse:
+      - assistant:
+          - relativeTime: 320
+            content: 'Coordinator stream: selecting code-quality reviewer for stream switching.'
+  - role: coordinator_m1_iter0
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: planning-stream-coordinator-output
+      args:
+        path: .ah/loop-state/agent-outputs/m1_coordinator_output.json
+        content: |
+          {
+            "selectedReviewers": ["code-quality"],
+            "reasoning": "Exercise task-bound reviewer stream for stream switching.",
+            "abandoned": false
+          }
+      result: 'coordinator output written'
+      status: ok
+
+  - role: reviewer_code_quality_m1_iter0
+    userInputs:
+      - relativeTime: 400
+        input: '# code-quality Review Task'
+        expectedResponse:
+          stopReason: tool_use
+  - role: reviewer_code_quality_m1_iter0
+    llmResponse:
+      - assistant:
+          - relativeTime: 420
+            content: 'Reviewer stream: checking the implementer output and writing approval notes.'
+  - role: reviewer_code_quality_m1_iter0
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: planning-stream-reviewer-output
+      args:
+        path: .ah/loop-state/agent-outputs/m1_reviewer_code_quality_output.json
+        content: |
+          {
+            "reviewerType": "code-quality",
+            "fixesApplied": [],
+            "blockingIssues": [],
+            "warnings": []
+          }
+      result: 'reviewer output written'
+      status: ok
+  - role: reviewer_code_quality_m1_iter0
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: planning-stream-reviewer-notes
+      args:
+        path: review/notes.txt
+        content: |
+          review=approved
+          issue_count=0
+      result: 'review notes written by code reviewer'
+      status: ok
+  - role: reviewer_code_quality_m1_iter0
+    agentEdits:
+      files:
+        - path: review/notes.txt
+          mode: create
+          content: |
+            review=approved
+            issue_count=0
+          linesAdded: 2
+          linesRemoved: 0
+      verifyWrite: true
+
+  - role: supervisor_m1_iter0
+    userInputs:
+      - relativeTime: 500
+        input: '# Supervisor Decision Task'
+        expectedResponse:
+          stopReason: tool_use
+  - role: supervisor_m1_iter0
+    llmResponse:
+      - assistant:
+          - relativeTime: 520
+            content: 'Supervisor stream: stream-switching implementation and review are complete.'
+  - role: supervisor_m1_iter0
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: planning-stream-supervisor-decision
+      args:
+        path: .ah/loop-state/agent-outputs/m1_supervisor_decision.json
+        content: |
+          {
+            "decision": "DEVELOPMENT_COMPLETE",
+            "reasoning": "Implementation and reviewer streams completed."
+          }
+      result: 'supervisor decision written'
+      status: ok
   - complete: true
 
 editorAssertions:

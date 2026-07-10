@@ -316,6 +316,22 @@ async fn e2e_starting_points_rest_workflow() {
     assert_eq!(sp1["kind"].as_str().unwrap(), "clean-clone");
     assert_eq!(sp1["repo_url"].as_str().unwrap(), repo_url);
     assert_eq!(sp1["base_commit"].as_str().unwrap(), commit.as_str());
+    assert_eq!(
+        sp1["artifact"]["kind"].as_str().unwrap(),
+        "filesystem-snapshot"
+    );
+    assert_eq!(
+        sp1["artifact"]["resolved_source_commit"].as_str().unwrap(),
+        commit.as_str()
+    );
+    assert_eq!(
+        sp1["artifact"]["provider_native_artifact_ref"]["provider"].as_str().unwrap(),
+        "git"
+    );
+    assert_eq!(
+        sp1["artifact"]["retention_class"].as_str().unwrap(),
+        "cache"
+    );
     assert!(
         sp1["created_at"].as_str().is_some(),
         "should have created_at timestamp"
@@ -340,6 +356,10 @@ async fn e2e_starting_points_rest_workflow() {
         list_body["starting_points"][0]["id"].as_str().unwrap(),
         sp1_id
     );
+    assert_eq!(
+        list_body["starting_points"][0]["artifact"]["kind"].as_str().unwrap(),
+        "filesystem-snapshot"
+    );
 
     // -----------------------------------------------------------------------
     // Step 3: Get by ID -- verify response details
@@ -354,6 +374,10 @@ async fn e2e_starting_points_rest_workflow() {
     assert_eq!(get_body["id"].as_str().unwrap(), sp1_id);
     assert_eq!(get_body["kind"].as_str().unwrap(), "clean-clone");
     assert_eq!(get_body["repo_url"].as_str().unwrap(), repo_url);
+    assert_eq!(
+        get_body["artifact"]["architecture"]["arch"].as_str().unwrap(),
+        std::env::consts::ARCH
+    );
 
     // -----------------------------------------------------------------------
     // Step 4: Create a clean-build starting point with a simulated build command
@@ -383,6 +407,14 @@ async fn e2e_starting_points_rest_workflow() {
     let sp2_id = sp2["id"].as_str().expect("clean-build should have id");
     assert_eq!(sp2["kind"].as_str().unwrap(), "clean-build");
     assert_eq!(sp2["base_commit"].as_str().unwrap(), commit.as_str());
+    assert_eq!(
+        sp2["artifact"]["kind"].as_str().unwrap(),
+        "filesystem-snapshot"
+    );
+    assert_eq!(
+        sp2["artifact"]["build_duration"].as_u64().unwrap(),
+        sp2["creation_duration_ms"].as_u64().unwrap()
+    );
 
     // -----------------------------------------------------------------------
     // Step 5: List all starting points -- verify both appear

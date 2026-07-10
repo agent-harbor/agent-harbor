@@ -12,14 +12,17 @@ use std::{
 };
 
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+use ah_local_db::{
+    Database, PoolConfig, TaskLaunchParamsStore as DbTaskLaunchParamsStore, TenantContext,
+};
 use ah_rest_api_contract::{
     CreateTaskRequest, CreateTaskResponse, OutputConfig, RepoConfig, RepoMode, RuntimeConfig,
-    RuntimeType, TaskExecutorRequest,
+    RuntimeType, SessionEvent, SessionLogLevel, SessionStatus, TaskExecutorRequest,
 };
 use ah_rest_client::{AuthConfig, RestClient};
 use ah_rest_server::{
-    Server, ServerConfig, dependencies::DefaultServerDependencies, sdk_auth::SdkTokenIssuer,
-    state::AppState,
+    Server, ServerConfig, dependencies::DefaultServerDependencies, models::SessionStore,
+    sdk_auth::SdkTokenIssuer, state::AppState,
 };
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{Value, json};
@@ -105,6 +108,7 @@ impl Drop for CurrentDirGuard {
 struct RunningServer {
     base_url: String,
     sdk_issuer: Arc<SdkTokenIssuer>,
+    session_store: Arc<dyn SessionStore>,
     handle: JoinHandle<()>,
     _port_env: Option<EnvGuard>,
 }
@@ -127,6 +131,7 @@ impl RunningServer {
 async fn start_server(state: AppState, expose_port_env: bool) -> anyhow::Result<RunningServer> {
     let config = state.config.clone();
     let sdk_issuer = Arc::clone(&state.sdk_tokens);
+    let session_store = Arc::clone(&state.session_store);
     let server = Server::with_state(config, state).await?;
     let bound = server.bind().await?;
     let addr = bound.local_addr();
@@ -141,6 +146,7 @@ async fn start_server(state: AppState, expose_port_env: bool) -> anyhow::Result<
     Ok(RunningServer {
         base_url,
         sdk_issuer,
+        session_store,
         handle,
         _port_env: port_env,
     })
@@ -277,6 +283,327 @@ async fn assert_sdk_status(
 ) -> anyhow::Result<()> {
     let status = sdk_request(http, method, url, token, None).await?.status();
     assert_eq!(status, expected);
+    Ok(())
+}
+
+async fn assert_parent_history_contains_sub_session(
+    http: &Client,
+    server: &RunningServer,
+    parent_session_id: &str,
+    child_session_id: &str,
+    log: &mut TestLog,
+) -> anyhow::Result<()> {
+    let parent_history = http
+        .get(server.api_url(&format!(
+            "/sessions/{parent_session_id}/events/history?limit=10"
+        )))
+        .send()
+        .await?;
+    assert_eq!(parent_history.status(), StatusCode::OK);
+    let parent_history_json: Value = parent_history.json().await?;
+    log.record(serde_json::to_string_pretty(&parent_history_json)?);
+    let parent_events = parent_history_json["events"].as_array().expect("parent events array");
+    assert!(
+        parent_events.iter().any(|event| {
+            event["type"] == "sub_agent"
+                && event["subAgentId"] == child_session_id
+                && event["parentSessionId"] == parent_session_id
+        }),
+        "parent session history should include SDK child fan-out event: {parent_history_json}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_sdk_sub_session_uses_explicit_agent_model() -> anyhow::Result<()> {
+    let mut log = TestLog::new("sub-session-explicit-agent-model");
+    let temp = tempfile::tempdir()?;
+    let workspace = create_workspace(temp.path(), "workspace")?;
+    let server = create_m19_server(temp.path(), false).await?;
+    let task = create_task(&server, &workspace, "M19 explicit agent task").await?;
+    let token = server.mint_sdk_token(&task.task_id)?;
+    let http = Client::new();
+    let parent_session_id = task.session_ids.first().expect("parent session id").clone();
+
+    let created = sdk_request(
+        &http,
+        Method::POST,
+        server.api_url(&format!("/tasks/{}/sub-sessions", task.task_id)),
+        &token,
+        Some(json!({
+            "role": "implementation",
+            "prompt": "run the codex implementation pass",
+            "agent": {
+                "type": "codex",
+                "version": "latest",
+                "settings": { "model": "gpt-5.5" }
+            },
+            "parentSessionIds": [parent_session_id.clone()]
+        })),
+    )
+    .await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created_json: Value = created.json().await?;
+    let session_id = created_json["id"].as_str().expect("sub-session id").to_string();
+    log.record(format!("task={} session={session_id}", task.task_id));
+    assert_eq!(created_json["task_id"], task.task_id);
+    assert_eq!(created_json["agent"], "codex");
+    assert_eq!(created_json["role"], "implementation");
+    assert_eq!(
+        created_json["parentSessionIds"],
+        json!([parent_session_id.clone()])
+    );
+
+    let session = http.get(server.api_url(&format!("/sessions/{session_id}"))).send().await?;
+    assert_eq!(session.status(), StatusCode::OK);
+    let session_json: Value = session.json().await?;
+    assert_eq!(session_json["agent"]["agent"]["software"], "Codex");
+    assert_eq!(session_json["agent"]["model"], "gpt-5.5");
+
+    let task_sessions = http
+        .get(server.api_url(&format!("/tasks/{}/sessions", task.task_id)))
+        .send()
+        .await?;
+    assert_eq!(task_sessions.status(), StatusCode::OK);
+    let task_sessions_json: Value = task_sessions.json().await?;
+    log.record(serde_json::to_string_pretty(&task_sessions_json)?);
+    let sessions = task_sessions_json["sessions"].as_array().expect("sessions array");
+    assert_eq!(task_sessions_json["total"], sessions.len() as i64);
+    assert_eq!(sessions.len(), 2);
+    let sub_session = sessions
+        .iter()
+        .find(|session| session["id"].as_str() == Some(session_id.as_str()))
+        .expect("explicit sub-session listed");
+    assert_eq!(sub_session["task_id"], task.task_id);
+    assert_eq!(sub_session["agent"], "codex");
+    assert_eq!(sub_session["role"], "implementation");
+    assert_eq!(
+        sub_session["parentSessionIds"],
+        json!([parent_session_id.clone()])
+    );
+
+    let root_session = sessions
+        .iter()
+        .find(|session| session["id"].as_str() != Some(session_id.as_str()))
+        .expect("root task session listed");
+    assert_eq!(root_session["task_id"], task.task_id);
+    assert_eq!(root_session["agent"], "claude");
+    assert!(root_session.get("role").is_none());
+
+    server
+        .session_store
+        .add_session_event(
+            &session_id,
+            SessionEvent::log(
+                SessionLogLevel::Info,
+                "child implementation event".to_string(),
+                None,
+                1_700_000_001_000,
+            ),
+        )
+        .await?;
+
+    assert_parent_history_contains_sub_session(
+        &http,
+        &server,
+        &parent_session_id,
+        &session_id,
+        &mut log,
+    )
+    .await?;
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_sdk_sub_session_accepts_synthesizer_role() -> anyhow::Result<()> {
+    let mut log = TestLog::new("sub-session-synthesizer-role");
+    let temp = tempfile::tempdir()?;
+    let workspace = create_workspace(temp.path(), "workspace")?;
+    let server = create_m19_server(temp.path(), false).await?;
+    let task = create_task(&server, &workspace, "M19 synthesizer role task").await?;
+    let token = server.mint_sdk_token(&task.task_id)?;
+    let http = Client::new();
+    let parent_session_id = task.session_ids.first().expect("parent session id").clone();
+
+    let created = sdk_request(
+        &http,
+        Method::POST,
+        server.api_url(&format!("/tasks/{}/sub-sessions", task.task_id)),
+        &token,
+        Some(json!({
+            "role": "synthesizer",
+            "prompt": "summarize completed milestone learnings",
+            "parentSessionIds": [parent_session_id.clone()],
+            "metadata": {
+                "strategy": "PLANNING",
+                "iteration": 1
+            }
+        })),
+    )
+    .await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created_json: Value = created.json().await?;
+    let session_id = created_json["id"].as_str().expect("sub-session id").to_string();
+    log.record(format!("task={} synthesizer={session_id}", task.task_id));
+    assert_eq!(created_json["task_id"], task.task_id);
+    assert_eq!(created_json["role"], "synthesizer");
+    assert_eq!(
+        created_json["parentSessionIds"],
+        json!([parent_session_id.clone()])
+    );
+
+    let session = http.get(server.api_url(&format!("/sessions/{session_id}"))).send().await?;
+    assert_eq!(session.status(), StatusCode::OK);
+    let session_json: Value = session.json().await?;
+    assert_eq!(session_json["task"]["labels"]["sdk.role"], "synthesizer");
+
+    let task_sessions = http
+        .get(server.api_url(&format!("/tasks/{}/sessions", task.task_id)))
+        .send()
+        .await?;
+    assert_eq!(task_sessions.status(), StatusCode::OK);
+    let task_sessions_json: Value = task_sessions.json().await?;
+    log.record(serde_json::to_string_pretty(&task_sessions_json)?);
+    let sessions = task_sessions_json["sessions"].as_array().expect("sessions array");
+    assert!(
+        sessions.iter().any(
+            |session| session["id"].as_str() == Some(session_id.as_str())
+                && session["role"].as_str() == Some("synthesizer")
+        ),
+        "synthesizer sub-session should be listed under the task: {task_sessions_json}"
+    );
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_task_sessions_include_loop_state_only_session_ids() -> anyhow::Result<()> {
+    let mut log = TestLog::new("task-sessions-loop-state-ids");
+    let temp = tempfile::tempdir()?;
+    let workspace = create_workspace(temp.path(), "workspace")?;
+    let server = create_m19_server(temp.path(), false).await?;
+    let task = create_task(&server, &workspace, "M19 loop-state task sessions").await?;
+    let root_session_id = task.session_ids.first().expect("root session id").clone();
+    let loop_state_only_session_id = server
+        .session_store
+        .create_session(&sample_task_request(
+            &workspace,
+            "loop-state child stream not directly assigned to parent task",
+        ))
+        .await?
+        .pop()
+        .expect("loop-state session id");
+    let run_dir = workspace.join(".ah").join("loop-state");
+    fs::create_dir_all(&run_dir)?;
+    fs::write(
+        run_dir.join("loop-state.json"),
+        serde_json::to_string_pretty(&json!({
+            "loopId": "m19-loop-state-sessions",
+            "sessionIds": [
+                root_session_id.clone(),
+                loop_state_only_session_id.clone(),
+            ],
+        }))?,
+    )?;
+
+    let response = Client::new()
+        .get(server.api_url(&format!("/tasks/{}/sessions", task.task_id)))
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await?;
+    log.record(serde_json::to_string_pretty(&body)?);
+    let sessions = body["sessions"].as_array().expect("sessions array");
+    let session_ids =
+        sessions.iter().filter_map(|session| session["id"].as_str()).collect::<Vec<_>>();
+    assert!(
+        session_ids.iter().any(|id| *id == root_session_id),
+        "direct task session should still be listed: {body}"
+    );
+    assert!(
+        session_ids.iter().any(|id| *id == loop_state_only_session_id),
+        "loop-state-only session should be listed for editor/unified task-history convergence: {body}"
+    );
+    assert_eq!(body["total"], sessions.len() as i64);
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_sdk_sub_session_fans_out_to_all_parent_sessions() -> anyhow::Result<()> {
+    let mut log = TestLog::new("sub-session-parent-fan-out");
+    let temp = tempfile::tempdir()?;
+    let workspace = create_workspace(temp.path(), "workspace")?;
+    let server = create_m19_server(temp.path(), false).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let mut request = sample_task_request(&workspace, "M19 parent fan-out task");
+    request.agents[0].count = 2;
+    let task = client.create_task(&request).await?;
+    let token = server.mint_sdk_token(&task.task_id)?;
+    let http = Client::new();
+    assert_eq!(
+        task.session_ids.len(),
+        2,
+        "test task should expose two parent sessions"
+    );
+    let parent_session_ids = task.session_ids.clone();
+
+    let created = sdk_request(
+        &http,
+        Method::POST,
+        server.api_url(&format!("/tasks/{}/sub-sessions", task.task_id)),
+        &token,
+        Some(json!({
+            "role": "implementation",
+            "prompt": "run a child pass visible to both parents",
+            "agent": {
+                "type": "codex",
+                "version": "latest",
+                "settings": { "model": "gpt-5.5" }
+            },
+            "parentSessionIds": parent_session_ids.clone()
+        })),
+    )
+    .await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created_json: Value = created.json().await?;
+    let session_id = created_json["id"].as_str().expect("sub-session id").to_string();
+    log.record(format!("task={} session={session_id}", task.task_id));
+    assert_eq!(
+        created_json["parentSessionIds"],
+        json!(parent_session_ids),
+        "sub-session response should preserve every declared parent"
+    );
+
+    server
+        .session_store
+        .add_session_event(
+            &session_id,
+            SessionEvent::log(
+                SessionLogLevel::Info,
+                "child implementation event for every parent".to_string(),
+                None,
+                1_700_000_002_000,
+            ),
+        )
+        .await?;
+
+    for parent_session_id in &parent_session_ids {
+        assert_parent_history_contains_sub_session(
+            &http,
+            &server,
+            parent_session_id,
+            &session_id,
+            &mut log,
+        )
+        .await?;
+    }
+
+    server.stop().await;
     Ok(())
 }
 
@@ -621,6 +948,206 @@ const fs = require('node:fs');
 
 #[tokio::test]
 #[serial]
+async fn e2e_complete_rest_m19_agent_harbor_executor_returns_startup_session() -> anyhow::Result<()>
+{
+    let mut log = TestLog::new("agent-harbor-startup-session");
+    let temp = tempfile::tempdir()?;
+    let workspace = create_workspace(temp.path(), "agent-harbor-workspace")?;
+    let result_path = temp.path().join("agent-harbor-loop-driver-result.json");
+    let release_path = temp.path().join("agent-harbor-loop-driver-release");
+    let script_path = temp.path().join("agent-harbor-loop-driver.cjs");
+    fs::write(
+        &script_path,
+        r#"
+const fs = require('node:fs');
+
+const result = {
+  argv: process.argv.slice(2),
+  cwd: process.cwd(),
+  hasSdkToken: Boolean(process.env.AH_SDK_TOKEN),
+  hasSdkBaseUrl: Boolean(process.env.AH_SDK_BASE_URL),
+};
+
+const releasePath = process.env.M19_LOOP_DRIVER_RELEASE;
+const maxHoldMs = Number(process.env.M19_LOOP_DRIVER_MAX_HOLD_MS ?? '30000');
+const startedAt = Date.now();
+
+function finish() {
+  fs.writeFileSync(process.env.M19_LOOP_DRIVER_RESULT, JSON.stringify(result, null, 2));
+}
+
+function waitForRelease() {
+  if (!releasePath || fs.existsSync(releasePath) || Date.now() - startedAt >= maxHoldMs) {
+    finish();
+    return;
+  }
+  setTimeout(waitForRelease, 50);
+}
+
+waitForRelease();
+"#,
+    )?;
+    let _script_guard = EnvGuard::set("AH_LOOP_DRIVER_SCRIPT", script_path.to_string_lossy());
+    let _result_guard = EnvGuard::set("M19_LOOP_DRIVER_RESULT", result_path.to_string_lossy());
+    let _release_guard = EnvGuard::set("M19_LOOP_DRIVER_RELEASE", release_path.to_string_lossy());
+    let _max_hold_guard = EnvGuard::set("M19_LOOP_DRIVER_MAX_HOLD_MS", "30000");
+
+    let server = create_m19_server(temp.path(), true).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+
+    let mut request = sample_task_request(
+        &workspace,
+        "Fix all failing tests in repeated focused passes until green.",
+    );
+    request.labels.insert("sdk.role".to_string(), "implementation".to_string());
+    request.labels.insert("role".to_string(), "reviewer".to_string());
+    request.agents = vec![AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Codex,
+            version: "latest".to_string(),
+        },
+        model: "gpt-5.5".to_string(),
+        count: 1,
+        settings: HashMap::new(),
+        display_name: None,
+        acp_stdio_launch_command: None,
+    }];
+    request.task_executor = Some(TaskExecutorRequest::agent_harbor());
+
+    let task = client.create_task(&request).await?;
+    log.record(format!(
+        "task_id={} response_session_ids={:?}",
+        task.task_id, task.session_ids
+    ));
+
+    assert_eq!(
+        task.session_ids.len(),
+        1,
+        "agent-harbor task creation should return a task-bound startup session"
+    );
+    let startup_session_id = task.session_ids[0].clone();
+
+    let startup_session = server
+        .session_store
+        .get_session(&startup_session_id)
+        .await?
+        .expect("startup anchor session is cached for live monitoring");
+    assert_eq!(
+        startup_session.session.status,
+        SessionStatus::Running,
+        "agent-harbor startup session should be a running loop-driver anchor, not a queued agent run"
+    );
+
+    let initial_task = Client::new()
+        .get(server.api_url(&format!("/tasks/{}", task.task_id)))
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    log.record(serde_json::to_string_pretty(&initial_task)?);
+    assert_eq!(
+        initial_task["session_count"], 1,
+        "task details should count the running startup anchor while the loop driver is active"
+    );
+    assert_eq!(
+        initial_task["status"], "running",
+        "task should remain running while its startup anchor is running"
+    );
+
+    let initial_task_sessions = Client::new()
+        .get(format!(
+            "{}/api/v1/tasks/{}/sessions",
+            server.base_url, task.task_id
+        ))
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    log.record(serde_json::to_string_pretty(&initial_task_sessions)?);
+    assert_eq!(initial_task_sessions["total"], 1);
+    assert_eq!(
+        initial_task_sessions["sessions"][0]["id"],
+        startup_session_id
+    );
+    assert_eq!(
+        initial_task_sessions["sessions"][0]["task_id"],
+        task.task_id
+    );
+    assert_eq!(initial_task_sessions["sessions"][0]["agent"], "codex");
+    assert_eq!(initial_task_sessions["sessions"][0]["role"], "startup");
+    assert_eq!(initial_task_sessions["sessions"][0]["status"], "running");
+
+    let db_url = format!("sqlite:{}", temp.path().join("rest.sqlite").display());
+    let db = Database::open(&db_url, &PoolConfig::default()).await?;
+    let launch_params = DbTaskLaunchParamsStore::new(db.pool(), &TenantContext::default())
+        .get_by_session(&startup_session_id)
+        .await?;
+    assert!(
+        launch_params.is_none(),
+        "agent-harbor startup anchor must not have launch params that a queued executor can run"
+    );
+
+    fs::write(&release_path, "release")?;
+    let result = wait_for_json_file(&result_path, Duration::from_secs(15)).await?;
+    log.record(serde_json::to_string_pretty(&result)?);
+    wait_for_session_status(
+        &server.session_store,
+        &startup_session_id,
+        SessionStatus::Completed,
+        Duration::from_secs(5),
+    )
+    .await?;
+    assert_eq!(result["cwd"], workspace.to_string_lossy().as_ref());
+    assert_eq!(result["hasSdkToken"], true);
+    assert_eq!(result["hasSdkBaseUrl"], true);
+    let argv = result["argv"].as_array().expect("argv array");
+    let argv: Vec<&str> = argv
+        .iter()
+        .map(|value| value.as_str().expect("argv values are strings"))
+        .collect();
+    assert!(argv.contains(&"run"));
+    assert!(argv.windows(2).any(|pair| pair == ["--strategy", "auto"]));
+    assert!(argv.windows(2).any(|pair| pair == ["--agent", "codex"]));
+    assert!(argv.windows(2).any(|pair| pair == ["--model", "gpt-5.5"]));
+    assert!(argv.windows(2).any(|pair| pair == ["--task-id", task.task_id.as_str()]));
+    assert!(
+        argv.windows(2)
+            .any(|pair| pair == ["--parent-session-id", startup_session_id.as_str()])
+    );
+    // The loop driver's `--dump` argument is built by `task_executor` as
+    // `format!("{workspace}/.ah/loop-state")` with forward slashes so the
+    // shape is stable across platforms (see the block around
+    // `--dump` in `crates/ah-core/src/task_executor.rs`). Build the
+    // expected value the same way here — `PathBuf::join` would emit
+    // backslashes on Windows and mismatch the spec-pinned shape.
+    let ws_str = workspace.to_string_lossy();
+    let ws_str = ws_str.trim_end_matches(['/', '\\']);
+    let expected_dump = format!("{ws_str}/.ah/loop-state");
+    assert!(argv.windows(2).any(|pair| pair == ["--dump", expected_dump.as_str()]));
+
+    let task_sessions = Client::new()
+        .get(format!(
+            "{}/api/v1/tasks/{}/sessions",
+            server.base_url, task.task_id
+        ))
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    log.record(serde_json::to_string_pretty(&task_sessions)?);
+    assert_eq!(task_sessions["total"], 1);
+    assert_eq!(task_sessions["sessions"][0]["id"], startup_session_id);
+    assert_eq!(task_sessions["sessions"][0]["task_id"], task.task_id);
+    assert_eq!(task_sessions["sessions"][0]["agent"], "codex");
+    assert_eq!(task_sessions["sessions"][0]["role"], "startup");
+    assert_eq!(task_sessions["sessions"][0]["status"], "completed");
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[serial]
 async fn e2e_complete_rest_m19_planning_loop() -> anyhow::Result<()> {
     let mut log = TestLog::new("planning-loop");
     let temp = tempfile::tempdir()?;
@@ -678,6 +1205,33 @@ async fn wait_for_json_file(path: &Path, timeout: Duration) -> anyhow::Result<Va
         if tokio::time::Instant::now() >= deadline {
             anyhow::bail!("timed out waiting for {}", path.display());
         }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn wait_for_session_status(
+    session_store: &Arc<dyn SessionStore>,
+    session_id: &str,
+    expected: SessionStatus,
+    timeout: Duration,
+) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_status = None;
+
+    loop {
+        if let Some(session) = session_store.get_session(session_id).await? {
+            last_status = Some(session.session.status.clone());
+            if session.session.status == expected {
+                return Ok(());
+            }
+        }
+
+        if tokio::time::Instant::now() >= deadline {
+            anyhow::bail!(
+                "timed out waiting for session {session_id} status {expected}; last={last_status:?}"
+            );
+        }
+
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }

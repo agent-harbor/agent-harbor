@@ -29,8 +29,9 @@ pub use crypto::{
 };
 pub use error::{Error, Result};
 pub use health::{
-    AccountHealthResult, HealthCheckOptions, HealthCheckSummary, check_account_health,
-    check_health_status, get_verify_interval, should_verify_on_start,
+    AccountHealthResult, ClaudeProbeConfig, HealthCheckOptions, HealthCheckSummary,
+    ProviderProbeConfig, check_account_health, check_health_status, get_verify_interval,
+    should_verify_on_start,
 };
 pub use registry::AccountRegistry;
 pub use rotation::{RotationState, advance_and_save, load_rotation_state, save_rotation_state};

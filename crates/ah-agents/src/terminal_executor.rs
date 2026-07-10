@@ -527,7 +527,28 @@ impl TerminalCommandExecutor {
         // remote host, so we forward the ORIGINAL command unchanged (matching
         // `record.rs`, which forwards `args.command` verbatim to the remote).
         let (effective_command, effective_args) = if remote_cmd_socket.is_some() {
-            (command.to_string(), args.to_vec())
+            // ACP `terminal/create` models a terminal command *line*: agents such
+            // as goose put an entire POSIX shell command (pipes, redirections,
+            // `;`, `$VAR` expansion) in `command` and leave `args` empty,
+            // expecting the terminal to run it through a shell — exactly how a
+            // real interactive terminal behaves. The remote command-exec daemon,
+            // however, `exec()`s `program` with `args` directly (no shell); so
+            // forwarding such a command verbatim makes the daemon try to exec a
+            // binary literally *named* by the whole script and fail every time
+            // with "Failed to spawn command in PTY" (no retry can fix a
+            // deterministic ENOENT). Wrap an argv-less command in `sh -c` so the
+            // shell interprets it — matching the FS-write helpers and the Claude
+            // remote-bash hook, which already route through `sh -c`. When the
+            // agent supplied explicit `args` it followed the program+args
+            // convention (e.g. the mock/native cells), so forward verbatim.
+            if args.is_empty() {
+                (
+                    "sh".to_string(),
+                    vec!["-c".to_string(), command.to_string()],
+                )
+            } else {
+                (command.to_string(), args.to_vec())
+            }
         } else {
             self.build_sandboxed_command(command, args, cwd)
         };
@@ -891,6 +912,18 @@ impl TerminalCommandExecutor {
         self.active_terminals.lock().await.len()
     }
 
+    /// Get the number of terminal executions whose child command is still running.
+    pub async fn running_count(&self) -> usize {
+        let handles: Vec<_> = self.active_terminals.lock().await.values().cloned().collect();
+        let mut count = 0;
+        for handle in handles {
+            if handle.is_running().await {
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// Get all active terminal execution IDs.
     pub async fn active_execution_ids(&self) -> Vec<String> {
         self.active_terminals.lock().await.keys().cloned().collect()
@@ -954,6 +987,28 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    fn test_socket_tempdir() -> tempfile::TempDir {
+        #[cfg(unix)]
+        {
+            let temp_dir = tempfile::Builder::new()
+                .prefix("ahte-")
+                .tempdir_in("/tmp")
+                .expect("Failed to create short socket temp dir");
+            let example_socket = temp_dir.path().join("00000000-0000-0000-0000-000000000000.sock");
+            assert!(
+                example_socket.to_string_lossy().len() < 100,
+                "test socket path must fit Unix sun_path: {}",
+                example_socket.display()
+            );
+            temp_dir
+        }
+
+        #[cfg(not(unix))]
+        {
+            tempfile::TempDir::new().expect("Failed to create temp dir")
+        }
+    }
+
     /// Verifies default config has expected PTY size and limits.
     #[tokio::test]
     async fn test_terminal_executor_config_default() {
@@ -1007,10 +1062,9 @@ mod tests {
     #[tokio::test]
     async fn test_terminal_executor_exit_code_capture() {
         use std::fs;
-        use tempfile::TempDir;
 
         // Create a temporary directory for session sockets
-        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let temp_dir = test_socket_tempdir();
         let session_socket_dir = temp_dir.path().to_path_buf();
 
         let config = TerminalExecConfig {
@@ -1057,10 +1111,9 @@ mod tests {
     #[tokio::test]
     async fn test_terminal_executor_get_exit_status() {
         use std::fs;
-        use tempfile::TempDir;
 
         // Create a temporary directory for session sockets
-        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let temp_dir = test_socket_tempdir();
         let session_socket_dir = temp_dir.path().to_path_buf();
 
         let config = TerminalExecConfig {
@@ -1129,9 +1182,8 @@ mod tests {
     #[tokio::test]
     async fn test_terminal_executor_no_sandbox_when_none() {
         // Test that commands execute without modification when sandbox_config is None
-        use tempfile::TempDir;
 
-        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let temp_dir = test_socket_tempdir();
         let session_socket_dir = temp_dir.path().to_path_buf();
 
         // Create executor without sandbox config

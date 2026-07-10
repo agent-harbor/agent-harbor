@@ -50,6 +50,15 @@ use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
+const LOCAL_TASK_HARNESS_DB_CONNECT_TIMEOUT_SECS: u64 = 240;
+
+fn local_task_harness_pool_config() -> ah_local_db::PoolConfig {
+    ah_local_db::PoolConfig {
+        connect_timeout: LOCAL_TASK_HARNESS_DB_CONNECT_TIMEOUT_SECS,
+        ..ah_local_db::PoolConfig::default()
+    }
+}
+
 fn is_git_repo(path: &Path) -> bool {
     Command::new("git")
         .args(["-C", &path.to_string_lossy(), "rev-parse", "--git-dir"])
@@ -335,10 +344,18 @@ impl LocalTaskHarness {
             mcp_config_path: None,
         };
 
+        let db_url = format!("sqlite:{}", ah_state.join("agent-harbor.db").display());
+        let pool_config = local_task_harness_pool_config();
+
         // Create LocalTaskManager so we can measure setup time separately from launch.
-        let task_manager = GenericLocalTaskManager::new(config, None)
-            .await
-            .context("Failed to create LocalTaskManager")?;
+        let task_manager = GenericLocalTaskManager::new_with_db_path_and_pool_config(
+            config,
+            None,
+            &db_url,
+            &pool_config,
+        )
+        .await
+        .context("Failed to create LocalTaskManager")?;
         info!(
             elapsed_ms = launch_start.elapsed().as_millis(),
             "LocalTaskManager created"
@@ -1011,10 +1028,31 @@ mod tests {
             mcp_config_path: None,
         };
         let _ = mux;
-        let result = GenericLocalTaskManager::new(config, None).await;
+        let db_url = format!("sqlite:{}", ah_home.join("agent-harbor.db").display());
+        let pool_config = local_task_harness_pool_config();
+        let result = GenericLocalTaskManager::new_with_db_path_and_pool_config(
+            config,
+            None,
+            &db_url,
+            &pool_config,
+        )
+        .await;
 
         if let Err(err) = result {
             panic!("Should create LocalTaskManager: {err:?}");
         }
+    }
+
+    #[test]
+    fn local_task_harness_uses_extended_sqlite_connect_timeout() {
+        let pool_config = local_task_harness_pool_config();
+        assert_eq!(
+            pool_config.connect_timeout,
+            LOCAL_TASK_HARNESS_DB_CONNECT_TIMEOUT_SECS
+        );
+        assert!(
+            pool_config.connect_timeout >= 240,
+            "full-suite SQLite migration pressure needs at least a 240s acquire budget"
+        );
     }
 }

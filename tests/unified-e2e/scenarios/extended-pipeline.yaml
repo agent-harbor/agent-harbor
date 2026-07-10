@@ -13,15 +13,17 @@
 #   Phase 7:  Coordinator (M0, attempt 2) — selects code_quality reviewer
 #   Phase 8:  Reviewer (M0, attempt 2) — approves
 #   Phase 9:  Supervisor (M0) — MILESTONE_COMPLETE (move to M1)
-#   Phase 10: Implementation (M1) — database module
-#   Phase 11: Coordinator (M1) — selects code_quality + security reviewers
-#   Phase 12: Reviewer code_quality (M1) — approves
-#   Phase 13: Reviewer security (M1) — approves
-#   Phase 14: Supervisor (M1) — MILESTONE_COMPLETE (move to M2)
-#   Phase 15: Implementation (M2) — API endpoints
-#   Phase 16: Coordinator (M2) — selects code_quality reviewer
-#   Phase 17: Reviewer (M2) — approves
-#   Phase 18: Supervisor (M2) — DEVELOPMENT_COMPLETE
+#   Phase 10: Synthesizer (M0) — updates learned-context
+#   Phase 11: Implementation (M1) — database module
+#   Phase 12: Coordinator (M1) — selects code_quality + security reviewers
+#   Phase 13: Reviewer code_quality (M1) — approves
+#   Phase 14: Reviewer security (M1) — approves
+#   Phase 15: Supervisor (M1) — MILESTONE_COMPLETE (move to M2)
+#   Phase 16: Synthesizer (M1) — updates learned-context
+#   Phase 17: Implementation (M2) — API endpoints
+#   Phase 18: Coordinator (M2) — selects code_quality reviewer
+#   Phase 19: Reviewer (M2) — approves
+#   Phase 20: Supervisor (M2) — DEVELOPMENT_COMPLETE
 #
 # Role matching uses API key pattern (test-key-<role>) or initial prompt content.
 
@@ -67,6 +69,10 @@ server:
     supervisor_m1_iter2:
       llmApiStyle: anthropic
     supervisor_m2_iter3:
+      llmApiStyle: anthropic
+    synthesizer_m0_iter1:
+      llmApiStyle: anthropic
+    synthesizer_m1_iter2:
       llmApiStyle: anthropic
 
 timeline:
@@ -435,7 +441,33 @@ timeline:
     complete: true
 
   # =============================================================
-  # Phase 10: Implementation Agent — M1 (Database Module)
+  # Phase 10: Synthesizer Agent — M0 Learned Context
+  # =============================================================
+
+  - role: synthesizer_m0_iter1
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              # Recent
+              M0: Auth module completed after one rework pass; see commit a3b1ef5.
+
+              # Archive
+  - role: synthesizer_m0_iter1
+    agentToolUse:
+      toolName: writeFile
+      args:
+        path: '.ah/learned-context.md'
+        content: |
+          # Recent
+          M0: Auth module completed after one rework pass; see commit a3b1ef5.
+
+          # Archive
+  - role: synthesizer_m0_iter1
+    complete: true
+
+  # =============================================================
+  # Phase 11: Implementation Agent — M1 (Database Module)
   # =============================================================
 
   - role: implementation_m1_iter2
@@ -527,7 +559,7 @@ timeline:
     complete: true
 
   # =============================================================
-  # Phase 11: Coordinator Agent — M1 Review Assignment (Two Reviewers)
+  # Phase 12: Coordinator Agent — M1 Review Assignment (Two Reviewers)
   # =============================================================
 
   - role: coordinator_m1_iter2
@@ -556,7 +588,7 @@ timeline:
     complete: true
 
   # =============================================================
-  # Phase 12: Code Quality Reviewer — M1 Review
+  # Phase 13: Code Quality Reviewer — M1 Review
   # =============================================================
 
   - role: reviewer_code_quality_m1_iter2
@@ -595,7 +627,7 @@ timeline:
     complete: true
 
   # =============================================================
-  # Phase 13: Security Reviewer — M1 Review
+  # Phase 14: Security Reviewer — M1 Review
   # =============================================================
 
   - role: reviewer_security_m1_iter2
@@ -632,7 +664,7 @@ timeline:
     complete: true
 
   # =============================================================
-  # Phase 14: Supervisor Agent — M1 Decision (Advance to M2)
+  # Phase 15: Supervisor Agent — M1 Decision (Advance to M2)
   # =============================================================
 
   - role: supervisor_m1_iter2
@@ -659,7 +691,35 @@ timeline:
     complete: true
 
   # =============================================================
-  # Phase 15: Implementation Agent — M2 (API Endpoints)
+  # Phase 16: Synthesizer Agent — M1 Learned Context
+  # =============================================================
+
+  - role: synthesizer_m1_iter2
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              # Recent
+              M1: Database module completed with code-quality and security review; see commit a3b1ef5.
+              M0: Auth module completed after one rework pass; see commit a3b1ef5.
+
+              # Archive
+  - role: synthesizer_m1_iter2
+    agentToolUse:
+      toolName: writeFile
+      args:
+        path: '.ah/learned-context.md'
+        content: |
+          # Recent
+          M1: Database module completed with code-quality and security review; see commit a3b1ef5.
+          M0: Auth module completed after one rework pass; see commit a3b1ef5.
+
+          # Archive
+  - role: synthesizer_m1_iter2
+    complete: true
+
+  # =============================================================
+  # Phase 17: Implementation Agent — M2 (API Endpoints)
   # =============================================================
 
   - role: implementation_m2_iter3
@@ -740,7 +800,7 @@ timeline:
     complete: true
 
   # =============================================================
-  # Phase 16: Coordinator Agent — M2 Review Assignment
+  # Phase 18: Coordinator Agent — M2 Review Assignment
   # =============================================================
 
   - role: coordinator_m2_iter3
@@ -768,7 +828,7 @@ timeline:
     complete: true
 
   # =============================================================
-  # Phase 17: Code Quality Reviewer — M2 Review
+  # Phase 19: Code Quality Reviewer — M2 Review
   # =============================================================
 
   - role: reviewer_code_quality_m2_iter3
@@ -807,7 +867,7 @@ timeline:
     complete: true
 
   # =============================================================
-  # Phase 18: Supervisor Agent — Final Decision (DEVELOPMENT_COMPLETE)
+  # Phase 20: Supervisor Agent — Final Decision (DEVELOPMENT_COMPLETE)
   # =============================================================
 
   - role: supervisor_m2_iter3

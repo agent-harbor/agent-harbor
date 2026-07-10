@@ -917,10 +917,12 @@ async fn test_recording_replay_pipeline() {
         recordings_dir.display()
     );
 
-    // Verify per-session AHR files. Every discovered session has at least the
-    // queued status event in stored history; recording must persist that
-    // event too. Phase 1 stops every discovered session before shutdown, so
-    // every AHR file must also contain a terminal status at verification time.
+    // Verify per-session AHR files. Queue-backed sessions begin with the
+    // queued status event in stored history, while the AgentHarbor startup
+    // anchor is a non-executable loop-driver monitor that starts as running.
+    // Recording must persist the correct initial lifecycle event for both
+    // cases. Phase 1 stops every discovered session before shutdown, so every
+    // AHR file must also contain a terminal status at verification time.
     let mut sessions_with_ahr = 0;
     let mut ahr_event_counts: HashMap<String, usize> = HashMap::new();
     for sid in &session_ids {
@@ -970,17 +972,23 @@ async fn test_recording_replay_pipeline() {
         );
         assert!(
             ahr_count >= 2,
-            "Session {} should have at least queued and terminal status events after stop, got {}",
+            "Session {} should have at least initial and terminal status events after stop, got {}",
             sid,
             ahr_count
         );
+        let expected_initial_status = if sid == &startup_session_id {
+            SessionStatus::Running
+        } else {
+            SessionStatus::Queued
+        };
         assert!(
             matches!(
                 events.first(),
-                Some(SessionEvent::Status(status)) if status.status == SessionStatus::Queued
+                Some(SessionEvent::Status(status)) if status.status == expected_initial_status
             ),
-            "Session {} AHR should start with the queued status event, got {:?}",
+            "Session {} AHR should start with the {:?} status event, got {:?}",
             sid,
+            expected_initial_status,
             events.first()
         );
         assert!(
@@ -1451,9 +1459,12 @@ async fn test_extended_pipeline_recording() {
     let api_url = format!("http://127.0.0.1:{}/api/v1", server_addr.port());
     let http = reqwest::Client::new();
 
-    // Create task — must match the format from ultimate_e2e.rs
+    // Create task — must match the format from ultimate_e2e.rs. Keep the prompt
+    // focused on the prepared milestone file so the deterministic startup
+    // heuristic selects PLANNING; the milestone file and mock scenario still
+    // exercise the auth, database, and API deliverables.
     let task_request = serde_json::json!({
-        "prompt": "Implement auth, database, and API modules with review cycles",
+        "prompt": "Implement the prepared milestones in Feature.milestones.org with review cycles",
         "repo": { "mode": "none" },
         "runtime": { "type": "local" },
         "output": { "format": "stream-json", "flavor": "ah", "nonInteractive": true },

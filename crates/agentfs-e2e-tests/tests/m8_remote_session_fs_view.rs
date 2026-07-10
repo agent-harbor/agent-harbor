@@ -1,6 +1,12 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// Every test in this file wires up unix-only APIs (std::os::unix,
+// PermissionsExt, UnixStream, tokio::net::UnixStream, libc mmap/iovec);
+// nothing here runs on Windows in practice, so gate the whole test
+// target on unix to keep the Windows workspace build green.
+#![cfg(unix)]
+
 //! M8 Part 1 verification: a single shared `FsCore` across the **full**
 //! `RemoteSession` path (SSH-Remote-Sessions §4.6).
 //!

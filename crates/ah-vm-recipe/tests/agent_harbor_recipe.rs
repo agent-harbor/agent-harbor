@@ -1,5 +1,11 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
+// Every test in this file wires up unix-only APIs (std::os::unix,
+// PermissionsExt, UnixStream, tokio::net::UnixStream, libc mmap/iovec);
+// nothing here runs on Windows in practice, so gate the whole test
+// target on unix to keep the Windows workspace build green.
+#![cfg(unix)]
+
 //
 // SC5 deliverable: the repo's `.ah/vm-recipe.toml` is a real file and
 // parses cleanly through the SC4 `ah-vm-recipe` crate.
@@ -50,6 +56,53 @@ fn repo_root() -> PathBuf {
     p
 }
 
+struct AhTestGuestResourceProfile {
+    cpus: u32,
+    memory_mb: u32,
+    disk_gb: u32,
+    source: PathBuf,
+}
+
+fn ah_test_guest_resource_profile(repo: &Path) -> AhTestGuestResourceProfile {
+    let source = repo
+        .join("nix")
+        .join("vm-recipes")
+        .join("ah-test-guest")
+        .join("configuration.nix");
+    let text = fs::read_to_string(&source)
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", source.display()));
+    let disk_mib = parse_nix_let_u32(&text, "defaultDiskSizeMiB", &source);
+    assert_eq!(
+        disk_mib % 1024,
+        0,
+        "{} defaultDiskSizeMiB must convert cleanly to GiB for recipe [base].disk_gb",
+        source.display()
+    );
+
+    AhTestGuestResourceProfile {
+        cpus: parse_nix_let_u32(&text, "defaultVcpus", &source),
+        memory_mb: parse_nix_let_u32(&text, "defaultMemoryMiB", &source),
+        disk_gb: disk_mib / 1024,
+        source,
+    }
+}
+
+fn parse_nix_let_u32(text: &str, binding: &str, source: &Path) -> u32 {
+    let prefix = format!("{binding} =");
+    let line = text
+        .lines()
+        .find(|line| line.trim_start().starts_with(&prefix))
+        .unwrap_or_else(|| panic!("expected {binding} binding in {}", source.display()));
+    let value = line.trim_start().strip_prefix(&prefix).expect("prefix already matched").trim();
+    let value = value.strip_suffix(';').unwrap_or(value).trim();
+    value.parse::<u32>().unwrap_or_else(|error| {
+        panic!(
+            "failed to parse {binding}={value:?} from {} as u32: {error}",
+            source.display()
+        )
+    })
+}
+
 fn write_fake_executable(dir: &Path, name: &str) {
     let path = dir.join(name);
     fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap_or_else(|error| {
@@ -75,6 +128,81 @@ fn write_fake_required_review_devshell_tools_except(dir: &Path, missing: Option<
     }
 }
 
+fn write_fake_cached_devshell_exec(dir: &Path) {
+    let path = dir.join("ah-agent-devshell-exec");
+    fs::write(
+        &path,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+
+bash_path="${BASH:-}"
+if [[ "$bash_path" != /* ]]; then
+  bash_path="$(command -v bash)"
+fi
+
+if [[ "${1:-}" == "bash" ]]; then
+  shift
+  PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$bash_path" "$@"
+fi
+
+PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
+"#,
+    )
+    .unwrap_or_else(|error| {
+        panic!(
+            "failed to write fake cached devshell wrapper {}: {error}",
+            path.display()
+        )
+    });
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap_or_else(|error| {
+        panic!(
+            "failed to chmod fake cached devshell wrapper {}: {error}",
+            path.display()
+        )
+    });
+}
+
+#[test]
+fn fake_cached_devshell_exec_preserves_bash_c_semantics() {
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let bin_dir = temp.path().join("bin");
+    let devshell_bin_dir = temp.path().join("devshell-bin");
+    fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+    fs::create_dir_all(&devshell_bin_dir).expect("create fake devshell bin dir");
+    write_fake_cached_devshell_exec(&bin_dir);
+
+    let output = Command::new(bin_dir.join("ah-agent-devshell-exec"))
+        .args([
+            "bash",
+            "-c",
+            r#"set -euo pipefail
+[[ "${AH_TEST_BASH_SEMANTICS:-}" == "ok" ]]
+printf 'bash-c-ok\n'
+"#,
+        ])
+        .env("AH_TEST_FAKE_DEVSHELL_PATH", &devshell_bin_dir)
+        .env("AH_TEST_BASH_SEMANTICS", "ok")
+        .output()
+        .expect("run fake cached devshell wrapper");
+
+    if !output.status.success() {
+        let log = write_test_log(
+            "fake_cached_devshell_exec_preserves_bash_c_semantics",
+            &output,
+        );
+        panic!(
+            "fake cached devshell wrapper failed; full output written to {}",
+            log.display()
+        );
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout, "bash-c-ok\n",
+        "fake cached wrapper must run bash -c payloads with bash semantics"
+    );
+}
+
 fn assert_cached_devshell_missing_tool_is_reported(missing: &str) {
     let repo = repo_root();
     let common_script = repo
@@ -88,22 +216,7 @@ fn assert_cached_devshell_missing_tool_is_reported(missing: &str) {
     fs::create_dir_all(&bin_dir).expect("create fake bin dir");
     fs::create_dir_all(&devshell_bin_dir).expect("create fake devshell bin dir");
 
-    let devshell_script = bin_dir.join("ah-agent-devshell-exec");
-    fs::write(
-        &devshell_script,
-        r#"#!/usr/bin/env bash
-set -euo pipefail
-if [[ "${1:-}" == "bash" && "${2:-}" == "-c" ]]; then
-  shift 2
-  PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec /bin/sh -c "$1"
-fi
-PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
-"#,
-    )
-    .expect("write fake devshell wrapper");
-    fs::set_permissions(&devshell_script, fs::Permissions::from_mode(0o755))
-        .expect("chmod fake devshell wrapper");
-
+    write_fake_cached_devshell_exec(&bin_dir);
     write_fake_required_review_devshell_tools_except(&devshell_bin_dir, Some(missing));
 
     let output = Command::new("bash")
@@ -252,6 +365,7 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
         .unwrap_or_else(|error| panic!("failed to read {}: {error}", recipe_path.display()));
     let recipe = Recipe::from_str(&text)
         .unwrap_or_else(|error| panic!("failed to parse {}: {error}", recipe_path.display()));
+    let full_test_profile = ah_test_guest_resource_profile(&repo);
 
     assert_eq!(recipe.recipe.name, "agent-harbor");
     assert_eq!(recipe.base.kind, BaseKind::Vm);
@@ -265,20 +379,29 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
         Some("agent"),
         "Linux QEMU project recipes must use the base image's sudo-capable agent user"
     );
-    assert_eq!(
-        recipe.base.cpus,
-        Some(4),
-        "Linux VM recipe must declare enough vCPUs for incremental build priming"
+    let cpus = recipe.base.cpus.expect("Linux VM recipe must declare [base].cpus");
+    assert!(
+        cpus >= full_test_profile.cpus,
+        "Linux VM recipe [base].cpus={cpus} is below the documented full-test \
+         AH guest profile {} from {}",
+        full_test_profile.cpus,
+        full_test_profile.source.display()
     );
-    assert_eq!(
-        recipe.base.memory_mb,
-        Some(8192),
-        "Linux VM recipe must declare enough memory for Nix devshell warmup"
+    let memory_mb = recipe.base.memory_mb.expect("Linux VM recipe must declare [base].memory_mb");
+    assert!(
+        memory_mb >= full_test_profile.memory_mb,
+        "Linux VM recipe [base].memory_mb={memory_mb} is below the documented \
+         full-test AH guest profile {} from {}",
+        full_test_profile.memory_mb,
+        full_test_profile.source.display()
     );
-    assert_eq!(
-        recipe.base.disk_gb,
-        Some(160),
-        "Linux VM recipe must declare enough disk for Nix store and cargo target cache"
+    let disk_gb = recipe.base.disk_gb.expect("Linux VM recipe must declare [base].disk_gb");
+    assert!(
+        disk_gb >= full_test_profile.disk_gb,
+        "Linux VM recipe [base].disk_gb={disk_gb} is below the documented \
+         full-test AH guest profile {} from {}",
+        full_test_profile.disk_gb,
+        full_test_profile.source.display()
     );
     assert_eq!(recipe.recipe.output_image_pattern, "ah-{family}-{project}");
 
@@ -289,6 +412,11 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
         "scripts/dev-vm/stages/agent-harbor-linux-vm-bootstrap.sh"
     );
     assert_eq!(stage.user.as_deref(), Some("agent"));
+    assert_eq!(
+        stage.timeout_secs, 0,
+        "Linux VM recipe bootstrap warms the CI devshell and dependency graph; \
+         it must opt out of the static stage execution timeout"
+    );
     assert!(
         stage
             .shares
@@ -352,7 +480,7 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
     assert_eq!(
         stage.env.0.get("CARGO_BUILD_JOBS").map(String::as_str),
         Some("2"),
-        "Linux VM recipe must cap cargo parallelism so starting-point warmups fit the default 8 GiB guest"
+        "Linux VM recipe must cap cargo parallelism so starting-point warmups stay bounded"
     );
     assert_eq!(
         stage.env.0.get("CARGO_PROFILE_DEV_DEBUG").map(String::as_str),
@@ -533,6 +661,10 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
         assert_eq!(
             stage.script,
             "scripts/dev-vm/stages/agent-harbor-devcontainer-bootstrap.sh"
+        );
+        assert_eq!(
+            stage.timeout_secs, 0,
+            "{recipe_name} bootstrap warms project dependencies and must opt out of the static stage execution timeout"
         );
         assert!(
             stage
@@ -1386,22 +1518,7 @@ fn agent_harbor_project_common_rejects_cached_devshell_without_codex() {
     fs::create_dir_all(&bin_dir).expect("create fake bin dir");
     fs::create_dir_all(&devshell_bin_dir).expect("create fake devshell bin dir");
 
-    let devshell_script = bin_dir.join("ah-agent-devshell-exec");
-    fs::write(
-        &devshell_script,
-        r#"#!/usr/bin/env bash
-set -euo pipefail
-if [[ "${1:-}" == "bash" && "${2:-}" == "-c" ]]; then
-  shift 2
-  PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec /bin/sh -c "$1"
-fi
-PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
-"#,
-    )
-    .expect("write fake devshell wrapper");
-    fs::set_permissions(&devshell_script, fs::Permissions::from_mode(0o755))
-        .expect("chmod fake devshell wrapper");
-
+    write_fake_cached_devshell_exec(&bin_dir);
     write_fake_required_review_devshell_tools_except(&devshell_bin_dir, Some("codex"));
 
     let output = Command::new("bash")
@@ -1476,22 +1593,7 @@ fn agent_harbor_project_common_rejects_cached_devshell_without_cargo_nextest() {
     fs::create_dir_all(&bin_dir).expect("create fake bin dir");
     fs::create_dir_all(&devshell_bin_dir).expect("create fake devshell bin dir");
 
-    let devshell_script = bin_dir.join("ah-agent-devshell-exec");
-    fs::write(
-        &devshell_script,
-        r#"#!/usr/bin/env bash
-set -euo pipefail
-if [[ "${1:-}" == "bash" && "${2:-}" == "-c" ]]; then
-  shift 2
-  PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec /bin/sh -c "$1"
-fi
-PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
-"#,
-    )
-    .expect("write fake devshell wrapper");
-    fs::set_permissions(&devshell_script, fs::Permissions::from_mode(0o755))
-        .expect("chmod fake devshell wrapper");
-
+    write_fake_cached_devshell_exec(&bin_dir);
     write_fake_required_review_devshell_tools_except(&devshell_bin_dir, Some("cargo-nextest"));
 
     let output = Command::new("bash")
@@ -1572,22 +1674,7 @@ fn agent_harbor_project_common_rejects_cached_devshell_without_just() {
     fs::create_dir_all(&bin_dir).expect("create fake bin dir");
     fs::create_dir_all(&devshell_bin_dir).expect("create fake devshell bin dir");
 
-    let devshell_script = bin_dir.join("ah-agent-devshell-exec");
-    fs::write(
-        &devshell_script,
-        r#"#!/usr/bin/env bash
-set -euo pipefail
-if [[ "${1:-}" == "bash" && "${2:-}" == "-c" ]]; then
-  shift 2
-  PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec /bin/sh -c "$1"
-fi
-PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
-"#,
-    )
-    .expect("write fake devshell wrapper");
-    fs::set_permissions(&devshell_script, fs::Permissions::from_mode(0o755))
-        .expect("chmod fake devshell wrapper");
-
+    write_fake_cached_devshell_exec(&bin_dir);
     write_fake_required_review_devshell_tools_except(&devshell_bin_dir, Some("just"));
 
     let output = Command::new("bash")
@@ -1653,22 +1740,7 @@ fn agent_harbor_project_common_rejects_cached_devshell_without_rg() {
     fs::create_dir_all(&bin_dir).expect("create fake bin dir");
     fs::create_dir_all(&devshell_bin_dir).expect("create fake devshell bin dir");
 
-    let devshell_script = bin_dir.join("ah-agent-devshell-exec");
-    fs::write(
-        &devshell_script,
-        r#"#!/usr/bin/env bash
-set -euo pipefail
-if [[ "${1:-}" == "bash" && "${2:-}" == "-c" ]]; then
-  shift 2
-  PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec /bin/sh -c "$1"
-fi
-PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
-"#,
-    )
-    .expect("write fake devshell wrapper");
-    fs::set_permissions(&devshell_script, fs::Permissions::from_mode(0o755))
-        .expect("chmod fake devshell wrapper");
-
+    write_fake_cached_devshell_exec(&bin_dir);
     write_fake_required_review_devshell_tools_except(&devshell_bin_dir, Some("rg"));
 
     let output = Command::new("bash")
@@ -1734,22 +1806,7 @@ fn agent_harbor_project_common_rejects_cached_devshell_without_prek() {
     fs::create_dir_all(&bin_dir).expect("create fake bin dir");
     fs::create_dir_all(&devshell_bin_dir).expect("create fake devshell bin dir");
 
-    let devshell_script = bin_dir.join("ah-agent-devshell-exec");
-    fs::write(
-        &devshell_script,
-        r#"#!/usr/bin/env bash
-set -euo pipefail
-if [[ "${1:-}" == "bash" && "${2:-}" == "-c" ]]; then
-  shift 2
-  PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec /bin/sh -c "$1"
-fi
-PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
-"#,
-    )
-    .expect("write fake devshell wrapper");
-    fs::set_permissions(&devshell_script, fs::Permissions::from_mode(0o755))
-        .expect("chmod fake devshell wrapper");
-
+    write_fake_cached_devshell_exec(&bin_dir);
     write_fake_required_review_devshell_tools_except(&devshell_bin_dir, Some("prek"));
 
     let output = Command::new("bash")
@@ -1941,22 +1998,7 @@ fn agent_harbor_project_common_rejects_missing_codex_sanitized_path_shims() {
     fs::create_dir_all(&devshell_bin_dir).expect("create fake devshell bin dir");
     fs::create_dir_all(&sanitized_bin_dir).expect("create fake sanitized bin dir");
 
-    let devshell_script = bin_dir.join("ah-agent-devshell-exec");
-    fs::write(
-        &devshell_script,
-        r#"#!/usr/bin/env bash
-set -euo pipefail
-if [[ "${1:-}" == "bash" && "${2:-}" == "-c" ]]; then
-  shift 2
-  PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec /bin/sh -c "$1"
-fi
-PATH="${AH_TEST_FAKE_DEVSHELL_PATH:-/bin:/usr/bin}" exec "$@"
-"#,
-    )
-    .expect("write fake devshell wrapper");
-    fs::set_permissions(&devshell_script, fs::Permissions::from_mode(0o755))
-        .expect("chmod fake devshell wrapper");
-
+    write_fake_cached_devshell_exec(&bin_dir);
     write_fake_required_review_devshell_tools_except(&devshell_bin_dir, None);
 
     let sanitized_path = format!("{}:/bin:/usr/bin", sanitized_bin_dir.display());
@@ -2094,7 +2136,10 @@ fn agent_harbor_project_common_runs_nix_as_current_user_with_global_nix_state() 
         .join("dev-vm")
         .join("stages")
         .join("agent-harbor-project-common.sh");
-    let temp = tempfile::tempdir().expect("create temp dir");
+    let temp = tempfile::Builder::new()
+        .prefix("ah-vm-recipe-nix-")
+        .tempdir_in("/tmp")
+        .expect("create socket-safe temp dir");
     let bin_dir = temp.path().join("bin");
     fs::create_dir_all(&bin_dir).expect("create fake bin dir");
     let log_path = temp.path().join("invocations.log");
@@ -3126,10 +3171,15 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         "NixOS enrollment daemon must permit ah-enroll to run the internal drop-privs helper via sudo"
     );
     assert!(
-        nix_module.contains(
-            "PATH = \"/usr/local/bin:/home/agent/.nix-profile/bin:/home/agent/.local/bin:/nix/var/nix/profiles/default/bin:/run/wrappers/bin:/run/current-system/sw/bin:/bin:/usr/bin\""
-        ),
-        "NixOS enrollment daemon must pin a runtime PATH that lets /usr/bin/env resolve bash before the cached devshell wrapper runs"
+        nix_module.contains("path = lib.mkBefore [")
+            && nix_module.contains("\"/usr/local\"")
+            && nix_module.contains("\"/home/agent/.nix-profile\"")
+            && nix_module.contains("\"/home/agent/.local\"")
+            && nix_module.contains("\"/nix/var/nix/profiles/default\"")
+            && nix_module.contains("\"/run/wrappers\"")
+            && nix_module.contains("\"/run/current-system/sw\""),
+        "NixOS enrollment daemon must prepend runtime PATH roots through the service path \
+         option so /usr/bin/env can resolve bash before the cached devshell wrapper runs"
     );
     assert!(
         nix_module.contains("ProtectHome = \"tmpfs\"")
@@ -3537,6 +3587,386 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
 }
 
 #[test]
+fn nixos_qemu_base_evaluates_enrollment_daemon_runtime_path() {
+    let repo = repo_root();
+    let output = Command::new("nix")
+        .arg("eval")
+        .arg("--raw")
+        .arg(".#nixosConfigurations.ah-linux-nixos-base-qemu-x86_64-linux.config.systemd.services.ah-enrollment-daemon.environment.PATH")
+        .current_dir(&repo)
+        .output()
+        .expect("run nix eval for ah-linux-nixos-base-qemu-x86_64-linux service PATH");
+
+    if !output.status.success() {
+        let log = write_test_log(
+            "nixos_qemu_base_evaluates_enrollment_daemon_runtime_path",
+            &output,
+        );
+        panic!(
+            "QEMU NixOS base enrollment-daemon PATH failed to evaluate; full output written to {}",
+            log.display()
+        );
+    }
+
+    let path =
+        String::from_utf8(output.stdout).expect("nix eval enrollment-daemon PATH output is utf-8");
+    let entries: Vec<&str> = path.split(':').collect();
+    let expected_prefix = [
+        "/usr/local/bin",
+        "/home/agent/.nix-profile/bin",
+        "/home/agent/.local/bin",
+        "/nix/var/nix/profiles/default/bin",
+        "/run/wrappers/bin",
+        "/run/current-system/sw/bin",
+    ];
+    for (index, expected) in expected_prefix.iter().enumerate() {
+        assert!(
+            entries.get(index) == Some(expected),
+            "enrollment-daemon PATH must prepend {expected} at position {index}; evaluated PATH={path:?}"
+        );
+    }
+    let root_bin = entries.get(expected_prefix.len()).copied();
+    assert!(
+        matches!(root_bin, Some("/bin" | "//bin")),
+        "enrollment-daemon PATH must retain the root bin fallback; evaluated PATH={path:?}"
+    );
+    assert!(
+        entries.get(expected_prefix.len() + 1) == Some(&"/usr/bin"),
+        "enrollment-daemon PATH must retain /usr/bin after the root bin fallback; evaluated PATH={path:?}"
+    );
+}
+
+#[test]
+fn nixos_qemu_base_handles_acpi_powerdown() {
+    let repo = repo_root();
+    let output = Command::new("nix")
+        .arg("eval")
+        .arg("--json")
+        .arg("--apply")
+        .arg(
+            r#"cfg: {
+  acpidEnable = cfg.services.acpid.enable;
+  acpidPowerEventCommands = cfg.services.acpid.powerEventCommands;
+  logindEnable = cfg.services.logind.enable;
+  handlePowerKey = cfg.services.logind.settings.Login.HandlePowerKey or null;
+  handlePowerKeyLongPress = cfg.services.logind.settings.Login.HandlePowerKeyLongPress or null;
+  logindConf = cfg.environment.etc."systemd/logind.conf".text;
+}"#,
+        )
+        .arg(".#nixosConfigurations.ah-linux-nixos-base-qemu-x86_64-linux.config")
+        .current_dir(&repo)
+        .output()
+        .expect("run nix eval for ah-linux-nixos-base-qemu-x86_64-linux powerdown config");
+
+    if !output.status.success() {
+        let log = write_test_log("nixos_qemu_base_handles_acpi_powerdown", &output);
+        panic!(
+            "QEMU NixOS base powerdown config failed to evaluate; full output written to {}",
+            log.display()
+        );
+    }
+
+    let config: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("nix eval powerdown output is JSON");
+    assert_eq!(
+        config["acpidEnable"], true,
+        "QEMU NixOS base must enable acpid so QEMU system_powerdown has an ACPI event listener"
+    );
+    let acpid_command = config["acpidPowerEventCommands"]
+        .as_str()
+        .expect("acpid power event command is a string");
+    assert!(
+        acpid_command.contains("/bin/systemctl poweroff"),
+        "QEMU NixOS base must turn ACPI power-button events into a clean poweroff; evaluated command={acpid_command:?}"
+    );
+    assert_eq!(
+        config["logindEnable"], true,
+        "QEMU NixOS base must keep systemd-logind enabled for power-key policy"
+    );
+    assert_eq!(
+        config["handlePowerKey"], "poweroff",
+        "QEMU NixOS base must pin logind HandlePowerKey=poweroff"
+    );
+    assert_eq!(
+        config["handlePowerKeyLongPress"], "poweroff",
+        "QEMU NixOS base must pin logind HandlePowerKeyLongPress=poweroff"
+    );
+    let logind_conf = config["logindConf"].as_str().expect("generated logind.conf is a string");
+    assert!(
+        logind_conf.contains("HandlePowerKey=poweroff")
+            && logind_conf.contains("HandlePowerKeyLongPress=poweroff"),
+        "generated logind.conf must carry the evaluated power-key policy; got {logind_conf:?}"
+    );
+}
+
+#[test]
+fn agent_harbor_starting_point_fetches_submodules_from_bundles_when_guest_url_is_stale() {
+    let repo = repo_root();
+    let stage_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-starting-point.sh");
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let platform_source = temp.path().join("platform-source");
+    let superproject_source = temp.path().join("superproject-source");
+    let guest = temp.path().join("guest-agent-harbor");
+    let bundle_dir = temp.path().join("bundles");
+    fs::create_dir_all(&bundle_dir).expect("create bundle dir");
+
+    fs::create_dir_all(&platform_source).expect("create platform source");
+    run_command_for_test(
+        "git init platform source",
+        Command::new("git").arg("-C").arg(&platform_source).arg("init"),
+    );
+    fs::write(platform_source.join("platform.txt"), "old\n").expect("write old platform");
+    run_command_for_test(
+        "git add old platform file",
+        Command::new("git")
+            .arg("-C")
+            .arg(&platform_source)
+            .args(["add", "platform.txt"]),
+    );
+    git_commit_all_for_test(&platform_source, "old platform commit");
+    let old_platform_commit = command_stdout_for_test(
+        "git rev-parse old platform commit",
+        Command::new("git").arg("-C").arg(&platform_source).args(["rev-parse", "HEAD"]),
+    );
+
+    fs::create_dir_all(&superproject_source).expect("create superproject source");
+    run_command_for_test(
+        "git init superproject source",
+        Command::new("git").arg("-C").arg(&superproject_source).arg("init"),
+    );
+    let common_dest = superproject_source
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    fs::create_dir_all(common_dest.parent().expect("common parent"))
+        .expect("create common script parent");
+    fs::copy(&common_script, &common_dest).expect("copy common script fixture");
+    run_command_for_test(
+        "git add platform submodule",
+        Command::new("git")
+            .arg("-C")
+            .arg(&superproject_source)
+            .args(["-c", "protocol.file.allow=always", "submodule", "add"])
+            .arg(&platform_source)
+            .arg("platform"),
+    );
+    run_command_for_test(
+        "checkout old platform gitlink",
+        Command::new("git")
+            .arg("-C")
+            .arg(superproject_source.join("platform"))
+            .args(["checkout", old_platform_commit.trim()]),
+    );
+    run_command_for_test(
+        "git add old superproject",
+        Command::new("git").arg("-C").arg(&superproject_source).args([
+            "add",
+            ".gitmodules",
+            "platform",
+            "scripts/dev-vm/stages/agent-harbor-project-common.sh",
+        ]),
+    );
+    git_commit_all_for_test(&superproject_source, "old superproject commit");
+    let old_superproject_commit = command_stdout_for_test(
+        "git rev-parse old superproject commit",
+        Command::new("git")
+            .arg("-C")
+            .arg(&superproject_source)
+            .args(["rev-parse", "HEAD"]),
+    );
+
+    run_command_for_test(
+        "clone stale guest checkout",
+        Command::new("git")
+            .arg("clone")
+            .arg("--quiet")
+            .arg(&superproject_source)
+            .arg(&guest),
+    );
+    run_command_for_test(
+        "checkout stale guest commit",
+        Command::new("git").arg("-C").arg(&guest).args([
+            "checkout",
+            "--quiet",
+            old_superproject_commit.trim(),
+        ]),
+    );
+    run_command_for_test(
+        "initialize stale guest platform submodule",
+        Command::new("git").arg("-C").arg(&guest).args([
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+        ]),
+    );
+
+    fs::write(platform_source.join("platform.txt"), "new\n").expect("write new platform");
+    run_command_for_test(
+        "git add new platform file",
+        Command::new("git")
+            .arg("-C")
+            .arg(&platform_source)
+            .args(["add", "platform.txt"]),
+    );
+    git_commit_all_for_test(&platform_source, "new platform commit");
+    let new_platform_commit = command_stdout_for_test(
+        "git rev-parse new platform commit",
+        Command::new("git").arg("-C").arg(&platform_source).args(["rev-parse", "HEAD"]),
+    );
+    run_command_for_test(
+        "fetch new platform commit in source submodule",
+        Command::new("git")
+            .arg("-C")
+            .arg(superproject_source.join("platform"))
+            .args(["fetch", "origin"]),
+    );
+    run_command_for_test(
+        "checkout new platform gitlink",
+        Command::new("git")
+            .arg("-C")
+            .arg(superproject_source.join("platform"))
+            .args(["checkout", new_platform_commit.trim()]),
+    );
+    run_command_for_test(
+        "git add new platform gitlink",
+        Command::new("git")
+            .arg("-C")
+            .arg(&superproject_source)
+            .args(["add", "platform"]),
+    );
+    git_commit_all_for_test(&superproject_source, "new superproject commit");
+    let new_superproject_commit = command_stdout_for_test(
+        "git rev-parse new superproject commit",
+        Command::new("git")
+            .arg("-C")
+            .arg(&superproject_source)
+            .args(["rev-parse", "HEAD"]),
+    );
+
+    let superproject_bundle = bundle_dir.join("superproject.bundle");
+    let platform_bundle = bundle_dir.join("submodule-platform.bundle");
+    create_git_bundle_for_test(
+        &superproject_source,
+        &superproject_bundle,
+        new_superproject_commit.trim(),
+    );
+    create_git_bundle_for_test(
+        &platform_source,
+        &platform_bundle,
+        new_platform_commit.trim(),
+    );
+    let manifest = bundle_dir.join("manifest.tsv");
+    fs::write(
+        &manifest,
+        format!(
+            "platform\t{}\t{}\n",
+            platform_bundle.display(),
+            new_platform_commit.trim()
+        ),
+    )
+    .expect("write submodule bundle manifest");
+
+    run_command_for_test(
+        "poison guest recursive submodule fetch config",
+        Command::new("git").arg("-C").arg(&guest).args([
+            "config",
+            "fetch.recurseSubmodules",
+            "true",
+        ]),
+    );
+    run_command_for_test(
+        "poison guest platform submodule url",
+        Command::new("git").arg("-C").arg(&guest).args([
+            "config",
+            "submodule.platform.url",
+            "/mnt/workspaces/platform",
+        ]),
+    );
+    run_command_for_test(
+        "poison guest platform remote url",
+        Command::new("git").arg("-C").arg(guest.join("platform")).args([
+            "config",
+            "remote.origin.url",
+            "/mnt/workspaces/platform",
+        ]),
+    );
+
+    let output = Command::new("bash")
+        .arg(&stage_script)
+        .env("AH_PROJECT_BUILD_ROOT", &guest)
+        .env("AH_STARTING_POINT_MODE", "clean")
+        .env("AH_STARTING_POINT_REF", new_superproject_commit.trim())
+        .env(
+            "AH_STARTING_POINT_SUPERPROJECT_BUNDLE",
+            &superproject_bundle,
+        )
+        .env("AH_STARTING_POINT_BUNDLE_MANIFEST", &manifest)
+        .env("AH_STARTING_POINT_BUILD_COMMAND", "")
+        .env("AH_STARTING_POINT_VERIFY_COMMAND", "")
+        .output()
+        .expect("run starting-point stage");
+    if !output.status.success() {
+        let log = write_test_log(
+            "agent_harbor_starting_point_fetches_submodules_from_bundles_when_guest_url_is_stale",
+            &output,
+        );
+        panic!(
+            "starting-point stage failed; full output written to {}",
+            log.display()
+        );
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("fetching target commit from host git bundle"),
+        "stage must fetch the superproject from the generated bundle; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("fetching submodule gitlinks from host git bundles"),
+        "stage must apply the generated submodule bundle before submodule reset; stderr={stderr}"
+    );
+    assert!(
+        !stderr.contains("Errors during submodule fetch")
+            && !stderr.contains("/mnt/workspaces/platform"),
+        "superproject fetch must not recurse into stale guest submodule URLs; stderr={stderr}"
+    );
+
+    let actual_platform_commit = command_stdout_for_test(
+        "git rev-parse bundled platform commit",
+        Command::new("git")
+            .arg("-C")
+            .arg(guest.join("platform"))
+            .args(["rev-parse", "HEAD"]),
+    );
+    assert_eq!(
+        actual_platform_commit.trim(),
+        new_platform_commit.trim(),
+        "starting point must materialize the platform gitlink from the submodule bundle"
+    );
+    let clean_status = command_stdout_for_test(
+        "git status after bundle-backed starting-point stage",
+        Command::new("git").arg("-C").arg(&guest).args(["status", "--short"]),
+    );
+    assert_eq!(
+        clean_status.trim(),
+        "",
+        "bundle-backed starting point must leave the superproject and platform submodule clean"
+    );
+}
+
+#[test]
 fn agent_harbor_project_common_rewrites_all_available_submodules_from_source() {
     let repo = repo_root();
     let common_script = repo
@@ -3644,6 +4074,27 @@ fn git_commit_all_for_test(repo: &std::path::Path, message: &str) {
             "-m",
             message,
         ]),
+    );
+}
+
+fn create_git_bundle_for_test(repo: &Path, bundle: &Path, commit: &str) {
+    let ref_name = format!("refs/ah-test-bundles/{}", &commit[..12]);
+    run_command_for_test(
+        "git update-ref test bundle ref",
+        Command::new("git").arg("-C").arg(repo).args(["update-ref", &ref_name, commit]),
+    );
+    run_command_for_test(
+        "git bundle create",
+        Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["bundle", "create"])
+            .arg(bundle)
+            .arg(&ref_name),
+    );
+    run_command_for_test(
+        "git delete test bundle ref",
+        Command::new("git").arg("-C").arg(repo).args(["update-ref", "-d", &ref_name]),
     );
 }
 

@@ -5635,6 +5635,24 @@
             ],
             "format": "date-time"
           },
+          "startingPointFallbackReason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Human-readable reason why the starting-point resolver fell back away\nfrom an image-backed artifact."
+          },
+          "startingPointSelection": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StartingPointSelection",
+                "description": "First-class starting-point selection metadata derived from the selected\nstarting point, artifact identity, and fallback reason."
+              }
+            ]
+          },
           "status": {
             "$ref": "#/components/schemas/SessionStatus"
           },
@@ -9420,6 +9438,46 @@
           }
         }
       },
+      "StartingPointSelection": {
+        "type": "object",
+        "description": "Derivable starting-point selection metadata for a session.\n\nThis lets clients understand the selected starting point without decoding\nthe legacy `baseSnapshot` reference. It intentionally includes only\nselection metadata that is already persisted on sessions; runtime/provider\nlaunch details are not populated until provider-native launches exist.",
+        "required": [
+          "kind",
+          "startingPointId"
+        ],
+        "properties": {
+          "fallbackReason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Human-readable reason why resolution fell back from an image artifact."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/StartingPointSelectionKind",
+            "description": "Whether the selected starting point was image-backed or filesystem-backed."
+          },
+          "selectedArtifactIdentity": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Artifact identity selected for image-backed starts, when known."
+          },
+          "startingPointId": {
+            "type": "string",
+            "description": "Starting-point ID selected for this session."
+          }
+        }
+      },
+      "StartingPointSelectionKind": {
+        "type": "string",
+        "description": "Starting-point selection mode.",
+        "enum": [
+          "image-backed",
+          "filesystem"
+        ]
+      },
       "StatisticsConfig": {
         "type": "object",
         "description": "Statistics and logging configuration for LLM interactions.\n\nWhen statistics gathering is enabled, the LLM API Proxy is used to\nintercept and measure token usage, latency, and costs.\n\n# Example\n```json\n{\n  \"statistics\": {\n    \"gatherTokenStats\": true,\n    \"logLlmRequests\": false\n  }\n}\n```",
@@ -9998,6 +10056,13 @@
           "started_at"
         ],
         "properties": {
+          "agent": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Agent software used for this task session, when known."
+          },
           "agentfsBranchId": {
             "type": [
               "string",
@@ -10099,9 +10164,34 @@
             "type": "string",
             "description": "When the session started"
           },
+          "startingPointFallbackReason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Human-readable reason why the starting-point resolver fell back away\nfrom an image-backed artifact."
+          },
+          "startingPointSelection": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StartingPointSelection",
+                "description": "First-class starting-point selection metadata derived from the selected\nstarting point, artifact identity, and fallback reason."
+              }
+            ]
+          },
           "status": {
             "type": "string",
             "description": "Current status of the session"
+          },
+          "task_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Task ID that owns this session."
           }
         }
       },

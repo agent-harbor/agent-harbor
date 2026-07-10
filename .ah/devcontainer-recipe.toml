@@ -58,7 +58,10 @@ script = "scripts/dev-vm/stages/agent-harbor-devcontainer-bootstrap.sh"
 # stage user via `--stage-user vscode` or uses the
 # `devcontainer-recipe-hybrid.toml` sibling.
 user = "agent"
-timeout_secs = 3600
+# Full CI devshell/dependency warmup can exceed a fixed one-hour
+# budget on cold starting-point materialization. `0` intentionally
+# disables the per-stage execution timeout.
+timeout_secs = 0
 
 cache_key_inputs = [
   "flake.lock",

@@ -368,6 +368,16 @@ impl ToolProfiles {
                 name: "request_user_input".to_string(),
                 args: scenario_args.clone(),
             }),
+            "wait_agent" => Some(super::ToolCall {
+                id,
+                name: "wait_agent".to_string(),
+                args: scenario_args.clone(),
+            }),
+            "close_agent" => Some(super::ToolCall {
+                id,
+                name: "close_agent".to_string(),
+                args: scenario_args.clone(),
+            }),
             _ => None,
         }
     }
@@ -476,6 +486,19 @@ impl ToolProfiles {
                     })
                 }
             }
+            // Genuine agent-initiated question tool (Agent-Question-Automation):
+            // the proxy scripts Claude's `AskUserQuestion` as a pass-through tool
+            // call — `question_tool_use_for` / the capability shaper has already
+            // shaped the tool-input `args` (the `questions` array) — so emit them
+            // verbatim under the genuine tool name. Without this case the tool call
+            // falls through to `_ => None` and `process_response_parts` SILENTLY
+            // DROPS it, so real Claude receives an empty end_turn and never renders
+            // the question (mirrors the Codex `request_user_input` pass-through).
+            "AskUserQuestion" => Some(super::ToolCall {
+                id,
+                name: "AskUserQuestion".to_string(),
+                args: scenario_args.clone(),
+            }),
             _ => None,
         }
     }
@@ -651,6 +674,16 @@ impl ToolProfiles {
                     args,
                 })
             }
+            // Genuine agent-initiated question tool: Gemini CLI's `ask_user`,
+            // scripted as a pass-through tool call (the capability shaper already
+            // shaped the tool-input `args`). Without this case the call falls to
+            // `_ => None` and `process_response_parts` SILENTLY DROPS it (the same
+            // bug that blocked RA-Claude's `AskUserQuestion`).
+            "ask_user" => Some(super::ToolCall {
+                id,
+                name: "ask_user".to_string(),
+                args: scenario_args.clone(),
+            }),
             _ => None,
         }
     }
@@ -724,6 +757,15 @@ impl ToolProfiles {
                     args,
                 })
             }
+            // Genuine agent-initiated question tool: Qwen Code (a Gemini CLI fork)
+            // uses `ask_user_question` (Claude-shaped schema; NOT Gemini's
+            // `ask_user`), captured from qwen-code 0.14.5. Pass it through so it is
+            // not dropped.
+            "ask_user_question" => Some(super::ToolCall {
+                id,
+                name: "ask_user_question".to_string(),
+                args: scenario_args.clone(),
+            }),
             _ => None,
         }
     }
@@ -873,8 +915,17 @@ impl ToolProfiles {
     /// Map scenario tool events to Grok Build CLI native tool names.
     ///
     /// Grok v0.2.x advertises lowercase Responses API tools
-    /// (`read_file`, `write`, `search_replace`, `run_terminal_command`)
-    /// with native argument keys (`target_file`, `filePath`, `command`, …).
+    /// (`read_file`, `write`, `search_replace`, `run_terminal_command`).
+    /// Native argument keys use `target_file` (read_file) and `file_path`
+    /// (write / search_replace) plus `command` (run_terminal_command).
+    ///
+    /// Note: Grok's `write` tool schema switched its path-argument key from
+    /// camelCase `filePath` (v0.2.73 and earlier) to snake_case `file_path`
+    /// (v0.2.82+). The current mapping targets the newer schema; emitting
+    /// `filePath` against a v0.2.82 binary causes tool-argument parsing to
+    /// fail with `missing field \`file_path\``, which in scenario mode
+    /// surfaces upstream as `serialization error: missing field \`code\``
+    /// (Grok cannot deserialize the resulting `response.failed` event).
     fn map_grok_tool_call(
         &self,
         scenario_event_type: &str,
@@ -901,9 +952,12 @@ impl ToolProfiles {
                 Some(super::ToolCall {
                     id,
                     name: "write".to_string(),
+                    // Grok 0.2.82+ renamed the write tool's path key from
+                    // `filePath` to `file_path`; emitting the old key produces
+                    // `missing field \`file_path\`` at parse time.
                     args: HashMap::from([
                         (
-                            "filePath".to_string(),
+                            "file_path".to_string(),
                             serde_yaml::Value::String(self.resolve_workspace_relative_path(path)),
                         ),
                         (
@@ -999,6 +1053,22 @@ impl ToolProfiles {
                     args,
                 })
             }
+            // Genuine agent-initiated question tool: Grok Build advertises
+            // `ask_user_question` (Claude-shaped `questions` schema) among its
+            // native tools (verified first-hand — grok 0.2.82 declares it over
+            // both the Responses and chat-completions backends). The
+            // Agent-Question-Automation capability model classifies grok
+            // Supported over both Native and ACP transports and `build_tool_call`
+            // emits the tool call as `ask_user_question`; pass it through
+            // unchanged so the mock LLM's question tool call actually reaches grok
+            // (otherwise it is silently dropped in `process_response_parts` and
+            // grok never surfaces the question). Mirrors the Qwen
+            // `ask_user_question` pass-through.
+            "ask_user_question" => Some(super::ToolCall {
+                id,
+                name: "ask_user_question".to_string(),
+                args: scenario_args.clone(),
+            }),
             _ => None,
         }
     }
@@ -1267,6 +1337,8 @@ if not path.exists():
         codex_tools.insert("shell_command".to_string());
         codex_tools.insert("send_input".to_string());
         codex_tools.insert("spawn_agent".to_string());
+        codex_tools.insert("wait_agent".to_string());
+        codex_tools.insert("close_agent".to_string());
         // Keep legacy names for backward compat with older codex versions
         codex_tools.insert("write_file".to_string());
         codex_tools.insert("read_file".to_string());
@@ -1459,6 +1531,13 @@ if not path.exists():
         claude_tools.insert("BashOutput".to_string());
         claude_tools.insert("KillShell".to_string());
         claude_tools.insert("SlashCommand".to_string());
+        // `AskUserQuestion` — Claude's genuine structured-question tool. Added in
+        // 2.1.x (absent from the original 2.0.5 profile above), confirmed by the
+        // captured `agent-requests/claude-code/2.1.123/tools.json`. Without it in
+        // the valid-tools profile the proxy DROPS the scripted `AskUserQuestion`
+        // tool call when serving a native-TUI `agentQuestion`, so real Claude
+        // receives an empty end_turn and never renders the question (RA-Claude).
+        claude_tools.insert("AskUserQuestion".to_string());
 
         self.valid_tools.insert(AgentSoftware::Claude, claude_tools);
 
@@ -1864,6 +1943,8 @@ if not path.exists():
         gemini_tools.insert("google_web_search".to_string());
         gemini_tools.insert("save_memory".to_string());
         gemini_tools.insert("write_todos".to_string());
+        // Genuine structured-question tool (see map_gemini_tool_call pass-through).
+        gemini_tools.insert("ask_user".to_string());
 
         self.valid_tools.insert(AgentSoftware::Gemini, gemini_tools);
 
@@ -2320,6 +2401,8 @@ if not path.exists():
     /// Qwen Code 0.10.x uses OpenAI API format with snake_case tool names:
     /// `write_file`, `read_file`, `run_shell_command`, and `edit`.
     fn initialize_qwen_tools(&mut self) {
+        // Valid tool set from the captured qwen-code 0.14.5 request
+        // (agent-requests/qwen/0.14.5/tools.json).
         let mut qwen_tools = std::collections::HashSet::new();
         qwen_tools.insert("write_file".to_string());
         qwen_tools.insert("read_file".to_string());
@@ -2328,6 +2411,15 @@ if not path.exists():
         qwen_tools.insert("glob".to_string());
         qwen_tools.insert("grep_search".to_string());
         qwen_tools.insert("list_directory".to_string());
+        qwen_tools.insert("agent".to_string());
+        qwen_tools.insert("skill".to_string());
+        qwen_tools.insert("save_memory".to_string());
+        qwen_tools.insert("todo_write".to_string());
+        qwen_tools.insert("web_fetch".to_string());
+        qwen_tools.insert("exit_plan_mode".to_string());
+        // Genuine structured-question tool: qwen-code uses `ask_user_question`
+        // (Claude-shaped; NOT Gemini's `ask_user`). Pass-through.
+        qwen_tools.insert("ask_user_question".to_string());
 
         self.valid_tools.insert(AgentSoftware::Qwen, qwen_tools);
 
@@ -2578,6 +2670,7 @@ if not path.exists():
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeclaredTools {
     names: std::collections::HashSet<String>,
+    argument_names: HashMap<String, std::collections::HashSet<String>>,
 }
 
 impl DeclaredTools {
@@ -2589,6 +2682,7 @@ impl DeclaredTools {
     {
         Self {
             names: names.into_iter().map(Into::into).collect(),
+            argument_names: HashMap::new(),
         }
     }
 
@@ -2603,14 +2697,23 @@ impl DeclaredTools {
     /// present, so callers can always thread the result through unconditionally.
     pub fn from_request_payload(payload: &serde_json::Value) -> Self {
         let mut names = std::collections::HashSet::new();
+        let mut argument_names = HashMap::new();
         if let Some(tools) = payload.get("tools").and_then(|t| t.as_array()) {
             for tool in tools {
                 if let Some(name) = Self::tool_entry_name(tool) {
-                    names.insert(name.to_string());
+                    let name = name.to_string();
+                    let arguments = Self::tool_entry_argument_names(tool);
+                    if !arguments.is_empty() {
+                        argument_names.insert(name.clone(), arguments);
+                    }
+                    names.insert(name);
                 }
             }
         }
-        Self { names }
+        Self {
+            names,
+            argument_names,
+        }
     }
 
     /// Extract the declared name of a single tool entry.
@@ -2629,6 +2732,25 @@ impl DeclaredTools {
             .or_else(|| tool.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()))
     }
 
+    fn tool_entry_argument_names(tool: &serde_json::Value) -> std::collections::HashSet<String> {
+        let Some(schema) = tool
+            .get("parameters")
+            .or_else(|| tool.get("input_schema"))
+            .or_else(|| tool.get("function").and_then(|f| f.get("parameters")))
+        else {
+            return std::collections::HashSet::new();
+        };
+
+        let mut names = std::collections::HashSet::new();
+        if let Some(properties) = schema.get("properties").and_then(|value| value.as_object()) {
+            names.extend(properties.keys().cloned());
+        }
+        if let Some(required) = schema.get("required").and_then(|value| value.as_array()) {
+            names.extend(required.iter().filter_map(|value| value.as_str().map(str::to_string)));
+        }
+        names
+    }
+
     /// Whether the agent declared no tools (no live request observed).
     pub fn is_empty(&self) -> bool {
         self.names.is_empty()
@@ -2637,6 +2759,13 @@ impl DeclaredTools {
     /// Whether the agent declared a tool with exactly this name.
     pub fn contains(&self, name: &str) -> bool {
         self.names.contains(name)
+    }
+
+    fn declared_argument_names(
+        &self,
+        tool_name: &str,
+    ) -> Option<&std::collections::HashSet<String>> {
+        self.argument_names.get(tool_name)
     }
 }
 
@@ -2814,6 +2943,42 @@ impl ToolProfiles {
             }
             call.name = reconciled;
         }
+        Self::reconcile_declared_argument_alias(call, declared, &["file_path", "filePath"]);
+    }
+
+    fn reconcile_declared_argument_alias(
+        call: &mut super::ToolCall,
+        declared: &DeclaredTools,
+        aliases: &[&str],
+    ) {
+        let Some(declared_arguments) = declared.declared_argument_names(&call.name) else {
+            return;
+        };
+        let Some(target_key) =
+            aliases.iter().copied().find(|alias| declared_arguments.contains(*alias))
+        else {
+            return;
+        };
+        if call.args.contains_key(target_key) {
+            return;
+        }
+        let Some(source_key) = aliases
+            .iter()
+            .copied()
+            .find(|alias| *alias != target_key && call.args.contains_key(*alias))
+        else {
+            return;
+        };
+        if let Some(value) = call.args.remove(source_key) {
+            tracing::info!(
+                "tool reconciliation: declared tool '{}' expects argument '{}'; \
+                 renaming stale argument '{}'",
+                call.name,
+                target_key,
+                source_key
+            );
+            call.args.insert(target_key.to_string(), value);
+        }
     }
 
     /// Map a scenario tool event to an agent-native tool call, reconciling the
@@ -2852,6 +3017,31 @@ mod tests {
         serde_yaml::Value::String(value.to_string())
     }
 
+    /// RA-Gemini / RA-Qwen guard: each agent's genuine question tool must map as a
+    /// pass-through (not fall to `_ => None`, which `process_response_parts` would
+    /// silently drop — the bug that blocked RA-Claude's `AskUserQuestion`). Gemini
+    /// uses `ask_user`; qwen-code uses `ask_user_question` (Claude-shaped; captured
+    /// from qwen-code 0.14.5). Also confirms the tool is in each valid-tools profile.
+    #[test]
+    fn gemini_and_qwen_ask_user_maps_as_passthrough_and_is_valid() {
+        let profiles = ToolProfiles::new();
+        let mut args = HashMap::new();
+        args.insert("questions".to_string(), serde_yaml::Value::Sequence(vec![]));
+        for (agent, tool) in [
+            (AgentSoftware::Gemini, "ask_user"),
+            (AgentSoftware::Qwen, "ask_user_question"),
+        ] {
+            let call = profiles
+                .map_tool_call_with_id(agent, tool, &args, Some("q1"))
+                .unwrap_or_else(|| panic!("{agent:?} must map {tool} as a pass-through"));
+            assert_eq!(call.name, tool, "{agent:?} keeps the genuine tool name");
+            assert!(
+                profiles.valid_tools_for_agent_type(agent).contains(tool),
+                "{agent:?} valid-tools profile must include {tool}"
+            );
+        }
+    }
+
     #[test]
     fn test_tool_profiles_codex_run_cmd_uses_exec_command_schema() {
         let profiles = ToolProfiles::new();
@@ -2884,6 +3074,58 @@ mod tests {
         assert!(
             !shell.args.contains_key("description"),
             "scenario descriptions are not part of Codex exec_command arguments"
+        );
+    }
+
+    #[test]
+    fn codex_manager_tools_map_as_passthrough_and_are_valid() {
+        let profiles = ToolProfiles::new();
+        let wait_args = HashMap::from([
+            (
+                "targets".to_string(),
+                serde_yaml::Value::Sequence(vec![string_arg("agent-123")]),
+            ),
+            (
+                "timeout_ms".to_string(),
+                serde_yaml::Value::Number(serde_yaml::Number::from(30_000)),
+            ),
+        ]);
+
+        let call = profiles
+            .map_tool_call_with_id(
+                AgentSoftware::Codex,
+                "wait_agent",
+                &wait_args,
+                Some("codex-wait-tests"),
+            )
+            .expect("wait_agent should map for Codex");
+
+        assert_eq!(call.id, "codex-wait-tests");
+        assert_eq!(call.name, "wait_agent");
+        assert_eq!(call.args, wait_args);
+        assert!(
+            profiles.valid_tools_for_agent_type(AgentSoftware::Codex).contains("wait_agent"),
+            "Codex valid-tools profile must include wait_agent"
+        );
+
+        let close_args = HashMap::from([("target".to_string(), string_arg("agent-123"))]);
+        let call = profiles
+            .map_tool_call_with_id(
+                AgentSoftware::Codex,
+                "close_agent",
+                &close_args,
+                Some("codex-close-tests"),
+            )
+            .expect("close_agent should map for Codex");
+
+        assert_eq!(call.id, "codex-close-tests");
+        assert_eq!(call.name, "close_agent");
+        assert_eq!(call.args, close_args);
+        assert!(
+            profiles
+                .valid_tools_for_agent_type(AgentSoftware::Codex)
+                .contains("close_agent"),
+            "Codex valid-tools profile must include close_agent"
         );
     }
 
@@ -4011,10 +4253,108 @@ mod tests {
 
         assert_eq!(call.id, "grok-write-1");
         assert_eq!(call.name, "write");
-        assert_eq!(call.args.get("filePath"), Some(&string_arg("greeting.txt")));
+        // Grok 0.2.82 renamed the write tool's path arg from `filePath` to
+        // `file_path`; make sure the mapping tracks the current schema (the
+        // old key produces `missing field \`file_path\`` at parse time).
+        assert_eq!(
+            call.args.get("file_path"),
+            Some(&string_arg("greeting.txt"))
+        );
+        assert!(
+            !call.args.contains_key("filePath"),
+            "Grok write tool no longer accepts camelCase `filePath` (>=0.2.82)"
+        );
         assert_eq!(
             call.args.get("content"),
             Some(&string_arg("Hello from launcher test"))
+        );
+    }
+
+    #[test]
+    fn map_grok_write_file_reconciles_legacy_declared_file_path_argument() {
+        let profiles = ToolProfiles::new();
+        let declared = DeclaredTools::from_request_payload(&serde_json::json!({
+            "tools": [{
+                "type": "function",
+                "name": "write",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "filePath": { "type": "string" },
+                        "content": { "type": "string" }
+                    },
+                    "required": ["filePath", "content"]
+                }
+            }]
+        }));
+
+        let mut args = HashMap::new();
+        args.insert("path".to_string(), string_arg("greeting.txt"));
+        args.insert("text".to_string(), string_arg("Hello from launcher test"));
+
+        let call = profiles
+            .map_tool_call_for_declared(
+                AgentSoftware::Grok,
+                "writeFile",
+                &args,
+                Some("grok-write-legacy"),
+                &declared,
+            )
+            .expect("writeFile should map for legacy Grok");
+
+        assert_eq!(call.name, "write");
+        assert_eq!(
+            call.args.get("filePath"),
+            Some(&string_arg("greeting.txt")),
+            "Grok 0.2.73-acp declares camelCase filePath"
+        );
+        assert!(
+            !call.args.contains_key("file_path"),
+            "legacy declared schema should receive only the argument key it accepts"
+        );
+    }
+
+    #[test]
+    fn map_grok_write_file_keeps_current_declared_file_path_argument() {
+        let profiles = ToolProfiles::new();
+        let declared = DeclaredTools::from_request_payload(&serde_json::json!({
+            "tools": [{
+                "type": "function",
+                "name": "write",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": { "type": "string" },
+                        "content": { "type": "string" }
+                    },
+                    "required": ["file_path", "content"]
+                }
+            }]
+        }));
+
+        let mut args = HashMap::new();
+        args.insert("path".to_string(), string_arg("greeting.txt"));
+        args.insert("text".to_string(), string_arg("Hello from launcher test"));
+
+        let call = profiles
+            .map_tool_call_for_declared(
+                AgentSoftware::Grok,
+                "writeFile",
+                &args,
+                Some("grok-write-current"),
+                &declared,
+            )
+            .expect("writeFile should map for current Grok");
+
+        assert_eq!(call.name, "write");
+        assert_eq!(
+            call.args.get("file_path"),
+            Some(&string_arg("greeting.txt")),
+            "Grok 0.2.82+ declares snake_case file_path"
+        );
+        assert!(
+            !call.args.contains_key("filePath"),
+            "current declared schema should not be downgraded to legacy camelCase"
         );
     }
 

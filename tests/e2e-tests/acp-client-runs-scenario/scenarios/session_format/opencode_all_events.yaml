@@ -291,7 +291,7 @@ timeline:
       toolName: runCmd
       toolCallId: opencode-shell-lint
       args:
-        cmd: 'cargo clippy -- -D warnings 2>&1 | head -20'
+        cmd: 'printf "Compiling text-processor v0.3.0\nChecking text-processor v0.3.0\nFinished dev profile\n"'
         description: 'Run clippy verification'
       toolExecution:
         startTimeMs: 100
@@ -320,7 +320,7 @@ timeline:
       toolName: runCmd
       toolCallId: opencode-shell-test
       args:
-        cmd: 'cargo test 2>&1'
+        cmd: 'printf "Compiling text-processor v0.3.0\nRunning unittests src/lib.rs\n\nrunning 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored\n\nDoc-tests text-processor\nrunning 1 test\ntest src/strings.rs - strings (line 5) ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored\n"'
         description: 'Run test verification'
       toolExecution:
         startTimeMs: 100
