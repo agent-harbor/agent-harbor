@@ -48,10 +48,26 @@ pub use error::StaticInjectError;
 /// supervisor path it gates is Linux/x86_64-only.
 pub mod elf_sniff;
 
-pub use elf_sniff::{has_pt_interp, is_ld_preload_immune, is_ld_preload_immune_resolving_wrappers};
+pub use elf_sniff::{
+    has_pt_interp, is_ld_preload_immune, is_ld_preload_immune_resolving_wrappers,
+    resolve_terminal_elf,
+};
 
 /// Result alias for this crate.
 pub type Result<T> = std::result::Result<T, StaticInjectError>;
+
+/// SBI-H1 syscall-site scanner: find raw `syscall` (`0f 05`) sites in a `.text`
+/// image and classify each by a preceding `mov eax, <nr>`. Host-agnostic (pure
+/// byte parse), so it compiles everywhere and is unit-testable off-target.
+pub mod syscall_scan;
+
+pub use syscall_scan::{ScanStats, SyscallSite, scan_stats, scan_syscall_sites};
+
+/// SBI-H1 FFI to the vendored (nim-stackable-hooks) absolute-jump body-patch +
+/// instruction-aware trampoline + x86-64 length-decoder C primitives. Only
+/// present on x86_64-linux (the vendored C is x86_64-only).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod bodypatch;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod driver;
@@ -75,6 +91,15 @@ pub mod supervisor;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use supervisor::{ExecDecision, ExecEvent, ExecPolicy, ExecSupervisor, SuperviseOutcome};
+
+/// SBI-H1 hybrid-mode primary interception: driver-side orchestration of scan +
+/// body-patch + trampoline (inject the H1 shim, scan the tracee `.text`,
+/// request in-tracee patching via the vendored C, then the caller detaches).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod hybrid;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use hybrid::{HybridInstallOutcome, install_patches, patchable_sites, resolve_dynsym_vaddr};
 
 // x86_64 syscall numbers used by the driver's convenience helpers. Kept here
 // (not behind cfg) so callers can reference them in tests regardless of host.

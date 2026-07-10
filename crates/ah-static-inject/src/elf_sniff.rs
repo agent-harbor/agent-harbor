@@ -98,6 +98,19 @@ pub fn is_ld_preload_immune_resolving_wrappers(path: &Path) -> bool {
     }
 }
 
+/// Public wrapper-chain resolver: given a launch path (possibly a chain of
+/// `#!` wrapper scripts, e.g. grok's `bin/grok` → `grok-launcher` →
+/// `libexec/grok/grok`), return the terminal program path (the real ELF).
+///
+/// Returns the input path unchanged if it is already an ELF (or unresolvable).
+/// This is the same resolution the launch-time LD_PRELOAD-immunity decision
+/// uses; SBI-H1 read-only scan coverage on the real grok binary uses it to
+/// locate `libexec/grok/grok`.
+#[must_use]
+pub fn resolve_terminal_elf(path: &Path) -> std::path::PathBuf {
+    resolve_wrapper_chain(path, 8).unwrap_or_else(|| path.to_path_buf())
+}
+
 /// Follow a chain of trivial `#!`-interpreter wrapper scripts whose body is a
 /// single `exec …` line, returning the terminal program path (the first
 /// non-script, i.e. an ELF or an unreadable/unknown file). Bounded by `depth`.

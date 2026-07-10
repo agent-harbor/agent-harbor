@@ -460,6 +460,67 @@ impl TraceeSession {
         Ok(RunBlobOutcome { rax })
     }
 
+    /// **SBI-H1 — call an already-loaded function with one argument via an INT3
+    /// landing trap.**
+    ///
+    /// Like [`Self::run_blob_with_trap`] but instead of writing a blob it sets
+    /// `RIP = fn_addr` (a symbol already resident in the tracee, e.g. the
+    /// injected H1 installer) and `RDI = arg0` (SysV first integer arg), plants
+    /// the INT3 return trap, and reads `RAX` (the function's return value) after
+    /// the callee `ret`s. Registers are restored afterward so a later detach
+    /// resumes the child cleanly.
+    ///
+    /// `trap_addr` must be an executable, mapped address (commonly a dedicated
+    /// scratch page).
+    pub fn call_fn_with_trap(&self, fn_addr: u64, arg0: u64, trap_addr: u64) -> Result<u64> {
+        // Plant the INT3 return trap.
+        self.write_mem_all(trap_addr, &[crate::INT3_OPCODE])?;
+
+        // Push trap_addr as the return address at (orig_rsp - 8), preserving the
+        // post-`call` 16-byte ABI alignment the callee prologue expects.
+        let orig_rsp = self.orig_regs.rsp;
+        let ret_slot = orig_rsp - 8;
+        self.write_mem_all(ret_slot, &trap_addr.to_le_bytes())?;
+
+        let mut regs = self.orig_regs;
+        regs.rip = fn_addr;
+        regs.rdi = arg0;
+        regs.rsp = ret_slot;
+        regs.eflags &= !0x400_u64; // clear direction flag (bit 10)
+        self.set_regs(regs)?;
+
+        ptrace::cont(self.pid, None).map_err(|e| classify_ptrace("CONT", e))?;
+
+        let sig = wait_for_stop(self.pid)?;
+        if sig != Signal::SIGTRAP {
+            let crash_rip = self.get_regs().map(|r| r.rip).unwrap_or(0);
+            let _ = self.set_regs(self.orig_regs);
+            return Err(StaticInjectError::UnexpectedStop {
+                context: "running injected function".into(),
+                detail: format!(
+                    "stopped for {sig:?} (crash RIP=0x{crash_rip:x}, fn=0x{fn_addr:x}, \
+                     trap=0x{trap_addr:x}), expected INT3 SIGTRAP"
+                ),
+            });
+        }
+
+        let post = self.get_regs()?;
+        if post.rip != trap_addr + 1 {
+            let _ = self.set_regs(self.orig_regs);
+            return Err(StaticInjectError::UnexpectedStop {
+                context: "running injected function".into(),
+                detail: format!(
+                    "function did not return to INT3 trap (RIP=0x{:x}, expected 0x{:x})",
+                    post.rip,
+                    trap_addr + 1
+                ),
+            });
+        }
+        let rax = post.rax;
+        self.set_regs(self.orig_regs)?;
+        Ok(rax)
+    }
+
     /// **Piece 6 — detach.** Restores the entry-point registers (belt and
     /// braces; blob-run already restores) and `PTRACE_DETACH`s so the child
     /// resumes at its real entry point and runs normally.

@@ -12,6 +12,14 @@ repository.workspace = true
 
 [lib]
 
+# SBI-H1: compile the vendored (nim-stackable-hooks) absolute-jump body-patch +
+# instruction-aware trampoline + x86-64 length-decoder C primitives. See
+# `csrc/VENDORED.md` for provenance/license. The build.rs only compiles on
+# x86_64-linux (the C is x86_64-only) and re-exports the C source path so the
+# same primitives can be injected into a tracee.
+[build-dependencies]
+cc = "1.0"
+
 [dependencies]
 libc.workspace = true
 thiserror.workspace = true
