@@ -1789,6 +1789,7 @@ mod tests {
             args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
 
         let calls = Arc::new(Mutex::new(Vec::<(usize, bool, String)>::new()));
+        let calls_for_query = Arc::clone(&calls);
         let responses = Arc::new(Mutex::new(VecDeque::from([
             String::from(
                 "SEVERITY: LOW\nLocation: Architecture.md / Reliability\nProblem: No additional issues found in Architecture.md.\n",
@@ -1812,7 +1813,7 @@ mod tests {
             &test_query_config(),
             &move |prompt, providers, config| {
                 let prompt = prompt.to_string();
-                let calls = Arc::clone(&calls);
+                let calls = Arc::clone(&calls_for_query);
                 let responses = Arc::clone(&responses);
                 let provider_count = providers.len();
                 let incognito = config.incognito;
@@ -1828,13 +1829,18 @@ mod tests {
 
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 4);
-        assert!(calls.iter().all(|(count, incognito, _)| *count == 1 && *incognito));
-        let review_prompts = calls
+        let review_calls = calls
             .iter()
             .filter(|(_, _, prompt)| prompt.contains("# External Design Review"))
-            .map(|(_, _, prompt)| prompt.clone())
             .collect::<Vec<_>>();
-        assert_eq!(review_prompts.len(), 2);
+        assert_eq!(review_calls.len(), 2);
+        assert!(
+            review_calls
+                .iter()
+                .all(|(count, incognito, _)| *count == 1 && *incognito)
+        );
+        let review_prompts =
+            review_calls.iter().map(|(_, _, prompt)| prompt.clone()).collect::<Vec<_>>();
         assert!(review_prompts[0].contains("security"));
         assert!(review_prompts[1].contains("sre"));
         assert!(
@@ -1858,6 +1864,7 @@ mod tests {
             args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
 
         let seen = Arc::new(Mutex::new(Vec::<(bool, ThinkingLevel)>::new()));
+        let seen_for_query = Arc::clone(&seen);
         let responses = Arc::new(Mutex::new(VecDeque::from([
             String::from(
                 "SEVERITY: LOW\nLocation: Architecture.md / Reliability\nProblem: No additional issues found in Architecture.md.\n",
@@ -1884,7 +1891,7 @@ mod tests {
                 ..test_query_config()
             },
             &move |_prompt, _providers, config| {
-                let seen = Arc::clone(&seen);
+                let seen = Arc::clone(&seen_for_query);
                 let responses = Arc::clone(&responses);
                 let config = config.clone();
                 async move {
