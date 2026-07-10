@@ -1768,9 +1768,18 @@ impl NativeTuiHarness {
                 // startup splash under the recorder's headless PTY — the SAME binary +
                 // backend reach the composer + Approval dialog + marker under a bare
                 // `pty.fork()`).
+                // NO_ANIMATION=1 is a REAL amp env var (verified in the binary:
+                // detectAnimationSupport() returns "disabled" when it is set). Under
+                // the recorder's headless portable_pty PTS, amp's frame-delta welcome
+                // ANIMATION never converges (Bug #1, verified first-hand) so its Ink
+                // TUI stalls on the "Orb" splash and never mounts the composer. With
+                // the animation DISABLED, amp paints a static welcome and mounts the
+                // interactive composer ("? for shortcuts" appears) under the SAME
+                // recorder PTY — the prerequisite for the prompt to be accepted +
+                // submitted (client_append_user_msg) and the Approval dialog to render.
                 Ok(format!(
                     "AH_CMDTRACE_DISABLE_SHIM=1 STACKABLE_HOOKS_LOG=0 AH_CMDTRACE_LOG=0 \
-                     AMP_SKIP_UPDATE_CHECK=1 \
+                     AMP_SKIP_UPDATE_CHECK=1 NO_ANIMATION=1 \
                      AMP_LOG_LEVEL=debug AMP_LOG_FILE={} \
                      HOME={} USERPROFILE={} AMP_HOME={} AMP_URL={} \
                      AMP_API_KEY=test-session \
@@ -2728,6 +2737,48 @@ impl NativeTuiHarness {
             .unwrap_or(false)
     }
 
+    /// Reconstruct the CURRENT vt100 screen text from the recorder's live `.ahr`
+    /// file (the recorder writes `Data`/`Resize` records incrementally as the
+    /// wrapped agent paints its PTY). Returns the screen as plain text so the
+    /// harness can gate injection on WHAT AMP ACTUALLY RENDERED (a SCREEN gate),
+    /// mirroring `drive_amp.py`'s "wait until the composer is visible" gate rather
+    /// than a protocol-only (framelog) gate. Empty/absent `.ahr` reads as `None`.
+    fn recorder_screen_text(&self) -> Option<String> {
+        use ah_agents::native_tui_question::{ScreenSize, screen_from_bytes};
+        let ahr = self.ahr_output_file.as_ref()?;
+        let mut reader = ah_recorder::AhrReader::new(ahr).ok()?;
+        let events = reader.read_all_events().ok()?;
+        let mut acc: Vec<u8> = Vec::new();
+        let mut size = ScreenSize::default();
+        for event in events {
+            match event {
+                ah_recorder::AhrEvent::Resize { cols, rows, .. } => {
+                    size = ScreenSize::new(cols, rows);
+                }
+                ah_recorder::AhrEvent::Data { data, .. } => acc.extend_from_slice(&data),
+                _ => {}
+            }
+        }
+        if acc.is_empty() {
+            return None;
+        }
+        Some(screen_from_bytes(&acc, size).screen().contents())
+    }
+
+    /// True when the recorder's live screen shows amp's MOUNTED interactive
+    /// composer — the point at which typed keystrokes reach the input box and a
+    /// separate Enter submits the turn. amp's composer footer renders
+    /// "? for shortcuts" (and a context indicator) once mounted; the input box
+    /// prompt glyph `›` is also a mounted-composer marker.
+    fn amp_composer_visible(&self) -> bool {
+        self.recorder_screen_text()
+            .map(|s| {
+                let l = s.to_lowercase();
+                l.contains("for shortcuts") || s.contains('›') || s.contains('▌')
+            })
+            .unwrap_or(false)
+    }
+
     /// RA-Amp: inject the prompt into amp's Ink composer GATED on amp's actual
     /// composer readiness, using the harness's STANDARD input path
     /// (`send_pty_input` → `send_recorder_input`), NOT a custom injector.
@@ -2766,21 +2817,46 @@ impl NativeTuiHarness {
         } else {
             warn!(
                 "RA-Amp: amp engine did not connect within {engine_cap:?}; injecting anyway \
-                 (the framelog gate below will retry until the composer accepts the line)"
+                 (the SCREEN gate below waits for the composer to actually render)"
             );
         }
-        // (2) Warm-up: drive bare Space keystrokes CONTINUOUSLY (~every 600ms) for a
-        // POC-matching warm-up window. This mirrors `drive_amp.py`, which spams Space
-        // from ~2-16s: amp's Ink render loop paints its animated first-run splash and
-        // only exposes an interactive composer several seconds in; the continuous
-        // input keeps the loop pumping and clears the splash overlay so the composer
-        // is ready by the time the prompt is typed. amp's composer treats these bare
-        // Spaces as no-ops (they are cleared on submit).
-        let warmup = Duration::from_secs(8);
-        let warmup_started = std::time::Instant::now();
-        while warmup_started.elapsed() < warmup {
-            let _ = self.send_recorder_input_raw(" ");
-            tokio::time::sleep(Duration::from_millis(600)).await;
+        // (2) SCREEN gate (best-effort): wait until the recorder's live vt100
+        // screen actually shows amp's MOUNTED composer (its "? for shortcuts"
+        // footer / input-box glyph) — a WHAT-AMP-RENDERED gate, not merely a
+        // protocol/framelog signal. This mirrors `drive_amp.py`, which types the
+        // prompt only after the welcome is gone and the composer is visible.
+        //
+        // With NO_ANIMATION=1 (set in the amp launch env) amp's frame-delta welcome
+        // animation is disabled, so amp paints a STATIC welcome and DOES mount the
+        // interactive composer under the recorder's headless PTY — verified
+        // first-hand by decoding the .ahr: the recording shows the mounted composer
+        // ("Welcome to Amp", "? for shortcuts") echoing the injected prompt, then
+        // the "Approval Required" dialog. (Under the OLD animated welcome the Ink
+        // loop never converged and the composer never mounted — Bug #1.)
+        //
+        // Caveat (verified): the recorder's `AhrWriter` buffers PTY output into
+        // blocks and flushes only when a block fills, so the live .ahr on disk LAGS
+        // amp's real screen by a few seconds. This gate therefore reads a slightly
+        // stale screen and may not observe the composer within the cap even though
+        // amp has mounted it. That is fine: it is a settle-wait, and the
+        // AUTHORITATIVE submit proof is the framelog `client_append_user_msg` gate
+        // in step (3), which retries until amp accepts + submits the turn.
+        let composer_cap = Duration::from_secs(30);
+        let composer_started = std::time::Instant::now();
+        while !self.amp_composer_visible() && composer_started.elapsed() < composer_cap {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        if self.amp_composer_visible() {
+            info!(
+                "RA-Amp: amp composer VISIBLE on the recorder screen after {:?}; injecting prompt",
+                composer_started.elapsed()
+            );
+        } else {
+            warn!(
+                "RA-Amp: amp composer not yet visible on the (buffered, lagging) live .ahr within \
+                 {composer_cap:?}; injecting anyway — the framelog submit gate below retries until \
+                 amp accepts + submits the turn (client_append_user_msg)"
+            );
         }
 
         // (3) Inject the prompt via the STANDARD path, then confirm it landed by
@@ -2925,11 +3001,38 @@ impl NativeTuiHarness {
                 // complete. Hold for the harness `timeout` before tearing down.
                 drop(rx_guard);
                 info!(
-                    "native-TUI auto-answer without an event stream: dwelling {:?} to let the \
+                    "native-TUI auto-answer without an event stream: dwelling up to {:?} to let the \
                      recorder pipe detect + answer the dialog and the agent continue",
                     self.timeout
                 );
-                tokio::time::sleep(self.timeout).await;
+                // Poll for the round-trip's COMPLETION evidence and return as soon
+                // as it lands, instead of always sleeping the full `timeout`. For
+                // Amp the definitive completion is: the leased tool ran — the marker
+                // file exists AND the proxy framelog carries amp's own
+                // `executor_tool_result` (status done). Exiting early once that
+                // evidence is present keeps the test bounded (the full flat sleep
+                // otherwise burns the whole `timeout` even though the round-trip
+                // finished seconds after the pipe answered). If the evidence never
+                // appears we still dwell the full window so the caller's .ahr/marker
+                // verdict reports the true residual.
+                let deadline = std::time::Instant::now() + self.timeout;
+                let marker_path = self.working_dir.join("amp-marker");
+                loop {
+                    let done = matches!(self.agent_type, AgentType::Amp)
+                        && marker_path.exists()
+                        && self.amp_framelog_contains("executor_tool_result");
+                    if done {
+                        info!(
+                            "native-TUI auto-answer: round-trip completion evidence present \
+                             (marker + executor_tool_result); ending dwell early"
+                        );
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
                 return Ok(Vec::new());
             }
             anyhow::bail!("Event receiver not available");

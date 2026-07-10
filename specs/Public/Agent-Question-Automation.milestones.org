@@ -1856,12 +1856,18 @@
        =onUserMessageSendPending= — vs the =pty.fork()= baseline (=append=1, lease=2=). So a
        mounted composer's injected keystrokes still don't become a submitted user message
        under the recorder, for a reason not yet understood.
-     The e2e is an HONEST tracked-skip; =recognize_amp_approval= + the backend + the answer
-     path are all proven. VERDICT: full recorder-pipe parity is a LARGER, MULTI-PART effort
-     (a render-cadence fix or a =NO_ANIMATION= mount workaround for Bug #1, PLUS diagnosing
-     Bug #2's submission gap) — NOT the single focused change the deliverable premised. The
-     amp round-trip is genuinely proven end-to-end via the POC =pty.fork()= path
-     (=real_amp_approval_roundtrip=); only the recorder composition carries these two bugs.
+     =recognize_amp_approval= + the backend + the answer path are all proven.
+     RESOLVED (2026-07-10 — the e2e is now a GENUINE PASS, verified first-hand; see the
+     =e2e_native_tui_amp_approval_real_agent= verification entry below): Bug #1 fixed with
+     =NO_ANIMATION=1= (mounts the composer under the recorder), and Bug #2 turned out to be
+     a TIMING ARTIFACT — once the prompt injection is SCREEN-gated on the mounted composer
+     (not the framelog), amp accepts+submits the turn and the full round-trip completes
+     through AH's production recorder pipe (dialog rendered → =recognize_amp_approval=
+     answers "Allow Once" → =executor_tool_result{done}= → marker). Fix is amp-scoped in
+     =native_tui_harness.rs= (no core =record.rs= change); Codex+Copilot re-pass. So full
+     recorder-pipe parity WAS achievable with a focused, amp-scoped change after all —
+     Deliverable 2 is COMPLETE. (The POC =pty.fork()= path =real_amp_approval_roundtrip=
+     also remains green.)
 *** Verification
     - test_name: real_amp_approval_roundtrip
       description: Real Amp renders its NATIVE local-TUI "Approval Required" dialog (permission rule → ask, so it BLOCKS — not a self-approval), the answer selects "Allow Once", amp RUNS the leased Bash tool (executor_tool_result status:done, exitCode:0) and the marker lands; LLM mocked only. GENUINE POC ROUND-TRIP, verified first-hand (independent 57s re-run; amp.cap + framelog + marker decoded). RivetKit thread-actor protocol reverse-engineered + implemented in crates/amp-poc-backend/ (BARE engine unit-tested). PARITY NUANCE: the live answer is injected by the POC PTY driver; AH's production recognize_amp_approval is validated against the real frame (unit test) but not yet composed into the live pipe. Remaining: drive amp under AH's native-TUI recorder pipe + fold the protocol into llm-api-proxy.
@@ -1872,6 +1878,6 @@
       status: passing
       file: crates/llm-api-proxy/tests/amp_backend.rs
     - test_name: e2e_native_tui_amp_approval_real_agent
-      description: Deliverable 2 — drive real amp UNDER AH's production native-TUI recorder pipe (AMP_URL→proxy amp backend, permissions:[{Bash,ask}]) so recognize_amp_approval answers the live "Approval Required" dialog in place of drive_amp.py. Infrastructure + fixes landed (--no-monitoring eliminates the LD_PRELOAD command-trace shim flood that AH_CMDTRACE_DISABLE_SHIM=1 does NOT stop; readiness-gated prompt injection via the standard send_pty_input path; update-check skipped). HONEST TRACKED-SKIP: amp's Ink TUI stalls on its startup splash under `ah agent record`'s headless PTS and never exposes a composer (decoded .ahr is splash-only), so the prompt is dropped → no tool_lease → no dialog. Decisive control: the SAME binary+backend+drive_amp.py under a bare pty.fork() (which answers ZERO terminal queries — only Space/prompt/CR/^C) completes the full round-trip. So the residual is a recorder-PTY-specific behavior, NOT a missing terminal-query responder (that guess is refuted). Candidates not yet isolated: Space-warmup injection not landing/timed via the recorder, the recorder's DSR reply desyncing amp's Ink parser, or PTY termios/size differences. Needs a careful recorder-PTY diagnosis. NOT a fake pass.
-      status: partial
+      description: Deliverable 2 — real amp driven UNDER AH's PRODUCTION native-TUI recorder pipe (`ah agent record --native-tui-auto-answer --agent-software amp`, AMP_URL→proxy amp backend, permissions:[{Bash,ask}]): recognize_amp_approval detects the live "Approval Required" dialog and answers "Allow Once" — NO drive_amp.py, NO scenario-hardcoded answer. GENUINE PASS (2026-07-10, verified first-hand by an independent re-run: `test result: ok. 1 passed`, NO tracked-skip; the recorder .ahr decode recognized prompt="Approval Required" kind=Choice{Allow Once focused+selected,…}, marker landed, framelog client_append_user_msg→tool_lease→executor_tool_result{status:done}). Since amp BLOCKS on the ask-permission gate and the ONLY answerer is AH's recorder pipe, the landed marker proves AH's pipe answered. ROOT CAUSE of the prior stall, now RESOLVED: (Bug #1) amp's frame-delta "Welcome to Amp" animation never converged under the recorder's read cadence so the composer never mounted — fixed by NO_ANIMATION=1 (a REAL amp env var, verified in-binary: detectAnimationSupport→"disabled"); (Bug #2) was a TIMING ARTIFACT — with the composer mounted + prompt injection SCREEN-gated (wait for amp's composer to actually render before typing, mirroring drive_amp.py) amp accepts+submits the turn (2 attempts, ~11s). Fix is amp-scoped in native_tui_harness.rs (NO_ANIMATION env + recorder_screen_text/amp_composer_visible screen-gate in send_amp_prompt_readiness_gated, AgentType::Amp-dispatched only); NO core record.rs change. Codex + Copilot native-TUI e2es re-pass (no regression). Injection plumbing + PTY setup were proven identical to pty.fork() (strace/ioctl) — refuted earlier query/geometry/TTY/PTY-property/cap theories.
+      status: passing
       file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs
