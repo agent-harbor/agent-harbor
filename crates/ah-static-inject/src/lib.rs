@@ -60,6 +60,15 @@ pub mod elf_loader;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use elf_loader::{LoadedImage, RelocStats, inject_runtime, spawn_and_inject};
 
+/// SBI-M4a external ptrace execve-supervisor: stay attached as the tracer of a
+/// static (LD_PRELOAD-immune) target and rewrite `execve`/`execveat` to a
+/// substitute image per a pluggable policy.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod supervisor;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use supervisor::{ExecDecision, ExecEvent, ExecPolicy, ExecSupervisor, SuperviseOutcome};
+
 // x86_64 syscall numbers used by the driver's convenience helpers. Kept here
 // (not behind cfg) so callers can reference them in tests regardless of host.
 /// `mmap(2)` syscall number on x86_64-linux.
