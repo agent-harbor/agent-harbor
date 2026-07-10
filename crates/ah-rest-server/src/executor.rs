@@ -5906,6 +5906,21 @@ fn image_backed_miss_reason(mode: &str) -> String {
 fn launch_layer4_build_key(session: &Session, repo_url: &str) -> Option<BranchMaintenanceKey> {
     let ref_name = launch_layer4_ref_name(session)?;
     let (environment, artifact_kind) = launch_layer4_environment(session)?;
+    // Only ask the command-backed Layer-4 build bridge for combinations it
+    // actually supports (`branch_maintenance_command_builder.rs::
+    // backend_for_request`).  For local (`LocalHost`) runtimes there is no
+    // image to build — the launcher falls back to a filesystem-snapshot
+    // selector, which is the correct semantic anyway.  Without this guard,
+    // every M66-style local session's `startingPointFallbackReason`
+    // surfaced a noisy "unsupported Layer-4 build target: environment kind
+    // LocalHost" error even though the fallback path was intentional; the
+    // reason string then leaked into the CLI's session-list output and
+    // masked the fact that the session was live.  Environment selection
+    // (`session_runtime_selector`, `dirty_mode_requires_source_only_delta`)
+    // is unaffected — this is scoped strictly to the build-on-miss key.
+    if environment.kind == StartingPointExecutionEnvironmentKind::LocalHost {
+        return None;
+    }
     Some(BranchMaintenanceKey {
         project: launch_layer4_project(session, repo_url),
         repo_url: repo_url.to_string(),
