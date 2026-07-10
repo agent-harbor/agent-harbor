@@ -2087,7 +2087,7 @@
 
 ** M14: Strong ~ah branch~ isolation + cleanup integration test
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M13 M15 M16 M17
    :complexity: large
    :external_prereqs: Cloud-VM-Incus-Test-Harness.md
@@ -2105,41 +2105,62 @@
     it gates on this workstation, and in the Linux/Incus CI lane.
 
 *** Deliverables
-    - [ ] Multi-branch fixture: create N branches from one workspace; assert each
-      gets its own isolated view (own snapshot/mount, own intent row).
-    - [ ] In-branch RPC program: launch tmux (RPC-equipped) inside branch A, send
+    - [x] Multi-branch fixture: create N branches from one workspace; assert each
+      gets its own isolated view (own snapshot/mount, own intent row). Local lane:
+      N git-worktree branches via ~ah branch create --json~ (distinct exec_path +
+      branch_id each); ledger lane: N ~AgentfsBranch~ intent rows, one per branch.
+    - [-] In-branch RPC program: launch tmux (RPC-equipped) inside branch A, send
       commands over its control socket, and capture the resulting filesystem/
-      process side effects.
-    - [ ] Visibility asymmetry: the tmux-driven side effects are observable via
-      the branch-state inspection tools (~ah branch list~/inspect, snapshot diff)
-      but are NOT visible on the host filesystem/process table, and NOT visible
-      from sibling branch B — cross-branch isolation is asserted, not assumed.
-    - [ ] Interleaving: alternate RPC-driven side effects inside the branch with
-      ~ah branch exec~-driven side effects and assert both converge in the same
-      branch view and stay out of the host/sibling views.
-    - [ ] Obligation-before-cleanup: assert (via M13's ledger) that every branch
-      has a live, pre-terminal cleanup intent WHILE it exists.
-    - [ ] Cleanup verification: delete the branches and assert the expected
-      resources (snapshots, mounts, tmux processes, containers) are actually gone
-      on the substrate AND every intent reached ~confirmed_gone~ — with a
-      leak-scan (the M5/M6 candidate collector) reporting zero residue afterward.
+      process side effects. Implemented in the env-gated live lane
+      (~e2e_branch_tmux_in_container_isolation_live~, ~AH_M14_RUN_LIVE=1~ over the
+      M15 Tart+Incus substrate); the default local lane uses an in-branch-process
+      stand-in (a subprocess whose cwd IS the branch view). The real
+      tmux-over-control-socket rung was NOT run live on this workstation (see note
+      on the first verification entry).
+    - [x] Visibility asymmetry: side effects are observable via branch-state
+      inspection (~git status~ in the branch view) but NOT visible from the host
+      (source workspace) and NOT from sibling branch B — asserted with absolute-
+      path existence checks against the other two views (not assumed). NOTE: the
+      local git-worktree lane proves *workspace-view* isolation; the stronger host
+      *process-table / mount-namespace* invisibility is the live-container lane.
+    - [x] Interleaving: alternate RPC-style (cwd-in-branch subprocess) side effects
+      with ~ah branch create --exec~-driven side effects; assert both converge in
+      the same branch view and stay out of the host/sibling views.
+    - [x] Obligation-before-cleanup: assert (via M13's ledger) that every branch
+      has a live, pre-terminal cleanup intent WHILE it exists, recorded
+      identity-less BEFORE allocation (record-before-allocate ordering).
+    - [x] Cleanup verification: delete the branches and assert every intent reached
+      ~confirmed_gone~ (incl. a crashed-delete orphan reaped by owning-branch id
+      via the shared reconciler), the substrate (control-transport inventory) is
+      empty, and the M5/M6 candidate collector reports zero residue afterward. The
+      real container/tmux-process teardown is the live lane.
 
 *** Verification
     - test_name: e2e_branch_side_effects_visible_in_branch_invisible_on_host
       description: tmux/RPC and ah branch exec side effects inside a branch are observable via branch-state inspection but absent from the host and from sibling branches (cross-branch + host isolation)
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/branch_m14_e2e.rs
+      notes: Ran + passed locally (AH_TEST_RESOURCE_GUARD=1). N=2 git-worktree branches from one workspace; a cwd-in-branch (RPC-style) write AND an exec-style write both land in branch A's view (seen by `git status`) and are absent from BOTH the source workspace and sibling branch B (absolute-path checks — real cross-branch/host isolation, not a tautology). The STRONGER host process-table / mount-namespace invisibility via real tmux-in-Incus is the env-gated `e2e_branch_tmux_in_container_isolation_live` rung, which is PENDING here (not run live on this macOS workstation; detect-and-skips by default). Run recipe: `AH_M14_RUN_LIVE=1 AH_TEST_RESOURCE_GUARD=1 cargo test -p ah-cli --test branch_m14_e2e e2e_branch_tmux_in_container_isolation_live -- --nocapture`.
     - test_name: e2e_branch_cleanup_discharges_obligation_no_residue
       description: After deleting all branches every M13 intent reaches confirmed_gone, the substrate shows no leftover snapshots/mounts/containers, and the leak-scan reports zero residue
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/branch_m14_e2e.rs
+      notes: Ran + passed locally against a real SQLite ledger + the real AgentFsBranchProvider + Reconciler. 3 clean confirm-before-terminal deletes + 1 crashed-delete orphan reaped by owning-branch id (shared reaper, confirmed_gone via list-back); control-transport inventory empty; all AgentfsBranch intents terminated; `collect_cleanup_candidates` (M5/M6) reports zero residue.
     - test_name: e2e_branch_obligation_present_before_cleanup
       description: While a branch exists its cleanup intent is live and pre-terminal; the obligation is provably recorded before the branch's side effects are observable
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/branch_m14_e2e.rs
+      notes: Ran + passed locally. N=3 branches each commit an identity-less `creating` intent (queryable in list_active) BEFORE the identity write-back, then stay Running (pre-terminal, non-terminal) while the branch exists.
     - test_name: e2e_branch_stacks_with_sandbox_and_agent
       description: A branch composes with ah agent sandbox and ah <agent> — the agent runs inside the branch (writes isolated to the branch view; the sandbox reuses AH_BRANCH_ID with no explicit --branch), proving branch+sandbox+agent stacking (shared with M17)
       status: pending
+      file: crates/ah-cli/tests/branch_m14_e2e.rs
+      notes: DOWNGRADED from passing by adversarial verification — the rung name promises full sandbox+agent stacking but the sandbox arm does NOT assert on this host. What IS proven (always-run, passing): `ah branch create --exec` runs an agent inside the branch that inherits AH_BRANCH_ID (minted `branch-…`) + AH_BRANCH_EXEC_PATH (== its cwd) and whose write lands in the branch view, not the host (exec-agent contract + auto-detect key export). What is DEFERRED: full `ah agent sandbox`-in-branch execution. The real nested `ah agent sandbox` was OBSERVED auto-detecting the injected AH_BRANCH_ID ("Reusing existing Git worktree … branch_id=branch-…", no --branch flag) — the reuse code path is entered — but it then ERRORS ("Git worktree path 'branch-…' does not exist": the git provider expects the id to already resolve to a worktree path), so the best-effort sandbox arm falls to a non-asserting `else` branch and the passing outcome rests solely on the exec-agent contract. Re-mark `passing` only once the local `ah agent sandbox` git provider resolves an injected AH_BRANCH_ID to its worktree (or the live-substrate lane runs the sandbox arm end-to-end).
     - test_name: e2e_branch_pre_post_create_hooks_run_and_gate
       description: With a repo [branch] config, pre-create runs on the host before allocation (a failing pre-create aborts with NO resource/intent) and post-create runs inside the branch after allocation (effect visible only in the branch view); the repo-scope hook is consent-gated and sandbox-confined
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/branch_m14_e2e.rs
+      notes: Ran + passed locally. pre-create runs in the source workspace before allocation; post-create runs inside the branch (effect only in the branch view, not the host); a failing pre-create aborts with no worktree allocated; a repo-scope [branch] hook fails closed without consent and runs with AH_BRANCH_TRUST_REPO_HOOKS=1 (its effect confined to the branch view).
 
 ** M15: Tart + Incus local substrate lane (macOS-runnable container harness)
    :PROPERTIES:
