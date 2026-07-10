@@ -359,6 +359,55 @@ fn runtime_supports_plain_progress(runtime_bin: &str) -> bool {
         .unwrap_or(runtime_bin == "docker")
 }
 
+/// Best-effort lookup for a locally materialized devcontainer image by AH cache key.
+///
+/// This is intentionally independent from the JSON cache index: if a process is
+/// interrupted after `docker build` has produced the image but before the index
+/// update is persisted, the next materialization can recover from the OCI label
+/// instead of rebuilding a large starting-point image.
+pub fn find_devcontainer_image_by_cache_key(
+    runtime_bin: &str,
+    cache_key: &str,
+    preferred_tag: Option<&str>,
+) -> Option<String> {
+    let label_filter = format!("label={AGENT_HARBOR_CACHE_KEY_LABEL}={cache_key}");
+    let output = Command::new(runtime_bin)
+        .args([
+            "images",
+            "--filter",
+            &label_filter,
+            "--format",
+            "{{.Repository}}:{{.Tag}}",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    select_devcontainer_cache_image_reference(
+        &String::from_utf8_lossy(&output.stdout),
+        preferred_tag,
+    )
+}
+
+fn select_devcontainer_cache_image_reference(
+    raw: &str,
+    preferred_tag: Option<&str>,
+) -> Option<String> {
+    let candidates: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter(|line| !line.ends_with(":<none>") && *line != "<none>:<none>")
+        .collect();
+    if let Some(preferred) = preferred_tag {
+        if candidates.contains(&preferred) {
+            return Some(preferred.to_string());
+        }
+    }
+    candidates.first().map(|candidate| (*candidate).to_string())
+}
+
 #[derive(Debug)]
 struct RuntimeBuildOutput {
     exit_success: bool,
@@ -2500,6 +2549,25 @@ tags = ["latest"]
         assert!(
             !podman_args.contains(&"--progress=plain".to_string()),
             "do not assume every OCI runtime accepts Docker's progress flag"
+        );
+    }
+
+    #[test]
+    fn cache_key_image_reference_selection_prefers_expected_tag() {
+        let raw = "\
+other-repo:old
+demo-dc:<none>
+demo-dc:startingpoint-abc123
+";
+        let selected =
+            select_devcontainer_cache_image_reference(raw, Some("demo-dc:startingpoint-abc123"));
+        assert_eq!(selected.as_deref(), Some("demo-dc:startingpoint-abc123"));
+
+        let fallback = select_devcontainer_cache_image_reference(raw, Some("missing:tag"));
+        assert_eq!(
+            fallback.as_deref(),
+            Some("other-repo:old"),
+            "a valid labeled image should still be reusable when the preferred tag was retagged"
         );
     }
 

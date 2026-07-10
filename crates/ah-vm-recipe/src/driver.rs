@@ -30,7 +30,7 @@ use crate::cache::{
 };
 use crate::docker::{
     AGENT_HARBOR_CACHE_KEY_LABEL, DockerBuildOptions, build_devcontainer_image,
-    materialize_stage_share_context,
+    find_devcontainer_image_by_cache_key, materialize_stage_share_context,
 };
 use crate::expr::{Context as ExprContext, Expr};
 use crate::schema::{BaseFlavor, BaseKind, Recipe, Stage, StageShare};
@@ -179,6 +179,15 @@ pub struct BuildOutcome {
     /// `--from-stage X` selective-invalidation reporting) can pin
     /// the chain in `ah vm inspect` output without recomputing.
     pub stage_cache_keys: Vec<(usize, CacheKey)>,
+}
+
+struct DevcontainerCacheRecovery<'a> {
+    recipe: &'a Recipe,
+    opts: &'a BuildOptions,
+    cache_key: &'a CacheKey,
+    stage_cache_keys: Vec<(usize, CacheKey)>,
+    base_image_digest: &'a str,
+    full_tag: &'a str,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -1080,10 +1089,30 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             recipe.base.flavor,
         );
         let full_tag = format!("{image_name_base}:{tag}");
+        let runtime_bin = ah_vm::backends::docker::DockerOrchestrator::detect()
+            .map(|orch| orch.runtime_bin().to_string())
+            .unwrap_or_else(|| "docker".to_string());
+
+        if let Some(outcome) = self.recover_devcontainer_cache_hit_from_image_label(
+            DevcontainerCacheRecovery {
+                recipe,
+                opts,
+                cache_key: &cache_key,
+                stage_cache_keys: stage_cache_keys.clone(),
+                base_image_digest: &base_image_digest,
+                full_tag: &full_tag,
+            },
+            |key, preferred_tag| {
+                find_devcontainer_image_by_cache_key(&runtime_bin, key, preferred_tag)
+            },
+            |image_name| devcontainer_image_size_with_runtime(&runtime_bin, image_name),
+        ) {
+            return Ok(outcome);
+        }
 
         let dc_opts = DockerBuildOptions {
             build_context_dir: Some(self.work_dir.join(format!("{}-ctx", recipe.recipe.name))),
-            runtime_bin: None,
+            runtime_bin: Some(runtime_bin.clone()),
             render_only: false,
             build_args: std::collections::HashMap::new(),
             labels: std::collections::BTreeMap::from([(
@@ -1150,7 +1179,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         let image_size = if outcome.build_skipped {
             None
         } else {
-            devcontainer_image_size(&full_tag)
+            devcontainer_image_size_with_runtime(&runtime_bin, &full_tag)
         };
         Ok(BuildOutcome {
             image_name: full_tag,
@@ -1163,6 +1192,63 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             cache_hit: false,
             stages,
             stage_cache_keys,
+        })
+    }
+
+    fn recover_devcontainer_cache_hit_from_image_label<F, G>(
+        &self,
+        context: DevcontainerCacheRecovery<'_>,
+        lookup: F,
+        image_size_lookup: G,
+    ) -> Option<BuildOutcome>
+    where
+        F: FnOnce(&str, Option<&str>) -> Option<String>,
+        G: FnOnce(&str) -> Option<VmImageSize>,
+    {
+        if context.opts.no_cache || context.opts.from_stage.is_some() {
+            return None;
+        }
+        let image_name = lookup(context.cache_key, Some(context.full_tag))?;
+        if let Some(cache) = &self.cache {
+            if let Err(error) = cache.put(context.cache_key, &image_name) {
+                tracing::warn!(
+                    cache_key = %context.cache_key,
+                    image = %image_name,
+                    error = %error,
+                    "failed to repair devcontainer cache index from OCI image label"
+                );
+            }
+        }
+        let image_size = image_size_lookup(&image_name);
+        self.write_cache_hit_report(
+            context.cache_key,
+            &BuildReport {
+                schema_version: 1,
+                outcome: "cache-hit".to_string(),
+                image_name: image_name.clone(),
+                cache_key: context.cache_key.clone(),
+                cache_hit: true,
+                backend: "docker".to_string(),
+                arch: self.arch.clone(),
+                base_image: context.recipe.base.image.clone(),
+                base_image_digest: context.base_image_digest.to_string(),
+                image_actual_size_bytes: image_size.and_then(|size| size.actual_bytes),
+                image_logical_size_bytes: image_size.and_then(|size| size.logical_bytes),
+                failure: None,
+                stages: Vec::new(),
+            },
+        );
+        Some(BuildOutcome {
+            image_name,
+            cache_key: context.cache_key.clone(),
+            backend: "docker".to_string(),
+            arch: self.arch.clone(),
+            base_image: context.recipe.base.image.clone(),
+            base_image_digest: context.base_image_digest.to_string(),
+            image_size,
+            cache_hit: true,
+            stages: Vec::new(),
+            stage_cache_keys: context.stage_cache_keys,
         })
     }
 }
@@ -1193,8 +1279,11 @@ fn recipe_for_build_target(recipe: &Recipe, target: BuildTarget) -> Recipe {
     }
 }
 
-fn devcontainer_image_size(image_name: &str) -> Option<VmImageSize> {
-    let docker = ah_vm::backends::docker::DockerOrchestrator::detect()?;
+fn devcontainer_image_size_with_runtime(
+    runtime_bin: &str,
+    image_name: &str,
+) -> Option<VmImageSize> {
+    let docker = ah_vm::backends::docker::DockerOrchestrator::with_runtime(runtime_bin);
     match docker.image_size(image_name) {
         Ok(size) if !size.is_empty() => Some(size),
         _ => None,
@@ -1856,6 +1945,26 @@ user = "admin"
 name = "second"
 script = "second.sh"
 user = "admin"
+
+[output]
+tags = ["latest"]
+"#;
+
+    const DEVCONTAINER_RECIPE: &str = r#"
+[recipe]
+name = "demo-dc"
+description = "demo devcontainer"
+output_image_pattern = "demo-dc"
+
+[base]
+kind = "devcontainer"
+image = "agent-harbor-nixos-devcontainer-base:latest"
+family = "linux-nixos-24.11"
+
+[[stage]]
+name = "bootstrap"
+script = "bootstrap.sh"
+user = "root"
 
 [output]
 tags = ["latest"]
@@ -3110,6 +3219,80 @@ tags = ["latest"]
             latest_report["outcome"],
             "cache-hit",
             "latest report should describe the most recent invocation; diagnostic log: {}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn devcontainer_label_recovery_repairs_cache_index_and_reports_hit() {
+        let log_path = test_log_path("devcontainer-label-cache-recovery");
+        let recipe = Recipe::from_str(DEVCONTAINER_RECIPE).unwrap();
+        let mock = Arc::new(MockOrchestrator::new());
+        let cache_dir = tempfile::tempdir().unwrap();
+        let work_dir = tempfile::tempdir().unwrap();
+        let driver: RecipeDriver<MockOrchestrator> =
+            RecipeDriver::new(mock.clone(), work_dir.path().to_path_buf())
+                .with_cache(ImageCache::open_at(cache_dir.path().to_path_buf()).unwrap());
+        let cache_key = "cache-key-123".to_string();
+        let recovered_image = "demo-dc:startingpoint-abc123";
+
+        let outcome = driver.recover_devcontainer_cache_hit_from_image_label(
+            DevcontainerCacheRecovery {
+                recipe: &recipe,
+                opts: &BuildOptions::default(),
+                cache_key: &cache_key,
+                stage_cache_keys: vec![(0, "stage-key-123".to_string())],
+                base_image_digest: "sha256:test-base",
+                full_tag: recovered_image,
+            },
+            |observed_key, preferred_tag| {
+                assert_eq!(observed_key, "cache-key-123");
+                assert_eq!(preferred_tag, Some(recovered_image));
+                Some(recovered_image.to_string())
+            },
+            |_| {
+                Some(VmImageSize {
+                    actual_bytes: Some(4096),
+                    logical_bytes: Some(8192),
+                })
+            },
+        );
+        let repaired_cache = ImageCache::open_at(cache_dir.path().to_path_buf())
+            .unwrap()
+            .get(&cache_key)
+            .unwrap();
+        let latest_report_path = work_dir.path().join("build-report.json");
+        let latest_report_raw = std::fs::read_to_string(&latest_report_path).unwrap_or_default();
+        write(
+            &log_path,
+            &format!(
+                "outcome={outcome:?}\nrepaired_cache={repaired_cache:?}\nlatest_report={latest_report_raw}\nmock_calls={:?}\n",
+                mock.calls()
+            ),
+        );
+
+        let outcome = outcome.unwrap_or_else(|| {
+            panic!(
+                "labeled devcontainer image should be recovered as a cache hit; diagnostic log: {}",
+                log_path.display()
+            )
+        });
+        assert!(outcome.cache_hit, "diagnostic log: {}", log_path.display());
+        assert_eq!(outcome.image_name, recovered_image);
+        assert_eq!(outcome.stages.len(), 0);
+        assert_eq!(
+            repaired_cache.as_deref(),
+            Some(recovered_image),
+            "recovered image must repair the JSON cache index; diagnostic log: {}",
+            log_path.display()
+        );
+        let latest_report: serde_json::Value =
+            serde_json::from_str(&latest_report_raw).expect("latest build report JSON");
+        assert_eq!(latest_report["outcome"], "cache-hit");
+        assert_eq!(latest_report["image_name"], recovered_image);
+        assert!(
+            !mock.calls().iter().any(|call| call.starts_with("create_vm")),
+            "recovery must not allocate a build VM/container; diagnostic log: {}",
             log_path.display()
         );
     }
