@@ -61,7 +61,7 @@ Work through deliverables in order. After completing one, check it [x] in the mi
 
 ## 1.1
 
-- commits: `06b0f32` (`crates/ah-cli/src/spec.rs`, `.ah/backlog.md`)
+- commits: `06b0f32`, `039ab8015` (`crates/ah-cli/src/spec.rs`, `.ah/backlog.md`)
 - closed: partial implementation for `5.1` landed in `crates/ah-cli/src/spec.rs`; added reviewer-spec parsing, persona prompt population, isolated per-review dispatch, off-topic retry, and the four milestone-named tests.
 - tests: before `0/4` targeted M3 tests run in this session; after `0/4` completed yet because `cargo check -p ah-cli --tests` / `just test-rust-single ...` are still build-bound and not finished cleanly in this session.
 - new issues: serial verification is still required; avoid parallel `just test-rust-single ...` runs because the workspace build/test lock contention obscures signal.
