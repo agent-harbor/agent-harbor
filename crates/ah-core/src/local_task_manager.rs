@@ -1704,9 +1704,8 @@ impl GenericLocalTaskManager {
 
         let mut cmd_args = vec![
             ah_path.clone(),
-            "agent".to_string(),
-            "workspace".to_string(),
-            "prepare".to_string(),
+            "branch".to_string(),
+            "create".to_string(),
             "--json".to_string(),
             "--working-copy".to_string(),
             working_copy_arg.to_string(),

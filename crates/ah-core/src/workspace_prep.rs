@@ -142,9 +142,8 @@ pub async fn prepare_workspace_local(
     };
 
     let mut args: Vec<String> = vec![
-        "agent".to_string(),
-        "workspace".to_string(),
-        "prepare".to_string(),
+        "branch".to_string(),
+        "create".to_string(),
         "--json".to_string(),
         "--working-copy".to_string(),
         working_copy_arg.to_string(),
@@ -177,7 +176,7 @@ pub async fn prepare_workspace_local(
     tracing::debug!(
         ah = %ah_path.display(),
         ?args,
-        "PrepareWorkspace: invoking ah agent workspace prepare"
+        "PrepareWorkspace: invoking ah branch create"
     );
 
     let output = tokio::process::Command::new(&ah_path)
@@ -190,7 +189,7 @@ pub async fn prepare_workspace_local(
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("ah agent workspace prepare failed: {}", stderr));
+        return Err(format!("ah branch create failed: {}", stderr));
     }
 
     let stdout = String::from_utf8(output.stdout)

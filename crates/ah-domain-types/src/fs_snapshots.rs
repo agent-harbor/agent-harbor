@@ -85,4 +85,12 @@ pub struct WorkspacePrepareOutput {
     /// creation and task tracking.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_branch: Option<String>,
+
+    /// The provider-agnostic branch/ownership-root id minted by `ah branch
+    /// create` (M17). This is a **superset** field over the former `ah agent
+    /// workspace prepare --json` contract: it is emitted by `ah branch create`
+    /// but omitted (via `skip_serializing_if`) by any legacy caller that leaves
+    /// it `None`, keeping the remaining fields byte-compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
 }

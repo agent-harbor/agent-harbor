@@ -8,6 +8,7 @@
 //! application startup and distributed to subsystems as typed objects.
 
 use ah_config_types::ask::AskConfig;
+use ah_config_types::branch::BranchConfig;
 use ah_config_types::bundles::BundlesConfig;
 use ah_config_types::rendezvous::RendezvousConfig;
 use ah_config_types::repositories::RepositoriesConfig;
@@ -123,6 +124,14 @@ pub struct Config {
     /// `specs/Public/Configuration.md` §"[bundles.*] Sections" and
     /// `ah bundle --help` for usage details.
     pub bundles: Option<BundlesConfig>,
+
+    /// Branch/workspace lifecycle hooks (`[branch]` section).
+    ///
+    /// `pre-create` runs on the host before allocation; `post-create` runs
+    /// inside the new branch after allocation. These keys run arbitrary code and
+    /// are trust-tiered/consent-gated in `rest_branch_cmd`. See
+    /// `specs/Public/Configuration.md` §"[branch] Section".
+    pub branch: Option<BranchConfig>,
 }
 
 /// Manager Agent autonomy configuration (`[manager]` section).
@@ -403,6 +412,11 @@ impl Config {
     pub fn bundles(&self) -> Option<&BundlesConfig> {
         self.bundles.as_ref()
     }
+
+    /// Get branch/workspace lifecycle-hook configuration (`[branch]` section).
+    pub fn branch(&self) -> Option<&BranchConfig> {
+        self.branch.as_ref()
+    }
 }
 
 /// Derive the base configuration directory used for credentials and other
@@ -558,6 +572,7 @@ mod tests {
             remote: None,
             manager: None,
             bundles: None,
+            branch: None,
         };
 
         // Test subsystem access methods

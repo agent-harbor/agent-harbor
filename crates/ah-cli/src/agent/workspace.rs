@@ -24,7 +24,6 @@ use ah_local_db::{
 use anyhow::Context;
 use clap::{Args, Subcommand};
 use std::fs;
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -37,11 +36,13 @@ pub struct WorkspaceArgs {
 
 #[derive(Subcommand, Clone)]
 pub enum WorkspaceCommands {
-    /// Prepare an isolated workspace and output the path
-    Prepare(WorkspacePrepareArgs),
-    /// Tear down a workspace previously created via `prepare` using its
+    /// Tear down a workspace previously created via `ah branch create` using its
     /// cleanup token. Used by the daemon's `CleanupWorkspace` RPC and by
-    /// any caller that retains a token from `prepare --json`.
+    /// any caller that retains a token from `ah branch create --json`.
+    ///
+    /// NOTE (M17): `ah agent workspace prepare` was removed and superseded by
+    /// the provider-agnostic `ah branch create`. `cleanup` is retained as the
+    /// teardown counterpart.
     Cleanup(WorkspaceCleanupArgs),
 }
 
@@ -108,7 +109,6 @@ pub struct WorkspacePrepareArgs {
 impl WorkspaceArgs {
     pub async fn run(self, fs_snapshots: Option<FsSnapshotsType>) -> anyhow::Result<()> {
         match self.command {
-            WorkspaceCommands::Prepare(args) => args.run().await,
             WorkspaceCommands::Cleanup(args) => args.run(fs_snapshots).await,
         }
     }
@@ -210,7 +210,17 @@ fn cleanup_provider_for_explicit_request(
 }
 
 impl WorkspacePrepareArgs {
-    pub async fn run(self) -> anyhow::Result<()> {
+    /// Provider-agnostic workspace preparation core (the former
+    /// `ah agent workspace prepare` body).
+    ///
+    /// M17: this now returns the machine-readable [`WorkspacePrepareOutput`]
+    /// (with `branch_id` left `None`) instead of printing it, so `ah branch
+    /// create` can mint the branch id, record the resource obligation, run the
+    /// `[branch]` lifecycle hooks, and emit the JSON/human output itself. The
+    /// remaining fields (`exec_path`/`working_copy`/`provider`/`cleanup_token`/
+    /// `task_branch`) are produced identically to the removed command, keeping
+    /// the contract byte-compatible.
+    pub async fn prepare(self) -> anyhow::Result<WorkspacePrepareOutput> {
         tracing::info!(
             "Starting workspace preparation (mode: {:?}, provider: {:?})",
             self.working_copy,
@@ -257,25 +267,14 @@ impl WorkspacePrepareArgs {
                 None
             };
 
-            if self.json {
-                let result = WorkspacePrepareOutput {
-                    exec_path: cwd.clone(),
-                    working_copy: "in_place".to_string(),
-                    provider: "none".to_string(),
-                    cleanup_token: None,
-                    task_branch,
-                };
-                writeln!(io::stdout(), "{}", serde_json::to_string(&result)?)?;
-            } else {
-                writeln!(io::stdout(), "Prepared workspace at: {}", cwd.display())?;
-                writeln!(io::stdout(), "Working copy mode: in_place")?;
-                writeln!(io::stdout(), "Provider: none")?;
-                writeln!(io::stdout(), "Cleanup token: (none)")?;
-                if let Some(ref branch) = self.task_id {
-                    writeln!(io::stdout(), "Task branch: {}", branch)?;
-                }
-            }
-            return Ok(());
+            return Ok(WorkspacePrepareOutput {
+                exec_path: cwd.clone(),
+                working_copy: "in_place".to_string(),
+                provider: "none".to_string(),
+                cleanup_token: None,
+                task_branch,
+                branch_id: None,
+            });
         }
 
         let repo_path = if let Some(ref cwd) = self.cwd {
@@ -343,15 +342,14 @@ impl WorkspacePrepareArgs {
                     None
                 };
 
-                emit_workspace_prepare_output(
-                    self.json,
-                    &workspace.exec_path,
-                    branch_mode.as_str(),
-                    &format!("{:?}", workspace.provider).to_lowercase(),
-                    Some(&workspace.cleanup_token),
-                    task_branch.as_deref(),
-                )?;
-                return Ok(());
+                return Ok(WorkspacePrepareOutput {
+                    exec_path: workspace.exec_path.clone(),
+                    working_copy: branch_mode.as_str().to_string(),
+                    provider: format!("{:?}", workspace.provider).to_lowercase(),
+                    cleanup_token: Some(workspace.cleanup_token.clone()),
+                    task_branch,
+                    branch_id: None,
+                });
             }
         }
 
@@ -587,78 +585,15 @@ impl WorkspacePrepareArgs {
             None
         };
 
-        if self.json {
-            let result = WorkspacePrepareOutput {
-                exec_path: workspace.exec_path.clone(),
-                working_copy: workspace.working_copy.as_str().to_string(),
-                provider: format!("{:?}", workspace.provider).to_lowercase(),
-                cleanup_token: Some(workspace.cleanup_token.clone()),
-                task_branch,
-            };
-            writeln!(io::stdout(), "{}", serde_json::to_string(&result)?)?;
-        } else {
-            // Output structured information for human consumption
-            writeln!(
-                io::stdout(),
-                "Prepared workspace at: {}",
-                workspace.exec_path.display()
-            )?;
-            writeln!(
-                io::stdout(),
-                "Working copy mode: {}",
-                workspace.working_copy.as_str()
-            )?;
-            writeln!(
-                io::stdout(),
-                "Provider: {}",
-                format!("{:?}", workspace.provider).to_lowercase()
-            )?;
-            writeln!(io::stdout(), "Cleanup token: {}", workspace.cleanup_token)?;
-            if let Some(ref branch) = self.task_id {
-                writeln!(io::stdout(), "Task branch: {}", branch)?;
-            }
-        }
-
-        // Note: Structured output now goes to stdout, tracing provides additional context
-
-        Ok(())
+        Ok(WorkspacePrepareOutput {
+            exec_path: workspace.exec_path.clone(),
+            working_copy: workspace.working_copy.as_str().to_string(),
+            provider: format!("{:?}", workspace.provider).to_lowercase(),
+            cleanup_token: Some(workspace.cleanup_token.clone()),
+            task_branch,
+            branch_id: None,
+        })
     }
-}
-
-fn emit_workspace_prepare_output(
-    json: bool,
-    exec_path: &Path,
-    working_copy: &str,
-    provider: &str,
-    cleanup_token: Option<&str>,
-    task_branch: Option<&str>,
-) -> anyhow::Result<()> {
-    if json {
-        let result = WorkspacePrepareOutput {
-            exec_path: exec_path.to_path_buf(),
-            working_copy: working_copy.to_string(),
-            provider: provider.to_string(),
-            cleanup_token: cleanup_token.map(str::to_string),
-            task_branch: task_branch.map(str::to_string),
-        };
-        writeln!(io::stdout(), "{}", serde_json::to_string(&result)?)?;
-    } else {
-        writeln!(
-            io::stdout(),
-            "Prepared workspace at: {}",
-            exec_path.display()
-        )?;
-        writeln!(io::stdout(), "Working copy mode: {working_copy}")?;
-        writeln!(io::stdout(), "Provider: {provider}")?;
-        match cleanup_token {
-            Some(token) => writeln!(io::stdout(), "Cleanup token: {token}")?,
-            None => writeln!(io::stdout(), "Cleanup token: (none)")?,
-        }
-        if let Some(branch) = task_branch {
-            writeln!(io::stdout(), "Task branch: {branch}")?;
-        }
-    }
-    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -884,7 +819,7 @@ const COW_FALLBACK_DIAGNOSTIC: &str =
 /// Returns `(effective_provider, Option<diagnostic_message>)`. The caller is
 /// responsible for emitting the diagnostic via `tracing::warn!` so it surfaces
 /// in `ah doctor` and verbose logs.
-fn resolve_workspace_prepare_fs_snapshots(
+pub(crate) fn resolve_workspace_prepare_fs_snapshots(
     fs_snapshots: FsSnapshotsType,
     working_copy: WorkingCopyMode,
     best_cow_provider: Option<FsSnapshotsType>,
@@ -932,7 +867,7 @@ fn resolve_workspace_prepare_fs_snapshots(
 ///
 /// Implemented by delegating to `ah_fs_snapshots::provider_for` and mapping
 /// its choice back to the CLI `FsSnapshotsType` enum.
-fn detect_best_cow_provider(repo_path: &Path) -> Option<FsSnapshotsType> {
+pub(crate) fn detect_best_cow_provider(repo_path: &Path) -> Option<FsSnapshotsType> {
     let provider = ah_fs_snapshots::provider_for(repo_path).ok()?;
     match provider.kind() {
         ah_fs_snapshots::SnapshotProviderKind::Zfs => Some(FsSnapshotsType::Zfs),

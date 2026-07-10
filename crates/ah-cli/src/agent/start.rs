@@ -1631,7 +1631,7 @@ impl AgentStartArgs {
         let ah_path =
             ah_full_path().map_err(|e| anyhow::anyhow!("Failed to get ah binary path: {}", e))?;
         let mut cmd = Command::new(ah_path);
-        cmd.arg("agent").arg("workspace").arg("prepare").arg("--json");
+        cmd.arg("branch").arg("create").arg("--json");
 
         // Add working copy mode if not auto
         if self.working_copy != WorkingCopyMode::Isolated {

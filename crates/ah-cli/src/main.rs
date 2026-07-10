@@ -427,7 +427,7 @@ async fn main() -> Result<()> {
             args.run(cli.config.as_deref(), &ah_lib, cli.fs_snapshots).await
         }
         Some(Commands::Snapshot(args)) => args.run(&config_result.config, cli.json).await,
-        Some(Commands::Branch(args)) => args.run(&config_result.config, cli.json).await,
+        Some(Commands::Branch(args)) => args.run(&config_result, cli.json).await,
         Some(Commands::Feedback(args)) => args.run(&config_result.config, cli.json).await,
         Some(Commands::Search(ref args)) => {
             let repo_root =

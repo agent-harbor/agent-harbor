@@ -654,7 +654,7 @@ impl ReviewInvocation {
                 };
                 if execution.uses_prepared_workspaces() {
                     println!(
-                        "{} workspace: ah agent workspace prepare --json --cwd {} --working-copy {}",
+                        "{} workspace: ah branch create --json --cwd {} --working-copy {}",
                         run.reviewer,
                         repo_root.display(),
                         execution.working_copy.as_str()
@@ -2951,7 +2951,7 @@ async fn prepare_review_workspace(
     let executable = std::env::current_exe().context("failed to resolve current ah binary")?;
     let mut command = Command::new(executable);
     command
-        .args(["agent", "workspace", "prepare", "--json"])
+        .args(["branch", "create", "--json"])
         .arg("--cwd")
         .arg(repo_root)
         .arg("--working-copy")

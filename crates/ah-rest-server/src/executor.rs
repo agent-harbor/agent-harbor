@@ -3550,11 +3550,10 @@ impl TaskExecutor {
             )
         })?;
 
-        // Build the workspace prepare command
+        // Build the branch-create command (M17: supersedes `agent workspace prepare`)
         let mut cmd = tokio::process::Command::new(&ah_path);
-        cmd.arg("agent")
-            .arg("workspace")
-            .arg("prepare")
+        cmd.arg("branch")
+            .arg("create")
             .arg("--json")
             .arg("--working-copy")
             .arg(cli_mode)

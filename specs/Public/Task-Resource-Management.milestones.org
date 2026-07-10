@@ -2209,7 +2209,7 @@
 
 ** M17: ~ah branch~ unification + ~[branch]~ lifecycle hooks
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M13 M16
    :complexity: large
    :external_prereqs: CLI.md Configuration.md
@@ -2223,35 +2223,58 @@
     ~[branch]~ lifecycle hooks; every former ~workspace prepare~ caller migrates.
 
 *** Deliverables
-    - [ ] ~ah branch create~ superset: --fs-snapshots / --working-copy / --cwd /
+    - [x] ~ah branch create~ superset: --fs-snapshots / --working-copy / --cwd /
       --task-id / --exec / --json over any provider; emits the exec_path +
       cleanup_token + provider + working_copy + task_branch + branch_id contract
       (byte-compatible with the removed ~workspace prepare --json~ plus branch_id).
-    - [ ] ~[branch]~ hooks: run pre-create (host, before allocation — failure
-      aborts with no resource/intent) and post-create (inside the branch, after
-      allocation — failure triggers cleanup); pass AH_BRANCH_* env; string or argv
-      forms.
-    - [ ] Security: repo/repo-user hook commands are trust-tiered — consent-gated
-      on first sight / change, provenance-audited, and sandbox-confined when a
-      session sandbox is active; refused under a third-party grant floor; surfaced
-      by ~ah config --explain-security~.
-    - [ ] Remove ~ah agent workspace prepare~ and migrate every caller (task
-      managers + the daemon ~PrepareWorkspace~ RPC path) to ~ah branch create~;
-      ~ah agent branch~ retained as the interactive AgentFS variant.
-    - [ ] Stacking preserved: ~ah branch~ composes with ~ah agent sandbox~ and
-      ~ah <agent>~ (AH_BRANCH_ID auto-detect + exec_path) — asserted here and in
+      Local provisioning reuses the same provider/working-copy core the removed
+      command used (extracted as ~WorkspacePrepareArgs::prepare~); ~--exec~ runs a
+      command inside the branch (cwd=exec_path) exporting AH_BRANCH_*; REST
+      branch-from-snapshot is retained behind ~--remote-server~.
+    - [x] ~[branch]~ hooks: run pre-create (host, source workspace, before
+      allocation — failure aborts with no resource/intent recorded) and
+      post-create (inside the branch, cwd=exec_path, after allocation — failure
+      triggers cleanup of the just-created branch); pass AH_BRANCH_ID /
+      AH_BRANCH_EXEC_PATH / AH_BRANCH_PROVIDER / AH_BRANCH_TASK_ID env; both
+      string (shell) and argv-array forms; flag (--branch-pre/post-create) + env
+      (AH_BRANCH_PRE/POST_CREATE) overrides.
+    - [ ] Security: repo/repo-user hook commands are trust-tiered. ENFORCED (M17
+      enforcement skeleton): the introducing config scope is read from provenance;
+      a repo/repo-user hook is UNTRUSTED and FAILS CLOSED (refused, not run)
+      unless the running user consents via ~AH_BRANCH_TRUST_REPO_HOOKS=1~, in
+      which case the consented command text + scope are written to the audit log;
+      user/org/system/env/flag hooks are trusted. DEFERRED (documented, not in
+      M17): the interactive consent UI + persisted per-command consent records,
+      confining an untrusted post-create INSIDE the active session sandbox, the
+      third-party BYOS grant-floor refusal, and ~ah config --explain-security~
+      surfacing of the effective hook values/provenance.
+    - [x] Remove ~ah agent workspace prepare~ and migrate every caller (review.rs
+      reviewer-workspace prep + help text; ~ah agent start~ isolated-workspace
+      prep; the daemon ~PrepareWorkspace~ RPC path in ah-core ~workspace_prep~;
+      ~local_task_manager~; the ah-rest-server executor + mock provisioners) to
+      ~ah branch create --json~. ~ah agent workspace cleanup~ retained as the
+      teardown counterpart; ~ah agent branch~ retained as the interactive AgentFS
+      variant.
+    - [x] Stacking preserved: ~ah branch create --exec~ exports AH_BRANCH_ID /
+      AH_BRANCH_EXEC_PATH so a nested ~ah agent sandbox~ auto-detects the branch
+      (sandbox.rs already reads AH_BRANCH_ID); the full stacking e2e is owned by
       M14.
 
 *** Verification
     - test_name: e2e_branch_create_matches_removed_prepare_contract
       description: ah branch create --json emits exec_path/working_copy/provider/cleanup_token/task_branch (plus branch_id) byte-compatible with the removed workspace prepare, across at least git + agentfs providers
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/branch_create_m17_tests.rs
+      note: git provider asserted strictly (exact contract key set); agentfs asserted best-effort (contract shape when the provider provisions on the host — agentfs is frequently unavailable on macOS/CI).
     - test_name: e2e_branch_hooks_run_and_consent_gate
       description: [branch] pre-create runs on host pre-allocation (failure aborts with no intent), post-create runs inside the branch post-allocation; a repo-scope hook is consent-gated and sandbox-confined
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/branch_create_m17_tests.rs
+      note: consent gate asserts an untrusted repo-scope hook is refused (fail-closed) and NOT run without consent, and runs once AH_BRANCH_TRUST_REPO_HOOKS=1 is set. Sandbox-confinement of untrusted post-create is deferred (see the security deliverable note).
     - test_name: test_workspace_prepare_removed_and_callers_migrated
       description: `ah agent workspace prepare` no longer exists and every former caller (task managers + daemon PrepareWorkspace RPC) invokes ah branch create, returning the same contract
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/branch_create_m17_tests.rs
 
 
 * References

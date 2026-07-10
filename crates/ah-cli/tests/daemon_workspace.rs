@@ -9,7 +9,7 @@
 //! tasks, and asserts that both calls return distinct workspace paths
 //! that exist on disk. The test exercises the full
 //! `RpcTaskManager::prepare_workspace` → `serve_control_socket` →
-//! `prepare_workspace_local` → `ah agent workspace prepare` chain.
+//! `prepare_workspace_local` → `ah branch create` chain (M17).
 //!
 //! Acceptance:
 //! - N4a: PrepareWorkspace RPC payload round-trips and the daemon
@@ -335,7 +335,7 @@ async fn prepare_workspace_local_parallel_yields_distinct_paths() {
     };
 
     // Two parallel prepare calls with distinct task ids so the
-    // daemon's underlying `ah agent workspace prepare` creates
+    // daemon's underlying `ah branch create` creates
     // distinct branches/worktrees.
     let client_a = client.clone();
     let client_b = client.clone();
@@ -429,7 +429,7 @@ async fn prepare_workspace_local_parallel_yields_distinct_paths() {
 }
 
 /// N4b: prepare_workspace in `InPlace` mode short-circuits the
-/// subprocess invocation (no `ah agent workspace prepare` call needed)
+/// subprocess invocation (no `ah branch create` call needed)
 /// and returns the repo path itself. This is a fast smoke test of the
 /// daemon's request/response plumbing that doesn't depend on git, fs
 /// snapshots, or any external host capability.
