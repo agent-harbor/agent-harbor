@@ -129,31 +129,31 @@
 
 ** M3: Reviewer diversity + isolation + on-topic verification
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :depends_on: M2
    :END:
 
 *** Deliverables
-    - [ ] `--reviewers <spec>` accepting models (`chatgpt,gemini`) and/or personas (`chatgpt:security,chatgpt:sre,chatgpt:cost`); `--with-agents`/`--only-agents` add/route to local agents (fed the same prompt, told to use web research); default ≥2 distinct perspectives
-    - [ ] Query modality knob (`--deep-research` | `--deep-think` | `--instant`, default deep-research), orthogonal to reviewer identity
-    - [ ] All reviews run in an isolated session (browser `--incognito` temporary chat, or a fresh local-agent session); refuse a convergence claim from a single reviewer
-    - [ ] Per-review on-topic verification: reject + retry any review whose output references the wrong subsystem (topic-keyword / wrong-bundle check)
-    - [ ] `{{REVIEWER_PERSONA}}` slot populated per persona reviewer
+    - [x] `--reviewers <spec>` accepting models (`chatgpt,gemini`) and/or personas (`chatgpt:security,chatgpt:sre,chatgpt:cost`); `--with-agents`/`--only-agents` add/route to local agents (fed the same prompt, told to use web research); default ≥2 distinct perspectives
+    - [x] Query modality knob (`--deep-research` | `--deep-think` | `--instant`, default deep-research), orthogonal to reviewer identity
+    - [x] All reviews run in an isolated session (browser `--incognito` temporary chat, or a fresh local-agent session); refuse a convergence claim from a single reviewer
+    - [x] Per-review on-topic verification: reject + retry any review whose output references the wrong subsystem (topic-keyword / wrong-bundle check)
+    - [x] `{{REVIEWER_PERSONA}}` slot populated per persona reviewer
 
 *** Verification
     - test_name: test_refine_requires_two_distinct_reviewers
       description: "Higher-layer, mock LLM only. Configure a single reviewer that returns 'no findings'; assert the command refuses to record a convergence-eligible round (single-reviewer-refused status) despite the clean review."
-      status: pending
+      status: passed
     - test_name: test_refine_rejects_off_topic_review
       description: "Higher-layer, mock LLM only. Script a reviewer whose response references a different subsystem/bundle than the one under review; assert the on-topic verifier rejects it and re-dispatches in a fresh isolated session (a second proxy/mock-agent conversation), and the round is not credited until an on-topic review returns."
-      status: pending
+      status: passed
     - test_name: test_reviews_run_isolated
       description: "Higher-layer, matrixed over executor, mock LLM only. Capture the dispatched query at the proxy and assert isolation: browser reviewers carry the temporary/no-memory flag; local-agent reviewers (`--only-agents`) start a fresh agent session per review."
-      status: pending
+      status: passed
     - test_name: test_refine_modality_passthrough
       description: "Unit + higher-layer, mock LLM only. Table-driven over `--deep-research`/`--deep-think`/`--instant`: assert the selected modality is applied to every dispatched review (captured at the proxy) independent of reviewer identity."
-      status: pending
+      status: passed
 
 ** M4: Refinement ledger + `ah spec status` + convergence gate
    :PROPERTIES:

@@ -1334,11 +1334,13 @@ where
     Fut: Future<Output = Vec<ProviderResult>>,
 {
     let review_prompt = render_review_prompt(bundle_content, reviewer);
+    let mut review_query_config = query_config.clone();
+    review_query_config.incognito = true;
     for attempt in 1..=2 {
         let review_results = query(
             &review_prompt,
             std::slice::from_ref(&reviewer.provider),
-            query_config,
+            &review_query_config,
         )
         .await;
         let review = first_successful_result(&review_results)?;
