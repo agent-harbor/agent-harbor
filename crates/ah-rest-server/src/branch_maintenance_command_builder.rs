@@ -601,6 +601,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn command_builder_accepts_file_url_for_local_checkout() -> Result<()> {
+        let log_path = test_log_path("command_builder_accepts_file_url_for_local_checkout")?;
+        append_log(&log_path, "starting file URL local checkout test\n")?;
+        let repo = tempfile::tempdir()?;
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let runner = Arc::new(RecordingRunner {
+            calls: Mutex::new(Vec::new()),
+            output: json_output(commit, "sp-artifact-file-url"),
+        });
+        let builder =
+            CommandBackedLayer4ArtifactBuilder::with_runner("/tmp/fake-ah", runner.clone());
+        let mut request = request(repo.path(), commit);
+        request.key.repo_url = url::Url::from_directory_path(repo.path())
+            .map_err(|_| anyhow::anyhow!("failed to build file URL for {}", repo.path().display()))?
+            .to_string();
+
+        let summary = builder.build_layer4_artifact(request).await?;
+        ensure!(
+            summary.artifact_identity == "sp-artifact-file-url",
+            "{}",
+            log_context(&log_path, "summary did not use artifact identity from JSON")
+        );
+        let calls = runner.calls.lock().expect("recording runner calls mutex");
+        ensure!(
+            calls.len() == 1,
+            "{}",
+            log_context(
+                &log_path,
+                &format!("expected one call, got {}", calls.len())
+            )
+        );
+        ensure!(
+            calls[0].cwd == repo.path(),
+            "{}",
+            log_context(
+                &log_path,
+                &format!(
+                    "expected cwd {}, got {}",
+                    repo.path().display(),
+                    calls[0].cwd.display()
+                )
+            )
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn command_builder_passes_configured_database_url_to_child() -> Result<()> {
         let log_path = test_log_path("command_builder_passes_configured_database_url_to_child")?;
         append_log(&log_path, "starting database env test\n")?;
