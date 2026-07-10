@@ -1308,6 +1308,10 @@
       description: The mock proxy maps Gemini/Qwen `ask_user` as a genuine pass-through (not dropped) and lists it in the valid-tools profile — the proxy-side prerequisite for the E2E, proven in-process.
       status: passing
       file: crates/llm-api-proxy/src/scenario/tool_profiles.rs
+    - test_name: e2e_gemini_question_round_trip
+      description: ACP mode. EVIDENCED BLOCKER (honest #[ignore], not a faked pass), verified first-hand by driving real `gemini --acp` 0.40.1 over stdio: with the proxy emitting the scripted ask_user tool-call, gemini sends the ACP client ZERO requests for it (no session/request_permission, no custom method) — it self-resolves ask_user internally. Root cause in the gemini-cli bundle: ask_user is `handlesOwnUI` (renders its own Ink dialog, not routed in headless --acp) and its ACP bridge calls onConfirm(outcome) with NO `answers` payload, so a choice could never round-trip over ACP even if surfaced. NOT an AH/proxy bug — a gemini ACP-surface limitation. Gemini's genuine question stays covered over its NATIVE TUI (e2e_native_tui_question_real_agent_gemini, passing). Un-gate only if a future gemini build surfaces ask_user to the ACP client AND forwards the answer via onConfirm(outcome,{answers}).
+      status: blocked
+      file: crates/ah-cli/tests/remote_agent_matrix.rs
 
 ** RA-Qwen: real Qwen native-TUI ask_user round-trip continues
    :PROPERTIES:
@@ -1347,6 +1351,10 @@
       description: Real Qwen renders ask_user_question (boxed numbered AskUserQuestion picker), detected + answered, same Qwen continues (notes.md gains the marker); LLM-only mocked. Recognized surface asserted to be the auth question.
       status: passing
       file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs
+    - test_name: e2e_qwen_question_round_trip
+      description: ACP mode. Real Qwen (`qwen --acp`) surfaces its genuine ask_user_question over ACP as a questions-carrying session/request_permission (params.toolCall.rawInput.questions). AH's ACP client answers via build_qwen_question_permission_answer ({outcome:selected/proceed_once, answers:{index→chosen-label}}). ANSWER-LEG PROVEN first-hand: unit tests pass (2/2); a stdio driver showed the choice round-trips (empty "answers" with a bare allow → qwen records nothing; with the answers map → qwen records "JWT (Recommended)"). CAVEAT (honest — NOT a clean pass): the full remote e2e (SSH-loopback + daemon + ACP → post-answer marker on the real FS) did NOT reliably land the marker on independent re-runs (2/2 skips, observed marker bytes ""); the question surfaced + was answered but the post-answer continuation to the marker did not complete. Tracked-skip in the cell (records the observed evidence, never a faked pass). Needs a reliability/continuation investigation (why qwen-over-ACP does not reliably reach the post-answer runCmd).
+      status: partial
+      file: crates/ah-cli/tests/remote_agent_matrix.rs
 
 ** RA-Grok: real Grok question surface round-trip
    :PROPERTIES:

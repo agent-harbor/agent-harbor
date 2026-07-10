@@ -1992,6 +1992,71 @@ impl AcpAgentSession {
         }))
     }
 
+    /// Detect a qwen-code `ask_user_question` surfaced over ACP as a
+    /// `session/request_permission` request, and build the answered outcome.
+    ///
+    /// Unlike grok (which uses a custom `_x.ai/ask_user_question` request) or
+    /// gemini (which self-resolves `ask_user` internally and never asks the
+    /// client — verified first-hand against gemini-cli 0.40.1 `--acp`), qwen-code
+    /// 0.14.5 surfaces its genuine `ask_user_question` tool over the STANDARD ACP
+    /// `session/request_permission` request. The request is distinguishable from a
+    /// tool-execution approval gate because its `params.toolCall.rawInput` carries
+    /// a non-empty `questions` array (and `kind == "think"`); a normal approval
+    /// gate carries `rawInput.command` (or an edit/mcp payload) and never
+    /// `questions`. Verified first-hand: the offered `options` are only
+    /// `{proceed_once:"Submit", cancel:"Cancel"}` — they do NOT encode the chosen
+    /// answer.
+    ///
+    /// qwen's ACP bridge decodes our response as
+    /// `onConfirm(parse(outcome.optionId), { answers: output.answers })`
+    /// (verified in the qwen-code 0.14.5 bundle:
+    /// `await confirmationDetails.onConfirm(outcome, { answers: output.answers })`).
+    /// So the answered response MUST select `proceed_once` (the "Submit" outcome)
+    /// AND carry a TOP-LEVEL `answers` object. `answers` is keyed by question
+    /// INDEX (as a string) → the chosen option LABEL; qwen renders it as
+    /// `**<header>**: <label>` (its `execute()` does
+    /// `parseInt(key) → questions[idx].header`, `value = label`). Without a
+    /// non-empty `answers`, qwen records "User has provided the following
+    /// answers:\n\n" (EMPTY) and the choice never round-trips.
+    ///
+    /// We auto-select the FIRST option of each question (the scenario/capability
+    /// convention places the recommended option first, matching the grok policy in
+    /// [`Self::build_question_answer`] and the `session/request_permission`
+    /// auto-approval policy). Returns `None` when the request is a plain approval
+    /// gate (no `questions`), so the caller falls through to the normal
+    /// allow-option path unchanged.
+    fn build_qwen_question_permission_answer(val: &Value) -> Option<Value> {
+        let questions =
+            val.pointer("/params/toolCall/rawInput/questions").and_then(|q| q.as_array())?;
+        if questions.is_empty() {
+            return None;
+        }
+        let mut answers = serde_json::Map::new();
+        for (idx, question) in questions.iter().enumerate() {
+            let label = question
+                .get("options")
+                .and_then(|o| o.as_array())
+                .and_then(|opts| opts.first())
+                .and_then(|opt| opt.get("label").and_then(|l| l.as_str()));
+            if let Some(label) = label {
+                // qwen keys answers by question index (stringified); the value is
+                // the chosen option label.
+                answers.insert(idx.to_string(), Value::String(label.to_string()));
+            }
+        }
+        if answers.is_empty() {
+            return None;
+        }
+        // proceed_once == qwen's "Submit" outcome; `answers` carries the selection.
+        Some(serde_json::json!({
+            "outcome": {
+                "outcome": "selected",
+                "optionId": "proceed_once"
+            },
+            "answers": Value::Object(answers),
+        }))
+    }
+
     /// Process a line from agent stdout (static version for spawn).
     ///
     /// This parses the line as a JSON-RPC message, checks for terminal/create
@@ -2582,17 +2647,35 @@ impl AcpAgentSession {
                 // Schema: vendor/agent-client-protocol-schema RequestPermissionOutcome.
                 // Use the ORIGINAL request ID (before rewriting) for the response.
                 if let Some(request_id) = &original_request_id {
-                    let option_id = Self::select_permission_allow_option(&val)
-                        .unwrap_or_else(|| "allow_once".to_string());
+                    // qwen-code surfaces its genuine `ask_user_question` over this
+                    // SAME `session/request_permission` request (its toolCall
+                    // carries `rawInput.questions`), NOT as a plain approval gate.
+                    // When that is the case, answer it with the selected option(s)
+                    // in a top-level `answers` map so the choice round-trips (a
+                    // bare allow outcome records EMPTY answers) — verified
+                    // first-hand against qwen-code 0.14.5. Otherwise fall through
+                    // to the normal tool-approval allow-option path unchanged.
+                    let (result_body, is_question) =
+                        match Self::build_qwen_question_permission_answer(&val) {
+                            Some(answer) => (answer, true),
+                            None => {
+                                let option_id = Self::select_permission_allow_option(&val)
+                                    .unwrap_or_else(|| "allow_once".to_string());
+                                (
+                                    serde_json::json!({
+                                        "outcome": {
+                                            "outcome": "selected",
+                                            "optionId": option_id
+                                        }
+                                    }),
+                                    false,
+                                )
+                            }
+                        };
                     let response = serde_json::json!({
                         "jsonrpc": "2.0",
                         "id": request_id,
-                        "result": {
-                            "outcome": {
-                                "outcome": "selected",
-                                "optionId": option_id
-                            }
-                        }
+                        "result": result_body
                     });
 
                     // Send response via agent stdin
@@ -2608,6 +2691,7 @@ impl AcpAgentSession {
                         } else {
                             debug!(
                                 session_id = %session_id,
+                                is_question,
                                 "Sent auto-approval permission response"
                             );
                             // Update state back to Active since we auto-approved
@@ -3275,6 +3359,81 @@ mod tests {
         assert_eq!(
             jsonrpc_error_summary(&value).as_deref(),
             Some("Invalid params: \"invalid session id\"")
+        );
+    }
+
+    /// RA-Qwen: a `session/request_permission` whose `toolCall.rawInput` carries
+    /// a `questions` array (qwen-code's `ask_user_question` surfaced over ACP) is
+    /// answered with the SUBMIT outcome (`proceed_once`) AND a top-level `answers`
+    /// map keyed by question INDEX → the FIRST (recommended) option label — the
+    /// exact shape qwen's ACP bridge feeds to `onConfirm(outcome, { answers })`.
+    /// Verified first-hand against qwen-code 0.14.5 `--acp`.
+    #[test]
+    fn qwen_question_permission_answer_selects_first_option_with_answers_map() {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "s1",
+                "options": [
+                    {"optionId": "proceed_once", "name": "Submit", "kind": "allow_once"},
+                    {"optionId": "cancel", "name": "Cancel", "kind": "reject_once"}
+                ],
+                "toolCall": {
+                    "toolCallId": "record_location",
+                    "status": "pending",
+                    "title": "Ask user 1 question",
+                    "kind": "think",
+                    "rawInput": {
+                        "questions": [{
+                            "header": "Location",
+                            "multiSelect": false,
+                            "question": "Where should I record the release note?",
+                            "options": [
+                                {"label": "notes.md", "description": "Append to notes"},
+                                {"label": "CHANGELOG.md", "description": "Append to changelog"}
+                            ]
+                        }]
+                    }
+                }
+            }
+        });
+        let answer = AcpAgentSession::build_qwen_question_permission_answer(&req)
+            .expect("questions-carrying permission must be answered");
+        assert_eq!(answer["outcome"]["outcome"], json!("selected"));
+        assert_eq!(answer["outcome"]["optionId"], json!("proceed_once"));
+        // Keyed by question index (stringified) → chosen option LABEL.
+        assert_eq!(answer["answers"]["0"], json!("notes.md"));
+    }
+
+    /// A plain tool-execution approval gate (no `questions` in `rawInput`) is NOT
+    /// treated as a qwen question: the helper returns `None` so the caller falls
+    /// through to the normal allow-option path (regression guard).
+    #[test]
+    fn qwen_question_permission_answer_ignores_plain_approval_gate() {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "s1",
+                "options": [
+                    {"optionId": "proceed_once", "name": "Allow", "kind": "allow_once"},
+                    {"optionId": "cancel", "name": "Reject", "kind": "reject_once"}
+                ],
+                "toolCall": {
+                    "toolCallId": "aqa-followup",
+                    "status": "pending",
+                    "title": "echo hi >> notes.md",
+                    "kind": "execute",
+                    "rawInput": {"command": "echo hi >> notes.md", "description": "record"}
+                }
+            }
+        });
+        assert!(
+            AcpAgentSession::build_qwen_question_permission_answer(&req).is_none(),
+            "a plain approval gate must not be answered as a qwen question"
         );
     }
 
