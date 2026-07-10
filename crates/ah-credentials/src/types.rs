@@ -476,6 +476,45 @@ mod tests {
     use std::io::Write;
     use std::process::Command;
 
+    /// Locate the `node` executable so tests that shell out to a Node.js
+    /// script can find it without depending on the inherited PATH.
+    ///
+    /// Nextest can strip the DIY node install dir from the test binary's
+    /// PATH (see `test_usage_record_schema_round_trip` for the failure
+    /// mode). We try `where node.exe` / `which node` first — both live in
+    /// system directories that are on PATH under any reasonable Windows or
+    /// POSIX login — and fall back to a bare `Command::new("node")` probe
+    /// in case a niche PATH still resolves the name.
+    ///
+    /// Returns `None` when node is genuinely not available, in which case
+    /// tests should print a `[skip]` line and `return` — the test is not
+    /// meaningful without a JS runtime, but nothing else is broken either.
+    fn find_node_executable() -> Option<std::path::PathBuf> {
+        let (locator, target) = if cfg!(windows) {
+            ("where", "node.exe")
+        } else {
+            ("which", "node")
+        };
+        if let Ok(out) = Command::new(locator).arg(target).output() {
+            if out.status.success() {
+                if let Some(line) = String::from_utf8_lossy(&out.stdout).lines().next() {
+                    let candidate = std::path::PathBuf::from(line.trim());
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+        // Fallback: bare-name probe. If the PATH resolves "node" for us we
+        // let Command::new do the same resolution when we actually spawn.
+        if let Ok(out) = Command::new("node").arg("--version").output() {
+            if out.status.success() {
+                return Some(std::path::PathBuf::from("node"));
+            }
+        }
+        None
+    }
+
     /// Verifies new Account has correct defaults for name, agent, and status.
     #[test]
     fn test_account_creation() {
@@ -701,16 +740,38 @@ mod tests {
         let log = crate::test_utils::setup_test_logging("test_usage_record_schema_round_trip");
         let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let repo_root = manifest_dir.parent().and_then(std::path::Path::parent).expect("repo root");
-        // Yarn/npm publish two `tsx` launchers on Windows:
-        // - `tsx` is a POSIX shell script that Windows cannot execute
-        //   directly (os error 193, "not a valid Win32 application"),
-        // - `tsx.cmd` is the real Windows launcher.
-        // Pick the appropriate one at runtime.
-        let tsx = if cfg!(windows) {
-            repo_root.join("node_modules/.bin/tsx.cmd")
-        } else {
-            repo_root.join("node_modules/.bin/tsx")
+
+        // We drive tsx by invoking node.exe directly against tsx's `cli.mjs`
+        // rather than through `node_modules/.bin/tsx(.cmd)`. Two reasons:
+        //  1. The Windows shim `tsx.cmd` delegates to a bare `node` PATH
+        //     lookup (see the `.cmd` body). Under nextest the test binary's
+        //     inherited PATH does not always include the node install dir,
+        //     so that lookup fails with
+        //     "'node' is not recognized as an internal or external command".
+        //  2. Spawning `.cmd` shims from Rust routes through cmd.exe and
+        //     rebinds argument quoting; skipping the shim removes that class
+        //     of surprises.
+        let tsx_cli = repo_root.join("node_modules/tsx/dist/cli.mjs");
+        if !tsx_cli.is_file() {
+            eprintln!(
+                "[skip] test_usage_record_schema_round_trip: tsx cli.mjs not found at {} \
+                 (run `yarn install` at the repo root to materialize it)",
+                tsx_cli.display()
+            );
+            return;
+        }
+
+        let node = match find_node_executable() {
+            Some(p) => p,
+            None => {
+                eprintln!(
+                    "[skip] test_usage_record_schema_round_trip: node executable not found; \
+                     neither `where`/`which node` nor a bare `node --version` succeeded"
+                );
+                return;
+            }
         };
+
         let types_url = format!(
             "file://{}",
             repo_root
@@ -749,11 +810,27 @@ process.stdout.write(JSON.stringify(record));
         )
         .expect("write ts round-trip script");
 
-        let output = Command::new(&tsx)
-            .arg(&script_path)
+        let mut cmd = Command::new(&node);
+        cmd.arg(&tsx_cli).arg(&script_path);
+        // If we resolved node to an absolute path, make sure its directory is
+        // on PATH for any child that node itself might spawn (tsx's ESM loader
+        // occasionally shells out). We only prepend; we do not clear the rest
+        // of the environment so parent variables (TMP, USERPROFILE, ...) still
+        // reach node.
+        if let Some(dir) = node.parent().filter(|d| !d.as_os_str().is_empty()) {
+            let existing = std::env::var_os("PATH").unwrap_or_default();
+            let mut entries: Vec<std::path::PathBuf> = vec![dir.to_path_buf()];
+            entries.extend(std::env::split_paths(&existing));
+            if let Ok(new_path) = std::env::join_paths(entries) {
+                cmd.env("PATH", new_path);
+            }
+        }
+        let output = cmd
             .output()
-            .unwrap_or_else(|err| panic!("run {}: {err}", tsx.display()));
+            .unwrap_or_else(|err| panic!("run {} {}: {err}", node.display(), tsx_cli.display()));
         let mut log_file = std::fs::OpenOptions::new().append(true).open(&log).expect("open log");
+        writeln!(log_file, "node={}", node.display()).unwrap();
+        writeln!(log_file, "tsx_cli={}", tsx_cli.display()).unwrap();
         writeln!(log_file, "status={}", output.status).unwrap();
         writeln!(log_file, "-- stdout --").unwrap();
         log_file.write_all(&output.stdout).unwrap();
