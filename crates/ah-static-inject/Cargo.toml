@@ -28,6 +28,10 @@ thiserror.workspace = true
 libc.workspace = true
 # The integration test builds and injects into a real static ELF target.
 tempfile.workspace = true
+# SBI-H2: the selective-rewrite test stands up a mock allowlist server speaking
+# the AllowlistMatchConsume wire, and cross-checks the in-tracee hand-rolled SSZ
+# encoding against the canonical proto encoder.
+ah-command-trace-proto.workspace = true
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 nix = { workspace = true, features = [

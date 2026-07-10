@@ -19,9 +19,12 @@
 //!   5. **`PTRACE_DETACH`** — so the fixture runs patched with NO tracer.
 //!
 //! Assertion (the multi-site + detach proof): after detach, the captured child
-//! stderr shows the hook fired for BOTH `nr=257 caught` and `nr=59 caught`, and
-//! the originals ran via the trampoline (the fixture proceeds past each stub —
-//! `FIXTURE opened` after openat; execve is observe+passthrough).
+//! stderr shows the openat hook fired (`nr=257 caught`) and its original ran
+//! via the trampoline (`FIXTURE opened`). The execve(59) site is now the
+//! SBI-H2 EXEC policy path — with no AH_CMDTRACE_* env it fails safe to Local
+//! and passes the original execve through the trampoline (it does NOT emit the
+//! H1 `nr=59 caught` log, which H2 replaced). The execve-route policy itself is
+//! proven end-to-end in `hybrid_exec_route.rs`.
 //!
 //! Host-gated: `ah` is the tracee's parent (fork + `PTRACE_TRACEME`), allowed
 //! under `yama/ptrace_scope <= 1`; we skip (not fail) at `>= 2` or on a loud
@@ -405,20 +408,30 @@ fn h1_multi_site_scan_patch_trampoline_survives_detach() {
     }
     eprintln!("child exit={code:?}\ncaptured child stderr:\n{captured}");
 
-    // The multi-site + detach proof: BOTH hooks fired post-detach, and the
-    // originals ran via the trampoline (fixture proceeded past openat).
+    // The multi-site + detach proof. The openat(257) site keeps the H1 hook
+    // (log + trampoline-passthrough), so its "nr=257 caught" fires and the
+    // fixture proceeds past openat ("FIXTURE opened"). The execve(59) site is
+    // now the SBI-H2 EXEC policy path (not the H1 log): with no AH_CMDTRACE_*
+    // env configured on this fixture the policy fails safe to Local and passes
+    // the original execve through the trampoline — so it does NOT log
+    // "nr=59 caught" (that was H1's log-only behaviour, replaced by H2). The
+    // execve passthrough is proven by the fixture reaching + running the real
+    // `echo ORIGINAL` exec (its stdout is not on the captured fd-2 pipe; the
+    // load-bearing facts here are that the site was patched — asserted above via
+    // outcome.patched == 2 — and that the run completed cleanly post-detach).
     assert!(
         captured.contains("nr=257 caught"),
         "openat hook did not fire post-detach: {captured:?}"
     );
     assert!(
-        captured.contains("nr=59 caught"),
-        "execve hook did not fire post-detach: {captured:?}"
+        !captured.contains("nr=59 caught"),
+        "execve is now the H2 policy path, not the H1 log — it must NOT log: {captured:?}"
     );
     assert!(
         captured.contains("FIXTURE opened"),
         "openat trampoline passthrough failed (fixture did not proceed): {captured:?}"
     );
+    assert_eq!(code, Some(0), "fixture must exit cleanly post-detach: {captured:?}");
 }
 
 /// Extract the concatenation of every executable (`PF_X`) `PT_LOAD` segment's

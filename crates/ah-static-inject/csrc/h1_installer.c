@@ -43,6 +43,401 @@
 extern long stackable_linux_raw_syscall6(long nr, long a1, long a2, long a3,
                                          long a4, long a5, long a6);
 
+/* ==========================================================================
+ * SBI-H2 — in-tracee EXEC route policy (post-detach, raw syscalls only).
+ *
+ * The H1 hook proved a per-site "log + trampoline-passthrough". H2 replaces the
+ * passthrough for the EXEC syscalls (execve nr 59 / execveat nr 322) with a
+ * real policy that mirrors the LD_PRELOAD shim's `PassthroughConfig::rewrite`
+ * (crates/ah-command-trace-shim/src/passthrough.rs):
+ *
+ *   1. recover the exec PATHNAME + argv from the still-live syscall registers,
+ *   2. render the command string exactly like `render_cmd_string`
+ *      (crates/ah-cmdtrace-allowlist) — real program (PATHNAME) + argv[1..],
+ *      shell-escaped + space-joined,
+ *   3. issue an atomic `AllowlistMatchConsume` RPC to AH_CMDTRACE_ALLOWLIST_SOCKET
+ *      (4-byte LE length + a hand-rolled SSZ encoding byte-identical to
+ *      ah-command-trace-proto), read the `{route:bool}` response,
+ *   4. on route==true, build the Route argv
+ *      `["ah","agent","record","--passthrough","--cmd",<cmd>,"--session-socket",
+ *        <sess>, (+"--headless"), (+"--parent-recorder-socket",<p>),
+ *        "--", <realprog>, argv[1..]]` (program = AH_CMDTRACE_AH_PATH) into a
+ *      fresh in-tracee scratch page and re-issue execve with it;
+ *      on route==false / any error → passthrough the original exec (fail-safe
+ *      Local), exactly like the shim.
+ *
+ * Env in-tracee: the exec's own `envp` argument (rdx for execve, r10 for
+ * execveat) IS the environment about to be installed — we walk that vector for
+ * the AH_CMDTRACE_* keys. No /proc/self/environ needed; the values are the ones
+ * the exec would carry anyway.
+ *
+ * Everything here uses raw syscalls only, so it is safe in a libc-less
+ * static-pie tracee and keeps the shim zero-DT_NEEDED.
+ * ========================================================================== */
+
+/* x86_64 syscall numbers used by the H2 policy (kept explicit so this file is
+ * self-contained regardless of the host <sys/syscall.h>). */
+#define AH_NR_read     0
+#define AH_NR_write    1
+#define AH_NR_close    3
+#define AH_NR_mmap     9
+#define AH_NR_socket   41
+#define AH_NR_connect  42
+#define AH_NR_setsockopt 54
+#define AH_NR_execve   59
+#define AH_NR_execveat 322
+
+#define AH_AF_UNIX      1
+#define AH_SOCK_STREAM  1
+#define AH_SOL_SOCKET   1
+#define AH_SO_RCVTIMEO  20
+#define AH_SO_SNDTIMEO  21
+
+static long ah_sc1(long nr, long a) {
+  return stackable_linux_raw_syscall6(nr, a, 0, 0, 0, 0, 0);
+}
+static long ah_sc3(long nr, long a, long b, long c) {
+  return stackable_linux_raw_syscall6(nr, a, b, c, 0, 0, 0);
+}
+
+static unsigned long ah_strlen(const char *s) {
+  unsigned long n = 0;
+  while (s && s[n]) n++;
+  return n;
+}
+
+/* A `char*` NULL-terminated vector length (argv / envp). */
+static unsigned long ah_veclen(char *const *v) {
+  unsigned long n = 0;
+  if (!v) return 0;
+  while (v[n]) n++;
+  return n;
+}
+
+/* Compare env entry `e` ("KEY=VALUE") against `key`; on match return the value
+ * pointer (past the '='), else NULL. */
+static const char *ah_env_match(const char *e, const char *key) {
+  unsigned long i = 0;
+  while (key[i]) {
+    if (e[i] != key[i]) return (const char *)0;
+    i++;
+  }
+  if (e[i] != '=') return (const char *)0;
+  return e + i + 1;
+}
+
+/* Look up `key` in the exec's own envp vector; NULL if absent. */
+static const char *ah_env_lookup(char *const *envp, const char *key) {
+  if (!envp) return (const char *)0;
+  for (unsigned long i = 0; envp[i]; i++) {
+    const char *v = ah_env_match(envp[i], key);
+    if (v) return v;
+  }
+  return (const char *)0;
+}
+
+/* A tiny bump arena over an anonymous mmap page-run. The policy allocates all
+ * of its scratch (the rendered command, the SSZ payload, the Route argv/pointer
+ * arrays) out of one arena so there is no libc malloc. */
+struct ah_arena {
+  unsigned char *base;
+  unsigned long  off;
+  unsigned long  cap;
+};
+
+static int ah_arena_init(struct ah_arena *a, unsigned long cap) {
+  /* round up to a page */
+  cap = (cap + 4095UL) & ~4095UL;
+  long m = stackable_linux_raw_syscall6(AH_NR_mmap, 0, (long)cap,
+                                        PROT_READ | PROT_WRITE,
+                                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (m < 0) return 0;
+  a->base = (unsigned char *)(uintptr_t)m;
+  a->off = 0;
+  a->cap = cap;
+  return 1;
+}
+
+static void *ah_arena_alloc(struct ah_arena *a, unsigned long n) {
+  /* 8-byte align */
+  unsigned long o = (a->off + 7UL) & ~7UL;
+  if (o + n > a->cap) return (void *)0;
+  a->off = o + n;
+  return a->base + o;
+}
+
+/* Whether byte `b` is in render_cmd_string's "safe" set [A-Za-z0-9_-./]. */
+static int ah_safe_byte(unsigned char b) {
+  return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+         (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.' || b == '/';
+}
+
+/* Append one shell-escaped argument to `out`/`*len` (bounded by `cap`),
+ * mirroring shell_escape_bytes: empty -> '' ; all-safe -> bare ;
+ * else single-quoted with ' rendered as '\'' . Returns 0 on overflow. */
+static int ah_append_escaped(char *out, unsigned long *len, unsigned long cap,
+                             const char *arg) {
+  unsigned long n = ah_strlen(arg);
+  int all_safe = (n > 0);
+  for (unsigned long i = 0; i < n; i++) {
+    if (!ah_safe_byte((unsigned char)arg[i])) { all_safe = 0; break; }
+  }
+#define AH_PUT(ch) do { if (*len >= cap) return 0; out[(*len)++] = (ch); } while (0)
+  if (n == 0) {
+    AH_PUT('\''); AH_PUT('\'');
+    return 1;
+  }
+  if (all_safe) {
+    for (unsigned long i = 0; i < n; i++) AH_PUT(arg[i]);
+    return 1;
+  }
+  AH_PUT('\'');
+  for (unsigned long i = 0; i < n; i++) {
+    if (arg[i] == '\'') {
+      AH_PUT('\''); AH_PUT('\\'); AH_PUT('\''); AH_PUT('\'');
+    } else {
+      AH_PUT(arg[i]);
+    }
+  }
+  AH_PUT('\'');
+  return 1;
+#undef AH_PUT
+}
+
+/* Render the command string (into an arena buffer) exactly like
+ * render_cmd_string over [program, argv[1], argv[2], ...]. `program` is the
+ * exec PATHNAME (the real target); `argv` is the caller's argv. Returns a
+ * NUL-terminated string and writes its byte length (excluding NUL) to *out_len,
+ * or NULL on failure. */
+static char *ah_render_cmd(struct ah_arena *a, const char *program,
+                           char *const *argv, unsigned long *out_len) {
+  unsigned long argc = ah_veclen(argv);
+  /* Worst-case size: every byte escaped to 4 + quotes + spaces. */
+  unsigned long budget = ah_strlen(program) * 4 + 4;
+  for (unsigned long i = 1; i < argc; i++) budget += ah_strlen(argv[i]) * 4 + 4;
+  budget += argc + 8;
+  char *buf = (char *)ah_arena_alloc(a, budget + 1);
+  if (!buf) return (char *)0;
+  unsigned long len = 0;
+  if (!ah_append_escaped(buf, &len, budget, program)) return (char *)0;
+  for (unsigned long i = 1; i < argc; i++) {
+    if (len >= budget) return (char *)0;
+    buf[len++] = ' ';
+    if (!ah_append_escaped(buf, &len, budget, argv[i])) return (char *)0;
+  }
+  buf[len] = '\0';
+  if (out_len) *out_len = len;
+  return buf;
+}
+
+/* Build an AF_UNIX sockaddr for `path` into `sa` (108-byte sun_path). Returns
+ * the sockaddr length, or 0 if the path does not fit. Layout: u16 family + path. */
+static unsigned long ah_build_sockaddr_un(unsigned char *sa, const char *path) {
+  unsigned long plen = ah_strlen(path);
+  if (plen >= 108) return 0;
+  sa[0] = AH_AF_UNIX & 0xff;
+  sa[1] = (AH_AF_UNIX >> 8) & 0xff;
+  for (unsigned long i = 0; i < plen; i++) sa[2 + i] = (unsigned char)path[i];
+  sa[2 + plen] = 0;
+  return 2 + plen + 1;
+}
+
+/* Issue the AllowlistMatchConsume RPC. `cmd`/`cmd_len` is the rendered command.
+ * Returns 1 = route (rewrite to Route), 0 = local (any error / miss).
+ *
+ * Wire format (cross-checked against ah-command-trace-proto's SSZ encoding):
+ *   Request  = 4-byte LE total-length prefix
+ *              || 0x06 (union selector, variant index 6 = AllowlistMatchConsume)
+ *              || u32 LE offset = 4 (the single Vec<u8> field's SSZ offset)
+ *              || <command bytes>
+ *   Response = 4-byte LE length prefix (== 2)
+ *              || 0x02 (union selector, variant index 2)
+ *              || route:u8 (0/1)
+ */
+static int ah_allowlist_route(struct ah_arena *a, const char *sock_path,
+                              const char *cmd, unsigned long cmd_len) {
+  if (!sock_path || !sock_path[0]) return 0; /* fail-safe Local */
+
+  long fd = stackable_linux_raw_syscall6(AH_NR_socket, AH_AF_UNIX,
+                                         AH_SOCK_STREAM, 0, 0, 0, 0);
+  if (fd < 0) return 0;
+
+  int route = 0;
+
+  /* Bounded round-trip: 500ms send/recv timeout (struct timeval{sec,usec}). */
+  long tv[2]; tv[0] = 0; tv[1] = 500000;
+  (void)stackable_linux_raw_syscall6(AH_NR_setsockopt, fd, AH_SOL_SOCKET,
+                                     AH_SO_RCVTIMEO, (long)(uintptr_t)tv,
+                                     (long)sizeof(tv), 0);
+  (void)stackable_linux_raw_syscall6(AH_NR_setsockopt, fd, AH_SOL_SOCKET,
+                                     AH_SO_SNDTIMEO, (long)(uintptr_t)tv,
+                                     (long)sizeof(tv), 0);
+
+  unsigned char *sa = (unsigned char *)ah_arena_alloc(a, 128);
+  if (!sa) goto done;
+  unsigned long sa_len = ah_build_sockaddr_un(sa, sock_path);
+  if (sa_len == 0) goto done;
+  if (stackable_linux_raw_syscall6(AH_NR_connect, fd, (long)(uintptr_t)sa,
+                                   (long)sa_len, 0, 0, 0) < 0)
+    goto done;
+
+  /* Build the SSZ request body: 0x06 || u32 LE 4 || command. */
+  unsigned long body_len = 1 + 4 + cmd_len;
+  unsigned char *msg = (unsigned char *)ah_arena_alloc(a, 4 + body_len);
+  if (!msg) goto done;
+  /* 4-byte LE frame length = body_len */
+  msg[0] = (unsigned char)(body_len & 0xff);
+  msg[1] = (unsigned char)((body_len >> 8) & 0xff);
+  msg[2] = (unsigned char)((body_len >> 16) & 0xff);
+  msg[3] = (unsigned char)((body_len >> 24) & 0xff);
+  msg[4] = 0x06;              /* union selector: AllowlistMatchConsume */
+  msg[5] = 0x04; msg[6] = 0x00; msg[7] = 0x00; msg[8] = 0x00; /* offset=4 */
+  for (unsigned long i = 0; i < cmd_len; i++) msg[9 + i] = (unsigned char)cmd[i];
+
+  /* write-all */
+  {
+    unsigned long total = 4 + body_len, sent = 0;
+    while (sent < total) {
+      long w = ah_sc3(AH_NR_write, fd, (long)(uintptr_t)(msg + sent),
+                      (long)(total - sent));
+      if (w <= 0) goto done;
+      sent += (unsigned long)w;
+    }
+  }
+
+  /* Read the 4-byte response length, then the body. */
+  {
+    unsigned char lenbuf[4];
+    unsigned long got = 0;
+    while (got < 4) {
+      long r = ah_sc3(AH_NR_read, fd, (long)(uintptr_t)(lenbuf + got),
+                      (long)(4 - got));
+      if (r <= 0) goto done;
+      got += (unsigned long)r;
+    }
+    unsigned long rlen = (unsigned long)lenbuf[0] |
+                         ((unsigned long)lenbuf[1] << 8) |
+                         ((unsigned long)lenbuf[2] << 16) |
+                         ((unsigned long)lenbuf[3] << 24);
+    if (rlen < 2 || rlen > 64 * 1024) goto done;
+    unsigned char *rbuf = (unsigned char *)ah_arena_alloc(a, rlen);
+    if (!rbuf) goto done;
+    got = 0;
+    while (got < rlen) {
+      long r = ah_sc3(AH_NR_read, fd, (long)(uintptr_t)(rbuf + got),
+                      (long)(rlen - got));
+      if (r <= 0) goto done;
+      got += (unsigned long)r;
+    }
+    /* Response union selector 0x02 (AllowlistMatchConsume) + route:u8. */
+    if (rbuf[0] == 0x02 && rbuf[1] != 0) route = 1;
+  }
+
+done:
+  (void)ah_sc1(AH_NR_close, fd);
+  return route;
+}
+
+/* Build the Route argv/envp in the arena and re-issue execve with it. On any
+ * allocation failure this returns (the caller then passes through). On success
+ * it does not return (the process image is replaced). */
+static void ah_exec_route(struct ah_arena *a, const char *ah_path,
+                          const char *sess, const char *headless,
+                          const char *parent, const char *cmd,
+                          const char *program, char *const *argv,
+                          char *const *envp) {
+  unsigned long argc = ah_veclen(argv);
+
+  /* Count Route argv slots:
+   *   ah, agent, record, --passthrough, --cmd, <cmd>, --session-socket, <sess>
+   *   (+ --headless)
+   *   (+ --parent-recorder-socket, <parent>)
+   *   --, <program>, argv[1..]  */
+  unsigned long slots = 8;
+  if (headless && headless[0]) slots += 1;
+  if (parent && parent[0]) slots += 2;
+  slots += 1;              /* -- */
+  slots += 1;              /* program */
+  if (argc > 1) slots += argc - 1;
+
+  char **nargv = (char **)ah_arena_alloc(a, (slots + 1) * sizeof(char *));
+  if (!nargv) return;
+  unsigned long k = 0;
+  nargv[k++] = (char *)ah_path;
+  nargv[k++] = (char *)"agent";
+  nargv[k++] = (char *)"record";
+  nargv[k++] = (char *)"--passthrough";
+  nargv[k++] = (char *)"--cmd";
+  nargv[k++] = (char *)cmd;
+  nargv[k++] = (char *)"--session-socket";
+  nargv[k++] = (char *)sess;
+  if (headless && headless[0]) nargv[k++] = (char *)"--headless";
+  if (parent && parent[0]) {
+    nargv[k++] = (char *)"--parent-recorder-socket";
+    nargv[k++] = (char *)parent;
+  }
+  nargv[k++] = (char *)"--";
+  nargv[k++] = (char *)program;
+  for (unsigned long i = 1; i < argc; i++) nargv[k++] = argv[i];
+  nargv[k] = (char *)0;
+
+  /* Re-issue execve(ah_path, nargv, envp). Keep the exec's own env (the
+   * recursion guard AH_CMDTRACE_SKIP_REWRITE is not needed post-detach: the
+   * Route program is `ah`, not a re-scanned static target). */
+  (void)stackable_linux_raw_syscall6(AH_NR_execve, (long)(uintptr_t)ah_path,
+                                     (long)(uintptr_t)nargv,
+                                     (long)(uintptr_t)envp, 0, 0, 0);
+  /* execve only returns on failure — fall back to passthrough (caller). */
+}
+
+/* The in-tracee EXEC policy entry called from the per-site hook stub for
+ * execve/execveat. `nr` is the exec syscall number (59 or 322). The remaining
+ * args are the LIVE syscall registers at the site:
+ *   execve   (59):  rdi=pathname rsi=argv rdx=envp
+ *   execveat (322): rdi=dirfd rsi=pathname rdx=argv r10=envp
+ * On route==true this re-issues execve with the Route argv and never returns;
+ * otherwise (miss / any error) it returns so the stub passes through the
+ * original exec. */
+long ah_h2_exec_policy(long nr, long a1, long a2, long a3, long a4);
+long ah_h2_exec_policy(long nr, long a1, long a2, long a3, long a4) {
+  const char *program;
+  char *const *argv;
+  char *const *envp;
+  if (nr == AH_NR_execveat) {
+    program = (const char *)(uintptr_t)a2;
+    argv    = (char *const *)(uintptr_t)a3;
+    envp    = (char *const *)(uintptr_t)a4;
+  } else {
+    program = (const char *)(uintptr_t)a1;
+    argv    = (char *const *)(uintptr_t)a2;
+    envp    = (char *const *)(uintptr_t)a3;
+  }
+  if (!program) return 0;
+
+  struct ah_arena arena;
+  if (!ah_arena_init(&arena, 1 << 16)) return 0; /* 64 KiB scratch */
+
+  const char *sock  = ah_env_lookup(envp, "AH_CMDTRACE_ALLOWLIST_SOCKET");
+  const char *sess  = ah_env_lookup(envp, "AH_CMDTRACE_SESSION_SOCKET");
+  const char *ahb   = ah_env_lookup(envp, "AH_CMDTRACE_AH_PATH");
+  const char *hdl   = ah_env_lookup(envp, "AH_REMOTE_COMMAND_EXEC_SOCKET");
+  const char *par   = ah_env_lookup(envp, "AH_CMDTRACE_PARENT_SOCKET");
+  if (!ahb) ahb = "ah";
+
+  unsigned long cmd_len = 0;
+  char *cmd = ah_render_cmd(&arena, program, argv, &cmd_len);
+  if (!cmd) return 0;
+
+  /* Allowlist gate — fail-safe Local on absence/error, exactly like the shim.
+   * A missing session socket also forces Local (the Route needs it). */
+  if (!ah_allowlist_route(&arena, sock, cmd, cmd_len)) return 0;
+  if (!sess || !sess[0]) return 0;
+
+  ah_exec_route(&arena, ahb, sess, hdl, par, cmd, program, argv, envp);
+  /* Route re-issue failed (or was skipped) — passthrough. */
+  return 0;
+}
+
 struct stackable_linux_patch_result {
   int diagnostic;
   int stage;
@@ -121,19 +516,32 @@ extern int stackable_linux_measure_original_trampoline(
 #define AH_H1_STUB_PROLOGUE 7
 
 /*
- * Per-site hook stub, emitted at run time into an RX page. For a classified
- * `mov eax,nr; syscall; <tail…>` stub the layout is:
+ * Per-site hook stub, emitted at run time into an RX page.
  *
- *   ; --- log (save/restore every reg the syscall ABI + tail relies on) ---
+ * Two shapes, selected by `policy_fn`:
+ *
+ * NON-EXEC (policy_fn == 0) — the H1 log + trampoline-passthrough:
  *   push rax..r11 (all args + scratch)
  *   mov eax,1 ; mov edi,2 ; movabs rsi,<msg> ; mov edx,<len> ; syscall   ; write(2)
  *   pop r11..rax
- *   ; --- passthrough: re-issue the ORIGINAL syscall (args still in regs) ---
- *   mov eax,<nr> ; syscall
- *   ; --- replay the relocatable post-syscall tail (copied verbatim) ---
+ *   mov eax,<nr> ; syscall                         ; re-issue original
  *   <tail bytes copied from site+7 .. site+7+tail_len>
- *   ; --- jump back into the target past the patched window ---
- *   movabs rax,<site + patch_len> ; jmp rax
+ *   movabs rax,<site + patch_len> ; jmp rax        ; back into the target
+ *
+ * EXEC (policy_fn = &ah_h2_exec_policy) — the H2 route policy:
+ *   push rax..r11 (preserve the live syscall registers)
+ *   ; call ah_h2_exec_policy(nr, rdi, rsi, rdx, r10) under a 16-aligned frame.
+ *   ; SysV call args: rdi=nr, rsi=orig_rdi, rdx=orig_rsi, rcx=orig_rdx, r8=orig_r10
+ *   push rbp ; mov rbp,rsp ; and rsp,-16
+ *   mov rsi,rdi ; mov rdx,orig_rsi ; mov rcx,orig_rdx ; mov r8,orig_r10 ; mov edi,nr
+ *   movabs rax,<policy> ; call rax
+ *   mov rsp,rbp ; pop rbp
+ *   pop r11..rax                                   ; restore original exec args
+ *   mov eax,<nr> ; syscall                         ; PASSTHROUGH (policy said Local
+ *                                                  ;  or errored — on Route the
+ *                                                  ;  policy execve'd and never
+ *                                                  ;  returned here)
+ *   <tail bytes> ; movabs rax,<back> ; jmp rax
  *
  * The message bytes live near the end of the same page. Returns the hook entry
  * or NULL.
@@ -142,7 +550,8 @@ static unsigned char *ah_h1_emit_stub_hook(unsigned long site,
                                            long nr,
                                            const unsigned char *tail,
                                            unsigned long tail_len,
-                                           unsigned long patch_len) {
+                                           unsigned long patch_len,
+                                           unsigned long policy_fn) {
   long mapped = stackable_linux_raw_syscall6(
       SYS_mmap, 0, 4096, PROT_READ | PROT_WRITE,
       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -154,7 +563,10 @@ static unsigned char *ah_h1_emit_stub_hook(unsigned long site,
 
   unsigned char *p = page;
 
-  /* push rax,rdi,rsi,rdx,r10,r8,r9,rcx,r11 */
+  /* push rax,rdi,rsi,rdx,r10,r8,r9,rcx,r11  (preserve syscall registers so the
+   * PASSTHROUGH `pop`s below restore the ORIGINAL exec args after the policy
+   * returns). The exec branch reads the live arg registers directly (they are
+   * unmodified by the pushes), so no stack-slot indexing is needed. */
   *p++ = 0x50;                          /* push rax */
   *p++ = 0x57;                          /* push rdi */
   *p++ = 0x56;                          /* push rsi */
@@ -165,14 +577,48 @@ static unsigned char *ah_h1_emit_stub_hook(unsigned long site,
   *p++ = 0x51;                          /* push rcx */
   *p++ = 0x41; *p++ = 0x53;             /* push r11 */
 
-  /* write(2, msg, msglen) */
-  *p++ = 0xb8; *p++ = 0x01; *p++ = 0x00; *p++ = 0x00; *p++ = 0x00; /* mov eax,1 */
-  *p++ = 0xbf; *p++ = 0x02; *p++ = 0x00; *p++ = 0x00; *p++ = 0x00; /* mov edi,2 */
-  *p++ = 0x48; *p++ = 0xbe;                                        /* movabs rsi */
-  { uint64_t m = (uint64_t)(uintptr_t)msg; memcpy(p, &m, 8); p += 8; }
-  *p++ = 0xba;                                                     /* mov edx,len */
-  { uint32_t l = (uint32_t)msglen; memcpy(p, &l, 4); p += 4; }
-  *p++ = 0x0f; *p++ = 0x05;                                        /* syscall */
+  if (policy_fn != 0) {
+    /* --- EXEC route policy call --- */
+    /* Establish a 16-byte-aligned frame: push rbp; mov rbp,rsp; and rsp,-16. */
+    *p++ = 0x55;                        /* push rbp */
+    *p++ = 0x48; *p++ = 0x89; *p++ = 0xe5;   /* mov rbp,rsp */
+    *p++ = 0x48; *p++ = 0x83; *p++ = 0xe4; *p++ = 0xf0; /* and rsp,-16 */
+
+    /* Load the SysV call args from the still-live registers:
+     *   rdi (arg0) = nr            (immediate)
+     *   rsi (arg1) = orig rdi      (current rdi = exec pathname/dirfd)
+     *   rdx (arg2) = orig rsi      (current rsi = argv/pathname)
+     *   rcx (arg3) = orig rdx      (current rdx = envp/argv)
+     *   r8  (arg4) = orig r10      (current r10 = envp for execveat)
+     *
+     * r8 = orig r10 first (r10 is otherwise untouched by the shuffle), then
+     * rcx = orig rdx, then rdx = orig rsi, then rsi = orig rdi (each source is
+     * consumed before it is overwritten). */
+    *p++ = 0x4d; *p++ = 0x89; *p++ = 0xd0;   /* mov r8,r10  (arg4 = orig r10) */
+    *p++ = 0x48; *p++ = 0x89; *p++ = 0xd1;   /* mov rcx,rdx (arg3 = orig rdx) */
+    *p++ = 0x48; *p++ = 0x89; *p++ = 0xf2;   /* mov rdx,rsi (arg2 = orig rsi) */
+    *p++ = 0x48; *p++ = 0x89; *p++ = 0xfe;   /* mov rsi,rdi (arg1 = orig rdi) */
+    *p++ = 0xbf;                              /* mov edi,<nr> (arg0) */
+    { uint32_t n = (uint32_t)nr; memcpy(p, &n, 4); p += 4; }
+
+    /* movabs rax,<policy>; call rax */
+    *p++ = 0x48; *p++ = 0xb8;
+    { uint64_t f = (uint64_t)policy_fn; memcpy(p, &f, 8); p += 8; }
+    *p++ = 0xff; *p++ = 0xd0;                 /* call rax */
+
+    /* Tear down the aligned frame. */
+    *p++ = 0x48; *p++ = 0x89; *p++ = 0xec;   /* mov rsp,rbp */
+    *p++ = 0x5d;                              /* pop rbp */
+  } else {
+    /* --- NON-EXEC: H1 log via write(2, msg, msglen) --- */
+    *p++ = 0xb8; *p++ = 0x01; *p++ = 0x00; *p++ = 0x00; *p++ = 0x00; /* mov eax,1 */
+    *p++ = 0xbf; *p++ = 0x02; *p++ = 0x00; *p++ = 0x00; *p++ = 0x00; /* mov edi,2 */
+    *p++ = 0x48; *p++ = 0xbe;                                        /* movabs rsi */
+    { uint64_t m = (uint64_t)(uintptr_t)msg; memcpy(p, &m, 8); p += 8; }
+    *p++ = 0xba;                                                     /* mov edx,len */
+    { uint32_t l = (uint32_t)msglen; memcpy(p, &l, 4); p += 4; }
+    *p++ = 0x0f; *p++ = 0x05;                                        /* syscall */
+  }
 
   /* pop r11,rcx,r9,r8,r10,rdx,rsi,rdi,rax */
   *p++ = 0x41; *p++ = 0x5b;             /* pop r11 */
@@ -237,10 +683,15 @@ long ah_h1_install(unsigned long req_addr) {
     unsigned long tail_len = meas.copied_len;
     unsigned long patch_len = AH_H1_STUB_PROLOGUE + tail_len;
 
-    /* Build the hook: log + re-issue syscall + replay tail + jump back. */
+    /* Build the hook. For exec syscalls (execve/execveat) route the site to the
+     * H2 policy; every other classified site keeps the H1 log + passthrough. */
+    unsigned long policy_fn =
+        (nr == AH_NR_execve || nr == AH_NR_execveat)
+            ? (unsigned long)(uintptr_t)&ah_h2_exec_policy
+            : 0UL;
     unsigned char *hook = ah_h1_emit_stub_hook(
         site, nr, (const unsigned char *)(uintptr_t)tail_start, tail_len,
-        patch_len);
+        patch_len, policy_fn);
     if (hook == (unsigned char *)0) {
       req->last_diagnostic = 12; /* alloc-failed */
       continue;
