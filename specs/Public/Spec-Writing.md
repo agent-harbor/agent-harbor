@@ -534,6 +534,28 @@ stage transitions) are captured in the project's versioned spec
 documents — never in an agent's private memory — so any fresh session
 can re-run the process from the specs alone.
 
+## Ongoing Marketing Operations
+
+Once a product is positioned and launched, its marketing and PR run
+as a **continuous, human-approved agent operation** — see the
+`marketing-operations` skill in `ah-lib/skills/`. The operating model
+(monitor channels → draft → human approves → act → learn), the
+publication-approval boundary, the self-built-tooling pattern
+(agents author their own channel monitors/posters via
+`desktop-automation` where no API exists), and the cadence engine
+([Scheduled-Tasks](Scheduled-Tasks.md)) are **universal** and live in
+ah-lib. What is **per-product** is the knowledge base the engine runs
+on — a spec-like wiki in the product's repo under `Marketing/Ops/`
+(`Thesis.md`, `Positioning.md`, `Claims.md` with evidence tags,
+`Do-Not-Say.md`, `Channels.md`, `Competitors.md`, campaigns, FAQ,
+ops log, and versioned `tools/`). The upstream positioning artifacts
+(offering map, personas, blind-test learnings) feed directly into
+this knowledge base. Outward actions are gated by the
+`publication.approve` grant ([Organizational-Context](Organizational-Context.md));
+the human's recurring cost is approving and steering, not producing —
+matching the small-team constraint. The recurring loop is driven by
+`ah-lib/workflows/marketing-ops-cycle.md`.
+
 ## Document Templates
 
 ### Initiative Brief Template
