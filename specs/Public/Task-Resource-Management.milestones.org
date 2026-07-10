@@ -2009,6 +2009,42 @@
       path (~crates/ah-cli/src/rest_branch_cmd.rs~ → server handler) does not yet
       record intent server-side; that requires the daemon's branch-create/-delete
       handler to reach the ledger and is left for a follow-up rather than faked.
+      FOLLOW-UP ATTEMPTED & HELD (not landed): a server-side wiring in
+      ~ah-rest-server/src/handlers/branches.rs~ (create/delete recording the
+      obligation via the shared pool) was implemented and unit-tested for R1/R2,
+      but REJECTED before landing. Recording a REST ~BranchRecord~ obligation
+      under ~branch_ledger_provider()~ (= FSKit on macOS / FUSE) is UNSOUND: the
+      substrate reconciler ~reconcile_provider~ loads intents scoped to that
+      provider kind (~store.list_active(ledger_provider(kind))~) and classifies
+      them against ~provider.inventory()~, which scans real FSKit/FUSE mounts and
+      backing images — never a logical REST ~BranchRecord~. So the intent is
+      permanently ~unmatched~ → its ~last_seen~ is never renewed (only matched
+      intents renew) → after the salvage window ~decide_reap~ fires
+      ~OwnerGonePastSalvage~ → ~confirm_absent~ is trivially TRUE (the branch id
+      was never in the substrate inventory) → the intent is advanced to
+      ~terminated~. Net effect: the obligation is FALSELY DISCHARGED while the
+      REST branch still exists — creating exactly the leak class the ledger
+      exists to prevent (~24h after create for an idle branch). The in-process
+      path shares this latent flaw for any logical branch the FSKit/FUSE
+      path-inventory cannot see.
+    - [ ] CONVERGENT DESIGN GAP — R3 substrate-stamping and server-side transport
+      parity are the SAME underlying gap: an AgentFS *logical* branch
+      (~<mount>/branches/<id>~, created over the control transport) has NO
+      control-protocol inventory, so the substrate reconciler cannot SEE, MATCH,
+      or ~confirm_absent~ it. Fix option (a): add an ~AgentFsBranchProvider~ in
+      ~ah-fs-snapshots/src/resource_provider/~ that lists branches via the
+      control transport (mapping branch name/label → ~DiscoveredResource{
+      owning_branch_id, resource_kind: "branch" }~, with ~destroy()~ → branch
+      delete and a real list-back ~confirm_absent~), registered in
+      ~local_resource_providers~ — this closes R3 owner-stamping AND makes the
+      server-side/in-process obligation recording sound in ONE change (MEDIUM
+      effort; introduces an ~ah-fs-snapshots~ → control-transport layering
+      dependency). Fix option (b): record logical-branch obligations under a
+      distinct resource kind EXCLUDED from the substrate reconciler, with cleanup
+      driven solely by the explicit delete-path list-back (no background
+      crash-recovery reaping for logical branches). This is an architecture
+      decision pending owner input; the held server-side diff is preserved in a
+      git stash for whichever option is chosen.
     - [x] Obligation precedes side effect: an integration assertion that the
       intent row exists and is in the pre-terminal state BEFORE the snapshot is
       observable, and is only cleared AFTER cleanup is confirmed. Proven by
