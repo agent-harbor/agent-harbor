@@ -623,7 +623,10 @@ int main(void){
         Ok(o) => {
             // The inline-asm fixture MUST compile — a build failure here would
             // silently hide the passthrough correctness check, so fail loudly.
-            panic!("H4c call-shaped fixture failed to build:\n{}", String::from_utf8_lossy(&o.stderr));
+            panic!(
+                "H4c call-shaped fixture failed to build:\n{}",
+                String::from_utf8_lossy(&o.stderr)
+            );
         }
         Err(e) => {
             eprintln!("SKIP: musl not runnable: {e}");
@@ -661,12 +664,19 @@ int main(void){
     let image = hybrid::read_tracee_range(&session, ts, te).expect("read .text");
     let sites = scan_syscall_sites(&image, ts);
     let openat: Vec<_> = sites.iter().filter(|s| s.nr == Some(257)).collect();
-    assert!(!openat.is_empty(), "no openat(257) site in call-shaped fixture");
+    assert!(
+        !openat.is_empty(),
+        "no openat(257) site in call-shaped fixture"
+    );
     // Confirm the site really has the grok `mov rdi,rax; call rel32` tail.
     let site_off = (openat[0].addr - ts) as usize;
     let win = &image[site_off..site_off + 12];
     eprintln!("call-shaped openat window: {:02x?}", win);
-    assert_eq!(&win[0..7], &[0xb8, 0x01, 0x01, 0x00, 0x00, 0x0f, 0x05], "prologue");
+    assert_eq!(
+        &win[0..7],
+        &[0xb8, 0x01, 0x01, 0x00, 0x00, 0x0f, 0x05],
+        "prologue"
+    );
     assert_eq!(&win[7..10], &[0x48, 0x89, 0xc7], "mov rdi,rax");
     assert_eq!(win[10], 0xe8, "call rel32 (grok shape)");
 
@@ -692,13 +702,23 @@ int main(void){
     eprintln!("child exit={code:?}\ncaptured:\n{captured}");
     // The H1 hook fired (log) AND the relocated `call ret_helper` in the replayed
     // tail returned the correct fd (openat succeeded → "FIXTURE opened").
-    assert!(captured.contains("nr=257 caught"), "hook did not fire: {captured:?}");
+    assert!(
+        captured.contains("nr=257 caught"),
+        "hook did not fire: {captured:?}"
+    );
     assert!(
         captured.contains("FIXTURE opened"),
         "passthrough via relocated call rel32 returned a wrong fd (open failed): {captured:?}"
     );
-    assert!(captured.contains("FIXTURE done"), "fixture did not complete: {captured:?}");
-    assert_eq!(code, Some(0), "fixture must exit 0 post-detach: {captured:?}");
+    assert!(
+        captured.contains("FIXTURE done"),
+        "fixture did not complete: {captured:?}"
+    );
+    assert_eq!(
+        code,
+        Some(0),
+        "fixture must exit 0 post-detach: {captured:?}"
+    );
 }
 
 /// SBI-H4c blocker-1 proof on the REAL grok binary: inject the hybrid shim into
@@ -749,19 +769,18 @@ fn grok_real_binary_exec_site_patches_via_h4c_reloc() {
     let envp: Vec<CString> = std::env::vars()
         .map(|(k, v)| CString::new(format!("{k}={v}")).unwrap())
         .collect();
-    let followed = match ah_static_inject::spawn_and_follow_to_terminal_exec(
-        &launcher, &argv, &envp, 32,
-    ) {
-        Ok(f) => f,
-        Err(e) if e.is_permission_denied() => {
-            eprintln!("SKIP: ptrace denied on this host: {e}");
-            return;
-        }
-        Err(e) => {
-            eprintln!("SKIP: could not follow grok exec chain to terminal: {e}");
-            return;
-        }
-    };
+    let followed =
+        match ah_static_inject::spawn_and_follow_to_terminal_exec(&launcher, &argv, &envp, 32) {
+            Ok(f) => f,
+            Err(e) if e.is_permission_denied() => {
+                eprintln!("SKIP: ptrace denied on this host: {e}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("SKIP: could not follow grok exec chain to terminal: {e}");
+                return;
+            }
+        };
     let pid = followed.global_pid;
     let terminal_exe = followed.terminal_exe.clone();
     let mut session = followed.session;
@@ -781,8 +800,8 @@ fn grok_real_binary_exec_site_patches_via_h4c_reloc() {
         }
     };
 
-    let (text_start, text_end) = tracee_text_range(pid, &terminal_exe)
-        .expect("grok terminal .text mapping");
+    let (text_start, text_end) =
+        tracee_text_range(pid, &terminal_exe).expect("grok terminal .text mapping");
     eprintln!("grok terminal .text: [0x{text_start:x}, 0x{text_end:x})");
     let image = hybrid::read_tracee_range(&session, text_start, text_end).expect("read .text");
     let sites = scan_syscall_sites(&image, text_start);
@@ -800,15 +819,15 @@ fn grok_real_binary_exec_site_patches_via_h4c_reloc() {
     let install_child = loaded.base + install_vaddr;
 
     let want: Vec<(u64, i64)> = execve.iter().map(|s| (s.addr, 59)).collect();
-    let outcome =
-        hybrid::install_patches(&session, install_child, &want).expect("install patches");
+    let outcome = hybrid::install_patches(&session, install_child, &want).expect("install patches");
     eprintln!(
         "install: requested={:?} patched={} last_diagnostic={}",
         outcome.requested, outcome.patched, outcome.last_diagnostic
     );
     // SBI-H4c: the exec site now patches (was diag 11 / patched=0 before).
     assert_eq!(
-        outcome.patched, want.len() as u32,
+        outcome.patched,
+        want.len() as u32,
         "expected grok execve site(s) patched via H4c rel32 relocation; diagnostic={}",
         outcome.last_diagnostic
     );

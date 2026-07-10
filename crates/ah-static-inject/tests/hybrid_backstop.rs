@@ -431,10 +431,8 @@ fn grok_real_binary_arm_only_backstop_does_not_crash() {
         eprintln!("SKIP: kernel.yama.ptrace_scope >= 2; needs <= 1.");
         return;
     }
-    let launcher: Option<PathBuf> = std::env::var("AH_GROK_BIN")
-        .ok()
-        .map(PathBuf::from)
-        .filter(|p| p.exists());
+    let launcher: Option<PathBuf> =
+        std::env::var("AH_GROK_BIN").ok().map(PathBuf::from).filter(|p| p.exists());
     let launcher = match launcher {
         Some(p) => p,
         None => {
@@ -457,19 +455,18 @@ fn grok_real_binary_arm_only_backstop_does_not_crash() {
         .map(|(k, v)| CString::new(format!("{k}={v}")).unwrap())
         .collect();
 
-    let followed = match ah_static_inject::spawn_and_follow_to_terminal_exec(
-        &launcher, &argv, &envp, 32,
-    ) {
-        Ok(f) => f,
-        Err(e) if e.is_permission_denied() => {
-            eprintln!("SKIP: ptrace denied: {e}");
-            return;
-        }
-        Err(e) => {
-            eprintln!("SKIP: could not follow grok to terminal: {e}");
-            return;
-        }
-    };
+    let followed =
+        match ah_static_inject::spawn_and_follow_to_terminal_exec(&launcher, &argv, &envp, 32) {
+            Ok(f) => f,
+            Err(e) if e.is_permission_denied() => {
+                eprintln!("SKIP: ptrace denied: {e}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("SKIP: could not follow grok to terminal: {e}");
+                return;
+            }
+        };
     let pid = followed.global_pid;
     let wait_pid = followed.root_child_pid;
     let mut session = followed.session;
@@ -491,14 +488,22 @@ fn grok_real_binary_arm_only_backstop_does_not_crash() {
     let listener = notifier::bind(&sock).expect("bind notifier");
     let nh = notifier::spawn_missed_exec_notifier(listener, pid);
 
-    let arm = hybrid::arm_backstop(&session, arm_child, true, sock.to_str())
-        .expect("arm backstop");
+    let arm = hybrid::arm_backstop(&session, arm_child, true, sock.to_str()).expect("arm backstop");
     eprintln!(
         "arm: rc={} listener_fd={} send_rc={} last_stage={} last_errno={} shim.text=[0x{:x},0x{:x})",
-        arm.rc, arm.listener_fd, arm.send_rc, arm.last_stage, arm.last_errno,
-        arm.text_start, arm.text_end
+        arm.rc,
+        arm.listener_fd,
+        arm.send_rc,
+        arm.last_stage,
+        arm.last_errno,
+        arm.text_start,
+        arm.text_end
     );
-    assert_eq!(arm.rc, 0, "arm failed: stage={} errno={}", arm.last_stage, arm.last_errno);
+    assert_eq!(
+        arm.rc, 0,
+        "arm failed: stage={} errno={}",
+        arm.last_stage, arm.last_errno
+    );
 
     session.detach().expect("detach");
     let code = TraceeSession::wait_child_exit(wait_pid);
