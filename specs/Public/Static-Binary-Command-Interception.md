@@ -1,7 +1,7 @@
 ---
 title: Static-Binary Command Interception (ptrace bootstrap for LD_PRELOAD-immune agents)
-status: Draft
-last_updated: 2026-07-09
+status: Implemented (Linux x86_64) — grok-native GREEN
+last_updated: 2026-07-10
 ---
 
 <!-- cspell:ignore ptrace seccomp preload cdylib PT_INTERP DT_NEEDED execve posix_spawn statically vfork TPOFF arch_prctl procfs libc musl ctor initarray relro rt0 goroutine svc EndpointSecurity dyld interpose fishhook amfi entitlement notarize -->
@@ -152,6 +152,17 @@ Known Limitations); a future EndpointSecurity-based observer is a separate effor
 - **ASLR:** `personality(ADDR_NO_RANDOMIZE)` for deterministic injection.
 
 ## Milestone plan
+
+> **Status (2026-07-10): SBI-M1..M5 implemented on x86_64-Linux; grok-native GREEN.**
+> The SBI-M4a comparison chose the **external ptrace execve-supervisor** over the
+> in-process seccomp `SIGSYS` handler (seccomp's filter-inherited/handler-reset
+> asymmetry kills or infinitely re-traps the rewritten `ah agent record` child). So
+> the shipped grok fix uses the supervisor (`ah agent static-supervise`), and the
+> injected static-shim substrate (SBI-M1..M3) is **retained as the general
+> in-process-hook capability** but is **not** on grok's path. Crates:
+> `ah-static-inject` (driver, ELF loader, `ExecSupervisor`, `elf_sniff`),
+> `ah-command-trace-shim-static` (the no-`DT_NEEDED` shim), and the
+> `ah agent static-supervise` subcommand.
 
 - **SBI-M1 — static shim variant.** Produce a `no_std`/no-`DT_NEEDED` build of the
   command-trace shim's hook logic: own raw-syscall stubs, bump allocator, futex

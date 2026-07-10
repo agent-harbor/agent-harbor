@@ -1,7 +1,7 @@
 ---
 title: Grok CLI — Remote-Session Integration
 status: Draft
-last_updated: 2026-07-09
+last_updated: 2026-07-10
 ---
 
 # Grok CLI
@@ -17,56 +17,39 @@ remote-session integration; see
 
 ## Remote Sessions (SSH)
 
-**Status: GREEN over ACP. The native-TUI path is blocked at the shim-injection
-layer — see [Known Limitations](#known-limitations). Use ACP for remote sessions.**
+**Status: GREEN on both the native-TUI path (Linux) and ACP.**
 
+- **Native TUI (Linux, ptrace execve-supervisor):** `grok` is **static-pie linked**
+  (`file …/libexec/grok/grok` → "static-pie linked"), so `LD_PRELOAD` cannot load the
+  command-trace shim into it. Instead `ah` launches grok under an external **ptrace
+  execve-supervisor** (`ah agent static-supervise`, spec
+  [Static-Binary-Command-Interception.md](../Static-Binary-Command-Interception.md)):
+  it follows grok's Nix-wrapper/`bwrap` launch chain to the static ELF, traps grok's
+  own `execve` at the kernel boundary, consults the same M20 per-command allowlist
+  (`AllowlistMatchConsume`), and rewrites the matched shell-tool exec to
+  `ah agent record --passthrough` — routing the whole `sh -c '…'` (builtin write
+  included) to the remote command-exec daemon. In a real run 403 execs were caught
+  and exactly 1 routed; the marker + daemon nonce land on the real remote FS.
 - **ACP (per-command allowlist):** Grok runs as an ACP server; a proxy-env fix
-  (milestone R1) makes its provider traffic reach the local MITM, and its declared
-  terminal command is routed to the remote command-exec daemon. This is the
-  supported, green path.
+  (milestone R1) makes its provider traffic reach the local MITM and its declared
+  terminal command routes to the remote command-exec daemon.
+
+The supervisor path is gated strictly (LD_PRELOAD-immune binary AND remote routing
+AND allowlist mode); dynamically-linked agents keep the byte-identical `LD_PRELOAD`
+path. Provider MITM for grok is via `HTTP(S)_PROXY` (grok is static-pie); the M20
+allowlist also removed grok's earlier launch hang (launcher/relaunch run local).
 
 ## Known Limitations
 
-### Native TUI — fails at the shim-injection layer (static-pie binary)
+**None blocking on Linux.** grok-native and grok-ACP are both green.
 
-The native-TUI integration is a stack of layers, each depending on the ones below
-it: **runtime compatibility → shim injection (`LD_PRELOAD`) → provider MITM →
-command routing & allowlist → remote command execution → recording**. Grok fails at
-**shim injection**, which cascades into every layer above it that relies on
-interposing grok's own process.
-
-The shipped `grok` binary is **static-pie linked** (verified:
-`file …/libexec/grok/grok` → "static-pie linked"). `LD_PRELOAD` cannot load a shared
-object into a static-pie executable, so **neither** the command-trace shim **nor**
-the AgentFS interpose shim can be injected into the grok process. The shims can
-still interpose grok's *dynamically-linked children*, but not grok's own syscalls
-or its own exec of its shell tool.
-
-Downstream functionality that is consequently **unavailable on grok-native**
-(everything that depends on interposing grok's own process):
-
-- **Command routing & per-command allowlist** — grok's declared tool command is
-  never rewritten to the remote command-exec daemon. Concretely, its
-  `run_terminal_command` performs the filesystem write via a **shell builtin**
-  (`printf … > 'marker.txt'`), for which there is no `exec` to intercept even in a
-  child, so the write lands **locally**; the only interceptable child
-  (`cat marker.txt`) neither mutates the FS nor matches the allowlist entry.
-- **AgentFS file-syscall interposition** — the `--agentfs` overlay / snapshot /
-  branch semantics for grok's *own* file I/O cannot be provided (that overlay is
-  delivered by the injected AgentFS shim).
-- **`connect`-redirect + process-scoped CA injection** — grok cannot use the
-  shim's provider-redirect path; it falls back to the `HTTP(S)_PROXY` env-var
-  redirect instead (which does work for grok, so provider MITM itself is intact —
-  the M20 allowlist also removed grok's earlier launch hang: its `grok-launcher` /
-  relaunch execs now run locally and grok completes a turn in ~9 s, loopback-only).
-- **Sudo-broker absolute-path interception** — the `LD_PRELOAD` hardening fallback
-  that catches an agent exec'ing `/usr/bin/sudo` directly is not armed for grok.
-
-**Resolution (planned, Linux):** rather than requiring a dynamically-linked grok
-build, inject the command-trace shim via a **ptrace suspended-start bootstrap** so
-it becomes resident inside static-pie grok and the existing exec-rewrite routes
-grok's shell tool. See
-[Static-Binary-Command-Interception.md](../Static-Binary-Command-Interception.md).
-**Mitigation today:** the **ACP path** does not rely on interposing grok's own
-process — Agent Harbor executes the tool calls itself — so grok-ACP is green and is
-the supported remote-session path.
+Residual (not needed for remote command routing, so not blocking): because the
+supervisor rewrites `execve` at the ptrace boundary rather than injecting an
+in-process shim, grok does **not** get **in-process AgentFS file-syscall
+interposition** (`--agentfs` overlay/snapshot for grok's *own* direct file I/O) or
+the **sudo-broker absolute-path** `LD_PRELOAD` hardening fallback. Providing those
+would require injecting the static shim into grok (the
+[SBI-M1..M3](../Static-Binary-Command-Interception.md) substrate exists but is not
+wired for this), and neither is required for the shell-tool command routing that the
+remote-session matrix exercises. **macOS/aarch64:** the supervisor is x86_64-Linux
+only; see the spec.
