@@ -1943,7 +1943,7 @@
 
 ** M13: Wire ~ah branch~ to the resource-intent ledger
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: M1 M2 M3 M5
    :complexity: medium
    :END:
@@ -1977,74 +1977,51 @@
       (~branch_still_present~) confirms the mount is actually gone — not merely
       that the delete call returned. If it still lists, the intent is left
       non-terminal so the reaper retries.
-    - [-] R3 (self-describing resources) — PARTIAL. What IS proven: a branch
-      orphan is reaped by the SAME reconciler/reaper loop as a session orphan,
-      with no branch-specific path, via
-      ~test_orphaned_branch_resource_reaped_by_shared_loop~ (which drives the
-      real ~ah_fs_snapshots::reconciler::Reconciler::reconcile_once~). What is
-      NOT yet proven / done: the branch SUBSTRATE (the AgentFS mount) is not
-      stamped with the owning-branch id + ~ah-owner~ tag, so in that test the
-      reaped orphan carries no committed intent and is reclaimed through the
-      generic *quarantine* path (scan-count + age) — exactly the property the
-      pre-existing M3 test ~e2e_reaper_reclaims_orphaned_fskit_attachment~
-      already covers for an untagged orphan; its ~owning_branch_id~ does NOT
-      drive the reap decision, and the live resource is matched to its intent by
-      recorded identity, not by owning-branch id. The reconciler's
-      owning-branch-id match arm (~intent_matches_resource~) exists and is
-      unit-tested in ~ah-fs-snapshots~, but no branch SUBSTRATE resource
-      exercises it here. Consequently a crashed-before-R2 branch is cleaned as
-      two independent items (intent reaped on salvage-window expiry + substrate
-      quarantined), not matched by owning-branch id. Substrate-level stamping
-      into the AgentFS mount backing path is bounded by the AgentFS adapter and
-      tracked with the transport-parity item below.
-    - [ ] ~ah branch~ over the transport path
-      (~create_branch_via_transport~/~delete_branch_via_transport~) records intent
-      on the daemon side so remote/daemon-mediated branches get the same
-      obligation, not just the in-process path.
-      DEFERRED (partial): the in-process ~ah agent branch~ path now records the
-      obligation in the shared local ledger (~Database::open_default~ — the same
-      DB the daemon reconciler reads) immediately around the control-transport
-      create/delete, so the local control-transport branch DOES get the
-      obligation. What is NOT wired: the genuinely remote / REST-daemon-mediated
-      path (~crates/ah-cli/src/rest_branch_cmd.rs~ → server handler) does not yet
-      record intent server-side; that requires the daemon's branch-create/-delete
-      handler to reach the ledger and is left for a follow-up rather than faked.
-      FOLLOW-UP ATTEMPTED & HELD (not landed): a server-side wiring in
-      ~ah-rest-server/src/handlers/branches.rs~ (create/delete recording the
-      obligation via the shared pool) was implemented and unit-tested for R1/R2,
-      but REJECTED before landing. Recording a REST ~BranchRecord~ obligation
-      under ~branch_ledger_provider()~ (= FSKit on macOS / FUSE) is UNSOUND: the
-      substrate reconciler ~reconcile_provider~ loads intents scoped to that
-      provider kind (~store.list_active(ledger_provider(kind))~) and classifies
-      them against ~provider.inventory()~, which scans real FSKit/FUSE mounts and
-      backing images — never a logical REST ~BranchRecord~. So the intent is
-      permanently ~unmatched~ → its ~last_seen~ is never renewed (only matched
-      intents renew) → after the salvage window ~decide_reap~ fires
-      ~OwnerGonePastSalvage~ → ~confirm_absent~ is trivially TRUE (the branch id
-      was never in the substrate inventory) → the intent is advanced to
-      ~terminated~. Net effect: the obligation is FALSELY DISCHARGED while the
-      REST branch still exists — creating exactly the leak class the ledger
-      exists to prevent (~24h after create for an idle branch). The in-process
-      path shares this latent flaw for any logical branch the FSKit/FUSE
-      path-inventory cannot see.
-    - [ ] CONVERGENT DESIGN GAP — R3 substrate-stamping and server-side transport
-      parity are the SAME underlying gap: an AgentFS *logical* branch
-      (~<mount>/branches/<id>~, created over the control transport) has NO
-      control-protocol inventory, so the substrate reconciler cannot SEE, MATCH,
-      or ~confirm_absent~ it. Fix option (a): add an ~AgentFsBranchProvider~ in
-      ~ah-fs-snapshots/src/resource_provider/~ that lists branches via the
-      control transport (mapping branch name/label → ~DiscoveredResource{
-      owning_branch_id, resource_kind: "branch" }~, with ~destroy()~ → branch
-      delete and a real list-back ~confirm_absent~), registered in
-      ~local_resource_providers~ — this closes R3 owner-stamping AND makes the
-      server-side/in-process obligation recording sound in ONE change (MEDIUM
-      effort; introduces an ~ah-fs-snapshots~ → control-transport layering
-      dependency). Fix option (b): record logical-branch obligations under a
-      distinct resource kind EXCLUDED from the substrate reconciler, with cleanup
-      driven solely by the explicit delete-path list-back (no background
-      crash-recovery reaping for logical branches). This is an architecture
-      decision pending owner input; the held server-side diff is preserved in a
-      git stash for whichever option is chosen.
+    - [x] R3 (self-describing resources) — CLOSED by M16. A logical branch is now
+      owner-stamped at create (the owning-branch id rides in the branch name) and
+      surfaced by the control-transport ~AgentFsBranchProvider~ inventory as
+      ~DiscoveredResource{ owning_branch_id, resource_kind: "branch" }~, so a
+      branch SUBSTRATE is matched to its committed intent through
+      ~intent_matches_resource~'s owning-branch-id arm — NOT the generic
+      quarantine path. Proven by ~e2e_branch_orphan_reaped_by_owning_branch_id~
+      (crates/ah-cli/src/agent/branch.rs), which drives the real
+      ~Reconciler::reconcile_once~ and asserts the branch is located+reaped over
+      the transport via the owning-branch match in a SINGLE pass (quarantine
+      would need ≥2 scans + a known age, so a first-pass destroy can only be the
+      owning-branch match). The earlier
+      ~test_orphaned_branch_resource_reaped_by_shared_loop~ (intent-less orphan →
+      quarantine) is retained as the complementary no-intent case.
+    - [x] ~ah branch~ over the transport path records intent on the daemon side
+      so remote/daemon-mediated branches get the same obligation, not just the
+      in-process path. CLOSED by M16. The in-process ~ah agent branch~ path
+      records the obligation in the shared local ledger around the
+      control-transport create/delete; the REST-daemon path
+      (~ah-rest-server/src/handlers/branches.rs~ create/delete) now records the
+      obligation SERVER-side against the same DB the reconciler consumes, via the
+      helpers in ~ah-rest-server/src/branch_resource_intent.rs~. Both record under
+      the dedicated ~AgentfsBranch~ ledger bucket — the SOUNDNESS FIX for the
+      previously-held false-discharge bug (recording under the FSKit/FUSE bucket
+      left the intent permanently unmatched → never renewed → reaped past salvage
+      → ~confirm_absent~ trivially true → falsely discharged while the branch
+      lived). The ~AgentfsBranch~ bucket is instead matched by the
+      control-transport ~AgentFsBranchProvider~ inventory, so the obligation is
+      renewed every scan and only discharged once the branch is actually gone —
+      proven by ~e2e_branch_intent_not_false_discharged~ (drives the reconciler
+      MANY salvage windows past creation with the branch still listed; the intent
+      is never reaped, then discharged only after the branch is truly deleted) and
+      ~e2e_server_side_branch_obligation_recorded_and_confirmed~ (the REST create
+      records under ~AgentfsBranch~, NOT FSKit/FUSE, and delete confirms gone via
+      the ~get_branch~ list-back before terminal).
+    - [x] CONVERGENT DESIGN GAP — CLOSED by M16 via fix option (a): the
+      ~AgentFsBranchProvider~ gives logical branches a first-class
+      control-protocol inventory (registered through
+      ~local_resource_providers_with_branch_control~), which closes R3
+      owner-stamping AND makes the server-side/in-process obligation recording
+      sound in one change. The ~ah-fs-snapshots~ → control-transport dependency
+      was resolved WITHOUT a cycle by inverting it behind the ~BranchControl~
+      trait (defined in ~ah-fs-snapshots~, implemented+injected by the CLI/daemon
+      side). The held server-side diff was re-implemented (not blindly popped)
+      under the new resource kind. See M16 for the full deliverable set.
     - [x] Obligation precedes side effect: an integration assertion that the
       intent row exists and is in the pre-terminal state BEFORE the snapshot is
       observable, and is only cleared AFTER cleanup is confirmed. Proven by
@@ -2168,7 +2145,7 @@
 
 ** M16: AgentFsBranchProvider — convergent R3 owner-stamping + sound server-side obligation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2 M3 M13
    :complexity: medium
    :END:
@@ -2185,34 +2162,50 @@
     branch still lives). One provider fixes both.
 
 *** Deliverables
-    - [ ] ~AgentFsBranchProvider~ in ~ah-fs-snapshots/src/resource_provider/~:
-      lists logical branches via the control transport → ~DiscoveredResource{
-      owning_branch_id, resource_kind: "branch" }~, with ~destroy()~ → branch
-      delete and a REAL ~confirm_absent~ (control-transport list-back), registered
-      in ~local_resource_providers~. Introduces the ~ah-fs-snapshots~ →
-      control-transport layering dependency (the main cost).
-    - [ ] Owner-stamp on create: the branch carries its owning-branch id (via a
-      name/label the inventory surfaces) so ~intent_matches_resource~ matches a
-      branch SUBSTRATE by owning-branch id (closing R3 for real, not via generic
-      quarantine).
-    - [ ] Land the held server-side transport-parity diff (preserved in
-      ~stash@{0}~) recording obligations under THIS branch resource kind — NOT the
-      FSKit/FUSE bucket — so a committed branch intent is matched + renewed and
-      never false-discharged; delete confirms gone via the control-transport
-      list-back.
-    - [ ] Raise M13 R3 ([-]→[x]) and transport-parity ([ ]→[x]) once proven; M13 →
-      completed.
+    - [x] ~AgentFsBranchProvider~ in
+      ~ah-fs-snapshots/src/resource_provider/agentfs_branch.rs~: lists logical
+      branches via the control transport → ~DiscoveredResource{ owning_branch_id,
+      resource_kind: "branch" }~, with ~destroy()~ → branch delete and a REAL
+      ~confirm_absent~ (control-transport list-back). Registered via
+      ~local_resource_providers_with_branch_control~ (the base
+      ~local_resource_providers~ delegates with ~None~). LAYERING: rather than a
+      direct ~ah-fs-snapshots~ → ~ah-cli~ dependency (which would be a CYCLE, as
+      ~ah-cli~ already depends on ~ah-fs-snapshots~), the transport is inverted
+      behind a minimal ~BranchControl~ trait (list → (id, owner); delete(id);
+      is_present(id)) defined in ~ah-fs-snapshots~ and injected by the CLI/daemon
+      side (~TransportBranchControl~ in ~ah-cli/src/agent/branch.rs~, wired into
+      the daemon reconciler via ~spawn_local_reconciler~). No new crate edge.
+    - [x] Owner-stamp on create: the branch carries its owning-branch id via the
+      branch name (~ah-owner=<owner>;<user>~, parsed back by the inventory —
+      ~agentfs-proto BranchInfo~ has no dedicated label field yet) so
+      ~intent_matches_resource~ matches a branch SUBSTRATE by owning-branch id.
+      A dedicated ~AgentfsBranch~ ledger + provider kind (distinct from the
+      FSKit/FUSE substrate buckets) carries the obligation. A new reconciler
+      capability ~renews_owner_on_match()~ (defaulted OFF; ON only for the branch
+      provider) refreshes the owning branch's ~last_seen~ for a matched branch
+      before the reap decision — because a logical branch IS its own ownership
+      root, so its presence in the inventory is the owner heartbeat.
+    - [x] Landed the held server-side transport-parity diff (from ~stash@{0}~,
+      re-implemented) in ~ah-rest-server/src/handlers/branches.rs~ +
+      ~branch_resource_intent.rs~, recording obligations under the ~AgentfsBranch~
+      bucket — NOT the FSKit/FUSE bucket — so a committed branch intent is matched
+      + renewed and never false-discharged; delete confirms gone via the
+      ~get_branch~ ⇒ NotFound list-back before terminal.
+    - [x] Raised M13 R3 ([-]→[x]) and transport-parity ([ ]→[x]); M13 → completed.
 
 *** Verification
     - test_name: e2e_branch_orphan_reaped_by_owning_branch_id
       description: A logical-branch orphan tagged with its owning-branch id is adopted/reaped by intent_matches_resource's owning-branch arm (not the generic quarantine path), proving R3 for a branch substrate
-      status: pending
+      status: passing
+      file: crates/ah-cli/src/agent/branch.rs
     - test_name: e2e_branch_intent_not_false_discharged
       description: A committed branch intent is matched to its control-transport-listed branch every scan (last_seen renewed) and is NEVER reaped-and-discharged while the branch still exists
-      status: pending
+      status: passing
+      file: crates/ah-cli/src/agent/branch.rs
     - test_name: e2e_server_side_branch_obligation_recorded_and_confirmed
       description: The REST-daemon branch create/delete records the obligation under the branch resource kind and confirms gone via the control-transport list-back (the held diff, now sound)
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/src/branch_resource_intent.rs
 
 ** M17: ~ah branch~ unification + ~[branch]~ lifecycle hooks
    :PROPERTIES:

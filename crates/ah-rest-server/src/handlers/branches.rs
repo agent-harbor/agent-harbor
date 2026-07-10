@@ -5,6 +5,10 @@
 
 use crate::{
     agentfs_snapshots::CreateAgentFsBranch,
+    branch_resource_intent::{
+        branch_ledger_provider, find_branch_intent, new_branch_owner_id, provision_branch_intent,
+        terminate_branch_intent,
+    },
     error::{ServerError, ServerResult},
     handlers::agentfs::{
         allow_unscoped_agentfs, require_agentfs_branch_access, require_agentfs_snapshot_access,
@@ -15,7 +19,7 @@ use crate::{
     handlers::tasks::validate_workspace_path,
     state::AppState,
 };
-use ah_local_db::TenantContext;
+use ah_local_db::{ResourceIntentStore, TenantContext};
 use ah_rest_api_contract::{
     AgentFsBranchDiffResponse, AgentFsBranchInfo, BranchFsMoveRequest, BranchFsMutationResponse,
     CreateAgentFsBranchRequest, DeleteAgentFsBranchResponse, ListAgentFsBranchesQuery,
@@ -29,6 +33,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::json;
+use std::sync::{Arc, Mutex};
 
 const EXPECTED_HEAD_HEADER: &str = "x-ah-expected-head";
 
@@ -71,12 +76,64 @@ pub async fn create_branch(
             return Err(ServerError::SessionNotFound(session_id.to_string()));
         }
     }
-    let branch = state.agentfs_snapshots.create_branch(CreateAgentFsBranch {
+    let create_request = CreateAgentFsBranch {
         from_snapshot: request.from_snapshot,
         session_id: request.session_id,
         name: request.name,
         workspace_path: None,
         tenant_id: Some(tenant_id_string(&tenant_ctx)),
+    };
+
+    // Transport parity (Task-Resource-Management M13 R1+R2, M16 sound bucket):
+    // record the branch's cleanup obligation in the resource-intent ledger
+    // server-side, against the same DB the reconciler/reaper consumes, BEFORE
+    // the branch is allocated. The allocation runs strictly inside the
+    // `provision` closure, after the durable intent commit, so a crash between
+    // intent-write and allocation leaves a reap-eligible intent (never a silent
+    // orphan). The concrete branch id is written back as the resource identity
+    // (R2). The obligation is recorded under the AgentfsBranch bucket so the
+    // control-transport branch inventory matches + renews it (never a false
+    // discharge — see `branch_resource_intent`).
+    let store = ResourceIntentStore::new(state.db.pool());
+    let owner_id = new_branch_owner_id();
+    let provider = branch_ledger_provider();
+
+    let branch_slot: Arc<Mutex<Option<AgentFsBranchInfo>>> = Default::default();
+    let err_slot: Arc<Mutex<Option<ServerError>>> = Default::default();
+    let branch_out = branch_slot.clone();
+    let err_out = err_slot.clone();
+    let snapshots = state.agentfs_snapshots.clone();
+
+    let provisioned =
+        provision_branch_intent(&store, &owner_id, provider, move |_intent| async move {
+            match snapshots.create_branch(create_request) {
+                Ok(branch) => {
+                    let id = branch.id.clone();
+                    *branch_out.lock().expect("branch slot") = Some(branch);
+                    // R2: the AgentFS branch id is the concrete resource handle.
+                    Ok(id)
+                }
+                Err(e) => {
+                    // Preserve the original ServerError (status fidelity) across
+                    // the ledger's generic error channel.
+                    *err_out.lock().expect("err slot") = Some(e);
+                    Err(anyhow::anyhow!("branch allocation failed"))
+                }
+            }
+        })
+        .await;
+
+    if let Err(ledger_err) = provisioned {
+        if let Some(server_err) = err_slot.lock().expect("err slot").take() {
+            return Err(server_err);
+        }
+        return Err(ServerError::Internal(format!(
+            "failed to record branch resource intent: {ledger_err}"
+        )));
+    }
+
+    let branch = branch_slot.lock().expect("branch slot").take().ok_or_else(|| {
+        ServerError::Internal("branch allocation did not yield a branch".to_string())
     })?;
 
     Ok((StatusCode::CREATED, Json(branch)))
@@ -97,7 +154,63 @@ pub async fn delete_branch(
     Path(id): Path<String>,
 ) -> ServerResult<Json<DeleteAgentFsBranchResponse>> {
     require_agentfs_branch_access(&state, &tenant_ctx, &id)?;
-    Ok(Json(state.agentfs_snapshots.delete_branch(&id)?))
+
+    // Transport parity (Task-Resource-Management M13 R2 confirm-before-terminal):
+    // if an obligation was recorded server-side for this branch, move its intent
+    // to `terminating`, run the delete, and only mark it `terminated` after a
+    // server-side list-back (`get_branch` ⇒ NotFound) confirms the branch is
+    // gone. A branch with no recorded obligation (created before this wiring, or
+    // via a different path) falls back to a plain delete.
+    let store = ResourceIntentStore::new(state.db.pool());
+    let provider = branch_ledger_provider();
+    let intent = find_branch_intent(&store, provider, &id).await.map_err(|e| {
+        ServerError::Internal(format!("failed to read branch resource intent: {e}"))
+    })?;
+
+    let Some(intent) = intent else {
+        tracing::warn!(target: "ah-rest-server",
+            "no resource-intent obligation recorded for branch {id}; deleting without ledger update"
+        );
+        return Ok(Json(state.agentfs_snapshots.delete_branch(&id)?));
+    };
+
+    let response_slot: Arc<Mutex<Option<DeleteAgentFsBranchResponse>>> = Default::default();
+    let err_slot: Arc<Mutex<Option<ServerError>>> = Default::default();
+    let response_out = response_slot.clone();
+    let err_out = err_slot.clone();
+    let snapshots = state.agentfs_snapshots.clone();
+    let id_del = id.clone();
+
+    let terminated = terminate_branch_intent(&store, &intent.id, move || async move {
+        let response = match snapshots.delete_branch(&id_del) {
+            Ok(response) => response,
+            Err(e) => {
+                *err_out.lock().expect("err slot") = Some(e);
+                return Err(anyhow::anyhow!("branch delete failed"));
+            }
+        };
+        *response_out.lock().expect("response slot") = Some(response);
+        // List-back: the delete call returning is not evidence; only a
+        // server-side lookup that no longer finds the branch confirms it gone.
+        let gone = matches!(snapshots.get_branch(&id_del), Err(ServerError::NotFound(_)));
+        Ok(gone)
+    })
+    .await;
+
+    if let Err(ledger_err) = terminated {
+        if let Some(server_err) = err_slot.lock().expect("err slot").take() {
+            return Err(server_err);
+        }
+        return Err(ServerError::Internal(format!(
+            "failed to confirm branch resource intent terminal: {ledger_err}"
+        )));
+    }
+
+    let response = response_slot.lock().expect("response slot").take().ok_or_else(|| {
+        ServerError::Internal("branch delete did not yield a response".to_string())
+    })?;
+
+    Ok(Json(response))
 }
 
 pub async fn diff_branch(

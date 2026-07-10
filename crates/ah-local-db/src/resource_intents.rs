@@ -53,6 +53,14 @@ pub enum ResourceProvider {
     Zfs,
     /// AgentFS over FUSE.
     AgentfsFuse,
+    /// A logical AgentFS branch (`<mount>/branches/<id>`), created over the
+    /// control transport. This is a **distinct** bucket from the FSKit/FUSE
+    /// substrate providers on purpose (Task-Resource-Management M16): a logical
+    /// branch has its own control-protocol inventory
+    /// ([`AgentFsBranchProvider`](../../ah_fs_snapshots/resource_provider/agentfs_branch/struct.AgentFsBranchProvider.html)),
+    /// so its obligation must never be scoped to (and falsely discharged by) the
+    /// path-based FSKit/FUSE inventory that cannot see it.
+    AgentfsBranch,
     /// A devcontainer runtime.
     Devcontainer,
     /// A cloud VM / instance adapter.
@@ -66,6 +74,7 @@ impl ResourceProvider {
             Self::AgentfsFskit => "agentfs-fskit",
             Self::Zfs => "zfs",
             Self::AgentfsFuse => "agentfs-fuse",
+            Self::AgentfsBranch => "agentfs-branch",
             Self::Devcontainer => "devcontainer",
             Self::Cloud => "cloud",
         }
@@ -76,6 +85,7 @@ impl ResourceProvider {
             "agentfs-fskit" => Ok(Self::AgentfsFskit),
             "zfs" => Ok(Self::Zfs),
             "agentfs-fuse" => Ok(Self::AgentfsFuse),
+            "agentfs-branch" => Ok(Self::AgentfsBranch),
             "devcontainer" => Ok(Self::Devcontainer),
             "cloud" => Ok(Self::Cloud),
             other => Err(Error::generic(format!(

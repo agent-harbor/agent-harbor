@@ -455,11 +455,22 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                     // (the daemon DB file), scoped to the local single-user
                     // tenant/recipient. Passing the URL turns on the publish +
                     // response-consumer loop inside `spawn_local_reconciler`.
+                    // M16: inject a control-transport BranchControl so the
+                    // reconciler gains a first-class inventory of *logical*
+                    // AgentFS branches (which the path-based FSKit/FUSE
+                    // inventories cannot see). Uses the default mount; lists
+                    // gracefully (empty) when no AgentFS control plane is up.
+                    let branch_control: std::sync::Arc<
+                        dyn ah_fs_snapshots::resource_provider::BranchControl,
+                    > = std::sync::Arc::new(crate::agent::branch::TransportBranchControl::new(
+                        None,
+                    ));
                     let _periodic = ah_fs_snapshots::reestablish::spawn_local_reconciler(
                         pool,
                         config,
                         Duration::from_secs(interval_secs.max(1)),
                         Some(fs_db_url.clone()),
+                        Some(branch_control),
                     )
                     .await;
                     info!(

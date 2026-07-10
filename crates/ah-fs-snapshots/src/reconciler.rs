@@ -370,6 +370,7 @@ pub(crate) fn ledger_provider(kind: ResourceProviderKind) -> LedgerProvider {
         ResourceProviderKind::AgentfsFskit => LedgerProvider::AgentfsFskit,
         ResourceProviderKind::Zfs | ResourceProviderKind::Btrfs => LedgerProvider::Zfs,
         ResourceProviderKind::AgentfsFuse => LedgerProvider::AgentfsFuse,
+        ResourceProviderKind::AgentfsBranch => LedgerProvider::AgentfsBranch,
         ResourceProviderKind::Devcontainer => LedgerProvider::Devcontainer,
     }
 }
@@ -569,6 +570,23 @@ impl Reconciler {
         let plan = classify(&intents, &discovered);
         let matched_resource_for_intent: std::collections::HashMap<usize, usize> =
             plan.matched.iter().copied().collect();
+
+        // --- 4b. Owner-liveness refresh for self-owned resources (M16). -------
+        // For a provider where inventory presence IS owner liveness (a logical
+        // AgentFS branch has no separate owning session — see
+        // `ResourceProvider::renews_owner_on_match`), a *matched* resource proves
+        // its owning branch is alive. Refresh that branch's `last_seen` and the
+        // in-memory `owner_last_seen` BEFORE the reap decision below, so a
+        // still-listed branch is never reaped past the salvage window. A branch
+        // that has actually been deleted is not listed → not matched → not
+        // refreshed → reaped as normal, so this never masks a real deletion.
+        if provider.renews_owner_on_match() {
+            for (ii, _ri) in &plan.matched {
+                let branch_id = intents[*ii].branch_id.clone();
+                store.ensure_branch(&branch_id).await?;
+                intents[*ii].owner_last_seen = now;
+            }
+        }
 
         // Reap decisions for every active intent.
         let reap_intents: Vec<usize> = intents

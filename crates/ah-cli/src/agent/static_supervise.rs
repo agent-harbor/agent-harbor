@@ -53,7 +53,13 @@
 //! The routed child inherits this process's environment (session/remote/allowlist
 //! sockets included), so no envp rewrite is needed — exactly like the shim path.
 
+// The imports and consts below are used solely by the Linux/x86_64 ptrace
+// supervisor (`run_linux` and its helpers, all gated the same way). Gate them
+// with the identical cfg so a non-Linux/x86_64 build (e.g. macOS) does not warn
+// on unused imports / dead consts.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::ffi::CString;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::path::PathBuf;
 
 use clap::Args;
@@ -63,17 +69,23 @@ use clap::Args;
 /// synchronously on the intercepted exec path, so a dead/slow service must never
 /// stall the agent. On timeout (or any other error) the policy fails safe to
 /// Local (route nothing).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const ALLOWLIST_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Env: the command-trace session socket (`ah agent record --session-socket`).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const ENV_SESSION_SOCKET: &str = "AH_CMDTRACE_SESSION_SOCKET";
 /// Env: optional parent-recorder socket.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const ENV_PARENT_SOCKET: &str = "AH_CMDTRACE_PARENT_SOCKET";
 /// Env: SSH-Remote-Sessions command-exec socket. Presence ⇒ emit `--headless`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const ENV_REMOTE_COMMAND_EXEC_SOCKET: &str = "AH_REMOTE_COMMAND_EXEC_SOCKET";
 /// Env: the server-owned allowlist service socket (allowlist mode).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const ENV_ALLOWLIST_SOCKET: &str = "AH_CMDTRACE_ALLOWLIST_SOCKET";
 /// Env: the resolved `ah` binary path used as the Route program (argv[0] slot).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const ENV_AH_PATH: &str = "AH_CMDTRACE_AH_PATH";
 
 /// `ah agent static-supervise -- <agent-binary> <args…>` (hidden/internal).

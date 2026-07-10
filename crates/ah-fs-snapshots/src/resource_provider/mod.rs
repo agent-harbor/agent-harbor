@@ -45,11 +45,13 @@ use std::time::SystemTime;
 
 use ah_fs_snapshots_traits::{Error, Result};
 
+pub mod agentfs_branch;
 pub mod devcontainer;
 pub mod fskit;
 pub mod fuse;
 pub mod zfs_identity;
 
+pub use agentfs_branch::{AgentFsBranchProvider, BranchControl, BranchListEntry};
 pub use devcontainer::DevcontainerResourceProvider;
 pub use fskit::FskitResourceProvider;
 pub use fuse::FuseResourceProvider;
@@ -74,6 +76,12 @@ pub enum ResourceProviderKind {
     Btrfs,
     /// AgentFS over FUSE.
     AgentfsFuse,
+    /// A logical AgentFS branch (`<mount>/branches/<id>`) discovered over the
+    /// control transport (Task-Resource-Management M16). Distinct from
+    /// [`AgentfsFskit`](Self::AgentfsFskit)/[`AgentfsFuse`](Self::AgentfsFuse):
+    /// those inventory *substrate* mounts from host paths; this inventories
+    /// *logical* branches from the AgentFS control protocol.
+    AgentfsBranch,
     /// A devcontainer runtime (Docker/OCI).
     Devcontainer,
 }
@@ -86,6 +94,7 @@ impl ResourceProviderKind {
             Self::Zfs => "zfs",
             Self::Btrfs => "btrfs",
             Self::AgentfsFuse => "agentfs-fuse",
+            Self::AgentfsBranch => "agentfs-branch",
             Self::Devcontainer => "devcontainer",
         }
     }
@@ -370,6 +379,25 @@ pub trait ResourceProvider: Send + Sync {
         resource.creation_time
     }
 
+    /// Whether a discovered resource being **present in this provider's
+    /// inventory** is itself proof that its owning branch is alive
+    /// (Task-Resource-Management M16). Defaults to `false`.
+    ///
+    /// For a substrate resource (an FSKit/FUSE mount, a ZFS clone), presence is
+    /// **not** owner liveness: the mount can outlive the crashed session that
+    /// owns it, and the salvage window must still expire so the reaper reclaims
+    /// it. But a *logical* AgentFS branch has no separate owning session — the
+    /// branch *is* its own ownership root, so its appearance in the
+    /// control-transport branch inventory is exactly the heartbeat that proves
+    /// the owner lives. When this returns `true`, the reconciler refreshes the
+    /// owning branch's `last_seen` for every matched resource *before* the reap
+    /// decision, so a still-listed branch is never reaped past the salvage
+    /// window (and, conversely, a branch that has actually been deleted — and so
+    /// is no longer listed — is left unmatched and reaped as normal).
+    fn renews_owner_on_match(&self) -> bool {
+        false
+    }
+
     /// The substrate control-plane health. Defaults to healthy for substrates
     /// that cannot wedge.
     async fn health(&self) -> ProviderHealth {
@@ -467,6 +495,23 @@ pub fn validate_embeddable_branch_id(branch_id: &str) -> Result<()> {
 /// tooling is absent, so an over-broad set is safe — this factory only trims
 /// needless process spawns.
 pub fn local_resource_providers() -> Vec<Box<dyn ResourceProvider>> {
+    local_resource_providers_with_branch_control(None)
+}
+
+/// Like [`local_resource_providers`], but additionally registers an
+/// [`AgentFsBranchProvider`] when a control-transport [`BranchControl`] is
+/// injected (Task-Resource-Management M16).
+///
+/// The logical-branch provider needs the AgentFS control-transport client to
+/// list/delete branches. `ah-fs-snapshots` cannot depend on the crate that owns
+/// that client (`ah-cli`) without a dependency cycle, so ownership is inverted:
+/// the caller that *does* own the transport (the CLI / daemon that constructs
+/// the reconciler) builds a concrete [`BranchControl`] and injects it here. When
+/// `branch_control` is `None`, the branch provider is simply omitted — every
+/// other provider is unchanged.
+pub fn local_resource_providers_with_branch_control(
+    branch_control: Option<std::sync::Arc<dyn BranchControl>>,
+) -> Vec<Box<dyn ResourceProvider>> {
     let mut providers: Vec<Box<dyn ResourceProvider>> = Vec::new();
 
     #[cfg(target_os = "macos")]
@@ -487,6 +532,10 @@ pub fn local_resource_providers() -> Vec<Box<dyn ResourceProvider>> {
 
     if std::env::var_os("AH_ENABLE_DEVCONTAINER_RECLAIM").is_some() {
         providers.push(Box::new(DevcontainerResourceProvider::new()));
+    }
+
+    if let Some(control) = branch_control {
+        providers.push(Box::new(AgentFsBranchProvider::new(control)));
     }
 
     providers

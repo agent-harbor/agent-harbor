@@ -38,7 +38,7 @@ use ah_local_db::resource_intents::{ResourceIntentState, ResourceIntentStore};
 use crate::reconciler::{ReconcileConfig, Reconciler, ledger_provider};
 use crate::resource_provider::{
     DiscoveredResource, HandleState, ReestablishOutcome, ReestablishTarget, ResourceProvider,
-    ResourceProviderKind, local_resource_providers,
+    ResourceProviderKind, local_resource_providers_with_branch_control,
 };
 
 // ---------------------------------------------------------------------------
@@ -330,8 +330,9 @@ pub async fn spawn_local_reconciler(
     config: ReconcileConfig,
     interval: Duration,
     notif_store_url: Option<String>,
+    branch_control: Option<std::sync::Arc<dyn crate::resource_provider::BranchControl>>,
 ) -> tokio::task::JoinHandle<()> {
-    let providers = local_resource_providers();
+    let providers = local_resource_providers_with_branch_control(branch_control);
     let reconciler = Reconciler::new(config);
     let now = SystemTime::now();
 

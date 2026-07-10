@@ -197,24 +197,65 @@ async fn resolve_branch(
 
 // --- Resource-intent ledger wiring (Task-Resource-Management M13, §R1–R3) ---
 
-/// The resource-ledger provider that owns AgentFS branch mounts on this host:
-/// FSKit on macOS, FUSE elsewhere. Mirrors `local_resource_providers`, so the
-/// same reconciler/reaper the daemon runs adopts these intents.
+/// The resource-ledger provider that owns *logical* AgentFS branches
+/// (Task-Resource-Management M16).
+///
+/// Crucially this is the dedicated `AgentfsBranch` bucket, **not** the
+/// FSKit/FUSE substrate bucket. A logical branch (`<mount>/branches/<id>`) is
+/// created over the control transport and is NOT visible to the path-based
+/// FSKit/FUSE inventories; recording its obligation under those buckets left it
+/// permanently unmatched → reaped past salvage → `confirm_absent` trivially true
+/// → falsely discharged while the branch still lived (the exact M13 bug). The
+/// `AgentfsBranch` bucket is instead matched by the control-transport
+/// `AgentFsBranchProvider`, so the obligation is renewed every scan and only
+/// discharged once the branch is actually gone.
 fn branch_ledger_provider() -> LedgerProvider {
-    #[cfg(target_os = "macos")]
-    {
-        LedgerProvider::AgentfsFskit
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        LedgerProvider::AgentfsFuse
-    }
+    LedgerProvider::AgentfsBranch
 }
 
 /// Mint a fresh ownership-root id for a new branch. The id is embeddable in a
 /// substrate name (`[A-Za-z0-9_.-]`) so it survives the R3 round-trip.
 fn new_branch_owner_id() -> String {
     format!("branch-{}", uuid::Uuid::new_v4())
+}
+
+/// The branch-name marker that carries the owning-branch id (R3.1 owner stamp).
+/// The AgentFS proto `BranchInfo` has no dedicated owner/label field, so — until
+/// one is added — the owning-branch id is stamped into (and parsed back out of)
+/// the branch *name*: `ah-owner=<owner_id>[;<user-name>]`.
+const BRANCH_OWNER_MARKER: &str = "ah-owner=";
+
+/// Stamp the owning-branch id into the branch name so the control-transport
+/// [`AgentFsBranchProvider`] inventory can recover ownership (R3.1). Preserves
+/// any user-supplied name after a `;` separator.
+pub(crate) fn stamp_owner_in_name(owner_id: &str, user_name: Option<&str>) -> String {
+    match user_name {
+        Some(name) if !name.is_empty() => format!("{BRANCH_OWNER_MARKER}{owner_id};{name}"),
+        _ => format!("{BRANCH_OWNER_MARKER}{owner_id}"),
+    }
+}
+
+/// Recover the owning-branch id from a stamped branch name (R3.1), if present.
+pub(crate) fn parse_owner_from_name(name: &str) -> Option<String> {
+    let rest = name.strip_prefix(BRANCH_OWNER_MARKER)?;
+    let owner = rest.split(';').next().unwrap_or("");
+    if owner.is_empty() {
+        None
+    } else {
+        Some(owner.to_string())
+    }
+}
+
+/// Recover the user-facing display name from a stamped branch name (the portion
+/// after the owner marker), or `None` when the branch carries only the stamp.
+pub(crate) fn display_name_from_stamp(name: &str) -> Option<String> {
+    match name.strip_prefix(BRANCH_OWNER_MARKER) {
+        Some(rest) => match rest.split_once(';') {
+            Some((_owner, user)) if !user.is_empty() => Some(user.to_string()),
+            _ => None,
+        },
+        None => Some(name.to_string()),
+    }
 }
 
 /// Open the local resource-intent ledger (the same default DB the daemon
@@ -375,11 +416,16 @@ async fn create_branch(mount: Option<PathBuf>, args: BranchCreateArgs) -> Result
     let name_slot: std::sync::Arc<std::sync::Mutex<Option<String>>> = Default::default();
     let name_out = name_slot.clone();
     let mount_alloc = mount.clone();
-    let name_arg = args.name.clone();
+    // R3.1 owner stamp: the AgentFS proto BranchInfo has no owner field, so the
+    // owning-branch id rides in the branch *name* (`ah-owner=<owner>;<user>`),
+    // which the control-transport `AgentFsBranchProvider` inventory parses back
+    // out so the reconciler can match a branch SUBSTRATE by owning-branch id.
+    let stamped_name = stamp_owner_in_name(&owner_id, args.name.as_deref());
     let snapshot_for_alloc = snapshot_id.clone();
     let intent = provision_branch_intent(&store, &owner_id, provider, move |_intent| async move {
         let (branch_id, branch_name) =
-            create_branch_via_transport(mount_alloc, &snapshot_for_alloc, name_arg).await?;
+            create_branch_via_transport(mount_alloc, &snapshot_for_alloc, Some(stamped_name))
+                .await?;
         *name_out.lock().expect("name slot") = branch_name;
         // R2: the AgentFS branch id is the concrete resource handle.
         Ok(branch_id)
@@ -390,7 +436,13 @@ async fn create_branch(mount: Option<PathBuf>, args: BranchCreateArgs) -> Result
         .resource_identity
         .clone()
         .ok_or_else(|| anyhow::anyhow!("branch allocation did not yield a resource identity"))?;
-    let branch_name = name_slot.lock().expect("name slot").clone();
+    // Strip the owner stamp for display so the user sees their own name (or the
+    // branch id) rather than the internal `ah-owner=…` marker.
+    let branch_name = name_slot
+        .lock()
+        .expect("name slot")
+        .clone()
+        .and_then(|n| display_name_from_stamp(&n));
 
     let display_name = branch_name.as_deref().unwrap_or(&branch_id);
     tracing::info!(target: "ah-cli", "Created branch: {}", display_name);
@@ -667,6 +719,52 @@ async fn delete_branch_via_transport(
     }
 }
 
+// --- Control-transport `BranchControl` (Task-Resource-Management M16) --------
+
+/// A control-transport-backed [`BranchControl`](ah_fs_snapshots::resource_provider::BranchControl)
+/// so the shared reconciler in `ah-fs-snapshots` can list/delete *logical*
+/// AgentFS branches without depending on `ah-cli` (dependency inversion — the
+/// transport client lives here). Injected into the daemon reconciler via
+/// [`ah_fs_snapshots::reestablish::spawn_local_reconciler`].
+pub struct TransportBranchControl {
+    mount: Option<PathBuf>,
+}
+
+impl TransportBranchControl {
+    /// Create a control over `mount` (or the default mount when `None`).
+    pub fn new(mount: Option<PathBuf>) -> Self {
+        Self { mount }
+    }
+}
+
+#[async_trait::async_trait]
+impl ah_fs_snapshots::resource_provider::BranchControl for TransportBranchControl {
+    async fn list(
+        &self,
+    ) -> ah_fs_snapshots::Result<Vec<ah_fs_snapshots::resource_provider::BranchListEntry>> {
+        use ah_fs_snapshots::resource_provider::BranchListEntry;
+        // Inventory gracefully: a host with no mounted AgentFS control plane has
+        // no logical branches to reconcile, exactly like the other providers.
+        match agentfs_helpers::fetch_branch_list(self.mount.clone()).await {
+            Ok(branches) => Ok(branches
+                .into_iter()
+                .map(|b| BranchListEntry {
+                    id: b.id,
+                    owner: b.name.as_deref().and_then(parse_owner_from_name),
+                })
+                .collect()),
+            Err(_) => Ok(Vec::new()),
+        }
+    }
+
+    async fn delete(&self, id: &str) -> ah_fs_snapshots::Result<()> {
+        delete_branch_via_transport(self.mount.clone(), id, true)
+            .await
+            .map(|_| ())
+            .map_err(|e| ah_fs_snapshots::Error::snapshot_cleanup(e.to_string()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! Task-Resource-Management M13 verification: `ah branch` threads its
@@ -793,16 +891,10 @@ mod tests {
         ResourceHandle, ResourcePlan, ResourceProvider as FsResourceProvider, ResourceProviderKind,
     };
 
-    /// The fs-snapshots provider kind that maps to `branch_ledger_provider()`.
+    /// The fs-snapshots provider kind that maps to `branch_ledger_provider()`
+    /// (the dedicated logical-branch bucket, M16).
     fn fake_kind() -> ResourceProviderKind {
-        #[cfg(target_os = "macos")]
-        {
-            ResourceProviderKind::AgentfsFskit
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            ResourceProviderKind::AgentfsFuse
-        }
+        ResourceProviderKind::AgentfsBranch
     }
 
     fn disc(
@@ -958,5 +1050,203 @@ mod tests {
         let live = store.list_for_branch("branch-live").await.expect("list");
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].state, ResourceIntentState::Running);
+    }
+
+    // ---- M16: control-transport branch provider + owner-stamp matching ----
+
+    use ah_fs_snapshots::resource_provider::{
+        AgentFsBranchProvider, BranchControl, BranchListEntry,
+    };
+
+    /// An in-memory [`BranchControl`] so the M16 tests can drive the real
+    /// [`AgentFsBranchProvider`] inventory/destroy/list-back without a mount.
+    #[derive(Clone, Default)]
+    struct FakeBranchControl {
+        branches: Arc<Mutex<Vec<BranchListEntry>>>,
+        deletes: Arc<Mutex<Vec<String>>>,
+    }
+    impl FakeBranchControl {
+        fn new(branches: Vec<BranchListEntry>) -> Self {
+            Self {
+                branches: Arc::new(Mutex::new(branches)),
+                deletes: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+        fn deletes(&self) -> Vec<String> {
+            self.deletes.lock().unwrap().clone()
+        }
+    }
+    #[async_trait::async_trait]
+    impl BranchControl for FakeBranchControl {
+        async fn list(&self) -> ah_fs_snapshots::Result<Vec<BranchListEntry>> {
+            Ok(self.branches.lock().unwrap().clone())
+        }
+        async fn delete(&self, id: &str) -> ah_fs_snapshots::Result<()> {
+            self.deletes.lock().unwrap().push(id.to_string());
+            self.branches.lock().unwrap().retain(|b| b.id != id);
+            Ok(())
+        }
+    }
+
+    fn entry(id: &str, owner: &str) -> BranchListEntry {
+        BranchListEntry {
+            id: id.to_string(),
+            owner: Some(owner.to_string()),
+        }
+    }
+
+    /// M16: a logical-branch orphan carrying its owning-branch id is matched to
+    /// its committed intent **through `intent_matches_resource`'s owning-branch
+    /// arm** — NOT the generic quarantine path — and reaped over the control
+    /// transport, closing R3 for a branch SUBSTRATE.
+    ///
+    /// The intent is `terminating` with NO recorded identity and a `planned_name`
+    /// that does NOT equal the branch id, so the ONLY match arm that can pair it
+    /// to the discovered branch is the owning-branch-id arm. A quarantine reclaim
+    /// is impossible here: `AgentFsBranchProvider` reports no creation time, so
+    /// quarantine would `Hold(UnknownAge)` forever. A destroy therefore proves
+    /// the owning-branch MATCH drove the reap.
+    #[tokio::test]
+    async fn e2e_branch_orphan_reaped_by_owning_branch_id() {
+        let db = Database::open_in_memory().await.expect("open db");
+        let store = ResourceIntentStore::new(db.pool());
+        let dep = "dep-m16";
+        let owner = "branch-owner-42";
+        let real_branch_id = "br-real-abc123";
+
+        // A committed intent for the branch, stuck `terminating` with no recorded
+        // identity (an interrupted delete): matchable ONLY by owning-branch id.
+        store.ensure_branch(owner).await.expect("ensure branch");
+        let plan = ResourceIntentPlan {
+            branch_id: owner.to_string(),
+            provider: branch_ledger_provider(),
+            resource_kind: "branch".to_string(),
+            planned_name: format!("agentfs-branch-{owner}"),
+            idempotency_token: format!("agentfs-branch:{owner}"),
+        };
+        let intent = store.commit_intent(&plan).await.expect("commit intent");
+        store.mark_terminating(&intent.id).await.expect("mark terminating");
+
+        // The branch is still listed by the control transport, stamped with its
+        // owning-branch id but under a DIFFERENT substrate id than planned_name.
+        let control = FakeBranchControl::new(vec![entry(real_branch_id, owner)]);
+        let providers: Vec<Box<dyn FsResourceProvider>> = vec![Box::new(
+            AgentFsBranchProvider::new(Arc::new(control.clone())),
+        )];
+        let reconciler = Reconciler::new(ReconcileConfig::new(dep));
+
+        // A SINGLE pass reaps it — quarantine would need >= 2 scans AND a known
+        // age, so a first-pass destroy can only be the owning-branch MATCH+reap.
+        let report = reconciler
+            .reconcile_once(db.pool(), &providers, SystemTime::now())
+            .await
+            .expect("reconcile");
+
+        // Reaped over the transport via the owning-branch match, confirmed gone.
+        assert_eq!(
+            control.deletes(),
+            vec![real_branch_id.to_string()],
+            "the branch was located by owning-branch id and deleted over the transport"
+        );
+        let pr = &report.providers[0];
+        assert!(
+            pr.held.is_empty() && pr.destroyed_unknown.is_empty(),
+            "NOT the generic quarantine path (no held/destroyed-unknown entries)"
+        );
+        assert_eq!(pr.reaped.len(), 1, "the matched intent was reaped");
+        assert!(pr.reaped[0].confirmed_gone, "confirmed gone via list-back");
+        let done = store.get(&intent.id).await.expect("get").expect("present");
+        assert_eq!(done.state, ResourceIntentState::Terminated);
+    }
+
+    /// M16: a committed branch intent whose branch is STILL listed by the
+    /// control-transport inventory is matched + owner-renewed on every scan and
+    /// is NEVER reaped/discharged — even many salvage windows past creation (the
+    /// exact false-discharge bug M13 held on). Only once the branch is ACTUALLY
+    /// deleted (no longer listed) does its intent discharge.
+    #[tokio::test]
+    async fn e2e_branch_intent_not_false_discharged() {
+        let db = Database::open_in_memory().await.expect("open db");
+        let store = ResourceIntentStore::new(db.pool());
+        let dep = "dep-m16-fd";
+        let owner = "branch-live-7";
+        let branch_id = "br-live-xyz";
+
+        // A fully-provisioned running branch intent (R1+R2), exactly as create.
+        let intent = provision_branch_intent(&store, owner, branch_ledger_provider(), {
+            let id = branch_id.to_string();
+            move |_i| async move { Ok(id) }
+        })
+        .await
+        .expect("provision");
+        assert_eq!(intent.state, ResourceIntentState::Running);
+
+        let control = FakeBranchControl::new(vec![entry(branch_id, owner)]);
+        let providers: Vec<Box<dyn FsResourceProvider>> = vec![Box::new(
+            AgentFsBranchProvider::new(Arc::new(control.clone())),
+        )];
+        let reconciler = Reconciler::new(ReconcileConfig::new(dep));
+
+        // Drive the clock FAR past the 24h salvage window across several scans,
+        // with the branch still listed the whole time.
+        let base = SystemTime::now();
+        for hours in [1u64, 48, 96, 240] {
+            let report = reconciler
+                .reconcile_once(
+                    db.pool(),
+                    &providers,
+                    base + Duration::from_secs(hours * 3600),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("scan @ {hours}h: {e}"));
+            let pr = &report.providers[0];
+            assert!(
+                pr.reaped.is_empty(),
+                "scan @ {hours}h: a still-listed branch must NEVER be reaped/discharged"
+            );
+            assert!(
+                control.deletes().is_empty(),
+                "scan @ {hours}h: the branch must not be deleted while it is still listed"
+            );
+            let cur = store.get(&intent.id).await.expect("get").expect("present");
+            assert_eq!(
+                cur.state,
+                ResourceIntentState::Running,
+                "scan @ {hours}h: the matched intent stays running (last_seen renewed)"
+            );
+        }
+
+        // Now the branch is ACTUALLY deleted (no longer listed). The next scan,
+        // still past the salvage window, discharges the obligation — and ONLY
+        // now, because the branch is genuinely gone.
+        control.branches.lock().unwrap().clear();
+        let report = reconciler
+            .reconcile_once(
+                db.pool(),
+                &providers,
+                base + Duration::from_secs(300 * 3600),
+            )
+            .await
+            .expect("post-delete scan");
+        assert_eq!(
+            report.providers[0].reaped.len(),
+            1,
+            "the deleted branch's intent is reaped"
+        );
+        assert!(report.providers[0].reaped[0].confirmed_gone);
+        let done = store.get(&intent.id).await.expect("get").expect("present");
+        assert_eq!(
+            done.state,
+            ResourceIntentState::Terminated,
+            "only an actually-deleted branch's intent is discharged"
+        );
+
+        // Sanity: the discharge was the salvage path, not a spurious transport
+        // delete — the branch was already gone from the listing, so no delete
+        // call was issued.
+        assert!(
+            control.deletes().is_empty(),
+            "no transport delete is issued for a branch that was already gone"
+        );
     }
 }
