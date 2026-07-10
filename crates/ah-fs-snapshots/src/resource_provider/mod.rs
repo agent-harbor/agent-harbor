@@ -248,8 +248,16 @@ pub enum ReestablishOutcome {
 /// name, a container-volume label, a non-existent path) is not — providers whose
 /// durable identity is not a plain path override
 /// [`ResourceProvider::durable_data_present`].
+///
+/// "Absolute filesystem path" is judged with [`std::path::Path::is_absolute`],
+/// which recognises both POSIX-style `/foo` and Windows-style `C:\foo` /
+/// `\\?\C:\foo` paths. Relative-looking strings such as `tank/ah-branch_b1`
+/// (ZFS dataset labels) or `ah-vol-b1` (container-volume labels) are rejected
+/// even if they happen to exist as a relative path in the current working
+/// directory.
 pub fn durable_path_present(name: &str) -> bool {
-    name.starts_with('/') && std::path::Path::new(name).exists()
+    let path = std::path::Path::new(name);
+    path.is_absolute() && path.exists()
 }
 
 /// Order a set of resources for teardown: **children before parents**, by
