@@ -74,7 +74,7 @@ Work through deliverables in order. After completing one, check it [x] in the mi
 
 ## 1.2
 
-- commits: pending (`crates/ah-cli/src/spec.rs`, `.ah/backlog.md`)
+- commits: `d63684c` (`crates/ah-cli/src/spec.rs`, `.ah/backlog.md`)
 - closed: restored the missing closure-capture fixups in `crates/ah-cli/src/spec.rs` and narrowed `test_reviews_run_isolated` so it asserts `incognito`/single-provider isolation on the actual `# External Design Review` dispatches rather than every round query.
 - tests: before `cargo check -p ah-cli --tests` was green only for the pre-patch tree and `test_reviews_run_isolated` still failed / rebuilt poorly under `just`; after `cargo check -p ah-cli --tests` is green again in this session, while `just test-rust-single test_reviews_run_isolated` and the direct `scripts/run-test-suite.sh cargo nextest run -p ah-cli ...` attempts remained harness-build-bound and did not finish with a clean targeted verdict.
 - new issues: the official single-test harness still spends this environment in large prerequisite builds / artifact-lock waits, so `5.7` is to rerun the two remaining M3 targets in a warmed, non-contended window and only then mark the milestone deliverables [x].
