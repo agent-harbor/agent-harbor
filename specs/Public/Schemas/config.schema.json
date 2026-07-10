@@ -83,6 +83,21 @@
         }
       }
     },
+    "branch": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Branch/workspace lifecycle hooks for `ah branch create` (and `ah agent branch create`). Security-critical: these run arbitrary code, so repo/repo-user values are trust-tiered and consent-gated. See Configuration.md#branch-section.",
+      "properties": {
+        "pre-create": {
+          "description": "Command run on the host, in the source workspace, before the branch is allocated. String (shell) or argv array.",
+          "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }]
+        },
+        "post-create": {
+          "description": "Command run inside the new branch (cwd = exec_path) after allocation, to bootstrap it. String (shell) or argv array.",
+          "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }]
+        }
+      }
+    },
     "sandbox": {
       "type": "object",
       "additionalProperties": false,
