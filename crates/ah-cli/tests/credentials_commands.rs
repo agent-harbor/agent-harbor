@@ -17,7 +17,7 @@
 use ah_credentials::{
     config::CredentialsConfig,
     storage::{load_registry, read_account_credentials, save_registry, write_account_credentials},
-    types::{Account, AccountRegistry, AccountStatus, AgentSoftware},
+    types::{Account, AccountRegistry, AccountStatus, AgentSoftware, VerifyResult},
 };
 use assert_cmd::prelude::*;
 use std::path::PathBuf;
@@ -1171,7 +1171,7 @@ fn verify_updates_status_and_timestamp() -> Result<(), Box<dyn std::error::Error
         std::fs::create_dir_all(&account_dir).unwrap();
         std::fs::write(
             account_dir.join("codex.json"),
-            r#"{"api_key": "test-verify"}"#,
+            r#"{"access_token": "test-verify"}"#,
         )
         .unwrap();
     });
@@ -1201,6 +1201,82 @@ fn verify_updates_status_and_timestamp() -> Result<(), Box<dyn std::error::Error
 }
 
 #[test]
+fn verify_rejects_structurally_invalid_codex_credentials() -> Result<(), Box<dyn std::error::Error>>
+{
+    let home = TempDir::new()?;
+    let cfg = config_for(&home);
+    let mut registry = AccountRegistry::new();
+
+    let mut account = Account::new("invalid-codex".to_string(), AgentSoftware::Codex);
+    account.status = AccountStatus::Inactive;
+    registry.add_account(account);
+
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async {
+        save_registry(&cfg, &registry).await.unwrap();
+
+        let keys = cfg.keys_dir().unwrap();
+        let account_dir = keys.join("invalid-codex");
+        std::fs::create_dir_all(&account_dir).unwrap();
+        std::fs::write(
+            account_dir.join("codex.json"),
+            r#"{"api_key": "not-a-codex-session-token"}"#,
+        )
+        .unwrap();
+    });
+
+    let mut cmd = ah_bin();
+    cmd.env("AH_HOME", home.path())
+        .args(["credentials", "--json", "verify", "invalid-codex"]);
+    let output = cmd.output()?;
+
+    let mut log = Vec::new();
+    log.extend_from_slice(&output.stdout);
+    log.extend_from_slice(&output.stderr);
+    let log_path = write_test_log("verify_invalid_codex", &log);
+    if output.status.success() {
+        report_log_on_failure(&log_path);
+        panic!(
+            "verify should reject unsupported Codex credential shape, stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let payload: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(payload["status"].as_str(), Some("error"), "{payload}");
+    assert_eq!(payload["api_verified"].as_bool(), Some(false), "{payload}");
+    assert!(
+        payload["error"]
+            .as_str()
+            .is_some_and(|message| message.contains("access_token or refresh_token")),
+        "{payload}"
+    );
+
+    rt.block_on(async {
+        let stored = load_registry(&cfg).await.expect("load verified registry");
+        let account = stored
+            .find_account("invalid-codex")
+            .expect("invalid account should remain registered");
+        assert_eq!(account.status, AccountStatus::Error);
+        assert_eq!(
+            account.telemetry.last_verify_result,
+            Some(VerifyResult::Error)
+        );
+        assert!(
+            account
+                .telemetry
+                .verify_notes
+                .as_deref()
+                .is_some_and(|message| message.contains("access_token or refresh_token")),
+            "registry should persist failure telemetry"
+        );
+    });
+
+    Ok(())
+}
+
+#[test]
 fn e2e_credentials_verify_shows_latest_usage() -> Result<(), Box<dyn std::error::Error>> {
     let home = TempDir::new()?;
     let cfg = config_for(&home);
@@ -1215,7 +1291,7 @@ fn e2e_credentials_verify_shows_latest_usage() -> Result<(), Box<dyn std::error:
         write_account_credentials(
             &cfg,
             &account,
-            &serde_json::json!({"session": "ok"}),
+            &serde_json::json!({"sessionKey": "ok"}),
             None,
             None,
         )
@@ -1345,7 +1421,7 @@ fn verify_encrypted_without_passphrase_fails() -> Result<(), Box<dyn std::error:
         let account_dir = keys.join("verify-enc");
         std::fs::create_dir_all(&account_dir).unwrap();
 
-        let data = serde_json::json!({"api_key": "encrypted-key"});
+        let data = serde_json::json!({"access_token": "encrypted-key"});
         let encrypted = ah_credentials::encrypt_credential_data(&data, "secret", None).unwrap();
         std::fs::write(account_dir.join("codex.enc"), &encrypted).unwrap();
     });
@@ -1381,7 +1457,7 @@ fn verify_encrypted_with_passphrase_succeeds() -> Result<(), Box<dyn std::error:
         let account_dir = keys.join("verify-enc-pass");
         std::fs::create_dir_all(&account_dir).unwrap();
 
-        let data = serde_json::json!({"api_key": "encrypted-key"});
+        let data = serde_json::json!({"access_token": "encrypted-key"});
         let encrypted =
             ah_credentials::encrypt_credential_data(&data, "verify-secret", None).unwrap();
         std::fs::write(account_dir.join("codex.enc"), &encrypted).unwrap();

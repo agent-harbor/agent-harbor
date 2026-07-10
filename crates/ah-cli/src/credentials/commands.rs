@@ -10,7 +10,8 @@ use ah_agents::{
     cursor::CursorAgent, gemini::GeminiAgent, grok::GrokAgent,
 };
 use ah_credentials::{
-    AccountRegistry, AccountStatus, AgentSoftware, CredentialsConfig,
+    AccountHealthResult, AccountRegistry, AccountStatus, AgentSoftware, CredentialsConfig,
+    HealthCheckOptions, check_account_health,
     storage::{
         cleanup_temp_dirs, credential_file_path, read_account_credentials,
         write_account_credentials,
@@ -1694,36 +1695,66 @@ async fn verify_account(
         )?;
     }
 
-    let data = read_account_credentials(config, &account, passphrase).await?;
-    // A simple verification: ensure we can parse JSON and bump last_used/status.
-    if data.is_object() {
-        account.status = AccountStatus::Active;
-        account.last_used = Utc::now();
-        registry.remove_account_by_name_and_agent(&account.name, &account.agent).await?;
-        registry.add_account(account.clone()).await?;
-        registry.save().await?;
+    let options = HealthCheckOptions {
+        force: true,
+        skip_api_probe: false,
+        passphrase: passphrase.map(ToOwned::to_owned),
+        ..Default::default()
+    };
+    let health = check_account_health(config, &mut account, &options).await;
+    account.status = health.new_status.clone();
+    account.telemetry = health.telemetry.clone();
 
-        if json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "account": account.name,
-                    "status": "active",
-                    "method": format!("{:?}", method),
-                    "browser_profile": if method == ReauthMethod::Web { Some(browser_profile) } else { None },
-                    "usage": usage_observation_json(&account)
-                }))?
-            );
-        } else {
-            println!("{} verified successfully", account.name.as_str().green());
-        }
-        Ok(())
-    } else {
+    let verified = !health.skipped
+        && health.error.is_none()
+        && matches!(health.new_status, AccountStatus::Active);
+    if verified {
+        account.mark_used();
+    }
+
+    registry.remove_account_by_name_and_agent(&account.name, &account.agent).await?;
+    registry.add_account(account.clone()).await?;
+    registry.save().await?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&verify_output_json(
+                &account,
+                &health,
+                method,
+                browser_profile
+            ))?
+        );
+    } else if verified {
+        println!("{} verified successfully", account.name.as_str().green());
+    }
+
+    if health.skipped {
         anyhow::bail!(
-            "Credential payload for '{}' is not valid JSON object",
-            account.name
+            "Credential verification skipped for '{}': {}",
+            account.name,
+            health.skip_reason.as_deref().unwrap_or("verification skipped")
         );
     }
+
+    if let Some(error) = health.error {
+        anyhow::bail!(
+            "Credential verification failed for '{}': {}",
+            account.name,
+            error
+        );
+    }
+
+    if !verified {
+        anyhow::bail!(
+            "Credential verification failed for '{}': status is {}",
+            account.name,
+            account_status_json_label(&account.status)
+        );
+    }
+
+    Ok(())
 }
 
 async fn reauth_account(
@@ -2080,6 +2111,32 @@ fn usage_observation_json(account: &ah_credentials::Account) -> serde_json::Valu
     })
 }
 
+fn verify_output_json(
+    account: &ah_credentials::Account,
+    health: &AccountHealthResult,
+    method: ReauthMethod,
+    browser_profile: &str,
+) -> serde_json::Value {
+    json!({
+        "account": account.name.clone(),
+        "status": account_status_json_label(&account.status),
+        "method": format!("{:?}", method),
+        "browser_profile": if method == ReauthMethod::Web { Some(browser_profile) } else { None },
+        "usage": usage_observation_json(account),
+        "api_verified": health.api_verified,
+        "error": health.error.clone(),
+    })
+}
+
+fn account_status_json_label(status: &AccountStatus) -> &'static str {
+    match status {
+        AccountStatus::Active => "active",
+        AccountStatus::Expired => "expired",
+        AccountStatus::Inactive => "inactive",
+        AccountStatus::Error => "error",
+    }
+}
+
 fn print_add_output(account: &ah_credentials::Account, path: &std::path::Path, imported: bool) {
     let action = if imported { "Imported" } else { "Stored" };
     println!(
@@ -2134,7 +2191,7 @@ mod tests {
         let codex = store_account(
             &config,
             Account::new("work".to_string(), AgentSoftware::Codex),
-            serde_json::json!({"OPENAI_API_KEY": "codex-secret"}),
+            serde_json::json!({"access_token": "codex-secret"}),
         )
         .await
         .expect("store codex account");
@@ -2144,7 +2201,7 @@ mod tests {
         let claude = store_account(
             &config,
             claude,
-            serde_json::json!({"ANTHROPIC_API_KEY": "claude-secret"}),
+            serde_json::json!({"sessionKey": "claude-secret"}),
         )
         .await
         .expect("store claude account");
@@ -2203,7 +2260,7 @@ mod tests {
         let codex = store_account(
             &config,
             Account::new("work".to_string(), AgentSoftware::Codex),
-            serde_json::json!({"OPENAI_API_KEY": "codex-secret"}),
+            serde_json::json!({"access_token": "codex-secret"}),
         )
         .await
         .expect("store codex account");
@@ -2214,7 +2271,7 @@ mod tests {
         let claude = store_account(
             &config,
             claude,
-            serde_json::json!({"ANTHROPIC_API_KEY": "claude-secret"}),
+            serde_json::json!({"sessionKey": "claude-secret"}),
         )
         .await
         .expect("store claude account");
