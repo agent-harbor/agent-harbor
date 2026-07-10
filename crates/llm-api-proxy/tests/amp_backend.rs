@@ -106,8 +106,7 @@ async fn amp_thread_actor_tool_lease_approval_roundtrip() {
             "method": "executor_connect",
             "params": { "clientId": "test-exec" }
         })
-        .to_string()
-        .into(),
+        .to_string(),
     ))
     .await
     .unwrap();
@@ -120,8 +119,7 @@ async fn amp_thread_actor_tool_lease_approval_roundtrip() {
             "method": "client_append_user_msg",
             "params": { "content": "please run a shell command", "messageId": "M-x" }
         })
-        .to_string()
-        .into(),
+        .to_string(),
     ))
     .await
     .unwrap();
@@ -165,8 +163,7 @@ async fn amp_thread_actor_tool_lease_approval_roundtrip() {
             "method": "client_tool_approval_response",
             "params": { "toolCallId": tool_call_id, "accepted": true }
         })
-        .to_string()
-        .into(),
+        .to_string(),
     ))
     .await
     .unwrap();
