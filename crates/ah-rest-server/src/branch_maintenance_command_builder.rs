@@ -145,9 +145,29 @@ impl Layer4ArtifactBuilder for CommandBackedLayer4ArtifactBuilder {
 }
 
 fn local_repo_path(request: &Layer4BuildRequest) -> Result<PathBuf, BranchMaintenanceError> {
-    let path = PathBuf::from(&request.key.repo_url);
-    if path.is_dir() {
-        return Ok(path);
+    // Callers may pass either a raw filesystem path (`/home/x/repo` or
+    // `C:\Users\x\repo`) or a `file://` URL (`file:///home/x/repo`,
+    // `file:///C:/Users/x/repo`).  The REST session-launch path in
+    // particular normalises to `file://` before persisting.  Try URL
+    // form first, then fall through to a plain path.  Without the URL
+    // branch, Windows sessions whose `repo_url` is `file:///C:/…` are
+    // interpreted as a literal `file:/C:/…` path (or worse on POSIX),
+    // never resolve, and Layer-4 build-on-miss silently drops those
+    // sessions into `status=completed` before the client can even
+    // observe them.
+    let candidate: PathBuf = if request.key.repo_url.starts_with("file://") {
+        match url::Url::parse(&request.key.repo_url) {
+            Ok(url) if url.scheme() == "file" => match url.to_file_path() {
+                Ok(p) => p,
+                Err(_) => PathBuf::from(&request.key.repo_url),
+            },
+            _ => PathBuf::from(&request.key.repo_url),
+        }
+    } else {
+        PathBuf::from(&request.key.repo_url)
+    };
+    if candidate.is_dir() {
+        return Ok(candidate);
     }
     Err(build_error(
         request,
