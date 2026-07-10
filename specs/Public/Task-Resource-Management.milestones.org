@@ -1911,7 +1911,7 @@
 ** M12: Non-cooperative crash in the multi-replica cell
    :PROPERTIES:
    :status: planned
-   :depends_on: M9
+   :depends_on: M9 M15
    :complexity: large
    :external_prereqs: Durable-Execution-State-and-HA.md Cloud-VM-Incus-Test-Harness.md
    :END:
@@ -2070,7 +2070,7 @@
 ** M14: Strong ~ah branch~ isolation + cleanup integration test
    :PROPERTIES:
    :status: planned
-   :depends_on: M13
+   :depends_on: M13 M15 M16 M17
    :complexity: large
    :external_prereqs: Cloud-VM-Incus-Test-Harness.md
    :END:
@@ -2115,6 +2115,149 @@
       status: pending
     - test_name: e2e_branch_obligation_present_before_cleanup
       description: While a branch exists its cleanup intent is live and pre-terminal; the obligation is provably recorded before the branch's side effects are observable
+      status: pending
+    - test_name: e2e_branch_stacks_with_sandbox_and_agent
+      description: A branch composes with ah agent sandbox and ah <agent> — the agent runs inside the branch (writes isolated to the branch view; the sandbox reuses AH_BRANCH_ID with no explicit --branch), proving branch+sandbox+agent stacking (shared with M17)
+      status: pending
+    - test_name: e2e_branch_pre_post_create_hooks_run_and_gate
+      description: With a repo [branch] config, pre-create runs on the host before allocation (a failing pre-create aborts with NO resource/intent) and post-create runs inside the branch after allocation (effect visible only in the branch view); the repo-scope hook is consent-gated and sandbox-confined
+      status: pending
+
+** M15: Tart + Incus local substrate lane (macOS-runnable container harness)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :complexity: large
+   :external_prereqs: Multi-OS-VM-Infrastructure-Architecture.md Cloud-VM-Incus-Test-Harness.md VM-Recipes-for-Multi-OS-Testing.md
+   :END:
+
+*** Goal
+    Provide the reusable substrate the container-based rungs of M11/M12/M14 need,
+    runnable BOTH on this macOS workstation and in Linux/Incus CI. On macOS a
+    single Tart Linux guest (Apple Virtualization.framework) hosts Incus
+    *containers* (LXC OS-containers — no nested-KVM, which Apple's hypervisor does
+    not expose to guests), inside which AH server replicas, agents, and tmux/RPC
+    programs run. This closes the "can only be verified on one host" gap for the
+    process-level HA/isolation gates without requiring a Linux host. VM-boot gates
+    (KubeVirt/OpenStack cloud-adapter contract, "boot an AMI") still need
+    nested-KVM and remain Linux-CI — that boundary is documented, not hidden.
+
+*** Deliverables
+    - [ ] Boot recipe: build/boot the ~nixos-ah-test-guest~ (or a dedicated
+      Incus-host guest) via Tart on Apple Silicon; a ~just~ target brings it up
+      idempotently, forwards SSH, and tears it down.
+    - [ ] Incus inside the guest: initialise Incus (storage pool + bridge) + a base
+      image carrying the AH toolchain; a thin harness API (crate or script) to
+      create/exec/destroy Incus containers running AH processes, with readiness +
+      health probes.
+    - [ ] Portability: the SAME harness API targets Incus directly on a Linux CI
+      host (no Tart layer), so a test written once runs on macOS-via-Tart and on
+      Linux CI unchanged.
+    - [ ] Teardown + leak-scan: guest + containers are reclaimed on success AND on
+      failure/abort; a post-run scan asserts no leftover containers/guests.
+    - [ ] Documented boundary: enumerate which gates run here (container-based:
+      cell/session/isolation) vs. which remain Linux-CI (nested-VM boot).
+
+*** Verification
+    - test_name: e2e_tart_incus_guest_boots_and_hosts_containers
+      description: On macOS the Tart Linux guest boots and Incus inside it creates/execs/destroys a container running an AH process; teardown leaves no residue
+      status: pending
+    - test_name: e2e_incus_harness_portable_macos_and_linux
+      description: The same harness API drives Incus containers on macOS-via-Tart and on a Linux CI host unchanged (skips cleanly with a logged reason where the substrate is absent)
+      status: pending
+
+** M16: AgentFsBranchProvider — convergent R3 owner-stamping + sound server-side obligation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2 M3 M13
+   :complexity: medium
+   :END:
+
+*** Goal
+    Close the CONVERGENT design gap M13 surfaced: an AgentFS *logical* branch
+    (~<mount>/branches/<id>~, created over the control transport) has no
+    control-protocol inventory, so the substrate reconciler cannot SEE, MATCH, or
+    ~confirm_absent~ it. This is the SAME root cause behind (a) R3 owner-stamping
+    being unprovable for a branch substrate and (b) the HELD server-side
+    transport-parity diff falsely discharging obligations (branch intents recorded
+    under the FSKit/FUSE bucket → permanently unmatched → reaped as
+    OwnerGonePastSalvage → ~confirm_absent~ trivially true → terminated while the
+    branch still lives). One provider fixes both.
+
+*** Deliverables
+    - [ ] ~AgentFsBranchProvider~ in ~ah-fs-snapshots/src/resource_provider/~:
+      lists logical branches via the control transport → ~DiscoveredResource{
+      owning_branch_id, resource_kind: "branch" }~, with ~destroy()~ → branch
+      delete and a REAL ~confirm_absent~ (control-transport list-back), registered
+      in ~local_resource_providers~. Introduces the ~ah-fs-snapshots~ →
+      control-transport layering dependency (the main cost).
+    - [ ] Owner-stamp on create: the branch carries its owning-branch id (via a
+      name/label the inventory surfaces) so ~intent_matches_resource~ matches a
+      branch SUBSTRATE by owning-branch id (closing R3 for real, not via generic
+      quarantine).
+    - [ ] Land the held server-side transport-parity diff (preserved in
+      ~stash@{0}~) recording obligations under THIS branch resource kind — NOT the
+      FSKit/FUSE bucket — so a committed branch intent is matched + renewed and
+      never false-discharged; delete confirms gone via the control-transport
+      list-back.
+    - [ ] Raise M13 R3 ([-]→[x]) and transport-parity ([ ]→[x]) once proven; M13 →
+      completed.
+
+*** Verification
+    - test_name: e2e_branch_orphan_reaped_by_owning_branch_id
+      description: A logical-branch orphan tagged with its owning-branch id is adopted/reaped by intent_matches_resource's owning-branch arm (not the generic quarantine path), proving R3 for a branch substrate
+      status: pending
+    - test_name: e2e_branch_intent_not_false_discharged
+      description: A committed branch intent is matched to its control-transport-listed branch every scan (last_seen renewed) and is NEVER reaped-and-discharged while the branch still exists
+      status: pending
+    - test_name: e2e_server_side_branch_obligation_recorded_and_confirmed
+      description: The REST-daemon branch create/delete records the obligation under the branch resource kind and confirms gone via the control-transport list-back (the held diff, now sound)
+      status: pending
+
+** M17: ~ah branch~ unification + ~[branch]~ lifecycle hooks
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M13 M16
+   :complexity: large
+   :external_prereqs: CLI.md Configuration.md
+   :END:
+
+*** Goal
+    Implement the CLI.md / Configuration.md redesign that makes ~ah branch~ the
+    provider-agnostic branch+workspace command and removes ~ah agent workspace
+    prepare~. ~ah branch create~ becomes the script-first provisioning primitive
+    (any provider) that also records the durable R1 obligation and runs the new
+    ~[branch]~ lifecycle hooks; every former ~workspace prepare~ caller migrates.
+
+*** Deliverables
+    - [ ] ~ah branch create~ superset: --fs-snapshots / --working-copy / --cwd /
+      --task-id / --exec / --json over any provider; emits the exec_path +
+      cleanup_token + provider + working_copy + task_branch + branch_id contract
+      (byte-compatible with the removed ~workspace prepare --json~ plus branch_id).
+    - [ ] ~[branch]~ hooks: run pre-create (host, before allocation — failure
+      aborts with no resource/intent) and post-create (inside the branch, after
+      allocation — failure triggers cleanup); pass AH_BRANCH_* env; string or argv
+      forms.
+    - [ ] Security: repo/repo-user hook commands are trust-tiered — consent-gated
+      on first sight / change, provenance-audited, and sandbox-confined when a
+      session sandbox is active; refused under a third-party grant floor; surfaced
+      by ~ah config --explain-security~.
+    - [ ] Remove ~ah agent workspace prepare~ and migrate every caller (task
+      managers + the daemon ~PrepareWorkspace~ RPC path) to ~ah branch create~;
+      ~ah agent branch~ retained as the interactive AgentFS variant.
+    - [ ] Stacking preserved: ~ah branch~ composes with ~ah agent sandbox~ and
+      ~ah <agent>~ (AH_BRANCH_ID auto-detect + exec_path) — asserted here and in
+      M14.
+
+*** Verification
+    - test_name: e2e_branch_create_matches_removed_prepare_contract
+      description: ah branch create --json emits exec_path/working_copy/provider/cleanup_token/task_branch (plus branch_id) byte-compatible with the removed workspace prepare, across at least git + agentfs providers
+      status: pending
+    - test_name: e2e_branch_hooks_run_and_consent_gate
+      description: [branch] pre-create runs on host pre-allocation (failure aborts with no intent), post-create runs inside the branch post-allocation; a repo-scope hook is consent-gated and sandbox-confined
+      status: pending
+    - test_name: test_workspace_prepare_removed_and_callers_migrated
+      description: `ah agent workspace prepare` no longer exists and every former caller (task managers + daemon PrepareWorkspace RPC) invokes ah branch create, returning the same contract
       status: pending
 
 
