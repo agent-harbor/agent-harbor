@@ -6,11 +6,15 @@
 //! This module provides version strings that distinguish between release and
 //! development builds:
 //!
-//! - Release builds (from tags): `0.1.0`
-//! - Development builds: `0.1.0-dev+a1b2c3d.main`
-//! - Dirty builds: `0.1.0-dev+a1b2c3d.dirty`
+//! - Release builds (with git metadata injected): `0.1.0`
+//! - Development builds (no metadata): `0.1.0-dev`
+//! - Release builds (dev checkout, metadata injected): `0.1.0-dev+a1b2c3d.main`
 //!
-//! The build metadata is embedded at compile time via `build.rs`.
+//! Git metadata is NOT derived at build time (that forced a rebuild on every
+//! commit and lied on dirty trees — see `build.rs`). The `GIT_*` values are read
+//! via `option_env!` and default to empty, so a plain `cargo build` embeds
+//! nothing; a release/CI build may inject `GIT_SHA` / `GIT_DESCRIBE` / … as
+//! environment variables to get the exact provenance.
 
 /// Cargo package version from Cargo.toml
 pub const PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
