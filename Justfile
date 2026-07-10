@@ -729,6 +729,39 @@ test-in-vm-electron-app:
 test-in-vm-tart *args:
     ./scripts/run-test-suite-in-vm.sh {{args}}
 
+# ============================================================================
+# M15 — Tart + Incus local substrate lane (macOS-runnable container harness)
+# ============================================================================
+# See `specs/Public/Task-Resource-Management.milestones.org §M15` and
+# `tests/m15-tart-incus/README.md`.
+#
+# The `ah-m15-substrate` crate exposes ONE portable Incus-container API
+# (`IncusSubstrate`) that drives Incus OS containers identically on
+# macOS-via-Tart and on Linux CI. These targets front-end the binary's
+# up/status/down/selftest subcommands so the Incus-host guest can be brought
+# up idempotently, inspected, and torn down.
+#
+#   just m15-substrate-up        # boot/verify the substrate (idempotent)
+#   just m15-substrate-status    # show detected substrate + harness containers
+#   just m15-substrate-selftest  # create/exec/destroy a container + leak scan
+#   just m15-substrate-down      # teardown guest + containers, then leak-scan
+#
+# Exit code 78 == "no substrate on this host" (clean skip). On a
+# vm-harness workstation where TART_HOME is root-owned, prefix with
+# `sudo env "PATH=$PATH" TART_HOME=$TART_HOME` (see the README).
+
+m15-substrate-up:
+    cargo run -q -p ah-m15-substrate --bin ah-m15-substrate -- up
+
+m15-substrate-status:
+    cargo run -q -p ah-m15-substrate --bin ah-m15-substrate -- status
+
+m15-substrate-selftest:
+    cargo run -q -p ah-m15-substrate --bin ah-m15-substrate -- selftest
+
+m15-substrate-down:
+    cargo run -q -p ah-m15-substrate --bin ah-m15-substrate -- down
+
 # Bring a macOS Tart VM to a state where the workspace's full test
 # suite can run (FSKit deployed, agentfs-daemon up, helper bins built,
 # workspace pre-compiled at HEAD). Implements the 3-stage Docker-style

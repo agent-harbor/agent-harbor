@@ -118,6 +118,10 @@ members = [
   # per-session microVM, and the Postgres failover smoke for the
   # ah-m0-hosted-cell-test NixOS VM test / minimal_hosted_cell_incus_harness).
   "crates/ah-m0-hosted-cell-check",
+  # Task-Resource-Management M15 Tart+Incus local substrate harness — one
+  # portable Incus-container API driving macOS-via-Tart and Linux CI unchanged
+  # (e2e_tart_incus_guest_boots_and_hosts_containers + e2e_incus_harness_portable_macos_and_linux).
+  "crates/ah-m15-substrate",
   # Platform M16 local hosted-cell harness + adversarial-agent penetration tests
   # (drives the REAL forced-RLS / admin-plane / billing / per-session-isolation
   # code through a red-team runner + independent verifier for the

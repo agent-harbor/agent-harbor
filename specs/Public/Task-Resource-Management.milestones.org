@@ -2102,7 +2102,7 @@
 
 ** M15: Tart + Incus local substrate lane (macOS-runnable container harness)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M3
    :complexity: large
    :external_prereqs: Multi-OS-VM-Infrastructure-Architecture.md Cloud-VM-Incus-Test-Harness.md VM-Recipes-for-Multi-OS-Testing.md
@@ -2120,28 +2120,42 @@
     nested-KVM and remain Linux-CI — that boundary is documented, not hidden.
 
 *** Deliverables
-    - [ ] Boot recipe: build/boot the ~nixos-ah-test-guest~ (or a dedicated
-      Incus-host guest) via Tart on Apple Silicon; a ~just~ target brings it up
-      idempotently, forwards SSH, and tears it down.
-    - [ ] Incus inside the guest: initialise Incus (storage pool + bridge) + a base
-      image carrying the AH toolchain; a thin harness API (crate or script) to
-      create/exec/destroy Incus containers running AH processes, with readiness +
-      health probes.
-    - [ ] Portability: the SAME harness API targets Incus directly on a Linux CI
-      host (no Tart layer), so a test written once runs on macOS-via-Tart and on
-      Linux CI unchanged.
-    - [ ] Teardown + leak-scan: guest + containers are reclaimed on success AND on
-      failure/abort; a post-run scan asserts no leftover containers/guests.
-    - [ ] Documented boundary: enumerate which gates run here (container-based:
-      cell/session/isolation) vs. which remain Linux-CI (nested-VM boot).
+    - [x] Boot recipe: build/boot a dedicated Incus-host guest via Tart on
+      Apple Silicon; ~just m15-substrate-{up,status,selftest,down}~ bring it up
+      idempotently (fixed guest name ~ah-m15-incus-host~), forward SSH (reusing
+      ~ah_vm::backends::tart::TartOrchestrator~'s ~tart ip --wait~ + SSH-ready
+      probe), and tear it down. Uses the cirruslabs Ubuntu Linux-ARM golden
+      (fast boot; no multi-GB NixOS build) rather than ~nixos-ah-test-guest~.
+    - [x] Incus inside the guest: ~TartIncusSubstrate::ensure_ready~ installs
+      Incus in the guest and runs ~incus admin init --minimal~ (dir storage pool
+      + ~incusbr0~ bridge), idempotently; the thin harness API
+      (~ah_m15_substrate::IncusSubstrate~, in ~crates/ah-m15-substrate~) creates/
+      execs/destroys Incus containers running AH processes with
+      ~wait_container_ready~ readiness + ~incus exec … true~ health probes.
+    - [x] Portability: the SAME ~IncusSubstrate~ trait targets Incus directly on
+      a Linux CI host (~LinuxIncusSubstrate~, no Tart layer); a test written once
+      against ~Box<dyn IncusSubstrate>~ runs on macOS-via-Tart and on Linux CI
+      unchanged. ~detect()~ returns ~SubstrateAbsent{reason}~ for a clean skip
+      where neither substrate exists.
+    - [x] Teardown + leak-scan: guest + containers are reclaimed on success AND
+      on failure/abort (~teardown()~ called on both paths; ~ah-m15-*~ name
+      prefix); the ~leak_scan()~ post-run scan asserts no leftover ~ah-m15-*~
+      containers and ~tart list~ shows no ~ah-m15-*~ guest.
+    - [x] Documented boundary: ~tests/m15-tart-incus/README.md~ enumerates which
+      gates run here (container-based: cell/session/isolation) vs. which remain
+      Linux-CI (nested-VM boot: per-session microVM, KubeVirt/OpenStack, AMI).
 
 *** Verification
     - test_name: e2e_tart_incus_guest_boots_and_hosts_containers
       description: On macOS the Tart Linux guest boots and Incus inside it creates/execs/destroys a container running an AH process; teardown leaves no residue
-      status: pending
+      status: passing
+      file: crates/ah-m15-substrate/tests/e2e_tart_incus.rs
+      notes: Ran LIVE on the M15 workstation (Tart 2.30.0). Guest ah-m15-incus-host booted, Incus init'd, an images:ubuntu/24.04 container ran `echo ah-m15-ok; uname -s` (→ ah-m15-ok / Linux), was destroyed, and the guest reclaimed; final `tart list` had zero ah-m15-* residue. Real boot is gated behind AH_M15_RUN_LIVE=1 (default nextest run detects+skips to stay resource-safe).
     - test_name: e2e_incus_harness_portable_macos_and_linux
       description: The same harness API drives Incus containers on macOS-via-Tart and on a Linux CI host unchanged (skips cleanly with a logged reason where the substrate is absent)
-      status: pending
+      status: passing
+      file: crates/ah-m15-substrate/tests/e2e_tart_incus.rs
+      notes: Ran LIVE on macOS-via-Tart here (resolved substrate macos-tart-incus, full container cycle passed, zero residue). The Linux-native arm (LinuxIncusSubstrate) shares the identical IncusSubstrate trait body and skips-with-reason where Incus is absent; the Linux live pass is a Linux-CI run.
 
 ** M16: AgentFsBranchProvider — convergent R3 owner-stamping + sound server-side obligation
    :PROPERTIES:

@@ -2145,6 +2145,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-m15-substrate"
+version = "0.4.0"
+dependencies = [
+ "ah-vm",
+ "serial_test",
+ "thiserror 1.0.69",
+ "which 7.0.3",
+]
+
+[[package]]
 name = "ah-m16-redteam-check"
 version = "0.4.0"
 dependencies = [
