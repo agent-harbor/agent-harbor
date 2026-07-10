@@ -2149,13 +2149,13 @@ impl NativeTuiHarness {
 
         match self.agent_type {
             AgentType::OpenCode => {
-                // OpenCode 1.14.x stores live session data in SQLite. The
+                // Current OpenCode stores live session data in SQLite. The
                 // OpenCodeSessionWatcher detects the SQLite format from the
                 // `.db` extension and reads message/part rows directly.
                 //
                 // Keep the older 1.1.x metadata-file pattern for compatibility
                 // with older locally-pinned OpenCode builds.
-                file_name == "opencode-stable.db"
+                matches!(file_name.as_ref(), "opencode.db" | "opencode-stable.db")
                     || (file_name.starts_with("ses_") && file_name.ends_with(".json"))
             }
             AgentType::ClaudeCode => {
@@ -2220,7 +2220,8 @@ impl NativeTuiHarness {
     ///
     /// # Session Directory Locations
     ///
-    /// - OpenCode 1.14.x: `~/.local/share/opencode/opencode-stable.db` (SQLite)
+    /// - OpenCode current SQLite: `~/.local/share/opencode/opencode.db`
+    /// - OpenCode stable-channel SQLite: `~/.local/share/opencode/opencode-stable.db`
     /// - OpenCode 1.1.x: `~/.local/share/opencode/storage/session/` (multi-directory structure)
     /// - ClaudeCode: `~/.claude/projects/<encoded-path>/`
     /// - Codex: `~/.codex/sessions/YYYY/MM/DD/`
@@ -3753,6 +3754,36 @@ mod tests {
                 ),
             ]
         );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_opencode_session_file_discovery_finds_current_sqlite_db() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
+
+        if !scenario_path.exists() {
+            info!("SKIP: Scenario file not found");
+            return Ok(());
+        }
+
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::OpenCode)
+            .working_dir(temp_dir.path().to_path_buf())
+            .build()
+            .await?;
+
+        let session_dir = temp_dir.path().join(".local/share/opencode");
+        std::fs::create_dir_all(&session_dir)?;
+        let session_file = session_dir.join("opencode.db");
+        std::fs::write(
+            &session_file,
+            b"SQLite format is parsed by OpenCodeSessionWatcher",
+        )?;
+
+        let found = harness.find_newest_session_file(&session_dir)?;
+        assert_eq!(found.as_deref(), Some(session_file.as_path()));
 
         Ok(())
     }

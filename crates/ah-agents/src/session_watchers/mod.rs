@@ -438,8 +438,15 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
         return AgentType::Goose;
     }
 
-    // OpenCode 1.14.x: ~/.local/share/opencode/opencode-stable.db
-    if path_str.contains(".local/share/opencode/") && path_str.ends_with("/opencode-stable.db") {
+    // OpenCode SQLite stores:
+    //   - current local wrapper: ~/.local/share/opencode/opencode.db
+    //   - older/stable channel builds: ~/.local/share/opencode/opencode-stable.db
+    if path_str.contains(".local/share/opencode/")
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| matches!(name, "opencode.db" | "opencode-stable.db"))
+    {
         return AgentType::OpenCode;
     }
 
@@ -659,7 +666,9 @@ mod tests {
     #[test]
     fn test_infer_agent_type_opencode() {
         let paths = [
+            "/home/user/.local/share/opencode/opencode.db",
             "/home/user/.local/share/opencode/opencode-stable.db",
+            "/Users/dev/.local/share/opencode/opencode.db",
             "/Users/dev/.local/share/opencode/opencode-stable.db",
             "/home/user/.local/share/opencode/storage/session/global/ses_123.json",
             "/home/user/.local/share/opencode/sessions/session-123.json",
