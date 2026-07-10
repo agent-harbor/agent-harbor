@@ -1833,14 +1833,35 @@
      session-socket injection genuinely does not land in amp's composer even at idle load.
      This REFUTES a proposed "first-run welcome overlay swallows injection #1, widen the
      60s cap to 150s" fix (the widened cap only converted the clean tracked-skip into a
-     nextest SIGTERM failure; reverted). CONFIRMED HONEST STATUS: the injection path is the
-     wall — the recorder's =InjectInput=→pty_writer delivery does not register in amp's Ink
-     input reader, whereas =drive_amp.py='s direct =os.write()= to the PTY master does,
-     despite amp reaching executor-ready under both. NEXT STEP requires DEDICATED
-     recorder-input instrumentation: byte-for-byte compare what the recorder's
-     InjectInput→pty_writer writes to amp's PTY (and WHEN, relative to composer focus)
-     vs drive_amp.py's os.write, and inspect amp's Ink input-reader state — core-recorder
-     work, NOT a missing-query-responder change and NOT a cap/timing tweak (both refuted).
+     nextest SIGTERM failure; reverted).
+     DEFINITIVE ROOT-CAUSE (2026-07-10, TWO focused instrumented agents + my own
+     verification — this is TWO INDEPENDENT bugs, NOT a focused fix):
+     - INJECTION IS CORRECT: strace proves amp READS the injected prompt+Enter from its PTY
+       slave under the recorder (=read(…,"Please create a marker…",…)=1); recorder logs
+       =write_input OK= 15/15. So the earlier "injection doesn't register" wording is itself
+       superseded — the bytes arrive and amp reads them.
+     - PTY SETUP IS IDENTICAL: ioctl/termios/session diff of =portable_pty= (recorder) vs
+       =pty.fork()= (=drive_amp.py=) shows NO difference — both =setsid()= + =TIOCSCTTY=
+       (portable-pty sets =controlling_tty=true=), byte-identical =TCGETS2= termios, same
+       winsize, byte-identical detected capabilities. So the PTY-property hypothesis is
+       REFUTED.
+     - BUG #1 (composer never mounts): amp's "Welcome to Amp" splash is a FRAME-DELTA-driven
+       animation (=_WelcomeTime+=D=, gated by =isWelcomeAnimationPending=), and under the
+       recorder's read/capture cadence it never converges → composer never mounts
+       (=rec.out=: "for shortcuts"=NO). Proof: launching amp with =NO_ANIMATION=1= under the
+       SAME =portable_pty= DOES mount the composer ("for shortcuts"=YES). So it's a
+       render-cadence interaction, not a PTY property.
+     - BUG #2 (submission gap, SEPARATE): even with the composer mounted (=NO_ANIMATION=1=),
+       the round-trip STILL fails — framelog =client_append_user_msg=0=, =tool_lease=0=, no
+       =onUserMessageSendPending= — vs the =pty.fork()= baseline (=append=1, lease=2=). So a
+       mounted composer's injected keystrokes still don't become a submitted user message
+       under the recorder, for a reason not yet understood.
+     The e2e is an HONEST tracked-skip; =recognize_amp_approval= + the backend + the answer
+     path are all proven. VERDICT: full recorder-pipe parity is a LARGER, MULTI-PART effort
+     (a render-cadence fix or a =NO_ANIMATION= mount workaround for Bug #1, PLUS diagnosing
+     Bug #2's submission gap) — NOT the single focused change the deliverable premised. The
+     amp round-trip is genuinely proven end-to-end via the POC =pty.fork()= path
+     (=real_amp_approval_roundtrip=); only the recorder composition carries these two bugs.
 *** Verification
     - test_name: real_amp_approval_roundtrip
       description: Real Amp renders its NATIVE local-TUI "Approval Required" dialog (permission rule → ask, so it BLOCKS — not a self-approval), the answer selects "Allow Once", amp RUNS the leased Bash tool (executor_tool_result status:done, exitCode:0) and the marker lands; LLM mocked only. GENUINE POC ROUND-TRIP, verified first-hand (independent 57s re-run; amp.cap + framelog + marker decoded). RivetKit thread-actor protocol reverse-engineered + implemented in crates/amp-poc-backend/ (BARE engine unit-tested). PARITY NUANCE: the live answer is injected by the POC PTY driver; AH's production recognize_amp_approval is validated against the real frame (unit test) but not yet composed into the live pipe. Remaining: drive amp under AH's native-TUI recorder pipe + fold the protocol into llm-api-proxy.
