@@ -9,9 +9,13 @@
 //! (`ah agent static-supervise`) but instead of a persistent `PTRACE_SYSCALL`
 //! supervise loop it:
 //!
-//! 1. **spawns + injects** the freestanding hybrid shim `.so` (H1 installer +
-//!    H2 exec-route policy + H3 seccomp backstop) into the suspended agent at
-//!    its entry stop ([`spawn_and_inject`]);
+//! 1. **spawns + FOLLOWS the exec chain** (SBI-H4b) through the agent's wrapper
+//!    launchers / bubblewrap ([`spawn_and_follow_to_terminal_exec`]) to the
+//!    FIRST LD_PRELOAD-immune (no `PT_INTERP`) binary — the terminal static
+//!    agent (e.g. grok's `libexec/grok/grok`) — then **injects** the
+//!    freestanding hybrid shim `.so` (H1 installer + H2 exec-route policy + H3
+//!    seccomp backstop) at THAT exec stop. Injecting at the first exec would
+//!    land on the bash/bwrap wrapper (dynamic) and the `.text` scan would fail;
 //! 2. **scans** the agent's `.text` for raw `0f 05` syscall sites and
 //!    **body-patches** the reachable execve/execveat sites (SBI-H1/H2) so the
 //!    agent's OWN tool-exec is rewritten IN-PROCESS to
@@ -41,7 +45,7 @@ use std::path::{Path, PathBuf};
 
 use crate::Result;
 use crate::error::StaticInjectError;
-use crate::{hybrid, notifier, scan_syscall_sites, spawn_and_inject};
+use crate::{hybrid, notifier, scan_syscall_sites, spawn_and_follow_to_terminal_exec};
 
 /// Absolute path of the injectable hybrid shim `.so` built by this crate's
 /// `build.rs` (the freestanding H1/H2/H3 cdylib), overridable at runtime with
@@ -99,7 +103,8 @@ const NR_EXECVEAT: i64 = 322;
 /// for the USER_NOTIF handoff (kept short — under `sun_path`).
 ///
 /// The launcher process is the agent's parent (via the fork in
-/// [`spawn_and_inject`]); after DETACH we `waitpid` it and return its code.
+/// [`spawn_and_follow_to_terminal_exec`]); after DETACH we `waitpid` the direct
+/// child (the wrapper / bwrap monitor) and return its propagated exit code.
 ///
 /// Errors: [`StaticInjectError::is_permission_denied`] is surfaced verbatim so
 /// the caller can fall back to ACP; the shim-missing / arm-failed cases return
@@ -111,17 +116,51 @@ pub fn run_hybrid_launch(
     shim: &Path,
     notify_sock: &Path,
 ) -> Result<HybridLaunchOutcome> {
-    // 1. Spawn suspended + inject the hybrid shim at the entry stop. stderr is
-    //    left inherited (fd 2 of THIS process, already the recorder PTY) so the
-    //    agent's TUI output is untouched (parallel to the supervisor).
-    let (session, loaded) = spawn_and_inject(target, argv, envp, shim, None)?;
-    let pid = session.pid();
+    // 1. Spawn suspended and FOLLOW the exec chain (bwrap / bash wrappers) to
+    //    the FIRST LD_PRELOAD-immune (no PT_INTERP) binary — the terminal static
+    //    grok — then inject the hybrid shim at THAT exec stop (SBI-H4b). The
+    //    first exec is grok's `#!bash` wrapper (dynamic); injecting there would
+    //    land on the wrapper and the `.text` scan would fail. The tracer sees
+    //    GLOBAL pids across bwrap's PID namespace and reads the terminal binary
+    //    via `/proc/<globalpid>/{exe,maps,mem}`. stderr is left inherited (fd 2
+    //    of THIS process, already the recorder PTY) so the TUI is untouched.
+    let followed = spawn_and_follow_to_terminal_exec(target, argv, envp, 32)?;
+    let pid = followed.global_pid;
+    // The pid to WAIT on for the agent's exit: under bubblewrap the terminal
+    // grok is a reparented GRANDCHILD (not waitable post-detach), so we wait on
+    // our direct child (the bwrap monitor), which exits with grok's propagated
+    // status. For a bare static agent this equals `pid`.
+    let wait_pid = followed.root_child_pid;
+    let terminal_exe = followed.terminal_exe.clone();
+    let mut session = followed.session;
+    tracing::info!(
+        pid,
+        terminal = %terminal_exe.display(),
+        wrapper_execs = followed.wrapper_execs,
+        "static-hybrid: followed exec chain to terminal no-PT_INTERP binary at pid {pid}; \
+         injecting hybrid shim here"
+    );
 
-    // 2. Scan the agent's executable mapping for raw syscall sites and select
-    //    the exec sites (execve/execveat) to body-patch (SBI-H1/H2 primary).
-    let (text_start, text_end) = tracee_text_range(pid, target).ok_or_else(|| {
-        StaticInjectError::ElfParse(format!("could not find .text mapping for pid {pid}"))
+    // Inject the freestanding hybrid shim `.so` into the NOW-terminal binary
+    // (its entry regs were snapshotted at the exec stop).
+    let loaded = crate::inject_runtime(&mut session, shim)?;
+
+    // 2. Scan the TERMINAL binary's executable mapping for raw syscall sites and
+    //    select the exec sites (execve/execveat) to body-patch (SBI-H1/H2
+    //    primary). The mapping is keyed by the TERMINAL binary's basename
+    //    (`libexec/grok/grok`), NOT the wrapper `target` (`bin/grok`).
+    let (text_start, text_end) = tracee_text_range(pid, &terminal_exe).ok_or_else(|| {
+        StaticInjectError::ElfParse(format!(
+            "could not find .text mapping for terminal binary {} (pid {pid})",
+            terminal_exe.display()
+        ))
     })?;
+    tracing::info!(
+        pid,
+        text = format_args!("[0x{text_start:x},0x{text_end:x})"),
+        terminal = %terminal_exe.display(),
+        "static-hybrid: .text mapping found for terminal binary"
+    );
     let image = hybrid::read_tracee_range(&session, text_start, text_end)?;
     let sites = scan_syscall_sites(&image, text_start);
     let sites_scanned = sites.len();
@@ -173,10 +212,46 @@ pub fn run_hybrid_launch(
             requested = exec_sites.len(),
             patched = outcome.patched,
             last_diagnostic = outcome.last_diagnostic,
-            "static-hybrid: in-tracee body-patch of exec sites installed"
+            "static-hybrid: scan/patch execve — in-tracee body-patch of exec sites installed"
         );
         outcome.patched
     };
+
+    // 4b. SBI-H4b guard: the in-tracee body-patch is the PRIMARY exec route. If
+    //     it patched ZERO sites (e.g. real grok's `mov eax,59; syscall; …; call
+    //     rel32` exec site trips the vendored decoder with
+    //     UNSUPPORTED_INSTRUCTION, diag 11), the ONLY remaining route is the H3
+    //     seccomp backstop — and that backstop CRASHES real grok with SIGSEGV
+    //     (verified on grok 0.2.82: inject-only exits 0, arm-only exits 139).
+    //     Rather than detach a grok that would run un-routed OR crash-and-leak,
+    //     FAIL LOUDLY here so the caller falls back to the shipped ptrace
+    //     supervisor (which rewrites grok's execve at the syscall-entry stop with
+    //     no in-`.text` patch and no seccomp filter, and stays green). This keeps
+    //     the invariant: grok is NEVER run un-intercepted or left crashing.
+    //
+    //     NOTE: we do this BEFORE arming/detaching so the crash-prone backstop is
+    //     never installed. `session` (still attached) is dropped on the early
+    //     return, killing the stopped terminal grok; the supervisor then respawns
+    //     a fresh grok. When the body-patch DOES take (dynamic-drift agents whose
+    //     exec site the decoder handles), we proceed to arm + detach as before.
+    if patched == 0 {
+        tracing::warn!(
+            pid,
+            exec_sites = exec_sites.len(),
+            "static-hybrid: in-tracee body-patch routed 0 exec sites (primary route \
+             unavailable on this agent) — the seccomp-backstop-only mode crashes real grok, so \
+             falling back to the ptrace supervisor rather than detaching an un-routed/crashing \
+             agent"
+        );
+        return Err(StaticInjectError::UnexpectedStop {
+            context: "SBI-H4b in-tracee exec body-patch".into(),
+            detail: format!(
+                "patched 0 of {} exec site(s) — primary in-tracee route unavailable and the \
+                 H3 seccomp backstop crashes this agent; fall back to the supervisor",
+                exec_sites.len()
+            ),
+        });
+    }
 
     // 5. Bind the notifier socket + start the notifier thread BEFORE arming, so
     //    the `SCM_RIGHTS` handoff the shim performs during `arm_backstop` has a
@@ -235,10 +310,16 @@ pub fn run_hybrid_launch(
     // 7. DETACH — the agent resumes at its real entry, runs patched + armed with
     //    NO persistent tracer. This is the whole point: no per-syscall stops.
     session.detach()?;
+    tracing::info!(
+        pid,
+        "static-hybrid: DETACHED — terminal binary runs patched + armed with no tracer"
+    );
 
     // 8. Wait for the agent to exit. The notifier thread services any missed
-    //    exec in the meantime and exits when the listener fd goes dead.
-    let exit_code = TraceeSessionExit::wait(pid);
+    //    exec in the meantime and exits when the listener fd goes dead. We wait
+    //    on `wait_pid` (our direct child / bwrap monitor) — the reparented
+    //    grandchild grok is not waitable after detach.
+    let exit_code = TraceeSessionExit::wait(wait_pid);
 
     let stats = notifier_handle.join();
     Ok(HybridLaunchOutcome {

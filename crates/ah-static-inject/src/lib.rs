@@ -89,6 +89,16 @@ pub use elf_loader::{LoadedImage, RelocStats, inject_runtime, spawn_and_inject};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod supervisor;
 
+/// SBI-H4b exec-chain follower: spawn a wrapped agent (grok's `bin/grok → bwrap
+/// → grok-launcher → libexec/grok/grok`) and trace its execs to the FIRST
+/// LD_PRELOAD-immune (no `PT_INTERP`) binary, returning a [`TraceeSession`]
+/// adopted at THAT exec stop so the hybrid injects at the terminal static grok.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod exec_follow;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use exec_follow::{FollowedExec, spawn_and_follow_to_terminal_exec};
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use supervisor::{ExecDecision, ExecEvent, ExecPolicy, ExecSupervisor, SuperviseOutcome};
 

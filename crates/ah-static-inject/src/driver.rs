@@ -169,6 +169,36 @@ impl TraceeSession {
         }
     }
 
+    /// **SBI-H4b — adopt a tracee already stopped at a `PTRACE_EVENT_EXEC`.**
+    ///
+    /// Unlike [`Self::spawn_suspended`] (which forks + `execve`s + waits for the
+    /// FIRST post-exec `SIGTRAP`), this constructs a session over a pid the
+    /// caller has *already* traced through an exec chain (e.g. grok's
+    /// `bin/grok → bwrap … → grok-launcher → libexec/grok/grok`) and left stopped
+    /// at the `PTRACE_EVENT_EXEC` of the terminal LD_PRELOAD-immune binary. The
+    /// tracee's CURRENT registers ARE the terminal image's entry-point registers
+    /// (RIP at `_start`, no user code run yet), so they are captured verbatim as
+    /// `orig_regs` — exactly the invariant `inject_runtime` / `detach` rely on.
+    ///
+    /// The caller must have already set ptrace options and be the tracer; this
+    /// only snapshots regs and opens `/proc/<pid>/mem`. `detached` starts `false`
+    /// so — exactly like [`Self::spawn_suspended`] — this session OWNS the tracee
+    /// and its `Drop` kills the stopped tracee if it is dropped before a
+    /// successful [`Self::detach`] (an inject/arm error path). The follow driver
+    /// hands ownership over by returning this session, so the terminal binary is
+    /// never leaked stopped-and-abandoned when the hybrid falls back.
+    pub fn adopt_at_exec_stop(pid: i32) -> Result<Self> {
+        let child = Pid::from_raw(pid);
+        let orig_regs = ptrace::getregs(child).map_err(|e| classify_ptrace("GETREGS", e))?;
+        let mem = open_proc_mem(child)?;
+        Ok(TraceeSession {
+            pid: child,
+            orig_regs,
+            mem,
+            detached: false,
+        })
+    }
+
     /// **Piece 2 (read half) — register save.** The registers captured at the
     /// post-exec stop (restored on detach).
     #[must_use]
