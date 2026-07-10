@@ -65,7 +65,12 @@ async fn main() {
     let app = amp_routes(state).fallback(fallback);
 
     tracing::info!("amp-poc-backend listening on http://{addr}");
-    eprintln!("amp-poc-backend listening on http://{addr}");
+    // POC startup banner on stderr (in addition to the structured log above) so the
+    // address is visible without a tracing subscriber configured.
+    #[allow(clippy::disallowed_methods)]
+    {
+        eprintln!("amp-poc-backend listening on http://{addr}");
+    }
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     axum::serve(listener, app).await.unwrap();
 }

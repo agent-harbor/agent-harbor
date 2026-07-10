@@ -483,6 +483,7 @@ impl Driver {
     ///     validated as `Nl.safeParse({type: method, ...params})` and delivered
     ///     to `handleServerMessage` (this is the path we need).
     ///   * `BS$`: bare `{type}` arrays (fallback).
+    ///
     /// A raw `{type:"tool_approval_queue",...}` object hits `cc$` first and is
     /// dropped, so events MUST be sent as notifications.
     fn send(&self, v: Value) {
