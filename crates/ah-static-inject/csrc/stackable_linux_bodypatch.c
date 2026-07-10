@@ -1,4 +1,5 @@
-/* stackable_linux_bodypatch.c — VENDORED (verbatim) from nim-stackable-hooks.
+/* stackable_linux_bodypatch.c — VENDORED from nim-stackable-hooks, plus a
+ * SBI-H4c rel32-relocation extension.
  *
  * Absolute-jump body-patch + instruction-aware trampoline + x86-64 length
  * decoder primitives, extracted from the `{.emit: """ … """}` block of
@@ -6,9 +7,25 @@
  * at commit 1747fb5eb6ec14cc9cacd1274675f121f44f298f.
  *
  * See VENDORED.md in this directory for full provenance, the subset rationale,
- * and the license note. The primitives below are reproduced VERBATIM so that
- * SBI-H1 REUSES the proven instruction-aware relocation rather than
- * re-deriving it.
+ * and the license note. The primitives below are reproduced VERBATIM (except as
+ * noted) so that SBI-H1 REUSES the proven instruction-aware relocation rather
+ * than re-deriving it.
+ *
+ * SBI-H4c EXTENSION (clearly delimited below, NOT verbatim): the vendored
+ * decoder REJECTED `e8 <rel32>` (call), `e9 <rel32>` (jmp) and `0f 8x <rel32>`
+ * (jcc) as UNSUPPORTED_INSTRUCTION, so a trampoline window that spans them (as
+ * real grok's musl execve stub does: `mov eax,59; syscall; mov rdi,rax; call
+ * __syscall_ret`) could not be built. We ADD the ability to (a) DECODE those
+ * control-flow forms to their true length so `measure_relocatable_prefix`
+ * accepts them, and (b) RELOCATE their 32-bit displacement when the byte range
+ * is copied into a trampoline at a new address. The relocation arithmetic
+ * (`new_disp = old_target - new_insn_addr - insn_len`, algebraically identical
+ * to `new_disp = old_disp + (orig_addr - tramp_addr)`) and the fit-check are
+ * copied from Metacraft Labs' MIT-licensed
+ *   nim-stackable-hooks/src/stackable_hooks/inline_hook/windows/rel32_fixup.c
+ * (see VENDORED.md § SBI-H4c rel32 relocation for provenance). The existing
+ * behaviour for every OTHER instruction (movs/nops/etc. copied verbatim, raw
+ * `0f 05` syscall still rejected) is UNCHANGED.
  *
  * ---------------------------------------------------------------------------
  * MIT License
@@ -258,10 +275,28 @@ static int stackable_linux_decode_one_x86_64(const unsigned char *p,
     *out_len = i;
     return STACKABLE_LINUX_PATCH_OK;
   }
+  /* SBI-H4c: `e8 <rel32>` (call), `e9 <rel32>` (jmp), `eb <rel8>` (short jmp)
+   * and the short `70..7f <rel8>` jcc are RELOCATABLE control flow — decode
+   * them to their true length here (the trampoline builder rewrites the
+   * displacement for the new address; see `relocate_rel_in_window`). This is
+   * the crux of the SBI-H4c decoder fix: the vendored decoder rejected all of
+   * these, so a window spanning grok's `call __syscall_ret` could not be
+   * measured. */
+  if (op == 0xe8 || op == 0xe9) {
+    if (i + 4 > max_len) return STACKABLE_LINUX_PATCH_UNSUPPORTED_INSTRUCTION;
+    *out_len = i + 4;
+    return STACKABLE_LINUX_PATCH_OK;
+  }
+  if (op == 0xeb || (op >= 0x70 && op <= 0x7f)) {
+    if (i + 1 > max_len) return STACKABLE_LINUX_PATCH_UNSUPPORTED_INSTRUCTION;
+    *out_len = i + 1;
+    return STACKABLE_LINUX_PATCH_OK;
+  }
+  /* Non-relocatable control flow (returns / int3 / far transfers) — keep
+   * rejecting: they either don't carry a relative displacement we can rebase or
+   * they end the instruction stream mid-window. */
   if (op == 0xcc ||
-      op == 0xc3 || op == 0xcb || op == 0xc2 || op == 0xca ||
-      op == 0xe8 || op == 0xe9 || op == 0xeb ||
-      (op >= 0x70 && op <= 0x7f)) {
+      op == 0xc3 || op == 0xcb || op == 0xc2 || op == 0xca) {
     return STACKABLE_LINUX_PATCH_UNSUPPORTED_INSTRUCTION;
   }
 
@@ -275,10 +310,17 @@ static int stackable_linux_decode_one_x86_64(const unsigned char *p,
   if (op == 0x0f) {
     if (i >= max_len) return STACKABLE_LINUX_PATCH_UNSUPPORTED_INSTRUCTION;
     unsigned char op2 = p[i++];
-    if (op2 == 0x05 || op2 == 0x34 || op2 == 0x35 ||
-        (op2 >= 0x80 && op2 <= 0x8f)) {
-      return STACKABLE_LINUX_PATCH_UNSUPPORTED_INSTRUCTION;
+    /* SBI-H4c: `0f 8x <rel32>` near jcc is RELOCATABLE — decode its length so
+     * the window can span it; the builder rebases the disp32. */
+    if (op2 >= 0x80 && op2 <= 0x8f) {
+      if (i + 4 > max_len) return STACKABLE_LINUX_PATCH_UNSUPPORTED_INSTRUCTION;
+      *out_len = i + 4;
+      return STACKABLE_LINUX_PATCH_OK;
     }
+    /* `0f 05` syscall / `0f 34` sysenter / `0f 35` sysexit and all other
+     * two-byte opcodes stay rejected (unchanged): the raw syscall is
+     * deliberately non-relocatable so the H1 hook re-issues it, and the rest
+     * are outside the vendored decoder's supported subset. */
     return STACKABLE_LINUX_PATCH_UNSUPPORTED_INSTRUCTION;
   }
 
@@ -372,7 +414,105 @@ static int stackable_linux_measure_relocatable_prefix(
   return STACKABLE_LINUX_PATCH_OK;
 }
 
-/* ===== instruction-aware original-instruction trampoline (verbatim) ===== */
+/* ===== SBI-H4c rel32/rel8 relocation (NOT verbatim) =====================
+ *
+ * Walk the `copied` bytes the trampoline just memcpy'd from `orig_addr` into
+ * `tramp` (at `tramp_addr`) and, for every relative control-flow instruction
+ * (`e8`/`e9` rel32 call/jmp, `0f 8x` rel32 jcc, `eb`/`70..7f` rel8 short
+ * jmp/jcc), rewrite its displacement so the trampoline copy reaches the SAME
+ * absolute target the original would have. The arithmetic + fit-check are
+ * copied from nim-stackable-hooks' MIT rel32_fixup.c (`new_disp = old_disp +
+ * (orig_addr - tramp_addr)`; `fits_int32`). Returns OK, or
+ * UNSUPPORTED_INSTRUCTION if a rel8 target no longer fits ±127 from its new
+ * position (fail loudly — never emit a silently-wrong displacement).
+ *
+ * NOTE on the H1 exec path: on a ROUTED execve the hook execs away and the
+ * trampoline tail is never reached; but on a PASSTHROUGH (allowlist miss /
+ * error) the emitted hook stub replays this relocated tail verbatim, so the
+ * `call __syscall_ret` MUST reach musl's real `__syscall_ret` from the hook
+ * page — which is exactly what this relocation guarantees. */
+int stackable_linux_relocate_window(unsigned char *tramp,
+                                    uintptr_t orig_addr,
+                                    uintptr_t tramp_addr,
+                                    size_t copied);
+int stackable_linux_relocate_window(unsigned char *tramp,
+                                    uintptr_t orig_addr,
+                                    uintptr_t tramp_addr,
+                                    size_t copied) {
+  const unsigned char *op_src = (const unsigned char *)orig_addr;
+  size_t off = 0;
+  while (off < copied) {
+    size_t insn_len = 0;
+    int rc = stackable_linux_decode_one_x86_64(op_src + off, copied - off,
+                                               &insn_len);
+    if (rc != STACKABLE_LINUX_PATCH_OK || insn_len == 0) {
+      /* measure_relocatable_prefix already validated this window, so this is a
+       * belt-and-braces guard; refuse rather than mis-relocate. */
+      return STACKABLE_LINUX_PATCH_UNSUPPORTED_INSTRUCTION;
+    }
+
+    /* Re-walk the prefixes to find the opcode within this instruction. */
+    size_t k = off;
+    for (;;) {
+      unsigned char b = op_src[k];
+      if (b == 0x66 || b == 0x67 || b == 0xf2 || b == 0xf3 ||
+          (b >= 0x40 && b <= 0x4f)) { k++; continue; }
+      break;
+    }
+    unsigned char op = op_src[k];
+
+    size_t disp_off = 0;   /* byte offset of the displacement within the insn */
+    int disp_is_rel32 = 0; /* 1 = 4-byte disp, 0 = 1-byte disp */
+    int have_disp = 0;
+
+    if (op == 0xe8 || op == 0xe9) {          /* call/jmp rel32 */
+      disp_off = k + 1; disp_is_rel32 = 1; have_disp = 1;
+    } else if (op == 0xeb || (op >= 0x70 && op <= 0x7f)) { /* short jmp/jcc */
+      disp_off = k + 1; disp_is_rel32 = 0; have_disp = 1;
+    } else if (op == 0x0f) {
+      unsigned char op2 = op_src[k + 1];
+      if (op2 >= 0x80 && op2 <= 0x8f) {       /* jcc rel32 */
+        disp_off = k + 2; disp_is_rel32 = 1; have_disp = 1;
+      }
+    }
+
+    if (have_disp) {
+      /* delta = orig_addr - tramp_addr (signed). Rebasing a relative branch is
+       * new_disp = old_disp + delta (rel32_fixup.c AdjustTarget identity). */
+      int64_t delta = (int64_t)orig_addr - (int64_t)tramp_addr;
+      if (disp_is_rel32) {
+        int32_t old_disp;
+        memcpy(&old_disp, op_src + disp_off, 4);
+        int64_t nd = (int64_t)old_disp + delta;
+        if (nd < (int64_t)(-2147483647 - 1) || nd > (int64_t)2147483647) {
+          /* Target is now > ±2 GB from the trampoline copy — cannot encode a
+           * rel32. (Not expected for a musl stub whose `call` targets nearby
+           * `__syscall_ret`; a shim mmap is well within 2 GB of .text.) */
+          return STACKABLE_LINUX_PATCH_UNSUPPORTED_INSTRUCTION;
+        }
+        int32_t ndn = (int32_t)nd;
+        memcpy(tramp + disp_off, &ndn, 4);
+      } else {
+        signed char old_disp = (signed char)op_src[disp_off];
+        int64_t nd = (int64_t)old_disp + delta;
+        if (nd < -128 || nd > 127) {
+          /* A short (rel8) branch whose target moved out of ±127 cannot be
+           * widened in place without changing the instruction length (which
+           * would desync every following disp). Fail loudly. */
+          return STACKABLE_LINUX_PATCH_UNSUPPORTED_INSTRUCTION;
+        }
+        tramp[disp_off] = (unsigned char)(signed char)nd;
+      }
+    }
+
+    off += insn_len;
+  }
+  return STACKABLE_LINUX_PATCH_OK;
+}
+
+/* ===== instruction-aware original-instruction trampoline ================
+ * (verbatim from nim-stackable-hooks, EXCEPT for the SBI-H4c
+ *  stackable_linux_relocate_window call wired into the build path below). */
 
 static void stackable_linux_init_trampoline_result(
     struct stackable_linux_trampoline_result *out, void *target,
@@ -446,6 +586,21 @@ int stackable_linux_build_original_trampoline(void *target,
 
   unsigned char *tramp = (unsigned char *)(uintptr_t)mapped;
   memcpy(tramp, target, copied);
+  /* SBI-H4c: rebase any relative control-flow (`call`/`jmp`/`jcc`) copied into
+   * the trampoline so it reaches the same absolute target from its NEW address.
+   * Verbatim behaviour for windows with no relative branch (the memcpy alone). */
+  {
+    int reloc_rc = stackable_linux_relocate_window(
+        tramp, (uintptr_t)target, (uintptr_t)tramp, copied);
+    if (reloc_rc != STACKABLE_LINUX_PATCH_OK) {
+      (void)stackable_linux_raw_syscall6((long)SYS_munmap, (long)(uintptr_t)tramp,
+                                         (long)total, 0, 0, 0, 0);
+      if (out) {
+        out->diagnostic = reloc_rc;
+      }
+      return reloc_rc;
+    }
+  }
   stackable_linux_write_abs_jump(tramp + copied,
       (void *)((uintptr_t)target + copied));
 

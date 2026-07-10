@@ -217,37 +217,37 @@ pub fn run_hybrid_launch(
         outcome.patched
     };
 
-    // 4b. SBI-H4b guard: the in-tracee body-patch is the PRIMARY exec route. If
-    //     it patched ZERO sites (e.g. real grok's `mov eax,59; syscall; …; call
-    //     rel32` exec site trips the vendored decoder with
-    //     UNSUPPORTED_INSTRUCTION, diag 11), the ONLY remaining route is the H3
-    //     seccomp backstop — and that backstop CRASHES real grok with SIGSEGV
-    //     (verified on grok 0.2.82: inject-only exits 0, arm-only exits 139).
-    //     Rather than detach a grok that would run un-routed OR crash-and-leak,
-    //     FAIL LOUDLY here so the caller falls back to the shipped ptrace
-    //     supervisor (which rewrites grok's execve at the syscall-entry stop with
-    //     no in-`.text` patch and no seccomp filter, and stays green). This keeps
-    //     the invariant: grok is NEVER run un-intercepted or left crashing.
+    // 4b. Guard: the in-tracee body-patch is the PRIMARY exec route. SBI-H4c
+    //     fixed the two grok-specific blockers that used to force patched==0:
+    //       * the vendored decoder now RELOCATES the `e8 <rel32>` (`call
+    //         __syscall_ret`) in grok's `mov eax,59; syscall; mov rdi,rax; call`
+    //         exec stub, so the 14-byte window measures + patches (patched==1);
+    //       * the H3 backstop no longer traps non-exec syscalls to an in-process
+    //         SIGSYS handler in production (USER_NOTIF) mode — it RET_ALLOWs
+    //         them — so it no longer crashes grok's multithreaded runtime.
+    //     grok therefore now takes the PURE inject path (patched>=1 → arm +
+    //     detach). We keep the loud fallback ONLY for a genuine patched==0 (an
+    //     agent whose exec stub the decoder still can't relocate, or a scan that
+    //     found no exec site): there the pure-backstop-only route would be the
+    //     sole exec observer and we prefer the proven supervisor. When
+    //     patched>=1 we proceed to arm + detach as the pure hybrid.
     //
-    //     NOTE: we do this BEFORE arming/detaching so the crash-prone backstop is
-    //     never installed. `session` (still attached) is dropped on the early
-    //     return, killing the stopped terminal grok; the supervisor then respawns
-    //     a fresh grok. When the body-patch DOES take (dynamic-drift agents whose
-    //     exec site the decoder handles), we proceed to arm + detach as before.
+    //     NOTE: on the patched==0 fallback `session` (still attached) is dropped
+    //     on the early return, killing the stopped terminal agent; the caller
+    //     then falls back to the supervisor, which respawns a fresh agent.
     if patched == 0 {
         tracing::warn!(
             pid,
             exec_sites = exec_sites.len(),
             "static-hybrid: in-tracee body-patch routed 0 exec sites (primary route \
-             unavailable on this agent) — the seccomp-backstop-only mode crashes real grok, so \
-             falling back to the ptrace supervisor rather than detaching an un-routed/crashing \
-             agent"
+             unavailable on this agent) — falling back to the ptrace supervisor rather than \
+             detaching with only the USER_NOTIF backstop as the sole exec route"
         );
         return Err(StaticInjectError::UnexpectedStop {
             context: "SBI-H4b in-tracee exec body-patch".into(),
             detail: format!(
-                "patched 0 of {} exec site(s) — primary in-tracee route unavailable and the \
-                 H3 seccomp backstop crashes this agent; fall back to the supervisor",
+                "patched 0 of {} exec site(s) — primary in-tracee route unavailable; \
+                 fall back to the supervisor",
                 exec_sites.len()
             ),
         });

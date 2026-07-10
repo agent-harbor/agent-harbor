@@ -4272,6 +4272,13 @@ fn run_native_real_agent_recorded(
     if let Some(mode) = static_intercept {
         child_env.push(("AH_STATIC_INTERCEPT".into(), mode.to_string()));
     }
+    // SBI-H4c mechanism proof: thread the breadcrumb-log path (set by the hybrid
+    // cell) down to the innermost `ah agent static-hybrid`, which appends INJECT
+    // or FALLBACK there. The test then asserts INJECT (pure inject path taken,
+    // NOT a supervisor fallback). Whitespace-free by construction.
+    if let Ok(mech) = std::env::var("AH_SBI_MECHANISM_LOG") {
+        child_env.push(("AH_SBI_MECHANISM_LOG".into(), mech));
+    }
     // M19: engage the PRODUCTION transparent request-capture path on the native
     // `ah agent start --agent <token>` process. Because agent_software is the
     // REAL agent here, its launcher applies the per-agent routes/CA/proxy-env
@@ -4648,7 +4655,40 @@ async fn remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs_hybrid() {
         eprintln!("SKIP: kernel.yama.ptrace_scope >= 2 — hybrid injection needs <= 1.");
         return;
     }
+    // SBI-H4c: capture the inner static-hybrid mechanism breadcrumb so we can
+    // prove the PURE INJECT path ran (patched>=1, backstop armed, detached) and
+    // did NOT fall back to the supervisor — the whole point of the H4c fixes.
+    let mech = std::env::temp_dir().join(format!("ah-sbi-mech-{}.log", std::process::id()));
+    let _ = std::fs::remove_file(&mech);
+    // SAFETY: single-threaded test setup before the async work spawns.
+    unsafe { std::env::set_var("AH_SBI_MECHANISM_LOG", &mech) };
+
     assert_native_real_agent_lands_marker_on_remote_mode(AgentType::Grok, Some("hybrid")).await;
+
+    // Read the breadcrumb the innermost `ah agent static-hybrid` wrote. It must
+    // exist and record the INJECT path with a patched exec site — not FALLBACK.
+    let log = std::fs::read_to_string(&mech).unwrap_or_default();
+    let _ = std::fs::remove_file(&mech);
+    unsafe { std::env::remove_var("AH_SBI_MECHANISM_LOG") };
+    eprintln!("SBI-H4c mechanism breadcrumb:\n{log}");
+    assert!(
+        !log.is_empty(),
+        "no static-hybrid mechanism breadcrumb was written — the hybrid launcher \
+         did not run (env not threaded to the inner process?)"
+    );
+    assert!(
+        log.contains("INJECT") && !log.contains("FALLBACK"),
+        "grok did NOT take the pure INJECT path (fell back to the supervisor); \
+         breadcrumb:\n{log}"
+    );
+    assert!(
+        log.contains("patched=1") || log.contains("patched=2"),
+        "grok's exec site was not body-patched via the pure inject path; breadcrumb:\n{log}"
+    );
+    assert!(
+        log.contains("backstop_armed=true"),
+        "the seccomp backstop was not armed on the pure inject path; breadcrumb:\n{log}"
+    );
 }
 
 /// `remote_agent_matrix_qwen_native_tui_lands_on_real_remote_fs` (M12 / native

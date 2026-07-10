@@ -491,6 +491,25 @@ static int h3_build_filter(struct h3_sock_filter *prog,
   const int I_KILL = 16;
   const int I_HOOKCHK = 7;
 
+  /* SBI-H4c backstop fix — the non-exec, non-allowlisted default action.
+   *
+   * The H3 backstop's ONLY job in production hybrid mode is to catch a MISSED
+   * EXEC site (a `0f 05` the scan didn't body-patch). Routing every OTHER
+   * non-allowlisted syscall to RET_TRAP → an in-process SIGSYS handler is what
+   * CRASHES real grok: grok is a heavily multithreaded language runtime (~30+
+   * threads) that installs its OWN SA_ONSTACK SIGSEGV/SIGBUS handlers for GC /
+   * stack-growth. Our single-global-guarded SIGSYS handler races across those
+   * threads and re-issues thousands of syscalls/sec, corrupting that runtime →
+   * SIGSEGV (verified: arm-only exits 139).
+   *
+   * So in USER_NOTIF (production) mode we let non-exec misses RET_ALLOW — run
+   * natively, no in-process handler at all. The exec tail is still fully
+   * backstopped (USER_NOTIF → external notifier), and the primary exec route is
+   * the in-`.text` body-patch. The pure-in-process (want_notif==0) proof mode
+   * KEEPS RET_TRAP for non-exec so the fixture backstop test still exercises the
+   * SIGSYS handler on a small single-threaded fixture. */
+  const int I_NONEXEC = want_notif ? I_ALLOW : I_TRAP;
+
   int i = 0;
   /* 0 */ prog[i] = (struct h3_sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, H3_SD_OFF_ARCH); i++;
   /* 1 */ prog[i] = (struct h3_sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
@@ -515,7 +534,7 @@ static int h3_build_filter(struct h3_sock_filter *prog,
                         H3_NR_execve, (uint8_t)(I_EXECACT - (i + 1)), 0); i++;
   /* 12 */ prog[i] = (struct h3_sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
                         H3_NR_execveat, (uint8_t)(I_EXECACT - (i + 1)),
-                        (uint8_t)(I_TRAP - (i + 1))); i++;
+                        (uint8_t)(I_NONEXEC - (i + 1))); i++;
   /* 13 EXECACT */ prog[i] = (struct h3_sock_filter)BPF_STMT(BPF_RET | BPF_K, exec_action); i++;
   /* 14 TRAP */ prog[i] = (struct h3_sock_filter)BPF_STMT(BPF_RET | BPF_K, H3_SECCOMP_RET_TRAP); i++;
   /* 15 ALLOW */ prog[i] = (struct h3_sock_filter)BPF_STMT(BPF_RET | BPF_K, H3_SECCOMP_RET_ALLOW); i++;
@@ -564,9 +583,18 @@ long ah_h3_arm(int want_notif, unsigned long hook_start, unsigned long hook_end,
   }
 
   /* Install the SIGSYS handler BEFORE the filter (once armed, every
-   * out-of-range non-exec syscall traps — the handler must already exist). */
-  if (h3_install_sigaction() != 0) {
-    return -1;
+   * out-of-range non-exec syscall traps — the handler must already exist).
+   *
+   * SBI-H4c: ONLY install it in pure-in-process (want_notif==0) mode. In
+   * production USER_NOTIF mode non-exec misses now RET_ALLOW and exec routes to
+   * the external notifier, so NOTHING routes to RET_TRAP — the in-process
+   * SIGSYS handler would never fire, and installing it on a big runtime (grok
+   * installs its own SA_ONSTACK SIGSEGV/SIGBUS handlers) is needless
+   * interference. Skipping it is part of the fix that stops grok crashing. */
+  if (!want_notif) {
+    if (h3_install_sigaction() != 0) {
+      return -1;
+    }
   }
 
   struct h3_sock_filter prog[24];

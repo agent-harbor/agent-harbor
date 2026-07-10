@@ -419,6 +419,102 @@ fn h3_seccomp_backstop_catches_unpatched_openat_in_process() {
     );
 }
 
+/// SBI-H4c blocker-2 arm-only probe on REAL grok: follow to the terminal static
+/// grok, inject the hybrid shim, ARM the seccomp backstop (USER_NOTIF, the
+/// production path), DETACH, and let grok run to `--version` exit. Before the
+/// H4c backstop fix this exits 139 (SIGSEGV); after, it must exit cleanly (grok
+/// prints its version and exits 0-ish, no signal). Diagnostic-only: gated on
+/// `AH_GROK_BIN` + ptrace_scope <= 1.
+#[test]
+fn grok_real_binary_arm_only_backstop_does_not_crash() {
+    if ptrace_scope() >= 2 {
+        eprintln!("SKIP: kernel.yama.ptrace_scope >= 2; needs <= 1.");
+        return;
+    }
+    let launcher: Option<PathBuf> = std::env::var("AH_GROK_BIN")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.exists());
+    let launcher = match launcher {
+        Some(p) => p,
+        None => {
+            eprintln!("SKIP: set AH_GROK_BIN to the terminal static grok to run this probe.");
+            return;
+        }
+    };
+    let terminal = ah_static_inject::resolve_terminal_elf(&launcher);
+    if !ah_static_inject::is_ld_preload_immune(&terminal) {
+        eprintln!("SKIP: resolved grok terminal is not static-pie.");
+        return;
+    }
+
+    // Run grok --version so it exits quickly on its own.
+    let argv = vec![
+        CString::new(launcher.to_str().unwrap()).unwrap(),
+        CString::new("--version").unwrap(),
+    ];
+    let envp: Vec<CString> = std::env::vars()
+        .map(|(k, v)| CString::new(format!("{k}={v}")).unwrap())
+        .collect();
+
+    let followed = match ah_static_inject::spawn_and_follow_to_terminal_exec(
+        &launcher, &argv, &envp, 32,
+    ) {
+        Ok(f) => f,
+        Err(e) if e.is_permission_denied() => {
+            eprintln!("SKIP: ptrace denied: {e}");
+            return;
+        }
+        Err(e) => {
+            eprintln!("SKIP: could not follow grok to terminal: {e}");
+            return;
+        }
+    };
+    let pid = followed.global_pid;
+    let wait_pid = followed.root_child_pid;
+    let mut session = followed.session;
+
+    let shim = PathBuf::from(env!("AH_HYBRID_SHIM_SO"));
+    if !shim.is_file() {
+        eprintln!("SKIP: hybrid shim not built.");
+        return;
+    }
+    let loaded = ah_static_inject::inject_runtime(&mut session, &shim).expect("inject");
+    let shim_bytes = fs::read(&shim).expect("read shim");
+    let arm_vaddr =
+        hybrid::resolve_dynsym_vaddr(&shim_bytes, "ah_h3_arm_req").expect("resolve arm");
+    let arm_child = loaded.base + arm_vaddr;
+
+    // Bind a notifier so the USER_NOTIF SCM_RIGHTS handoff has a peer.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock = dir.path().join("h4c_arm.sock");
+    let listener = notifier::bind(&sock).expect("bind notifier");
+    let nh = notifier::spawn_missed_exec_notifier(listener, pid);
+
+    let arm = hybrid::arm_backstop(&session, arm_child, true, sock.to_str())
+        .expect("arm backstop");
+    eprintln!(
+        "arm: rc={} listener_fd={} send_rc={} last_stage={} last_errno={} shim.text=[0x{:x},0x{:x})",
+        arm.rc, arm.listener_fd, arm.send_rc, arm.last_stage, arm.last_errno,
+        arm.text_start, arm.text_end
+    );
+    assert_eq!(arm.rc, 0, "arm failed: stage={} errno={}", arm.last_stage, arm.last_errno);
+
+    session.detach().expect("detach");
+    let code = TraceeSession::wait_child_exit(wait_pid);
+    let _ = nh.join();
+    eprintln!("grok --version armed-run wait result = {code:?}");
+    // Under bwrap the monitor propagates the terminal grok's status; a SIGSEGV
+    // in grok surfaces either as the monitor being Signaled or exiting 139.
+    match code {
+        Ok(c) => assert!(
+            c != 139 && c != 134,
+            "grok exited {c} (crash-derived) with the backstop armed"
+        ),
+        Err(e) => panic!("grok did not exit cleanly with the backstop armed: {e}"),
+    }
+}
+
 /// Resolve a real `echo` binary path (NixOS has no `/bin/echo`).
 fn echo_path() -> String {
     for cand in [

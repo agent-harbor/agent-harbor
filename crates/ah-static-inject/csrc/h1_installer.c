@@ -511,6 +511,18 @@ extern int stackable_linux_measure_original_trampoline(
     void *target, unsigned long min_patch_len, unsigned long max_scan,
     struct stackable_linux_trampoline_result *out);
 
+/* SBI-H4c: rebase relative control-flow (`call`/`jmp`/`jcc`) copied out of the
+ * target's post-syscall tail into the emitted hook page. On real grok the exec
+ * stub is `mov eax,59; syscall; mov rdi,rax; call __syscall_ret`, so the tail
+ * replayed by the passthrough path contains a `call rel32` whose displacement
+ * must point from the HOOK PAGE to musl's `__syscall_ret`. Defined in the
+ * vendored bodypatch.c. Returns 0 on success, non-0 (diag 11) if a displacement
+ * cannot be re-encoded. */
+extern int stackable_linux_relocate_window(unsigned char *tramp,
+                                           unsigned long orig_addr,
+                                           unsigned long tramp_addr,
+                                           unsigned long copied);
+
 /* Prologue of a classified syscall stub: `b8 <imm32>` (mov eax,nr, 5 bytes) +
  * `0f 05` (syscall, 2 bytes). */
 #define AH_H1_STUB_PROLOGUE 7
@@ -678,8 +690,19 @@ static unsigned char *ah_h1_emit_stub_hook(unsigned long site,
   { uint32_t n = (uint32_t)nr; memcpy(p, &n, 4); p += 4; }
   *p++ = 0x0f; *p++ = 0x05;             /* syscall */
 
-  /* --- replay the relocatable post-syscall tail verbatim --- */
+  /* --- replay the relocatable post-syscall tail --- */
+  unsigned char *tail_dst = p;
   for (unsigned long i = 0; i < tail_len; i++) *p++ = tail[i];
+  /* SBI-H4c: rebase any relative branch in the copied tail (e.g. grok's
+   * `call __syscall_ret`) so it reaches the same absolute target from the hook
+   * page's NEW address. If a displacement cannot be re-encoded, fail the whole
+   * hook (return NULL) so the site is left unpatched with a loud diagnostic
+   * rather than jumping somewhere wrong on the passthrough path. */
+  if (stackable_linux_relocate_window(tail_dst, (unsigned long)(uintptr_t)tail,
+                                      (unsigned long)(uintptr_t)tail_dst,
+                                      tail_len) != 0) {
+    return (unsigned char *)0;
+  }
 
   /* --- jump back into the target past the patched window --- */
   *p++ = 0x48; *p++ = 0xb8;             /* movabs rax, site + patch_len */

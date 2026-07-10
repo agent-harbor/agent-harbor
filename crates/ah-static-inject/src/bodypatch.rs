@@ -189,6 +189,34 @@ mod tests {
         assert_eq!(res.unsupported_offset, -1);
     }
 
+    /// SBI-H4c: the decoder now ACCEPTS a window whose tail spans a
+    /// `mov rdi,rax; call rel32` (`48 89 c7; e8 <rel32>`) — real grok's musl
+    /// execve stub `mov eax,59; syscall; mov rdi,rax; call __syscall_ret`. The
+    /// measured tail (from just past the `0f 05`) must be instruction-aligned
+    /// and cover the 3+5 = 8 tail bytes (>= the 7 needed for a 14-byte patch).
+    #[test]
+    fn measure_accepts_grok_call_rel32_tail() {
+        // 48 89 c7        mov rdi,rax        (3)
+        // e8 b0 08 ff ff  call rel32         (5)  -> 8 bytes total
+        // 5a              pop rdx            (1)
+        // c3              ret                (1)  (not needed for the window)
+        let tail: [u8; 16] = [
+            0x48, 0x89, 0xc7, 0xe8, 0xb0, 0x08, 0xff, 0xff, 0x5a, 0xc3, 0x90, 0x90, 0x90, 0x90,
+            0x90, 0x90,
+        ];
+        // Measure with min_len = 14 - 7 = 7 (the tail the H1 installer requests).
+        // SAFETY: read-only decode over a readable buffer.
+        let res = unsafe { measure_trampoline(tail.as_ptr() as usize, 7, 64) };
+        assert_eq!(
+            res.diagnostic,
+            diag::OK,
+            "decoder must accept the grok call-rel32 tail (SBI-H4c)"
+        );
+        // 3-byte mov then 5-byte call reaches 8 >= 7, instruction-aligned.
+        assert_eq!(res.copied_len, 8, "expected an 8-byte aligned tail window");
+        assert_eq!(res.unsupported_offset, -1);
+    }
+
     /// The decoder correctly REFUSES to relocate a raw `syscall` (`0f 05`) — the
     /// property that forces the H1 hook to re-issue the syscall rather than copy
     /// it into the trampoline.

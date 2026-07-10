@@ -535,6 +535,286 @@ fn grok_real_binary_scan_coverage_readonly() {
     );
 }
 
+/// SBI-H4c passthrough-correctness proof on a MUSL fixture whose stub has the
+/// SAME shape as real grok's exec stub: `mov eax,<nr>; syscall; mov rdi,rax;
+/// call <helper>` (grok's `call __syscall_ret`). We patch an openat site with
+/// that shape (a NON-exec site keeps the H1 log + trampoline-PASSTHROUGH, unlike
+/// execve which becomes the H2 route policy), so the relocated `call rel32` in
+/// the hook page's replayed tail MUST reach the helper correctly. The helper
+/// returns its argument unchanged (like `__syscall_ret` returns rax on success),
+/// so a correct passthrough yields the real fd and the fixture proceeds.
+///
+/// This is the passthrough half of the H4c correctness bar: on a routed execve
+/// the tail is never reached, but on a passthrough the relocated `call` is
+/// exercised — proven here end-to-end post-detach.
+#[test]
+fn h4c_call_rel32_passthrough_replays_correctly() {
+    if ptrace_scope() >= 2 {
+        eprintln!("SKIP: kernel.yama.ptrace_scope >= 2; needs <= 1.");
+        return;
+    }
+    let musl = match find_musl_gcc() {
+        Some(m) => m,
+        None => {
+            eprintln!("SKIP: no musl-gcc.");
+            return;
+        }
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    // A helper that returns its first arg (rax passthrough, like __syscall_ret),
+    // marked noinline so `call helper` is emitted as `e8 <rel32>` — the exact
+    // shape grok's stub has. The openat stub is `mov eax,257; syscall; mov
+    // rdi,rax; call helper` (via inline asm), matching grok byte-for-byte in the
+    // patch window.
+    let src = dir.path().join("h4c_fixture.c");
+    let bin = dir.path().join("h4c_fixture");
+    let source = r#"
+__attribute__((noinline)) long ret_helper(long r){ return r; }
+static long stub_openat(long dirfd, const char *path, long flags, long mode){
+  register long a0 __asm__("rdi") = dirfd;
+  register long a1 __asm__("rsi") = (long)path;
+  register long a2 __asm__("rdx") = flags;
+  register long a3 __asm__("r10") = mode;
+  long r;
+  __asm__ volatile(
+    "mov $257,%%eax\n\t"
+    "syscall\n\t"
+    "mov %%rax,%%rdi\n\t"
+    "call ret_helper\n\t"
+    : "=a"(r)
+    : "r"(a0),"r"(a1),"r"(a2),"r"(a3)
+    : "rcx","r11","memory");
+  return r;
+}
+static long stub_write(long fd, const char *b, long n){
+  long r;
+  __asm__ volatile("mov $1,%%eax\n\t syscall"
+    : "=a"(r) : "D"(fd),"S"(b),"d"(n): "rcx","r11","memory");
+  return r;
+}
+static long stub_exit(long code){
+  long r;
+  __asm__ volatile("mov $231,%%eax\n\t syscall"
+    : "=a"(r) : "D"(code): "rcx","r11","memory");
+  return r;
+}
+int main(void){
+  stub_write(2, "FIXTURE start\n", 14);
+  long fd = stub_openat(-100, "/dev/null", 0, 0);
+  if (fd >= 0) stub_write(2, "FIXTURE opened\n", 15);
+  else         stub_write(2, "FIXTURE openfail\n", 17);
+  stub_write(2, "FIXTURE done\n", 13);
+  stub_exit(0);
+  return 0;
+}
+"#;
+    fs::write(&src, source).expect("write fixture");
+    let out = Command::new(&musl)
+        .args(["-static-pie", "-fPIE", "-O0", "-fno-stack-protector", "-o"])
+        .arg(&bin)
+        .arg(&src)
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => {
+            // The inline-asm fixture MUST compile — a build failure here would
+            // silently hide the passthrough correctness check, so fail loudly.
+            panic!("H4c call-shaped fixture failed to build:\n{}", String::from_utf8_lossy(&o.stderr));
+        }
+        Err(e) => {
+            eprintln!("SKIP: musl not runnable: {e}");
+            return;
+        }
+    }
+    assert_static_pie(&bin);
+
+    let shim = match build_h1_shim(dir.path()) {
+        Some(s) => s,
+        None => return,
+    };
+
+    let (read_fd, write_fd) = pipe();
+    let argv = vec![CString::new(bin.to_str().unwrap()).unwrap()];
+    let envp: Vec<CString> = Vec::new();
+    let (session, loaded) =
+        match spawn_and_inject(&bin, &argv, &envp, &shim, Some(write_fd.as_raw_fd())) {
+            Ok(pair) => pair,
+            Err(e) if e.is_permission_denied() => {
+                eprintln!("SKIP: ptrace denied: {e}");
+                return;
+            }
+            Err(e) => panic!("spawn_and_inject failed: {e}"),
+        };
+    drop(write_fd);
+    let pid = session.pid();
+
+    let shim_bytes = fs::read(&shim).expect("read shim");
+    let install_vaddr =
+        hybrid::resolve_dynsym_vaddr(&shim_bytes, "ah_h1_install").expect("resolve install");
+    let install_child = loaded.base + install_vaddr;
+
+    let (ts, te) = tracee_text_range(pid, &bin).expect(".text");
+    let image = hybrid::read_tracee_range(&session, ts, te).expect("read .text");
+    let sites = scan_syscall_sites(&image, ts);
+    let openat: Vec<_> = sites.iter().filter(|s| s.nr == Some(257)).collect();
+    assert!(!openat.is_empty(), "no openat(257) site in call-shaped fixture");
+    // Confirm the site really has the grok `mov rdi,rax; call rel32` tail.
+    let site_off = (openat[0].addr - ts) as usize;
+    let win = &image[site_off..site_off + 12];
+    eprintln!("call-shaped openat window: {:02x?}", win);
+    assert_eq!(&win[0..7], &[0xb8, 0x01, 0x01, 0x00, 0x00, 0x0f, 0x05], "prologue");
+    assert_eq!(&win[7..10], &[0x48, 0x89, 0xc7], "mov rdi,rax");
+    assert_eq!(win[10], 0xe8, "call rel32 (grok shape)");
+
+    let want: Vec<(u64, i64)> = vec![(openat[0].addr, 257)];
+    let outcome = hybrid::install_patches(&session, install_child, &want).expect("install");
+    eprintln!(
+        "install: patched={} last_diagnostic={}",
+        outcome.patched, outcome.last_diagnostic
+    );
+    assert_eq!(
+        outcome.patched, 1,
+        "call-shaped openat did not patch; diagnostic={}",
+        outcome.last_diagnostic
+    );
+
+    session.detach().expect("detach");
+    let code = TraceeSession::wait_child_exit(pid).ok();
+    let mut captured = String::new();
+    {
+        let mut f = std::fs::File::from(read_fd);
+        let _ = f.read_to_string(&mut captured);
+    }
+    eprintln!("child exit={code:?}\ncaptured:\n{captured}");
+    // The H1 hook fired (log) AND the relocated `call ret_helper` in the replayed
+    // tail returned the correct fd (openat succeeded → "FIXTURE opened").
+    assert!(captured.contains("nr=257 caught"), "hook did not fire: {captured:?}");
+    assert!(
+        captured.contains("FIXTURE opened"),
+        "passthrough via relocated call rel32 returned a wrong fd (open failed): {captured:?}"
+    );
+    assert!(captured.contains("FIXTURE done"), "fixture did not complete: {captured:?}");
+    assert_eq!(code, Some(0), "fixture must exit 0 post-detach: {captured:?}");
+}
+
+/// SBI-H4c blocker-1 proof on the REAL grok binary: inject the hybrid shim into
+/// the terminal static grok, scan its `.text`, and BODY-PATCH the single
+/// execve(59) site whose musl stub is `mov eax,59; syscall; mov rdi,rax; call
+/// __syscall_ret`. Before H4c the vendored decoder rejected the `call rel32` in
+/// the 14-byte window (diag 11 → patched=0); after H4c the tail relocates and
+/// `patched == 1`. This is the standalone inject+scan+patch probe the SBI-H4c
+/// direction asks for — it does NOT run grok to completion (we kill the stopped
+/// tracee on drop), it only proves the patch installs.
+///
+/// Gated on `AH_GROK_BIN` (or `grok` on PATH) + `yama/ptrace_scope <= 1`; skips
+/// (never fails) otherwise. Set `AH_GROK_BIN` to the terminal static grok
+/// (`…/grok-build-*/bin/grok`) to exercise it.
+#[test]
+fn grok_real_binary_exec_site_patches_via_h4c_reloc() {
+    if ptrace_scope() >= 2 {
+        eprintln!("SKIP: kernel.yama.ptrace_scope >= 2; needs <= 1.");
+        return;
+    }
+    let launcher: Option<PathBuf> = std::env::var("AH_GROK_BIN")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .or_else(|| {
+            Command::new("sh").arg("-c").arg("command -v grok").output().ok().and_then(|o| {
+                let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                (!s.is_empty() && Path::new(&s).exists()).then(|| PathBuf::from(s))
+            })
+        });
+    let launcher = match launcher {
+        Some(p) => p,
+        None => {
+            eprintln!("SKIP: grok not found (set AH_GROK_BIN).");
+            return;
+        }
+    };
+    let terminal = ah_static_inject::resolve_terminal_elf(&launcher);
+    eprintln!("grok launcher {launcher:?} -> terminal ELF {terminal:?}");
+    if !ah_static_inject::is_ld_preload_immune(&terminal) {
+        eprintln!("SKIP: resolved grok terminal is not static-pie.");
+        return;
+    }
+
+    // Follow the exec chain (bwrap/bash wrappers) to the terminal static grok,
+    // then inject the hybrid shim at that exec stop — exactly like the launcher.
+    let argv = vec![CString::new(launcher.to_str().unwrap()).unwrap()];
+    let envp: Vec<CString> = std::env::vars()
+        .map(|(k, v)| CString::new(format!("{k}={v}")).unwrap())
+        .collect();
+    let followed = match ah_static_inject::spawn_and_follow_to_terminal_exec(
+        &launcher, &argv, &envp, 32,
+    ) {
+        Ok(f) => f,
+        Err(e) if e.is_permission_denied() => {
+            eprintln!("SKIP: ptrace denied on this host: {e}");
+            return;
+        }
+        Err(e) => {
+            eprintln!("SKIP: could not follow grok exec chain to terminal: {e}");
+            return;
+        }
+    };
+    let pid = followed.global_pid;
+    let terminal_exe = followed.terminal_exe.clone();
+    let mut session = followed.session;
+    eprintln!("followed to terminal grok pid={pid} exe={terminal_exe:?}");
+
+    // Build + inject the hybrid shim (H1+H3) using the crate's build.rs artifact.
+    let shim = PathBuf::from(env!("AH_HYBRID_SHIM_SO"));
+    if !shim.is_file() {
+        eprintln!("SKIP: hybrid shim not built at {shim:?}");
+        return;
+    }
+    let loaded = match ah_static_inject::inject_runtime(&mut session, &shim) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("SKIP: inject_runtime into grok failed: {e}");
+            return;
+        }
+    };
+
+    let (text_start, text_end) = tracee_text_range(pid, &terminal_exe)
+        .expect("grok terminal .text mapping");
+    eprintln!("grok terminal .text: [0x{text_start:x}, 0x{text_end:x})");
+    let image = hybrid::read_tracee_range(&session, text_start, text_end).expect("read .text");
+    let sites = scan_syscall_sites(&image, text_start);
+    let execve: Vec<_> = sites.iter().filter(|s| s.nr == Some(59)).collect();
+    eprintln!(
+        "scan: {} total 0f 05 sites; execve(59) sites={:?}",
+        sites.len(),
+        execve.iter().map(|s| format!("0x{:x}", s.addr)).collect::<Vec<_>>(),
+    );
+    assert!(!execve.is_empty(), "grok scan found no execve(59) site");
+
+    let shim_bytes = fs::read(&shim).expect("read shim bytes");
+    let install_vaddr =
+        hybrid::resolve_dynsym_vaddr(&shim_bytes, "ah_h1_install").expect("resolve ah_h1_install");
+    let install_child = loaded.base + install_vaddr;
+
+    let want: Vec<(u64, i64)> = execve.iter().map(|s| (s.addr, 59)).collect();
+    let outcome =
+        hybrid::install_patches(&session, install_child, &want).expect("install patches");
+    eprintln!(
+        "install: requested={:?} patched={} last_diagnostic={}",
+        outcome.requested, outcome.patched, outcome.last_diagnostic
+    );
+    // SBI-H4c: the exec site now patches (was diag 11 / patched=0 before).
+    assert_eq!(
+        outcome.patched, want.len() as u32,
+        "expected grok execve site(s) patched via H4c rel32 relocation; diagnostic={}",
+        outcome.last_diagnostic
+    );
+
+    // Do NOT detach/run: drop the still-attached session to kill the stopped
+    // grok (this probe only proves the patch installs, not a full run).
+    drop(session);
+    let _ = TraceeSession::wait_child_exit(followed.root_child_pid);
+}
+
 /// The scanner classifies the exact musl-style stub prologue off-target (a pure
 /// unit check that does not need ptrace), so the classification contract is
 /// covered even where the host-gated injection path is skipped.

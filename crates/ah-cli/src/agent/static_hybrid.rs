@@ -182,6 +182,20 @@ impl StaticHybridArgs {
             exit_code = outcome.exit_code,
             "static-hybrid: agent completed"
         );
+        // SBI-H4c mechanism breadcrumb (opt-in via AH_SBI_MECHANISM_LOG): record
+        // that the PURE INJECT path ran (no supervisor fallback) with the patched
+        // + armed facts, so a test can prove the mechanism, not just the marker.
+        Self::mechanism_log(&format!(
+            "INJECT sites_scanned={} exec_sites={} patched={} backstop_armed={} \
+             missed_observed={} missed_routed={} exit_code={}",
+            outcome.sites_scanned,
+            outcome.exec_sites,
+            outcome.patched,
+            outcome.backstop_armed,
+            outcome.missed_execs_observed,
+            outcome.missed_execs_routed,
+            outcome.exit_code,
+        ));
         std::process::exit(outcome.exit_code);
     }
 
@@ -197,10 +211,28 @@ impl StaticHybridArgs {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn fall_back_to_supervisor(self, reason: &str) -> anyhow::Result<()> {
         tracing::warn!(reason, "static-hybrid → static-supervise fallback engaged");
+        Self::mechanism_log(&format!("FALLBACK reason={reason}"));
         let supervise = super::static_supervise::StaticSuperviseArgs {
             pty_slave_fd: None,
             agent_argv: self.agent_argv,
         };
         supervise.run()
+    }
+
+    /// Append a one-line mechanism breadcrumb to the file named by
+    /// `AH_SBI_MECHANISM_LOG`, if set. This is an out-of-band proof channel (the
+    /// inner static-hybrid process's tracing goes to the recorder PTY, not the
+    /// parent test harness) so a test can assert the PURE INJECT path ran rather
+    /// than the supervisor fallback. No-op when the env var is absent.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn mechanism_log(line: &str) {
+        if let Ok(path) = std::env::var("AH_SBI_MECHANISM_LOG") {
+            use std::io::Write as _;
+            if let Ok(mut f) =
+                std::fs::OpenOptions::new().create(true).append(true).open(&path)
+            {
+                let _ = writeln!(f, "{line}");
+            }
+        }
     }
 }
