@@ -16,6 +16,7 @@
 // thread many pipeline parameters.
 #![allow(clippy::disallowed_methods, clippy::too_many_arguments)]
 
+use crate::cloud_coding::ChatService;
 use crate::cloud_coding::ProviderResult;
 use crate::config::Config;
 use crate::implement::LoopMode;
@@ -26,7 +27,7 @@ use ah_config_types::bundles::BundlesConfig;
 use ah_lib_loader::AhLib;
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use tracing::debug;
@@ -205,6 +206,30 @@ pub struct SpecRefineArgs {
     /// Project name whose refinement ledger should be started or resumed.
     #[arg(long)]
     pub project_name: Option<String>,
+
+    /// Browser/remote reviewers to run, optionally with a persona lens.
+    #[arg(long, value_delimiter = ',', value_name = "SPEC")]
+    pub reviewers: Option<Vec<String>>,
+
+    /// Also consider local agents as reviewer candidates.
+    #[arg(long)]
+    pub with_agents: bool,
+
+    /// Only use local agents as reviewers.
+    #[arg(long, conflicts_with = "with_agents")]
+    pub only_agents: bool,
+
+    /// Use deep-research mode for all review dispatches (default).
+    #[arg(long, conflicts_with_all = ["deep_think", "instant"])]
+    pub deep_research: bool,
+
+    /// Use deep-think mode for all review dispatches.
+    #[arg(long, conflicts_with_all = ["deep_research", "instant"])]
+    pub deep_think: bool,
+
+    /// Use instant mode for all review dispatches.
+    #[arg(long, conflicts_with_all = ["deep_research", "deep_think"])]
+    pub instant: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -593,6 +618,12 @@ impl SpecNewArgs {
             loop_mode: SpecRefineLoopMode::Rigid,
             output_dir: self.output_dir.clone(),
             project_name: Some(project_name.to_string()),
+            reviewers: None,
+            with_agents: false,
+            only_agents: false,
+            deep_research: true,
+            deep_think: false,
+            instant: false,
         };
         refine_args.bootstrap_refinement(project_dir, ledger_root_override).await?;
 
@@ -686,31 +717,32 @@ impl SpecRefineArgs {
         let research_config = config.research().cloned().unwrap_or_default();
         let browser_profile = ask_config.browser_profile.as_deref();
         let chat_services = provider_discovery::discover_chat_services(browser_profile);
-        let agents = provider_discovery::discover_agents().await;
-        let providers = provider_discovery::select_providers(
+        let agents = if self.with_agents || self.only_agents {
+            provider_discovery::discover_agents().await
+        } else {
+            Vec::new()
+        };
+        let providers = self.resolve_review_providers(
             chat_services,
             agents,
             &ask_config.service_preference_or_default(),
             &ask_config.agent_preference_or_default(),
-            &SelectionMode::First,
-            false,
-            None,
-            None,
-        );
+        )?;
 
         if providers.is_empty() {
             anyhow::bail!("No available providers found for `ah spec refine`.");
         }
 
+        let modality = self.resolve_review_modality();
         let query_config = QueryConfig {
-            non_interactive: false,
             timeout_secs: research_config.timeout.unwrap_or(SpecNewArgs::SPEC_TIMEOUT),
             stream: research_config.stream_enabled(),
-            deep_research: true,
-            thinking_level: ThinkingLevel::DeepThink,
+            deep_research: modality.deep_research(),
+            thinking_level: modality.thinking_level(),
             continuation: Default::default(),
             browser_engine: Default::default(),
             incognito: true,
+            non_interactive: false,
         };
 
         self.run_rigid_round_with_query(
@@ -735,7 +767,7 @@ impl SpecRefineArgs {
         project_dir: &Path,
         ledger_path: &Path,
         bundles: BundlesConfig,
-        providers: &[provider_discovery::Provider],
+        providers: &[ResolvedReviewer],
         query_config: &QueryConfig,
         query: &F,
         commit: &C,
@@ -746,6 +778,8 @@ impl SpecRefineArgs {
         C: Fn(&Path, &str, &[&Path]) -> Result<String>,
     {
         let artifact_root = ledger_path.parent().unwrap_or_else(|| Path::new("."));
+        let apply_providers =
+            providers.iter().map(|reviewer| reviewer.provider.clone()).collect::<Vec<_>>();
         let bundle_dir = artifact_root.join("bundles");
         let review_dir = artifact_root.join("reviews");
         let triage_dir = artifact_root.join("triage");
@@ -759,38 +793,189 @@ impl SpecRefineArgs {
             let bundle_path = bundle_dir.join(format!("{bundle_name}.md"));
             std::fs::write(&bundle_path, &bundle_content)?;
 
-            let review_prompt =
-                render_external_design_review_prompt(&bundle_content, "design reviewer");
-            let review_results = query(&review_prompt, providers, query_config).await;
-            let review = first_successful_result(&review_results)?;
-            let review_path = review_dir.join(format!("{bundle_name}.md"));
-            std::fs::write(&review_path, &review.content)?;
+            let bundle_topic = bundle_topic(&bundle_name, &bundle_content);
+            let mut all_findings = Vec::new();
+            let mut clean_reviewers = BTreeSet::new();
 
-            let triage_prompt = render_unprimed_triage_prompt(&bundle_content, &review.content);
-            let triage_results = query(&triage_prompt, providers, query_config).await;
-            let triage = first_successful_result(&triage_results)?;
-            let triage_path = triage_dir.join(format!("{bundle_name}.md"));
-            std::fs::write(&triage_path, &triage.content)?;
+            for reviewer in providers {
+                let review = query_reviewer_with_retry(
+                    &bundle_name,
+                    &bundle_content,
+                    &bundle_topic,
+                    reviewer,
+                    query_config,
+                    query,
+                    &review_dir,
+                )
+                .await?;
 
-            let findings = parse_triaged_findings(&triage.content)?;
-            if findings.is_empty() {
+                let triage_prompt = render_unprimed_triage_prompt(&bundle_content, &review.content);
+                let triage_results = query(
+                    &triage_prompt,
+                    std::slice::from_ref(&reviewer.provider),
+                    query_config,
+                )
+                .await;
+                let triage = first_successful_result(&triage_results)?;
+                let triage_path =
+                    triage_dir.join(format!("{bundle_name}--{}.md", reviewer.artifact_slug));
+                std::fs::write(&triage_path, &triage.content)?;
+
+                let findings = parse_triaged_findings(&triage.content)?;
+                if findings.is_empty() {
+                    clean_reviewers.insert(reviewer.distinct_perspective_key.clone());
+                } else {
+                    all_findings.extend(findings);
+                }
+            }
+
+            if all_findings.is_empty() {
+                if clean_reviewers.len() < 2 {
+                    anyhow::bail!(
+                        "refinement round for {bundle_name} is not convergence-eligible: need at least 2 distinct reviewers, got {}",
+                        clean_reviewers.len()
+                    );
+                }
                 continue;
             }
 
-            let touched =
-                apply_findings_with_query(project_dir, &findings, providers, query_config, query)
-                    .await?;
+            let touched = apply_findings_with_query(
+                project_dir,
+                &all_findings,
+                &apply_providers,
+                query_config,
+                query,
+            )
+            .await?;
             let touched_refs: Vec<&Path> = touched.iter().map(PathBuf::as_path).collect();
             let commit_sha = commit(
                 project_dir,
                 &format!("spec(refine): checkpoint rigid round for {bundle_name}"),
                 &touched_refs,
             )?;
-            append_round_to_ledger(ledger_path, &bundle_name, &findings, &commit_sha)?;
+            append_round_to_ledger(ledger_path, &bundle_name, &all_findings, &commit_sha)?;
         }
 
         Ok(())
     }
+
+    fn resolve_review_modality(&self) -> RefineReviewModality {
+        if self.deep_think {
+            RefineReviewModality::DeepThink
+        } else if self.instant {
+            RefineReviewModality::Instant
+        } else {
+            RefineReviewModality::DeepResearch
+        }
+    }
+
+    fn resolve_review_providers(
+        &self,
+        chat_services: Vec<(ChatService, agent_browser_profiles::DiscoveredProfile)>,
+        agents: Vec<String>,
+        service_preference: &[ah_config_types::research::ResearchService],
+        agent_preference: &[String],
+    ) -> Result<Vec<ResolvedReviewer>> {
+        let available = provider_discovery::select_providers(
+            chat_services,
+            agents,
+            service_preference,
+            agent_preference,
+            &if self.only_agents {
+                SelectionMode::OnlyAgents
+            } else {
+                SelectionMode::All
+            },
+            self.with_agents || self.only_agents,
+            None,
+            None,
+        );
+
+        let mut provider_by_name = BTreeMap::new();
+        let mut available_order = Vec::new();
+        for provider in available {
+            available_order.push(provider.name().to_string());
+            provider_by_name.insert(provider.name().to_string(), provider);
+        }
+
+        let reviewer_specs = if let Some(specs) = &self.reviewers {
+            specs.iter().map(|spec| parse_reviewer_spec(spec)).collect::<Result<Vec<_>>>()?
+        } else {
+            available_order
+                .iter()
+                .take(2)
+                .cloned()
+                .map(|name| ReviewerSpec {
+                    provider_name: name,
+                    persona: None,
+                })
+                .collect()
+        };
+
+        let mut resolved = Vec::new();
+        for reviewer in reviewer_specs {
+            let provider =
+                provider_by_name.get(&reviewer.provider_name).cloned().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "requested reviewer '{}' is unavailable for `ah spec refine`",
+                        reviewer.provider_name
+                    )
+                })?;
+            let persona = reviewer.persona.clone().unwrap_or_else(|| "design reviewer".to_string());
+            resolved.push(ResolvedReviewer {
+                distinct_perspective_key: match &reviewer.persona {
+                    Some(persona) => format!("{}:{persona}", reviewer.provider_name),
+                    None => reviewer.provider_name.clone(),
+                },
+                artifact_slug: sanitize_artifact_slug(&match &reviewer.persona {
+                    Some(persona) => format!("{}-{persona}", reviewer.provider_name),
+                    None => reviewer.provider_name.clone(),
+                }),
+                provider,
+                persona,
+            });
+        }
+        Ok(resolved)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefineReviewModality {
+    DeepResearch,
+    DeepThink,
+    Instant,
+}
+
+impl RefineReviewModality {
+    fn deep_research(self) -> bool {
+        matches!(self, Self::DeepResearch)
+    }
+
+    fn thinking_level(self) -> ThinkingLevel {
+        match self {
+            Self::DeepResearch | Self::DeepThink => ThinkingLevel::DeepThink,
+            Self::Instant => ThinkingLevel::Instant,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReviewerSpec {
+    provider_name: String,
+    persona: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedReviewer {
+    distinct_perspective_key: String,
+    artifact_slug: String,
+    provider: provider_discovery::Provider,
+    persona: String,
+}
+
+#[derive(Debug, Clone)]
+struct AcceptedReview {
+    content: String,
 }
 
 // =============================================================================
@@ -1048,6 +1233,141 @@ fn render_unprimed_triage_prompt(bundle_content: &str, review_output: &str) -> S
     UNPRIMED_TRIAGE_PROMPT
         .replace("{{SUBSYSTEM_BUNDLE}}", bundle_content)
         .replace("{{REVIEW_OUTPUT}}", review_output)
+}
+
+fn parse_reviewer_spec(raw: &str) -> Result<ReviewerSpec> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("reviewer spec cannot be empty");
+    }
+    let mut parts = trimmed.splitn(2, ':');
+    let provider_name = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
+    let persona = parts.next().map(|value| value.trim().to_ascii_lowercase());
+    if provider_name.is_empty() {
+        anyhow::bail!("reviewer spec {trimmed:?} is missing a provider name");
+    }
+    if persona.as_deref().is_some_and(str::is_empty) {
+        anyhow::bail!("reviewer spec {trimmed:?} has an empty persona");
+    }
+    Ok(ReviewerSpec {
+        provider_name,
+        persona,
+    })
+}
+
+fn sanitize_artifact_slug(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+fn bundle_topic(bundle_name: &str, bundle_content: &str) -> BundleTopic {
+    let files = bundle_content
+        .lines()
+        .filter_map(|line| line.strip_prefix("# File: ").map(|value| value.trim().to_string()))
+        .collect::<BTreeSet<_>>();
+    BundleTopic {
+        bundle_name: bundle_name.to_string(),
+        files,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BundleTopic {
+    bundle_name: String,
+    files: BTreeSet<String>,
+}
+
+fn review_is_on_topic(review_output: &str, topic: &BundleTopic) -> bool {
+    let lowered = review_output.to_ascii_lowercase();
+    let referenced_files = review_output
+        .split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | ';' | '(' | ')' | '[' | ']'))
+        .filter_map(|token| {
+            let token = token.trim_matches(|ch: char| matches!(ch, '.' | ':' | '"' | '\'' | '`'));
+            token.ends_with(".md").then(|| token.to_string())
+        })
+        .collect::<BTreeSet<_>>();
+
+    if referenced_files.is_empty() {
+        return true;
+    }
+
+    if referenced_files.iter().any(|file| !topic.files.contains(file)) {
+        return false;
+    }
+
+    lowered.contains(&topic.bundle_name.to_ascii_lowercase())
+        || referenced_files.iter().any(|file| topic.files.contains(file))
+}
+
+fn render_review_prompt(bundle_content: &str, reviewer: &ResolvedReviewer) -> String {
+    let mut prompt = render_external_design_review_prompt(bundle_content, &reviewer.persona);
+    if matches!(
+        reviewer.provider,
+        provider_discovery::Provider::Agent { .. }
+    ) {
+        prompt.push_str(
+            "\nUse web research where needed to verify external dependencies, standards, and current platform behavior.\n",
+        );
+    }
+    prompt
+}
+
+async fn query_reviewer_with_retry<F, Fut>(
+    bundle_name: &str,
+    bundle_content: &str,
+    bundle_topic: &BundleTopic,
+    reviewer: &ResolvedReviewer,
+    query_config: &QueryConfig,
+    query: &F,
+    review_dir: &Path,
+) -> Result<AcceptedReview>
+where
+    F: Fn(&str, &[provider_discovery::Provider], &QueryConfig) -> Fut,
+    Fut: Future<Output = Vec<ProviderResult>>,
+{
+    let review_prompt = render_review_prompt(bundle_content, reviewer);
+    for attempt in 1..=2 {
+        let review_results = query(
+            &review_prompt,
+            std::slice::from_ref(&reviewer.provider),
+            query_config,
+        )
+        .await;
+        let review = first_successful_result(&review_results)?;
+        let review_path = if attempt == 1 {
+            review_dir.join(format!("{bundle_name}--{}.md", reviewer.artifact_slug))
+        } else {
+            review_dir.join(format!(
+                "{bundle_name}--{}.attempt-{attempt}.md",
+                reviewer.artifact_slug
+            ))
+        };
+        std::fs::write(&review_path, &review.content)?;
+        if review_is_on_topic(&review.content, bundle_topic) {
+            return Ok(AcceptedReview {
+                content: review.content.clone(),
+            });
+        }
+        let rejected_path = review_dir.join(format!(
+            "{bundle_name}--{}.attempt-{attempt}.rejected.md",
+            reviewer.artifact_slug
+        ));
+        std::fs::write(&rejected_path, &review.content)?;
+    }
+
+    anyhow::bail!(
+        "reviewer {} produced off-topic output for bundle {} twice",
+        reviewer.distinct_perspective_key,
+        bundle_name
+    )
 }
 
 fn resolve_refinement_bundles(
@@ -1353,34 +1673,74 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_refine_single_round_bundles_reviews_applies_commits() {
+    async fn test_refine_requires_two_distinct_reviewers() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
 
-        let project_dir = tmp.path().join("specs").join("demo");
-        std::fs::create_dir_all(&project_dir).unwrap();
-        std::fs::write(
-            project_dir.join("Architecture.md"),
-            "# Architecture\n\n## Reliability\n\n- Keep the first release simple.\n",
-        )
-        .unwrap();
-
+        let project_dir = seed_refine_project(tmp.path());
         let ledger_root = tmp.path().join(".spec-refinement");
-        let args = SpecRefineArgs {
-            bundle_glob: None,
-            loop_mode: SpecRefineLoopMode::Rigid,
-            output_dir: tmp.path().join("specs"),
-            project_name: Some("demo".to_string()),
-        };
+        let args = test_refine_args(tmp.path(), vec!["mock:security"]);
         let ledger_path =
             args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
 
         let responses = Arc::new(Mutex::new(VecDeque::from([
             String::from(
-                "SEVERITY: HIGH\nLocation: Architecture.md / Reliability\nProblem: The spec omits a retry budget.\nFailure scenario: A dependency outage can trigger an unbounded retry storm.\nRecommended fix: Add explicit exponential-backoff retry limits and a circuit breaker.\n",
+                "SEVERITY: LOW\nLocation: Architecture.md / Reliability\nProblem: No additional issues found in Architecture.md.\n",
+            ),
+            String::from(
+                "- STATUS: ALREADY_PRESENT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n  SUMMARY: No new findings.\n  INSTRUCTION: None.\n",
+            ),
+        ])));
+
+        let err = args
+            .run_rigid_round_with_query(
+                &project_dir,
+                &ledger_path,
+                BundlesConfig::new(),
+                &test_reviewers(&["mock:security"]),
+                &test_query_config(),
+                &move |_prompt, _providers, _config| {
+                    let responses = Arc::clone(&responses);
+                    async move { vec![mock_result(responses.lock().unwrap().pop_front().unwrap())] }
+                },
+                &default_git_commit,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("need at least 2 distinct reviewers"));
+        assert_eq!(
+            std::fs::read_to_string(project_dir.join("Architecture.md")).unwrap(),
+            "# Architecture\n\n## Reliability\n\n- Keep the first release simple.\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_refine_rejects_off_topic_review() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+
+        let project_dir = seed_refine_project(tmp.path());
+        let ledger_root = tmp.path().join(".spec-refinement");
+        let args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        let responses = Arc::new(Mutex::new(VecDeque::from([
+            String::from(
+                "SEVERITY: HIGH\nLocation: Payments.md / Retry Budget\nProblem: The payments subsystem is missing retry caps.\n",
+            ),
+            String::from(
+                "SEVERITY: HIGH\nLocation: Architecture.md / Reliability\nProblem: Architecture.md omits bounded retries.\n",
             ),
             String::from(
                 "- STATUS: ACCEPT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n  SUMMARY: Define retry budgets and circuit breaking.\n  INSTRUCTION: Specify bounded retries with exponential backoff and a circuit breaker around remote dependencies.\n",
+            ),
+            String::from(
+                "SEVERITY: LOW\nLocation: Architecture.md / Reliability\nProblem: No additional issues found in Architecture.md.\n",
+            ),
+            String::from(
+                "- STATUS: ALREADY_PRESENT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n  SUMMARY: No new findings.\n  INSTRUCTION: None.\n",
             ),
             String::from(
                 "# Architecture\n\n## Reliability\n\n- Keep the first release simple.\n- Bound retries with exponential backoff and a circuit breaker around remote dependencies.\n",
@@ -1391,21 +1751,74 @@ mod tests {
             &project_dir,
             &ledger_path,
             BundlesConfig::new(),
-            &[provider_discovery::Provider::Agent {
-                name: "mock".to_string(),
-            }],
+            &test_reviewers(&["mock:security", "mock:sre"]),
             &test_query_config(),
             &move |_prompt, _providers, _config| {
                 let responses = Arc::clone(&responses);
+                async move { vec![mock_result(responses.lock().unwrap().pop_front().unwrap())] }
+            },
+            &default_git_commit,
+        )
+        .await
+        .unwrap();
+
+        let rejected = std::fs::read_to_string(
+            ledger_root.join("reviews/full-spec--mock-security.attempt-1.rejected.md"),
+        )
+        .unwrap();
+        let accepted_review = std::fs::read_to_string(
+            ledger_root.join("reviews/full-spec--mock-security.attempt-2.md"),
+        )
+        .unwrap();
+        let architecture = std::fs::read_to_string(project_dir.join("Architecture.md")).unwrap();
+
+        assert!(rejected.contains("Payments.md"));
+        assert!(accepted_review.contains("Architecture.md"));
+        assert!(architecture.contains("Bound retries with exponential backoff"));
+    }
+
+    #[tokio::test]
+    async fn test_reviews_run_isolated() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+
+        let project_dir = seed_refine_project(tmp.path());
+        let ledger_root = tmp.path().join(".spec-refinement");
+        let args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        let calls = Arc::new(Mutex::new(Vec::<(usize, bool, String)>::new()));
+        let responses = Arc::new(Mutex::new(VecDeque::from([
+            String::from(
+                "SEVERITY: LOW\nLocation: Architecture.md / Reliability\nProblem: No additional issues found in Architecture.md.\n",
+            ),
+            String::from(
+                "- STATUS: ALREADY_PRESENT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n  SUMMARY: No new findings.\n  INSTRUCTION: None.\n",
+            ),
+            String::from(
+                "SEVERITY: LOW\nLocation: Architecture.md / Reliability\nProblem: No additional issues found in Architecture.md.\n",
+            ),
+            String::from(
+                "- STATUS: ALREADY_PRESENT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n  SUMMARY: No new findings.\n  INSTRUCTION: None.\n",
+            ),
+        ])));
+
+        args.run_rigid_round_with_query(
+            &project_dir,
+            &ledger_path,
+            BundlesConfig::new(),
+            &test_reviewers(&["mock:security", "mock:sre"]),
+            &test_query_config(),
+            &move |prompt, providers, config| {
+                let prompt = prompt.to_string();
+                let calls = Arc::clone(&calls);
+                let responses = Arc::clone(&responses);
+                let provider_count = providers.len();
+                let incognito = config.incognito;
                 async move {
-                    vec![ProviderResult {
-                        provider: "mock".to_string(),
-                        content: responses.lock().unwrap().pop_front().unwrap(),
-                        model: Some("mock-model".to_string()),
-                        duration_ms: Some(1),
-                        error: None,
-                        conversation_id: None,
-                    }]
+                    calls.lock().unwrap().push((provider_count, incognito, prompt.clone()));
+                    vec![mock_result(responses.lock().unwrap().pop_front().unwrap())]
                 }
             },
             &default_git_commit,
@@ -1413,28 +1826,82 @@ mod tests {
         .await
         .unwrap();
 
-        let bundle_artifact =
-            std::fs::read_to_string(ledger_root.join("bundles/full-spec.md")).unwrap();
-        let review_artifact =
-            std::fs::read_to_string(ledger_root.join("reviews/full-spec.md")).unwrap();
-        let triage_artifact =
-            std::fs::read_to_string(ledger_root.join("triage/full-spec.md")).unwrap();
-        let architecture = std::fs::read_to_string(project_dir.join("Architecture.md")).unwrap();
-        let ledger = std::fs::read_to_string(&ledger_path).unwrap();
-
-        assert!(bundle_artifact.contains("# File: Architecture.md"));
-        assert!(review_artifact.contains("retry budget"));
-        assert!(triage_artifact.contains("STATUS: ACCEPT"));
-        assert!(architecture.contains("Bound retries with exponential backoff"));
-        assert!(ledger.contains("accepted-findings: 1"));
-
-        let head = git_output(&project_dir, &["rev-parse", "HEAD"]);
-        assert_eq!(head, ledger_commit(&ledger));
-        let subject = git_output(&project_dir, &["log", "-1", "--pretty=%s"]);
-        assert_eq!(
-            subject,
-            "spec(refine): checkpoint rigid round for full-spec"
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 4);
+        assert!(calls.iter().all(|(count, incognito, _)| *count == 1 && *incognito));
+        let review_prompts = calls
+            .iter()
+            .filter(|(_, _, prompt)| prompt.contains("# External Design Review"))
+            .map(|(_, _, prompt)| prompt.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(review_prompts.len(), 2);
+        assert!(review_prompts[0].contains("security"));
+        assert!(review_prompts[1].contains("sre"));
+        assert!(
+            review_prompts
+                .iter()
+                .all(|prompt| prompt.contains("Use web research where needed"))
         );
+    }
+
+    #[tokio::test]
+    async fn test_refine_modality_passthrough() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+
+        let project_dir = seed_refine_project(tmp.path());
+        let ledger_root = tmp.path().join(".spec-refinement");
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        args.deep_research = false;
+        args.deep_think = true;
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        let seen = Arc::new(Mutex::new(Vec::<(bool, ThinkingLevel)>::new()));
+        let responses = Arc::new(Mutex::new(VecDeque::from([
+            String::from(
+                "SEVERITY: LOW\nLocation: Architecture.md / Reliability\nProblem: No additional issues found in Architecture.md.\n",
+            ),
+            String::from(
+                "- STATUS: ALREADY_PRESENT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n  SUMMARY: No new findings.\n  INSTRUCTION: None.\n",
+            ),
+            String::from(
+                "SEVERITY: LOW\nLocation: Architecture.md / Reliability\nProblem: No additional issues found in Architecture.md.\n",
+            ),
+            String::from(
+                "- STATUS: ALREADY_PRESENT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n  SUMMARY: No new findings.\n  INSTRUCTION: None.\n",
+            ),
+        ])));
+
+        args.run_rigid_round_with_query(
+            &project_dir,
+            &ledger_path,
+            BundlesConfig::new(),
+            &test_reviewers(&["mock:security", "mock:sre"]),
+            &QueryConfig {
+                deep_research: false,
+                thinking_level: ThinkingLevel::DeepThink,
+                ..test_query_config()
+            },
+            &move |_prompt, _providers, config| {
+                let seen = Arc::clone(&seen);
+                let responses = Arc::clone(&responses);
+                let config = config.clone();
+                async move {
+                    seen.lock().unwrap().push((config.deep_research, config.thinking_level));
+                    vec![mock_result(responses.lock().unwrap().pop_front().unwrap())]
+                }
+            },
+            &default_git_commit,
+        )
+        .await
+        .unwrap();
+
+        let seen = seen.lock().unwrap();
+        assert!(!seen.is_empty());
+        assert!(seen.iter().all(|(deep_research, level)| {
+            !*deep_research && *level == ThinkingLevel::DeepThink
+        }));
     }
 
     #[tokio::test]
@@ -1456,6 +1923,12 @@ mod tests {
             loop_mode: SpecRefineLoopMode::Rigid,
             output_dir: tmp.path().join("specs"),
             project_name: Some("demo".to_string()),
+            reviewers: Some(vec!["mock:security".to_string(), "mock:sre".to_string()]),
+            with_agents: false,
+            only_agents: false,
+            deep_research: true,
+            deep_think: false,
+            instant: false,
         };
         let ledger_path =
             args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
@@ -1469,6 +1942,12 @@ mod tests {
                 "- STATUS: ACCEPT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n  SUMMARY: Define retry budgets and circuit breaking.\n  INSTRUCTION: Specify bounded retries with exponential backoff and a circuit breaker around remote dependencies.\n",
             ),
             String::from(
+                "SEVERITY: LOW\nLocation: Architecture.md / Reliability\nProblem: No additional issues found in Architecture.md.\n",
+            ),
+            String::from(
+                "- STATUS: ALREADY_PRESENT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n  SUMMARY: No new findings.\n  INSTRUCTION: None.\n",
+            ),
+            String::from(
                 "# Architecture\n\n## Reliability\n\n- Keep the first release simple.\n- Previously the spec omitted retry limits, but now it uses bounded retries with exponential backoff.\n",
             ),
         ])));
@@ -1478,22 +1957,11 @@ mod tests {
                 &project_dir,
                 &ledger_path,
                 BundlesConfig::new(),
-                &[provider_discovery::Provider::Agent {
-                    name: "mock".to_string(),
-                }],
+                &test_reviewers(&["mock:security", "mock:sre"]),
                 &test_query_config(),
                 &move |_prompt, _providers, _config| {
                     let responses = Arc::clone(&responses);
-                    async move {
-                        vec![ProviderResult {
-                            provider: "mock".to_string(),
-                            content: responses.lock().unwrap().pop_front().unwrap(),
-                            model: Some("mock-model".to_string()),
-                            duration_ms: Some(1),
-                            error: None,
-                            conversation_id: None,
-                        }]
-                    }
+                    async move { vec![mock_result(responses.lock().unwrap().pop_front().unwrap())] }
                 },
                 &default_git_commit,
             )
@@ -1704,6 +2172,68 @@ mod tests {
             incognito: false,
             non_interactive: true,
         }
+    }
+
+    fn test_refine_args(root: &Path, reviewers: Vec<&str>) -> SpecRefineArgs {
+        SpecRefineArgs {
+            bundle_glob: None,
+            loop_mode: SpecRefineLoopMode::Rigid,
+            output_dir: root.join("specs"),
+            project_name: Some("demo".to_string()),
+            reviewers: Some(reviewers.into_iter().map(str::to_string).collect()),
+            with_agents: false,
+            only_agents: false,
+            deep_research: true,
+            deep_think: false,
+            instant: false,
+        }
+    }
+
+    fn seed_refine_project(root: &Path) -> PathBuf {
+        let project_dir = root.join("specs").join("demo");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("Architecture.md"),
+            "# Architecture\n\n## Reliability\n\n- Keep the first release simple.\n",
+        )
+        .unwrap();
+        project_dir
+    }
+
+    fn mock_result(content: String) -> ProviderResult {
+        ProviderResult {
+            provider: "mock".to_string(),
+            content,
+            model: Some("mock-model".to_string()),
+            duration_ms: Some(1),
+            error: None,
+            conversation_id: None,
+        }
+    }
+
+    fn test_reviewers(specs: &[&str]) -> Vec<ResolvedReviewer> {
+        specs
+            .iter()
+            .map(|spec| {
+                let spec = parse_reviewer_spec(spec).unwrap();
+                let slug_input = match &spec.persona {
+                    Some(persona) => format!("{}-{persona}", spec.provider_name),
+                    None => spec.provider_name.clone(),
+                };
+                let persona = spec.persona.clone().unwrap_or_else(|| "design reviewer".to_string());
+                ResolvedReviewer {
+                    distinct_perspective_key: match spec.persona {
+                        Some(ref persona) => format!("{}:{persona}", spec.provider_name),
+                        None => spec.provider_name.clone(),
+                    },
+                    artifact_slug: sanitize_artifact_slug(&slug_input),
+                    provider: provider_discovery::Provider::Agent {
+                        name: spec.provider_name,
+                    },
+                    persona,
+                }
+            })
+            .collect()
     }
 
     fn init_git_repo(path: &Path) {
