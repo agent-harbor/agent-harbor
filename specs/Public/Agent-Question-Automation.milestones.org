@@ -1827,11 +1827,20 @@
      (welcome-dismissed) so the recorder may inject before amp's composer is focused; and/or
      a difference between the recorder's =InjectInput=→pty_writer path and a direct PTY
      master write (timing/batching/focus). The e2e is an HONEST tracked-skip;
-     =recognize_amp_approval= + the backend + the answer path are all proven. NEXT STEP: a
-     single CONTROLLED run (no loop) that decodes amp's =.ahr= SCREEN at inject time to
-     confirm composer-rendered-vs-not, then match =drive_amp.py='s screen-gated inject
-     timing over the recorder path — core-recorder work that
-     also affects other Ink TUIs; NOT a missing-query-responder change.
+     =recognize_amp_approval= + the backend + the answer path are all proven.
+     CONTROLLED RUN DONE (2026-07-10, first-hand, at LOW host load ~14): the e2e STILL did
+     not complete — no marker, no =client_append_user_msg= in 194s — so the recorder's
+     session-socket injection genuinely does not land in amp's composer even at idle load.
+     This REFUTES a proposed "first-run welcome overlay swallows injection #1, widen the
+     60s cap to 150s" fix (the widened cap only converted the clean tracked-skip into a
+     nextest SIGTERM failure; reverted). CONFIRMED HONEST STATUS: the injection path is the
+     wall — the recorder's =InjectInput=→pty_writer delivery does not register in amp's Ink
+     input reader, whereas =drive_amp.py='s direct =os.write()= to the PTY master does,
+     despite amp reaching executor-ready under both. NEXT STEP requires DEDICATED
+     recorder-input instrumentation: byte-for-byte compare what the recorder's
+     InjectInput→pty_writer writes to amp's PTY (and WHEN, relative to composer focus)
+     vs drive_amp.py's os.write, and inspect amp's Ink input-reader state — core-recorder
+     work, NOT a missing-query-responder change and NOT a cap/timing tweak (both refuted).
 *** Verification
     - test_name: real_amp_approval_roundtrip
       description: Real Amp renders its NATIVE local-TUI "Approval Required" dialog (permission rule → ask, so it BLOCKS — not a self-approval), the answer selects "Allow Once", amp RUNS the leased Bash tool (executor_tool_result status:done, exitCode:0) and the marker lands; LLM mocked only. GENUINE POC ROUND-TRIP, verified first-hand (independent 57s re-run; amp.cap + framelog + marker decoded). RivetKit thread-actor protocol reverse-engineered + implemented in crates/amp-poc-backend/ (BARE engine unit-tested). PARITY NUANCE: the live answer is injected by the POC PTY driver; AH's production recognize_amp_approval is validated against the real frame (unit test) but not yet composed into the live pipe. Remaining: drive amp under AH's native-TUI recorder pipe + fold the protocol into llm-api-proxy.
