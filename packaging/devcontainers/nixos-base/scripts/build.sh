@@ -59,15 +59,23 @@ flake_ref="${ROOT}#packages.${SYSTEM}.ah-devcontainer-nixos-base"
 echo "[sc28-nixos-base] building ${flake_ref}..."
 result="$(mktemp -d)/result"
 trap 'rm -rf "$(dirname "${result}")"' EXIT
-nix build --out-link "${result}" "${flake_ref}"
+nix build --accept-flake-config --out-link "${result}" "${flake_ref}"
 
 echo "[sc28-nixos-base] loading into docker..."
-docker load <"${result}"
+load_output="$(docker load <"${result}" 2>&1)"
+printf '%s\n' "${load_output}"
 
 # `dockerTools.buildLayeredImage` tags the image as
 # `<name>:<tag>`; we re-tag to the canonical name regardless of what
 # the flake produced.
-src="$(docker images --format '{{.Repository}}:{{.Tag}}' | head -1)"
+src="$(printf '%s\n' "${load_output}" | sed -n 's/^Loaded image: //p' | tail -n 1)"
+if [[ -z "${src}" ]]; then
+  src="$(printf '%s\n' "${load_output}" | sed -n 's/^Loaded image ID: //p' | tail -n 1)"
+fi
+if [[ -z "${src}" ]]; then
+  echo "failed to determine loaded docker image from docker load output" >&2
+  exit 1
+fi
 if [[ -n "${src}" && "${src}" != "${IMAGE}:${TAG}" ]]; then
   docker tag "${src}" "${IMAGE}:${TAG}"
 fi

@@ -826,17 +826,10 @@
         let
           ah-lib-path = ../ah-lib;
 
-          # M3: Hard runtime dependencies for computer-use features (Linux only)
-          computerUseHardDeps = pkgs.lib.optionals isLinux [
-            pkgs.sway # Headless Wayland compositor for desktop sessions
-            pkgs.cage # Fallback wlroots compositor
-            pkgs.wayland-utils # wayland-info for debugging
-            pkgs.at-spi2-core # AT-SPI2 accessibility bus
-            pkgs.at-spi2-atk # ATK bridge for AT-SPI2
-            pkgs.rustdesk # Remote desktop (--allow-desktop-sharing)
-            pkgs.ffmpeg-full # Video recording / streaming
-            pkgs.tesseract # OCR engine
-          ];
+          # M3: Hard runtime dependencies for computer-use features. Keep this
+          # aligned with the devshell and devcontainer base so `ah desktop`
+          # works from the production package without ad hoc host installs.
+          computerUseHardDeps = config.legacyPackages.computerUseRuntimes or [ ];
 
           # Linux VM session runtime tools. The QEMU backend shells out to these
           # programs when importing images, creating NoCloud seeds, and moving

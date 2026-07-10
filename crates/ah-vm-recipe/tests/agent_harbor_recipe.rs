@@ -796,6 +796,16 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
                 "Nix devcontainer recipe must use the test-capable CI devshell"
             );
             assert_eq!(
+                stage.env.0.get("AH_PROJECT_NIX_MAX_JOBS").map(String::as_str),
+                Some("1"),
+                "Nix devcontainer recipe must cap concurrent Nix builds during cold Layer-3 materialization"
+            );
+            assert_eq!(
+                stage.env.0.get("AH_PROJECT_NIX_CORES").map(String::as_str),
+                Some("1"),
+                "Nix devcontainer recipe must cap per-builder cores so heavyweight derivations do not OOM the default build sandbox"
+            );
+            assert_eq!(
                 recipe.output.env.0.get("AH_AGENT_NIX_DEVELOP").map(String::as_str),
                 Some("always"),
                 "Nix devcontainer recipe must require runtime agent launches through the cached agent devshell"
@@ -956,6 +966,13 @@ fn agent_harbor_starting_point_stage_rejects_dirty_host_share_copy() {
     assert!(
         common.contains("AH_PROJECT_NIX_USE_SUDO"),
         "project Nix helper must expose the sudo policy used for Nix store access"
+    );
+    assert!(
+        common.contains("AH_PROJECT_NIX_MAX_JOBS")
+            && common.contains("AH_PROJECT_NIX_CORES")
+            && common.contains("max-jobs = $AH_PROJECT_NIX_MAX_JOBS")
+            && common.contains("cores = $AH_PROJECT_NIX_CORES"),
+        "project Nix helper must expose resource caps so cold devcontainer devshell builds do not OOM"
     );
     assert!(
         stage.contains("AH_STARTING_POINT_BUILD_COMMAND")
@@ -2331,6 +2348,88 @@ ah_project_run_nix develop path:.#ci --accept-flake-config --command true
 }
 
 #[test]
+fn agent_harbor_project_common_returns_nonretryable_nix_failure_status() {
+    let repo = repo_root();
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let bin_dir = temp.path().join("bin");
+    fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+    let log_path = temp.path().join("invocations.log");
+
+    let nix_script = bin_dir.join("nix");
+    fs::write(
+        &nix_script,
+        r#"#!/usr/bin/env bash
+printf 'args=%s\n' "$*" >> "$AH_TEST_NIX_LOG"
+cat >&2 <<'ERR'
+error: builder for '/nix/store/rustdesk-1.4.6.drv' failed due to signal 9
+ERR
+exit 77
+"#,
+    )
+    .expect("write fake nix");
+    fs::set_permissions(&nix_script, fs::Permissions::from_mode(0o755)).expect("chmod fake nix");
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+set +e
+ah_project_run_nix develop path:.#ci --accept-flake-config --command true
+status=$?
+set -e
+printf 'status=%s\n' "$status"
+exit "$status"
+"#,
+        )
+        .arg("--")
+        .arg(&common_script)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("AH_TEST_NIX_LOG", &log_path)
+        .env("AH_PROJECT_NIX_USE_SUDO", "0")
+        .env("AH_PROJECT_NIX_RETRY_ATTEMPTS", "3")
+        .env("AH_PROJECT_NIX_RETRY_DELAY_SECONDS", "0")
+        .output()
+        .expect("run helper with nonretryable fake nix failure");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(77),
+        "helper must return the original nonretryable nix status; stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert!(
+        stdout.contains("status=77"),
+        "helper caller should observe the nonzero nix status; stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert!(
+        stderr.contains("signal 9"),
+        "helper must replay the original nix failure output; stdout={stdout:?} stderr={stderr:?}"
+    );
+
+    let log = fs::read_to_string(&log_path).expect("read fake nix log");
+    assert_eq!(
+        log.lines().filter(|line| line.starts_with("args=")).count(),
+        1,
+        "helper must not retry nonretryable builder failures; log={log:?}"
+    );
+}
+
+#[test]
 fn agent_harbor_project_common_uses_sudo_for_root_owned_nix_state_without_daemon() {
     let repo = repo_root();
     let common_script = repo
@@ -2443,6 +2542,128 @@ ah_project_run_nix print-dev-env path:.#lean --accept-flake-config
     assert!(
         log.contains("args=print-dev-env path:.#lean --accept-flake-config"),
         "helper should preserve print-dev-env arguments through sudo env; log={log:?}"
+    );
+}
+
+#[test]
+fn agent_harbor_project_common_applies_nix_resource_caps_through_sudo() {
+    let repo = repo_root();
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let bin_dir = temp.path().join("bin");
+    fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+    let log_path = temp.path().join("invocations.log");
+    let nix_state_dir = temp.path().join("nix-var-nix");
+    let nix_db_dir = nix_state_dir.join("db");
+    let store_dir = temp.path().join("nix-store");
+    fs::create_dir_all(&nix_db_dir).expect("create fake Nix DB");
+    fs::create_dir_all(&store_dir).expect("create fake Nix store");
+    fs::set_permissions(&nix_db_dir, fs::Permissions::from_mode(0o555))
+        .expect("make fake Nix DB read-only");
+    fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o555))
+        .expect("make fake Nix store read-only");
+
+    let nix_script = bin_dir.join("nix");
+    fs::write(
+        &nix_script,
+        r#"#!/usr/bin/env bash
+{
+  printf 'nix\n'
+  printf 'home=%s\n' "${HOME:-}"
+  printf 'nix_config<<EOF\n%s\nEOF\n' "${NIX_CONFIG:-}"
+  printf 'args=%s\n' "$*"
+} >> "$AH_TEST_NIX_LOG"
+"#,
+    )
+    .expect("write fake nix");
+    fs::set_permissions(&nix_script, fs::Permissions::from_mode(0o755)).expect("chmod fake nix");
+
+    let sudo_script = bin_dir.join("sudo");
+    fs::write(
+        &sudo_script,
+        r#"#!/usr/bin/env bash
+printf 'sudo args=%s\n' "$*" >> "$AH_TEST_NIX_LOG"
+if [[ "$1" == "-n" && "$2" == "true" ]]; then
+  exit 0
+fi
+if [[ "$1" == "-n" && "$2" == "env" ]]; then
+  shift 2
+  exec env "$@"
+fi
+exit 42
+"#,
+    )
+    .expect("write fake sudo");
+    fs::set_permissions(&sudo_script, fs::Permissions::from_mode(0o755)).expect("chmod fake sudo");
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+ah_project_run_nix develop path:.#ci --accept-flake-config --command true
+"#,
+        )
+        .arg("--")
+        .arg(&common_script)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("AH_TEST_NIX_LOG", &log_path)
+        .env("AH_PROJECT_EFFECTIVE_UID_FOR_TEST", "605")
+        .env("AH_PROJECT_NIX_GLOBAL_STATE_DIR", &nix_state_dir)
+        .env(
+            "AH_PROJECT_NIX_DAEMON_SOCKET",
+            temp.path().join("missing-daemon-socket"),
+        )
+        .env("AH_PROJECT_NIX_STORE_DIR", &store_dir)
+        .env("AH_PROJECT_NIX_MAX_JOBS", "1")
+        .env("AH_PROJECT_NIX_CORES", "2")
+        .env("NIX_CONFIG", "experimental-features = nix-command flakes")
+        .env_remove("AH_PROJECT_NIX_USE_SUDO")
+        .output()
+        .expect("run helper with fake nix");
+
+    fs::set_permissions(&nix_db_dir, fs::Permissions::from_mode(0o755))
+        .expect("restore fake Nix DB permissions");
+    fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o755))
+        .expect("restore fake Nix store permissions");
+
+    if !output.status.success() {
+        let log = write_test_log(
+            "agent_harbor_project_common_applies_nix_resource_caps_through_sudo",
+            &output,
+        );
+        panic!(
+            "project common helper failed; full output written to {}",
+            log.display()
+        );
+    }
+
+    let log = fs::read_to_string(&log_path).expect("read fake nix log");
+    assert!(
+        log.contains("sudo args=-n true") && log.contains("sudo args=-n env"),
+        "helper should still use sudo when resource caps are set; log={log:?}"
+    );
+    assert!(
+        log.contains("experimental-features = nix-command flakes")
+            && log.contains("max-jobs = 1")
+            && log.contains("cores = 2"),
+        "helper must append Nix resource caps to NIX_CONFIG before invoking nix; log={log:?}"
+    );
+    assert!(
+        log.contains("args=develop path:.#ci --accept-flake-config --command true"),
+        "helper should preserve nix arguments while applying resource caps; log={log:?}"
     );
 }
 
@@ -3352,6 +3573,39 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
          containerized sessions can preload AgentFS branches without host filesystem access"
     );
     assert!(
+        sc28.contains("includeNixDB = true;"),
+        "NixOS devcontainer base images must register copied /nix/store paths in \
+         /nix/var/nix/db so in-container nix develop does not refetch or corrupt \
+         the Nix binary closure during Layer-3 project image builds"
+    );
+    assert!(
+        sc28.contains(
+            "computerUseRuntimePackages = config.legacyPackages.computerUseRuntimes or [ ];"
+        ) && sc28.contains("++ computerUseRuntimePackages"),
+        "NixOS devcontainer base images must bake the shared computer-use runtime \
+         package set so Layer-3 project images do not compile desktop automation \
+         dependencies such as AT-SPI WebDriver inside Docker"
+    );
+    assert!(
+        sc28.contains("ciDevshellPackage = config.devShells.ci or null;")
+            && sc28.contains("ciDevshellClosure = pkgs.closureInfo")
+            && sc28.contains("/etc/ah-ci-devshell-store-paths")
+            && sc28.contains("/etc/ah-ci-devshell-store-baked")
+            && sc28.contains("++ lib.optionals (ciDevshellMarker != null)")
+            && sc28.contains("ciDevshellPackage")
+            && sc28.contains("ciDevshellMarker")
+            && !sc28.contains("ciDevshellPackage\n              ciDevshellMarker"),
+        "NixOS devcontainer base images must mirror the primed VM image contract \
+         by baking and registering the CI devshell closure before Layer-3 project \
+         images run nix develop, without copying the mkShell file output into /"
+    );
+    assert!(
+        sc28.contains("contents = lib.unique ("),
+        "NixOS devcontainer base contents must be deduplicated before dockerTools \
+         generates includeNixDB gcroots, because nixpkgs aliases can otherwise \
+         produce duplicate root paths"
+    );
+    assert!(
         sc28.contains("exec ah server enrollment-agent --idle-shutdown never"),
         "NixOS devcontainer entrypoint must disable enrollment-daemon idle shutdown so \
          long-running remote reviews do not lose their ExecuteAgent control stream"
@@ -3361,6 +3615,37 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
             "ah-enroll ALL=(root) NOPASSWD: SETENV: /usr/local/bin/ah --log-file /dev/null server drop-privs-exec *"
         ) && sc28.contains("\"PATH=/usr/local/bin:/bin:/usr/bin\""),
         "NixOS devcontainer base must prefer and permit the /usr/local/bin ah override"
+    );
+    let nixos_base_build_script =
+        fs::read_to_string(repo.join("packaging/devcontainers/nixos-base/scripts/build.sh"))
+            .expect("read NixOS devcontainer base build script");
+    assert!(
+        nixos_base_build_script.contains("load_output=\"$(docker load <\"${result}\" 2>&1)\"")
+            && nixos_base_build_script.contains("sed -n 's/^Loaded image: //p'")
+            && nixos_base_build_script.contains("sed -n 's/^Loaded image ID: //p'")
+            && !nixos_base_build_script
+                .contains("docker images --format '{{.Repository}}:{{.Tag}}' | head -1"),
+        "NixOS devcontainer base build script must tag the image reported by docker load, \
+         not whichever image happens to appear first in docker images output"
+    );
+    let packages_nix =
+        fs::read_to_string(repo.join("nix/packages.nix")).expect("read packages.nix");
+    assert!(
+        packages_nix
+            .contains("computerUseHardDeps = config.legacyPackages.computerUseRuntimes or [ ];")
+            && !packages_nix.contains("computerUseHardDeps = pkgs.lib.optionals isLinux ["),
+        "the unified Nix package must consume the same shared computer-use runtime \
+         package set as devshells/devcontainers so production `ah desktop` installs \
+         do not omit Appium, AT-SPI WebDriver, or remote-view helpers"
+    );
+    let computer_use_nix = fs::read_to_string(repo.join("nix/package-sets/computer-use.nix"))
+        .expect("read computer-use package set");
+    assert!(
+        computer_use_nix.contains("computerUseRuntimes = pkgs.lib.unique (")
+            && computer_use_nix.contains("pkgs.at-spi2-atk"),
+        "computer-use runtimes must deduplicate explicit roots because nixpkgs \
+         can alias at-spi2-atk to at-spi2-core, and duplicate roots break \
+         dockerTools includeNixDB gcroot generation"
     );
 
     for dockerfile in [

@@ -39,6 +39,22 @@
       # cycle that `config.packages.ah` triggers.
       ahPackage = config.legacyPackages.ah-binary or null;
       agentPackages = config.legacyPackages.aiCodingAgents or [ ];
+      computerUseRuntimePackages = config.legacyPackages.computerUseRuntimes or [ ];
+      ciDevshellPackage = config.devShells.ci or null;
+      ciDevshellMarker =
+        if ciDevshellPackage == null then
+          null
+        else
+          let
+            ciDevshellClosure = pkgs.closureInfo {
+              rootPaths = [ ciDevshellPackage ];
+            };
+          in
+          pkgs.runCommand "ah-ci-devshell-devcontainer-marker" { } ''
+            mkdir -p $out/etc
+            cp ${ciDevshellClosure}/store-paths $out/etc/ah-ci-devshell-store-paths
+            touch $out/etc/ah-ci-devshell-store-baked
+          '';
       # SC31: the in-VM AgentFS control-plane daemon — baked alongside
       # `ah` so the in-VM `InVmLocalServices::execute_agent` can wire an
       # `AgentFsProvider` to it (closes the SC30 in-VM AgentFS gap).
@@ -173,53 +189,68 @@
         pkgs.dockerTools.buildLayeredImage {
           name = "agent-harbor-nixos-devcontainer-base";
           tag = "latest";
+          includeNixDB = true;
 
-          contents = [
-            ahPkg
-            pkgs.cacert
-            pkgs.bashInteractive
-            pkgs.coreutils
-            pkgs.curl
-            pkgs.fuse3
-            pkgs.gitMinimal
-            pkgs.gnused
-            pkgs.gnugrep
-            pkgs.hostname
-            pkgs.iana-etc
-            pkgs.jq
-            pkgs.nix
-            pkgs.pam
-            pkgs.sudo
-            pkgs.tini
-            pkgs.shadow
-            entrypointShim
-            usersFiles
-            runtimeFiles
-            mitmCaMarker
-          ]
-          ++ agentPackages
-          # SC31: bake the in-VM AgentFS daemon into the Family A
-          # devcontainer base when the legacyPackages alias is wired.
-          # The entrypoint shim below forks `agentfs-daemon` (best
-          # effort — when the binary is absent the in-VM dispatcher
-          # falls back to the git-backed branch path).
-          ++ lib.optionals (agentfsDaemonPackage != null) [
-            agentfsDaemonPackage
-          ]
-          ++ lib.optionals (agentfsInterposeShimPackage != null) [
-            agentfsInterposeShimPackage
-          ]
-          # SC28/SC31: bake the privileged snapshot daemon and FUSE host
-          # into the same base image. The project devcontainer grants
-          # SYS_ADMIN + /dev/fuse + sudo; these binaries make that
-          # capability usable instead of forcing developers to rebuild
-          # them inside a fresh container before snapshot-backed work.
-          ++ lib.optionals (fsSnapshotsDaemonPackage != null) [
-            fsSnapshotsDaemonPackage
-          ]
-          ++ lib.optionals (agentfsFusePackage != null) [
-            agentfsFusePackage
-          ];
+          contents = lib.unique (
+            [
+              ahPkg
+              pkgs.cacert
+              pkgs.bashInteractive
+              pkgs.coreutils
+              pkgs.curl
+              pkgs.fuse3
+              pkgs.gitMinimal
+              pkgs.gnused
+              pkgs.gnugrep
+              pkgs.hostname
+              pkgs.iana-etc
+              pkgs.jq
+              pkgs.nix
+              pkgs.pam
+              pkgs.sudo
+              pkgs.tini
+              pkgs.shadow
+              entrypointShim
+              usersFiles
+              runtimeFiles
+              mitmCaMarker
+            ]
+            ++ agentPackages
+            # `ah desktop`/remote-view runtimes are part of the production AH
+            # surface, not project-specific dependencies. Baking the shared
+            # computer-use package set into Layer-2 keeps Layer-3 project images
+            # from compiling AT-SPI/RustDesk/Appium dependencies inside Docker.
+            ++ computerUseRuntimePackages
+            # Match the VM starting-point image contract: the reusable
+            # devcontainer base already contains the CI/test devshell closure
+            # and Nix DB registration, so Layer-3 project warmup should verify
+            # and use it instead of building heavyweight toolchains in Docker.
+            ++ lib.optionals (ciDevshellMarker != null) [
+              ciDevshellMarker
+            ]
+            # SC31: bake the in-VM AgentFS daemon into the Family A
+            # devcontainer base when the legacyPackages alias is wired.
+            # The entrypoint shim below forks `agentfs-daemon` (best
+            # effort — when the binary is absent the in-VM dispatcher
+            # falls back to the git-backed branch path).
+            ++ lib.optionals (agentfsDaemonPackage != null) [
+              agentfsDaemonPackage
+            ]
+            ++ lib.optionals (agentfsInterposeShimPackage != null) [
+              agentfsInterposeShimPackage
+            ]
+            # SC28/SC31: bake the privileged snapshot daemon and FUSE host
+            # into the same base image. The project devcontainer grants
+            # SYS_ADMIN + /dev/fuse + sudo; these binaries make that
+            # capability usable instead of forcing developers to rebuild
+            # them inside a fresh container before snapshot-backed work.
+            ++ lib.optionals (fsSnapshotsDaemonPackage != null) [
+              fsSnapshotsDaemonPackage
+            ]
+            ++ lib.optionals (agentfsFusePackage != null) [
+              agentfsFusePackage
+            ]
+          );
 
           config = {
             Entrypoint = [

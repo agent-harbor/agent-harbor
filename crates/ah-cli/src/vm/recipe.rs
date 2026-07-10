@@ -34,11 +34,11 @@ use ah_local_db::{
     RecordLayer4BranchStartingPointArtifactParams, StartingPointRecord, StartingPointStore,
     TenantContext,
 };
-use ah_vm::VmOrchestrator;
+use ah_vm::{VmError, VmOrchestrator};
 use ah_vm_recipe::{
-    BaseKind, BuildOptions, BuildOutcome, BuildTarget, BuildVmCleanupWatchdogCommand,
-    HostFileCacheKeyMode, Recipe, RecipeDriver, Retention, Stage, StageEnv, StageGroup,
-    StageHostFile, StageIdempotence,
+    BaseKind, BuildOptions, BuildOutcome, BuildTarget, BuildVmCleanupWatchdogCommand, CacheInputs,
+    CacheStageScope, ExprContext, HostFileCacheKeyMode, Recipe, RecipeDriver, Retention, Stage,
+    StageEnv, StageGroup, StageHostFile, StageIdempotence, compute_cache_key_for_scope,
 };
 use anyhow::{Context as _, Result, bail};
 use clap::Args;
@@ -841,6 +841,22 @@ fn layer4_parent_kind_label(kind: Layer4ParentKind) -> &'static str {
     }
 }
 
+fn provider_parent_image_available<O: VmOrchestrator + ?Sized>(
+    orch: &O,
+    parent: &Layer4ParentDecision,
+    label: &str,
+) -> Result<bool> {
+    match orch.image_digest(&parent.provider_reference) {
+        Ok(_) => Ok(true),
+        Err(VmError::NotFound(_)) => Ok(false),
+        Err(VmError::NotAvailable(_)) => Ok(true),
+        Err(error) => Err(anyhow::anyhow!(
+            "probe {label} image '{}': {error}",
+            parent.provider_reference,
+        )),
+    }
+}
+
 fn layer4_parent_provider_image_available<O: VmOrchestrator + ?Sized>(
     orch: &O,
     parent: &Layer4ParentDecision,
@@ -848,15 +864,86 @@ fn layer4_parent_provider_image_available<O: VmOrchestrator + ?Sized>(
     if parent.kind != Layer4ParentKind::Layer4Ancestor {
         return Ok(true);
     }
-    match orch.image_digest(&parent.provider_reference) {
-        Ok(_) => Ok(true),
-        Err(ah_vm::VmError::NotFound(_)) => Ok(false),
-        Err(ah_vm::VmError::NotAvailable(_)) => Ok(true),
-        Err(error) => Err(anyhow::anyhow!(
-            "probe Layer-4 starting-point parent image '{}': {error}",
-            parent.provider_reference
-        )),
+    provider_parent_image_available(orch, parent, "Layer-4 starting-point parent")
+}
+
+fn layer3_parent_provider_image_available<O: VmOrchestrator + ?Sized>(
+    orch: &O,
+    parent: &Layer4ParentDecision,
+) -> Result<bool> {
+    if parent.kind != Layer4ParentKind::Layer3ProjectImage {
+        return Ok(true);
     }
+    provider_parent_image_available(orch, parent, "Layer-3 project parent")
+}
+
+fn host_recipe_arch() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else if cfg!(target_arch = "x86_64") {
+        "x86_64"
+    } else {
+        "unknown"
+    }
+}
+
+fn host_recipe_platform() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "unknown"
+    }
+}
+
+fn layer3_project_cache_key<O: VmOrchestrator + ?Sized>(
+    orch: &O,
+    recipe: &Recipe,
+    recipe_bytes: &[u8],
+    recipe_root: &Path,
+    ah_digest: &str,
+) -> Result<String> {
+    let base_digest = if recipe.base.kind == BaseKind::Devcontainer {
+        match ah_vm::backends::docker::DockerOrchestrator::detect() {
+            Some(docker_orch) => docker_orch
+                .image_digest(&recipe.base.image)
+                .unwrap_or_else(|_| recipe.base.image.clone()),
+            None => recipe.base.image.clone(),
+        }
+    } else {
+        match orch.image_digest(&recipe.base.image) {
+            Ok(digest) => digest,
+            Err(VmError::NotAvailable(_)) => recipe.base.image.clone(),
+            Err(error) => {
+                return Err(anyhow::anyhow!(
+                    "image_digest({}): {error}",
+                    recipe.base.image
+                ));
+            }
+        }
+    };
+    let arch = host_recipe_arch().to_string();
+    let expr_context = ExprContext {
+        platform: host_recipe_platform().to_string(),
+        family: recipe.base.family.clone(),
+        arch: arch.clone(),
+        backend: orch.id().to_string(),
+    };
+    let cache_inputs = CacheInputs {
+        recipe,
+        recipe_toml_bytes: recipe_bytes,
+        base_image_digest: &base_digest,
+        recipe_root,
+        ah_self_digest: ah_digest,
+        arch: &arch,
+        backend: orch.id(),
+        expr_context: &expr_context,
+    };
+    compute_cache_key_for_scope(&cache_inputs, CacheStageScope::Layer3)
+        .context("compute Layer-3 project image cache key")
 }
 
 fn starting_point_record_layer(record: &StartingPointRecord) -> Option<u8> {
@@ -2353,10 +2440,75 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
         layer4_parent = None;
     }
 
+    let reusable_layer3_parent = if args.rebuild || !layer4_artifact_store_enabled() {
+        None
+    } else {
+        let layer3_cache_key = match layer3_project_cache_key(
+            orch.as_ref(),
+            &recipe,
+            &recipe_bytes,
+            &recipe_root,
+            &ah_digest,
+        ) {
+            Ok(cache_key) => cache_key,
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "failed to compute Layer-3 project image cache key; falling back to Layer-3 build"
+                );
+                String::new()
+            }
+        };
+        if layer3_cache_key.is_empty() {
+            None
+        } else {
+            match find_layer3_parent_blocking(
+                repo_url_aliases.clone(),
+                resolved_commit.clone(),
+                layer3_cache_key,
+                artifact_kind,
+                execution_environment.clone(),
+                architecture.clone(),
+            ) {
+                Ok(Some(mut parent)) => {
+                    parent.reason = "reused existing Layer-3 project image artifact".to_string();
+                    match layer3_parent_provider_image_available(orch.as_ref(), &parent) {
+                        Ok(true) => Some(parent),
+                        Ok(false) => {
+                            tracing::warn!(
+                                record_id = ?parent.record_id,
+                                image = %parent.provider_reference,
+                                "Layer-3 project image artifact record is stale in the selected backend; ignoring it"
+                            );
+                            None
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                error = %error,
+                                record_id = ?parent.record_id,
+                                image = %parent.provider_reference,
+                                "failed to probe Layer-3 project image artifact; falling back to Layer-3 build"
+                            );
+                            None
+                        }
+                    }
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        "failed to query Layer-3 project image artifact; falling back to Layer-3 build"
+                    );
+                    None
+                }
+            }
+        }
+    };
+
     // 4. Select the parent image. Prefer the nearest reusable clean Layer-4
     // ancestor unless --rebuild forces the historical Layer-3 parent path.
-    let (layer3_build, parent_layer) = match layer4_parent {
-        Some(parent) => {
+    let (layer3_build, parent_layer) = match (layer4_parent, reusable_layer3_parent) {
+        (Some(parent), _) => {
             let layer3_build = serde_json::json!({
                 "status": "skipped",
                 "reason": parent.reason.clone(),
@@ -2364,7 +2516,17 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
             });
             (layer3_build, parent)
         }
-        None => {
+        (None, Some(parent)) => {
+            let layer3_build = serde_json::json!({
+                "status": "skipped",
+                "reason": parent.reason.clone(),
+                "image": parent.provider_reference.clone(),
+                "cache_key": parent.recipe_cache_key.clone(),
+                "artifact_identity": parent.artifact_identity.clone(),
+            });
+            (layer3_build, parent)
+        }
+        (None, None) => {
             let layer3_args = VmBuildArgs {
                 recipe: Some(recipe_path.clone()),
                 backend: args.backend.clone(),
@@ -5057,6 +5219,151 @@ tags = ["latest"]
                 .any(|call| call == &format!("image_digest:{first_image}")),
             "stale same-commit Layer-4 image availability should be probed before rejecting it; calls={calls_after_second:?}; log={}",
             log_path.display()
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn run_vm_starting_point_reuses_existing_layer3_project_image_before_building() {
+        use ah_domain_types::starting_point::{
+            StartingPointArchitecture, StartingPointArtifactKind,
+            StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let ah_home = tempfile::tempdir().unwrap();
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _cache_env = EnvVarGuard::set_path("XDG_CACHE_HOME", &root.join("cache"));
+        let _layer3_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER3_ARTIFACT_RECORDING", "1");
+        let _layer4_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER4_ARTIFACT_RECORDING", "1");
+        let _layer3_recording_enabled = EnvVarGuard::remove("AH_LAYER3_ARTIFACT_RECORDING");
+        let _layer4_recording_enabled = EnvVarGuard::remove("AH_LAYER4_ARTIFACT_RECORDING");
+        let commit = prepare_image_backed_starting_point_project(
+            root,
+            ".ah/vm-recipe-linux.toml",
+            LINUX_VM_RECIPE,
+        );
+        let log_path = write_m66_log(
+            "run_vm_starting_point_reuses_existing_layer3_project_image_before_building",
+            format!(
+                "root={}\nah_home={}\ncommit={commit}\n",
+                root.display(),
+                ah_home.path().display()
+            ),
+        );
+        let recipe_path = root.join(".ah").join("vm-recipe-linux.toml");
+        let recipe_bytes = std::fs::read(&recipe_path).expect("read fixture recipe");
+        let recipe = Recipe::from_str(std::str::from_utf8(&recipe_bytes).unwrap())
+            .expect("parse fixture recipe");
+        let mock = Arc::new(MockOrchestrator::new());
+        let ah_digest = self_digest().unwrap_or_else(|_| "unknown".to_string());
+        let layer3_cache_key =
+            layer3_project_cache_key(mock.as_ref(), &recipe, &recipe_bytes, root, &ah_digest)
+                .expect("compute fixture Layer-3 cache key");
+
+        let db = ah_local_db::Database::open_default().await.expect("open isolated AH database");
+        let tenant = ah_local_db::TenantContext::default();
+        let store = ah_local_db::StartingPointStore::new(db.pool(), &tenant);
+        let layer3_record = store
+            .record_layer3_project_image_artifact(
+                &ah_local_db::RecordLayer3ProjectImageArtifactParams {
+                    repo_url: starting_point_repo_url(root),
+                    resolved_source_commit: commit.clone(),
+                    source_ref: Some("refs/heads/master".to_string()),
+                    recipe_cache_key: layer3_cache_key.clone(),
+                    recipe_name: "demo".to_string(),
+                    parent_base_image: recipe.base.image.clone(),
+                    parent_base_image_digest: "sha256:mock-base-image".to_string(),
+                    artifact_kind: StartingPointArtifactKind::LocalVmImage,
+                    provider: "mock".to_string(),
+                    provider_reference: "seeded-layer3-project-image".to_string(),
+                    execution_environment: StartingPointExecutionEnvironment {
+                        kind: StartingPointExecutionEnvironmentKind::LocalVm,
+                        name: "mock".to_string(),
+                    },
+                    architecture: StartingPointArchitecture {
+                        os: "linux".to_string(),
+                        arch: std::env::consts::ARCH.to_string(),
+                        variant: None,
+                    },
+                    size_bytes: 8192,
+                    actual_size_bytes: Some(4096),
+                    logical_size_bytes: Some(8192),
+                    build_duration: Duration::from_millis(100),
+                    created_at: chrono::Utc::now(),
+                },
+            )
+            .await
+            .expect("seed reusable Layer-3 artifact");
+        append_m66_log(
+            &log_path,
+            format!(
+                "layer3_record={}\nlayer3_identity={:?}\nlayer3_cache_key={layer3_cache_key}",
+                layer3_record.id, layer3_record.artifact_identity
+            ),
+        );
+
+        let args = VmStartingPointArgs {
+            from_recipe: Some(recipe_path),
+            clean: true,
+            dirty: false,
+            r#ref: None,
+            backend: Some("qemu".to_string()),
+            rebuild: false,
+            dry_run: false,
+        };
+
+        let out = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("starting point should reuse recorded Layer-3 project image");
+        let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+
+        assert_eq!(parsed["resolved_ref"], commit);
+        assert_eq!(parsed["parent_layer"]["kind"], "layer3-project-image");
+        assert_eq!(
+            parsed["parent_layer"]["image"],
+            "seeded-layer3-project-image",
+            "recorded Layer-3 provider image should become the Layer-4 base; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            parsed["parent_layer"]["artifact_identity"],
+            layer3_record.artifact_identity.as_deref().unwrap(),
+            "{}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(parsed["layer3"]["status"], "skipped");
+        assert_eq!(
+            parsed["layer3"]["reason"],
+            "reused existing Layer-3 project image artifact"
+        );
+        assert_eq!(parsed["build"]["status"], "built");
+        assert_eq!(
+            parsed["artifact"]["parent_artifact_identity"],
+            layer3_record.artifact_identity.as_deref().unwrap(),
+            "Layer-4 artifact must point at the reused Layer-3 artifact; {}",
+            m66_log_context(&log_path)
+        );
+
+        let calls = mock.calls();
+        assert!(
+            calls.iter().any(|call| call == "image_digest:seeded-layer3-project-image"),
+            "reused Layer-3 artifact availability must be probed; calls={calls:?}; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            calls.iter().filter(|call| call.as_str() == "create_vm").count(),
+            1,
+            "only the derived Layer-4 image should be built; calls={calls:?}; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            calls.iter().filter(|call| call.starts_with("finalize_as_image:")).count(),
+            1,
+            "Layer-3 should not be finalized again when a reusable artifact exists; calls={calls:?}; {}",
+            m66_log_context(&log_path)
         );
     }
 

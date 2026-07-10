@@ -66,6 +66,9 @@ use crate::schema::{BaseFlavor, BaseKind, Recipe};
 
 const PRECOMPUTED_DIRTY_PATCH: &str = ".ah-vm-dirty.patch";
 
+/// OCI image label carrying the Agent Harbor recipe cache key.
+pub const AGENT_HARBOR_CACHE_KEY_LABEL: &str = "org.agent-harbor.cache-key";
+
 /// Per-build options for the devcontainer dispatch path.
 #[derive(Clone, Debug, Default)]
 pub struct DockerBuildOptions {
@@ -86,6 +89,11 @@ pub struct DockerBuildOptions {
     /// `[stage.env]` block is folded in automatically; this map
     /// supplies operator overrides.
     pub build_args: HashMap<String, String>,
+
+    /// Pass-through `--label KEY=VALUE` entries applied to the built
+    /// image. The recipe driver uses this for provenance such as the
+    /// content-addressed cache key required by the Project VM Recipes spec.
+    pub labels: BTreeMap<String, String>,
 
     /// When `true`, pass `--no-cache` to `docker build`.
     pub no_cache: bool,
@@ -326,6 +334,10 @@ fn docker_build_argv(
     }
     for (k, v) in &build_args {
         argv.push("--build-arg".to_string());
+        argv.push(format!("{k}={v}"));
+    }
+    for (k, v) in &opts.labels {
+        argv.push("--label".to_string());
         argv.push(format!("{k}={v}"));
     }
     // Build-args from the recipe's [stage.env] blocks.
@@ -2439,6 +2451,10 @@ tags = ["latest"]
         let recipe = Recipe::from_str(DC_RECIPE_WITH_SHARE).unwrap();
         let mut build_args = HashMap::new();
         build_args.insert("EXTRA_ARG".to_string(), "extra-value".to_string());
+        let labels = BTreeMap::from([(
+            AGENT_HARBOR_CACHE_KEY_LABEL.to_string(),
+            "cache-key-123".to_string(),
+        )]);
 
         let docker_args = docker_build_argv(
             &recipe,
@@ -2448,6 +2464,7 @@ tags = ["latest"]
             &DockerBuildOptions {
                 runtime_bin: Some("/usr/bin/docker".to_string()),
                 build_args,
+                labels,
                 no_cache: true,
                 ..Default::default()
             },
@@ -2460,6 +2477,11 @@ tags = ["latest"]
         );
         assert!(docker_args.contains(&"--no-cache".to_string()));
         assert!(docker_args.contains(&"EXTRA_ARG=extra-value".to_string()));
+        assert!(docker_args.contains(&"--label".to_string()));
+        assert!(
+            docker_args.contains(&format!("{AGENT_HARBOR_CACHE_KEY_LABEL}=cache-key-123")),
+            "devcontainer builds must stamp the Agent Harbor cache key label"
+        );
         assert!(
             docker_args.contains(&"AH_PROJECT_BUILD_ROOT=/home/agent/agent-harbor".to_string())
         );

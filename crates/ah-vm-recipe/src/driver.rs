@@ -29,7 +29,8 @@ use crate::cache::{
     compute_per_stage_cache_keys_for_scope,
 };
 use crate::docker::{
-    DockerBuildOptions, build_devcontainer_image, materialize_stage_share_context,
+    AGENT_HARBOR_CACHE_KEY_LABEL, DockerBuildOptions, build_devcontainer_image,
+    materialize_stage_share_context,
 };
 use crate::expr::{Context as ExprContext, Expr};
 use crate::schema::{BaseFlavor, BaseKind, Recipe, Stage, StageShare};
@@ -1085,6 +1086,10 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             runtime_bin: None,
             render_only: false,
             build_args: std::collections::HashMap::new(),
+            labels: std::collections::BTreeMap::from([(
+                AGENT_HARBOR_CACHE_KEY_LABEL.to_string(),
+                cache_key.clone(),
+            )]),
             no_cache: opts.no_cache,
         };
 
