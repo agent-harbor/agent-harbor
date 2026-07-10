@@ -139,9 +139,58 @@ file/`connect` parity would mean patching **hundreds** of inlined musl syscall s
 
 **Decision:** keep the external ptrace exec-supervisor (mechanism (a)) as grok's
 shipped, linkage-agnostic mechanism. The inject+body-patch path is a proven,
-viable **augmentation** — pursue it **only if in-process interposition
-(agentfs/`connect`/sudo) for static agents becomes a hard requirement**, budgeting
-for the inline-site-scanning fragility on stripped musl binaries.
+viable **augmentation** — pursued in the hybrid design below.
+
+### Hybrid mode (adopted direction): body-patch primary + kernel-boundary backstop
+
+The body-patch fragility (missed sites on stripped/inlined binaries) and the
+supervisor's per-syscall overhead are **complementary weaknesses** — so combine
+them. **Body-patch is the primary** fast path (near-zero overhead, full in-process
+context → the file/`connect`/sudo/agentfs interposition the exec-supervisor lacks);
+a **kernel-boundary trap is the backstop** that catches whatever the scan missed. You
+only pay the backstop's cost on missed sites, so the common path never traps.
+
+Mechanism:
+1. **Inject** the shim (SBI-M1..M3).
+2. **Scan + body-patch** all reachable `0f 05` syscall sites in the target's `.text`
+   (classify by the preceding `mov eax, <nr>`; patch each prologue/site with a jump
+   to a per-nr hook; build an instruction-aware **trampoline** to re-issue the
+   original via an allowlisted PC). Primary interception, in-process.
+3. **Arm a seccomp-BPF backstop** with a **PC-range allowlist** (shim code +
+   trampolines/re-issue stubs → `RET_ALLOW`). Any *other* (missed) syscall is routed
+   by syscall **nr**:
+   - non-exec (openat/connect/…) → **`RET_TRAP` → in-process `SIGSYS` handler** (no
+     address-space replacement, so no handler-reset problem);
+   - `execve`/`execveat` → **thin external notifier** (`seccomp` →
+     `PTRACE_EVENT_SECCOMP` / `SECCOMP_RET_USER_NOTIF`) woken *only* on a missed exec
+     (the `execve` stub is a single unique site the scan reliably hits, so this
+     essentially never fires — it exists purely for version-drift robustness). This
+     is required because a rewritten `execve` resets the in-process `SIGSYS` handler
+     (the failure mode proven in the SBI-M4a spike).
+4. **Detach** the bootstrap tracer once patched + armed. Common path runs patched
+   with no tracer; only the (rare) missed tail wakes the thin notifier.
+
+Advantages over the shipped exec-supervisor: near-zero steady-state overhead (no
+`PTRACE_SYSCALL` on every syscall), and full in-process interposition parity
+(agentfs file syscalls, `connect`-redirect, sudo-broker) for static agents.
+
+Milestones:
+- **SBI-H1 — scanner + body-patcher + trampoline** (in the injected shim): scan
+  `.text` for `0f 05`, classify by nr, patch, and re-issue via an allowlisted
+  trampoline. Prove in-process capture of `execve` + `openat` on a static-pie musl
+  fixture. (nim-stackable-hooks `linux_raw_syscalls.nim` has the reusable absolute-
+  jump patch + instruction-aware trampoline + `0f 05` scanner primitives.)
+- **SBI-H2 — dispatcher/policy:** route captured syscalls (execve → allowlist
+  match + `ah agent record --passthrough` rewrite; file/`connect`/sudo →
+  interposition), reusing the existing shim logic in-process.
+- **SBI-H3 — seccomp PC-range backstop:** arm the filter (allowlist shim+trampoline
+  PCs), in-process `SIGSYS` handler for non-exec, thin seccomp→ptrace/USER_NOTIF
+  notifier for exec. Prove it catches a deliberately-unpatched site.
+- **SBI-H4 — wire into `ah` launch + detach:** replace/augment the supervisor for
+  static agents with inject→patch→arm→detach; re-green grok-native via the hybrid;
+  full regression; measure steady-state overhead vs the supervisor.
+- **SBI-H5 — in-process parity:** extend to file/`connect`/sudo interposition (the
+  payoff the exec-only supervisor cannot provide).
 
 ## macOS
 
