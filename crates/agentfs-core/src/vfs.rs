@@ -9006,15 +9006,7 @@ impl FsCore {
         // Add lower entries first (if any), skipping whiteouts
         if let Some(lower_fs) = &self.lower_fs {
             if let Ok(lower_dir_entries) = lower_fs.readdir(path) {
-                let mut long_lower = 0;
-                for entry in &lower_dir_entries {
-                    if entry.name.len() > 60 { long_lower += 1; }
-                }
-                eprintln!("[TRACE] readdir_plus_overlay lower path={:?} n_lower={} n_lower_long={}", path, lower_dir_entries.len(), long_lower);
                 for entry in lower_dir_entries {
-                    if entry.name.len() > 60 {
-                        eprintln!("[TRACE]   lower long name.len={} first60={:?}", entry.name.len(), &entry.name.as_bytes()[..60]);
-                    }
                     let entry_path = path.join(&entry.name);
                     // Skip entries that have been deleted (whiteout)
                     if self.is_whiteout(pid, &entry_path) {
@@ -9024,22 +9016,10 @@ impl FsCore {
                         entries.insert(entry.name.clone(), (entry, attrs));
                     }
                 }
-            } else {
-                eprintln!("[TRACE] readdir_plus_overlay lower readdir failed path={:?}", path);
             }
         }
 
-        let before_backstore = entries.len();
         self.merge_backstore_dir_entries(pid, path, &mut entries);
-        let after_backstore = entries.len();
-        if after_backstore != before_backstore {
-            eprintln!("[TRACE] readdir_plus_overlay backstore added {} entries", after_backstore - before_backstore);
-        }
-        for k in entries.keys() {
-            if k.len() > 60 {
-                eprintln!("[TRACE] readdir_plus_overlay FINAL long name.len={} first60={:?}", k.len(), &k.as_bytes()[..60]);
-            }
-        }
 
         // Add/override with upper entries
         for (name, child_id) in upper_children {
