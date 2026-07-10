@@ -1810,21 +1810,27 @@
      path, not a custom injector) + skipped amp's update-check. RESIDUAL (decisive
      first-hand control): the SAME amp binary + proxy backend + =drive_amp.py= under a bare
      =pty.fork()= completes the FULL round-trip (prompt lands, "Approval Required", "Allow
-     Once", marker), but under =ah agent record='s headless PTS amp's Ink TUI STALLS ON ITS
-     STARTUP SPLASH and never exposes a composer (decoded =.ahr= is splash-only), so the
-     prompt is dropped → no =client_append_user_msg= → no =tool_lease= → no dialog.
-     ROOT CAUSE NOT YET PINNED (honest — an earlier "amp awaits a terminal query the
-     recorder doesn't answer" guess is REFUTED first-hand: =drive_amp.py='s bare
-     =pty.fork()= answers ZERO terminal queries — it writes only Space, the prompt, =\r=,
-     =^C= — yet amp works fully there, so amp needs no query reply to advance). The real
-     differentiator is a RECORDER-PTY-specific behavior, candidates not yet isolated:
-     (a) amp's welcome/"Orb" splash is dismissed by CONTINUOUS Space warmup in
-     =drive_amp.py=, and the recorder's Space injection may not be landing/timed the same;
-     (b) the recorder's DSR-CPR reply or vt100 processing may desync amp's Ink input parser
-     (the bare PTY replies to nothing and works); (c) PTY termios/size differences. The
-     e2e is an HONEST tracked-skip; =recognize_amp_approval= + the backend + the answer
-     path are all proven. NEXT STEP: a careful recorder-PTY diagnosis (diff the recorder
-     PTY setup + input path vs the bare =pty.fork()= that works) — core-recorder work that
+     Once", marker), but under =ah agent record='s headless PTS the injected prompt never
+     produces a =client_append_user_msg= → no =tool_lease= → no dialog.
+     NARROWED FIRST-HAND (2026-07-10, from amp's own =AMP_LOG_FILE= under the recorder):
+     amp is NOT stuck early — it reaches EXECUTOR-READY under the recorder: =Execution mode
+     resolved {executeMode:false, stdoutTTY:true, stderrTTY:true}=, =Terminal capabilities
+     detected {canRgb:true, animationSupport:"fast", …}=, opens the Rivet actor WebSocket,
+     and the thread-client reaches =state:"connected", role:"executor",
+     hasExecutorCallbacks:true=. So it is NOT a TTY/geometry/backend/query failure (all
+     REFUTED: stdout IS a tty, caps ARE detected, backend handshake COMPLETES, and the bare
+     =pty.fork()= answers zero queries yet works). The residual is specifically that the
+     PROMPT INJECTION via the recorder's session-socket (=InjectInput= → PTY writer) does
+     not result in a submitted turn, whereas the IDENTICAL raw text via =drive_amp.py='s
+     direct =os.write(fd,…)= to the PTY master DOES. Prime remaining suspects: the recorder
+     gates injection on the FRAMELOG (=engine-init=) while =drive_amp.py= gates on the SCREEN
+     (welcome-dismissed) so the recorder may inject before amp's composer is focused; and/or
+     a difference between the recorder's =InjectInput=→pty_writer path and a direct PTY
+     master write (timing/batching/focus). The e2e is an HONEST tracked-skip;
+     =recognize_amp_approval= + the backend + the answer path are all proven. NEXT STEP: a
+     single CONTROLLED run (no loop) that decodes amp's =.ahr= SCREEN at inject time to
+     confirm composer-rendered-vs-not, then match =drive_amp.py='s screen-gated inject
+     timing over the recorder path — core-recorder work that
      also affects other Ink TUIs; NOT a missing-query-responder change.
 *** Verification
     - test_name: real_amp_approval_roundtrip
