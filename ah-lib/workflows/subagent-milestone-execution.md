@@ -149,17 +149,28 @@ that a Claude Code session has when managing sub-agents.
    the gate fails, task a follow-up implementer (one at a time) with a precise fix
    brief via `ah implement`, then re-review.
 
-   **RUN ONLY THE MILESTONE'S DECLARED TESTS — NEVER THE WHOLE CRATE.** To decide
-   whether a milestone verifies, run exactly the `test_name`s listed in that
-   milestone's `*** Verification` block, each with
-   `just test-rust-single <test_name>` (or a nextest `-E 'test(<name>)'` filter over
-   just those names). Do **NOT** run `just test-rust-package <crate>` or
-   `cargo nextest run -p <crate>`: the full crate suite includes unrelated
-   integration/e2e tests (browser, fs-snapshots, ACP, review-harness) that fail for
-   environmental reasons in this in-place/no-sandbox run and have nothing to do with
-   the milestone — running them makes every milestone impossible to close. A
-   milestone is "verification clean" when ITS declared tests pass, not when the
-   entire crate is green.
+   **VERIFY IN TWO STEPS — declared tests, then regressions against a baseline:**
+
+   1. **Declared tests (primary gate).** Run each `test_name` in the milestone's
+      `*** Verification` block, one at a time, with `just test-rust-single
+      <test_name>`. These MUST pass. (Run them one at a time, not in parallel —
+      parallel `cargo`/`nextest` invocations contend on the build lock.)
+
+   2. **Regressions (against a baseline).** Then confirm the milestone did not
+      break anything else by running the wider suite (`just test-rust-package
+      <crate>`). **But judge failures against a baseline, not against "all
+      green".** This repo has KNOWN, pre-existing failures UNRELATED to spec work
+      that fail for environmental reasons in this in-place/no-sandbox run —
+      currently: `chromium_flags_keep_chromium_sandbox_enabled`,
+      `hallucination_guard_handles_submodule_pointer_changes`,
+      `integration_test_agent_start_fs_snapshots`, `basic_session_join_early`.
+      A failure that is ALSO present on the milestone's base commit is **baseline,
+      not a regression** — to be sure, `git stash` your changes (or check out the
+      base commit) and re-run just that test; if it fails there too, it is
+      pre-existing. A milestone is "verification clean" when its declared tests
+      pass AND the wider suite shows **no NEW failures beyond the baseline**. Do
+      NOT block a milestone on a pre-existing failure, and do NOT declare a real
+      regression "environmental" without checking the base commit.
 
 4. On a passing review the milestone is closed automatically (status flipped to
    `completed`). Commit the milestone's work before starting the next.
