@@ -119,7 +119,10 @@ fn build_shim(dir: &Path) -> Option<PathBuf> {
     match out {
         Ok(o) if o.status.success() => Some(so),
         Ok(o) => {
-            eprintln!("SKIP: H5 shim build failed:\n{}", String::from_utf8_lossy(&o.stderr));
+            eprintln!(
+                "SKIP: H5 shim build failed:\n{}",
+                String::from_utf8_lossy(&o.stderr)
+            );
             None
         }
         Err(e) => {
@@ -141,7 +144,11 @@ fn assert_shim_self_contained(so: &Path) {
             .lines()
             .filter(|l| l.contains(" UND ") && !l.trim_end().ends_with(" UND"))
             .collect();
-        assert!(undef.is_empty(), "H5 shim has undefined dynsyms:\n{}", undef.join("\n"));
+        assert!(
+            undef.is_empty(),
+            "H5 shim has undefined dynsyms:\n{}",
+            undef.join("\n")
+        );
     }
 }
 
@@ -154,7 +161,10 @@ fn compile_static_pie(musl: &str, src: &Path, bin: &Path) -> bool {
     match out {
         Ok(o) if o.status.success() => true,
         Ok(o) => {
-            eprintln!("SKIP: musl build failed:\n{}", String::from_utf8_lossy(&o.stderr));
+            eprintln!(
+                "SKIP: musl build failed:\n{}",
+                String::from_utf8_lossy(&o.stderr)
+            );
             false
         }
         Err(e) => {
@@ -195,12 +205,7 @@ fn pipe() -> (OwnedFd, OwnedFd) {
 /// Inject the shim, scan the fixture .text, patch the classified sites matching
 /// `nrs`, detach, and return captured combined stdout+stderr. Returns `None` on
 /// a ptrace-permission skip.
-fn run_patched(
-    fixture: &Path,
-    shim: &Path,
-    env: &[String],
-    nrs: &[u32],
-) -> Option<String> {
+fn run_patched(fixture: &Path, shim: &Path, env: &[String], nrs: &[u32]) -> Option<String> {
     let (read_fd, write_fd) = pipe();
     let argv = vec![CString::new(fixture.to_str().unwrap()).unwrap()];
     let envp: Vec<CString> = env.iter().map(|e| CString::new(e.as_str()).unwrap()).collect();
@@ -216,7 +221,9 @@ fn run_patched(
         };
     let pid = session.pid();
     // Share stderr+stdout on the capture pipe: dup2(2,1) in the stopped tracee.
-    session.inject_syscall_checked(33, [2, 1, 0, 0, 0, 0]).expect("dup2(2,1) in tracee");
+    session
+        .inject_syscall_checked(33, [2, 1, 0, 0, 0, 0])
+        .expect("dup2(2,1) in tracee");
     drop(write_fd);
 
     let (text_start, text_end) = tracee_text_range(pid, fixture).expect("fixture .text mapping");
