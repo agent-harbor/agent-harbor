@@ -174,6 +174,13 @@ Advantages over the shipped exec-supervisor: near-zero steady-state overhead (no
 `PTRACE_SYSCALL` on every syscall), and full in-process interposition parity
 (agentfs file syscalls, `connect`-redirect, sudo-broker) for static agents.
 
+> **Status (2026-07-10): SBI-H1..H5 implemented on x86_64-linux.** The exec route
+> (H2) and the non-exec file/`connect`/sudo in-process policies (H5) are proven on
+> static-pie musl fixtures; the shipped `ExecSupervisor` / `ah agent static-supervise`
+> / default `AH_STATIC_INTERCEPT` + dynamic-agent paths are unchanged. H5's non-exec
+> interposition is a per-patched-site capability (see the H5 milestone below for the
+> honest grok-applicability + multithreaded-backstop notes).
+
 Milestones:
 - **SBI-H1 — scanner + body-patcher + trampoline** (in the injected shim): scan
   `.text` for `0f 05`, classify by nr, patch, and re-issue via an allowlisted
@@ -189,8 +196,51 @@ Milestones:
 - **SBI-H4 — wire into `ah` launch + detach:** replace/augment the supervisor for
   static agents with inject→patch→arm→detach; re-green grok-native via the hybrid;
   full regression; measure steady-state overhead vs the supervisor.
-- **SBI-H5 — in-process parity:** extend to file/`connect`/sudo interposition (the
-  payoff the exec-only supervisor cannot provide).
+- **SBI-H5 — in-process parity (DONE, x86_64-linux):** extend to file/`connect`/sudo
+  interposition (the payoff the exec-only supervisor cannot provide). Delivered as
+  in-tracee, libc-free (raw-syscall) policies applied at the SAME body-patched
+  syscall sites the H2 exec policy uses — the patch IS the interception:
+  - **`ah_h5_file_policy`** — a body-patched file-MUTATING syscall
+    (`openat` with `O_WRONLY`/`O_RDWR`/`O_CREAT`, `unlinkat`, `mkdirat`,
+    `renameat`/`renameat2`) whose target path is under an env-configured interpose
+    PREFIX (`AH_H5_FS_INTERPOSE_PREFIX`) is REDIRECTED: the op is forwarded to a
+    remote-FS / AgentFS interpose socket (`AH_H5_FS_INTERPOSE_SOCKET`, mirroring how
+    the agentfs-interpose-shim forwards an `FsRequest`) and the LOCAL syscall is
+    SKIPPED (a synthetic success rc is returned; `openat` returns an fd on
+    `/dev/null` so the caller's follow-on `write` is harmless). A non-matching path
+    passes through to the local FS.
+  - **`ah_h5_connect_policy`** — a body-patched `connect(2)` to a redirect-matched
+    AF_INET destination has its sockaddr REWRITTEN IN PLACE to a local MITM address
+    (`AH_H5_CONNECT_REDIRECT="FROMIP:PORT=TOIP:PORT"`, mirroring the shim's
+    `net_redirect`); the passthrough then re-issues `connect` to the new address.
+  - **sudo/elevation** — folded into `ah_h2_exec_policy`: an `execve` of an elevation
+    binary (basename `sudo`) is rewritten to the broker-client form
+    `<broker> client <argv[1..]>` with an `AH_SUDO_INTERCEPT_SKIP=1` guard, mirroring
+    the shim's `SudoInterceptConfig::rewrite` (gated on `AH_SUDO_INTERCEPT` +
+    `AH_SUDO_SOCKET` + `AH_SUDO_BROKER_CLIENT`).
+
+  The non-exec hook stub carries a return-value protocol (`struct ah_h5_ctl {skip; rc}`
+  in SysV `rax:rdx`) so the policy can choose PASSTHROUGH or SKIP-with-synthetic-rc;
+  env is read from `/proc/self/environ` (non-exec syscalls carry no `envp`), all raw
+  syscall so the shim stays **zero-`DT_NEEDED`**. Proven on static-pie musl fixtures in
+  `crates/ah-static-inject/tests/hybrid_h5_interpose.rs` (file write redirected to a
+  mock interpose server + local passthrough; `connect` redirected to a mock local
+  listener; `sudo` rewritten to a mock broker + fail-safe off). All prior H1–H4c
+  fixtures + grok cells stay green.
+
+  **Honest grok-applicability note.** For the SSH-remote command-routing use case,
+  non-exec in-process interposition is **NOT on grok's critical path**: grok's FS
+  mutations go through its routed SHELL tool (already handled by **exec** routing),
+  its provider MITM uses `HTTP(S)_PROXY` (not `connect`-redirect), and it does not
+  `sudo`. H5 exists to give the `--agentfs` overlay / `connect`-redirect / sudo-broker
+  **parity** to static agents that DO need them.
+
+  **Multithreaded-backstop limitation.** Non-exec interposition relies on the PATCH
+  catching the site. The seccomp `RET_TRAP`→in-process `SIGSYS` backstop that would
+  catch a MISSED non-exec site is **not** installed in production `want_notif` mode
+  (it crashes multithreaded runtimes like grok — the H4c finding), so a missed
+  non-exec site is `RET_ALLOW` (runs locally). Non-exec parity is therefore a
+  per-patched-site capability; `USER_NOTIF`-for-non-exec is a future option.
 
 ## macOS
 

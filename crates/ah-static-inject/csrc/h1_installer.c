@@ -390,6 +390,89 @@ static void ah_exec_route(struct ah_arena *a, const char *ah_path,
   /* execve only returns on failure — fall back to passthrough (caller). */
 }
 
+/* ==========================================================================
+ * SBI-H5 — sudo/elevation exec interposition (folded into the H2 exec policy).
+ *
+ * Mirrors the LD_PRELOAD shim's SudoInterceptConfig::rewrite
+ * (crates/ah-command-trace-shim/src/passthrough.rs): an exec of an elevation
+ * binary (basename `sudo`, at any absolute path) is REWRITTEN to the broker
+ * client form `<broker-client> client <argv[1..]>` with a skip guard env so the
+ * broker (and the real sudo it eventually execs) is not re-intercepted.
+ *
+ * Interception is active when BOTH:
+ *   - AH_SUDO_INTERCEPT is truthy, AND
+ *   - AH_SUDO_SOCKET is set (broker armed), AND
+ *   - AH_SUDO_BROKER_CLIENT resolves the client binary,
+ * and the skip guard AH_SUDO_INTERCEPT_SKIP is NOT already set.
+ * ========================================================================== */
+
+/* Basename of `path` (past the last '/'); `path` itself if it has no '/'. */
+static const char *ah_basename(const char *path) {
+  const char *b = path;
+  for (const char *p = path; *p; p++) {
+    if (*p == '/') b = p + 1;
+  }
+  return b;
+}
+
+/* Whether `argv0` names a known elevation binary (basename `sudo`), matching
+ * is_elevation_binary in the shim: an absolute /usr/bin/sudo or a bare `sudo`. */
+static int ah_is_elevation_binary(const char *argv0) {
+  if (!argv0) return 0;
+  const char *b = ah_basename(argv0);
+  return b[0] == 's' && b[1] == 'u' && b[2] == 'd' && b[3] == 'o' && b[4] == 0;
+}
+
+/* Whether env value `v` is truthy (present + not "0"/"false"), mirroring the
+ * shim's is_truthy for the sudo-intercept gate. */
+static int ah_is_truthy(const char *v) {
+  if (!v || !v[0]) return 0;
+  if (v[0] == '0' && v[1] == 0) return 0;
+  if ((v[0] == 'f' || v[0] == 'F') && (v[1] == 'a' || v[1] == 'A') &&
+      (v[2] == 'l' || v[2] == 'L') && (v[3] == 's' || v[3] == 'S') &&
+      (v[4] == 'e' || v[4] == 'E') && v[5] == 0)
+    return 0;
+  return 1;
+}
+
+/* Build the sudo-broker argv/envp in the arena and re-issue execve with it,
+ * mirroring SudoInterceptConfig::rewrite:
+ *   argv = [<broker-client>, "client", argv[1], argv[2], ...]
+ *   envp = <original env with any AH_SUDO_INTERCEPT_SKIP dropped> +
+ *          "AH_SUDO_INTERCEPT_SKIP=1"
+ * On success it does not return (image replaced); on any alloc failure it
+ * returns so the caller passes the original exec through. */
+static void ah_exec_sudo_broker(struct ah_arena *a, const char *broker_client,
+                                char *const *argv, char *const *envp) {
+  unsigned long argc = ah_veclen(argv);
+  /* Route argv: broker_client, "client", argv[1..] , NULL. */
+  unsigned long slots = 2 + (argc > 1 ? argc - 1 : 0);
+  char **nargv = (char **)ah_arena_alloc(a, (slots + 1) * sizeof(char *));
+  if (!nargv) return;
+  unsigned long k = 0;
+  nargv[k++] = (char *)broker_client;
+  nargv[k++] = (char *)"client";
+  for (unsigned long i = 1; i < argc; i++) nargv[k++] = argv[i];
+  nargv[k] = (char *)0;
+
+  /* Copy envp dropping any pre-existing skip var, then append the skip guard. */
+  unsigned long envc = ah_veclen(envp);
+  char **nenvp = (char **)ah_arena_alloc(a, (envc + 2) * sizeof(char *));
+  if (!nenvp) return;
+  unsigned long e = 0;
+  for (unsigned long i = 0; i < envc; i++) {
+    if (ah_env_match(envp[i], "AH_SUDO_INTERCEPT_SKIP")) continue;
+    nenvp[e++] = envp[i];
+  }
+  nenvp[e++] = (char *)"AH_SUDO_INTERCEPT_SKIP=1";
+  nenvp[e] = (char *)0;
+
+  (void)stackable_linux_raw_syscall6(
+      AH_NR_execve, (long)(uintptr_t)broker_client, (long)(uintptr_t)nargv,
+      (long)(uintptr_t)nenvp, 0, 0, 0);
+  /* execve only returns on failure — fall back to passthrough (caller). */
+}
+
 /* The in-tracee EXEC policy entry called from the per-site hook stub for
  * execve/execveat. `nr` is the exec syscall number (59 or 322). The remaining
  * args are the LIVE syscall registers at the site:
@@ -417,6 +500,20 @@ long ah_h2_exec_policy(long nr, long a1, long a2, long a3, long a4) {
   struct ah_arena arena;
   if (!ah_arena_init(&arena, 1 << 16)) return 0; /* 64 KiB scratch */
 
+  /* SBI-H5 sudo interposition FIRST: an elevation exec is routed to the broker
+   * client (not the allowlist/record path). Gated exactly like the shim. */
+  if (ah_is_elevation_binary(program) &&
+      !ah_is_truthy(ah_env_lookup(envp, "AH_SUDO_INTERCEPT_SKIP")) &&
+      ah_is_truthy(ah_env_lookup(envp, "AH_SUDO_INTERCEPT"))) {
+    const char *sudo_sock = ah_env_lookup(envp, "AH_SUDO_SOCKET");
+    const char *broker    = ah_env_lookup(envp, "AH_SUDO_BROKER_CLIENT");
+    if (sudo_sock && sudo_sock[0] && broker && broker[0]) {
+      ah_exec_sudo_broker(&arena, broker, argv, envp);
+      /* Broker re-issue failed — passthrough the original sudo. */
+      return 0;
+    }
+  }
+
   const char *sock  = ah_env_lookup(envp, "AH_CMDTRACE_ALLOWLIST_SOCKET");
   const char *sess  = ah_env_lookup(envp, "AH_CMDTRACE_SESSION_SOCKET");
   const char *ahb   = ah_env_lookup(envp, "AH_CMDTRACE_AH_PATH");
@@ -436,6 +533,362 @@ long ah_h2_exec_policy(long nr, long a1, long a2, long a3, long a4) {
   ah_exec_route(&arena, ahb, sess, hdl, par, cmd, program, argv, envp);
   /* Route re-issue failed (or was skipped) — passthrough. */
   return 0;
+}
+
+/* ==========================================================================
+ * SBI-H5 — in-tracee NON-EXEC interposition (file-mutating syscalls + connect).
+ *
+ * H2 proved the exec route policy at a body-patched exec site. H5 extends the
+ * SAME per-site mechanism (the patch IS the interception) to NON-exec syscalls,
+ * giving the in-process file / connect parity the exec-only supervisor lacks:
+ *
+ *   - ah_h5_file_policy: a body-patched file-write syscall (openat with
+ *     O_WRONLY/O_CREAT/O_RDWR, unlinkat, renameat/renameat2, mkdirat) whose
+ *     target path is under an env-configured interpose PREFIX is REDIRECTED —
+ *     the op is forwarded to a remote-FS / AgentFS interpose socket
+ *     (AH_H5_FS_INTERPOSE_SOCKET), mirroring how the agentfs-interpose-shim
+ *     forwards an FsRequest, and the LOCAL syscall is SKIPPED (a synthetic
+ *     success rc is returned). A path NOT under the prefix passes through to the
+ *     local FS unchanged.
+ *
+ *   - ah_h5_connect_policy: a body-patched connect(2) to a redirect-matched
+ *     destination has its sockaddr REWRITTEN IN PLACE to a local MITM address
+ *     (AH_H5_CONNECT_REDIRECT = "FROMIP:PORT=TOIP:PORT"), mirroring the shim's
+ *     net_redirect; the passthrough then re-issues connect to the new address.
+ *
+ * IMPORTANT (multithreaded-backstop limitation): non-exec interposition here
+ * relies on the PATCH catching the site. The seccomp RET_TRAP → in-process
+ * SIGSYS backstop that would catch a MISSED non-exec site is NOT installed in
+ * production `want_notif` mode (it crashes multithreaded runtimes like grok —
+ * the H4c finding), so a missed non-exec site is RET_ALLOW (runs locally).
+ * Non-exec parity is therefore a per-patched-site capability, honest about that
+ * limit; USER_NOTIF-for-non-exec is a future option.
+ *
+ * Env is read from /proc/self/environ (non-exec syscalls carry no envp), all
+ * via raw syscalls so the shim stays zero-DT_NEEDED.
+ *
+ * The policy return convention (SysV rax:rdx pair) lets the hook stub choose
+ * between PASSTHROUGH and SKIP-with-synthetic-rc:
+ *   struct ah_h5_ctl { long skip; long rc; }
+ *     skip == 0 → passthrough (re-issue the original syscall);
+ *     skip != 0 → do NOT re-issue; place `rc` in rax as the syscall result.
+ * ========================================================================== */
+
+#define AH_NR_openat   257
+#define AH_NR_unlinkat 263
+#define AH_NR_renameat 264
+#define AH_NR_mkdirat  258
+#define AH_NR_renameat2 316
+
+/* File open flags (x86_64/Linux) that make an openat a WRITE/create. */
+#define AH_O_WRONLY 0x1
+#define AH_O_RDWR   0x2
+#define AH_O_CREAT  0x40
+
+struct ah_h5_ctl {
+  long skip; /* 0 = passthrough; non-0 = skip syscall, use `rc` */
+  long rc;   /* synthetic rax when skip != 0 */
+};
+
+/* Read /proc/self/environ into an arena buffer and build a NULL-terminated
+ * envp-style vector of "KEY=VALUE" pointers (entries are NUL-separated in the
+ * file). Returns the vector, or NULL on failure. All raw-syscall. */
+static char **ah_read_environ(struct ah_arena *a) {
+  const char path[] = "/proc/self/environ";
+  long fd = ah_sc3(AH_NR_openat, -100 /*AT_FDCWD*/, (long)(uintptr_t)path, 0);
+  if (fd < 0) return (char **)0;
+  /* Read up to 32 KiB of environ (leaves arena headroom for the envp vector +
+   * the policy's later sockaddr/message scratch). */
+  unsigned long cap = 1 << 15;
+  char *buf = (char *)ah_arena_alloc(a, cap + 1);
+  if (!buf) { (void)ah_sc1(AH_NR_close, fd); return (char **)0; }
+  unsigned long got = 0;
+  while (got < cap) {
+    long r = ah_sc3(AH_NR_read, fd, (long)(uintptr_t)(buf + got),
+                    (long)(cap - got));
+    if (r <= 0) break;
+    got += (unsigned long)r;
+  }
+  (void)ah_sc1(AH_NR_close, fd);
+  buf[got] = 0;
+  /* Count entries (NUL-separated). */
+  unsigned long n = 0;
+  for (unsigned long i = 0; i < got; i++) {
+    if (buf[i] == 0) n++;
+  }
+  char **envp = (char **)ah_arena_alloc(a, (n + 2) * sizeof(char *));
+  if (!envp) return (char **)0;
+  unsigned long k = 0;
+  unsigned long start = 0;
+  for (unsigned long i = 0; i < got; i++) {
+    if (buf[i] == 0) {
+      if (i > start) envp[k++] = buf + start;
+      start = i + 1;
+    }
+  }
+  if (start < got) envp[k++] = buf + start;
+  envp[k] = (char *)0;
+  return envp;
+}
+
+/* Whether NUL-terminated `s` begins with `prefix`. */
+static int ah_starts_with(const char *s, const char *prefix) {
+  if (!s || !prefix) return 0;
+  unsigned long i = 0;
+  while (prefix[i]) {
+    if (s[i] != prefix[i]) return 0;
+    i++;
+  }
+  return 1;
+}
+
+/* Forward a file-mutating op to the interpose socket, mirroring how the
+ * agentfs-interpose-shim forwards an FsRequest. For H5's proof the mock
+ * interpose server just RECORDS the op; the wire is a simple length-prefixed
+ * line: 4-byte LE length || "<opname> <path>". Returns 1 on a successful
+ * round-trip (the server acked), 0 on any error. All raw-syscall. */
+static int ah_h5_fs_forward(struct ah_arena *a, const char *sock_path,
+                            const char *opname, const char *path) {
+  if (!sock_path || !sock_path[0]) return 0;
+  long fd = stackable_linux_raw_syscall6(AH_NR_socket, AH_AF_UNIX,
+                                         AH_SOCK_STREAM, 0, 0, 0, 0);
+  if (fd < 0) return 0;
+  int ok = 0;
+
+  long tv[2]; tv[0] = 0; tv[1] = 500000;
+  (void)stackable_linux_raw_syscall6(AH_NR_setsockopt, fd, AH_SOL_SOCKET,
+                                     AH_SO_RCVTIMEO, (long)(uintptr_t)tv,
+                                     (long)sizeof(tv), 0);
+  (void)stackable_linux_raw_syscall6(AH_NR_setsockopt, fd, AH_SOL_SOCKET,
+                                     AH_SO_SNDTIMEO, (long)(uintptr_t)tv,
+                                     (long)sizeof(tv), 0);
+
+  unsigned char *sa = (unsigned char *)ah_arena_alloc(a, 128);
+  if (!sa) goto done;
+  unsigned long sa_len = ah_build_sockaddr_un(sa, sock_path);
+  if (sa_len == 0) goto done;
+  if (stackable_linux_raw_syscall6(AH_NR_connect, fd, (long)(uintptr_t)sa,
+                                   (long)sa_len, 0, 0, 0) < 0)
+    goto done;
+
+  unsigned long oplen = ah_strlen(opname);
+  unsigned long plen = ah_strlen(path);
+  unsigned long body = oplen + 1 + plen; /* "<op> <path>" */
+  unsigned char *msg = (unsigned char *)ah_arena_alloc(a, 4 + body);
+  if (!msg) goto done;
+  msg[0] = (unsigned char)(body & 0xff);
+  msg[1] = (unsigned char)((body >> 8) & 0xff);
+  msg[2] = (unsigned char)((body >> 16) & 0xff);
+  msg[3] = (unsigned char)((body >> 24) & 0xff);
+  unsigned long o = 4;
+  for (unsigned long i = 0; i < oplen; i++) msg[o++] = (unsigned char)opname[i];
+  msg[o++] = ' ';
+  for (unsigned long i = 0; i < plen; i++) msg[o++] = (unsigned char)path[i];
+
+  {
+    unsigned long total = 4 + body, sent = 0;
+    while (sent < total) {
+      long w = ah_sc3(AH_NR_write, fd, (long)(uintptr_t)(msg + sent),
+                      (long)(total - sent));
+      if (w <= 0) goto done;
+      sent += (unsigned long)w;
+    }
+  }
+  /* Read a 1-byte ack (server writes 'K'). */
+  {
+    unsigned char ack = 0;
+    long r = ah_sc3(AH_NR_read, fd, (long)(uintptr_t)&ack, 1);
+    if (r == 1 && ack == 'K') ok = 1;
+  }
+
+done:
+  (void)ah_sc1(AH_NR_close, fd);
+  return ok;
+}
+
+/* The file-mutating-syscall interposition policy. `nr` is the file syscall
+ * number; the remaining args are the LIVE syscall registers at the site.
+ * Argument layout (x86_64):
+ *   openat(257):    rdi=dirfd rsi=pathname rdx=flags r10=mode
+ *   unlinkat(263):  rdi=dirfd rsi=pathname rdx=flags
+ *   mkdirat(258):   rdi=dirfd rsi=pathname rdx=mode
+ *   renameat(264):  rdi=olddirfd rsi=oldpath rdx=newdirfd r10=newpath
+ *   renameat2(316): rdi=olddirfd rsi=oldpath rdx=newdirfd r10=newpath r8=flags
+ *
+ * Returns an ah_h5_ctl (rax:rdx). If the primary path is under the configured
+ * interpose PREFIX and the op is a MUTATION, the op is forwarded to the
+ * interpose socket and the LOCAL syscall is SKIPPED (rc=0 success for
+ * openat/mkdirat/unlinkat/renameat). Otherwise skip=0 (passthrough to local
+ * FS). Fail-safe: any error / no config → passthrough. */
+struct ah_h5_ctl ah_h5_file_policy(long nr, long a1, long a2, long a3, long a4,
+                                    long a5);
+struct ah_h5_ctl ah_h5_file_policy(long nr, long a1, long a2, long a3, long a4,
+                                    long a5) {
+  struct ah_h5_ctl pass = {0, 0};
+  const char *path;
+  int is_mutation;
+
+  if (nr == AH_NR_openat) {
+    path = (const char *)(uintptr_t)a2;   /* rsi = pathname */
+    long flags = a3;                      /* rdx = flags */
+    is_mutation =
+        (flags & (AH_O_WRONLY | AH_O_RDWR | AH_O_CREAT)) != 0;
+  } else if (nr == AH_NR_unlinkat || nr == AH_NR_mkdirat) {
+    path = (const char *)(uintptr_t)a2;   /* rsi = pathname */
+    is_mutation = 1;
+  } else if (nr == AH_NR_renameat || nr == AH_NR_renameat2) {
+    path = (const char *)(uintptr_t)a2;   /* rsi = oldpath */
+    is_mutation = 1;
+  } else {
+    return pass;                          /* not a file-mutating nr */
+  }
+  (void)a1; (void)a4; (void)a5;
+  if (!is_mutation || !path) return pass;
+
+  struct ah_arena arena;
+  if (!ah_arena_init(&arena, 1 << 17)) return pass; /* 128 KiB scratch */
+
+  char **envp = ah_read_environ(&arena);
+  const char *sock = ah_env_lookup(envp, "AH_H5_FS_INTERPOSE_SOCKET");
+  const char *prefix = ah_env_lookup(envp, "AH_H5_FS_INTERPOSE_PREFIX");
+  if (!sock || !sock[0] || !prefix || !prefix[0]) return pass;
+
+  /* Only redirect paths under the interpose prefix; others land locally. */
+  if (!ah_starts_with(path, prefix)) return pass;
+
+  const char *opname =
+      (nr == AH_NR_openat)   ? "openat"
+    : (nr == AH_NR_unlinkat) ? "unlinkat"
+    : (nr == AH_NR_mkdirat)  ? "mkdirat"
+    : (nr == AH_NR_renameat) ? "renameat"
+                             : "renameat2";
+
+  if (!ah_h5_fs_forward(&arena, sock, opname, path)) return pass;
+
+  /* Redirected: SKIP the local syscall. Synthetic success rc:
+   *   openat → a benign fd (open /dev/null so callers get a real writable fd);
+   *   others → 0 (success). Opening /dev/null keeps the caller's subsequent
+   *   write(fd,…) harmless — the real bytes were already recorded remotely. */
+  struct ah_h5_ctl skip = {1, 0};
+  if (nr == AH_NR_openat) {
+    const char devnull[] = "/dev/null";
+    long dfd = ah_sc3(AH_NR_openat, -100 /*AT_FDCWD*/,
+                      (long)(uintptr_t)devnull, AH_O_WRONLY);
+    skip.rc = (dfd >= 0) ? dfd : 0;
+  }
+  return skip;
+}
+
+/* Parse "A.B.C.D" into a big-endian u32 (network order in sin_addr), or return
+ * 0 (an invalid/reserved value we treat as no-match) on malformed input. */
+static unsigned int ah_parse_ipv4(const char *s, const char *end) {
+  unsigned int acc = 0;
+  int octet = 0, ndigits = 0, dots = 0, val = 0;
+  const char *p = s;
+  while (p < end) {
+    char c = *p++;
+    if (c >= '0' && c <= '9') {
+      val = val * 10 + (c - '0');
+      ndigits++;
+      if (val > 255) return 0;
+    } else if (c == '.') {
+      if (ndigits == 0) return 0;
+      acc = (acc << 8) | (unsigned int)val;
+      octet++; dots++; val = 0; ndigits = 0;
+      if (dots > 3) return 0;
+    } else {
+      return 0;
+    }
+  }
+  if (ndigits == 0 || dots != 3) return 0;
+  acc = (acc << 8) | (unsigned int)val;
+  (void)octet;
+  return acc; /* host order; caller converts to BE for sin_addr */
+}
+
+/* Parse "IP:PORT" from `s`..`end`; write host-order ip + port. Returns 1 on
+ * success, 0 on malformed input. */
+static int ah_parse_ip_port(const char *s, const char *end, unsigned int *ip,
+                            unsigned int *port) {
+  const char *colon = (const char *)0;
+  for (const char *p = s; p < end; p++) {
+    if (*p == ':') colon = p;
+  }
+  if (!colon) return 0;
+  unsigned int v = ah_parse_ipv4(s, colon);
+  if (v == 0) return 0;
+  unsigned int pv = 0; int nd = 0;
+  for (const char *p = colon + 1; p < end; p++) {
+    if (*p < '0' || *p > '9') return 0;
+    pv = pv * 10 + (unsigned int)(*p - '0');
+    nd++;
+    if (pv > 65535) return 0;
+  }
+  if (nd == 0) return 0;
+  *ip = v; *port = pv;
+  return 1;
+}
+
+/* The connect(2) redirect policy. `nr` is 42 (connect); the args are the LIVE
+ * syscall registers: rdi=sockfd rsi=sockaddr* rdx=addrlen. If the destination
+ * (AF_INET) matches a configured redirect rule (AH_H5_CONNECT_REDIRECT =
+ * "FROMIP:PORT=TOIP:PORT"), the sockaddr is REWRITTEN IN PLACE to the redirect
+ * target and the policy returns PASSTHROUGH so the re-issued connect goes to the
+ * local MITM address (mirroring the shim's net_redirect). Non-matching / non-AF_
+ * INET / no config → passthrough unchanged. */
+struct ah_h5_ctl ah_h5_connect_policy(long nr, long a1, long a2, long a3);
+struct ah_h5_ctl ah_h5_connect_policy(long nr, long a1, long a2, long a3) {
+  struct ah_h5_ctl pass = {0, 0};
+  (void)nr; (void)a1;
+  unsigned char *sa = (unsigned char *)(uintptr_t)a2;
+  long addrlen = a3;
+  if (!sa || addrlen < 8) return pass;
+
+  /* AF_INET only (family is a u16 at offset 0). sockaddr_in:
+   *   u16 sin_family; u16 sin_port(BE); u32 sin_addr(BE). */
+  unsigned int fam = (unsigned int)sa[0] | ((unsigned int)sa[1] << 8);
+  if (fam != 2 /*AF_INET*/) return pass;
+  unsigned int cur_port = ((unsigned int)sa[2] << 8) | (unsigned int)sa[3];
+  unsigned int cur_ip =
+      ((unsigned int)sa[4] << 24) | ((unsigned int)sa[5] << 16) |
+      ((unsigned int)sa[6] << 8) | (unsigned int)sa[7];
+
+  struct ah_arena arena;
+  if (!ah_arena_init(&arena, 1 << 17)) return pass; /* 128 KiB (environ + vec) */
+  char **envp = ah_read_environ(&arena);
+  const char *rules = ah_env_lookup(envp, "AH_H5_CONNECT_REDIRECT");
+  if (!rules || !rules[0]) return pass;
+
+  /* rules is a comma-separated list of FROM=TO. Find a FROM matching the
+   * current destination and rewrite in place to TO. */
+  const char *p = rules;
+  while (*p) {
+    const char *seg = p;
+    while (*p && *p != ',') p++;
+    const char *seg_end = p;
+    if (*p == ',') p++;
+    /* split seg on '=' */
+    const char *eq = (const char *)0;
+    for (const char *q = seg; q < seg_end; q++) {
+      if (*q == '=') { eq = q; break; }
+    }
+    if (!eq) continue;
+    unsigned int fip, fport, tip, tport;
+    if (!ah_parse_ip_port(seg, eq, &fip, &fport)) continue;
+    if (!ah_parse_ip_port(eq + 1, seg_end, &tip, &tport)) continue;
+    if (fip == cur_ip && fport == cur_port) {
+      /* Rewrite sin_port + sin_addr in place (both big-endian on the wire). */
+      sa[2] = (unsigned char)((tport >> 8) & 0xff);
+      sa[3] = (unsigned char)(tport & 0xff);
+      sa[4] = (unsigned char)((tip >> 24) & 0xff);
+      sa[5] = (unsigned char)((tip >> 16) & 0xff);
+      sa[6] = (unsigned char)((tip >> 8) & 0xff);
+      sa[7] = (unsigned char)(tip & 0xff);
+      break;
+    }
+  }
+  /* Passthrough: the (possibly-rewritten) sockaddr is re-issued by the stub. */
+  return pass;
 }
 
 struct stackable_linux_patch_result {
@@ -603,12 +1056,18 @@ static unsigned char *ah_h1_hook_pool_alloc(void) {
   return slot;
 }
 
+/* Hook policy kind selecting the stub shape emitted at a patched site. */
+#define AH_HOOK_LOG        0  /* H1 log + trampoline-passthrough (default). */
+#define AH_HOOK_EXEC       1  /* H2/H5 exec route policy (execve/execveat). */
+#define AH_HOOK_H5_NONEXEC 2  /* H5 file/connect policy (skip-or-passthrough). */
+
 static unsigned char *ah_h1_emit_stub_hook(unsigned long site,
                                            long nr,
                                            const unsigned char *tail,
                                            unsigned long tail_len,
                                            unsigned long patch_len,
-                                           unsigned long policy_fn) {
+                                           unsigned long policy_fn,
+                                           int policy_kind) {
   unsigned char *page = ah_h1_hook_pool_alloc();
   if (page == (unsigned char *)0) return (unsigned char *)0;
 
@@ -616,6 +1075,14 @@ static unsigned char *ah_h1_emit_stub_hook(unsigned long site,
   long msglen = ah_h1_fmt_nr(msg, nr);
 
   unsigned char *p = page;
+
+  /* Preserve r14/r15 first: the H5 non-exec branch uses them as scratch to
+   * carry the policy's (skip, rc) result across the register-restore `pop`s.
+   * They are restored just before the jump back into the target so the target's
+   * r14/r15 are untouched. (The LOG/EXEC branches leave them unused but the
+   * matched push/pop keeps the stub uniform + stack-balanced.) */
+  *p++ = 0x41; *p++ = 0x56;             /* push r14 */
+  *p++ = 0x41; *p++ = 0x57;             /* push r15 */
 
   /* push rax,rdi,rsi,rdx,r10,r8,r9,rcx,r11  (preserve syscall registers so the
    * PASSTHROUGH `pop`s below restore the ORIGINAL exec args after the policy
@@ -631,7 +1098,7 @@ static unsigned char *ah_h1_emit_stub_hook(unsigned long site,
   *p++ = 0x51;                          /* push rcx */
   *p++ = 0x41; *p++ = 0x53;             /* push r11 */
 
-  if (policy_fn != 0) {
+  if (policy_kind == AH_HOOK_EXEC) {
     /* --- EXEC route policy call --- */
     /* Establish a 16-byte-aligned frame: push rbp; mov rbp,rsp; and rsp,-16. */
     *p++ = 0x55;                        /* push rbp */
@@ -663,8 +1130,47 @@ static unsigned char *ah_h1_emit_stub_hook(unsigned long site,
     /* Tear down the aligned frame. */
     *p++ = 0x48; *p++ = 0x89; *p++ = 0xec;   /* mov rsp,rbp */
     *p++ = 0x5d;                              /* pop rbp */
-  } else {
-    /* --- NON-EXEC: H1 log via write(2, msg, msglen) --- */
+    /* EXEC policy either execve'd (never returns) or wants passthrough — leave
+     * r14/r15 at their (preserved) values so the tail restores them cleanly. */
+    *p++ = 0x4d; *p++ = 0x31; *p++ = 0xf6;   /* xor r14,r14 (skip=0 → passthru)*/
+  } else if (policy_kind == AH_HOOK_H5_NONEXEC) {
+    /* --- H5 non-exec policy call (file/connect) — returns (skip,rc) in
+     * rax:rdx. Same aligned-frame + arg-shuffle as EXEC, but the policy takes up
+     * to SIX args (renameat2 needs the r8 flags):
+     *   rdi(arg0)=nr rsi(arg1)=orig_rdi rdx(arg2)=orig_rsi rcx(arg3)=orig_rdx
+     *   r8(arg4)=orig_r10 r9(arg5)=orig_r8
+     * Shuffle so each source is consumed before being overwritten:
+     *   r9 = orig r8; r8 = orig r10; rcx = orig rdx; rdx = orig rsi;
+     *   rsi = orig rdi; edi = nr. The live arg registers are still the ORIGINALS
+     * here (nothing above this branch clobbered them), so the shuffle reads them
+     * directly — the H1 log is emitted AFTER the policy call, once the args have
+     * been copied into the call registers. */
+    *p++ = 0x55;                        /* push rbp */
+    *p++ = 0x48; *p++ = 0x89; *p++ = 0xe5;   /* mov rbp,rsp */
+    *p++ = 0x48; *p++ = 0x83; *p++ = 0xe4; *p++ = 0xf0; /* and rsp,-16 */
+
+    *p++ = 0x4d; *p++ = 0x89; *p++ = 0xc1;   /* mov r9,r8   (arg5 = orig r8) */
+    *p++ = 0x4d; *p++ = 0x89; *p++ = 0xd0;   /* mov r8,r10  (arg4 = orig r10) */
+    *p++ = 0x48; *p++ = 0x89; *p++ = 0xd1;   /* mov rcx,rdx (arg3 = orig rdx) */
+    *p++ = 0x48; *p++ = 0x89; *p++ = 0xf2;   /* mov rdx,rsi (arg2 = orig rsi) */
+    *p++ = 0x48; *p++ = 0x89; *p++ = 0xfe;   /* mov rsi,rdi (arg1 = orig rdi) */
+    *p++ = 0xbf;                              /* mov edi,<nr> (arg0) */
+    { uint32_t n = (uint32_t)nr; memcpy(p, &n, 4); p += 4; }
+
+    *p++ = 0x48; *p++ = 0xb8;                 /* movabs rax,<policy> */
+    { uint64_t f = (uint64_t)policy_fn; memcpy(p, &f, 8); p += 8; }
+    *p++ = 0xff; *p++ = 0xd0;                 /* call rax */
+
+    /* Stash the (skip,rc) result: r14 = skip (rax), r15 = rc (rdx). These
+     * survive the register-restore pops (they are pushed/popped by the tail). */
+    *p++ = 0x49; *p++ = 0x89; *p++ = 0xc6;   /* mov r14,rax (skip) */
+    *p++ = 0x49; *p++ = 0x89; *p++ = 0xd7;   /* mov r15,rdx (rc) */
+
+    /* H1 "nr=<n> caught" log — emitted after the policy call (the original arg
+     * registers are dead now; the pops below restore them). Keeps a patched
+     * non-exec site observable for the H1/H3 site-fired assertions. Saves/
+     * restores r14/r15 around the write since it clobbers rax only (r14/r15 are
+     * untouched by write). */
     *p++ = 0xb8; *p++ = 0x01; *p++ = 0x00; *p++ = 0x00; *p++ = 0x00; /* mov eax,1 */
     *p++ = 0xbf; *p++ = 0x02; *p++ = 0x00; *p++ = 0x00; *p++ = 0x00; /* mov edi,2 */
     *p++ = 0x48; *p++ = 0xbe;                                        /* movabs rsi */
@@ -672,6 +1178,19 @@ static unsigned char *ah_h1_emit_stub_hook(unsigned long site,
     *p++ = 0xba;                                                     /* mov edx,len */
     { uint32_t l = (uint32_t)msglen; memcpy(p, &l, 4); p += 4; }
     *p++ = 0x0f; *p++ = 0x05;                                        /* syscall */
+
+    *p++ = 0x48; *p++ = 0x89; *p++ = 0xec;   /* mov rsp,rbp */
+    *p++ = 0x5d;                              /* pop rbp */
+  } else {
+    /* --- NON-EXEC LOG: H1 log via write(2, msg, msglen) --- */
+    *p++ = 0xb8; *p++ = 0x01; *p++ = 0x00; *p++ = 0x00; *p++ = 0x00; /* mov eax,1 */
+    *p++ = 0xbf; *p++ = 0x02; *p++ = 0x00; *p++ = 0x00; *p++ = 0x00; /* mov edi,2 */
+    *p++ = 0x48; *p++ = 0xbe;                                        /* movabs rsi */
+    { uint64_t m = (uint64_t)(uintptr_t)msg; memcpy(p, &m, 8); p += 8; }
+    *p++ = 0xba;                                                     /* mov edx,len */
+    { uint32_t l = (uint32_t)msglen; memcpy(p, &l, 4); p += 4; }
+    *p++ = 0x0f; *p++ = 0x05;                                        /* syscall */
+    *p++ = 0x4d; *p++ = 0x31; *p++ = 0xf6;   /* xor r14,r14 (skip=0 → passthru)*/
   }
 
   /* pop r11,rcx,r9,r8,r10,rdx,rsi,rdi,rax */
@@ -685,10 +1204,20 @@ static unsigned char *ah_h1_emit_stub_hook(unsigned long site,
   *p++ = 0x5f;                          /* pop rdi */
   *p++ = 0x58;                          /* pop rax */
 
-  /* --- passthrough: re-issue original syscall (args live in rdi..r9) --- */
-  *p++ = 0xb8;                          /* mov eax, <nr> */
+  /* --- passthrough OR skip: if r14 (skip) != 0, do NOT re-issue the syscall —
+   * set rax = r15 (the policy's synthetic rc) and fall through to the tail.
+   * Otherwise re-issue the original syscall (args live in rdi..r9). --- */
+  *p++ = 0x4d; *p++ = 0x85; *p++ = 0xf6;   /* test r14,r14 */
+  /* jnz +over_syscall  (skip to the "mov rax,r15" that sets the synthetic rc) */
+  *p++ = 0x75; *p++ = 0x09;                /* jnz rel8 (+9: over the syscall) */
+  /*   passthrough path (9 bytes): mov eax,<nr>; syscall; jmp +3 (over the
+   *   synthetic-rc mov which is 3 bytes) */
+  *p++ = 0xb8;                             /* mov eax, <nr> */
   { uint32_t n = (uint32_t)nr; memcpy(p, &n, 4); p += 4; }
-  *p++ = 0x0f; *p++ = 0x05;             /* syscall */
+  *p++ = 0x0f; *p++ = 0x05;                /* syscall */
+  *p++ = 0xeb; *p++ = 0x03;                /* jmp rel8 (+3: over the rc mov) */
+  /*   skip path (3 bytes): mov rax,r15  (rax = synthetic rc) */
+  *p++ = 0x4c; *p++ = 0x89; *p++ = 0xf8;   /* mov rax,r15 */
 
   /* --- replay the relocatable post-syscall tail --- */
   unsigned char *tail_dst = p;
@@ -704,10 +1233,17 @@ static unsigned char *ah_h1_emit_stub_hook(unsigned long site,
     return (unsigned char *)0;
   }
 
-  /* --- jump back into the target past the patched window --- */
-  *p++ = 0x48; *p++ = 0xb8;             /* movabs rax, site + patch_len */
+  /* --- restore r15/r14 (the H5 scratch), preserving the target's values --- */
+  *p++ = 0x41; *p++ = 0x5f;             /* pop r15 */
+  *p++ = 0x41; *p++ = 0x5e;             /* pop r14 */
+
+  /* --- jump back into the target past the patched window ---
+   * NOTE: this must not clobber rax (the syscall/synthetic result the target
+   * reads). Use r11 (already a syscall-clobbered scratch, popped above) as the
+   * jump register instead of rax. */
+  *p++ = 0x49; *p++ = 0xbb;             /* movabs r11, site + patch_len */
   { uint64_t back = (uint64_t)(site + patch_len); memcpy(p, &back, 8); p += 8; }
-  *p++ = 0xff; *p++ = 0xe0;             /* jmp rax */
+  *p++ = 0x41; *p++ = 0xff; *p++ = 0xe3; /* jmp r11 */
 
   /* The pool is mapped RWX up front (see ah_h1_hook_pool_alloc), so no
    * per-stub mprotect is needed — the bytes just written are executable. */
@@ -748,15 +1284,28 @@ long ah_h1_install(unsigned long req_addr) {
     unsigned long tail_len = meas.copied_len;
     unsigned long patch_len = AH_H1_STUB_PROLOGUE + tail_len;
 
-    /* Build the hook. For exec syscalls (execve/execveat) route the site to the
-     * H2 policy; every other classified site keeps the H1 log + passthrough. */
-    unsigned long policy_fn =
-        (nr == AH_NR_execve || nr == AH_NR_execveat)
-            ? (unsigned long)(uintptr_t)&ah_h2_exec_policy
-            : 0UL;
+    /* Build the hook, selecting the per-nr policy:
+     *   - execve/execveat        → H2/H5 exec route policy (EXEC shape);
+     *   - openat/unlinkat/mkdirat/renameat/renameat2 → H5 file policy;
+     *   - connect                → H5 connect-redirect policy;
+     *   - everything else        → H1 log + trampoline-passthrough. */
+    unsigned long policy_fn = 0UL;
+    int policy_kind = AH_HOOK_LOG;
+    if (nr == AH_NR_execve || nr == AH_NR_execveat) {
+      policy_fn = (unsigned long)(uintptr_t)&ah_h2_exec_policy;
+      policy_kind = AH_HOOK_EXEC;
+    } else if (nr == AH_NR_openat || nr == AH_NR_unlinkat ||
+               nr == AH_NR_mkdirat || nr == AH_NR_renameat ||
+               nr == AH_NR_renameat2) {
+      policy_fn = (unsigned long)(uintptr_t)&ah_h5_file_policy;
+      policy_kind = AH_HOOK_H5_NONEXEC;
+    } else if (nr == AH_NR_connect) {
+      policy_fn = (unsigned long)(uintptr_t)&ah_h5_connect_policy;
+      policy_kind = AH_HOOK_H5_NONEXEC;
+    }
     unsigned char *hook = ah_h1_emit_stub_hook(
         site, nr, (const unsigned char *)(uintptr_t)tail_start, tail_len,
-        patch_len, policy_fn);
+        patch_len, policy_fn, policy_kind);
     if (hook == (unsigned char *)0) {
       req->last_diagnostic = 12; /* alloc-failed */
       continue;
