@@ -713,6 +713,7 @@ struct LegacySessionEventSummary {
     started_at: Option<DateTime<Utc>>,
     latest_event_at: Option<DateTime<Utc>>,
     status: Option<SessionStatus>,
+    status_at: Option<DateTime<Utc>>,
     agent: Option<AgentChoice>,
     task_prompt: Option<String>,
     workspace_path: Option<String>,
@@ -730,6 +731,7 @@ impl LegacySessionEventSummary {
         match event {
             SessionEvent::Status(status) => {
                 self.status = Some(status.status.clone());
+                self.status_at = session_event_datetime(event);
             }
             SessionEvent::Orchestration(orchestration)
                 if orchestration.kind.as_slice() == b"session_metadata" =>
@@ -1005,13 +1007,23 @@ fn reconcile_session_with_event_summary(
             Some(session.started_at.map_or(started_at, |current| current.min(started_at)));
     }
     let persisted_status_was_terminal = session_status_is_terminal(&session.status);
-    if !persisted_status_was_terminal {
+    let summary_status_is_newer_than_persisted_terminal = persisted_status_was_terminal
+        && summary
+            .status_at
+            .is_some_and(|status_at| session.ended_at.is_none_or(|ended_at| status_at > ended_at));
+    let mut adopted_summary_status = false;
+    if !persisted_status_was_terminal || summary_status_is_newer_than_persisted_terminal {
         if let Some(status) = summary.status.clone() {
             session.status = status;
+            adopted_summary_status = true;
         }
     }
     if session_status_is_terminal(&session.status) {
-        session.ended_at = session.ended_at.or(summary.latest_event_at).or(session.started_at);
+        session.ended_at = if adopted_summary_status {
+            summary.status_at.or(summary.latest_event_at).or(session.started_at)
+        } else {
+            session.ended_at.or(summary.latest_event_at).or(session.started_at)
+        };
     } else {
         session.ended_at = None;
     }
@@ -5676,6 +5688,14 @@ pub async fn get_session_logs(
 ) -> ServerResult<Response> {
     let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
 
+    if let Some(router) = state.executor_session_router.as_ref() {
+        if let Some(route) = router.route_session(&session_id).await {
+            if let Some(response) = try_dispatch_session_logs(&state, &route, &query).await? {
+                return Ok(response);
+            }
+        }
+    }
+
     let stored_logs = state.session_store.get_session_logs(&session_id, &query).await?;
     let event_logs = load_session_events(&state, &session_id)
         .await
@@ -5723,11 +5743,9 @@ fn session_log_level_to_domain(level: SessionLogLevel) -> LogLevel {
     }
 }
 
-// Retained for potential remote-executor use. No longer used to serve
-// `get_session_logs`: local log serving reads our own session_id-keyed AHR/SQL
-// events instead of the executor's native-session-file scan, which
-// cross-contaminated concurrent same-agent sessions.
-#[allow(dead_code)]
+// Remote executor sessions serve logs over pull-RPC. Local sessions still read
+// our own session_id-keyed AHR/SQL events instead of scanning native session
+// files, which cross-contaminated concurrent same-agent sessions.
 async fn try_dispatch_session_logs(
     state: &AppState,
     route: &crate::executor_routing::ExecutorRoute,
