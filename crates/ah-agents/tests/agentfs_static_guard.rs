@@ -75,7 +75,10 @@ fn build_static_pie(dir: &Path, musl: &str) -> Option<PathBuf> {
     if out.status.success() {
         Some(bin)
     } else {
-        eprintln!("SKIP: musl static-pie build failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        eprintln!(
+            "SKIP: musl static-pie build failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         None
     }
 }
@@ -87,11 +90,20 @@ fn agentfs_env() -> Vec<(String, String)> {
         "LD_PRELOAD"
     };
     vec![
-        (preload_var.to_string(), "/lib/libagentfs_interpose_shim.so".to_string()),
-        ("AGENTFS_INTERPOSE_SOCKET".to_string(), "/tmp/fs-forward.sock".to_string()),
+        (
+            preload_var.to_string(),
+            "/lib/libagentfs_interpose_shim.so".to_string(),
+        ),
+        (
+            "AGENTFS_INTERPOSE_SOCKET".to_string(),
+            "/tmp/fs-forward.sock".to_string(),
+        ),
         ("AGENTFS_INTERPOSE_REMOTE".to_string(), "1".to_string()),
         ("AGENTFS_INTERPOSE_ALLOWLIST".to_string(), "*".to_string()),
-        ("AGENTFS_INTERPOSE_WORKSPACE_ROOT".to_string(), "/work".to_string()),
+        (
+            "AGENTFS_INTERPOSE_WORKSPACE_ROOT".to_string(),
+            "/work".to_string(),
+        ),
     ]
 }
 

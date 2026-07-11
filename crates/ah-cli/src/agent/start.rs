@@ -2954,13 +2954,12 @@ impl AgentStartArgs {
                     // Dynamic agents fall straight through — byte-identical.
                     // @spec specs/Public/Static-Binary-Command-Interception.md (SBI-M4b sibling)
                     #[cfg(unix)]
-                    let static_immune = ah_core::agent_binary::AgentBinary::from_agent_type(
-                        &agent_software,
-                    )
-                    .map(|b| {
-                        ah_static_inject::is_ld_preload_immune_resolving_wrappers(&b.path)
-                    })
-                    .unwrap_or(false);
+                    let static_immune =
+                        ah_core::agent_binary::AgentBinary::from_agent_type(&agent_software)
+                            .map(|b| {
+                                ah_static_inject::is_ld_preload_immune_resolving_wrappers(&b.path)
+                            })
+                            .unwrap_or(false);
                     #[cfg(not(unix))]
                     let static_immune = false;
 

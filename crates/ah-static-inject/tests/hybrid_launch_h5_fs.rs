@@ -136,7 +136,10 @@ fn compile_static_pie(musl: &str, src: &Path, bin: &Path) -> bool {
     match out {
         Ok(o) if o.status.success() => true,
         Ok(o) => {
-            eprintln!("SKIP: musl build failed:\n{}", String::from_utf8_lossy(&o.stderr));
+            eprintln!(
+                "SKIP: musl build failed:\n{}",
+                String::from_utf8_lossy(&o.stderr)
+            );
             false
         }
         Err(e) => {
@@ -295,7 +298,11 @@ fn static_agent_agentfs_write_forwarded_by_run_hybrid_launch_no_host_leak() {
     // AGENTFS_INTERPOSE_SOCKET / AGENTFS_INTERPOSE_WORKSPACE_ROOT).
     let argv = vec![CString::new(fixture.to_str().unwrap()).unwrap()];
     let envp: Vec<CString> = vec![
-        CString::new(format!("PATH={}", std::env::var("PATH").unwrap_or_default())).unwrap(),
+        CString::new(format!(
+            "PATH={}",
+            std::env::var("PATH").unwrap_or_default()
+        ))
+        .unwrap(),
         CString::new(format!("AH_H5_FS_INTERPOSE_SOCKET={}", sock.display())).unwrap(),
         CString::new(format!("AH_H5_FS_INTERPOSE_PREFIX={}", prefix.display())).unwrap(),
     ];

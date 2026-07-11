@@ -1044,9 +1044,9 @@ pub fn agentfs_static_preload_guard(
         .iter()
         .find(|(k, _)| k == "AGENTFS_INTERPOSE_SOCKET")
         .map(|(_, v)| v.clone());
-    let has_agentfs_preload = extra_env.iter().any(|(k, v)| {
-        k == preload_var && v.to_ascii_lowercase().contains("agentfs_interpose")
-    });
+    let has_agentfs_preload = extra_env
+        .iter()
+        .any(|(k, v)| k == preload_var && v.to_ascii_lowercase().contains("agentfs_interpose"));
     let agentfs_socket = match (agentfs_socket, has_agentfs_preload) {
         (Some(sock), _) if !sock.is_empty() => sock,
         // No agentfs interpose configured for this agent → nothing to guard.
@@ -1079,9 +1079,7 @@ pub fn agentfs_static_preload_guard(
     // paths) to preserve the allowlist=* intent.
     let prefix = extra_env
         .iter()
-        .find(|(k, _)| {
-            k == "AGENTFS_INTERPOSE_WORKSPACE_ROOT" || k == "AH_H5_FS_INTERPOSE_PREFIX"
-        })
+        .find(|(k, _)| k == "AGENTFS_INTERPOSE_WORKSPACE_ROOT" || k == "AH_H5_FS_INTERPOSE_PREFIX")
         .map(|(_, v)| v.clone())
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "/".to_string());
@@ -1627,7 +1625,10 @@ mod tests {
                 native_preload_var().to_string(),
                 "/lib/libagentfs_interpose_shim.so".to_string(),
             ),
-            ("AGENTFS_INTERPOSE_SOCKET".to_string(), "/tmp/fs.sock".to_string()),
+            (
+                "AGENTFS_INTERPOSE_SOCKET".to_string(),
+                "/tmp/fs.sock".to_string(),
+            ),
             ("AGENTFS_INTERPOSE_REMOTE".to_string(), "1".to_string()),
         ];
         let guard = agentfs_static_preload_guard(self_exe.as_os_str(), &extra_env);

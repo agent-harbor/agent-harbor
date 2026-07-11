@@ -44,7 +44,11 @@ pub fn workspace_root() -> PathBuf {
 /// typically `<dir>/bin/<name>`. We try the well-known layouts in order and
 /// finally scan for a triple-suffixed binary before giving up.
 pub fn resolve_agent_binary_in_install(install_dir: &Path, tool: &str) -> Result<PathBuf> {
-    let ext_variants: &[&str] = if cfg!(windows) { &[".exe", ""] } else { &["", ".exe"] };
+    let ext_variants: &[&str] = if cfg!(windows) {
+        &[".exe", ""]
+    } else {
+        &["", ".exe"]
+    };
 
     let mut tried: Vec<PathBuf> = Vec::new();
     let mut probe = |candidate: PathBuf| -> Option<PathBuf> {
@@ -149,7 +153,10 @@ pub fn assert_agent_archive_recorded(
 pub fn require_agent_archive_dir(tool_slug: &str, version: &str) -> Result<PathBuf> {
     let dir = agent_archive_dir_for(tool_slug, version);
     assert_agent_archive_recorded(tool_slug, version, &dir).with_context(|| {
-        format!("locating recorded {tool_slug} {version} archive under {}", dir.display())
+        format!(
+            "locating recorded {tool_slug} {version} archive under {}",
+            dir.display()
+        )
     })?;
     Ok(dir)
 }

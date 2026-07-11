@@ -130,9 +130,8 @@ fn is_h5_nonexec_nr(nr: i64) -> bool {
 /// custom env.
 fn envp_lookup<'a>(envp: &'a [CString], key: &str) -> Option<&'a str> {
     let prefix = format!("{key}=");
-    envp.iter().find_map(|kv| {
-        kv.to_str().ok().and_then(|s| s.strip_prefix(&prefix))
-    })
+    envp.iter()
+        .find_map(|kv| kv.to_str().ok().and_then(|s| s.strip_prefix(&prefix)))
 }
 
 /// Whether SBI-H5 non-exec (file / connect) interposition is REQUESTED in the

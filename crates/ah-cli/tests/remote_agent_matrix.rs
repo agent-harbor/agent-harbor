@@ -1760,8 +1760,7 @@ fn real_agent_acp_cmd(
 
             // File-credentials Node preload (verbatim from cursor.rs) so cursor's
             // credential helper uses the XDG file path instead of the Keychain.
-            let preload_path =
-                cursor_home_dir.join("agent-harbor-file-credentials-preload.cjs");
+            let preload_path = cursor_home_dir.join("agent-harbor-file-credentials-preload.cjs");
             std::fs::write(
                 &preload_path,
                 r#"const os = require("node:os");

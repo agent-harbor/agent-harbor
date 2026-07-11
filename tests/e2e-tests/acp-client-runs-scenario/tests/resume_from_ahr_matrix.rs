@@ -1855,29 +1855,25 @@ async fn run_resume_from_ahr_claude_code_for_install(
     install_dir: &str,
 ) -> Result<()> {
     let install_path = PathBuf::from(install_dir);
-    let binary =
-        acp_client_runs_scenario::version_matrix::resolve_agent_binary_in_install(
-            &install_path,
-            "claude",
-        )?;
-    let archive_dir =
-        acp_client_runs_scenario::version_matrix::require_agent_archive_dir(
-            "claude-code",
-            version,
-        )?;
-    run_resume_from_ahr_claude_code_impl(binary, Some(version.to_string()), Some(archive_dir))
-        .await
+    let binary = acp_client_runs_scenario::version_matrix::resolve_agent_binary_in_install(
+        &install_path,
+        "claude",
+    )?;
+    let archive_dir = acp_client_runs_scenario::version_matrix::require_agent_archive_dir(
+        "claude-code",
+        version,
+    )?;
+    run_resume_from_ahr_claude_code_impl(binary, Some(version.to_string()), Some(archive_dir)).await
 }
 
 /// Multi-Version-Agent-Compatibility M7 per-install entry point for Codex.
 #[allow(dead_code)]
 async fn run_resume_from_ahr_codex_for_install(version: &str, install_dir: &str) -> Result<()> {
     let install_path = PathBuf::from(install_dir);
-    let binary =
-        acp_client_runs_scenario::version_matrix::resolve_agent_binary_in_install(
-            &install_path,
-            "codex",
-        )?;
+    let binary = acp_client_runs_scenario::version_matrix::resolve_agent_binary_in_install(
+        &install_path,
+        "codex",
+    )?;
     let archive_dir =
         acp_client_runs_scenario::version_matrix::require_agent_archive_dir("codex", version)?;
     run_resume_from_ahr_codex_impl(binary, Some(version.to_string()), Some(archive_dir)).await
