@@ -178,10 +178,25 @@ pub fn recognize(agent: QuestionAgent, screen: &Screen) -> Option<RecognizedQues
         // recorder pipe can answer it — an honest FALLBACK approval surface (RA-
         // OpenCode consent round-trip), NOT the structured `question` tool.
         QuestionAgent::OpenCode => recognize_approval_prompt(agent, &lines),
+        // Goose has NO structured question tool bridged to a native-TUI list (its
+        // elicitation is a schema form, not a scrapeable choice list). But under a
+        // gating `GOOSE_MODE` (`approve`/`smart_approve`) goose-cli renders an
+        // on-screen TOOL-CONFIRMATION prompt before running a gated tool — its
+        // genuine native consent surface. We recognize that approval gate as a
+        // Confirmation (like opencode/copilot), an honest FALLBACK approval surface
+        // (RA-Goose consent round-trip), NOT the structured question tool. Returns
+        // None when goose is not gating (no dialog), so goose stays "no
+        // structured-choice surface" for questions.
+        QuestionAgent::Goose => {
+            recognize_goose_tool_confirmation(&lines).map(|prompt| RecognizedQuestion {
+                agent,
+                prompt,
+                kind: RecognizedKind::Confirmation,
+            })
+        }
         // Grok asks structurally over a tool result (no native-TUI layout to
-        // scrape); Goose elicitation is a schema form, not a TUI list. No
-        // recognizer — honestly None, never a fake.
-        QuestionAgent::Goose | QuestionAgent::Grok => None,
+        // scrape). No recognizer — honestly None, never a fake.
+        QuestionAgent::Grok => None,
     }
 }
 
@@ -221,6 +236,20 @@ pub fn drive(recognized: &RecognizedQuestion, question: &QuestionSpec) -> Vec<Ke
     match (&recognized.kind, question.kind) {
         (RecognizedKind::Confirmation, QuestionKind::Confirmation) => {
             let yes = question.expected_answer.confirm.unwrap_or(false);
+            // Goose's tool-confirmation is a cliclack `select` (a vertical option
+            // list navigated with arrows + Enter), NOT a `(y/n)` text prompt — it
+            // does not accept a typed "y"/"n". Its options render in the order
+            // "Allow" (first, the default focus) / "Deny" / "Cancel" / "Always
+            // Allow" (captured first-hand from the goose 1.28.0 binary). So an
+            // affirmative answer is a bare Enter on the default-focused "Allow"; a
+            // negative answer moves Down once to "Deny" then Enter.
+            if recognized.agent == QuestionAgent::Goose {
+                return if yes {
+                    vec![Keystroke::Enter]
+                } else {
+                    vec![Keystroke::Down, Keystroke::Enter]
+                };
+            }
             vec![
                 Keystroke::Type(if yes { "y".into() } else { "n".into() }),
                 Keystroke::Enter,
@@ -793,6 +822,56 @@ fn recognize_opencode_permission_prompt(lines: &[String]) -> Option<String> {
         }
     }
     Some("Permission required".to_string())
+}
+
+/// Recognize goose-cli's interactive tool-confirmation (approval) dialog.
+///
+/// Under a gating `GOOSE_MODE` (`approve` / `smart_approve`), goose-cli renders a
+/// cliclack `select` prompt before running a tool it does not auto-approve. The
+/// on-screen strings (captured first-hand from the goose 1.28.0 binary —
+/// goose-cli's tool-confirmation UI) are:
+///   - the question line "Goose would like to call the above tool, do you allow?"
+///     (or the shorter "Do you allow this tool call?"), and
+///   - a vertical option list "Allow" / "Deny" / "Cancel" / "Always Allow"
+///     (labels "Allow the tool call once" / "Deny the tool call" / "Cancel the AI
+///     response and tool call" / "Always allow the tool call").
+///
+/// Unlike opencode's boxed "Permission required" or copilot's numbered list, this
+/// is a cliclack select with an affirmative "Allow" and a negative "Deny". We
+/// require the goose question line together with the Allow+Deny option pair so an
+/// incidental "Allow" in help text never matches. Returns the question line (the
+/// pending-approval prompt) as evidence. Width-agnostic: we scan for the marker
+/// substrings across the whole screen, tolerating wrap/truncation.
+fn recognize_goose_tool_confirmation(lines: &[String]) -> Option<String> {
+    let joined = lines.join("\n");
+    let lower = joined.to_ascii_lowercase();
+
+    // Goose's tool-confirmation question line (either phrasing).
+    let has_question = lower.contains("would like to call the above tool")
+        || lower.contains("do you allow this tool call");
+    // The affirmative option ("Allow" / "Allow the tool call once").
+    let has_allow = lower.contains("allow");
+    // A negative option confirms this is an approval gate, not incidental text.
+    let has_deny = lower.contains("deny");
+
+    if !(has_question && has_allow && has_deny) {
+        return None;
+    }
+
+    // Prefer the explicit question line as the carried prompt.
+    for line in lines {
+        let cleaned = line.trim();
+        let cl = cleaned.to_ascii_lowercase();
+        if cl.contains("would like to call the above tool")
+            || cl.contains("do you allow this tool call")
+        {
+            let stripped = cleaned.trim_matches(|c| "│╭╮╰╯─┃┏┓┗┛━◇◆●○◍◐> ".contains(c)).trim();
+            if !stripped.is_empty() {
+                return Some(stripped.to_string());
+            }
+        }
+    }
+    Some("Goose would like to call the above tool, do you allow?".to_string())
 }
 
 /// Recognize Amp's native "Approval Required" tool-permission dialog.

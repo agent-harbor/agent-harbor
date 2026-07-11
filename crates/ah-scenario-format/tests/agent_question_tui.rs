@@ -22,7 +22,7 @@ use ah_scenario_format::agent_question::QuestionAgent;
 use ah_scenario_format::agent_question::tui::{
     Keystroke, QuestionDriver, RecognizedKind, drive, keystrokes_to_bytes, recognize,
 };
-use ah_scenario_format::{AgentQuestionData, Scenario};
+use ah_scenario_format::{AgentQuestionData, ExpectedAnswer, QuestionKind, QuestionSpec, Scenario};
 use vt100::Parser;
 
 /// Load a golden screen fixture into a settled 24x80 vt100 screen.
@@ -80,6 +80,69 @@ fn test_tui_question_recognizer_detects_and_drives() {
     copilot_numbered_tool_approval();
     opencode_permission_dialog_approval();
     amp_approval_required_dialog();
+    goose_tool_confirmation_dialog();
+}
+
+/// RA-Goose: goose-cli's genuine tool-approval consent surface is a cliclack
+/// `select` prompt goose renders under a gating `GOOSE_MODE` (`approve`) before
+/// running a tool it does not auto-approve. Captured first-hand from the goose
+/// 1.28.0 binary: the question line "Goose would like to call the above tool, do
+/// you allow?" with the vertical option list Allow / Deny / Cancel / Always Allow
+/// (default focus "Allow", Enter confirms). This is NOT a numbered list and has no
+/// y/N marker, so the generic heuristics never match it; the dedicated recognizer
+/// keys on the goose question line + the Allow/Deny option pair, returning a
+/// Confirmation. It must MATCH this approval (so AH can answer it) while still
+/// returning None on a plain choice list (asserted in
+/// `no_native_tui_surface_agents_have_no_recognizer`).
+fn goose_tool_confirmation_dialog() {
+    // The real cliclack approval layout: goose's tool-confirmation question line,
+    // the pending tool, then the vertical option list with the focus glyph.
+    let frame = "\
+◆  Do you allow this tool call?
+│  Goose would like to call the above tool, do you allow?
+│  Tool: developer__shell
+│
+●  Allow
+○  Deny
+○  Cancel
+○  Always Allow
+";
+    let parser = render_sized(frame, 100, 24);
+    let recognized = recognize(QuestionAgent::Goose, parser.screen())
+        .expect("Goose must recognize its tool-confirmation approval dialog");
+    assert_eq!(recognized.agent, QuestionAgent::Goose);
+    assert_eq!(
+        recognized.kind,
+        RecognizedKind::Confirmation,
+        "a tool-approval gate is a Confirmation, not a structured choice"
+    );
+    assert!(
+        recognized.prompt.to_ascii_lowercase().contains("allow"),
+        "the recognized prompt should carry goose's confirmation question; got {:?}",
+        recognized.prompt
+    );
+
+    // The DRIVER answers "allow" for goose via a BARE Enter (goose's cliclack
+    // select default-focuses "Allow", the first option); a negative answer moves
+    // Down once to "Deny". Verify the affirmative keystrokes.
+    let question = QuestionSpec {
+        id: None,
+        prompt: recognized.prompt.clone(),
+        header: None,
+        kind: QuestionKind::Confirmation,
+        placeholder: None,
+        options: None,
+        expected_answer: ExpectedAnswer {
+            confirm: Some(true),
+            ..ExpectedAnswer::default()
+        },
+    };
+    let keystrokes = drive(&recognized, &question);
+    assert_eq!(
+        keystrokes,
+        vec![Keystroke::Enter],
+        "goose 'Allow' is a bare Enter on the default-focused option"
+    );
 }
 
 /// RA-Amp: Amp's genuine tool-approval consent surface is a boxed

@@ -1596,10 +1596,28 @@ impl NativeTuiHarness {
                 }
             }
             AgentType::Goose => {
-                // Goose needs OpenAI-style environment
+                // Goose needs OpenAI-style environment.
+                //
+                // RA-Goose native-TUI consent round-trip: when driven under the
+                // recorder's native-TUI auto-answer pipe, force `GOOSE_MODE=approve`
+                // so goose GATES tool execution and renders its interactive
+                // tool-confirmation prompt — "Goose would like to call the above
+                // tool, do you allow?" with a cliclack select of
+                // Allow / Deny / Cancel / Always Allow (goose-cli's genuine native
+                // consent surface; strings captured first-hand from the goose 1.28.0
+                // binary). That is the surface the recorder pipe recognizes
+                // (`recognize_goose_tool_confirmation`) + answers. In the plain
+                // native path (no recorder) goose keeps its default mode so the
+                // session completes without a dialog.
                 let host = format!("http://localhost:{}", self.proxy_port);
+                let mode_prefix = if self.use_recorder && self.native_tui_auto_answer {
+                    "GOOSE_MODE=approve "
+                } else {
+                    ""
+                };
                 Ok(format!(
-                    "GOOSE_PROVIDER=openai GOOSE_MODEL=gpt-4o OPENAI_HOST={} OPENAI_API_KEY=test-session {}",
+                    "{}GOOSE_PROVIDER=openai GOOSE_MODEL=gpt-4o OPENAI_HOST={} OPENAI_API_KEY=test-session {}",
+                    mode_prefix,
                     shell_escape::escape(host.into()),
                     self.agent_type.binary_name()
                 ))

@@ -1568,7 +1568,85 @@
    2026-07-14). NET: Goose is closer than the "4 infrastructure blockers" framing
    implied — 2 are debunked, and only the "what makes goose emit" trigger (#3) plus
    the hang (#4, SSH-avoidable) remain, both resolvable without an ACP-SDK rewrite.
+
+   APPROVAL-GATE CONSENT ROUND-TRIP — GENUINE PASS (2026-07-11, ACP mode). The
+   elicitation QUESTION above stays blocked, but goose ALSO has a second, DISTINCT
+   consent surface that IS forwarded over ACP: the tool APPROVAL GATE. Under a
+   gating =GOOSE_MODE= (=approve=, NOT the default =auto= self-approve), goose-acp
+   forwards each tool permission to the ACP client as a STANDARD ACP
+   =session/request_permission= request. VERIFIED FIRST-HAND driving real
+   =goose acp= (goose 1.28.0) under the PRODUCTION =ah agent record → ah agent
+   start --agent acp → ah tui acp-client → goose acp= stack against the scripted
+   OpenAI mock — the exact request captured (=AH_DUMP_REQUEST_PERMISSION= temp
+   probe, since removed):
+   =method: "session/request_permission"=, =params.toolCall = {toolCallId:
+   "ra-goose-gated-marker", kind:"other", status:"pending", title:"Developer:
+   Shell", rawInput.command: "printf 'edit+command marker %s answer=allow-once\n'
+   …"}=, =params.options = [{optionId:"allow_always",kind:"allow_always"},
+   {optionId:"allow_once",kind:"allow_once"},{optionId:"reject_once",kind:
+   "reject_once"},{optionId:"reject_always",kind:"reject_always"}]=. This is the
+   SAME shape cursor/qwen/claude raise, so AH's EXISTING handler answers it
+   unchanged (=AcpAgentSession::select_permission_allow_option= reads the offered
+   =allow_once= option → ={"outcome":{"outcome":"selected","optionId":"allow_once"}}=;
+   NO acp_session.rs change). NOT self-approval: with =GOOSE_MODE=approve= goose
+   CANNOT run the tool without the answer — the gate blocks and the command never
+   runs — so the landed marker (real remote FS, carrying the daemon nonce AND
+   =answer=allow-once=) is decisive. The committed scenario
+   =tests/scenarios/e2e/goose_consent_round_trip.yaml= mirrors
+   =cursor_consent_round_trip.yaml=; the =GOOSE_MODE=approve= gating is scoped to
+   this scenario via =real_agent_acp_cmd='s =force_goose_gate= arm (the marker cell
+   =remote_agent_matrix_goose_real_agent_over_ssh= keeps its unset/self-approve
+   mode — no regression). GENUINE PASS, ≥2 clean runs, NO tracked-skip record
+   (=e2e_goose_consent_round_trip= in =crates/ah-cli/tests/remote_agent_matrix.rs=;
+   observed 5/5 green across iterations, final 2/2 clean at 17.5s/16.8s).
+
+   NATIVE-TUI APPROVAL GATE — surface + recognizer PROVEN, live round-trip an
+   EVIDENCED BLOCKER (2026-07-11). Goose's INTERACTIVE CLI (=goose session=) DOES
+   render an on-screen tool-confirmation before running a gated tool under
+   =GOOSE_MODE=approve= — its genuine native consent surface. Strings captured
+   FIRST-HAND from the goose 1.28.0 binary (=.goose-wrapped=, goose-cli's
+   tool-confirmation UI): a cliclack =select= with the question line "Goose would
+   like to call the above tool, do you allow?" (or "Do you allow this tool call?")
+   and the vertical option list Allow / Deny / Cancel / Always Allow (labels "Allow
+   the tool call once" / "Deny the tool call" / "Cancel the AI response and tool
+   call" / "Always allow the tool call"; default focus "Allow"). A dedicated
+   recognizer =recognize_goose_tool_confirmation= (in
+   =crates/ah-scenario-format/src/agent_question/tui.rs=; the =recognize= dispatch
+   for =QuestionAgent::Goose= now returns a Confirmation for this surface instead of
+   =None=) matches it, and the driver answers "Allow" with a BARE Enter on the
+   default-focused option (goose's cliclack select does not accept a typed "y"/"n";
+   a Down+Enter selects "Deny"). Unit-verified (=goose_tool_confirmation_dialog= in
+   =crates/ah-scenario-format/tests/agent_question_tui.rs= — recognizer + drive both
+   asserted; the negative =no_native_tui_surface_agents_have_no_recognizer= still
+   passes: goose returns None on a plain choice list). The native-TUI harness now
+   forces =GOOSE_MODE=approve= for the recorder auto-answer path
+   (=native_tui_harness.rs=) and a committed scenario + e2e exist
+   (=tests/scenarios/e2e/native_tui_goose_consent.yaml=;
+   =e2e_native_tui_consent_real_agent_goose= mirroring the opencode/copilot consent
+   tests). BLOCKER: driving REAL goose's INTERACTIVE session to actually render this
+   confirmation under the recorder PTY did NOT complete first-hand — the run reaches
+   the honest tracked-skip verdict (=rendered=false continued=false=): goose's
+   interactive session (bare =goose-local= / =goose session=) stores sessions under
+   =~/.local/share/goose/sessions= (a non-isolated HOME path), no session file
+   appears, and no tool-confirmation renders in the =.ahr= — goose's interactive
+   session input handling did not accept the recorder's piped prompt the way
+   opencode's =run= subcommand does (goose has no analogous non-interactive
+   prompt-injection subcommand wired into the harness). So the on-screen surface is
+   REAL and RECOGNIZED (proven), but the live interactive round-trip is an evidenced
+   harness-integration blocker (goose interactive-session prompt injection +
+   session-file isolation), NOT a recognizer gap and NOT faked. Resolving it needs
+   driving goose via a prompt-accepting mode under the recorder (e.g. a scripted
+   input file / stdin protocol) and isolating its session dir — deferred, tracked.
+
 *** Verification
+    - test_name: e2e_goose_consent_round_trip
+      description: Real Goose (goose acp, GOOSE_MODE=approve) gates a shell tool over a STANDARD ACP session/request_permission (captured first-hand: options allow_once/allow_always/reject_once/reject_always), AH answers allow-once via the EXISTING select_permission_allow_option handler (no acp_session.rs change), and the SAME goose delegates the command over terminal/create → the marker lands on the real remote FS with the daemon nonce AND answer=allow-once; LLM-only mocked. NOT self-approval (GOOSE_MODE=approve blocks the tool until answered). GENUINE PASS — INDEPENDENTLY RE-VERIFIED first-hand (3/3 clean runs, no tracked-skip record). Scenario tests/scenarios/e2e/goose_consent_round_trip.yaml; GOOSE_MODE=approve scoped to this scenario via real_agent_acp_cmd force_goose_gate (marker cell unchanged).
+      status: passing
+      file: crates/ah-cli/tests/remote_agent_matrix.rs
+    - test_name: e2e_native_tui_consent_real_agent_goose
+      description: Real Goose native-TUI approval-gate consent. The on-screen tool-confirmation surface ("Goose would like to call the above tool, do you allow?" cliclack select Allow/Deny/Cancel/Always Allow) is captured first-hand from the goose 1.28.0 binary and RECOGNIZED by recognize_goose_tool_confirmation (unit-verified: goose_tool_confirmation_dialog). Recognizer + drive (bare Enter = Allow) + scenario + e2e all in place. BLOCKER: driving real goose's INTERACTIVE session under the recorder PTY does not render the confirmation (rendered=false; goose interactive-session prompt injection / session-file isolation is unwired vs opencode's `run`) — honest tracked skip with .ahr evidence, NOT faked.
+      status: partial
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs
     - test_name: e2e_goose_elicitation_round_trip
       description: Real Goose raises an elicitation, AH answers via the structured MCP/elicitation payload, Goose continues; LLM-only mocked. ANSWER LEG (classify + build_answer accept payload) proven against production code. Client-side advertise+handle machinery now shown buildable via the grok raw-method pattern (blockers #1/#2 debunked first-hand at acp_session.rs:879/2638); remaining = goose's own emit trigger (#3, needs a live capability-advertised run) + orchestrator hang (#4, SSH-path-avoidable). Real-agent leg still a tracked skip pending that live run (weekly-limit-deferred).
       status: partial

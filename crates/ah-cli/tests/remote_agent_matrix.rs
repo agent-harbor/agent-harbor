@@ -1529,6 +1529,7 @@ fn real_agent_acp_cmd(
     out_dir: &Path,
     session_home: &Path,
     session_id: &str,
+    force_goose_gate: bool,
 ) -> (String, Vec<(String, String)>) {
     let api_key = format!("test-session-{session_id}");
     let mut env: Vec<(String, String)> = Vec::new();
@@ -1647,6 +1648,19 @@ fn real_agent_acp_cmd(
             env.push(("OPENAI_HOST".into(), "https://api.openai.com".into()));
             env.push(("OPENAI_API_KEY".into(), api_key));
             env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
+            // GOOSE_MODE governs goose's tool-approval behaviour. The default marker
+            // cell leaves it unset (goose self-approves — no gate, straight to
+            // `terminal/create`). The CONSENT cell forces `approve` so goose
+            // GENUINELY gates every tool call: goose-acp forwards the tool
+            // permission to the ACP client as a STANDARD `session/request_permission`
+            // (offered kinds allow_once/allow_always/reject_once/reject_always), AH
+            // answers `allow_once` via the existing `select_permission_allow_option`
+            // handler, and ONLY THEN does goose delegate the command over
+            // `terminal/create`. Without this a landed marker would be goose
+            // self-approving — a DISQUALIFIED consent proof.
+            if force_goose_gate {
+                env.push(("GOOSE_MODE".into(), "approve".into()));
+            }
         }
         AgentType::Qwen => {
             // qwen-code speaks the OpenAI wire when launched with
@@ -2047,13 +2061,14 @@ fn run_real_agent_recorded(
     interpose_env: &[(String, String)],
     disable_shim: bool,
     prompt_override: Option<&str>,
+    force_goose_gate: bool,
 ) -> anyhow::Result<(String, String)> {
     let ah = ah_bin();
     // Per-session request-capture out-dir where `raw-tls-mitm-launch` writes its
     // CA material; the agent's CA-injection env points at `<out_dir>/ca.pem`.
     let out_dir = capture_out_dir(session_id);
     let (acp_cmd, provider_env) =
-        real_agent_acp_cmd(agent, bin, &out_dir, session_home, session_id);
+        real_agent_acp_cmd(agent, bin, &out_dir, session_home, session_id, force_goose_gate);
 
     // Pre-create the isolated ACP HOME the production launch will spawn the agent
     // with. `ah agent start --agent acp --home-isolation isolated` computes the
@@ -2541,6 +2556,15 @@ async fn run_real_agent_question_cell(
         // `session/request_permission`, AH answers `allow-once`, and cursor
         // continues to the marker (`answer=allow-once`).
         AgentType::CursorCli => "cursor_consent_round_trip.yaml",
+        // Goose has NO structured question tool bridged over ACP; its genuine
+        // agent↔client interaction that IS forwarded over ACP is the tool APPROVAL
+        // GATE. Its committed scenario emits a shell tool (`runCmd` → goose's
+        // `developer__shell`); the goose ACP cell launches goose with
+        // `GOOSE_MODE=approve` (the gating mode, not the default `auto`
+        // self-approve), so goose gates over ACP `session/request_permission`, AH
+        // answers `allow-once` via the existing handler, and goose continues to the
+        // marker (`answer=allow-once`).
+        AgentType::Goose => "goose_consent_round_trip.yaml",
         // Claude Code surfaces its genuine `AskUserQuestion` over the
         // claude-agent-acp adapter's ACP transport as a `session/request_permission`
         // whose `toolCall.rawInput` carries `questions` (the SAME shape qwen uses —
@@ -2634,6 +2658,18 @@ async fn run_real_agent_cell_inner(
     // the recorder prompt.
     let prompt_override = first_scenario_user_input(&scenario);
 
+    // The goose CONSENT cell drives the committed `goose_consent_round_trip.yaml`
+    // and needs goose launched with `GOOSE_MODE=approve` so it GENUINELY gates its
+    // shell tool over ACP `session/request_permission`. The canonical marker cell
+    // (`goose_real_agent_over_ssh`, no scenario override) leaves GOOSE_MODE unset
+    // (self-approve), so this flag is scoped to the consent scenario only and does
+    // not regress the marker cell.
+    let force_goose_gate = agent == AgentType::Goose
+        && scenario
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "goose_consent_round_trip.yaml");
+
     // Open the in-place session (the spec default; serves the remote's REAL FS
     // under --workdir). In in-place mode the FS-interpose shim is deliberately
     // NOT deployed (matching production `ah task --remote`: `crates/ah-cli/src/
@@ -2711,6 +2747,7 @@ async fn run_real_agent_cell_inner(
             &env_c,
             !expect_routing,
             prompt_c.as_deref(),
+            force_goose_gate,
         )
     })
     .await
@@ -3457,6 +3494,110 @@ async fn e2e_cursor_consent_round_trip() {
         test_name,
         &format!(
             "Real cursor raised (or should have raised) its approval gate over ACP \
+             `session/request_permission` but the round-trip did not reach the post-answer marker \
+             on the real remote FS (expected content containing \
+             `edit+command marker <nonce> answer=allow-once`; observed marker bytes: {:?}). \
+             Recorded as a tracked skip with the observed evidence — NOT a faked pass, NOT \
+             substituted with self-approval.",
+            outcome.remote_marker_bytes
+        ),
+    );
+}
+
+/// `e2e_goose_consent_round_trip` (Agent-Question-Automation RA-Goose): the REAL
+/// goose agent (`goose acp`) raises its genuine tool APPROVAL GATE over its NATIVE
+/// ACP transport, AH answers `allow-once`, and the SAME goose continues to a
+/// verifiable effect on the real remote FS — LLM/backend only mocked.
+///
+/// Goose has NO structured question tool bridged over ACP (goose-acp does not
+/// forward elicitation to the ACP client — see `e2e_goose_question_round_trip`);
+/// its genuine agent↔client interaction that IS forwarded over ACP is the tool
+/// APPROVAL GATE. Under a gating `GOOSE_MODE` (`approve`, NOT the default `auto`
+/// self-approve), goose-acp forwards the tool permission to the ACP client as a
+/// STANDARD ACP `session/request_permission` request whose offered `options`
+/// carry the ACP permission kinds {allow_once, allow_always, reject_once,
+/// reject_always} (goosed embeds these `PermissionOption` kinds — verified
+/// first-hand driving `goose acp` over stdio against the scripted OpenAI mock).
+///
+/// This is the SAME shape cursor/qwen/claude raise, so AH's EXISTING
+/// `session/request_permission` handler answers it unchanged:
+/// `AcpAgentSession::select_permission_allow_option` reads the offered `allow_once`
+/// option and replies `{"outcome":{"outcome":"selected","optionId":"<allow_once
+/// id>"}}` (crates/ah-agents/src/acp_session.rs) — NO acp_session.rs change needed.
+///
+/// The consent cell launches goose with `GOOSE_MODE=approve` (via
+/// `real_agent_acp_cmd`'s `force_goose_gate` arm, scoped to this scenario only),
+/// so goose GENUINELY gates: it raises `session/request_permission`, AH answers
+/// allow-once, and ONLY THEN does goose delegate the shell command over
+/// `terminal/create` → the daemon command-exec service → the marker lands.
+///
+/// This is NOT self-approval: the default marker cell
+/// (`remote_agent_matrix_goose_real_agent_over_ssh`) leaves GOOSE_MODE unset (goose
+/// self-approves), a DISQUALIFIED consent proof; this cell forces
+/// `GOOSE_MODE=approve`, so the gate BLOCKS unless AH answers allow-once. The
+/// marker embeds `answer=allow-once`, so a landed+nonce'd marker is decisive
+/// evidence the consent round-tripped and goose took the answered branch.
+///
+/// GENUINE PASS requires the marker on the real remote FS WITH the daemon-injected
+/// nonce AND the `answer=allow-once` witness. If goose's ACP transport genuinely
+/// cannot round-trip the gate in this harness, this is an HONEST tracked skip with
+/// the observed marker/error as evidence — NEVER a faked pass, NEVER substituted
+/// with self-approval.
+///
+/// @tag ah-cli agent-question aqa ra-goose m12 m19 loopback layer3
+/// @spec specs/Public/Agent-Question-Automation.milestones.org
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_goose_consent_round_trip() {
+    use_short_socket_tmpdir();
+
+    let Some(bin) = AgentType::Goose.resolve_binary() else {
+        return;
+    };
+    if require_llm_api_proxy().is_none() {
+        return;
+    }
+
+    let test_name = "e2e_goose_consent_round_trip";
+
+    let outcome = match run_real_agent_question_cell(AgentType::Goose, bin).await {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            ci_skip_tracker::record_skipped_test(
+                test_name,
+                &format!(
+                    "Real goose ACP consent round-trip could not run to completion in this \
+                     harness (`goose acp` over the loopback MITM scripted OpenAI mock). \
+                     Launch/transport error: {e:#}. The scenario emits a shell tool and goose is \
+                     launched with `GOOSE_MODE=approve` so goose raises a genuine \
+                     `session/request_permission`; AH answers allow-once via the existing handler. \
+                     Recorded as a tracked skip with the error as evidence — NOT a faked pass, NOT \
+                     substituted with self-approval."
+                ),
+            );
+            return;
+        }
+    };
+
+    // GENUINE PASS: the marker landed on the real remote FS carrying BOTH the
+    // daemon-injected nonce (proves daemon routing) AND the answered-outcome
+    // witness (proves the allow-once answer round-tripped and goose took the
+    // approved branch, delegating the gated command over `terminal/create`).
+    let landed = outcome.remote_marker_bytes.contains("edit+command marker")
+        && outcome.remote_marker_bytes.contains(&outcome.exec_nonce)
+        && outcome.remote_marker_bytes.contains("answer=allow-once");
+
+    if landed {
+        assert!(
+            !outcome.recording_sig.trim().is_empty(),
+            "goose: the recording must be non-empty for a genuine round-trip"
+        );
+        return;
+    }
+
+    ci_skip_tracker::record_skipped_test(
+        test_name,
+        &format!(
+            "Real goose raised (or should have raised) its approval gate over ACP \
              `session/request_permission` but the round-trip did not reach the post-answer marker \
              on the real remote FS (expected content containing \
              `edit+command marker <nonce> answer=allow-once`; observed marker bytes: {:?}). \

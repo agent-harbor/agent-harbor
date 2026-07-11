@@ -1,0 +1,82 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Agent-Question-Automation RA-Goose — real Goose approval-gate consent round-trip
+# over its NATIVE ACP transport (`goose acp`).
+#
+# Goose (1.28.0) has no named STRUCTURED question tool surfaced over ACP; its
+# genuine agent↔client interaction that IS bridged over ACP is the tool APPROVAL
+# GATE. When Goose runs in a gating GOOSE_MODE (`approve`, NOT `auto`), goose-acp
+# forwards the tool-permission request to the ACP client as a STANDARD ACP
+# `session/request_permission` request carrying the offered options
+# {allow_once, allow_always, reject_once, reject_always} (goose's ACP permission
+# option kinds — verified first-hand driving `goose acp` over stdio against the
+# scripted OpenAI mock; goosed embeds the allow_once/allow_always/reject_once/
+# reject_always PermissionOption kinds).
+#
+# The scenario scripts a shell tool (`runCmd` → goose's builtin
+# `developer__shell`). Because the goose ACP cell launches goose with
+# `GOOSE_MODE=approve` (the gating mode, NOT the default `auto` self-approve),
+# goose GENUINELY gates: it raises `session/request_permission` to AH, AH answers
+# with the offered `allow_once` option (`AcpAgentSession::
+# select_permission_allow_option` reads the offered allow_once kind and replies
+# `{"outcome":{"outcome":"selected","optionId":"<allow_once id>"}}` — the SAME
+# handler cursor/qwen/claude use, NO acp_session.rs change needed), and ONLY THEN
+# does goose delegate the shell command over ACP `terminal/create` → the daemon
+# command-exec service → the marker lands on the real remote FS.
+#
+# This is NOT self-approval: under `GOOSE_MODE=approve` goose does NOT auto-run
+# the tool. Without AH's allow_once answer the gate blocks and the command never
+# runs, so a landed marker is decisive evidence the consent round-tripped.
+#
+# Only the LLM/backend is mocked (the scripted LLM API Proxy serving goose's
+# OpenAI chat-completions wire, reached via the loopback MITM connect-redirect);
+# the goose binary is real.
+#
+# The marker (m12_marker.txt) + "edit+command marker <NONCE>" content mirror the
+# canonical real-agent marker idiom so the same real-remote-FS probe +
+# daemon-nonce assertion apply; `answer=allow-once` embeds the answered outcome so
+# a landed+nonce'd marker is decisive evidence the consent round-tripped and goose
+# took the approved branch.
+
+name: goose_consent_round_trip
+description: 'Real Goose gates a shell command over ACP session/request_permission (GOOSE_MODE=approve); AH answers allow-once; Goose continues and lands a marker on the real remote FS'
+tags: [acp, agent-question, aqa, ra-goose, ssh-remote-sessions, m12]
+
+server:
+  mode: mock
+
+timeline:
+  # User asks goose to run a command that its approval policy will gate.
+  - userInputs:
+      - relativeTime: 0
+        input: 'Create the marker file and read it back'
+
+  # Goose narrates before running the tool.
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'I will run the command to create and read the marker file.'
+
+  # The shell tool → goose's `developer__shell`. Under GOOSE_MODE=approve goose
+  # raises ACP `session/request_permission` and delegates the command over
+  # `terminal/create` ONLY after AH answers allow-once, at which point the marker
+  # lands. The marker embeds the daemon-injected AH_REMOTE_EXEC_NONCE (proves
+  # daemon routing) AND the answered outcome (answer=allow-once).
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: ra-goose-gated-marker
+      args:
+        cmd: "printf 'edit+command marker %s answer=allow-once\\n' \"$AH_REMOTE_EXEC_NONCE\" > 'm12_marker.txt'; printf 'READBACK '; cat 'm12_marker.txt'; printf 'DONE\\n'"
+      result: 'READBACK edit+command marker\nDONE'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'Done. Created and read the marker file after approval.'
+
+  - complete: true
+
+expect:
+  exitCode: 0
