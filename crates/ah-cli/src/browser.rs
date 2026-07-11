@@ -94,6 +94,8 @@ enum DoctorCanaryMode {
     Local,
 }
 
+const DOCTOR_CANARY_START_URL: &str = "about:blank";
+
 impl DoctorCanaryMode {
     fn from_env() -> Self {
         if std::env::var("AH_BROWSER_DOCTOR_CANARY_MODE").as_deref() == Ok("local") {
@@ -3020,7 +3022,7 @@ async fn run_electron_session_open_canary(
         profile_root,
         json!({
             "headless": true,
-            "startUrl": "data:text/html,<title>ah-browser-doctor</title><body>ok</body>",
+            "startUrl": DOCTOR_CANARY_START_URL,
             "timeout": timeout.as_millis() as u64,
             "width": 800,
             "height": 600,
@@ -3212,6 +3214,19 @@ mod tests {
             let size = fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
             format!("log={} size={} bytes", self.path.display(), size)
         }
+    }
+
+    #[test]
+    fn doctor_canary_start_url_uses_supported_navigation_scheme() {
+        let mut log = TestLog::new("doctor_canary_start_url_uses_supported_navigation_scheme");
+        log.record(format!("start_url={DOCTOR_CANARY_START_URL}"));
+
+        assert_eq!(
+            DOCTOR_CANARY_START_URL,
+            "about:blank",
+            "browser doctor canary must use a sessionOpen-supported navigation URL; {}",
+            log.failure_context()
+        );
     }
 
     #[test]
