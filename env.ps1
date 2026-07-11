@@ -805,6 +805,51 @@ New-Item -ItemType Directory -Force -Path $playwrightBrowsersDir | Out-Null
 $env:PLAYWRIGHT_BROWSERS_PATH = $playwrightBrowsersDir
 Ensure-MsvcSdkEnvironment -LlvmBinDir $llvmBin -MsvcToolsVersion $msvcToolsVersion -WindowsSdkVersion $windowsSdkVersion
 
+# M2 (Multi-Version Agent Compatibility): publish the semicolon-joined list of
+# ABSOLUTE install directories, one per version, that the M4 test matrix reads
+# to iterate every installed version of claude-code and codex. The lists come
+# from the plural DIY_{CODEX,CLAUDE_CODE}_VERSIONS keys in toolchain-versions.env
+# (see specs/Public/Multi-Version-Agent-Compatibility.milestones.org). The
+# singular DIY_*_VERSION pin is always included so the "default shim" version
+# is guaranteed to appear.
+#
+# Published unconditionally — an empty string when no versions are installed is
+# fine; downstream consumers must handle that shape. Runs AFTER the DIY sync
+# check block above so the install-dir paths are real by the time we read them.
+# Missing per-version dirs surface as a Write-Warning and are dropped from the
+# published list, so consumers see only paths that actually exist.
+function Get-InstalledAgentDirs {
+  param(
+    [hashtable]$Versions,
+    [string]$PluralKey,
+    [string]$SingularValue,
+    [string]$InstallRootPath,
+    [string]$Subdir,
+    [string]$Label
+  )
+  $list = @()
+  if ($Versions.ContainsKey($PluralKey) -and -not [string]::IsNullOrWhiteSpace($Versions[$PluralKey])) {
+    $list = @($Versions[$PluralKey].Split(",") | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
+  }
+  if (-not [string]::IsNullOrWhiteSpace($SingularValue) -and ($list -notcontains $SingularValue)) {
+    $list = @($SingularValue) + $list
+  }
+  $dirs = @()
+  foreach ($ver in $list) {
+    $dir = Join-Path $InstallRootPath (Join-Path $Subdir $ver)
+    if (-not (Test-Path $dir)) {
+      Write-Warning "$Label $ver install dir is missing: $dir (re-run scripts\windows-devenv\windows-diy-sync.ps1)"
+      continue
+    }
+    $dirs += $dir
+  }
+  return $dirs
+}
+$codexInstalledDirs = Get-InstalledAgentDirs -Versions $versions -PluralKey "DIY_CODEX_VERSIONS" -SingularValue $codexVersion -InstallRootPath $InstallRoot -Subdir "codex" -Label "codex"
+$claudeCodeInstalledDirs = Get-InstalledAgentDirs -Versions $versions -PluralKey "DIY_CLAUDE_CODE_VERSIONS" -SingularValue $claudeCodeVersion -InstallRootPath $InstallRoot -Subdir "claude-code" -Label "claude-code"
+$env:AH_INSTALLED_CODEX_VERSIONS = ($codexInstalledDirs -join ";")
+$env:AH_INSTALLED_CLAUDE_CODE_VERSIONS = ($claudeCodeInstalledDirs -join ";")
+
 & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $envScriptsDir "windows-diy-mark-used.ps1") -InstallRoot $InstallRoot | Out-Null
 if ($Gc) {
   & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $envScriptsDir "windows-diy-gc.ps1") -InstallRoot $InstallRoot | Out-Null
@@ -831,3 +876,5 @@ if ($Command.Count -gt 0) {
 Write-Host "DIY environment active."
 Write-Host "RUSTUP_HOME=$env:RUSTUP_HOME"
 Write-Host "CARGO_HOME=$env:CARGO_HOME"
+Write-Host "AH_INSTALLED_CODEX_VERSIONS=$env:AH_INSTALLED_CODEX_VERSIONS"
+Write-Host "AH_INSTALLED_CLAUDE_CODE_VERSIONS=$env:AH_INSTALLED_CLAUDE_CODE_VERSIONS"

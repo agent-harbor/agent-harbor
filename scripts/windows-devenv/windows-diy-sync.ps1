@@ -418,6 +418,30 @@ $codexVersion = $versions["DIY_CODEX_VERSION"]
 $codexAcpVersion = $versions["DIY_CODEX_ACP_VERSION"]
 $claudeCodeVersion = $versions["DIY_CLAUDE_CODE_VERSION"]
 $claudeCodeAcpVersion = $versions["DIY_CLAUDE_CODE_ACP_VERSION"]
+# M2 (Multi-Version Agent Compatibility) — parse the plural version LISTS.
+# DIY_CODEX_VERSIONS / DIY_CLAUDE_CODE_VERSIONS enumerate the rolling
+# two-month superset of installed versions; the singular DIY_*_VERSION
+# above stays the "default shim" that PATH resolves for interactive use.
+# The plural list drives the multi-install loop below. It MUST always
+# contain the singular pin — if it doesn't, we prepend it defensively so
+# the singular install/shim path stays populated even on a stale env file.
+function Get-VersionList {
+  param(
+    [hashtable]$Versions,
+    [string]$Key,
+    [string]$SingularValue
+  )
+  $result = @()
+  if ($Versions.ContainsKey($Key) -and -not [string]::IsNullOrWhiteSpace($Versions[$Key])) {
+    $result = @($Versions[$Key].Split(",") | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
+  }
+  if (-not [string]::IsNullOrWhiteSpace($SingularValue) -and ($result -notcontains $SingularValue)) {
+    $result = @($SingularValue) + $result
+  }
+  return $result
+}
+$codexVersions = Get-VersionList -Versions $versions -Key "DIY_CODEX_VERSIONS" -SingularValue $codexVersion
+$claudeCodeVersions = Get-VersionList -Versions $versions -Key "DIY_CLAUDE_CODE_VERSIONS" -SingularValue $claudeCodeVersion
 $gooseVersion = $versions["DIY_GOOSE_VERSION"]
 # Built-in compilation benchmarks: MinGW gcc (Nim csources), Ninja
 # (LLVM subset / Chromium autoninja), depot_tools (Chromium). These are
@@ -1507,24 +1531,56 @@ if ($opencodeDir) {
 }
 
 # -- codex (openai/codex) ------------------------------------------------
-# The upstream zip bundles three exes (main + sandbox-setup + command-runner)
-# named after the target triple.  We expose the main exe as both `codex` and
-# `codex.exe` via a `.cmd` shim so the launcher tests can find it on PATH.
-if ($codexDir) {
+# M2 (Multi-Version Agent Compatibility): loop DIY_CODEX_VERSIONS and install
+# every version in the list under $InstallRoot/codex/<version>/ so the M4
+# test matrix can iterate them. The singular DIY_CODEX_VERSION still drives
+# which install dir the `codex.exe` shim in <customToolsDir> points to;
+# additional versions land as siblings, resolved by explicit path in tests.
+#
+# Per-version SHA lookup convention (see the spec's M2 section):
+#   CODEX_SHA256_<VER-with-underscores-instead-of-dots>_<TRIPLE>
+#     e.g. CODEX_SHA256_0_131_0_X86_64_PC_WINDOWS_MSVC
+# For backward compatibility with entries added before M2, the LEGACY
+# un-versioned key CODEX_SHA256_<TRIPLE> is still accepted when the version
+# equals the singular DIY_CODEX_VERSION pin. Any additional version added
+# to DIY_CODEX_VERSIONS MUST carry the per-version key or the sync fails
+# loud with an actionable diagnostic.
+if ($codexVersions.Count -gt 0) {
   $codexTriple = $targets.Rust
   $codexAsset = "codex-$codexTriple.exe.zip"
-  $codexShaKey = "CODEX_SHA256_" + $codexTriple.Replace("-", "_").ToUpperInvariant()
-  $codexUrl = "https://github.com/openai/codex/releases/download/rust-v$codexVersion/$codexAsset"
-  $codexMainExe = Join-Path $codexDir ("codex-$codexTriple.exe")
-  $codexSha = Get-RequiredSha256 -Versions $versions -Key $codexShaKey
-  Install-ZipAsset -Url $codexUrl -Sha256 $codexSha -Label $codexAsset -DestDir $codexDir -SentinelExe $codexMainExe
-  if (-not (Test-Path $codexMainExe)) {
-    throw "codex main exe not found at $codexMainExe after codex sync."
+  $codexTripleUpper = $codexTriple.Replace("-", "_").ToUpperInvariant()
+  $legacyCodexShaKey = "CODEX_SHA256_" + $codexTripleUpper
+  foreach ($ver in $codexVersions) {
+    if ([string]::IsNullOrWhiteSpace($ver)) { continue }
+    $verDir = Join-Path $InstallRoot "codex\$ver"
+    Ensure-Dir $verDir
+    $verUnderscored = $ver.Replace(".", "_").Replace("-", "_")
+    $perVerShaKey = "CODEX_SHA256_${verUnderscored}_${codexTripleUpper}"
+    $shaKey = $null
+    if ($versions.ContainsKey($perVerShaKey) -and -not [string]::IsNullOrWhiteSpace($versions[$perVerShaKey])) {
+      $shaKey = $perVerShaKey
+    } elseif ($ver -eq $codexVersion -and $versions.ContainsKey($legacyCodexShaKey) -and -not [string]::IsNullOrWhiteSpace($versions[$legacyCodexShaKey])) {
+      # Legacy un-versioned key is only accepted for the singular pin;
+      # this preserves compatibility with pre-M2 toolchain-versions.env.
+      $shaKey = $legacyCodexShaKey
+    } else {
+      throw "Missing SHA256 for codex ${ver}: expected '$perVerShaKey' in toolchain-versions.env (legacy key '$legacyCodexShaKey' is only accepted when the version equals DIY_CODEX_VERSION=$codexVersion)."
+    }
+    $codexUrl = "https://github.com/openai/codex/releases/download/rust-v$ver/$codexAsset"
+    $codexMainExe = Join-Path $verDir ("codex-$codexTriple.exe")
+    $codexSha = Get-RequiredSha256 -Versions $versions -Key $shaKey
+    Install-ZipAsset -Url $codexUrl -Sha256 $codexSha -Label "codex $ver ($codexAsset)" -DestDir $verDir -SentinelExe $codexMainExe
+    if (-not (Test-Path $codexMainExe)) {
+      throw "codex main exe not found at $codexMainExe after codex sync (version $ver)."
+    }
+    Write-Host "codex $ver installed at $verDir"
+    # The `codex` shim in <customToolsDir> points to the singular pin only —
+    # interactive use resolves the default. Extra versions are surfaced to
+    # the test matrix via AH_INSTALLED_CODEX_VERSIONS (published in env.ps1).
+    if ($ver -eq $codexVersion) {
+      Install-ExeShim -ShimName "codex" -TargetExe $codexMainExe
+    }
   }
-  # Tests look up `codex` (launcher-commands::launcher_basic) and `codex-acp`
-  # is provided separately by the codex-acp package below. The launcher_basic
-  # test only requires `codex`.
-  Install-ExeShim -ShimName "codex" -TargetExe $codexMainExe
 }
 
 # -- codex-acp (zed-industries/codex-acp) --------------------------------
@@ -1545,21 +1601,59 @@ if ($codexAcpDir) {
 }
 
 # -- claude-code (anthropics/claude-code) --------------------------------
-# Upstream's zip contains a single `claude.exe`.  Tests look up `claude`
-# (session_format_scenarios.rs etc.) and `claude-code` (older alias).
-if ($claudeCodeDir) {
+# M2 (Multi-Version Agent Compatibility): loop DIY_CLAUDE_CODE_VERSIONS and
+# install every version in the list under $InstallRoot/claude-code/<version>/
+# so the M4 test matrix can iterate them. The singular DIY_CLAUDE_CODE_VERSION
+# still drives which install dir the `claude.exe` shim in <customToolsDir>
+# points to; additional versions land as siblings, resolved by explicit path
+# in tests.
+#
+# Per-version SHA lookup convention (see the spec's M2 section):
+#   CLAUDE_CODE_SHA256_<VER-with-underscores-instead-of-dots>_<WIN32-VARIANT>
+#     e.g. CLAUDE_CODE_SHA256_2_1_180_WIN32_X64
+# For backward compatibility with entries added before M2, the LEGACY
+# un-versioned key CLAUDE_CODE_SHA256_<WIN32-VARIANT> is still accepted when
+# the version equals the singular DIY_CLAUDE_CODE_VERSION pin. Any additional
+# version added to DIY_CLAUDE_CODE_VERSIONS MUST carry the per-version key or
+# the sync fails loud with an actionable diagnostic.
+if ($claudeCodeVersions.Count -gt 0) {
   $claudeCodeArchTag = if ($targets.Rust -eq "aarch64-pc-windows-msvc") { "win32-arm64" } else { "win32-x64" }
-  $claudeCodeShaKey = if ($targets.Rust -eq "aarch64-pc-windows-msvc") { "CLAUDE_CODE_SHA256_WIN32_ARM64" } else { "CLAUDE_CODE_SHA256_WIN32_X64" }
+  $claudeCodeArchKey = if ($targets.Rust -eq "aarch64-pc-windows-msvc") { "WIN32_ARM64" } else { "WIN32_X64" }
   $claudeCodeAsset = "claude-$claudeCodeArchTag.zip"
-  $claudeCodeUrl = "https://github.com/anthropics/claude-code/releases/download/v$claudeCodeVersion/$claudeCodeAsset"
-  $claudeCodeExe = Join-Path $claudeCodeDir "claude.exe"
-  $claudeCodeSha = Get-RequiredSha256 -Versions $versions -Key $claudeCodeShaKey
-  Install-ZipAsset -Url $claudeCodeUrl -Sha256 $claudeCodeSha -Label $claudeCodeAsset -DestDir $claudeCodeDir -SentinelExe $claudeCodeExe
-  if (-not (Test-Path $claudeCodeExe)) {
-    throw "claude.exe not found at $claudeCodeExe after claude-code sync."
+  $legacyClaudeShaKey = "CLAUDE_CODE_SHA256_${claudeCodeArchKey}"
+  foreach ($ver in $claudeCodeVersions) {
+    if ([string]::IsNullOrWhiteSpace($ver)) { continue }
+    $verDir = Join-Path $InstallRoot "claude-code\$ver"
+    Ensure-Dir $verDir
+    $verUnderscored = $ver.Replace(".", "_").Replace("-", "_")
+    $perVerShaKey = "CLAUDE_CODE_SHA256_${verUnderscored}_${claudeCodeArchKey}"
+    $shaKey = $null
+    if ($versions.ContainsKey($perVerShaKey) -and -not [string]::IsNullOrWhiteSpace($versions[$perVerShaKey])) {
+      $shaKey = $perVerShaKey
+    } elseif ($ver -eq $claudeCodeVersion -and $versions.ContainsKey($legacyClaudeShaKey) -and -not [string]::IsNullOrWhiteSpace($versions[$legacyClaudeShaKey])) {
+      # Legacy un-versioned key is only accepted for the singular pin;
+      # this preserves compatibility with pre-M2 toolchain-versions.env.
+      $shaKey = $legacyClaudeShaKey
+    } else {
+      throw "Missing SHA256 for claude-code ${ver}: expected '$perVerShaKey' in toolchain-versions.env (legacy key '$legacyClaudeShaKey' is only accepted when the version equals DIY_CLAUDE_CODE_VERSION=$claudeCodeVersion)."
+    }
+    $claudeCodeUrl = "https://github.com/anthropics/claude-code/releases/download/v$ver/$claudeCodeAsset"
+    $claudeCodeExe = Join-Path $verDir "claude.exe"
+    $claudeCodeSha = Get-RequiredSha256 -Versions $versions -Key $shaKey
+    Install-ZipAsset -Url $claudeCodeUrl -Sha256 $claudeCodeSha -Label "claude-code $ver ($claudeCodeAsset)" -DestDir $verDir -SentinelExe $claudeCodeExe
+    if (-not (Test-Path $claudeCodeExe)) {
+      throw "claude.exe not found at $claudeCodeExe after claude-code sync (version $ver)."
+    }
+    Write-Host "claude-code $ver installed at $verDir"
+    # The `claude`/`claude-code` shims in <customToolsDir> point to the
+    # singular pin only — interactive use resolves the default. Extra
+    # versions are surfaced to the test matrix via
+    # AH_INSTALLED_CLAUDE_CODE_VERSIONS (published in env.ps1).
+    if ($ver -eq $claudeCodeVersion) {
+      Install-ExeShim -ShimName "claude" -TargetExe $claudeCodeExe
+      Install-ExeShim -ShimName "claude-code" -TargetExe $claudeCodeExe
+    }
   }
-  Install-ExeShim -ShimName "claude" -TargetExe $claudeCodeExe
-  Install-ExeShim -ShimName "claude-code" -TargetExe $claudeCodeExe
 }
 
 # -- claude-code-acp (@zed-industries/claude-code-acp on npm) ------------
@@ -1731,6 +1825,8 @@ if (-not [string]::IsNullOrWhiteSpace($winfspVersion)) {
   Write-Host "WinFsp: $winfspVersion"
 }
 Write-Host "AI agents: opencode=$opencodeVersion codex=$codexVersion codex-acp=$codexAcpVersion claude-code=$claudeCodeVersion claude-code-acp=$claudeCodeAcpVersion goose=$gooseVersion"
+Write-Host "codex versions (M2 rolling window): $($codexVersions -join ', ')"
+Write-Host "claude-code versions (M2 rolling window): $($claudeCodeVersions -join ', ')"
 if (-not [string]::IsNullOrWhiteSpace($mingwGccVersion)) {
   Write-Host "MinGW gcc (bench-nim): $mingwGccVersion"
 }
