@@ -79,6 +79,10 @@ endpoints:
     scenarios: [complete-rest-m8-branch-divergence, complete-rest-m9-task-details-snapshot-diff]
   - endpoint: GET /api/v1/branches/{id}/files/{path}
     scenarios: [complete-rest-m8-branch-divergence, complete-rest-m18-cli-blackbox-against-server]
+  - endpoint: PUT /api/v1/branches/{id}/files/{path}
+    scenarios: [e2e_branchfs_tree_mutations]
+  - endpoint: DELETE /api/v1/branches/{id}/files/{path}
+    scenarios: [e2e_branchfs_tree_mutations]
   - endpoint: POST /api/v1/branches/{id}/directories/{path}
     scenarios: [e2e_branchfs_tree_mutations]
   - endpoint: POST /api/v1/branches/{id}/moves
@@ -88,6 +92,8 @@ endpoints:
   - endpoint: DELETE /api/v1/branches/{id}
     scenarios: [complete-rest-m8-branch-divergence]
   - endpoint: PUT /api/v1/snapshots/{id}/files/{path}
+    scenarios: [e2e_branchfs_readonly_rejections]
+  - endpoint: DELETE /api/v1/snapshots/{id}/files/{path}
     scenarios: [e2e_branchfs_readonly_rejections]
   - endpoint: POST /api/v1/snapshots/{id}/directories/{path}
     scenarios: [e2e_branchfs_readonly_rejections]
@@ -463,6 +469,8 @@ endpoints:
     scenarios: [complete-rest-telegram-chat-m2-deep-link-onboarding]
   - endpoint: POST /api/v1/chat/{network}/webhook/{secret}
     scenarios: [complete-rest-telegram-chat-m4-webhook-transport]
+  - endpoint: GET /api/v1/chat/{network}/webhook/{secret}
+    scenarios: [whatsapp_m1_verification_handshake]
   - endpoint: PUT /api/v1/channels/{id}/profile
     scenarios: [complete-rest-telegram-chat-m5-branded-bots]
   - endpoint: PUT /api/v1/channels/{id}/commands
@@ -501,6 +509,8 @@ endpoints:
   # GitLab-channel routes.
   - endpoint: POST /api/v1/chat/gitlab/webhook-rescue/{param}
     scenarios: [complete-rest-gitlab-channel-webhook-rescue]
+  - endpoint: GET /api/v1/chat/gitlab/install
+    scenarios: [complete-rest-gitlab-channel-oauth-install]
   - endpoint: POST /api/v1/chat/gitlab/install
     scenarios: [complete-rest-gitlab-channel-oauth-install]
   - endpoint: GET /api/v1/chat/gitlab/oauth-callback

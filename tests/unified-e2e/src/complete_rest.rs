@@ -922,17 +922,23 @@ fn implemented_endpoints_from_server_rs(path: &Path) -> Result<BTreeSet<Endpoint
             continue;
         };
 
-        let snippet = lines[idx..std::cmp::min(idx + 8, lines.len())].join("\n");
+        let Some(snippet) = extract_route_call(&lines[idx..]) else {
+            continue;
+        };
         let Some(route_path) = extract_route_path(&snippet) else {
             continue;
         };
-        let Some(method) = extract_route_method(&snippet) else {
+        let methods = extract_route_methods(&snippet);
+        if methods.is_empty() {
             continue;
-        };
-        endpoints.insert(Endpoint {
-            method: method.to_string(),
-            path: normalize_path(&format!("{prefix}{route_path}")),
-        });
+        }
+        let normalized_path = normalize_path(&format!("{prefix}{route_path}"));
+        for method in methods {
+            endpoints.insert(Endpoint {
+                method: method.to_string(),
+                path: normalized_path.clone(),
+            });
+        }
     }
 
     anyhow::ensure!(
@@ -1131,7 +1137,49 @@ fn extract_route_path(snippet: &str) -> Option<String> {
     Some(rest[..second_quote].to_string())
 }
 
-fn extract_route_method(snippet: &str) -> Option<&'static str> {
+/// Return exactly one balanced `.route(...)` expression.
+///
+/// Router registrations are commonly formatted across several lines, and a
+/// single path can chain multiple methods (for example `get(...).post(...)`).
+/// A fixed line window either truncates long registrations or leaks methods
+/// from the following route, so track parentheses while respecting strings.
+fn extract_route_call(lines: &[&str]) -> Option<String> {
+    let source = lines.join("\n");
+    let marker = ".route(";
+    let start = source.find(marker)?;
+    let mut depth = 0_u32;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for (offset, ch) in source[start..].char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+
+        match ch {
+            '"' => in_string = true,
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(source[start..start + offset + ch.len_utf8()].to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    None
+}
+
+fn extract_route_methods(snippet: &str) -> Vec<&'static str> {
     [
         ("get(", "GET"),
         ("post(", "POST"),
@@ -1140,9 +1188,9 @@ fn extract_route_method(snippet: &str) -> Option<&'static str> {
         ("delete(", "DELETE"),
     ]
     .into_iter()
-    .filter_map(|(needle, method)| snippet.find(needle).map(|idx| (idx, method)))
-    .min_by_key(|(idx, _)| *idx)
+    .filter(|(needle, _)| snippet.contains(needle))
     .map(|(_, method)| method)
+    .collect()
 }
 
 fn normalize_path(path: &str) -> String {
