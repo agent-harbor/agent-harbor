@@ -111,6 +111,14 @@ const NR_MKDIRAT: i64 = 258;
 const NR_UNLINKAT: i64 = 263;
 const NR_RENAMEAT: i64 = 264;
 const NR_RENAMEAT2: i64 = 316;
+/// SBI-F1: the byte-lifecycle syscalls a forwarded openat implies. A write/close
+/// (and best-effort read) on a synthetic fd minted at openat time must be caught
+/// at ITS OWN patched site so the actual file bytes reach the AgentFS daemon by
+/// handle. The in-tracee policy fast-passes any fd NOT in its synthetic table,
+/// so patching these sites is harmless for unrelated I/O.
+const NR_READ: i64 = 0;
+const NR_WRITE: i64 = 1;
+const NR_CLOSE: i64 = 3;
 
 /// True when the site's `nr` is a SBI-H5 non-exec interpose target (file
 /// mutation or connect). The installer only meaningfully patches these when the
@@ -119,7 +127,15 @@ const NR_RENAMEAT2: i64 = 316;
 fn is_h5_nonexec_nr(nr: i64) -> bool {
     matches!(
         nr,
-        NR_CONNECT | NR_OPENAT | NR_MKDIRAT | NR_UNLINKAT | NR_RENAMEAT | NR_RENAMEAT2
+        NR_CONNECT
+            | NR_OPENAT
+            | NR_MKDIRAT
+            | NR_UNLINKAT
+            | NR_RENAMEAT
+            | NR_RENAMEAT2
+            | NR_READ
+            | NR_WRITE
+            | NR_CLOSE
     )
 }
 

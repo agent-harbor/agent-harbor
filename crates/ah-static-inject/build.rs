@@ -34,6 +34,7 @@ fn main() {
     for f in [
         "csrc/stackable_linux_bodypatch.c",
         "csrc/h1_installer.c",
+        "csrc/agentfs_fs_client.c",
         "csrc/h3_backstop.c",
         "csrc/h1_freestanding.c",
         "csrc/VENDORED.md",
@@ -79,6 +80,7 @@ fn main() {
         ])
         .arg(&shim_so)
         .arg(csrc.join("h1_installer.c"))
+        .arg(csrc.join("agentfs_fs_client.c"))
         .arg(csrc.join("h3_backstop.c"))
         .arg(csrc.join("stackable_linux_bodypatch.c"))
         .arg(csrc.join("h1_freestanding.c"))

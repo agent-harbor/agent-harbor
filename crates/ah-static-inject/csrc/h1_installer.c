@@ -580,6 +580,22 @@ long ah_h2_exec_policy(long nr, long a1, long a2, long a3, long a4) {
 #define AH_NR_mkdirat  258
 #define AH_NR_renameat2 316
 
+/* SBI-F1 AgentFS FsRequest client (agentfs_fs_client.c). These forward the file
+ * lifecycle (openat with write intent → Create/Open; write → Write; close →
+ * Close; read → Read best-effort) to a REAL AgentFS interpose daemon over the
+ * authoritative agentfs-proto SSZ wire, so file BYTES land in the overlay by
+ * handle. `*skip`/`*rc` mirror ah_h5_ctl: skip!=0 → do not re-issue the local
+ * syscall, use `rc` as the result. */
+extern void fsc_openat_forward(const char *sock, const char *path, long flags,
+                               long *skip, long *rc);
+extern void fsc_write_forward(int fd, const unsigned char *buf, long len,
+                              long *skip, long *rc);
+extern void fsc_read_forward(int fd, unsigned char *buf, long len,
+                             long *skip, long *rc);
+extern void fsc_close_forward(int fd, long *skip, long *rc);
+extern void fsc_pathop_forward(const char *sock, unsigned char sel,
+                               const char *path, long *skip, long *rc);
+
 /* File open flags (x86_64/Linux) that make an openat a WRITE/create. */
 #define AH_O_WRONLY 0x1
 #define AH_O_RDWR   0x2
@@ -642,70 +658,6 @@ static int ah_starts_with(const char *s, const char *prefix) {
   return 1;
 }
 
-/* Forward a file-mutating op to the interpose socket, mirroring how the
- * agentfs-interpose-shim forwards an FsRequest. For H5's proof the mock
- * interpose server just RECORDS the op; the wire is a simple length-prefixed
- * line: 4-byte LE length || "<opname> <path>". Returns 1 on a successful
- * round-trip (the server acked), 0 on any error. All raw-syscall. */
-static int ah_h5_fs_forward(struct ah_arena *a, const char *sock_path,
-                            const char *opname, const char *path) {
-  if (!sock_path || !sock_path[0]) return 0;
-  long fd = stackable_linux_raw_syscall6(AH_NR_socket, AH_AF_UNIX,
-                                         AH_SOCK_STREAM, 0, 0, 0, 0);
-  if (fd < 0) return 0;
-  int ok = 0;
-
-  long tv[2]; tv[0] = 0; tv[1] = 500000;
-  (void)stackable_linux_raw_syscall6(AH_NR_setsockopt, fd, AH_SOL_SOCKET,
-                                     AH_SO_RCVTIMEO, (long)(uintptr_t)tv,
-                                     (long)sizeof(tv), 0);
-  (void)stackable_linux_raw_syscall6(AH_NR_setsockopt, fd, AH_SOL_SOCKET,
-                                     AH_SO_SNDTIMEO, (long)(uintptr_t)tv,
-                                     (long)sizeof(tv), 0);
-
-  unsigned char *sa = (unsigned char *)ah_arena_alloc(a, 128);
-  if (!sa) goto done;
-  unsigned long sa_len = ah_build_sockaddr_un(sa, sock_path);
-  if (sa_len == 0) goto done;
-  if (stackable_linux_raw_syscall6(AH_NR_connect, fd, (long)(uintptr_t)sa,
-                                   (long)sa_len, 0, 0, 0) < 0)
-    goto done;
-
-  unsigned long oplen = ah_strlen(opname);
-  unsigned long plen = ah_strlen(path);
-  unsigned long body = oplen + 1 + plen; /* "<op> <path>" */
-  unsigned char *msg = (unsigned char *)ah_arena_alloc(a, 4 + body);
-  if (!msg) goto done;
-  msg[0] = (unsigned char)(body & 0xff);
-  msg[1] = (unsigned char)((body >> 8) & 0xff);
-  msg[2] = (unsigned char)((body >> 16) & 0xff);
-  msg[3] = (unsigned char)((body >> 24) & 0xff);
-  unsigned long o = 4;
-  for (unsigned long i = 0; i < oplen; i++) msg[o++] = (unsigned char)opname[i];
-  msg[o++] = ' ';
-  for (unsigned long i = 0; i < plen; i++) msg[o++] = (unsigned char)path[i];
-
-  {
-    unsigned long total = 4 + body, sent = 0;
-    while (sent < total) {
-      long w = ah_sc3(AH_NR_write, fd, (long)(uintptr_t)(msg + sent),
-                      (long)(total - sent));
-      if (w <= 0) goto done;
-      sent += (unsigned long)w;
-    }
-  }
-  /* Read a 1-byte ack (server writes 'K'). */
-  {
-    unsigned char ack = 0;
-    long r = ah_sc3(AH_NR_read, fd, (long)(uintptr_t)&ack, 1);
-    if (r == 1 && ack == 'K') ok = 1;
-  }
-
-done:
-  (void)ah_sc1(AH_NR_close, fd);
-  return ok;
-}
-
 /* The file-mutating-syscall interposition policy. `nr` is the file syscall
  * number; the remaining args are the LIVE syscall registers at the site.
  * Argument layout (x86_64):
@@ -725,25 +677,62 @@ struct ah_h5_ctl ah_h5_file_policy(long nr, long a1, long a2, long a3, long a4,
 struct ah_h5_ctl ah_h5_file_policy(long nr, long a1, long a2, long a3, long a4,
                                     long a5) {
   struct ah_h5_ctl pass = {0, 0};
+  (void)a4; (void)a5;
+
+  /* --- FAST PATH: write/read/close on a fd we minted at openat time. These
+   * carry NO path and MUST stay cheap for the (overwhelmingly common) case of a
+   * fd we do NOT own — the fsc_*_forward table lookup fails instantly and
+   * returns *skip=0 (passthrough) without reading /proc/self/environ or opening
+   * a socket. Only a fd in our synthetic table is forwarded to the daemon. --- */
+  if (nr == AH_NR_write) {
+    long skip = 0, rc = 0;
+    fsc_write_forward((int)a1, (const unsigned char *)(uintptr_t)a2, a3,
+                      &skip, &rc);
+    struct ah_h5_ctl ctl = {skip, rc};
+    return ctl;
+  }
+  if (nr == AH_NR_read) {
+    long skip = 0, rc = 0;
+    fsc_read_forward((int)a1, (unsigned char *)(uintptr_t)a2, a3, &skip, &rc);
+    struct ah_h5_ctl ctl = {skip, rc};
+    return ctl;
+  }
+  if (nr == AH_NR_close) {
+    long skip = 0, rc = 0;
+    fsc_close_forward((int)a1, &skip, &rc);
+    struct ah_h5_ctl ctl = {skip, rc};
+    return ctl;
+  }
+
+  /* --- PATH-BASED ops: openat (byte lifecycle) + mkdirat/unlinkat (metadata).
+   * These need the interpose socket + prefix from the environ. --- */
   const char *path;
-  int is_mutation;
+  unsigned char pathop_sel = 0;  /* non-zero → a Mkdir/Unlink metadata op */
+  int is_open;
 
   if (nr == AH_NR_openat) {
     path = (const char *)(uintptr_t)a2;   /* rsi = pathname */
     long flags = a3;                      /* rdx = flags */
-    is_mutation =
-        (flags & (AH_O_WRONLY | AH_O_RDWR | AH_O_CREAT)) != 0;
-  } else if (nr == AH_NR_unlinkat || nr == AH_NR_mkdirat) {
+    /* Only WRITE-intent opens are forwarded (a read-only open of a workspace
+     * file must still resolve locally so unrelated reads are unaffected). */
+    if ((flags & (AH_O_WRONLY | AH_O_RDWR | AH_O_CREAT)) == 0) return pass;
+    is_open = 1;
+  } else if (nr == AH_NR_mkdirat) {
     path = (const char *)(uintptr_t)a2;   /* rsi = pathname */
-    is_mutation = 1;
+    pathop_sel = 0x06;                    /* FsRequest::Mkdir */
+    is_open = 0;
+  } else if (nr == AH_NR_unlinkat) {
+    path = (const char *)(uintptr_t)a2;   /* rsi = pathname */
+    pathop_sel = 0x07;                    /* FsRequest::Unlink */
+    is_open = 0;
   } else if (nr == AH_NR_renameat || nr == AH_NR_renameat2) {
-    path = (const char *)(uintptr_t)a2;   /* rsi = oldpath */
-    is_mutation = 1;
+    /* No FsRequest rename verb exists in agentfs-proto; a prefix-scoped rename
+     * is passed through to the local FS (documented deferral). */
+    return pass;
   } else {
     return pass;                          /* not a file-mutating nr */
   }
-  (void)a1; (void)a4; (void)a5;
-  if (!is_mutation || !path) return pass;
+  if (!path) return pass;
 
   struct ah_arena arena;
   if (!ah_arena_init(&arena, 1 << 17)) return pass; /* 128 KiB scratch */
@@ -756,27 +745,17 @@ struct ah_h5_ctl ah_h5_file_policy(long nr, long a1, long a2, long a3, long a4,
   /* Only redirect paths under the interpose prefix; others land locally. */
   if (!ah_starts_with(path, prefix)) return pass;
 
-  const char *opname =
-      (nr == AH_NR_openat)   ? "openat"
-    : (nr == AH_NR_unlinkat) ? "unlinkat"
-    : (nr == AH_NR_mkdirat)  ? "mkdirat"
-    : (nr == AH_NR_renameat) ? "renameat"
-                             : "renameat2";
-
-  if (!ah_h5_fs_forward(&arena, sock, opname, path)) return pass;
-
-  /* Redirected: SKIP the local syscall. Synthetic success rc:
-   *   openat → a benign fd (open /dev/null so callers get a real writable fd);
-   *   others → 0 (success). Opening /dev/null keeps the caller's subsequent
-   *   write(fd,…) harmless — the real bytes were already recorded remotely. */
-  struct ah_h5_ctl skip = {1, 0};
-  if (nr == AH_NR_openat) {
-    const char devnull[] = "/dev/null";
-    long dfd = ah_sc3(AH_NR_openat, -100 /*AT_FDCWD*/,
-                      (long)(uintptr_t)devnull, AH_O_WRONLY);
-    skip.rc = (dfd >= 0) ? dfd : 0;
+  long skip = 0, rc = 0;
+  if (is_open) {
+    /* Forward the open to the REAL AgentFS daemon (Create/Open over the
+     * agentfs-proto SSZ wire), record the fd→handle mapping, and return the
+     * synthetic fd so the agent's subsequent write(fd)/close(fd) name it. */
+    fsc_openat_forward(sock, path, a3, &skip, &rc);
+  } else {
+    fsc_pathop_forward(sock, pathop_sel, path, &skip, &rc);
   }
-  return skip;
+  struct ah_h5_ctl ctl = {skip, rc};
+  return ctl;
 }
 
 /* Parse "A.B.C.D" into a big-endian u32 (network order in sin_addr), or return
@@ -1296,7 +1275,12 @@ long ah_h1_install(unsigned long req_addr) {
       policy_kind = AH_HOOK_EXEC;
     } else if (nr == AH_NR_openat || nr == AH_NR_unlinkat ||
                nr == AH_NR_mkdirat || nr == AH_NR_renameat ||
-               nr == AH_NR_renameat2) {
+               nr == AH_NR_renameat2 || nr == AH_NR_read ||
+               nr == AH_NR_write || nr == AH_NR_close) {
+      /* SBI-F1: read/write/close route to the SAME H5 file policy — it
+       * fast-passes any fd not in the synthetic fd→handle table, and forwards
+       * the byte lifecycle (Write/Read/Close over agentfs-proto) for the fds it
+       * minted at a forwarded openat. */
       policy_fn = (unsigned long)(uintptr_t)&ah_h5_file_policy;
       policy_kind = AH_HOOK_H5_NONEXEC;
     } else if (nr == AH_NR_connect) {

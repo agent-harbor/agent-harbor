@@ -3066,6 +3066,7 @@ version = "0.4.0"
 dependencies = [
  "ah-cmdtrace-allowlist",
  "ah-command-trace-proto",
+ "ah-remote-session-daemon",
  "cc",
  "libc",
  "nix 0.30.1",

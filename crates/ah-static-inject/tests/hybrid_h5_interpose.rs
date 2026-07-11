@@ -46,8 +46,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::mpsc;
+use std::sync::Arc;
 
+use ah_remote_session_daemon::inplace::{serve_inplace_fs_connection, InPlaceConfig};
 use ah_static_inject::{TraceeSession, hybrid, scan_syscall_sites, spawn_and_inject};
 
 fn ptrace_scope() -> i32 {
@@ -113,6 +114,7 @@ fn build_shim(dir: &Path) -> Option<PathBuf> {
         ])
         .arg(&so)
         .arg(csrc.join("h1_installer.c"))
+        .arg(csrc.join("agentfs_fs_client.c"))
         .arg(csrc.join("stackable_linux_bodypatch.c"))
         .arg(csrc.join("h1_freestanding.c"))
         .output();
@@ -267,39 +269,31 @@ fn run_patched(fixture: &Path, shim: &Path, env: &[String], nrs: &[u32]) -> Opti
 // 1. FILE REDIRECT
 // ---------------------------------------------------------------------------
 
-/// A record of one interpose op the mock FS server observed ("<op> <path>").
-fn spawn_mock_fs_server(
-    dir: &Path,
-    tx: mpsc::Sender<String>,
-) -> (PathBuf, std::thread::JoinHandle<()>) {
-    let sock = dir.join("fs-interpose.sock");
-    let listener = UnixListener::bind(&sock).expect("bind fs interpose sock");
-    let handle = std::thread::spawn(move || {
+/// The REAL AgentFS interpose FS server (in-place remote-session backend): it
+/// negotiates the FD-less remote handshake, decodes the authoritative
+/// `agentfs-proto` `Request::Fs(FsRequest)` frames the in-tracee client sends,
+/// and executes them as real syscalls rooted under `overlay_root`. So a
+/// forwarded absolute path P lands at `overlay_root/P` — inside the overlay,
+/// never at the host path P.
+fn spawn_real_agentfs_server(
+    sock: &Path,
+    overlay_root: &Path,
+) -> std::thread::JoinHandle<()> {
+    let listener = UnixListener::bind(sock).expect("bind agentfs fs interpose sock");
+    let config = Arc::new(InPlaceConfig {
+        workdir: overlay_root.to_path_buf(),
+        confine: true,
+    });
+    std::thread::spawn(move || {
         for stream in listener.incoming() {
-            let mut stream = match stream {
+            let stream = match stream {
                 Ok(s) => s,
                 Err(_) => break,
             };
-            let mut len_buf = [0u8; 4];
-            if stream.read_exact(&mut len_buf).is_err() {
-                continue;
-            }
-            let len = u32::from_le_bytes(len_buf) as usize;
-            if len == 0 || len > 64 * 1024 {
-                continue;
-            }
-            let mut buf = vec![0u8; len];
-            if stream.read_exact(&mut buf).is_err() {
-                continue;
-            }
-            let record = String::from_utf8_lossy(&buf).into_owned();
-            let _ = tx.send(record);
-            // Ack with 'K'.
-            let _ = stream.write_all(b"K");
-            let _ = stream.flush();
+            let cfg = Arc::clone(&config);
+            std::thread::spawn(move || serve_inplace_fs_connection(stream, cfg));
         }
-    });
-    (sock, handle)
+    })
 }
 
 /// Build a fixture that opens two files (one under the interpose prefix, one
@@ -325,13 +319,16 @@ static long stub_openat(long dirfd, const char *path, long flags, long mode){{
 }}
 static long stub_write(long fd, const char *b, long n){{
   long r;
-  __asm__ volatile("mov $1,%%eax\n\t syscall"
+  __asm__ volatile("mov $1,%%eax\n\t syscall\n\t"
+    ".byte 0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90\n\t"
     : "=a"(r) : "D"(fd),"S"(b),"d"(n): "rcx","r11","memory");
   return r;
 }}
 static long stub_close(long fd){{
   long r;
-  __asm__ volatile("mov $3,%%eax\n\t syscall" : "=a"(r) : "D"(fd): "rcx","r11","memory");
+  __asm__ volatile("mov $3,%%eax\n\t syscall\n\t"
+    ".byte 0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90\n\t"
+    : "=a"(r) : "D"(fd): "rcx","r11","memory");
   return r;
 }}
 static void wr2(const char*s){{ long n=0; while(s[n]) n++; stub_write(2,s,n); }}
@@ -375,9 +372,23 @@ fn h5_file_write_redirected_to_interpose_server_with_local_passthrough() {
     assert_shim_self_contained(&shim);
 
     // Redirect prefix + a matching path under it; a non-matching local path.
-    let prefix = dir.path().join("overlay");
+    // The daemon's overlay store is a SEPARATE confined workdir: a forwarded
+    // absolute path P lands at `overlay_root/P`, never at the host path P.
+    let prefix = dir.path().join("ws").join("overlay");
     fs::create_dir_all(&prefix).unwrap();
+    let overlay_root = dir.path().join("overlay-store");
+    fs::create_dir_all(&overlay_root).unwrap();
     let redirect_path = prefix.join("secret.txt");
+    let overlay_file = overlay_root.join(
+        redirect_path
+            .strip_prefix("/")
+            .expect("redirect path is absolute"),
+    );
+    // The in-place backend opens/creates files but does not mkdir -p; the
+    // overlay must already contain the workspace directory skeleton (in
+    // production the branch is laid out with the workspace tree). Mirror the
+    // redirect file's parent directory into the overlay store.
+    fs::create_dir_all(overlay_file.parent().unwrap()).unwrap();
     let local_path = dir.path().join("local.txt");
 
     let fixture = match build_file_fixture(
@@ -390,49 +401,55 @@ fn h5_file_write_redirected_to_interpose_server_with_local_passthrough() {
         None => return,
     };
 
-    let (tx, rx) = mpsc::channel::<String>();
-    let (sock, server) = spawn_mock_fs_server(dir.path(), tx);
+    let sock = dir.path().join("fs-interpose.sock");
+    let server = spawn_real_agentfs_server(&sock, &overlay_root);
 
     let env = vec![
         format!("PATH={}", std::env::var("PATH").unwrap_or_default()),
         format!("AH_H5_FS_INTERPOSE_SOCKET={}", sock.display()),
         format!("AH_H5_FS_INTERPOSE_PREFIX={}", prefix.display()),
     ];
-    let captured = match run_patched(&fixture, &shim, &env, &[257]) {
+    // F1: patch openat + write + close so the full byte lifecycle is forwarded
+    // (Create → Write → Close) over the real FsRequest wire.
+    let captured = match run_patched(&fixture, &shim, &env, &[257, 1, 3]) {
         Some(c) => c,
         None => return,
     };
     eprintln!("=== file-redirect captured ===\n{captured}");
 
-    // The interpose server recorded the redirect openat.
-    let mut seen: Vec<String> = Vec::new();
-    while let Ok(r) = rx.try_recv() {
-        seen.push(r);
-    }
-    eprintln!("interpose ops seen: {seen:?}");
-    assert!(
-        seen.iter().any(|r| r.starts_with("openat ") && r.contains("secret.txt")),
-        "the redirect openat must have been forwarded to the interpose server: {seen:?}"
-    );
-    assert!(
-        !seen.iter().any(|r| r.contains("local.txt")),
-        "the non-matching path must NOT have been forwarded: {seen:?}"
+    std::thread::sleep(std::time::Duration::from_millis(100));
+
+    // BYTES LAND IN THE OVERLAY via the real FsRequest Create/Write/Close wire.
+    let overlay_bytes = fs::read(&overlay_file).unwrap_or_default();
+    assert_eq!(
+        overlay_bytes,
+        b"REDIRECTED-BYTES\n",
+        "the redirected write must land as real bytes in the AgentFS overlay at {}; got {:?}",
+        overlay_file.display(),
+        String::from_utf8_lossy(&overlay_bytes)
     );
 
-    // The REDIRECT file must NOT exist on the local FS (its write was skipped
-    // locally and recorded remotely instead).
+    // The REDIRECT file must NOT exist on the local FS at its original path.
     assert!(
         !redirect_path.exists(),
         "the redirected write must NOT have landed on the local FS"
     );
-    // The LOCAL file MUST exist with its bytes (passthrough).
+    // The LOCAL file MUST exist with its bytes (passthrough), and must NOT have
+    // leaked into the overlay.
     let local_bytes = fs::read(&local_path).unwrap_or_default();
     assert_eq!(
         local_bytes, b"LOCAL-BYTES\n",
         "the non-matching path must have written locally (passthrough)"
     );
+    let local_in_overlay = overlay_root.join(
+        local_path.strip_prefix("/").expect("local path is absolute"),
+    );
+    assert!(
+        !local_in_overlay.exists(),
+        "the non-matching path must NOT have been forwarded into the overlay: {}",
+        local_in_overlay.display()
+    );
 
-    drop(sock);
     drop(server);
 }
 
