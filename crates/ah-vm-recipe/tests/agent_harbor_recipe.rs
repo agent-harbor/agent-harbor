@@ -3606,7 +3606,7 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
          produce duplicate root paths"
     );
     assert!(
-        sc28.contains("exec ah server enrollment-agent --idle-shutdown never"),
+        sc28.contains("dispatch_command=( ah server enrollment-agent --idle-shutdown never )"),
         "NixOS devcontainer entrypoint must disable enrollment-daemon idle shutdown so \
          long-running remote reviews do not lose their ExecuteAgent control stream"
     );
