@@ -32,7 +32,7 @@ use ah_bot_manager::{
     ChannelStore, ChatOrgInstallStore, ChatProjectBindingStore, CreateChannelParams,
     CreateOrgInstallParams, CreateProjectBindingParams, GitLabIssuableKind, MockGitLabApiClient,
 };
-use ah_local_db::{DEFAULT_TENANT_ID, TenantContext};
+use ah_local_db::{AuditEventFilter, AuditEventStore, DEFAULT_TENANT_ID, TenantContext};
 use ah_rest_server::Server;
 use ah_rest_server::channel_inbound::{WorkspaceChoice, WorkspaceListLookup};
 use ah_rest_server::config::ServerConfig;
@@ -59,6 +59,52 @@ const EPIC_IID: u32 = 3;
 
 const GL_OAUTH_CLIENT_ID: &str = "test-gl-client-id";
 const GL_OAUTH_CLIENT_SECRET: &str = "test-gl-client-secret";
+
+async fn start_gitlab_install(
+    http: &reqwest::Client,
+    addr: std::net::SocketAddr,
+    platform_base_url: &str,
+    client_id: &str,
+    client_secret: &str,
+) -> String {
+    let resp = http
+        .post(format!("http://{addr}/api/v1/chat/gitlab/install"))
+        .json(&serde_json::json!({
+            "tenant_id": DEFAULT_TENANT_ID,
+            "platform_base_url": platform_base_url,
+            "client_id": client_id,
+            "client_secret": client_secret,
+        }))
+        .send()
+        .await
+        .expect("POST install");
+    assert!(
+        matches!(resp.status().as_u16(), 302 | 303 | 307),
+        "install returns a redirect; got {}",
+        resp.status()
+    );
+    let location = resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .expect("Location")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        !location.contains(client_secret),
+        "GitLab OAuth redirect URL leaked client_secret: {location}"
+    );
+    assert!(
+        location.contains("/oauth/authorize"),
+        "Location should point at GitLab's /oauth/authorize; got {location}"
+    );
+    let state_param = location
+        .split("state=")
+        .nth(1)
+        .and_then(|tail| tail.split('&').next())
+        .expect("state in redirect URL");
+    urlencoding::decode(state_param).expect("decode state").into_owned()
+}
 
 fn sign_for_test(body: &[u8], now: i64) -> String {
     compute_signature(SIGNING_SECRET.as_bytes(), body, now)
@@ -222,6 +268,7 @@ async fn gitlab_oauth_install_gitlab_com() {
         ..ServerConfig::default()
     };
     let state = DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
+    let db = state.db.clone();
     let installs = state.chat_org_installs.clone();
     let data_key_manager = state.data_key_manager.clone();
 
@@ -237,38 +284,17 @@ async fn gitlab_oauth_install_gitlab_com() {
         .build()
         .unwrap();
 
-    // (1) GET /chat/gitlab/install — extract the state JTI from the
-    // 303 redirect's Location header.
-    let install_url = format!(
-        "http://{addr}/api/v1/chat/gitlab/install?tenant_id={tenant}&platform_base_url={base}&client_id={cid}&client_secret={cs}",
-        tenant = DEFAULT_TENANT_ID,
-        base = urlencoding::encode(&gitlab_mock.uri()),
-        cid = GL_OAUTH_CLIENT_ID,
-        cs = GL_OAUTH_CLIENT_SECRET,
-    );
-    let resp = http.get(&install_url).send().await.expect("GET install");
-    assert!(
-        matches!(resp.status().as_u16(), 302 | 303 | 307),
-        "install returns a redirect; got {}",
-        resp.status()
-    );
-    let location = resp
-        .headers()
-        .get(reqwest::header::LOCATION)
-        .expect("Location")
-        .to_str()
-        .unwrap()
-        .to_string();
-    assert!(
-        location.contains("/oauth/authorize"),
-        "Location should point at GitLab's /oauth/authorize; got {location}"
-    );
-    let state_param = location
-        .split("state=")
-        .nth(1)
-        .and_then(|tail| tail.split('&').next())
-        .expect("state in redirect URL");
-    let state_jti = urlencoding::decode(state_param).expect("decode state").into_owned();
+    // (1) POST /chat/gitlab/install — extract the state JTI from the
+    // redirect's Location header. The client_secret is carried in JSON,
+    // not in the URL.
+    let state_jti = start_gitlab_install(
+        &http,
+        addr,
+        &gitlab_mock.uri(),
+        GL_OAUTH_CLIENT_ID,
+        GL_OAUTH_CLIENT_SECRET,
+    )
+    .await;
 
     // (2) GET /chat/gitlab/oauth-callback with the captured state.
     let resp = http
@@ -354,6 +380,129 @@ async fn gitlab_oauth_install_gitlab_com() {
         .expect("decrypt access token");
     assert_eq!(String::from_utf8(plain).unwrap(), "gloas_test_access");
 
+    let audit_store = AuditEventStore::new(db.pool(), &tenant_ctx);
+    let audit_events = audit_store.list(&AuditEventFilter::default()).await.unwrap();
+    assert!(
+        audit_events
+            .iter()
+            .any(|event| event.path.starts_with("gitlab_oauth_install_state:")),
+        "GitLab install start was not persisted to audit_events: {audit_events:?}"
+    );
+    assert!(
+        audit_events.iter().any(|event| event.path.starts_with("gitlab_org_install:")),
+        "GitLab install completion was not persisted to audit_events: {audit_events:?}"
+    );
+
+    serve.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gitlab_install_rejects_client_secret_in_query_string() {
+    let _ = tracing_subscriber::fmt::try_init();
+
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        database_path: ":memory:".to_string(),
+        ..ServerConfig::default()
+    };
+    let state = DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
+    let server = Server::with_state(config, state).await.expect("server");
+    let bound = server.bind().await.expect("bind");
+    let addr = bound.local_addr();
+    let serve = tokio::spawn(async move {
+        let _ = bound.serve().await;
+    });
+
+    let leaked_secret = "should-not-appear-in-response";
+    let resp = reqwest::Client::new()
+        .get(format!(
+            "http://{addr}/api/v1/chat/gitlab/install?tenant_id={tenant}&platform_base_url=https%3A%2F%2Fgitlab.example.test&client_id=test-client&client_secret={secret}",
+            tenant = DEFAULT_TENANT_ID,
+            secret = leaked_secret,
+        ))
+        .send()
+        .await
+        .expect("GET install");
+
+    assert_eq!(resp.status().as_u16(), 400);
+    assert!(
+        resp.headers().get(reqwest::header::LOCATION).is_none(),
+        "rejected GET install must not redirect"
+    );
+    let body = resp.text().await.unwrap_or_default();
+    assert!(
+        body.contains("POST JSON body"),
+        "response should direct callers to the secret-safe POST flow: {body}"
+    );
+    assert!(
+        !body.contains(leaked_secret),
+        "rejected GET install echoed the client_secret value: {body}"
+    );
+
+    serve.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gitlab_oauth_callback_redacts_upstream_error_detail() {
+    let _ = tracing_subscriber::fmt::try_init();
+
+    let gitlab_mock = MockServer::start().await;
+    let upstream_detail = "token endpoint on gitlab.internal rejected secret=supersecret";
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+            "error": "invalid_grant",
+            "error_description": upstream_detail,
+        })))
+        .mount(&gitlab_mock)
+        .await;
+
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        database_path: ":memory:".to_string(),
+        allow_insecure_platform_urls: true,
+        ..ServerConfig::default()
+    };
+    let state = DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
+    let server = Server::with_state(config, state).await.expect("server");
+    let bound = server.bind().await.expect("bind");
+    let addr = bound.local_addr();
+    let serve = tokio::spawn(async move {
+        let _ = bound.serve().await;
+    });
+
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let state_jti = start_gitlab_install(
+        &http,
+        addr,
+        &gitlab_mock.uri(),
+        GL_OAUTH_CLIENT_ID,
+        GL_OAUTH_CLIENT_SECRET,
+    )
+    .await;
+
+    let resp = http
+        .get(format!(
+            "http://{addr}/api/v1/chat/gitlab/oauth-callback?code=testcode&state={}",
+            urlencoding::encode(&state_jti),
+        ))
+        .send()
+        .await
+        .expect("GET oauth-callback");
+    assert_eq!(resp.status().as_u16(), 400);
+    let body = resp.text().await.unwrap_or_default();
+    assert!(
+        body.contains("GitLab OAuth authorization failed"),
+        "client response should use stable redacted message: {body}"
+    );
+    assert!(
+        !body.contains(upstream_detail) && !body.contains("gitlab.internal"),
+        "client response leaked upstream OAuth details: {body}"
+    );
+
     serve.abort();
 }
 
@@ -413,32 +562,14 @@ async fn gitlab_oauth_install_self_hosted() {
         .build()
         .unwrap();
 
-    let install_url = format!(
-        "http://{addr}/api/v1/chat/gitlab/install?tenant_id={tenant}&platform_base_url={base}&client_id={cid}&client_secret={cs}",
-        tenant = DEFAULT_TENANT_ID,
-        base = urlencoding::encode(&gitlab_mock.uri()),
-        cid = "sh-per-instance-client",
-        cs = "sh-per-instance-secret",
-    );
-    let resp = http.get(&install_url).send().await.expect("GET install");
-    assert!(matches!(resp.status().as_u16(), 302 | 303 | 307));
-    let location = resp
-        .headers()
-        .get(reqwest::header::LOCATION)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
-    assert!(
-        location.starts_with(&gitlab_mock.uri()),
-        "Location must point at the per-tenant base URL; got {location}"
-    );
-    let state_jti = location
-        .split("state=")
-        .nth(1)
-        .and_then(|tail| tail.split('&').next())
-        .map(|s| urlencoding::decode(s).unwrap().into_owned())
-        .expect("state");
+    let state_jti = start_gitlab_install(
+        &http,
+        addr,
+        &gitlab_mock.uri(),
+        "sh-per-instance-client",
+        "sh-per-instance-secret",
+    )
+    .await;
 
     let resp = http
         .get(format!(

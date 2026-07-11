@@ -139,10 +139,22 @@ Execute against a TEST gitlab.com group before any tenant-facing
 rollout. All eight steps must succeed; any failure surfaces a bug
 that blocks the cutover.
 
-1. **Start the install flow.** Open
-   `https://<ah-instance>/api/v1/chat/gitlab/install?tenant_id=<your-tenant>&platform_base_url=https://gitlab.com&client_id=<oauth_client_id>&client_secret=<oauth_client_secret>`
-   in a browser session that already has an AH user logged in for
-   `<your-tenant>`. The AH server returns a 303 redirect to
+1. **Start the install flow.** From an authenticated AH admin client,
+   submit `POST https://<ah-instance>/api/v1/chat/gitlab/install` with
+   the following JSON body, then navigate the browser to the URL in the
+   response's `Location` header:
+
+   ```json
+   {
+     "tenant_id": "<your-tenant>",
+     "platform_base_url": "https://gitlab.com",
+     "client_id": "<oauth_client_id>",
+     "client_secret": "<oauth_client_secret>"
+   }
+   ```
+
+   The client secret must remain in the request body; never place it in
+   the URL. The AH server redirects to
    `https://gitlab.com/oauth/authorize?...&state=<jti>`.
 
 2. **Click "Authorize".** Approve the requested scopes. GitLab
@@ -285,8 +297,10 @@ To install on a self-hosted instance, the tenant admin:
 
 1. Registers a per-instance OAuth application (section 2 with the
    instance-relative URLs).
-2. Browses to
-   `https://<ah-instance>/api/v1/chat/gitlab/install?tenant_id=<their-tenant>&platform_base_url=https://<host>&client_id=<their_client_id>&client_secret=<their_client_secret>`.
+2. Submits `POST https://<ah-instance>/api/v1/chat/gitlab/install`
+   from the authenticated admin client with `tenant_id`,
+   `platform_base_url`, `client_id`, and `client_secret` in the JSON
+   body, then navigates to the returned `Location` URL.
 3. Completes the OAuth flow.
 4. POSTs a GAT (or PAT — see Appendix A) via `POST /chat/gitlab/install/gat`.
 5. Re-runs the canary (section 5 steps 4-8) against the self-hosted
@@ -381,8 +395,8 @@ from `/oauth/token` the helper:
    them; the webhook returns 200 so GitLab does not retry.
 4. The WebUI surfaces a "re-authenticate" CTA on the install row
    (M4 wires this into the dashboard).
-5. The admin re-runs the install flow at
-   `https://<ah-instance>/api/v1/chat/gitlab/install?...`. On
+5. The admin re-runs the secret-safe `POST /api/v1/chat/gitlab/install`
+   flow described in section 5. On
    successful re-auth the install row's `needs_reauth` flag clears
    (the new `oauth_refresh_token` overwrites the stale one); the
    queued deliveries are drained on the next supervisor tick (M4).

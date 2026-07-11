@@ -2526,7 +2526,7 @@ pub struct AppState {
 
     /// GitLab-Channel M2: in-memory store of pending OAuth install
     /// states keyed by the `state` JTI minted in
-    /// `GET /chat/gitlab/install`.  Each entry carries the
+    /// `POST /chat/gitlab/install`.  Each entry carries the
     /// `(tenant_id, platform_base_url, client_id, client_secret)` the
     /// callback handler needs to complete the `code` exchange.
     /// Entries expire after 1 hour.  Always populated by

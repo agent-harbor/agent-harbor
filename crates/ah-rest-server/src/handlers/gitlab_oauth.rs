@@ -6,8 +6,9 @@
 //!
 //! Endpoints:
 //!
-//! - `GET /api/v1/chat/gitlab/install?tenant_id=<uuid>&platform_base_url=<url>&client_id=<...>&client_secret=<...>`
-//!   — record a short-lived install context keyed by a freshly-minted
+//! - `POST /api/v1/chat/gitlab/install` with JSON body
+//!   `{tenant_id, platform_base_url, client_id, client_secret}` — record
+//!   a short-lived install context keyed by a freshly-minted
 //!   JTI and redirect to `<platform_base_url>/oauth/authorize?...&state=<jti>`.
 //!   For gitlab.com tenants, the WebUI passes the AH-owned shared OAuth
 //!   app credentials.  For self-hosted, the admin enters their per-
@@ -109,9 +110,9 @@ impl GitLabInstallStateStore {
 // /chat/gitlab/install
 // ---------------------------------------------------------------------------
 
-/// Query parameters for `GET /api/v1/chat/gitlab/install`.
+/// Secret-bearing request body for `POST /api/v1/chat/gitlab/install`.
 #[derive(Debug, Clone, Deserialize)]
-pub struct InstallQuery {
+pub struct InstallRequest {
     /// Tenant the install is being created under.
     pub tenant_id: String,
     /// Per-tenant GitLab base URL.  `https://gitlab.com` for the
@@ -127,10 +128,28 @@ pub struct InstallQuery {
     pub client_secret: String,
 }
 
-/// `GET /api/v1/chat/gitlab/install?...`.
+/// Rejection handler for legacy `GET /api/v1/chat/gitlab/install?...`.
+///
+/// OAuth client secrets must not travel in URL query strings because they leak
+/// to browser history, access logs, reverse proxies, and Referer headers.
+pub async fn install_redirect_get(
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Redirect, ServerError> {
+    if query.contains_key("client_secret") {
+        return Err(ServerError::BadRequest(
+            "client_secret must be submitted in the POST JSON body, not the URL query string"
+                .to_string(),
+        ));
+    }
+    Err(ServerError::BadRequest(
+        "GitLab install must be started with POST /api/v1/chat/gitlab/install".to_string(),
+    ))
+}
+
+/// `POST /api/v1/chat/gitlab/install`.
 pub async fn install_redirect(
     State(state): State<AppState>,
-    Query(query): Query<InstallQuery>,
+    Json(query): Json<InstallRequest>,
 ) -> Result<Redirect, ServerError> {
     if query.tenant_id.trim().is_empty() {
         return Err(ServerError::BadRequest("tenant_id is required".to_string()));
@@ -157,6 +176,11 @@ pub async fn install_redirect(
         state.config.allow_insecure_platform_urls,
     )?;
 
+    let tenant_ctx = TenantContext::new(
+        TenantId::new(&query.tenant_id)
+            .map_err(|e| ServerError::BadRequest(format!("invalid tenant_id: {e}")))?,
+    );
+
     // Mint a fresh JTI used as the `state` parameter.  We mark it as
     // used BEFORE the redirect so a replay of the same state from the
     // callback path can be detected via `start_token_seen.mark_used`
@@ -180,6 +204,10 @@ pub async fn install_redirect(
             inserted_at: Instant::now(),
         },
     );
+    crate::security_audit::SecurityAuditLogger::new(&state.db, &tenant_ctx)
+        .log_resource_created("gitlab_oauth_install_state", &jti, Some("gitlab_install"))
+        .await
+        .map_err(|e| ServerError::Internal(format!("audit gitlab install start: {e}")))?;
 
     let redirect_uri = state.config.gitlab_oauth_redirect_uri.clone();
     let url = format!(
@@ -291,10 +319,16 @@ pub async fn install_callback(
         .await
         .map_err(|e| ServerError::Internal(format!("token response decode: {e}")))?;
     if let Some(err) = parsed.error.as_deref() {
-        return Err(ServerError::BadRequest(format!(
-            "GitLab OAuth returned error '{err}': {}",
-            parsed.error_description.as_deref().unwrap_or("(no description)")
-        )));
+        tracing::warn!(
+            target: "ah_audit",
+            event = "gitlab_oauth_error",
+            oauth_error = %err,
+            oauth_error_description = ?parsed.error_description,
+            "GitLab OAuth token exchange returned an upstream error"
+        );
+        return Err(ServerError::BadRequest(
+            "GitLab OAuth authorization failed".to_string(),
+        ));
     }
     let access_token = parsed.access_token.clone().ok_or_else(|| {
         ServerError::Internal("GitLab OAuth response missing access_token".to_string())
@@ -384,6 +418,14 @@ pub async fn install_callback(
         })
         .await
         .map_err(|e| ServerError::Internal(format!("chat_org_installs.create: {e}")))?;
+    crate::security_audit::SecurityAuditLogger::new(&state.db, &tenant_ctx)
+        .log_resource_created(
+            "gitlab_org_install",
+            &install.id.to_string(),
+            Some(user.username.as_str()),
+        )
+        .await
+        .map_err(|e| ServerError::Internal(format!("audit gitlab install complete: {e}")))?;
 
     // Render an HTML success page that prompts the admin for a Group
     // Access Token.  The WebUI typically intercepts the redirect and
@@ -852,10 +894,16 @@ pub async fn user_oauth_callback(
         .await
         .map_err(|e| ServerError::Internal(format!("token response decode: {e}")))?;
     if let Some(err) = parsed.error.as_deref() {
-        return Err(ServerError::BadRequest(format!(
-            "GitLab OAuth returned error '{err}': {}",
-            parsed.error_description.as_deref().unwrap_or("(no description)")
-        )));
+        tracing::warn!(
+            target: "ah_audit",
+            event = "gitlab_user_oauth_error",
+            oauth_error = %err,
+            oauth_error_description = ?parsed.error_description,
+            "GitLab user OAuth token exchange returned an upstream error"
+        );
+        return Err(ServerError::BadRequest(
+            "GitLab OAuth authorization failed".to_string(),
+        ));
     }
     let access_token = parsed.access_token.ok_or_else(|| {
         ServerError::Internal("GitLab OAuth response missing access_token".to_string())

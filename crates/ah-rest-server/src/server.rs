@@ -1444,13 +1444,15 @@ impl Server {
             // GitLab-Channel M2: OAuth install + GAT registration +
             // Sign-in-with-GitLab user-binding endpoints.  Install
             // captures per-tenant (client_id, client_secret, base_url)
-            // up-front via query parameters; the callback exchanges
-            // the code, fetches the admin's user record, and inserts
-            // a `chat_org_installs` row.  The GAT POST validates the
-            // token against `/api/v4/user` and stores it.
+            // up-front via a POST body so the client secret never
+            // appears in URL logs; the callback exchanges the code,
+            // fetches the admin's user record, and inserts a
+            // `chat_org_installs` row.  The GAT POST validates the token
+            // against `/api/v4/user` and stores it.
             .route(
                 "/chat/gitlab/install",
-                get(handlers::gitlab_oauth::install_redirect),
+                get(handlers::gitlab_oauth::install_redirect_get)
+                    .post(handlers::gitlab_oauth::install_redirect),
             )
             .route(
                 "/chat/gitlab/oauth-callback",

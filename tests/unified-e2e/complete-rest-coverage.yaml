@@ -501,7 +501,7 @@ endpoints:
   # GitLab-channel routes.
   - endpoint: POST /api/v1/chat/gitlab/webhook-rescue/{param}
     scenarios: [complete-rest-gitlab-channel-webhook-rescue]
-  - endpoint: GET /api/v1/chat/gitlab/install
+  - endpoint: POST /api/v1/chat/gitlab/install
     scenarios: [complete-rest-gitlab-channel-oauth-install]
   - endpoint: GET /api/v1/chat/gitlab/oauth-callback
     scenarios: [complete-rest-gitlab-channel-oauth-install]
