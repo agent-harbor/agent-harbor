@@ -21,7 +21,7 @@
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use agent_client_protocol::{
@@ -32,6 +32,9 @@ use agent_client_protocol::{
 use anyhow::Context;
 use serde_json::json;
 use tokio::{fs, process::Command, task::LocalSet};
+
+const ACCESS_POINT_IPC_READY_TIMEOUT: Duration = Duration::from_secs(120);
+const ACCESS_POINT_IPC_READY_POLL: Duration = Duration::from_millis(100);
 
 fn ah_bin() -> PathBuf {
     assert_cmd::cargo::cargo_bin("ah")
@@ -82,6 +85,15 @@ fn opencode_readiness_accepts_current_and_legacy_log_lines() {
     assert!(!opencode_stderr_line_signals_readiness(
         "timestamp=2026-07-03T02:43:59.959Z level=INFO message=loading path=/tmp/opencode.jsonc"
     ));
+}
+
+#[test]
+fn access_point_ipc_ready_timeout_has_full_suite_headroom() {
+    assert!(
+        ACCESS_POINT_IPC_READY_TIMEOUT >= Duration::from_secs(120),
+        "access-point startup spawns two real upstream agents and needs \
+         enough readiness headroom under full-suite process pressure"
+    );
 }
 
 impl IsolatedOpenCode {
@@ -367,17 +379,19 @@ async fn access_point_merges_models_with_prefixes() -> anyhow::Result<()> {
     // cross-platform `ah_ipc::connect`, which handles both transports. The
     // access-point's accept loop creates a fresh listener instance after each
     // accepted connection, so a probe connect-and-drop is harmless.
+    let endpoint_deadline = Instant::now() + ACCESS_POINT_IPC_READY_TIMEOUT;
     let mut endpoint_ready = false;
-    for _ in 0..300 {
+    while Instant::now() < endpoint_deadline {
         if ah_ipc::connect(&uds_path).await.is_ok() {
             endpoint_ready = true;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(ACCESS_POINT_IPC_READY_POLL).await;
     }
     assert!(
         endpoint_ready,
-        "access-point IPC endpoint not reachable (waited 30s)"
+        "access-point IPC endpoint not reachable (waited {}s)",
+        ACCESS_POINT_IPC_READY_TIMEOUT.as_secs()
     );
 
     // Spawn ah acp connected to that socket

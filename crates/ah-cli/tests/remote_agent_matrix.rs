@@ -190,7 +190,10 @@ use ah_cli::remote::{find_remote_session_daemon, remote_agent_env};
 use ah_domain_types::agent::AgentSoftware;
 use ah_recorder::passthrough_recorder::{PassthroughRecorder, PassthroughRecorderConfig};
 use ah_remote_exec::test_support::LocalSshd;
-use ah_remote_exec::{MockRemoteExecutor, RemoteExecutor, ScriptedResponse, SshRemoteExecutor};
+use ah_remote_exec::{
+    ExecOutput, MockRemoteExecutor, RemoteExecError, RemoteExecutor, ScriptedResponse,
+    SshRemoteExecutor,
+};
 use ah_remote_session::{RemoteSession, RemoteSessionConfig, ServerMode};
 use anyhow::Context;
 use tokio::net::UnixStream;
@@ -2172,6 +2175,19 @@ const REMOTE_MARKER_PROBE_ATTEMPTS: usize = 40;
 const REMOTE_MARKER_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const REMOTE_MARKER_PROBE_SLEEP: Duration = Duration::from_millis(150);
 
+#[derive(Clone, Copy)]
+struct RemoteMarkerProbeLimits {
+    attempts: usize,
+    timeout: Duration,
+    sleep: Duration,
+}
+
+const DEFAULT_REMOTE_MARKER_PROBE_LIMITS: RemoteMarkerProbeLimits = RemoteMarkerProbeLimits {
+    attempts: REMOTE_MARKER_PROBE_ATTEMPTS,
+    timeout: REMOTE_MARKER_PROBE_TIMEOUT,
+    sleep: REMOTE_MARKER_PROBE_SLEEP,
+};
+
 fn remote_marker_probe_command(remote_path: &str) -> String {
     format!("cat '{remote_path}' 2>/dev/null || true")
 }
@@ -2188,18 +2204,57 @@ async fn probe_remote_marker_bytes_containing(
     remote_path: &str,
     expected_content: &str,
 ) -> anyhow::Result<String> {
+    probe_remote_marker_bytes_containing_with_limits(
+        probe,
+        remote_path,
+        expected_content,
+        DEFAULT_REMOTE_MARKER_PROBE_LIMITS,
+    )
+    .await
+}
+
+async fn probe_remote_marker_bytes_containing_with_limits(
+    probe: &dyn RemoteExecutor,
+    remote_path: &str,
+    expected_content: &str,
+    limits: RemoteMarkerProbeLimits,
+) -> anyhow::Result<String> {
     let command = remote_marker_probe_command(remote_path);
-    for attempt in 1..=REMOTE_MARKER_PROBE_ATTEMPTS {
-        let out = probe.exec(&command, REMOTE_MARKER_PROBE_TIMEOUT).await.with_context(|| {
+    let mut last_timeout: Option<(usize, Duration)> = None;
+    for attempt in 1..=limits.attempts {
+        match probe.exec(&command, limits.timeout).await {
+            Ok(out) => {
+                if out.stdout.contains(expected_content) {
+                    return Ok(out.stdout);
+                }
+                last_timeout = None;
+            }
+            Err(RemoteExecError::CommandTimeout(duration)) => {
+                last_timeout = Some((attempt, duration));
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "probe remote marker {remote_path} on attempt \
+                         {attempt}/{}",
+                        limits.attempts
+                    )
+                });
+            }
+        }
+        if attempt < limits.attempts {
+            tokio::time::sleep(limits.sleep).await;
+        }
+    }
+
+    if let Some((attempt, duration)) = last_timeout {
+        return Err(RemoteExecError::CommandTimeout(duration)).with_context(|| {
             format!(
                 "probe remote marker {remote_path} on attempt \
-                     {attempt}/{REMOTE_MARKER_PROBE_ATTEMPTS}"
+                 {attempt}/{}",
+                limits.attempts
             )
-        })?;
-        if out.stdout.contains(expected_content) {
-            return Ok(out.stdout);
-        }
-        tokio::time::sleep(REMOTE_MARKER_PROBE_SLEEP).await;
+        });
     }
 
     Ok(String::new())
@@ -2231,18 +2286,106 @@ async fn remote_marker_probe_returns_contextual_error_on_timeout() {
         ScriptedResponse::timeout(),
     );
 
-    let err = probe_remote_marker_bytes(&mock, remote_path)
-        .await
-        .expect_err("marker probe timeout should be returned, not panic");
+    let limits = RemoteMarkerProbeLimits {
+        attempts: 2,
+        timeout: REMOTE_MARKER_PROBE_TIMEOUT,
+        sleep: Duration::ZERO,
+    };
+    let err = probe_remote_marker_bytes_containing_with_limits(
+        &mock,
+        remote_path,
+        "edit+command marker",
+        limits,
+    )
+    .await
+    .expect_err("marker probe timeout should be returned, not panic");
     let msg = format!("{err:#}");
 
     assert!(
-        msg.contains("probe remote marker /tmp/ah-marker/m12_marker.txt on attempt 1/40"),
+        msg.contains("probe remote marker /tmp/ah-marker/m12_marker.txt on attempt 2/2"),
         "error should include probe attempt context; got: {msg}"
     );
     assert!(
         msg.contains("Command timed out after 30s"),
         "error should preserve the remote-exec timeout source; got: {msg}"
+    );
+    assert_eq!(
+        mock.execution_count(&remote_marker_probe_command(remote_path)),
+        2,
+        "timeout probes should retry until the configured attempt budget is exhausted"
+    );
+}
+
+struct TimeoutThenMarkerExecutor {
+    attempts: std::sync::atomic::AtomicUsize,
+    marker: String,
+}
+
+impl TimeoutThenMarkerExecutor {
+    fn new(marker: impl Into<String>) -> Self {
+        Self {
+            attempts: std::sync::atomic::AtomicUsize::new(0),
+            marker: marker.into(),
+        }
+    }
+
+    fn attempts(&self) -> usize {
+        self.attempts.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl RemoteExecutor for TimeoutThenMarkerExecutor {
+    async fn exec(&self, _command: &str, timeout: Duration) -> ah_remote_exec::Result<ExecOutput> {
+        let attempt = self.attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if attempt == 0 {
+            Err(RemoteExecError::CommandTimeout(timeout))
+        } else {
+            Ok(ExecOutput::new(
+                0,
+                self.marker.clone(),
+                String::new(),
+                Duration::from_millis(1),
+            ))
+        }
+    }
+
+    async fn copy_to(&self, _local: &Path, _remote: &str) -> ah_remote_exec::Result<()> {
+        Ok(())
+    }
+
+    async fn copy_from(&self, _remote: &str, _local: &Path) -> ah_remote_exec::Result<()> {
+        Ok(())
+    }
+
+    async fn is_reachable(&self, _timeout: Duration) -> ah_remote_exec::Result<bool> {
+        Ok(true)
+    }
+
+    fn host(&self) -> &str {
+        "test-host"
+    }
+
+    fn username(&self) -> &str {
+        "testuser"
+    }
+}
+
+#[tokio::test]
+async fn remote_marker_probe_retries_timeout_then_reads_marker() {
+    let remote_path = "/tmp/ah-marker/m12_marker.txt";
+    let marker = "edit+command marker nonce answer=notes.md\n";
+    let probe = TimeoutThenMarkerExecutor::new(marker);
+
+    let bytes = probe_remote_marker_bytes(&probe, remote_path)
+        .await
+        .expect("marker probe should retry a timed-out poll attempt");
+
+    assert_eq!(bytes, marker);
+    assert_eq!(
+        probe.attempts(),
+        2,
+        "marker probe should retry exactly once after the synthetic timeout"
     );
 }
 
