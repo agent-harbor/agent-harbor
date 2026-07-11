@@ -56,7 +56,6 @@ path = "src/bin/deferred_delete_probe.rs"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 agentfs = { workspace = true }
-ah-fs-snapshots-daemon = { workspace = true }
 ah-macos-launcher = { workspace = true }
 ah-sandbox-macos = { workspace = true }
 signal-hook = "0.3"
@@ -73,6 +72,7 @@ sha1 = "0.10"
 
 # Platform-specific dependencies
 [target.'cfg(unix)'.dependencies]
+ah-fs-snapshots-daemon = { workspace = true }
 libc = "0.2"
 nix = { workspace = true, features = ["fs", "ioctl", "user"] }
 
