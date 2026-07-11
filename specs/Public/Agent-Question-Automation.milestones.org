@@ -831,8 +831,11 @@
       choice list and computes keystrokes, screen-size-adaptive); ApprovalPromptOnly
       (Copilot/Cursor/Amp — no structured tool; their genuine on-screen y/n approval prompt is
       recognized via the documented =recognize_approval_prompt= fallback heuristic, real golden
-      pending); NoNativeTuiSurface (Grok/OpenCode ask over a tool result, Goose via a
+      pending); NoNativeTuiSurface (OpenCode ask over a tool result, Goose via a
       schema-form elicitation — =recognize= returns =None=). No fakes, no silent skips.
+      [CORRECTION 2026-07-12: GROK was wrongly listed NoNativeTuiSurface here — its Build
+      TUI DOES render ask_user_question on-screen; verdict is StructuredChoice with the new
+      =recognize_grok=, and =e2e_native_tui_question_real_agent_grok= passes. See RA-Grok.]
     - [X] Fixture keys added for the full supported set (=fixture_key= now =Some(..)= for every
       agent); missing per-agent request fixtures + real golden screens (gemini/goose/copilot/
       qwen/cursor/amp) remain HONESTLY tracked-uncaptured — the drift check treats "no fixture"
@@ -1023,15 +1026,21 @@
 
   M13-VERDICT REFINEMENTS (the three-way recognizer labels
   StructuredChoice/ApprovalPromptOnly/NoNativeTuiSurface are all ACCURATE and the
-  verdict suite passes; what was stale is the IMPLIED support ceiling): Grok's
-  NoNativeTuiSurface is correct FOR THE TUI but grok is a genuine end-to-end pass over
-  ACP; OpenCode's true native verdict is ApprovalPromptOnly (it DOES render a driven
-  approval gate), which the matrix already encodes; Copilot now has a real per-agent
-  recognizer (not just the generic fallback) + a passing BYOK round-trip; Cursor's
+  verdict suite passes; what was stale is the IMPLIED support ceiling): GROK's
+  NoNativeTuiSurface verdict was WRONG — CORRECTED (2026-07-12, first-hand): grok's
+  native "Grok Build TUI" (`grok "prompt"`) DOES render ask_user_question ON-SCREEN as a
+  structured `N (○) label` picker in a `┃` box (focus = bold label), recognized by the new
+  recognize_grok; the real request exposes ask_user_question as a native tool. Grok's
+  verdict is StructuredChoice, and e2e_native_tui_question_real_agent_grok is a GENUINE PASS
+  (independently re-verified 2/2 clean, no skip). So grok has BOTH modes (native-TUI +
+  ACP). The earlier "off-TUI" reading came from grok's ACP/stdio mode only — same class of
+  mistake as the goose off-TUI walk-back. OpenCode's true native verdict is
+  ApprovalPromptOnly (it DOES render a driven approval gate), which the matrix already
+  encodes; Copilot now has a real per-agent recognizer + a passing BYOK round-trip; Cursor's
   ApprovalPromptOnly is aspirational-only until the self-approve config is dropped.
-  NET: 4 fully-supported on-TUI (Codex/Claude/Gemini/Qwen), 2 working approval-only
-  (Copilot/OpenCode), 1 reachable-but-unexercised (Cursor), 1 genuinely off-TUI in the
-  transport AH used (Grok=ACP pass), 1 architecturally server-side (Amp), and GOOSE =
+  NET: 5 fully-supported on-TUI (Codex/Claude/Gemini/Qwen/GROK), 2 working approval-only
+  (Copilot/OpenCode), 1 reachable-but-unexercised (Cursor), 1 architecturally server-side
+  (Amp), and GOOSE =
   native-TUI-DRIVEABLE via its own CLI cliclack elicitation (source-corrected — NOT
   off-TUI), gated only by wiring an eliciting MCP extension. The earlier
   "3 off-TUI-by-design" tally over-counted goose.
@@ -1453,6 +1462,10 @@
       description: Real Grok surfaces ask_user_question over ACP as a custom _x.ai/ask_user_question JSON-RPC request and BLOCKS; AH's ACP client answers it ({outcome:accepted,answers}) and grok continues to the post-answer command, landing the marker on the real remote FS. GENUINE PASS, LLM-only mocked, verified first-hand (my independent re-run passes with no tracked-skip; the marker landing proves AH answered since grok blocks without a client answer).
       status: passing
       file: crates/ah-cli/tests/remote_agent_matrix.rs
+    - test_name: e2e_native_tui_question_real_agent_grok
+      description: NATIVE-TUI mode. GENUINE PASS (2026-07-12, independently re-verified first-hand 2/2 clean, no tracked-skip). The earlier "grok = NoNativeTuiSurface/off-TUI" verdict was WRONG (unverified assumption from grok's ACP mode) — grok's native "Grok Build TUI" (`grok "prompt"`) DOES render ask_user_question ON-SCREEN as a structured `N (○) label` picker in a `┃` box (focus = bold SGR label), pointed at the mock via GROK_CLI_CHAT_PROXY_BASE_URL/GROK_MODELS_BASE_URL. New recognize_grok (tui.rs, grok was None) parses it; the recorder auto-answer selects JWT; the recording decodes (in-test) to prompt="Which authentication method should I implement?" options [JWT (Recommended) focused, Sessions, Type your answer here], and grok CONTINUES ("implementing JWT authentication" → notes.md marker). Verdict flipped NoNativeTuiSurface→StructuredChoice (matrix_native_tui.rs) + grok golden added. Grok now has BOTH modes (native-TUI + ACP).
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs
 
 ** RA-OpenCode: real OpenCode consent round-trip
    :PROPERTIES:

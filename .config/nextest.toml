@@ -196,6 +196,18 @@ test-group = 'agentfs-interpose-singleton'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# The native-TUI question matrix (`matrix_native_tui`) drives EACH structured-
+# choice agent (Codex/Claude/Gemini/Qwen/Grok — 5 after RA-Grok) sequentially in
+# one test at a 60s per-agent cap, so the worst case is 60s x 5 + 30s = 330s. This
+# override must grow in lockstep with `NATIVE_TUI_QUESTION_SINGLE_PROFILE_TIMEOUT`
+# in matrix_native_tui.rs (currently 360s). Placed BEFORE the broad
+# `pty-terminal-sessions` block below because nextest uses the FIRST matching
+# override; it keeps the group/PTY isolation while lifting only this binary's cap.
+filter = 'package(acp-client-runs-scenario) & binary(matrix_native_tui)'
+test-group = 'pty-terminal-sessions'
+slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # agentfs-core passthrough-FD tests exercise host file descriptor sharing and
 # stat/offset behavior through real filesystem calls. They are fast alone but
 # can block behind the full-suite AgentFS/FUSE burst, so queue them with the

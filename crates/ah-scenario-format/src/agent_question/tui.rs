@@ -194,9 +194,12 @@ pub fn recognize(agent: QuestionAgent, screen: &Screen) -> Option<RecognizedQues
                 kind: RecognizedKind::Confirmation,
             })
         }
-        // Grok asks structurally over a tool result (no native-TUI layout to
-        // scrape). No recognizer — honestly None, never a fake.
-        QuestionAgent::Grok => None,
+        // Grok's Build TUI DOES render its `ask_user_question` on-screen as a
+        // structured picker (captured FIRST-HAND from grok 0.2.82 under a PTY;
+        // the earlier `NoNativeTuiSurface` verdict was unverified and wrong). It
+        // is a genuine `<key> (○) label` radio choice list, recognized as a
+        // `Choice` (like qwen/gemini). See `recognize_grok`.
+        QuestionAgent::Grok => recognize_grok(&lines),
     }
 }
 
@@ -599,6 +602,104 @@ fn recognize_qwen(lines: &[String]) -> Option<RecognizedQuestion> {
             multi_select,
         },
     })
+}
+
+/// Grok Build TUI `ask_user_question`: captured FIRST-HAND from grok 0.2.82
+/// driven to its `ask_user_question` gate under a PTY (mock LLM scripted the
+/// question). Grok DOES render an on-screen structured picker (contrary to the
+/// earlier `NoNativeTuiSurface` verdict, which was unverified). The layout, in a
+/// `┃`-gutter (U+2503 heavy vertical) side-bar box, is:
+///
+/// ```text
+/// ┃  Which authentication method should I implement?
+/// ┃
+/// ┃  1 (○) JWT (Recommended)
+/// ┃  2 (○) Sessions
+/// ┃  z (○) Type your answer here
+/// ┃  ↑/↓ navigate · y copy                         Enter:submit
+/// ```
+///
+/// Each option is `<key> (<radio>) <label>`, where `<key>` is a single
+/// navigation key (a digit for the scripted choices, `z` for the auto-added
+/// free-form "Type your answer here"), `<radio>` is `○` (unselected) / `●`
+/// (selected), and `<label>` is the visible option text (a "(Recommended)"
+/// suffix stays part of the label). Focus is shown by BOLD SGR on the label
+/// rather than a glyph change, and grok's default cursor is on the FIRST option;
+/// the `↑/↓ navigate … Enter:submit` footer confirms arrow-key driving works, so
+/// the generic arrow+Enter driver answers it. The prompt is the `?`-terminated
+/// line at the top of the box.
+///
+/// We require ≥2 options (the scripted choices plus the free-form row) so the
+/// composer / single-line surfaces never false-match. This is a genuine
+/// structured choice list — recognized as a `Choice`, mirroring qwen/gemini.
+fn recognize_grok(lines: &[String]) -> Option<RecognizedQuestion> {
+    // Strip grok's `┃` (U+2503) side-bar gutter plus surrounding whitespace so the
+    // inner content column is exposed (grok's gutter is a heavy vertical the
+    // shared `strip_border` does not handle; it also renders as a separate column
+    // with padding rather than an inline `│ … │` box border).
+    let unboxed: Vec<String> = lines
+        .iter()
+        .map(|l| l.trim().trim_start_matches('\u{2503}').trim().to_string())
+        .collect();
+
+    let mut options = Vec::new();
+    let mut prompt = None;
+    for (row, line) in unboxed.iter().enumerate() {
+        if let Some(label) = parse_grok_option(line) {
+            let focused = options.is_empty();
+            options.push(RecognizedOption {
+                row,
+                label,
+                focused,
+                selected: false,
+            });
+        } else if line.ends_with('?') && !is_chrome(line) {
+            // The prompt renders both as an "Ask …" status line and inside the
+            // picker box; keep the LAST `?`-line above the options as the prompt.
+            prompt = Some(line.clone());
+        }
+    }
+
+    if options.len() < 2 {
+        return None;
+    }
+
+    Some(RecognizedQuestion {
+        agent: QuestionAgent::Grok,
+        prompt: prompt.unwrap_or_default(),
+        kind: RecognizedKind::Choice {
+            options,
+            multi_select: false,
+        },
+    })
+}
+
+/// Parse a grok picker option row `<key> (<radio>) <label>`, e.g.
+/// `1 (○) JWT (Recommended)` or `z (○) Type your answer here`. Returns the label
+/// (with the leading key + radio marker stripped). The radio glyph is `○`
+/// (unselected) or `●` (selected); the key is a single alphanumeric navigation
+/// character followed by a space and a parenthesised radio.
+fn parse_grok_option(line: &str) -> Option<String> {
+    let mut chars = line.char_indices();
+    let (_, key) = chars.next()?;
+    if !key.is_alphanumeric() {
+        return None;
+    }
+    let rest = line[key.len_utf8()..].trim_start();
+    // `(○)` or `(●)` immediately follows the key.
+    let rest = rest.strip_prefix("(\u{25cb})").or_else(|| rest.strip_prefix("(\u{25cf})"))?;
+    // Grok paints a scrollbar block (`█` U+2588, and the light shades `░▒▓`) in the
+    // last column of the picker box; strip any trailing scrollbar glyphs +
+    // whitespace so the label matches the scenario option label exactly.
+    let label = rest
+        .trim()
+        .trim_end_matches(['\u{2588}', '\u{2591}', '\u{2592}', '\u{2593}', ' '])
+        .trim()
+        .to_string();
+    if label.is_empty() {
+        return None;
+    }
+    Some(label)
 }
 
 /// Generic on-screen approval / free-form prompt heuristic for the

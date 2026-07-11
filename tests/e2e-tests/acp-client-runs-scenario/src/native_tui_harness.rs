@@ -1150,6 +1150,16 @@ impl NativeTuiHarness {
             // `client_append_user_msg`). This startup_wait only covers recorder +
             // PTY spin-up; the real readiness wait happens at inject time.
             AgentType::Amp => Duration::from_millis(2000),
+            // Grok's Build TUI (RA-Grok question path, recorder only) loads its full
+            // interactive UI — session bootstrap, model/gateway probe, composer —
+            // before it accepts typed input. Under the recorder a blind 2s inject
+            // races that startup and is silently dropped (composer stays empty, no
+            // turn started, session watcher collects 0 events). A ~12s settle (same
+            // as the other rich TUIs) lets grok's composer be ready so the typed
+            // prompt lands and the scripted `ask_user_question` turn runs. Verified
+            // first-hand: at a 12s settle grok processes the typed prompt and renders
+            // its on-screen picker.
+            AgentType::Grok if self.use_recorder => Duration::from_millis(12000),
             AgentType::Codex | AgentType::ClaudeCode => Duration::from_millis(5000),
             _ => Duration::from_millis(2000),
         };

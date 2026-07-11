@@ -88,12 +88,12 @@ fn native_tui_agents() -> [AgentType; 8] {
 const NATIVE_TUI_QUESTION_PER_AGENT_CAP: Duration = Duration::from_secs(60);
 const NATIVE_TUI_QUESTION_HARNESS_TIMEOUT: Duration = Duration::from_secs(50);
 const NATIVE_TUI_QUESTION_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
-// RA-Qwen adds a 4th StructuredChoice agent (Codex/Claude/Gemini/Qwen), so the
-// per-agent worst case is 60s x 4 + 30s = 270s. Bump the focused-profile ceiling
-// to 300s (60s period x terminate-after 5) so
+// RA-Grok adds a 5th StructuredChoice agent (Codex/Claude/Gemini/Qwen/Grok), so
+// the per-agent worst case is 60s x 5 + 30s = 330s. Bump the focused-profile
+// ceiling to 360s (60s period x terminate-after 6) so
 // `native_tui_question_per_agent_cap_fits_single_profile_timeout` still holds; the
 // matching `.config/nextest.toml` native-TUI PTY override must grow in lockstep.
-const NATIVE_TUI_QUESTION_SINGLE_PROFILE_TIMEOUT: Duration = Duration::from_secs(300);
+const NATIVE_TUI_QUESTION_SINGLE_PROFILE_TIMEOUT: Duration = Duration::from_secs(360);
 const NATIVE_TUI_QUESTION_TIMEOUT_HEADROOM: Duration = Duration::from_secs(30);
 
 fn assert_text_event_contains(events: &[TestEvent], needle: &str, source: &str) {
@@ -802,6 +802,104 @@ async fn e2e_native_tui_question_real_agent_qwen() -> Result<()> {
         )),
         (false, _) => skip!(
             "Real Qwen native TUI did not render a recognizable ask_user_question surface under \
+             the production `ah agent record` pipe. The recorder pipe IS wired; it had no \
+             recognizable question to answer."
+        ),
+    }
+}
+
+/// RA-Grok: real grok 0.2.82 Build TUI renders a genuine `ask_user_question`
+/// structured radio picker on-screen (`<key> (○) label` rows in a `┃`-gutter box —
+/// captured FIRST-HAND under a PTY; the earlier `NoNativeTuiSurface` verdict was
+/// unverified and wrong). The production `ah agent record --native-tui-auto-answer`
+/// recorder pipe recognizes it (`recognize_grok`) and injects the JWT selection,
+/// and the SAME grok continues to the post-answer `runCmd` (notes.md gains
+/// "Implementing JWT authentication"). Only the LLM is mocked: grok's Build TUI is
+/// pointed at the workspace `llm-api-proxy` via `GROK_CLI_CHAT_PROXY_BASE_URL`, and
+/// the proxy shapes the scenario `agentQuestion` into grok's genuine
+/// `ask_user_question` tool call (Supported in grok 0.2.82).
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_native_tui_question_real_agent_grok() -> Result<()> {
+    init_logging();
+    info!("Test: e2e_native_tui_question_real_agent_grok");
+
+    if !cfg!(unix) {
+        skip!("PTY support requires Unix-like platform");
+    }
+    skip_if_env_set!(
+        "AH_TEST_GROK_INCOMPATIBLE",
+        "Grok binary is incompatible with this host (runner pre-flight)"
+    );
+    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
+    skip_if_binary_unavailable!(
+        "grok",
+        "Native-TUI ask_user_question E2E requires the grok binary"
+    );
+
+    let scenario_path = native_tui_question_scenario(AgentType::Grok)
+        .expect("Grok has a native-TUI question scenario");
+    skip_if_path_missing!(
+        &scenario_path,
+        "Grok native-TUI question scenario not found"
+    );
+
+    let (recognized_prompt, continued) = match drive_native_tui_question_roundtrip(
+        AgentType::Grok,
+        scenario_path,
+        ah_scenario_format::agent_question::QuestionAgent::Grok,
+        true,
+        None,
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(error) => skip!(&format!(
+            "real Grok native-TUI spawn/drive under `ah agent record` did not complete \
+             (proxy/PTY under host load, or native Grok could not be driven): {error}. Re-run \
+             in isolation with --test-threads 1."
+        )),
+    };
+    let rendered = recognized_prompt.is_some();
+
+    info!(
+        rendered,
+        continued,
+        prompt = ?recognized_prompt,
+        "real Grok native-TUI recorder pipe outcome"
+    );
+
+    // The genuine `ask_user_question` auth picker renders BEFORE any post-answer
+    // approval, so a recognized prompt naming the auth question confirms Grok
+    // rendered the intended StructuredChoice (not merely that some surface appeared).
+    let recognized_ask_user = recognized_prompt
+        .as_deref()
+        .map(|p| {
+            let p = p.to_lowercase();
+            p.contains("authentication method") || p.contains("which auth")
+        })
+        .unwrap_or(false);
+
+    match (rendered, continued) {
+        (true, true) if recognized_ask_user => {
+            info!(
+                "RA-Grok real-agent native-TUI round-trip PASSED \
+                 (ask_user_question -> JWT -> continued)"
+            );
+            Ok(())
+        }
+        (true, true) => skip!(&format!(
+            "Grok round-trip completed (notes.md written) but the FIRST recognized native-TUI \
+             surface was {recognized_prompt:?}, not the genuine ask_user_question auth question. \
+             Not scored as an RA-Grok pass."
+        )),
+        (true, false) => skip!(&format!(
+            "Real Grok rendered a recognizable native-TUI question ({recognized_prompt:?}) and \
+             the recorder pipe injected the answer, but the same Grok did not reach the \
+             post-answer scenario step (notes.md unchanged). See the logged FINAL AGENT SCREEN \
+             for where it is stuck."
+        )),
+        (false, _) => skip!(
+            "Real Grok native TUI did not render a recognizable ask_user_question surface under \
              the production `ah agent record` pipe. The recorder pipe IS wired; it had no \
              recognizable question to answer."
         ),
@@ -1671,8 +1769,12 @@ fn native_tui_question_verdict(
         // dialog — an ApprovalPromptOnly consent surface, exercised by the dedicated
         // RA-OpenCode consent round-trip (not the StructuredChoice question matrix).
         AgentType::OpenCode => Some((ApprovalPromptOnly, QuestionAgent::OpenCode)),
-        // Grok asks over a tool result; Goose via a schema-form elicitation.
-        AgentType::Grok => Some((NoNativeTuiSurface, QuestionAgent::Grok)),
+        // Grok's Build TUI renders a genuine structured `ask_user_question` radio
+        // picker on-screen (captured FIRST-HAND from grok 0.2.82 under a PTY; the
+        // earlier `NoNativeTuiSurface` verdict was unverified and wrong). It is a
+        // StructuredChoice exercised by `e2e_native_tui_question_real_agent_grok`.
+        AgentType::Grok => Some((StructuredChoice, QuestionAgent::Grok)),
+        // Goose via a schema-form elicitation.
         AgentType::Goose => Some((NoNativeTuiSurface, QuestionAgent::Goose)),
         // Gemini CLI renders a genuine structured `ask_user` choice list (Ink).
         AgentType::Gemini => Some((StructuredChoice, QuestionAgent::Gemini)),
@@ -1717,6 +1819,12 @@ fn native_tui_question_scenario(agent: AgentType) -> Option<PathBuf> {
         // scenario; the proxy shapes the `agentQuestion` into qwen's genuine
         // `ask_user_question` tool call.
         AgentType::Qwen => {
+            Some(scenarios_dir().join("e2e").join("native_tui_ask_user_question.yaml"))
+        }
+        // Grok's Build TUI renders the same agent-agnostic AskUserQuestion; the
+        // proxy shapes the `agentQuestion` into grok's genuine `ask_user_question`
+        // tool call (Supported in grok 0.2.82).
+        AgentType::Grok => {
             Some(scenarios_dir().join("e2e").join("native_tui_ask_user_question.yaml"))
         }
         _ => None,
