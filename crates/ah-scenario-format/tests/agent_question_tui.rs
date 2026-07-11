@@ -81,6 +81,7 @@ fn test_tui_question_recognizer_detects_and_drives() {
     copilot_numbered_tool_approval();
     opencode_permission_dialog_approval();
     amp_approval_required_dialog();
+    cursor_run_command_approval();
     goose_tool_confirmation_dialog();
 }
 
@@ -209,6 +210,114 @@ fn amp_approval_required_dialog() {
     );
     let keystrokes = drive(&recognized, &question.questions[0]);
     assert_eq!(keystrokes, vec![Keystroke::Enter]);
+}
+
+/// RA-Cursor: Cursor CLI's genuine tool-approval consent surface is a boxed
+/// "Run this command?" dialog with a "Not in allowlist: <cmd>" detail line and a
+/// VERTICAL option list (`→ Run (once) (y)` / `Add Shell(…) to allowlist? (tab)` /
+/// `Auto-run everything (shift+tab)` / `Skip (esc or n)`). Captured FIRST-HAND from
+/// cursor-cli 2026.04.08-a41fba1 driven to its `shouldBlockShellCommand` gate
+/// inside a real terminal (tmux) against the cursor_proto mock over the
+/// connect-redirected loopback MITM: with cursor launched WITHOUT
+/// `approvalMode: unrestricted`/`Shell(*)` and the scenario emitting the shell tool
+/// with `skip_approval: false`, cursor rendered this exact dialog. Unlike the
+/// generic y/N fallback (which never matches this layout) the dedicated recognizer
+/// keys on the "Run this command?" title + the "Run (once)"/"Skip" option pair and
+/// returns a structured single-select `Choice`. It must MATCH this approval (so AH
+/// can answer allow-once = "Run (once)") while returning None on a plain choice
+/// list (asserted in `no_native_tui_surface_agents_have_no_recognizer`).
+fn cursor_run_command_approval() {
+    // The real approval layout, verbatim from the captured tmux pane (f071.txt).
+    let frame = "\
+┌───────────────────────────────────────────────────────────────────────────┐
+│ $  printf 'edit+command marker %s' \"$AH_REMOTE_EXEC_NONCE\" > 'm12_marker'  │
+└───────────────────────────────────────────────────────────────────────────┘
+┌───────────────────────────────────────────────────────────────────────────┐
+│ Run this command?                                                          │
+│ Not in allowlist: printf 'edit+command marker %s' > 'm12_marker.txt'       │
+│  → Run (once) (y)                                                          │
+│    Add Shell(printf 'edit+command marker') to allowlist? (tab)             │
+│    Auto-run everything (shift+tab)                                         │
+│    Skip (esc or n)                                                         │
+└───────────────────────────────────────────────────────────────────────────┘
+";
+    let parser = render_sized(frame, 120, 30);
+    let recognized = recognize(QuestionAgent::Cursor, parser.screen())
+        .expect("Cursor must recognize its 'Run this command?' approval dialog");
+    assert_eq!(recognized.agent, QuestionAgent::Cursor);
+    assert_eq!(recognized.prompt, "Run this command?");
+    match &recognized.kind {
+        RecognizedKind::Choice {
+            options,
+            multi_select,
+        } => {
+            assert!(!multi_select, "the approval gate is single-select");
+            assert_eq!(options.len(), 4, "four cursor approval options");
+            assert_eq!(options[0].label, "Run (once)");
+            assert_eq!(options[1].label, "Add to allowlist");
+            assert_eq!(options[2].label, "Auto-run everything");
+            assert_eq!(options[3].label, "Skip");
+            // Default focus is the affirmative "Run (once)" (the `→` row).
+            assert_eq!(recognized.focused_index(), Some(0));
+        }
+        other => panic!("expected a structured choice, got {other:?}"),
+    }
+
+    // The DRIVER answers allow-once ("Run (once)"): it is already focused, so a
+    // bare Enter confirms (no navigation). This matches how the live dialog is
+    // answered (the affirmative row is also directly answerable via its `(y)`
+    // hotkey).
+    let question = parse_question(
+        r#"  - agentQuestion:
+      questions:
+        - id: cursor_approval
+          prompt: "Run this command?"
+          kind: single_choice
+          options:
+            - id: run
+              label: "Run (once)"
+            - id: skip
+              label: "Skip"
+          expectedAnswer:
+            optionLabels: ["Run (once)"]"#,
+    );
+    let keystrokes = drive(&recognized, &question.questions[0]);
+    assert_eq!(keystrokes, vec![Keystroke::Enter]);
+
+    // WRAPPED-LABEL variant (verbatim shape from the recorded `.ahr` at 120x40,
+    // Data event #54): the long "Add Shell(<full command>) to allowlist?" label
+    // wraps across TWO terminal rows, so the recognizer must collapse the
+    // continuation row into a SINGLE "Add to allowlist" option — otherwise the
+    // option list would carry a spurious duplicate. This is exactly the frame the
+    // production recorder pipe emulates, so lock the four-logical-option result in.
+    let wrapped = "\
+┌───────────────────────────────────────────────────────────────────────────┐
+│ Run this command?                                                          │
+│ Not in allowlist: printf 'edit+command marker %s answer=allow-once' > 'm12'│
+│  → Run (once) (y)                                                          │
+│    Add Shell(printf 'edit+command marker %s answer=allow-once' > 'm12.txt';│
+│   printf 'READBACK '; cat 'm12.txt') to allowlist? (tab)                   │
+│    Auto-run everything (shift+tab)                                         │
+│    Skip (esc or n)                                                         │
+└───────────────────────────────────────────────────────────────────────────┘
+";
+    let wparser = render_sized(wrapped, 120, 30);
+    let wrec = recognize(QuestionAgent::Cursor, wparser.screen())
+        .expect("Cursor must recognize the wrapped-label 'Run this command?' dialog");
+    match &wrec.kind {
+        RecognizedKind::Choice { options, .. } => {
+            assert_eq!(
+                options.len(),
+                4,
+                "wrapped allowlist label must collapse to four logical options, got {:?}",
+                options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>()
+            );
+            assert_eq!(options[0].label, "Run (once)");
+            assert_eq!(options[3].label, "Skip");
+            assert_eq!(wrec.focused_index(), Some(0));
+        }
+        other => panic!("expected a structured choice, got {other:?}"),
+    }
 }
 
 /// RA-OpenCode: opencode's genuine tool-approval consent surface is a boxed

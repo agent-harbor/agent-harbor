@@ -167,7 +167,23 @@ pub fn recognize(agent: QuestionAgent, screen: &Screen) -> Option<RecognizedQues
         QuestionAgent::Amp => {
             recognize_amp_approval(&lines).or_else(|| recognize_approval_prompt(agent, &lines))
         }
-        QuestionAgent::Copilot | QuestionAgent::Cursor => recognize_approval_prompt(agent, &lines),
+        QuestionAgent::Copilot => recognize_approval_prompt(agent, &lines),
+        // Cursor (cursor-cli, ApprovalPromptOnly) has NO structured question tool;
+        // its genuine native consent surface is the on-screen tool-execution
+        // approval dialog its Ink TUI renders before running a gated shell command.
+        // Captured FIRST-HAND from cursor-cli 2026.04.08-a41fba1 driven to its
+        // `shouldBlockShellCommand` gate inside a real terminal (tmux) against the
+        // cursor_proto mock over the connect-redirected loopback MITM: a boxed
+        // dialog titled "Run this command?" with a "Not in allowlist: <cmd>" detail
+        // line and a VERTICAL option list (`→ Run (once) (y)` / `Add Shell(…) to
+        // allowlist? (tab)` / `Auto-run everything (shift+tab)` / `Skip (esc or
+        // n)`). That is a real structured choice list, so recognize it as a
+        // `Choice` (answerable by option label — allow-once = "Run (once)") rather
+        // than the generic y/n fallback (which never matches this layout). Falls
+        // back to the generic heuristic for any other cursor prompt.
+        QuestionAgent::Cursor => {
+            recognize_cursor_approval(&lines).or_else(|| recognize_approval_prompt(agent, &lines))
+        }
         // OpenCode's genuine agent-initiated question tool (`question`) is dropped
         // in the tested build, but — like Copilot — its NATIVE TUI renders an
         // on-screen TOOL-EXECUTION approval prompt before running a gated tool
@@ -1042,6 +1058,106 @@ fn recognize_amp_approval(lines: &[String]) -> Option<RecognizedQuestion> {
     Some(RecognizedQuestion {
         agent: QuestionAgent::Amp,
         prompt: "Approval Required".to_string(),
+        kind: RecognizedKind::Choice {
+            options,
+            multi_select: false,
+        },
+    })
+}
+
+/// Recognize Cursor CLI's native shell-command approval dialog.
+///
+/// Captured FIRST-HAND from cursor-cli 2026.04.08-a41fba1 driven to its
+/// `permissionsService.shouldBlockShellCommand` gate inside a real terminal
+/// (tmux) against the cursor_proto mock over the connect-redirected loopback
+/// MITM. When cursor is launched WITHOUT `approvalMode: unrestricted` / a
+/// `Shell(*)` allowlist and the scenario emits the shell tool with
+/// `skip_approval: false`, cursor's Ink TUI renders a boxed dialog:
+///
+/// ```text
+/// ┌──────────────────────────────────────────────────────────┐
+/// │ Run this command?                                        │
+/// │ Not in allowlist: printf '…' > 'm12_marker.txt'; …       │
+/// │  → Run (once) (y)                                        │
+/// │    Add Shell(printf '…') to allowlist? (tab)             │
+/// │    Auto-run everything (shift+tab)                       │
+/// │    Skip (esc or n)                                       │
+/// └──────────────────────────────────────────────────────────┘
+/// ```
+///
+/// We require the title line `Run this command?` AND the affirmative `Run (once)`
+/// option AND the negative `Skip` option (so incidental text never matches), then
+/// return the options as a single-select `Choice` (focus on the `→` row) so the
+/// answer can select "Run (once)" (allow-once) by label. The focused first option
+/// is also directly answerable by the `(y)` hotkey, but modelling it as a Choice
+/// keeps it uniform with the other structured-approval agents (amp/grok).
+fn recognize_cursor_approval(lines: &[String]) -> Option<RecognizedQuestion> {
+    // De-chrome each line: strip the box border glyphs / padding so the option
+    // text and the `→` focus marker are at the front.
+    let cleaned: Vec<String> = lines
+        .iter()
+        .map(|l| l.trim().trim_matches(|c| "│╭╮╰╯─┃┏┓┗┛━┌┐└┘".contains(c)).trim().to_string())
+        .collect();
+
+    let has_title = cleaned.iter().any(|l| l.eq_ignore_ascii_case("Run this command?"));
+    if !has_title {
+        return None;
+    }
+
+    // Cursor's option label prefixes for a shell-approval gate. The focused row
+    // carries the `→` (U+2192) marker; unfocused rows are indented plain text.
+    // The affirmative/allow-always labels embed the (long) command, so match by
+    // PREFIX rather than exact-equality.
+    let classify = |label: &str| -> Option<&'static str> {
+        let l = label.trim();
+        if l.starts_with("Run (once)") {
+            Some("Run (once)")
+        } else if l.starts_with("Add Shell(") || l.contains("to allowlist?") {
+            Some("Add to allowlist")
+        } else if l.starts_with("Auto-run everything") {
+            Some("Auto-run everything")
+        } else if l.starts_with("Skip") {
+            Some("Skip")
+        } else {
+            None
+        }
+    };
+
+    let mut options: Vec<RecognizedOption> = Vec::new();
+    for (row, line) in cleaned.iter().enumerate() {
+        let (focused, rest) = strip_cursor(line, '→');
+        if let Some(canonical) = classify(rest.trim()) {
+            // The "Add Shell(<long cmd>) to allowlist?" label wraps across several
+            // terminal rows, so its canonical form ("Add to allowlist") repeats on
+            // each continuation line. Collapse consecutive rows that map to the same
+            // canonical option so the option list mirrors the four logical choices
+            // cursor actually offers (any focus on a continuation row is folded up).
+            if let Some(last) = options.last_mut() {
+                if last.label == canonical {
+                    last.focused = last.focused || focused;
+                    last.selected = last.selected || focused;
+                    continue;
+                }
+            }
+            options.push(RecognizedOption {
+                row,
+                label: canonical.to_string(),
+                focused,
+                selected: focused,
+            });
+        }
+    }
+
+    // A genuine approval gate presents at least the affirmative + a reject option.
+    let has_run = options.iter().any(|o| o.label == "Run (once)");
+    let has_skip = options.iter().any(|o| o.label == "Skip");
+    if !has_run || !has_skip {
+        return None;
+    }
+
+    Some(RecognizedQuestion {
+        agent: QuestionAgent::Cursor,
+        prompt: "Run this command?".to_string(),
         kind: RecognizedKind::Choice {
             options,
             multi_select: false,
