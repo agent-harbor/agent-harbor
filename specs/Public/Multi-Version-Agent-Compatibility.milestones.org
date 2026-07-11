@@ -424,14 +424,146 @@
 
 *** Estimated LOC: ~200 (test-side generator + resume helpers)
 
+** M8: Daily CI workflow that keeps the version lists current
+   :PROPERTIES:
+   :status: pending
+   :depends_on: M1, M2, M3, M5, M6
+   :END:
+
+*** Context
+
+    M1 landed `scripts/discover-agent-versions.py` — a script that
+    queries GitHub Releases and proposes a unified diff against
+    `scripts/windows-devenv/toolchain-versions.env`.  It's the read
+    half of the "keep versions current" workflow; the write half —
+    computing per-version SHA256s, updating `nix/agent-versions.nix`,
+    trimming versions older than the two-month window, and opening a
+    reviewed PR — has been left as a hand-invoked step so far.
+
+    M8 wires that write half into a scheduled CI workflow, so the
+    plural version lists stay accurate without human bookkeeping.
+    The pattern mirrors two existing workflows in this repo:
+    `.github/workflows/update-flake-lock.yml` (weekly cron → PR)
+    and `.github/workflows/capability-model-upkeep.yml` (weekly
+    cron → capability-model edit PR).
+
+*** Deliverables
+
+    1. **`.github/workflows/update-agent-versions.yml`** — new
+       workflow with:
+       - `workflow_dispatch` for manual runs, with an `agents` input
+         (comma-separated `claude-code,codex`) so operators can
+         narrow the scan.
+       - `schedule: cron: '0 6 * * *'` — daily at 06:00 UTC.  Daily
+         (not weekly) because the two-month cutoff also *drops*
+         versions, and a stale drop lingers up to a week under a
+         weekly cron.
+       - Job steps: checkout → run the update script (see #2) →
+         if a diff was produced, open a PR via the same
+         `create-github-app-token` pattern that
+         `update-flake-lock.yml` and `sync-docs.yml` already use.
+
+    2. **`scripts/update-agent-versions.py`** — new script (companion
+       to M1's `discover-agent-versions.py`) that does the WRITE
+       half:
+       - Reuses M1's discovery function (via `import` or a factored
+         common module) to get the list of versions inside the
+         two-month window.
+       - For each newly-added version:
+         * Downloads the release archive (claude-code from
+           `github.com/anthropics/claude-code`, codex from
+           `github.com/openai/codex`) for every target triple the
+           existing `_SHA256_*` entries already enumerate — so a
+           new codex version gets both `X86_64_PC_WINDOWS_MSVC` and
+           `AARCH64_PC_WINDOWS_MSVC` hashes, and a new claude-code
+           gets both `WIN32_X64` and `WIN32_ARM64`.
+         * Verifies the download via a checksum-manifest field
+           when upstream ships one (claude-code publishes
+           `SHASUMS256.txt`; codex publishes checksum files per
+           release — inspect them and fall back to hashing the
+           downloaded archive when a manifest isn't available).
+         * Writes the new `<TOOL>_SHA256_<VER>_<TARGET>` keys into
+           `scripts/windows-devenv/toolchain-versions.env`.
+       - For versions falling OUTSIDE the two-month window:
+         * Removes them from the plural `DIY_{CLAUDE_CODE,CODEX}_
+           VERSIONS` list, from `nix/agent-versions.nix`, and
+           removes their `_SHA256_<VER>_*` entries.  Does NOT
+           delete `agent-requests/<tool>/<ver>/tools.json` — that's
+           historical evidence.
+         * The singular `DIY_*_VERSION` pin is NEVER dropped by
+           this script; if the pin falls outside the window, print
+           a warning and leave the file untouched so a human can
+           roll the pin forward explicitly (bumping the pin has
+           side effects on the interactive shim).
+       - Updates `nix/agent-versions.nix` list literals to match
+         the new `_VERSIONS` values.
+       - Exits `0` when the tree already reflects reality
+         (idempotent no-op run), non-zero on hard errors, `2` when
+         a diff was produced (so the workflow knows to open a PR).
+
+    3. **`scripts/test_update_agent_versions.py`** — hermetic tests
+       covering:
+       - The "add a new version" path against a fixture GitHub
+         Releases JSON + a stubbed checksum manifest.
+       - The "drop an out-of-window version" path.
+       - The "singular pin outside the window" refusal path
+         (warns, does not touch the file, exit non-zero to make CI
+         page a human).
+       - Idempotence — running twice against a tree already in
+         sync produces no diff.
+
+    4. **PR body template** — the workflow includes a checklist
+       reminding the reviewer that:
+       - `just check-agent-archive-coverage` must pass before merge
+         — either the archive was recorded (`just record-agent-archive
+         <tool> <ver>` for each new version), or the version was
+         removed from the list.
+       - The M4 / M7 matrices will emit new per-version sub-tests
+         next CI run; those must be green.
+       - Confirm the singular pins were NOT auto-rolled forward.
+
+    5. **Docs**: add a short section to `docs/contributors/
+       recording-agent-archives.md` (from M5) explaining how the
+       daily workflow's PR interacts with the manual archive
+       recording step.
+
+*** Verification (required tests)
+
+    - `python3 scripts/test_update_agent_versions.py` — all four
+      cases pass.
+    - A hand-run of `python3 scripts/update-agent-versions.py --cache
+      tests/fixtures/github-releases --now <in-window-date>` against
+      a scratch copy of `toolchain-versions.env` and
+      `agent-versions.nix` produces the expected additions and
+      removals.
+    - The workflow's `workflow_dispatch` run on a branch produces
+      the expected PR (dry-run mode `--dry-run` prints the PR body
+      to stdout without pushing).
+
+*** Non-goals
+
+    - Do NOT record `agent-requests/` archives inside the workflow.
+      Live capture requires spawning the actual CLI against the
+      mock LLM proxy — non-trivial in CI and the M6 gate is what
+      forces recording to happen before merge.  The PR opens with
+      the archive gate failing loudly, and the reviewer runs
+      `just record-agent-archive` locally.
+    - Do NOT auto-bump the singular pins.  Interactive-shim
+      resolution depends on them; a pin roll is a separate reviewed
+      decision.
+
+*** Estimated LOC: ~350 (workflow YAML + update script + tests + PR
+    body template)
+
 * Milestone dependency graph
 
   #+BEGIN_SRC
   M1 (schema + discovery)
     ├─→ M2 (Windows install)   ┐
-    └─→ M3 (Nix install)       ├─→ M4 (record matrix) ┬─→ M6 (skip removal)
-                               │                       └─→ M7 (resume matrix)
-                               └─→ M5 (archive recorder) ─┘
+    ├─→ M3 (Nix install)       ├─→ M4 (record matrix) ┬─→ M6 (skip removal)
+    │                          │                       └─→ M7 (resume matrix)
+    │                          └─→ M5 (archive recorder) ─┘
+    └─→ M8 (daily CI workflow — write half of M1's read/write pair)
   #+END_SRC
 
 * Rolling-window policy
