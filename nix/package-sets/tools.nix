@@ -441,37 +441,41 @@
           '';
 
       # Build-time regression check for the exact failure mode that otherwise
-      # makes every dev shell unevaluable: the declared default must resolve to
-      # a real package, its versioned shim must target that package, and the
-      # packaged executable must report the declared version.
+      # makes every dev shell unevaluable: every declared version must resolve
+      # to a real package, its versioned shim must target that package, and the
+      # packaged executable must report the declared version. Checking the
+      # complete lists (rather than only their defaults) also proves that the
+      # side-by-side compatibility surface remains usable.
       agentVersionPackagingCheck = pkgs.runCommand "agent-version-packaging-check" { } ''
         export HOME="$TMPDIR/home"
         mkdir -p "$HOME"
-        claude_actual="$(${claude-code-default-package}/bin/claude --version)"
-        case "$claude_actual" in
-          "${agentVersions.claude-code-default} "*) ;;
-          *)
-            echo "expected Claude ${agentVersions.claude-code-default}, got: $claude_actual" >&2
-            exit 1
-            ;;
-        esac
-
-        codex_actual="$(${codex-default-package}/bin/codex --version)"
-        case "$codex_actual" in
-          *"${agentVersions.codex-default}"*) ;;
-          *)
-            echo "expected Codex ${agentVersions.codex-default}, got: $codex_actual" >&2
-            exit 1
-            ;;
-        esac
-
-        test "$(readlink ${agentVersionSymlinks}/bin/claude-${agentVersions.claude-code-default})" = \
-          "${claude-code-default-package}/bin/claude"
-        test "$(readlink ${agentVersionSymlinks}/bin/codex-${agentVersions.codex-default})" = \
-          "${codex-default-package}/bin/codex"
         mkdir -p "$out"
-        printf '%s\n' "$claude_actual" > "$out/claude-version"
-        printf '%s\n' "$codex_actual" > "$out/codex-version"
+        ${lib.concatMapStringsSep "\n" (version: ''
+          claude_actual="$(${claude-code-versions.${version}}/bin/claude --version)"
+          case "$claude_actual" in
+            "${version} "*) ;;
+            *)
+              echo "expected Claude ${version}, got: $claude_actual" >&2
+              exit 1
+              ;;
+          esac
+          test "$(readlink ${agentVersionSymlinks}/bin/claude-${version})" = \
+            "${claude-code-versions.${version}}/bin/claude"
+          printf '%s\n' "$claude_actual" > "$out/claude-${version}-version"
+        '') agentVersions.claude-code}
+        ${lib.concatMapStringsSep "\n" (version: ''
+          codex_actual="$(${codex-versions.${version}}/bin/codex --version)"
+          case "$codex_actual" in
+            *"${version}"*) ;;
+            *)
+              echo "expected Codex ${version}, got: $codex_actual" >&2
+              exit 1
+              ;;
+          esac
+          test "$(readlink ${agentVersionSymlinks}/bin/codex-${version})" = \
+            "${codex-versions.${version}}/bin/codex"
+          printf '%s\n' "$codex_actual" > "$out/codex-${version}-version"
+        '') agentVersions.codex}
       '';
 
     in
