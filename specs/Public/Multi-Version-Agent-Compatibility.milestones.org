@@ -1,0 +1,356 @@
+#+TITLE: Multi-Version Agent Compatibility Milestones
+
+# cspell:words scoop nextest rstest devcontainer
+
+* Document
+  :PROPERTIES:
+  :next_steps: M1 (version-list schema) and M2 (Windows multi-version install) are the immediate next slices.  Nix side (M3) can proceed in parallel once M1 is signed off since it does not depend on Windows plumbing.  M4 (test matrix) needs M2 or M3 landed to have >1 version installed; M5 (archive recorder) can be prototyped on the currently-installed pinned version and integrated once M4 lands.  M6 (remove the version-drift skip) is the closing slice — no code change beyond a delete.
+  :last_updated: 2026-07-11
+  :current_milestone: M0 planning
+  :executive_summary: Support all `claude` and `codex` releases from the last 2 months on a rolling basis; run the session_file / AHR agreement tests against every installed version instead of a single pinned version.  Deliverables span the toolchain-versions schema, the Windows DIY sync, the Nix package attrsets, the acp-client-runs-scenario test crate's matrix expansion, an archive-recording tool, and the removal of the version-drift skip introduced in `e987de0c7` (which will be replaced by real coverage).
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Every release of `claude-code` and `codex` from the last two months must have working `session_file_agreement` coverage.  A newer CLI on developer or CI runners must NOT skip the test suite silently — every installed version runs to completion against a matching `agent-requests/<tool>/<ver>/` archive, and any missing archive fails LOUDLY with actionable guidance.
+  :related_specs: [[file:Agent-Request-Fixtures.milestones.org][Agent-Request-Fixtures.milestones.org]], [[file:AH-Lib-and-Packaging.milestones.org][AH-Lib-and-Packaging.milestones.org]], [[file:Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org][Windows-Sandbox-Path-Class-Enforcement.milestones.org]], [[file:../../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]]
+  :END:
+
+  *Problem statement.* On 2026-07-11 the campaign to bring the Windows
+  test suite green landed `e987de0c7 fix(acp-client-tests): version-
+  guarded skip for session_file_agreement claude/codex`.  That commit
+  makes both tests skip when the installed CLI's semver exceeds
+  fixed ceilings (`claude ≤ 2.1.137`, `codex ≤ 0.131.0`) because the
+  scripted scenarios in `scenarios/session_format/{claude_code,
+  codex}_all_events.yaml` are pinned to CLI behaviour recorded under
+  `agent-requests/{tool}/<ver>/`.  This is technically legitimate as a
+  short-term unblock (matches the `AH_TEST_CLAUDE_INCOMPATIBLE` /
+  `AH_TEST_CODEX_INCOMPATIBLE` env-gate convention already in the
+  same file), but it violates a stronger project rule: **AH must be
+  compatible with every claude / codex release from the last two
+  months, on a rolling basis, with test coverage to prove it**.
+
+  *Scope.* Multi-version support for `claude-code` and `codex` only.
+  Other agents (opencode, gemini, grok, goose, amp) are out of scope
+  for this initiative; they can adopt the same pattern in a follow-up
+  once M1-M6 land.  Multi-version support does NOT mean the shim in
+  `agents/*_backend.rs` supports every version — it means the
+  `session_file_agreement` / `agent-requests` fixtures are captured
+  for every version and the tests iterate over them.  Backend
+  compatibility work (if a new version breaks parsing) is a separate
+  task tracked outside this milestone file.
+
+  *Current infra (2026-07-11).*
+
+  - `scripts/windows-devenv/toolchain-versions.env` pins ONE version
+    per tool: `DIY_CLAUDE_CODE_VERSION=2.1.143`, `DIY_CODEX_VERSION=
+    0.131.0`, plus adjacent ACP variants.
+  - `scripts/windows-devenv/windows-diy-sync.ps1` downloads the pinned
+    version into `<InstallRoot>/{claude-code,codex}/<version>/`.  The
+    versioned-dir layout ALREADY exists (this is the main enabler).
+  - `<customToolsDir>/{claude,codex}.exe` shims point to the pinned
+    version and are what `which::which("claude")` resolves.
+  - `agent-requests/{claude-code,codex}/<version>/` holds recorded
+    scenario archives (currently up to `claude-code/2.1.137` and
+    `codex/0.131.0`).
+  - `nix/package-sets/tools.nix` exposes single-version claude-code
+    and codex packages via `pkgs.claude-code` / `pkgs.codex`.
+  - `tests/e2e-tests/acp-client-runs-scenario/tests/
+    session_file_ahr_agreement.rs::{session_file_agreement_claude_code,
+    session_file_agreement_codex}` runs ONE agreement scenario per
+    tool against whatever `which::which` returns, then skips on
+    version drift.
+
+  *Design non-goals.* Do NOT support arbitrary user-installed CLIs
+  found outside the DIY / Nix install roots.  Do NOT auto-record
+  archives for a newly-discovered version at test time (creates
+  non-deterministic `agent-requests/` diffs — recording must be an
+  explicit `just` recipe run by a human or scheduled CI job).
+
+* Milestones
+
+** M1: Version-list schema in toolchain-versions.env + discovery script
+   :PROPERTIES:
+   :status: pending
+   :depends_on:
+   :END:
+
+*** Deliverables
+
+    - `scripts/windows-devenv/toolchain-versions.env` gains
+      `DIY_CLAUDE_CODE_VERSIONS` and `DIY_CODEX_VERSIONS`
+      comma-separated lists of installed versions.  The existing
+      singular `DIY_CLAUDE_CODE_VERSION` / `DIY_CODEX_VERSION` remain
+      as the "default" that PATH shims point to; the plural list is a
+      superset that always contains the singular value.
+    - `scripts/discover-agent-versions.py` (or `.ps1` — pick whichever
+      the existing scripts folder prefers) queries the GitHub Releases
+      API for `anthropics/claude-code` and `openai/codex` and prints
+      the list of tags released in the last two months.  It does NOT
+      auto-modify files; it writes a proposed diff to stdout that a
+      human or CI job commits.  Should support an offline / cached
+      mode (`--cache <path>`) so CI can be reproducible.
+    - CI wiring (may be a follow-up in the same PR): a weekly
+      scheduled workflow that runs the discovery script and, if new
+      versions are found, opens a PR that (a) updates the `_VERSIONS`
+      lists in `toolchain-versions.env`, (b) adds the corresponding
+      `_SHA256_*` entries for the new archive hashes.
+
+*** Verification (required tests)
+
+    - `scripts/discover-agent-versions` unit-tested against a
+      recorded GitHub Releases API JSON fixture (checked in under
+      `tests/fixtures/`); test asserts the last-2-months filter cut
+      and the "no new versions" no-op path.
+    - Manual sanity check that adding `DIY_CLAUDE_CODE_VERSIONS=
+      2.1.143,2.1.180,2.1.201` to a scratch env file parses cleanly
+      via the existing `Read-VersionsEnv` helper in
+      `windows-diy-sync.ps1` (no regex changes needed; the value is
+      a plain string).
+
+*** Non-goals
+
+    - Do NOT modify the DIY sync loop yet — that is M2.
+    - Do NOT delete the singular `_VERSION` keys — M4 needs them as
+      the "current shim" pointer.
+
+*** Estimated LOC: ~150
+
+** M2: Windows multi-version DIY install
+   :PROPERTIES:
+   :status: pending
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+
+    - `scripts/windows-devenv/windows-diy-sync.ps1` reads
+      `DIY_CLAUDE_CODE_VERSIONS` / `DIY_CODEX_VERSIONS` and loops the
+      list, calling the existing `Install-ZipAsset` machinery for
+      each.  Each version lands at
+      `<InstallRoot>/{tool}/<version>/` (the layout ALREADY exists
+      for the singular case — just repeat it).  Per-version SHA256s
+      are looked up as `<TOOL>_SHA256_<VER>_<TRIPLE>` (e.g.
+      `CLAUDE_CODE_SHA256_2_1_180_WIN32_X64`).
+    - `<customToolsDir>/{claude,codex}.exe` shim still points to the
+      singular `DIY_*_VERSION` — that's the "default" the dev shell
+      uses interactively.  Multi-version tests use explicit paths
+      per M4.
+    - `env.ps1` publishes a NEW env var
+      `AH_INSTALLED_CLAUDE_CODE_VERSIONS` /
+      `AH_INSTALLED_CODEX_VERSIONS` that is the semicolon-joined list
+      of installed version directories (absolute paths).  This is what
+      the test matrix consumes.
+
+*** Verification (required tests)
+
+    - Manual: sync with two versions in the list; verify both
+      directories exist and both `claude.exe` binaries run
+      `--version` and print the expected version.
+    - Auto: a small Rust test (or ps1 pester test) that reads the
+      `AH_INSTALLED_*` env vars and asserts each path exists and each
+      binary is executable.  Gate with
+      `#[cfg(target_os = "windows")]`.
+
+*** Non-goals
+
+    - Do NOT touch the Nix side — M3.
+    - Do NOT modify existing tests — M4.
+
+*** Estimated LOC: ~120
+
+** M3: Nix multi-version tools packaging
+   :PROPERTIES:
+   :status: pending
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+
+    - `nix/package-sets/tools.nix` gains
+      `claude-code-versions` and `codex-versions` attrsets keyed by
+      version.  Each entry uses the existing `fetchurl` /
+      `stdenv.mkDerivation` shape as `claude-code`, just parameterised
+      by version + hash.
+    - Version list is read from a new file
+      `nix/agent-versions.nix` (an attrset that mirrors the
+      `_VERSIONS` env lists from M1, kept in sync manually or by the
+      discovery script from M1 — pick one).
+    - The dev shell exposes each installed version under
+      `$out/bin/{claude,codex}-<version>` symlinks (no default; the
+      unversioned `claude` and `codex` continue to be the pinned
+      "current" version for interactive use).
+    - macOS / Linux runners emit `AH_INSTALLED_CLAUDE_CODE_VERSIONS`
+      / `AH_INSTALLED_CODEX_VERSIONS` from the dev shell hook, same
+      shape as M2.
+
+*** Verification (required tests)
+
+    - `nix build .#tools` succeeds with a two-version list.
+    - `nix develop` prints both `claude-<ver>` and `codex-<ver>`
+      symlinks in `$PATH` (or the equivalent probe — depends on how
+      other agents expose per-version binaries; check
+      `manual_live_grok_headless_plain_smoke`'s convention).
+
+*** Non-goals
+
+    - Do NOT touch Windows plumbing — M2.
+
+*** Estimated LOC: ~120
+
+** M4: Test matrix — session_file_agreement iterates every installed version
+   :PROPERTIES:
+   :status: pending
+   :depends_on: M2, M3
+   :END:
+
+*** Deliverables
+
+    - `tests/e2e-tests/acp-client-runs-scenario/tests/
+      session_file_ahr_agreement.rs::{session_file_agreement_claude_code,
+      session_file_agreement_codex}` are rewritten as **generator
+      tests**: they read `AH_INSTALLED_CLAUDE_CODE_VERSIONS` /
+      `AH_INSTALLED_CODEX_VERSIONS`, iterate each version, and run
+      the existing `run_session_file_ahr_agreement` body per version
+      with an explicit `binary` field pointing to that version's
+      install path.
+    - For each iterated version, the test loads
+      `agent-requests/<tool>/<version>/tools.json` (and any other
+      per-version fixture files) as the expected scenario baseline.
+      If ANY installed version lacks a matching archive dir, the
+      test fails with a message like:
+
+      #+BEGIN_SRC
+      claude-code 2.1.220 is installed but has no scenario archive.
+      Record one with:
+          just record-agent-archive claude-code 2.1.220
+      Then re-run this test.
+      #+END_SRC
+
+    - Test names get parameterised so each version shows up as its
+      own sub-test in nextest output (e.g.
+      `session_file_agreement_claude_code::v2_1_180`,
+      `session_file_agreement_claude_code::v2_1_201`).  Uses
+      `rstest` if the workspace already has it, otherwise a build.rs
+      shim that emits one `#[test] fn foo_<ver>()` per version.  Grep
+      first — the project may already have similar plumbing.
+
+*** Verification (required tests)
+
+    - Each installed version shows up as its own passing sub-test.
+    - Removing a per-version archive dir makes THAT sub-test fail
+      loudly with the expected "record via `just record-agent-archive
+      …`" message (asserted by a helper unit test on a temp dir).
+    - Any other agent-file-agreement test is unchanged.
+
+*** Non-goals
+
+    - Do NOT expand to opencode / gemini / grok / goose / amp.
+
+*** Estimated LOC: ~250
+
+** M5: `just record-agent-archive <tool> <version>` recipe + recorder binary
+   :PROPERTIES:
+   :status: pending
+   :depends_on: M2, M3
+   :END:
+
+*** Deliverables
+
+    - `justfile` gains `record-agent-archive tool version` recipe
+      that (a) confirms `<InstallRoot>/<tool>/<version>/` exists (or
+      symmetric for Nix), (b) invokes a new recorder binary
+      `crates/ah-agent-archive-recorder/` that spawns the CLI and
+      captures the initial tools.json + any additional per-version
+      fixtures the tests consume.
+    - Recorder writes atomically into
+      `agent-requests/<tool>/<version>/` (using a tempfile + rename
+      dance so a Ctrl-C mid-record doesn't leave partial archives).
+    - Recorder emits a diff-friendly canonicalised tools.json (sorted
+      keys, stable ordering) so PRs stay reviewable.
+    - Docs in `docs/contributors/recording-agent-archives.md`
+      describing the recipe usage and the rare cases where a re-record
+      is needed (upstream tool metadata change vs a version bump).
+
+*** Verification (required tests)
+
+    - Recorder unit test with a stubbed CLI that writes a canned
+      response; test asserts the recorder produces the same
+      canonicalised tools.json byte-for-byte across two runs.
+    - Manual: `just record-agent-archive claude-code
+      <installed-version>` produces a valid archive dir that M4's
+      generator picks up cleanly.
+
+*** Non-goals
+
+    - Do NOT add CI wiring that auto-runs the recorder on version
+      discovery.  Recording stays human-invoked for now.
+
+*** Estimated LOC: ~300
+
+** M6: Remove the version-drift skip and land the closing coverage gate
+   :PROPERTIES:
+   :status: pending
+   :depends_on: M4, M5
+   :END:
+
+*** Deliverables
+
+    - Delete `skip_if_agent_version_drifted`,
+      `read_agent_semver`, and `parse_semver_triplet` from
+      `tests/e2e-tests/acp-client-runs-scenario/tests/
+      session_file_ahr_agreement.rs`.
+    - Delete the `AH_TEST_CLAUDE_INCOMPATIBLE` /
+      `AH_TEST_CODEX_INCOMPATIBLE` env gates from the same file —
+      the version matrix and per-version archives supersede them.
+    - Add a new gate in the test-suite CI job that asserts EVERY
+      installed version has a matching `agent-requests/<tool>/<ver>/`
+      dir — this is what enforces the two-month rolling coverage
+      rule at the release gate.
+    - Update `specs/Public/Testing/Test-Fix-Tracker.plan.org` to
+      cross-reference this milestone as the resolution of the
+      version-drift skip introduced in `e987de0c7`.
+
+*** Verification (required tests)
+
+    - Full `sandbox_path_classes` and `session_file_agreement`
+      suites pass on Windows + Linux + macOS with the current
+      installed version list.
+    - CI job passes the "every installed version has an archive"
+      gate.
+    - Removing the archive dir for a currently-installed version
+      makes CI fail with the expected actionable message.
+
+*** Non-goals
+
+    - Do NOT touch other suites' skip gates (opencode's compatibility
+      gate is separate).
+
+*** Estimated LOC: -145 (delete) + ~50 (CI gate)
+
+* Milestone dependency graph
+
+  #+BEGIN_SRC
+  M1 (schema + discovery)
+    ├─→ M2 (Windows install)   ┐
+    └─→ M3 (Nix install)       ├─→ M4 (test matrix) ─→ M6 (skip removal)
+                               └─→ M5 (archive recorder) ┘
+  #+END_SRC
+
+* Rolling-window policy
+
+  The rolling rule (support every claude / codex released in the last
+  two months) is enforced by:
+
+  1. Discovery script (M1) — populates the version list.
+  2. Sync (M2, M3) — installs every version in the list.
+  3. Matrix (M4) — runs the agreement scenario per installed version.
+  4. Archive gate (M6) — CI fails if any installed version lacks a
+     recorded archive.
+
+  Rollout expects the CI-scheduled discovery job (weekly cadence) to
+  open PRs that add new versions.  A PR that adds a version to the
+  `_VERSIONS` list MUST also add the matching `agent-requests/` dir
+  (recorder is run manually in the PR); otherwise the M6 archive gate
+  fails and the PR is un-mergeable — which is the intended
+  forcing-function.
