@@ -15,7 +15,7 @@
 //! current cursor by counting events already in `events.ahr` and silently
 //! drops incoming `SessionEventSeq` frames whose `seq` ≤ the cursor.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -75,6 +75,11 @@ struct RecordingAggregatorInner {
     next_connection_generation: AtomicU64,
     session_connections: Mutex<HashMap<String, SessionConnectionState>>,
     disconnected_recorder_grace: Duration,
+    /// Session recordings present when this aggregator instance was created.
+    /// Startup reconciliation is delayed for reconnect grace, so scanning the
+    /// directory at execution time would also capture sessions launched by the
+    /// new daemon and incorrectly classify them as leftovers from a crash.
+    startup_reconciliation_candidates: BTreeSet<String>,
 }
 
 #[derive(Clone)]
@@ -84,12 +89,7 @@ struct RecordingIndexUpdater {
 }
 
 impl RecordingIndexUpdater {
-    async fn update(
-        &self,
-        session_id: String,
-        acknowledged_seq: u64,
-        finalized: bool,
-    ) -> Result<()> {
+    async fn update(&self, session_id: String, acknowledged_seq: u64) -> Result<()> {
         let events_path = events_ahr_path(&self.recordings_dir, &session_id);
         let store = RecordingsIndexStore::new(&self.pool);
         store
@@ -106,23 +106,13 @@ impl RecordingIndexUpdater {
                     )
                 })?;
         }
-        if finalized {
-            store
-                .mark_finalized(
-                    &session_id,
-                    acknowledged_seq as i64,
-                    &chrono::Utc::now().to_rfc3339(),
-                )
-                .await
-                .with_context(|| format!("finalizing recordings_index row for {session_id}"))?;
-        }
         Ok(())
     }
 
     fn spawn_update(&self, session_id: String, acknowledged_seq: u64) {
         let this = self.clone();
         tokio::spawn(async move {
-            if let Err(err) = this.update(session_id.clone(), acknowledged_seq, false).await {
+            if let Err(err) = this.update(session_id.clone(), acknowledged_seq).await {
                 warn!(
                     session_id = %session_id,
                     acknowledged_seq,
@@ -194,6 +184,8 @@ impl RecordingAggregator {
         recordings_index_pool: Option<AnyPool>,
         disconnected_recorder_grace: Duration,
     ) -> Self {
+        let startup_reconciliation_candidates =
+            capture_startup_reconciliation_candidates(&recordings_dir);
         let registry =
             AhrEventWriterRegistry::new(recordings_dir.clone(), EventStoragePolicy::AhrOnly);
         let recordings_index = recordings_index_pool.map(|pool| RecordingIndexUpdater {
@@ -213,6 +205,7 @@ impl RecordingAggregator {
                 next_connection_generation: AtomicU64::new(0),
                 session_connections: Mutex::new(HashMap::new()),
                 disconnected_recorder_grace,
+                startup_reconciliation_candidates,
             }),
         }
     }
@@ -344,7 +337,7 @@ impl RecordingAggregator {
         // within this daemon's lifetime) since it's strictly more
         // up-to-date than disk.
         self.initialize_session_cursor(&session_id, claimed_last_seq);
-        self.sync_recordings_index(&session_id, false).await;
+        self.sync_recordings_index(&session_id).await;
         let connection_generation = self.register_session_connection(&session_id);
 
         debug!(
@@ -375,9 +368,7 @@ impl RecordingAggregator {
         // Flush any buffered events without finalizing — the recorder may
         // reconnect (M9) and continue streaming for the same session.
         self.inner.registry.flush_session(&session_id);
-        let should_finalize =
-            self.session_last_status(&session_id).as_ref().is_some_and(is_terminal_status);
-        self.sync_recordings_index(&session_id, should_finalize).await;
+        self.sync_recordings_index(&session_id).await;
         self.schedule_disconnected_recorder_marker(
             &session_id,
             connection_generation,
@@ -467,28 +458,20 @@ impl RecordingAggregator {
         let event = SessionEvent::status(disconnected_status, ts);
         self.write_event(session_id, &event);
         self.inner.registry.flush_session(session_id);
-        self.sync_recordings_index(session_id, true).await;
+        self.sync_recordings_index(session_id).await;
     }
 
     fn mark_stale_recordings_stopped(&self) -> usize {
-        let Ok(entries) = std::fs::read_dir(&self.inner.recordings_dir) else {
-            return 0;
-        };
-
         let mut marked = 0;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let Some(session_id) = path.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
+        for session_id in &self.inner.startup_reconciliation_candidates {
             if self.session_has_active_connection(session_id) {
                 continue;
             }
 
             let events_path = events_ahr_path(&self.inner.recordings_dir, session_id);
+            if !is_regular_recording_candidate(&self.inner.recordings_dir, session_id) {
+                continue;
+            }
             let Ok(status) = latest_status_from_events_file(&events_path) else {
                 continue;
             };
@@ -503,7 +486,7 @@ impl RecordingAggregator {
             let event = SessionEvent::status(SessionStatus::Stopped, ts);
             self.write_event(session_id, &event);
             self.inner.registry.flush_session(session_id);
-            self.spawn_recordings_index_final_update(session_id);
+            self.spawn_recordings_index_sync(session_id);
             marked += 1;
         }
         marked
@@ -528,14 +511,6 @@ impl RecordingAggregator {
             last_status: None,
         });
         state.last_status = Some(status);
-    }
-
-    fn session_last_status(&self, session_id: &str) -> Option<SessionStatus> {
-        let guard = match self.inner.session_connections.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        guard.get(session_id).and_then(|state| state.last_status.clone())
     }
 
     /// On `RegisterSession`, reconcile the recorder's claimed `last_event_seq`
@@ -666,27 +641,26 @@ impl RecordingAggregator {
         index.spawn_update(session_id.to_string(), acknowledged_seq);
     }
 
-    fn spawn_recordings_index_final_update(&self, session_id: &str) {
+    fn spawn_recordings_index_sync(&self, session_id: &str) {
         if self.inner.recordings_index.is_none() {
             return;
         }
         let this = self.clone();
         let session_id = session_id.to_string();
         tokio::spawn(async move {
-            this.sync_recordings_index(&session_id, true).await;
+            this.sync_recordings_index(&session_id).await;
         });
     }
 
-    async fn sync_recordings_index(&self, session_id: &str, finalized: bool) {
+    async fn sync_recordings_index(&self, session_id: &str) {
         let Some(index) = self.inner.recordings_index.as_ref() else {
             return;
         };
         let acknowledged_seq = self.current_session_event_count(session_id);
-        if let Err(err) = index.update(session_id.to_string(), acknowledged_seq, finalized).await {
+        if let Err(err) = index.update(session_id.to_string(), acknowledged_seq).await {
             warn!(
                 session_id = %session_id,
                 acknowledged_seq,
-                finalized,
                 error = %err,
                 "failed to synchronize daemon-local recordings_index row"
             );
@@ -873,6 +847,44 @@ impl RecordingAggregator {
     pub fn uploader(&self) -> Option<AhrUploader> {
         self.inner.uploader.clone()
     }
+}
+
+fn capture_startup_reconciliation_candidates(recordings_dir: &std::path::Path) -> BTreeSet<String> {
+    let Ok(entries) = std::fs::read_dir(recordings_dir) else {
+        return BTreeSet::new();
+    };
+
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            if !entry.file_type().ok()?.is_dir() {
+                return None;
+            }
+            let session_id = entry.file_name();
+            let session_id = session_id.to_str()?;
+            if !is_regular_recording_candidate(recordings_dir, session_id) {
+                return None;
+            }
+            Some(session_id.to_string())
+        })
+        .collect()
+}
+
+fn is_regular_recording_candidate(recordings_dir: &std::path::Path, session_id: &str) -> bool {
+    if !ah_rest_server::ahr_events::is_safe_session_id_component(session_id) {
+        return false;
+    }
+
+    let session_dir = recordings_dir.join(session_id);
+    let Ok(session_metadata) = std::fs::symlink_metadata(&session_dir) else {
+        return false;
+    };
+    if !session_metadata.is_dir() {
+        return false;
+    }
+
+    std::fs::symlink_metadata(events_ahr_path(recordings_dir, session_id))
+        .is_ok_and(|metadata| metadata.is_file())
 }
 
 fn is_terminal_status(status: &SessionStatus) -> bool {
@@ -1744,10 +1756,10 @@ mod tests {
         assert_eq!(row.events_ahr_path, path.to_string_lossy().as_ref());
         assert_eq!(row.acknowledged_seq, events.len() as i64);
         assert!(
-            row.finalized,
-            "terminal local recording should finalize the row"
+            !row.finalized,
+            "terminal status must flush recording data without sealing the index row"
         );
-        assert_eq!(row.final_event_seq, Some(events.len() as i64));
+        assert_eq!(row.final_event_seq, None);
         db.close().await;
     }
 
@@ -1834,6 +1846,100 @@ mod tests {
             statuses,
             vec![SessionStatus::Running, SessionStatus::Stopped],
             "startup reconciliation should append a stopped marker without removing history"
+        );
+    }
+
+    #[tokio::test]
+    async fn delayed_startup_reconciliation_never_stops_new_daemon_session() {
+        let mut log = TestLog::new("startup-reconciliation-excludes-new-daemon-session");
+        let tmp = tempfile::tempdir().unwrap();
+        let session_id = "sess-created-after-aggregator-start";
+        let aggregator = RecordingAggregator::with_disconnect_grace_for_tests(
+            tmp.path().to_path_buf(),
+            Duration::from_millis(60),
+        );
+        aggregator.spawn_startup_stale_recording_reconciliation();
+
+        aggregator.write_event(
+            session_id,
+            &SessionEvent::status(SessionStatus::Running, 1_783_752_798_045),
+        );
+        aggregator.registry().flush_session(session_id);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let path = events_ahr_path(tmp.path(), session_id);
+        let events = reconstruct_session_events(&path).unwrap();
+        let statuses = events
+            .iter()
+            .filter_map(|event| match event {
+                SessionEvent::Status(status) => Some(status.status.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        log.write(format!("recorded_statuses={statuses:?}"));
+        assert_eq!(
+            statuses,
+            vec![SessionStatus::Running],
+            "the delayed previous-daemon reconciliation pass must not inject Stopped into a session created by this aggregator"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_reconciliation_rejects_symlinked_recording_candidates() {
+        use std::os::unix::fs::symlink;
+
+        let mut log = TestLog::new("startup-reconciliation-rejects-symlink-candidates");
+        let tmp = tempfile::tempdir().unwrap();
+        let recordings = tmp.path().join("recordings");
+        let external = tmp.path().join("external");
+        std::fs::create_dir_all(&recordings).unwrap();
+
+        let external_session_id = "external-session";
+        let external_aggregator = RecordingAggregator::new(external.clone());
+        external_aggregator.write_event(
+            external_session_id,
+            &SessionEvent::status(SessionStatus::Running, 1_783_752_798_045),
+        );
+        external_aggregator.registry().flush_session(external_session_id);
+        drop(external_aggregator);
+
+        symlink(
+            external.join(external_session_id),
+            recordings.join("symlinked-session-dir"),
+        )
+        .unwrap();
+        let symlinked_events_dir = recordings.join("symlinked-events-file");
+        std::fs::create_dir_all(&symlinked_events_dir).unwrap();
+        symlink(
+            events_ahr_path(&external, external_session_id),
+            symlinked_events_dir.join("events.ahr"),
+        )
+        .unwrap();
+
+        let restarted =
+            RecordingAggregator::with_disconnect_grace_for_tests(recordings, Duration::ZERO);
+        let marked = restarted.mark_stale_recordings_stopped_for_tests();
+        log.write(format!("marked={marked}"));
+        assert_eq!(
+            marked, 0,
+            "startup reconciliation must not follow symlinked session directories or events files"
+        );
+
+        let external_events =
+            reconstruct_session_events(&events_ahr_path(&external, external_session_id)).unwrap();
+        let statuses = external_events
+            .iter()
+            .filter_map(|event| match event {
+                SessionEvent::Status(status) => Some(status.status.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        log.write(format!("external_statuses={statuses:?}"));
+        assert_eq!(
+            statuses,
+            vec![SessionStatus::Running],
+            "reconciliation must not mutate a recording reached through a symlink"
         );
     }
 

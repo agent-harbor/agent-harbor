@@ -21,7 +21,7 @@ use tokio::sync::broadcast;
 use tracing::{debug, warn};
 
 /// Check if a SessionEvent is a terminal status event (completed, failed, cancelled, stopped).
-/// Used to trigger AHR writer finalization so all buffered events are flushed to disk.
+/// Used to flush buffered AHR events without sealing the recording.
 fn is_terminal_status_event(event: &SessionEvent) -> bool {
     if let SessionEvent::Status(ref status_event) = event {
         matches!(
@@ -1725,11 +1725,6 @@ impl DatabaseSessionStore {
         let update_result: anyhow::Result<()> = async {
             store.ensure_row(session_id, &events_path).await?;
             store.bump_acknowledged_seq(session_id, event_seq).await?;
-            if is_terminal_status_event(event) {
-                store
-                    .mark_finalized(session_id, event_seq, &chrono::Utc::now().to_rfc3339())
-                    .await?;
-            }
             Ok(())
         }
         .await;
@@ -3337,11 +3332,27 @@ mod tests {
             .to_string();
         assert_eq!(recording_index.events_ahr_path, expected_events_path);
         assert_eq!(recording_index.acknowledged_seq, 3);
-        assert!(recording_index.finalized);
-        assert_eq!(recording_index.final_event_seq, Some(3));
         assert!(
-            recording_index.finalized_at.is_some(),
-            "finalized recording index rows should carry finalized_at"
+            !recording_index.finalized,
+            "terminal REST status must flush AHR without sealing recording uploads"
+        );
+        assert_eq!(recording_index.final_event_seq, None);
+        assert_eq!(recording_index.finalized_at, None);
+
+        store
+            .add_session_event(
+                &session_id,
+                SessionEvent::status(SessionStatus::Running, 300),
+            )
+            .await?;
+        let recording_index = RecordingsIndexStore::new(db.pool())
+            .get(&session_id)
+            .await?
+            .expect("recordings_index row should remain available after status recovery");
+        assert_eq!(recording_index.acknowledged_seq, 4);
+        assert!(
+            !recording_index.finalized,
+            "a newer Running transition must remain writable after a terminal status"
         );
 
         Ok(())

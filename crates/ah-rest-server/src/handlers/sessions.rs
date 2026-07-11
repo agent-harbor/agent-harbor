@@ -730,8 +730,16 @@ impl LegacySessionEventSummary {
 
         match event {
             SessionEvent::Status(status) => {
-                self.status = Some(status.status.clone());
-                self.status_at = session_event_datetime(event);
+                let Some(timestamp) = session_event_datetime(event) else {
+                    return;
+                };
+                let candidate_key = (timestamp, legacy_status_tie_rank(&status.status));
+                let current_key =
+                    self.status_at.zip(self.status.as_ref().map(legacy_status_tie_rank));
+                if current_key.is_none_or(|current| candidate_key > current) {
+                    self.status = Some(status.status.clone());
+                    self.status_at = Some(timestamp);
+                }
             }
             SessionEvent::Orchestration(orchestration)
                 if orchestration.kind.as_slice() == b"session_metadata" =>
@@ -761,6 +769,25 @@ impl LegacySessionEventSummary {
             }
             _ => {}
         }
+    }
+}
+
+/// Resolve equal-timestamp status races independently of source/iteration
+/// order. The rank follows the contract enum's lifecycle order, making a
+/// terminal outcome win over a transitional state emitted at the same instant.
+fn legacy_status_tie_rank(status: &SessionStatus) -> u8 {
+    match status {
+        SessionStatus::Queued => 0,
+        SessionStatus::Provisioning => 1,
+        SessionStatus::Running => 2,
+        SessionStatus::Pausing => 3,
+        SessionStatus::Paused => 4,
+        SessionStatus::Resuming => 5,
+        SessionStatus::Stopping => 6,
+        SessionStatus::Stopped => 7,
+        SessionStatus::Completed => 8,
+        SessionStatus::Failed => 9,
+        SessionStatus::Cancelled => 10,
     }
 }
 
@@ -1602,7 +1629,7 @@ fn session_event_datetime(event: &SessionEvent) -> Option<DateTime<Utc>> {
 }
 
 fn event_timestamp_to_datetime(timestamp: u64) -> Option<DateTime<Utc>> {
-    let timestamp = timestamp as i64;
+    let timestamp = i64::try_from(timestamp).ok()?;
     if timestamp < 10_000_000_000 {
         DateTime::<Utc>::from_timestamp(timestamp, 0)
     } else {
@@ -7821,6 +7848,107 @@ mod tests {
             reconciled.session.ended_at,
             Some(completed_at),
             "persisted terminal timestamp should remain authoritative"
+        );
+    }
+
+    #[test]
+    fn legacy_status_summary_uses_newest_valid_timestamp_independent_of_order() {
+        let log_path = create_test_log("legacy-status-summary-newest-valid-timestamp");
+        let newer_running = SessionEvent::status(SessionStatus::Running, 1_783_752_799_008);
+        let stale_stopped = SessionEvent::status(SessionStatus::Stopped, 1_783_752_798_926);
+        let invalid_failed = SessionEvent::status(SessionStatus::Failed, u64::MAX);
+
+        for events in [
+            vec![
+                newer_running.clone(),
+                stale_stopped.clone(),
+                invalid_failed.clone(),
+            ],
+            vec![
+                invalid_failed.clone(),
+                stale_stopped.clone(),
+                newer_running.clone(),
+            ],
+        ] {
+            let summary = legacy_session_summary_from_events(&events);
+            assert_eq!(
+                summary.status,
+                Some(SessionStatus::Running),
+                "physical SQL/AHR merge order and invalid timestamps must not select stale status; test log: {}",
+                log_path.display()
+            );
+            assert_eq!(
+                summary.status_at,
+                session_event_datetime(&newer_running),
+                "summary must retain the newest valid status timestamp; test log: {}",
+                log_path.display()
+            );
+        }
+
+        for events in [
+            vec![
+                newer_running.clone(),
+                SessionEvent::status(SessionStatus::Stopped, newer_running.timestamp()),
+            ],
+            vec![
+                SessionEvent::status(SessionStatus::Stopped, newer_running.timestamp()),
+                newer_running.clone(),
+            ],
+        ] {
+            let summary = legacy_session_summary_from_events(&events);
+            assert_eq!(
+                summary.status,
+                Some(SessionStatus::Stopped),
+                "equal timestamps must use the documented lifecycle rank regardless of iteration order; test log: {}",
+                log_path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn out_of_order_events_reconcile_terminal_session_to_newer_running() {
+        let log_path = create_test_log("out-of-order-terminal-to-running-reconciliation");
+        let started_at = DateTime::parse_from_rfc3339("2026-07-11T06:53:18.000Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let stopped_at = DateTime::parse_from_rfc3339("2026-07-11T06:53:18.926Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut session = test_session(
+            "vm-session-recorder-startup-race",
+            SessionStatus::Stopped,
+            started_at,
+        );
+        session.ended_at = Some(stopped_at);
+        let internal = InternalSession {
+            session,
+            created_at: started_at,
+            updated_at: stopped_at,
+            logs: Vec::new(),
+            events: Vec::new(),
+            observed_timeline: None,
+            fleet_assignment: None,
+        };
+
+        let reconciled = reconcile_internal_session_with_events(
+            internal,
+            vec![
+                SessionEvent::status(SessionStatus::Running, 1_783_752_799_008),
+                SessionEvent::status(SessionStatus::Stopped, 1_783_752_798_926),
+            ],
+        );
+
+        assert_eq!(
+            reconciled.session.status,
+            SessionStatus::Running,
+            "newer Running status must recover a prematurely stopped session even when the stale terminal event is physically last; test log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            reconciled.session.ended_at,
+            None,
+            "a recovered running session must not retain the stale terminal ended_at; test log: {}",
+            log_path.display()
         );
     }
 
