@@ -1,0 +1,58 @@
+[
+  {
+    "tag_name": "v2.2.0-rc1",
+    "name": "2.2.0-rc1",
+    "draft": false,
+    "prerelease": true,
+    "published_at": "2026-07-10T09:00:00Z"
+  },
+  {
+    "tag_name": "v2.2.0-draft",
+    "name": "2.2.0-draft",
+    "draft": true,
+    "prerelease": false,
+    "published_at": "2026-07-09T09:00:00Z"
+  },
+  {
+    "tag_name": "v2.1.201",
+    "name": "2.1.201",
+    "draft": false,
+    "prerelease": false,
+    "published_at": "2026-07-08T18:30:00Z"
+  },
+  {
+    "tag_name": "v2.1.180",
+    "name": "2.1.180",
+    "draft": false,
+    "prerelease": false,
+    "published_at": "2026-07-01T12:15:00Z"
+  },
+  {
+    "tag_name": "v2.1.143",
+    "name": "2.1.143",
+    "draft": false,
+    "prerelease": false,
+    "published_at": "2026-06-20T14:47:00Z"
+  },
+  {
+    "tag_name": "v2.1.137",
+    "name": "2.1.137",
+    "draft": false,
+    "prerelease": false,
+    "published_at": "2026-06-05T10:12:00Z"
+  },
+  {
+    "tag_name": "v2.1.120",
+    "name": "2.1.120",
+    "draft": false,
+    "prerelease": false,
+    "published_at": "2026-05-01T08:00:00Z"
+  },
+  {
+    "tag_name": "v2.1.100",
+    "name": "2.1.100",
+    "draft": false,
+    "prerelease": false,
+    "published_at": "2026-04-15T08:00:00Z"
+  }
+]

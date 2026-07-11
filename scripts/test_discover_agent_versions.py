@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+"""
+Regression tests for scripts/discover-agent-versions.py.
+
+Runs the discovery script against the checked-in fixture snapshots in
+tests/fixtures/github-releases/ with a pinned reference "now" so behaviour
+is deterministic.  Two paths are exercised:
+
+  1. "with new versions" -- env file only lists the current singular value;
+     the script should propose adding the other in-window releases from the
+     fixture (and MUST filter out out-of-window / draft / prerelease
+     entries).
+
+  2. "no new versions" -- env file already lists every in-window release;
+     the script should print the no-op sentinel and produce no diff hunks.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = REPO_ROOT / "scripts" / "discover-agent-versions.py"
+FIXTURE_DIR = REPO_ROOT / "tests" / "fixtures" / "github-releases"
+NOW_ISO = "2026-07-11T00:00:00Z"
+
+EXPECTED_IN_WINDOW_CLAUDE = ["2.1.137", "2.1.143", "2.1.180", "2.1.201"]
+EXPECTED_IN_WINDOW_CODEX = ["0.130.0", "0.131.0", "0.132.0"]
+FILTERED_OUT_TAGS = [
+    "2.1.100",       # older than 60 days
+    "2.1.120",       # older than 60 days
+    "0.125.0",       # older than 60 days
+    "0.128.0",       # older than 60 days
+    "2.2.0-draft",   # draft: true
+    "2.2.0-rc1",     # prerelease: true
+]
+
+
+class TestFailure(AssertionError):
+    """Raised when a standalone regression test fails."""
+
+
+def _run_script(env_file: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [
+            sys.executable, str(SCRIPT),
+            "--env-file", str(env_file),
+            "--cache", str(FIXTURE_DIR),
+            "--now", NOW_ISO,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+
+
+def _write_env_file(path: Path, claude_versions: str, codex_versions: str) -> None:
+    path.write_text(
+        f"DIY_CLAUDE_CODE_VERSIONS={claude_versions}\n"
+        f"DIY_CODEX_VERSIONS={codex_versions}\n",
+        encoding="utf-8",
+    )
+
+
+def test_last_two_months_cut_proposes_new_versions() -> None:
+    with tempfile.TemporaryDirectory(prefix="ah-discover-agents-") as tmp:
+        env_path = Path(tmp) / "toolchain-versions.env"
+        _write_env_file(env_path, "2.1.143", "0.131.0")
+
+        result = _run_script(env_path)
+        if result.returncode != 0:
+            raise TestFailure(
+                f"discover-agent-versions.py exited {result.returncode}\n"
+                f"stdout={result.stdout!r}\nstderr={result.stderr!r}"
+            )
+
+        stdout = result.stdout
+        expected_claude = "+DIY_CLAUDE_CODE_VERSIONS=" + ",".join(EXPECTED_IN_WINDOW_CLAUDE)
+        expected_codex = "+DIY_CODEX_VERSIONS=" + ",".join(EXPECTED_IN_WINDOW_CODEX)
+        if expected_claude not in stdout:
+            raise TestFailure(
+                f"expected claude line missing from diff:\nwant {expected_claude!r}\ngot:\n{stdout}"
+            )
+        if expected_codex not in stdout:
+            raise TestFailure(
+                f"expected codex line missing from diff:\nwant {expected_codex!r}\ngot:\n{stdout}"
+            )
+        for stale in FILTERED_OUT_TAGS:
+            if stale in stdout:
+                raise TestFailure(
+                    f"filtered-out version {stale!r} leaked into diff:\n{stdout}"
+                )
+
+
+def test_no_new_versions_prints_noop_sentinel() -> None:
+    with tempfile.TemporaryDirectory(prefix="ah-discover-agents-") as tmp:
+        env_path = Path(tmp) / "toolchain-versions.env"
+        _write_env_file(
+            env_path,
+            ",".join(EXPECTED_IN_WINDOW_CLAUDE),
+            ",".join(EXPECTED_IN_WINDOW_CODEX),
+        )
+
+        result = _run_script(env_path)
+        if result.returncode != 0:
+            raise TestFailure(
+                f"discover-agent-versions.py exited {result.returncode}\n"
+                f"stdout={result.stdout!r}\nstderr={result.stderr!r}"
+            )
+
+        stdout = result.stdout
+        if "No new claude-code or codex releases" not in stdout:
+            raise TestFailure(
+                f"expected no-op sentinel missing from stdout:\n{stdout}"
+            )
+        for marker in ("+DIY_CLAUDE_CODE_VERSIONS", "+DIY_CODEX_VERSIONS", "---", "+++", "@@"):
+            if marker in stdout:
+                raise TestFailure(
+                    f"unexpected diff marker {marker!r} in no-op stdout:\n{stdout}"
+                )
+
+
+def main() -> int:
+    test_last_two_months_cut_proposes_new_versions()
+    test_no_new_versions_prints_noop_sentinel()
+    print("ok")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
