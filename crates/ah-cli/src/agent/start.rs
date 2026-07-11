@@ -2941,12 +2941,81 @@ impl AgentStartArgs {
                     } else {
                         "LD_PRELOAD"
                     };
-                    std::env::set_var(preload_var, prepend_path_var(preload_var, &shim_path));
-                    tracing::info!(
-                        target: "ah::agent::agentfs",
-                        shim = %shim_path.display(),
-                        "Injecting AgentFS interpose shim via {preload_var}"
-                    );
+
+                    // SBI-M4b sibling — AgentFS static-binary LEAK guard. The
+                    // agentfs-interpose shim rides LD_PRELOAD, which is a NO-OP on
+                    // an LD_PRELOAD-immune (static / static-pie / Go, no PT_INTERP)
+                    // agent such as grok — so injecting it here would silently let
+                    // the agent's file writes LEAK to the host FS while the harness
+                    // believes the overlay is active. Mirror the SBI-M4b gate: when
+                    // the resolved agent binary is immune, DO NOT inject the no-op
+                    // preload and either (hybrid) hand the AgentFS socket to the
+                    // in-tracee H5 file interpose, or fail loud (never leak).
+                    // Dynamic agents fall straight through — byte-identical.
+                    // @spec specs/Public/Static-Binary-Command-Interception.md (SBI-M4b sibling)
+                    #[cfg(unix)]
+                    let static_immune = ah_core::agent_binary::AgentBinary::from_agent_type(
+                        &agent_software,
+                    )
+                    .map(|b| {
+                        ah_static_inject::is_ld_preload_immune_resolving_wrappers(&b.path)
+                    })
+                    .unwrap_or(false);
+                    #[cfg(not(unix))]
+                    let static_immune = false;
+
+                    if static_immune {
+                        // The interpose socket the shim would have used; hand it to
+                        // the in-tracee H5 file policy under hybrid, else fail loud.
+                        let interpose_socket = std::env::var("AGENTFS_INTERPOSE_SOCKET")
+                            .ok()
+                            .filter(|v| !v.is_empty());
+                        let method = std::env::var("AH_STATIC_SYSCALL_INTERCEPTION_METHOD")
+                            .ok()
+                            .or_else(|| std::env::var("AH_STATIC_INTERCEPT").ok());
+                        if method.as_deref() == Some("hybrid") {
+                            if let Some(sock) = interpose_socket {
+                                let prefix = std::env::var("AGENTFS_INTERPOSE_WORKSPACE_ROOT")
+                                    .ok()
+                                    .filter(|v| !v.is_empty())
+                                    .unwrap_or_else(|| "/".to_string());
+                                std::env::set_var("AH_H5_FS_INTERPOSE_SOCKET", &sock);
+                                std::env::set_var("AH_H5_FS_INTERPOSE_PREFIX", &prefix);
+                                tracing::info!(
+                                    target: "ah::agent::agentfs",
+                                    socket = %sock,
+                                    prefix = %prefix,
+                                    "AgentFS interpose: static agent — routing file mutations \
+                                     to the in-tracee H5 policy (hybrid) instead of the no-op \
+                                     LD_PRELOAD shim"
+                                );
+                            } else {
+                                tracing::warn!(
+                                    target: "ah::agent::agentfs",
+                                    "AgentFS interpose requested for a static agent under hybrid, \
+                                     but AGENTFS_INTERPOSE_SOCKET is unset — no endpoint to \
+                                     forward to; skipping the no-op preload"
+                                );
+                            }
+                        } else {
+                            anyhow::bail!(
+                                "AgentFS file-interposition (--fs-snapshots agentfs-interpose) was \
+                                 requested for a static / LD_PRELOAD-immune agent ({agent_software:?}), \
+                                 but the agentfs-interpose shim rides LD_PRELOAD and cannot load into \
+                                 it — the agent's file writes would LEAK to the host FS. Re-run with \
+                                 `--static-syscall-interception-method hybrid` so the in-tracee H5 \
+                                 file policy forwards the agent's file mutations to the AgentFS \
+                                 overlay endpoint."
+                            );
+                        }
+                    } else {
+                        std::env::set_var(preload_var, prepend_path_var(preload_var, &shim_path));
+                        tracing::info!(
+                            target: "ah::agent::agentfs",
+                            shim = %shim_path.display(),
+                            "Injecting AgentFS interpose shim via {preload_var}"
+                        );
+                    }
                 } else {
                     tracing::warn!(
                         "AgentFS interpose shim not found; file I/O interposition disabled. \

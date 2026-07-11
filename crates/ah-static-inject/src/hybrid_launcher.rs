@@ -98,6 +98,55 @@ pub struct HybridLaunchOutcome {
 const NR_EXECVE: i64 = 59;
 const NR_EXECVEAT: i64 = 322;
 
+/// SBI-H5 non-exec syscall numbers (x86_64) the in-tracee file/connect policies
+/// interpose. `connect` (42) is redirected in place per `AH_H5_CONNECT_REDIRECT`;
+/// the file-MUTATING ops (`openat`/`mkdirat`/`unlinkat`/`renameat`/`renameat2`)
+/// are forwarded to `AH_H5_FS_INTERPOSE_SOCKET` when the path is under
+/// `AH_H5_FS_INTERPOSE_PREFIX`. The C installer (`ah_h1_install`) selects the
+/// right policy per site from the `nr` we pass alongside each site address, so
+/// wiring these here is just "also patch these classified sites".
+const NR_CONNECT: i64 = 42;
+const NR_OPENAT: i64 = 257;
+const NR_MKDIRAT: i64 = 258;
+const NR_UNLINKAT: i64 = 263;
+const NR_RENAMEAT: i64 = 264;
+const NR_RENAMEAT2: i64 = 316;
+
+/// True when the site's `nr` is a SBI-H5 non-exec interpose target (file
+/// mutation or connect). The installer only meaningfully patches these when the
+/// corresponding `AH_H5_*` env is set; the policy is fail-safe (passthrough)
+/// otherwise, so patching them unconditionally is harmless.
+fn is_h5_nonexec_nr(nr: i64) -> bool {
+    matches!(
+        nr,
+        NR_CONNECT | NR_OPENAT | NR_MKDIRAT | NR_UNLINKAT | NR_RENAMEAT | NR_RENAMEAT2
+    )
+}
+
+/// Look up `key` in the tracee's `envp` (`KEY=VALUE` C strings). The tracee's H5
+/// policies read the SAME env from `/proc/self/environ`, so the launcher's
+/// decision to patch H5 sites MUST be sourced from `envp` (not the launcher's
+/// ambient env) to stay consistent — and to be drivable from tests with a
+/// custom env.
+fn envp_lookup<'a>(envp: &'a [CString], key: &str) -> Option<&'a str> {
+    let prefix = format!("{key}=");
+    envp.iter().find_map(|kv| {
+        kv.to_str().ok().and_then(|s| s.strip_prefix(&prefix))
+    })
+}
+
+/// Whether SBI-H5 non-exec (file / connect) interposition is REQUESTED in the
+/// agent's `envp`. When neither the FS-interpose socket+prefix nor a
+/// connect-redirect rule is configured we do NOT patch the extra sites — keeping
+/// exec-only hybrid byte-identical for the common case (and for dynamic agents,
+/// which never reach the hybrid launcher at all).
+fn h5_nonexec_requested(envp: &[CString]) -> bool {
+    let fs = envp_lookup(envp, "AH_H5_FS_INTERPOSE_SOCKET").is_some_and(|v| !v.is_empty())
+        && envp_lookup(envp, "AH_H5_FS_INTERPOSE_PREFIX").is_some_and(|v| !v.is_empty());
+    let connect = envp_lookup(envp, "AH_H5_CONNECT_REDIRECT").is_some_and(|v| !v.is_empty());
+    fs || connect
+}
+
 /// Run the full SBI-H4 hybrid launch for `target argv` under `envp`, blocking
 /// until the agent exits. `notify_sock` is an AF_UNIX path this process binds
 /// for the USER_NOTIF handoff (kept short — under `sun_path`).
@@ -174,12 +223,37 @@ pub fn run_hybrid_launch(
         })
         .collect();
 
+    // SBI-H5: when file/connect interposition is requested via the ambient
+    // `AH_H5_*` env (translated from the AgentFS interpose socket by the
+    // static-binary leak guard, or a connect-redirect rule), ALSO select the
+    // classified file-mutating (openat/mkdirat/unlinkat/renameat/renameat2) and
+    // connect sites to body-patch. The C installer picks the H5 file vs connect
+    // policy per site from the `nr` we pass. The exec-only path (no H5 env) is
+    // unchanged. The H5 policies are fail-safe (passthrough) if their env is
+    // absent, so patching is harmless even without config; we gate on
+    // `h5_nonexec_requested()` purely to keep the common exec-only path
+    // byte-identical.
+    let h5_wanted = h5_nonexec_requested(envp);
+    let h5_sites: Vec<(u64, i64)> = if h5_wanted {
+        sites
+            .iter()
+            .filter_map(|s| match s.nr {
+                Some(nr) if is_h5_nonexec_nr(i64::from(nr)) => Some((s.addr, i64::from(nr))),
+                _ => None,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     tracing::info!(
         pid,
         sites_scanned,
         exec_sites = exec_sites.len(),
+        h5_nonexec_sites = h5_sites.len(),
+        h5_interpose_requested = h5_wanted,
         text = format_args!("[0x{text_start:x},0x{text_end:x})"),
-        "static-hybrid: scanned agent .text for exec syscall sites"
+        "static-hybrid: scanned agent .text for exec + H5 non-exec syscall sites"
     );
 
     // 3. Resolve the installer + arm entry points in the injected shim.
@@ -214,6 +288,52 @@ pub fn run_hybrid_launch(
         );
         outcome.patched
     };
+
+    // SBI-H5: after the exec sites (the critical primary route), body-patch the
+    // requested file/connect sites in a SECOND install call. The shared hook
+    // pool persists across calls, so this appends to the same allowlisted PC
+    // range the backstop discovers. This is BEST-EFFORT: unlike exec routing, a
+    // MISSED non-exec site cannot be SIGSYS-backstopped on a multithreaded
+    // runtime (the patch IS the interception), so failure to patch a file/connect
+    // site does NOT trigger the exec fallback — we log it and proceed. The pool
+    // caps the COMBINED exec+H5 sites; keep H5 within the remaining budget so the
+    // exec sites (already installed) are never crowded out.
+    if !h5_sites.is_empty() {
+        const POOL_SITE_BUDGET: usize = 64; // AH_H1_MAX_SITES (shared pool cap)
+        let remaining = POOL_SITE_BUDGET.saturating_sub(exec_sites.len());
+        let h5_to_patch: Vec<(u64, i64)> = h5_sites.iter().take(remaining).copied().collect();
+        if h5_to_patch.len() < h5_sites.len() {
+            tracing::warn!(
+                pid,
+                h5_sites = h5_sites.len(),
+                h5_patchable = h5_to_patch.len(),
+                exec_sites = exec_sites.len(),
+                "static-hybrid: H5 non-exec sites exceed the shared hook-pool budget after \
+                 exec sites — patching the first {} (interception is the patch; unpatched \
+                 sites pass through un-interposed)",
+                h5_to_patch.len()
+            );
+        }
+        if !h5_to_patch.is_empty() {
+            match hybrid::install_patches(&session, install_child, &h5_to_patch) {
+                Ok(outcome) => tracing::info!(
+                    pid,
+                    requested = h5_to_patch.len(),
+                    patched = outcome.patched,
+                    last_diagnostic = outcome.last_diagnostic,
+                    fs_socket = envp_lookup(envp, "AH_H5_FS_INTERPOSE_SOCKET"),
+                    "static-hybrid: SBI-H5 scan/patch file+connect — in-tracee non-exec \
+                     interpose sites installed (forwarding to the AgentFS / redirect endpoint)"
+                ),
+                Err(e) => tracing::warn!(
+                    pid,
+                    error = %e,
+                    "static-hybrid: SBI-H5 non-exec site patch failed — file/connect \
+                     interposition unavailable this run (exec routing unaffected)"
+                ),
+            }
+        }
+    }
 
     // 4b. Guard: the in-tracee body-patch is the PRIMARY exec route. SBI-H4c
     //     fixed the two grok-specific blockers that used to force patched==0:
