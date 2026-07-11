@@ -5279,6 +5279,18 @@ async fn remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs_hybrid() {
         scope < 2,
         "kernel.yama.ptrace_scope={scope}; hybrid injection test requires <= 1"
     );
+    // Genuine environment skip (mirror the exact gate in
+    // `assert_native_real_agent_lands_marker_on_remote_mode`): when grok, the
+    // llm-api-proxy, or the remote-session daemon is absent the helper below
+    // returns WITHOUT running the launcher, so no mechanism breadcrumb is written.
+    // Gate here too — otherwise the unconditional breadcrumb assertions below would
+    // turn a clean skip into a spurious failure on hosts without grok on PATH.
+    if AgentType::Grok.resolve_binary().is_none()
+        || require_llm_api_proxy().is_none()
+        || find_remote_session_daemon().is_none()
+    {
+        return;
+    }
     // SBI-H4c: capture the inner static-hybrid mechanism breadcrumb so we can
     // prove the PURE INJECT path ran (patched>=1, backstop armed, detached) and
     // did NOT fall back to the supervisor — the whole point of the H4c fixes.

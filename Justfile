@@ -359,6 +359,12 @@ test-nix-home-manager-switch:
 test-nixos-system-switch:
     {{root-dir}}/tests/nix-nixos-system-switch/run-switch-test.sh
 
+# Exercise the exact SC28 devcontainer entrypoint in a NixOS VM, including
+# AgentFS socket permissions, readiness failures, and process cleanup.
+test-devcontainer-agentfs-entrypoint:
+    system=$({{nix}} eval --impure --expr 'builtins.currentSystem' --raw)
+    {{nix}} build -L ".#checks.${system}.ah-devcontainer-agentfs-entrypoint-test"
+
 # Run the nix-darwin N -> N+1 switch-flow integration test on a prepared
 # macOS guest over SSH, or on an explicitly approved dedicated local Darwin host.
 test-nix-darwin-switch:

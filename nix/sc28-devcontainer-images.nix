@@ -134,39 +134,406 @@
       # script at /usr/local/bin/ah-container-entrypoint.sh; we mirror
       # it here so the in-image experience matches across flavours.
       entrypointShim = pkgs.writeShellScriptBin "ah-container-entrypoint" ''
+        set -euo pipefail
+
+        agentfs_pid=""
+        dispatch_pid=""
+        agentfs_socket=""
+        agentfs_socket_path=""
+        agentfs_socket_identity=""
+        agentfs_log=""
+        agentfs_lock_fd=""
+        agentfs_state_anchor=""
+        agentfs_started=0
+        completed_pid=""
+        forwarded_signal=""
+
+        child_is_reaped() {
+          [ -n "''${completed_pid:-}" ] && [ "$1" = "$completed_pid" ]
+        }
+
+        wait_for_child_with_timeout() {
+          local pid="$1"
+          local timeout_seconds="$2"
+          local reaped_pid=""
+          local timer_pid
+
+          trap ':' USR1
+          (
+            # The timer must not extend ownership of the state-directory lock.
+            exec {agentfs_lock_fd}<&-
+            ${pkgs.coreutils}/bin/sleep "$timeout_seconds"
+            kill -USR1 "$$"
+          ) &
+          timer_pid=$!
+
+          set +e
+          wait -p reaped_pid "$pid"
+          set -e
+          if [ -n "''${reaped_pid:-}" ]; then
+            kill -TERM "$timer_pid" 2>/dev/null || true
+            wait "$timer_pid" 2>/dev/null || true
+            trap - USR1
+            return 0
+          fi
+
+          wait "$timer_pid" 2>/dev/null || true
+          trap - USR1
+          return 1
+        }
+
+        stop_and_reap() {
+          local pid="$1"
+          local signal="$2"
+          if [ -z "$pid" ] || child_is_reaped "$pid"; then
+            return 0
+          fi
+
+          # A direct child cannot have its PID reused before wait(1) reaps it.
+          # Signal first, then always wait, and clear each PID immediately when
+          # wait -n has already reaped it below.
+          kill -"$signal" "$pid" 2>/dev/null || true
+          if wait_for_child_with_timeout "$pid" 5; then
+            return 0
+          fi
+
+          if [ "$signal" != TERM ]; then
+            kill -TERM "$pid" 2>/dev/null || true
+            if wait_for_child_with_timeout "$pid" 5; then
+              return 0
+            fi
+          fi
+
+          kill -KILL "$pid" 2>/dev/null || true
+          wait "$pid" 2>/dev/null || true
+        }
+
+        remove_started_socket() {
+          if [ "$agentfs_started" -ne 1 ] \
+            || [ -z "$agentfs_socket_path" ] \
+            || [ -z "$agentfs_socket_identity" ] \
+            || [ -L "$agentfs_socket_path" ] \
+            || [ ! -S "$agentfs_socket_path" ]; then
+            return 0
+          fi
+
+          local current_identity
+          current_identity="$(${pkgs.coreutils}/bin/stat -Lc '%d:%i' -- "$agentfs_socket_path" 2>/dev/null)" \
+            || return 0
+          if [ "$current_identity" = "$agentfs_socket_identity" ]; then
+            ${pkgs.coreutils}/bin/rm -f -- "$agentfs_socket_path"
+          fi
+        }
+
+        cleanup_agentfs() {
+          local status=$?
+          local cleanup_signal="''${forwarded_signal:-TERM}"
+          trap - EXIT HUP INT TERM
+
+          stop_and_reap "$dispatch_pid" "$cleanup_signal"
+          dispatch_pid=""
+          stop_and_reap "$agentfs_pid" "$cleanup_signal"
+          agentfs_pid=""
+          remove_started_socket
+
+          exit "$status"
+        }
+
+        forward_signal() {
+          local interrupted_status=$?
+          local signal="$1"
+          forwarded_signal="$signal"
+          if [ -n "$dispatch_pid" ] && ! child_is_reaped "$dispatch_pid"; then
+            kill -"$signal" "$dispatch_pid" 2>/dev/null || true
+          fi
+          if [ -n "$agentfs_pid" ] && ! child_is_reaped "$agentfs_pid"; then
+            kill -"$signal" "$agentfs_pid" 2>/dev/null || true
+          fi
+          return "$interrupted_status"
+        }
+
+        trap cleanup_agentfs EXIT
+        trap 'forward_signal HUP' HUP
+        trap 'forward_signal INT' INT
+        trap 'forward_signal TERM' TERM
+
         # Phase 1: SC10 carrier bootstrap. Missing carriers are allowed
         # for recipe sessions; malformed carriers still fail.
         if [ -n "''${AH_BOOTSTRAP_PAYLOAD_BASE64:-}" ] && command -v ah >/dev/null 2>&1; then
           ah server bootstrap-from-carrier --allow-missing-carrier
         fi
 
-        # SC31: when the image bake included `agentfs-daemon`, fork it
-        # into the background so the in-VM `InVmLocalServices::
-        # execute_agent` has a control socket to talk to. We use a
-        # deterministic path under /tmp so the non-root container user can
-        # create it without special privileges; `AGENTFS_INTERPOSE_SOCKET`
-        # mirrors what the SC27 NixOS module sets.
+        agentfs_socket_accessible() {
+          [ -n "$agentfs_state_anchor" ] || return 1
+          [ ! -L "$state_dir" ] || return 1
+          [ -d "$state_dir" ] || return 1
+
+          local current_state_identity anchored_state_identity
+          current_state_identity="$(${pkgs.coreutils}/bin/stat -Lc '%d:%i' -- "$state_dir")" \
+            || return 1
+          anchored_state_identity="$(${pkgs.coreutils}/bin/stat -Lc '%d:%i' -- "$agentfs_state_anchor")" \
+            || return 1
+          [ "$current_state_identity" = "$anchored_state_identity" ] || return 1
+
+          [ -S "$agentfs_socket_path" ] || return 1
+
+          [ ! -L "$agentfs_socket_path" ] || return 1
+
+          local socket_mode socket_owner socket_group socket_identity mode_bits
+          socket_mode="$(${pkgs.coreutils}/bin/stat -Lc '%a' -- "$agentfs_socket_path")" || return 1
+          socket_owner="$(${pkgs.coreutils}/bin/stat -Lc '%u' -- "$agentfs_socket_path")" || return 1
+          socket_group="$(${pkgs.coreutils}/bin/stat -Lc '%g' -- "$agentfs_socket_path")" || return 1
+          socket_identity="$(${pkgs.coreutils}/bin/stat -Lc '%d:%i' -- "$agentfs_socket_path")" \
+            || return 1
+          [ "$socket_identity" = "$(${pkgs.coreutils}/bin/stat -Lc '%d:%i' -- "$agentfs_socket")" ] \
+            || return 1
+          mode_bits=$((8#$socket_mode))
+
+          if [ "$(${pkgs.coreutils}/bin/id -u)" -eq 0 ]; then
+            # Root-launched images share the socket only with the enrollment
+            # client group. Check the effective credentials of both production
+            # clients, not merely the socket's textual mode.
+            [ "$socket_owner" -eq 0 ] || return 1
+            [ "$socket_group" -eq "$(${pkgs.coreutils}/bin/stat -Lc '%g' -- "$agentfs_state_anchor")" ] \
+              || return 1
+            (( (mode_bits & 0660) == 0660 )) || return 1
+            (( (mode_bits & 0007) == 0 )) || return 1
+
+            local client uid gid
+            for client in ah-enroll agent; do
+              uid="$(${pkgs.coreutils}/bin/id -u "$client")" || return 1
+              gid="$(${pkgs.coreutils}/bin/id -g "$client")" || return 1
+              ${pkgs.util-linux}/bin/setpriv \
+                --reuid="$uid" \
+                --regid="$gid" \
+                --init-groups \
+                ${pkgs.netcat-openbsd}/bin/nc -z -w 1 -U "$agentfs_socket" \
+                >/dev/null 2>&1 || return 1
+            done
+          else
+            # The direct image defaults to the agent account. In that mode the
+            # daemon and enrollment process share a UID, so owner-only access is
+            # sufficient and avoids requiring unavailable ownership changes.
+            [ "$socket_owner" -eq "$(${pkgs.coreutils}/bin/id -u)" ] || return 1
+            (( (mode_bits & 0600) == 0600 )) || return 1
+            (( (mode_bits & 0077) == 0 )) || return 1
+            ${pkgs.netcat-openbsd}/bin/nc -z -w 1 -U "$agentfs_socket" \
+              >/dev/null 2>&1 || return 1
+          fi
+        }
+
+        report_agentfs_failure() {
+          printf 'ah-container-entrypoint: %s\n' "$1" >&2
+          if [ -n "$agentfs_log" ] && [ -f "$agentfs_log" ]; then
+            printf '%s\n' '--- agentfs-daemon log (last 50 lines) ---' >&2
+            ${pkgs.coreutils}/bin/tail -n 50 "$agentfs_log" >&2 || true
+          fi
+        }
+
+        # SC31: an image containing `agentfs-daemon` advertises AgentFS-backed
+        # sessions. Start it before enrollment and require a usable control
+        # socket; dispatch never silently continues with raw workspace access.
+        # Root uses the same setgid group/umask contract as the NixOS service.
+        # The configured non-root image user instead receives an owner-only
+        # state tree and socket, requiring no privileged ownership operation.
         if command -v agentfs-daemon >/dev/null 2>&1; then
           state_dir="''${AGENTFS_STATE_DIR:-/tmp/agentfs-daemon}"
-          mkdir -p "$state_dir/backstore"
-          export AGENTFS_INTERPOSE_SOCKET="$state_dir/agentfs.sock"
-          rm -f "$AGENTFS_INTERPOSE_SOCKET"
-          agentfs-daemon "$AGENTFS_INTERPOSE_SOCKET" \
-              --backstore-mode HostFs \
-              --backstore-root "$state_dir/backstore" \
-              >"$state_dir/agentfs-daemon.log" 2>&1 &
+          agentfs_socket="$state_dir/agentfs.sock"
+          export AGENTFS_INTERPOSE_SOCKET="$agentfs_socket"
+
+          if [ -L "$state_dir" ]; then
+            report_agentfs_failure "refusing symlinked AgentFS state directory at $state_dir"
+            exit 1
+          fi
+
+          current_uid="$(${pkgs.coreutils}/bin/id -u)"
+          if [ -e "$state_dir" ]; then
+            if [ ! -d "$state_dir" ]; then
+              report_agentfs_failure "refusing non-directory AgentFS state path at $state_dir"
+              exit 1
+            fi
+            state_owner="$(${pkgs.coreutils}/bin/stat -Lc '%u' -- "$state_dir")"
+            if [ "$state_owner" -ne "$current_uid" ]; then
+              report_agentfs_failure \
+                "refusing AgentFS state directory owned by uid $state_owner at $state_dir"
+              exit 1
+            fi
+            state_mode="$(${pkgs.coreutils}/bin/stat -Lc '%a' -- "$state_dir")"
+            if (( (8#$state_mode & 0022) != 0 )); then
+              report_agentfs_failure \
+                "refusing writable-by-others AgentFS state directory mode $state_mode at $state_dir"
+              exit 1
+            fi
+          else
+            ${pkgs.coreutils}/bin/install -d -m 0700 "$state_dir"
+          fi
+
+          state_identity="$(${pkgs.coreutils}/bin/stat -Lc '%d:%i' -- "$state_dir")"
+          # Lock the directory inode itself. Opening a lock file here would
+          # follow a hostile symlink before flock(1) ever saw the descriptor.
+          exec {agentfs_lock_fd}<"$state_dir"
+          if ! ${pkgs.util-linux}/bin/flock --exclusive --nonblock "$agentfs_lock_fd"; then
+            report_agentfs_failure "another entrypoint owns AgentFS state directory $state_dir"
+            exit 1
+          fi
+          agentfs_state_anchor="/proc/$$/fd/$agentfs_lock_fd"
+          anchored_state_identity="$(${pkgs.coreutils}/bin/stat -Lc '%d:%i' -- "$agentfs_state_anchor")"
+          current_state_identity="$(${pkgs.coreutils}/bin/stat -Lc '%d:%i' -- "$state_dir")" \
+            || current_state_identity=""
+          if [ "$state_identity" != "$anchored_state_identity" ] \
+            || [ "$current_state_identity" != "$anchored_state_identity" ] \
+            || [ -L "$state_dir" ]; then
+            report_agentfs_failure "AgentFS state directory changed while acquiring its lock at $state_dir"
+            exit 1
+          fi
+
+          if [ "$current_uid" -eq 0 ]; then
+            ${pkgs.coreutils}/bin/chown root:ah-enroll-client "$agentfs_state_anchor"
+            ${pkgs.coreutils}/bin/chmod 2750 "$agentfs_state_anchor"
+            backstore_mode=0750
+            daemon_umask=0007
+          else
+            ${pkgs.coreutils}/bin/chmod 0700 "$agentfs_state_anchor"
+            backstore_mode=0700
+            daemon_umask=0077
+          fi
+
+          backstore_path="$agentfs_state_anchor/backstore"
+          if [ -L "$backstore_path" ]; then
+            report_agentfs_failure "refusing symlinked AgentFS backstore at $state_dir/backstore"
+            exit 1
+          fi
+          if [ -e "$backstore_path" ]; then
+            if [ ! -d "$backstore_path" ]; then
+              report_agentfs_failure "refusing non-directory AgentFS backstore at $state_dir/backstore"
+              exit 1
+            fi
+            backstore_owner="$(${pkgs.coreutils}/bin/stat -Lc '%u' -- "$backstore_path")"
+            if [ "$backstore_owner" -ne "$current_uid" ]; then
+              report_agentfs_failure \
+                "refusing AgentFS backstore owned by uid $backstore_owner at $state_dir/backstore"
+              exit 1
+            fi
+          else
+            ${pkgs.coreutils}/bin/install -d -m "$backstore_mode" "$backstore_path"
+          fi
+          ${pkgs.coreutils}/bin/chmod "$backstore_mode" "$backstore_path"
+          agentfs_socket_path="$agentfs_state_anchor/agentfs.sock"
+          agentfs_log="$(${pkgs.coreutils}/bin/mktemp "$agentfs_state_anchor/agentfs-daemon.XXXXXX.log")"
+          ${pkgs.coreutils}/bin/chmod 0600 "$agentfs_log"
+
+          if [ -L "$agentfs_socket_path" ]; then
+            report_agentfs_failure "refusing symlinked AgentFS socket at $agentfs_socket"
+            exit 1
+          fi
+          if [ -e "$agentfs_socket_path" ]; then
+            if [ ! -S "$agentfs_socket_path" ]; then
+              report_agentfs_failure \
+                "refusing to remove non-socket path at $agentfs_socket"
+              exit 1
+            fi
+            socket_owner="$(${pkgs.coreutils}/bin/stat -Lc '%u' -- "$agentfs_socket_path")"
+            if [ "$socket_owner" -ne "$current_uid" ]; then
+              report_agentfs_failure \
+                "refusing to remove AgentFS socket owned by uid $socket_owner at $agentfs_socket"
+              exit 1
+            fi
+            if ${pkgs.netcat-openbsd}/bin/nc -z -w 1 -U "$agentfs_socket" \
+              >/dev/null 2>&1; then
+              report_agentfs_failure "AgentFS socket is already active at $agentfs_socket"
+              exit 1
+            fi
+            ${pkgs.coreutils}/bin/rm -f -- "$agentfs_socket_path"
+          fi
+
+          agentfs_started=1
+          (
+            # The supervisor alone owns the flock. Descendants must not keep
+            # the directory locked after the entrypoint has reaped them.
+            exec {agentfs_lock_fd}<&-
+            # Bash marks asynchronous children as ignoring SIGINT. Install a
+            # caught disposition so exec(2) resets all three signals to their
+            # defaults in the daemon instead of preserving SIG_IGN.
+            trap ':' HUP INT TERM
+            umask "$daemon_umask"
+            exec agentfs-daemon "$agentfs_socket_path" \
+                --backstore-mode HostFs \
+                --backstore-root "$backstore_path" \
+                >"$agentfs_log" 2>&1
+          ) &
+          agentfs_pid=$!
+
+          ready_timeout="''${AGENTFS_READY_TIMEOUT_SECONDS:-10}"
+          case "$ready_timeout" in
+            ""|*[!0-9]*|0)
+              report_agentfs_failure \
+                "AGENTFS_READY_TIMEOUT_SECONDS must be a positive integer, got '$ready_timeout'"
+              exit 1
+              ;;
+          esac
+
+          ready_deadline=$((SECONDS + ready_timeout))
+          while ! agentfs_socket_accessible; do
+            if ! kill -0 "$agentfs_pid" 2>/dev/null; then
+              set +e
+              wait "$agentfs_pid"
+              daemon_status=$?
+              set -e
+              agentfs_pid=""
+              report_agentfs_failure \
+                "agentfs-daemon exited with status $daemon_status before its control socket became usable"
+              exit 1
+            fi
+            if (( SECONDS >= ready_deadline )); then
+              report_agentfs_failure \
+                "timed out after ''${ready_timeout}s waiting for an accessible Unix socket at $agentfs_socket"
+              exit 1
+            fi
+            ${pkgs.coreutils}/bin/sleep 0.05
+          done
+          agentfs_socket_identity="$(${pkgs.coreutils}/bin/stat -Lc '%d:%i' -- "$agentfs_socket_path")"
         fi
 
-        # Phase 2: dispatch.
+        # Phase 2: select the long-lived process. With AgentFS enabled the
+        # entrypoint remains as a supervisor so it can stop the daemon and
+        # remove the control socket when dispatch exits or a signal arrives.
         if [ $# -gt 0 ]; then
-          exec "$@"
+          dispatch_command=( "$@" )
+        elif command -v ah >/dev/null 2>&1 && ah server enrollment-agent --help >/dev/null 2>&1; then
+          dispatch_command=( ah server enrollment-agent --idle-shutdown never )
+        else
+          dispatch_command=( /bin/sh -l )
         fi
 
-        if command -v ah >/dev/null 2>&1 && ah server enrollment-agent --help >/dev/null 2>&1; then
-          exec ah server enrollment-agent --idle-shutdown never
+        if [ "$agentfs_started" -eq 0 ]; then
+          trap - EXIT HUP INT TERM
+          exec "''${dispatch_command[@]}"
         fi
 
-        exec /bin/sh -l
+        (
+          exec {agentfs_lock_fd}<&-
+          trap ':' HUP INT TERM
+          exec "''${dispatch_command[@]}"
+        ) &
+        dispatch_pid=$!
+        completed_pid=""
+        set +e
+        wait -n -p completed_pid "$dispatch_pid" "$agentfs_pid"
+        completed_status=$?
+        set -e
+
+        if [ "''${completed_pid:-}" = "$agentfs_pid" ]; then
+          agentfs_pid=""
+          report_agentfs_failure \
+            "agentfs-daemon exited with status $completed_status while the container workload was running"
+          if [ "$completed_status" -eq 0 ]; then
+            completed_status=1
+          fi
+        elif [ "''${completed_pid:-}" = "$dispatch_pid" ]; then
+          dispatch_pid=""
+        fi
+
+        exit "$completed_status"
       '';
 
       mitmCaMarker = pkgs.runCommand "ah-mitm-ca-marker" { } ''
@@ -210,6 +577,7 @@
               pkgs.sudo
               pkgs.tini
               pkgs.shadow
+              pkgs.util-linux
               entrypointShim
               usersFiles
               runtimeFiles
@@ -230,9 +598,8 @@
             ]
             # SC31: bake the in-VM AgentFS daemon into the Family A
             # devcontainer base when the legacyPackages alias is wired.
-            # The entrypoint shim below forks `agentfs-daemon` (best
-            # effort — when the binary is absent the in-VM dispatcher
-            # falls back to the git-backed branch path).
+            # The entrypoint shim below starts `agentfs-daemon` and gates
+            # enrollment dispatch on a permission-checked control socket.
             ++ lib.optionals (agentfsDaemonPackage != null) [
               agentfsDaemonPackage
             ]
@@ -302,6 +669,14 @@
     {
       packages = lib.optionalAttrs (isLinux && ahPackage != null) {
         ah-devcontainer-nixos-base = mkImage ahPackage;
+      };
+
+      checks = lib.optionalAttrs isLinux {
+        ah-devcontainer-agentfs-entrypoint-test =
+          import ./nixos-modules/tests/ah-devcontainer-agentfs-entrypoint-test.nix
+            {
+              inherit pkgs entrypointShim;
+            };
       };
     };
 }
