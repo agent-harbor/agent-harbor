@@ -46,7 +46,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use ah_remote_session_daemon::inplace::{serve_inplace_fs_connection, InPlaceConfig};
+use ah_remote_session_daemon::inplace::{InPlaceConfig, serve_inplace_fs_connection};
 
 fn ptrace_scope() -> i32 {
     fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
@@ -164,10 +164,7 @@ fn compile_static_pie(musl: &str, src: &Path, bin: &Path) -> bool {
 /// interpose prefix; the in-place backend re-roots it under `overlay_root`, so
 /// the bytes land at `overlay_root/<abs path>` — inside the overlay, never on
 /// the host at the original path.
-fn spawn_real_agentfs_server(
-    sock: &Path,
-    overlay_root: &Path,
-) -> std::thread::JoinHandle<()> {
+fn spawn_real_agentfs_server(sock: &Path, overlay_root: &Path) -> std::thread::JoinHandle<()> {
     let listener = UnixListener::bind(sock).expect("bind agentfs fs interpose sock");
     let config = Arc::new(InPlaceConfig {
         workdir: overlay_root.to_path_buf(),
@@ -281,11 +278,8 @@ fn static_agent_agentfs_write_forwarded_by_run_hybrid_launch_no_host_leak() {
     fs::create_dir_all(&overlay_root).unwrap();
     let redirect_path = prefix.join("secret.txt");
     // Where the bytes must materialise inside the overlay (re-rooted abs path).
-    let overlay_file = overlay_root.join(
-        redirect_path
-            .strip_prefix("/")
-            .expect("redirect path is absolute"),
-    );
+    let overlay_file =
+        overlay_root.join(redirect_path.strip_prefix("/").expect("redirect path is absolute"));
     // The in-place backend opens/creates files but does not mkdir -p; the
     // overlay must already contain the workspace directory skeleton (in
     // production the branch is laid out with the workspace tree).
@@ -384,11 +378,8 @@ fn static_agent_agentfs_write_forwarded_by_run_hybrid_launch_no_host_leak() {
         local_bytes, b"LOCAL-BYTES\n",
         "the non-matching path must have written locally (passthrough)"
     );
-    let local_in_overlay = overlay_root.join(
-        local_path
-            .strip_prefix("/")
-            .expect("local path is absolute"),
-    );
+    let local_in_overlay =
+        overlay_root.join(local_path.strip_prefix("/").expect("local path is absolute"));
     assert!(
         !local_in_overlay.exists(),
         "the non-matching path must NOT have been forwarded into the overlay (scope leak): {}",

@@ -471,11 +471,25 @@ fn terminate_recorded_background_agent(state_dir: &Path) {
         return;
     }
 
-    if !recorded_pid_belongs_to_state(pid, state_dir) {
+    if !recorded_pid_belongs_to_state_with_retry(pid, state_dir, Duration::from_secs(1)) {
         return;
     }
 
     terminate_process_tree(pid);
+}
+
+#[cfg(unix)]
+fn recorded_pid_belongs_to_state_with_retry(pid: i32, state_dir: &Path, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if recorded_pid_belongs_to_state(pid, state_dir) {
+            return true;
+        }
+        if !process_exists(pid) || Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[cfg(all(unix, target_os = "linux"))]
@@ -497,10 +511,7 @@ fn recorded_pid_belongs_to_state(_pid: i32, _state_dir: &Path) -> bool {
 
 #[cfg(unix)]
 fn terminate_process_tree(root_pid: i32) {
-    let mut pids = collect_descendants(root_pid);
-    pids.push(root_pid);
-    pids.sort_unstable();
-    pids.dedup();
+    let pids = process_tree_pids(root_pid);
 
     for pid in pids.iter().rev() {
         signal_process(*pid, "TERM");
@@ -514,11 +525,21 @@ fn terminate_process_tree(root_pid: i32) {
         std::thread::sleep(Duration::from_millis(50));
     }
 
+    let pids = process_tree_pids(root_pid);
     for pid in pids.iter().rev() {
         if process_exists(*pid) {
             signal_process(*pid, "KILL");
         }
     }
+}
+
+#[cfg(unix)]
+fn process_tree_pids(root_pid: i32) -> Vec<i32> {
+    let mut pids = collect_descendants(root_pid);
+    pids.push(root_pid);
+    pids.sort_unstable();
+    pids.dedup();
+    pids
 }
 
 #[cfg(unix)]

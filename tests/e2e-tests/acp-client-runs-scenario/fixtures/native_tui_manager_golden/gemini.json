@@ -1,0 +1,22 @@
+{
+  "agent": "Gemini CLI",
+  "mechanism": "deterministic recommended-option (native-TUI Manager auto-answer; not an LLM call)",
+  "decisions": [
+    {
+      "prompt": "Which authentication method should I implement?",
+      "header": "Auth",
+      "kind": "SingleChoice",
+      "chosen": "JWT",
+      "options": [
+        {
+          "label": "JWT",
+          "recommended": true
+        },
+        {
+          "label": "Sessions",
+          "recommended": false
+        }
+      ]
+    }
+  ]
+}

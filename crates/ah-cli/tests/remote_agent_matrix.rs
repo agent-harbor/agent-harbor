@@ -2067,8 +2067,14 @@ fn run_real_agent_recorded(
     // Per-session request-capture out-dir where `raw-tls-mitm-launch` writes its
     // CA material; the agent's CA-injection env points at `<out_dir>/ca.pem`.
     let out_dir = capture_out_dir(session_id);
-    let (acp_cmd, provider_env) =
-        real_agent_acp_cmd(agent, bin, &out_dir, session_home, session_id, force_goose_gate);
+    let (acp_cmd, provider_env) = real_agent_acp_cmd(
+        agent,
+        bin,
+        &out_dir,
+        session_home,
+        session_id,
+        force_goose_gate,
+    );
 
     // Pre-create the isolated ACP HOME the production launch will spawn the agent
     // with. `ah agent start --agent acp --home-isolation isolated` computes the

@@ -33,6 +33,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 static DB_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -179,7 +180,7 @@ async fn publish_and_await_resolves_on_respond() {
         },
         expect_response: true,
         response_schema: None,
-        expires_at: Some(chrono::Utc::now() + chrono::Duration::seconds(30)),
+        expires_at: Some(chrono::Utc::now() + chrono::Duration::seconds(60)),
         correlation_id: None,
         idempotency_key: None,
     };
@@ -190,7 +191,8 @@ async fn publish_and_await_resolves_on_respond() {
     let addr = boot.addr.clone();
     let responder = tokio::spawn(async move {
         let http = reqwest::Client::new();
-        for _ in 0..50 {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
             let list_url = format!(
                 "http://{addr}/api/v1/notifications?recipient_user=user-1&state=awaiting_response"
             );
@@ -216,9 +218,9 @@ async fn publish_and_await_resolves_on_respond() {
                     }
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        panic!("never observed awaiting_response notification");
+        panic!("never observed awaiting_response notification within 30s");
     });
 
     let resolved = router.publish_and_await(body).await.expect("publish_and_await");

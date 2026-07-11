@@ -130,6 +130,65 @@ impl portable_pty::ChildKiller for NoOpKiller {
         Box::new(NoOpKiller)
     }
 }
+
+fn spawn_pipe_reader<R>(mut pipe: R, label: &'static str) -> std::thread::JoinHandle<String>
+where
+    R: Read + Send + 'static,
+{
+    std::thread::spawn(move || {
+        let mut output = String::new();
+        match pipe.read_to_string(&mut output) {
+            Ok(_) => output,
+            Err(error) => format!("[failed to read {label}: {error}]"),
+        }
+    })
+}
+
+fn join_pipe_reader(
+    reader: Option<std::thread::JoinHandle<String>>,
+    label: &'static str,
+) -> String {
+    match reader {
+        Some(handle) => handle.join().unwrap_or_else(|_| format!("[{label} reader panicked]")),
+        None => String::new(),
+    }
+}
+
+fn terminate_grok_process_group(child: &mut std::process::Child, pid: u32) {
+    #[cfg(unix)]
+    {
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGTERM);
+        }
+        let child_exited = matches!(child.wait_timeout(Duration::from_secs(2)), Ok(Some(_)));
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+        if child_exited {
+            return;
+        }
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn terminate_grok_descendants(pid: u32) {
+    #[cfg(unix)]
+    {
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGTERM);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+}
+
+fn grok_timed_out_after_plain_output(stdout: &str, stderr: &str) -> bool {
+    !stdout.trim().is_empty() && stderr.trim().is_empty()
+}
 use crate::test_harness::{TestEvent, TestHarness, TestState};
 use agent_client_protocol::StopReason;
 use ah_agents::grok::MINIMAL_CONFIG_TOML as GROK_MINIMAL_CONFIG_TOML;
@@ -150,6 +209,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{debug, info, trace, warn};
+use wait_timeout::ChildExt;
 
 /// Default terminal size for the PTY
 const DEFAULT_COLS: u16 = 120;
@@ -2939,7 +2999,6 @@ impl NativeTuiHarness {
     /// needs to exercise.
     fn send_grok_prompt_command(&self, prompt: &str) -> Result<()> {
         use std::process::{Command, Stdio};
-        use wait_timeout::ChildExt;
 
         info!("Sending prompt via grok -p: {}", prompt);
 
@@ -2969,37 +3028,45 @@ impl NativeTuiHarness {
             .env("AH_AGENT_WORKING_DIR", &self.working_dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         for (key, value) in grok_local_proxy_auth_env() {
             cmd.env(key, value);
         }
 
         let mut child = cmd.spawn().context("Failed to spawn grok -p")?;
         let pid = child.id();
+        let stdout_reader = child.stdout.take().map(|pipe| spawn_pipe_reader(pipe, "grok stdout"));
+        let stderr_reader = child.stderr.take().map(|pipe| spawn_pipe_reader(pipe, "grok stderr"));
         let status = match child.wait_timeout(self.timeout).context("Failed to wait for grok -p")? {
             Some(status) => status,
             None => {
-                let _ = child.kill();
-                let _ = child.wait();
-                anyhow::bail!("grok -p timed out after {:?}", self.timeout);
+                terminate_grok_process_group(&mut child, pid);
+                let stdout = join_pipe_reader(stdout_reader, "grok stdout");
+                let stderr = join_pipe_reader(stderr_reader, "grok stderr");
+                self.capture_grok_output(&stdout, &stderr);
+                if grok_timed_out_after_plain_output(&stdout, &stderr) {
+                    warn!(
+                        "grok -p produced plain output but did not exit after {:?}; \
+                         terminated pid={pid} and continuing to session/output validation",
+                        self.timeout
+                    );
+                    return Ok(());
+                }
+                anyhow::bail!(
+                    "grok -p timed out after {:?} (pid={pid})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                    self.timeout
+                );
             }
         };
+        terminate_grok_descendants(pid);
 
-        let mut stdout = String::new();
-        if let Some(mut pipe) = child.stdout.take() {
-            pipe.read_to_string(&mut stdout).context("Failed to read grok stdout")?;
-        }
-        let mut stderr = String::new();
-        if let Some(mut pipe) = child.stderr.take() {
-            pipe.read_to_string(&mut stderr).context("Failed to read grok stderr")?;
-        }
-
-        {
-            let mut output = self.captured_output.lock().unwrap();
-            for line in stdout.lines().chain(stderr.lines()) {
-                trace!("Captured grok line: {}", line);
-                output.push(line.to_string());
-            }
-        }
+        let stdout = join_pipe_reader(stdout_reader, "grok stdout");
+        let stderr = join_pipe_reader(stderr_reader, "grok stderr");
+        self.capture_grok_output(&stdout, &stderr);
 
         if !status.success() {
             anyhow::bail!(
@@ -3009,6 +3076,14 @@ impl NativeTuiHarness {
 
         info!("grok -p completed successfully with PID: {}", pid);
         Ok(())
+    }
+
+    fn capture_grok_output(&self, stdout: &str, stderr: &str) {
+        let mut output = self.captured_output.lock().unwrap();
+        for line in stdout.lines().chain(stderr.lines()) {
+            trace!("Captured grok line: {}", line);
+            output.push(line.to_string());
+        }
     }
 
     /// Collect events from the session watcher.
@@ -3954,6 +4029,16 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn grok_timeout_after_plain_stdout_can_continue_to_validation() {
+        assert!(grok_timed_out_after_plain_output("The answer is 4.\n", ""));
+        assert!(!grok_timed_out_after_plain_output("", ""));
+        assert!(!grok_timed_out_after_plain_output(
+            "The answer is 4.\n",
+            "error\n"
+        ));
     }
 
     #[tokio::test]

@@ -84,9 +84,11 @@ const HEADLESS_OUTPUT_PUMP_MAX_WAIT: Duration = Duration::from_millis(500);
 const HEADLESS_CHILD_EXIT_VALIDATION_GRACE: Duration = Duration::from_secs(10);
 const TRANSPARENT_RECORDING_VALIDATION_TIMEOUT: Duration = Duration::from_secs(30);
 // Initial TUI startup can be delayed by the broad `just test-rust` PTY and
-// process-spawn burst. Keep this below the snapshot-indicator nextest budget,
-// but above the 15s value that flakes before any useful screen diagnostics.
-const INITIAL_TUI_RENDER_TIMEOUT_MS: u64 = 90_000;
+// process-spawn burst. Under full-suite load the isolated daemon may spend
+// over two minutes in SQLite startup before the recorder can render a frame,
+// so keep this below the snapshot-indicator nextest budget while leaving
+// enough room for real startup progress instead of failing on a blank PTY.
+const INITIAL_TUI_RENDER_TIMEOUT_MS: u64 = 240_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WorkspaceBinary {
@@ -2862,6 +2864,27 @@ impl TestHarness {
         let _ = self.proxy.kill().await;
         if let Some(task) = &self.provider_passthrough_task {
             task.abort();
+        }
+    }
+}
+
+impl Drop for TestHarness {
+    fn drop(&mut self) {
+        if let Some(task) = self.provider_passthrough_task.take() {
+            task.abort();
+        }
+        let _ = self.proxy.start_kill();
+
+        #[cfg(unix)]
+        {
+            let pid = self.recorder.child_pid();
+            if pid > 1 {
+                let _ = std::process::Command::new("kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
         }
     }
 }

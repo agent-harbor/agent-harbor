@@ -1853,82 +1853,111 @@ STATUS: Preserve unrelated user or generated working-tree changes.
      - `AH_DEV_MODE=1 just test-rust-package ah-cli remote_agent_matrix_cursor_native_tui_lands_on_real_remote_fs` still failed after 73.349s with a contextual remote marker probe timeout.
    - New issues uncovered: none.
 
+1.130 completed - Fresh post-383a511501 Rust baseline:
+   - Commit SHA(s): none; baseline/evidence update only.
+   - The outer supervising agent fast-forwarded/rebased the campaign worktree to
+     `383a511501` and ran `CARGO_INCREMENTAL=0 AH_DEV_MODE=1 just test-rust`.
+   - Nextest summary: 19,149 tests run; 19,146 passed; 3 failed; 89
+     nextest-skipped; 31 slow. The skip collector reported 203 skipped tests.
+   - Archived JUnit:
+     `.ah/issue-fixing-campaign/20260710T102912Z/baselines/junit-2026-07-10-1029-post-383a511501.xml`.
+   - Derived artifacts:
+     - `.ah/issue-fixing-campaign/20260710T102912Z/artifacts/test-results-2026-07-10-1029-post-383a511501.txt`
+     - `.ah/issue-fixing-campaign/20260710T102912Z/artifacts/failed-tests-2026-07-10-1029-post-383a511501.txt`
+     - `.ah/issue-fixing-campaign/20260710T102912Z/artifacts/test-results-failures-2026-07-10-1029-post-383a511501.txt`
+     - `.ah/issue-fixing-campaign/20260710T102912Z/artifacts/rerun-filter-2026-07-10-1029-post-383a511501.txt`
+     - `.ah/issue-fixing-campaign/20260710T102912Z/artifacts/ci-skipped-tests-2026-07-10-1029-post-383a511501.txt`
+  - Open-item reset: `# Open Items` now lists the three current failure
+    clusters from this baseline. Older July 9 open items are historical
+    unless they reproduce against the current artifacts.
+
+1.131 completed - Fresh post-be5e8ab5e Rust baseline:
+   - Commit SHA(s): none; baseline/evidence update only.
+   - The outer supervising agent ran
+     `CARGO_INCREMENTAL=0 AH_DEV_MODE=1 just test-rust` from the current
+     in-place campaign worktree at `be5e8ab5ed`.
+   - Nextest summary: 19,166 tests run; 19,165 passed; 1 failed; 85
+     nextest-skipped; 24 slow. The skip collector reported 208 skipped tests.
+   - Archived JUnit:
+     `.ah/issue-fixing-campaign/20260710T210318Z/baselines/junit-2026-07-10-2103-post-be5e8ab5e.xml`.
+   - Derived artifacts:
+     - `.ah/issue-fixing-campaign/20260710T210318Z/artifacts/test-results-2026-07-10-2103-post-be5e8ab5e.txt`
+     - `.ah/issue-fixing-campaign/20260710T210318Z/artifacts/failed-tests-2026-07-10-2103-post-be5e8ab5e.txt`
+     - `.ah/issue-fixing-campaign/20260710T210318Z/artifacts/test-results-failures-2026-07-10-2103-post-be5e8ab5e.txt`
+     - `.ah/issue-fixing-campaign/20260710T210318Z/artifacts/rerun-filter-2026-07-10-2103-post-be5e8ab5e.txt`
+     - `.ah/issue-fixing-campaign/20260710T210318Z/artifacts/ci-skipped-tests-2026-07-10-2103-post-be5e8ab5e.txt`
+   - Open-item reset: `# Open Items` now lists the one current failure from
+     this baseline. Older July 10T10:29Z open items are historical unless they
+     reproduce against the current artifacts.
+
 # Active Passes
 
-- No active focused pass is claimed after the 2026-07-09T05:43Z baseline
-  refresh. The next inner loop pass should choose one high-leverage cluster
-  below.
+- No active focused pass is claimed after the 2026-07-10T10:29Z baseline
+  refresh and the 2026-07-10T21:03Z baseline refresh. The next pass should
+  choose the current open item below.
 
 # Test Status
 
-- Baseline command: `AH_DEV_MODE=1 just test-rust`
-- Last accepted baseline timestamp: 2026-07-09T05:43:23Z from commit
-  `f83c1d78d`.
-- Last accepted parsed JUnit summary: 18,935 total including setup scripts;
-  18,927 passed; 8 failed; 0 errors; 0 skipped; 14321.69s.
-- Last accepted nextest console summary: 18,933 tests run; 18,925 passed; 5
-  failed; 3 timed out; 89 nextest-skipped; 25 slow; skip collector reported
-  205 skipped tests.
-- Current failed tests: 8 failed/timed-out JUnit entries from the
-  2026-07-09T05:43Z archived JUnit.
-- Expected unresolved tests after completed passes: 6 failed/timed-out JUnit
-  entries.
-- Fixed from this baseline:
-  - `ah-rest-server::complete_rest_m19_sdk::e2e_complete_rest_m19_agent_harbor_executor_returns_startup_session`
-  - `ah-scheduled-tasks-runtime::policy_integration::misfire_runonce_one_catchup`
+- Baseline command: `CARGO_INCREMENTAL=0 AH_DEV_MODE=1 just test-rust`
+- Last accepted baseline timestamp: 2026-07-10T21:03:18Z from commit
+  `be5e8ab5ed`.
+- Last accepted nextest console summary: 19,166 tests run; 19,165 passed; 1
+  failed; 85 nextest-skipped; 24 slow; skip collector reported 208 skipped
+  tests.
+- Current failed/timed-out JUnit entries: 1.
+- Current leaky nextest entry: 0.
 - Last accepted baseline source JUnit:
-  `.ah/issue-fixing-campaign/20260709T054323Z/baselines/junit-2026-07-09-0543-post-f83c1d78d.xml`.
+  `.ah/issue-fixing-campaign/20260710T210318Z/baselines/junit-2026-07-10-2103-post-be5e8ab5e.xml`.
 - Derived artifacts:
-  - `.ah/issue-fixing-campaign/20260709T054323Z/artifacts/test-results-2026-07-09-0543-post-f83c1d78d.txt`
-  - `.ah/issue-fixing-campaign/20260709T054323Z/artifacts/failed-tests-2026-07-09-0543-post-f83c1d78d.txt`
-  - `.ah/issue-fixing-campaign/20260709T054323Z/artifacts/test-results-failures-2026-07-09-0543-post-f83c1d78d.txt`
-  - `.ah/issue-fixing-campaign/20260709T054323Z/artifacts/rerun-filter-2026-07-09-0543-post-f83c1d78d.txt`
+  - `.ah/issue-fixing-campaign/20260710T210318Z/artifacts/test-results-2026-07-10-2103-post-be5e8ab5e.txt`
+  - `.ah/issue-fixing-campaign/20260710T210318Z/artifacts/failed-tests-2026-07-10-2103-post-be5e8ab5e.txt`
+  - `.ah/issue-fixing-campaign/20260710T210318Z/artifacts/test-results-failures-2026-07-10-2103-post-be5e8ab5e.txt`
+  - `.ah/issue-fixing-campaign/20260710T210318Z/artifacts/rerun-filter-2026-07-10-2103-post-be5e8ab5e.txt`
+  - `.ah/issue-fixing-campaign/20260710T210318Z/artifacts/ci-skipped-tests-2026-07-10-2103-post-be5e8ab5e.txt`
 - Do not rely on auto-detected parser results after focused `just test-*` runs:
   those runs may overwrite `target/nextest/default/junit.xml` or the newest
   JUnit with a narrow passing subset.
 - Inspect the current baseline with:
-  `python3 scripts/parse-test-results.py --junit-path .ah/issue-fixing-campaign/20260709T054323Z/baselines/junit-2026-07-09-0543-post-f83c1d78d.xml ...`
+  `python3 scripts/parse-test-results.py --junit-path .ah/issue-fixing-campaign/20260710T210318Z/baselines/junit-2026-07-10-2103-post-be5e8ab5e.xml ...`
 
 # Working Tree Notes
 
 - The campaign is intentionally running in the current dirty in-place working
   copy. Run `git status --short` before editing and preserve unrelated user or
   generated changes.
-- Current generated evidence files:
-  - `.ah/issue-fixing-campaign/20260709T054323Z/baselines/junit-2026-07-09-0543-post-f83c1d78d.xml`
-  - `.ah/issue-fixing-campaign/20260709T054323Z/artifacts/test-results-2026-07-09-0543-post-f83c1d78d.txt`
-  - `.ah/issue-fixing-campaign/20260709T054323Z/artifacts/failed-tests-2026-07-09-0543-post-f83c1d78d.txt`
-  - `.ah/issue-fixing-campaign/20260709T054323Z/artifacts/test-results-failures-2026-07-09-0543-post-f83c1d78d.txt`
-  - `.ah/issue-fixing-campaign/20260709T054323Z/artifacts/rerun-filter-2026-07-09-0543-post-f83c1d78d.txt`
+- Current generated/untracked files:
+  - `.ah/issue-fixing-campaign/20260710T210318Z/baselines/junit-2026-07-10-2103-post-be5e8ab5e.xml`
+  - `.ah/issue-fixing-campaign/20260710T210318Z/artifacts/test-results-2026-07-10-2103-post-be5e8ab5e.txt`
+  - `.ah/issue-fixing-campaign/20260710T210318Z/artifacts/failed-tests-2026-07-10-2103-post-be5e8ab5e.txt`
+  - `.ah/issue-fixing-campaign/20260710T210318Z/artifacts/test-results-failures-2026-07-10-2103-post-be5e8ab5e.txt`
+  - `.ah/issue-fixing-campaign/20260710T210318Z/artifacts/rerun-filter-2026-07-10-2103-post-be5e8ab5e.txt`
+  - `.ah/issue-fixing-campaign/20260710T210318Z/artifacts/ci-skipped-tests-2026-07-10-2103-post-be5e8ab5e.txt`
   - `.ci-skipped-tests/report.txt`
+  - `tests/e2e-tests/acp-client-runs-scenario/fixtures/native_tui_manager_golden/gemini.json`
+  - `tests/e2e-tests/acp-client-runs-scenario/fixtures/native_tui_manager_golden/qwen.json`
 
 # Open Items
 
-1. high - Cursor native-TUI remote disk probe timeout:
-   - `ah-cli::remote_agent_matrix::remote_agent_matrix_cursor_native_tui_lands_on_real_remote_fs`
-   - Baseline symptom: the Cursor native-TUI remote-disk probe times out while
-     waiting for `/tmp/ah-m12-native-real-cursor-cli-*/m12_marker.txt`; after
-     item 1.129 the failure includes the marker path and retry attempt.
-2. high - Cursor snapshot startup and transparent capture stability:
-   - `ah-tui::snapshot_indicator_integration::snapshot_indicator_cursor_tui`
-   - `ah-tui::snapshot_indicator_integration::snapshot_indicator_cursor_transparent_request_capture`
-   - Baseline symptoms: Cursor TUI never renders visible content within 45s
-     and records an empty AHR; Cursor transparent exits before structural
-     validation, leaving zero snapshots and only command-trace output.
-3. high - Grok transparent/headless and REST matrix timeout cleanup:
-   - `ah-tui::snapshot_indicator_integration::snapshot_indicator_grok_agent_start_transparent_request_capture`
-   - `ah-tui::snapshot_indicator_integration::test_grok_monitoring_capability_full`
-   - `acp-client-runs-scenario::sandboxed_matrix_fs_isolation::test_grok_write_isolation_via_rest_api`
-   - Baseline symptoms: the two TUI Grok structural-validation tests time out
-     at nextest's 240s budget even though their local validation budget is
-     longer; the REST Grok write-isolation matrix reports a PASS summary but
-     nextest still times out, indicating teardown or lingering background work.
+1. high - ClaudeCode prompt-turn timeout in file-write tool matrix:
+   - `acp-client-runs-scenario::matrix_tools::matrix_tool_call_write`
+   - Baseline symptom: the matrix passed OpenCode, Codex, and Grok, but the
+     ClaudeCode leg failed with
+     `Prompt turn 1 failed: Prompt timed out after 120s: deadline has elapsed`.
+   - Rerun filter:
+     `package(=acp-client-runs-scenario) & test(=matrix_tool_call_write)`.
+   - Focused command:
+     `CARGO_INCREMENTAL=0 AH_DEV_MODE=1 just test-rust-package acp-client-runs-scenario matrix_tool_call_write`.
+   - Root-cause whether ClaudeCode fails to issue the expected file-write tool
+     call, the proxy/ACP harness misses or withholds the tool response, the
+     prompt-turn timeout is too tight for current load, or the matrix runner
+     should retry a startup-equivalent transient. Do not skip ClaudeCode or
+     weaken the matrix expectation.
 
 # Campaign Conventions
 
 - Start each pass from the failure artifacts listed in `# Test Status`.
 - Inspect the campaign baseline with
-  `python3 scripts/parse-test-results.py --junit-path .ah/issue-fixing-campaign/20260709T054323Z/baselines/junit-2026-07-09-0543-post-f83c1d78d.xml ...`
+  `python3 scripts/parse-test-results.py --junit-path .ah/issue-fixing-campaign/20260710T210318Z/baselines/junit-2026-07-10-2103-post-be5e8ab5e.xml ...`
   unless intentionally creating a fresh full `just test-rust` baseline.
 - Use the narrowest documented `just test-*` target that reproduces the selected issue.
 - Do not disable, skip, ignore, delete, or weaken tests or assertions.

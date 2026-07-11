@@ -27,10 +27,12 @@ use std::time::{Duration, Instant};
 
 use browser_credentials_migration::chromium::ChromiumCookieStore;
 use browser_credentials_migration::firefox::FirefoxCookieStore;
-use browser_credentials_migration::{CookieReader, CookieWriter};
+use browser_credentials_migration::{Cookie, CookieReader, CookieWriter};
 use ci_skip_tracker::skip_void;
 
 const PLAYWRIGHT_PROFILE_SCRIPT_TIMEOUT: Duration = Duration::from_secs(90);
+const CHROMIUM_COOKIE_FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
+const CHROMIUM_COOKIE_FLUSH_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 // ---------------------------------------------------------------------------
 // Test harness paths
@@ -573,6 +575,39 @@ fn verify_profile(browser: &str, profile_dir: &Path, server_url: &str) -> Option
     serde_json::from_str(json_line).ok()
 }
 
+fn read_chromium_cookies_after_profile_close(
+    store: &ChromiumCookieStore,
+    domains: &[&str],
+) -> Vec<Cookie> {
+    let deadline = Instant::now() + CHROMIUM_COOKIE_FLUSH_TIMEOUT;
+    let mut last_error: Option<String>;
+
+    loop {
+        match store.read_cookies(domains) {
+            Ok(cookies) if !cookies.is_empty() => return cookies,
+            Ok(_) => {
+                last_error = Some("read returned zero cookies".to_string());
+            }
+            Err(err) => {
+                last_error = Some(err.to_string());
+            }
+        }
+
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(CHROMIUM_COOKIE_FLUSH_POLL_INTERVAL);
+    }
+
+    panic!(
+        "No cookies read from Chromium profile within {}s after browser close; \
+         db={}, last_error={:?}",
+        CHROMIUM_COOKIE_FLUSH_TIMEOUT.as_secs(),
+        store.cookie_db_path().display(),
+        last_error
+    );
+}
+
 #[test]
 fn playwright_profile_script_timeout_covers_helper_startup_budget() {
     assert!(
@@ -689,11 +724,7 @@ fn chromium_to_chromium_migration() {
     );
 
     // Step 3: Read cookies from source
-    let cookies = source_store.read_cookies(&["localhost"]).unwrap();
-    assert!(
-        !cookies.is_empty(),
-        "No cookies read from source Chromium profile"
-    );
+    let cookies = read_chromium_cookies_after_profile_close(&source_store, &["localhost"]);
     eprintln!(
         "Read {} cookies from source Chromium profile",
         cookies.len()
@@ -854,6 +885,7 @@ fn migrate_cookies_function_e2e() {
 
     let source_profile = source_dir.path().join("Default");
     let source_store = ChromiumCookieStore::new(&source_profile);
+    let _ = read_chromium_cookies_after_profile_close(&source_store, &["localhost"]);
 
     let target_profile = target_dir.path().join("Default");
     std::fs::create_dir_all(&target_profile).unwrap();

@@ -62,16 +62,6 @@
     "type": "function"
   },
   {
-    "description": "Use the `apply_patch` tool to edit files. This is a FREEFORM tool, so do not wrap the patch in JSON.",
-    "format": {
-      "definition": "start: begin_patch hunk+ end_patch\nbegin_patch: \"*** Begin Patch\" LF\nend_patch: \"*** End Patch\" LF?\n\nhunk: add_hunk | delete_hunk | update_hunk\nadd_hunk: \"*** Add File: \" filename LF add_line+\ndelete_hunk: \"*** Delete File: \" filename LF\nupdate_hunk: \"*** Update File: \" filename LF change_move? change?\n\nfilename: /(.+)/\nadd_line: \"+\" /(.*)/ LF -> line\n\nchange_move: \"*** Move to: \" filename LF\nchange: (change_context | change_line)+ eof_line?\nchange_context: (\"@@\" | \"@@ \" /(.+)/) LF\nchange_line: (\"+\" | \"-\" | \" \") /(.*)/ LF\neof_line: \"*** End of File\" LF\n\n%import common.LF\n",
-      "syntax": "lark",
-      "type": "grammar"
-    },
-    "name": "apply_patch",
-    "type": "custom"
-  },
-  {
     "description": "Close an agent and any open descendants when they are no longer needed, and return the target agent's previous status before shutdown was requested. Don't keep agents open for too long if they are not needed anymore.",
     "name": "close_agent",
     "parameters": {
@@ -91,7 +81,7 @@
     "type": "function"
   },
   {
-    "description": "Request user input for one to three short questions and wait for the response. This tool is only available in Default or Plan mode.",
+    "description": "Request user input for one to three short questions and wait for the response. This tool is only available in Plan mode.",
     "name": "request_user_input",
     "parameters": {
       "additionalProperties": false,

@@ -1095,7 +1095,10 @@ async fn e2e_native_tui_consent_real_agent_goose() -> Result<()> {
     );
 
     let scenario_path = scenarios_dir().join("e2e").join("native_tui_goose_consent.yaml");
-    skip_if_path_missing!(&scenario_path, "Goose consent native-TUI scenario not found");
+    skip_if_path_missing!(
+        &scenario_path,
+        "Goose consent native-TUI scenario not found"
+    );
 
     let temp_dir = TempDir::new()?;
     let ahr_path = temp_dir.path().join("native_tui_goose_consent.ahr");

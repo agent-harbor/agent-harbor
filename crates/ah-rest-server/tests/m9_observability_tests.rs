@@ -17,7 +17,7 @@
 
 mod common;
 
-use std::{net::TcpListener, time::Duration};
+use std::time::Duration;
 
 use ah_rest_api_contract::{
     CreateSessionRequest, FleetInfo, FollowerInfo, SessionEndpoints, SessionEvent,
@@ -48,22 +48,19 @@ async fn spawn_mock_server() -> (String, tokio::task::JoinHandle<()>, tempfile::
     // Each test gets a unique socket directory to avoid database conflicts
     let socket_dir = set_unique_socket_dir();
 
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind to ephemeral port");
-    let addr = listener.local_addr().expect("port");
-    drop(listener);
-
     let config = ServerConfig {
-        bind_addr: addr,
+        bind_addr: "127.0.0.1:0".parse().expect("bind addr"),
         enable_cors: true,
         ..Default::default()
     };
 
     let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
     let server = Server::with_state(config, deps.into_state()).await.expect("server");
-    let bind = format!("http://{}", addr);
+    let bound = server.bind().await.expect("bind server");
+    let bind = format!("http://{}", bound.local_addr());
 
     let handle = tokio::spawn(async move {
-        server.run().await.expect("server run");
+        bound.serve().await.expect("server run");
     });
 
     wait_for_health(&bind).await;
@@ -84,13 +81,9 @@ async fn spawn_mock_server_with_auth(
     // Each test gets a unique socket directory to avoid database conflicts
     let socket_dir = set_unique_socket_dir();
 
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind to ephemeral port");
-    let addr = listener.local_addr().expect("port");
-    drop(listener);
-
     // Multi-tenant mode requires JWT authentication
     let config = ServerConfig {
-        bind_addr: addr,
+        bind_addr: "127.0.0.1:0".parse().expect("bind addr"),
         enable_cors: true,
         jwt_secret: Some(jwt_secret.to_string()),
         deployment_mode: DeploymentMode::MultiTenant,
@@ -99,10 +92,11 @@ async fn spawn_mock_server_with_auth(
 
     let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
     let server = Server::with_state(config, deps.into_state()).await.expect("server");
-    let bind = format!("http://{}", addr);
+    let bound = server.bind().await.expect("bind server");
+    let bind = format!("http://{}", bound.local_addr());
 
     let handle = tokio::spawn(async move {
-        server.run().await.expect("server run");
+        bound.serve().await.expect("server run");
     });
 
     wait_for_health(&bind).await;
