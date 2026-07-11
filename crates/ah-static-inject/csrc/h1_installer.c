@@ -556,13 +556,18 @@ long ah_h2_exec_policy(long nr, long a1, long a2, long a3, long a4) {
  *     (AH_H5_CONNECT_REDIRECT = "FROMIP:PORT=TOIP:PORT"), mirroring the shim's
  *     net_redirect; the passthrough then re-issues connect to the new address.
  *
- * IMPORTANT (multithreaded-backstop limitation): non-exec interposition here
- * relies on the PATCH catching the site. The seccomp RET_TRAP → in-process
- * SIGSYS backstop that would catch a MISSED non-exec site is NOT installed in
- * production `want_notif` mode (it crashes multithreaded runtimes like grok —
- * the H4c finding), so a missed non-exec site is RET_ALLOW (runs locally).
- * Non-exec parity is therefore a per-patched-site capability, honest about that
- * limit; USER_NOTIF-for-non-exec is a future option.
+ * Missed-site backstop (SBI-F2, formerly the multithreaded-backstop limitation):
+ * non-exec interposition here is the PRIMARY route — the patch catches the site
+ * in-process. A MISSED non-exec site (a `0f 05` the scan didn't patch) is no
+ * longer silently RET_ALLOW'd: in production `want_notif` mode the seccomp
+ * filter routes the H5 non-exec set (openat/write/close/connect) to
+ * SECCOMP_RET_USER_NOTIF, so the EXTERNAL notifier (a separate process — no
+ * in-process SIGSYS handler, hence no crash on a multithreaded runtime like
+ * grok, the H4c finding) applies this SAME policy at the kernel boundary via a
+ * brief PTRACE_SEIZE (see crates/ah-static-inject/src/notifier.rs). openat path
+ * redirect is applied from the notifier; write/close/connect redirect from the
+ * notifier is a documented deferral (observe+record + CONTINUE) — the patched
+ * site remains the full-fidelity route for those.
  *
  * Env is read from /proc/self/environ (non-exec syscalls carry no envp), all
  * via raw syscalls so the shim stays zero-DT_NEEDED.

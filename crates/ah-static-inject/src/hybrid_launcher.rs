@@ -87,9 +87,11 @@ pub struct HybridLaunchOutcome {
     pub backstop_armed: bool,
     /// The child-side USER_NOTIF listener fd (diagnostic), or `-1`.
     pub listener_fd: i64,
-    /// Missed execs the notifier observed after detach.
+    /// Missed exec + H5 non-exec syscalls the notifier observed after detach
+    /// (F3 exec + F2 openat/write/close/connect).
     pub missed_execs_observed: u64,
-    /// Missed execs the notifier re-routed via `PTRACE_SEIZE`.
+    /// Missed syscalls the notifier REWROTE/redirected: F3 exec argv rewrite
+    /// (`PTRACE_SEIZE` + gadget) or F2 openat prefix redirect (`ADDFD`).
     pub missed_execs_routed: u64,
 }
 
@@ -396,7 +398,12 @@ pub fn run_hybrid_launch(
             notify_sock.display()
         ))
     })?;
-    let notifier_handle = notifier::spawn_missed_exec_notifier(listener, pid);
+    // The launcher waits on its own `wait_pid` (a bwrap monitor pid distinct
+    // from the reparented agent), so the notifier must NOT reap `pid` (that would
+    // double-wait). reap_exit=false; missed execs (hence notifier SEIZEs) are
+    // rare on the patched primary path, so the notifier's transient ptrace stops
+    // do not meaningfully race the launcher's monitor wait.
+    let notifier_handle = notifier::spawn_missed_exec_notifier_ex(listener, pid, false);
 
     // 6. Arm the seccomp PC-range backstop with USER_NOTIF (execve → notifier),
     //    exporting the listener fd to the notifier socket. want_notif=true so a
@@ -425,6 +432,11 @@ pub fn run_hybrid_launch(
             });
         }
     }
+
+    // Publish the shim's allowlisted .text bounds so the notifier's F3 exec
+    // rewrite can locate a `syscall` gadget to run a rewritten missed exec
+    // un-filtered (a plain USER_NOTIF CONTINUE would re-notify forever).
+    notifier_handle.set_shim_text(arm.text_start, arm.text_end);
 
     tracing::info!(
         pid,

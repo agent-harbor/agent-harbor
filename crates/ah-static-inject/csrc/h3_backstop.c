@@ -17,16 +17,28 @@
  *   stub below) is RET_ALLOW — so a body-patched site, whose `syscall` now
  *   executes from inside the shim's hook, never traps. Any OTHER syscall (a
  *   site the scan missed, whose `syscall` instruction is still in the TARGET's
- *   `.text`) is routed by syscall NR:
- *     - execve(59) / execveat(322)  -> SECCOMP_RET_USER_NOTIF (a rewritten
- *       execve resets an in-process SIGSYS handler — the SBI-M4a failure — so
- *       the missed exec must be observed by an EXTERNAL notifier holding the
- *       listener fd);
- *     - everything else (openat/connect/read/write/...) -> SECCOMP_RET_TRAP,
+ *   `.text`) is routed by syscall NR. There are two modes:
+ *
+ *   PRODUCTION hybrid mode (want_notif != 0):
+ *     - execve(59) / execveat(322)              -> SECCOMP_RET_USER_NOTIF;
+ *     - the H5 non-exec set: openat(257) write(1) close(3) connect(42)
+ *                                               -> SECCOMP_RET_USER_NOTIF;
+ *     - everything else                         -> SECCOMP_RET_ALLOW.
+ *     A rewritten execve resets an in-process SIGSYS handler (the SBI-M4a
+ *     failure), and an in-process SIGSYS handler CRASHES a multithreaded runtime
+ *     like grok (the SBI-H4c finding), so BOTH the missed exec AND the missed
+ *     H5 non-exec syscall are routed to an EXTERNAL notifier holding the listener
+ *     fd — a separate process, multithread-safe, that applies the F3 exec-rewrite
+ *     / F2 non-exec policy at the kernel boundary. No in-process SIGSYS handler
+ *     is installed in production mode.
+ *
+ *   PURE IN-PROCESS proof mode (want_notif == 0):
+ *     - execve + the H5 set + everything else   -> SECCOMP_RET_TRAP,
  *       delivered as SIGSYS to the offending thread; our in-process handler
  *       captures the syscall regs from the ucontext, LOGs `backstop caught
  *       nr=<n>`, RE-ISSUES the original via an allowlisted untraced stub, and
- *       writes the result back into the ucontext RAX.
+ *       writes the result back into the ucontext RAX. Used ONLY by the small
+ *       single-threaded fixture SIGSYS proof.
  *
  * The shim `.text` [start,end) is computed at arm time from /proc/self/maps
  * (raw openat+read+close — no libc, no dl_iterate_phdr), anchored on the
@@ -60,6 +72,7 @@ extern long stackable_linux_raw_syscall6(long nr, long a1, long a2, long a3,
 #define H3_NR_read        0
 #define H3_NR_write       1
 #define H3_NR_close       3
+#define H3_NR_connect     42
 #define H3_NR_rt_sigaction 13
 #define H3_NR_mmap        9
 #define H3_NR_openat      257
@@ -384,9 +397,27 @@ static void h3_sigsys_handler(int sig, void *info, void *uctx) {
  *      RX pages `ah_h1_emit_stub_hook` mmap'd (a patched site's `syscall`
  *      re-issue executes from there). When hook_end == 0 this range is omitted.
  *
- * Everything else is routed by nr:
- *   execve(59)/execveat(322) -> user_notif (if want_notif) else TRAP;
- *   otherwise                -> TRAP.
+ * Everything else is routed by nr. There are two production shapes:
+ *
+ *   want_notif == 0 (pure in-process proof mode):
+ *     execve/execveat        -> TRAP (in-process SIGSYS handler)
+ *     every other non-alw nr -> TRAP (the fixture backstop proof keys on this)
+ *
+ *   want_notif != 0 (production hybrid mode):
+ *     execve/execveat        -> USER_NOTIF (external notifier does the F3 rewrite)
+ *     H5 non-exec set        -> USER_NOTIF (external notifier does the F2 policy):
+ *                                 openat(257) write(1) close(3) connect(42)
+ *     every other non-alw nr -> ALLOW (run un-interposed; keeping steady-state
+ *                                 overhead near-zero — only H5-relevant + exec
+ *                                 misses wake the notifier, and the in-`.text`
+ *                                 body-patch is the primary route for all of
+ *                                 them so misses are RARE by construction)
+ *
+ * Routing the H5 non-exec set to USER_NOTIF (not RET_TRAP) is the SBI-H4c fix:
+ * the external notifier is multithread-safe (a separate process, no in-process
+ * SIGSYS handler), so a heavily multithreaded runtime like grok no longer
+ * crashes — while a MISSED openat/write/close/connect is no longer silently
+ * RET_ALLOW'd, it is caught + policy-applied at the kernel boundary.
  *
  * We fold the shape into a flat classic-BPF program computed at run time so the
  * jump offsets stay correct regardless of which optional ranges are present.
@@ -456,17 +487,27 @@ static int h3_install_sigaction(void) {
  *  9: JGE lo>=hook_end   ? NRDISP : ALLOW
  * 10: (NRDISP) LD nr
  * 11: JEQ nr==execve   ? EXECACT : 12
- * 12: JEQ nr==execveat ? EXECACT : TRAP
- * 13: (EXECACT) RET notif-or-trap
- * 14: (TRAP)    RET TRAP
- * 15: (ALLOW)   RET ALLOW
- * 16: (KILL)    RET KILL
+ * 12: JEQ nr==execveat ? EXECACT : 13
+ * 13: JEQ nr==openat   ? NONEXEC_H5 : 14
+ * 14: JEQ nr==write    ? NONEXEC_H5 : 15
+ * 15: JEQ nr==close    ? NONEXEC_H5 : 16
+ * 16: JEQ nr==connect  ? NONEXEC_H5 : NONEXEC_OTHER
+ * 17: (EXECACT)       RET exec_action        (USER_NOTIF | TRAP)
+ * 18: (NONEXEC_H5)    RET h5_action          (USER_NOTIF | TRAP)
+ * 19: (NONEXEC_OTHER) RET other_action       (ALLOW    | TRAP)
+ * 20: (TRAP)          RET TRAP               (targeted by KILL-fallthrough only)
+ * 21: (ALLOW)         RET ALLOW
+ * 22: (KILL)          RET KILL
  *
- * When hook_end==0 the HOOKCHK block still exists but is made a no-op by
- * pointing both jge targets straight to NRDISP (via hook_start=hook_end=0 so
- * lo>=0 is always true and lo>=0 is always true -> falls to NRDISP). We instead
- * simply emit the block; with hook_start==hook_end==0, insn 8 (lo>=0) is always
- * taken -> 9; insn 9 (lo>=0) always taken -> NRDISP. Correct no-op.
+ * The three RET_* action slots are computed per mode:
+ *   want_notif != 0 : exec_action=USER_NOTIF, h5_action=USER_NOTIF,
+ *                     other_action=ALLOW.
+ *   want_notif == 0 : exec_action=TRAP, h5_action=TRAP, other_action=TRAP
+ *                     (the pure in-process proof traps EVERY non-alw syscall).
+ *
+ * When hook_end==0 the HOOKCHK block still exists but is a no-op: with
+ * hook_start==hook_end==0, insn 8 (lo>=0) is always taken -> 9; insn 9 (lo>=0)
+ * always taken -> NRDISP.
  */
 static int h3_build_filter(struct h3_sock_filter *prog,
                            unsigned long text_start, unsigned long text_end,
@@ -480,35 +521,39 @@ static int h3_build_filter(struct h3_sock_filter *prog,
 
   if (hi_common_out) *hi_common_out = hi_common;
 
-  uint32_t exec_action = want_notif ? H3_SECCOMP_RET_USER_NOTIF
-                                    : H3_SECCOMP_RET_TRAP;
+  /* SBI-H4c backstop fix — see the block comment above `h3_build_filter`.
+   *
+   * Production (want_notif) mode routes BOTH the exec pair AND the H5 non-exec
+   * set (openat/write/close/connect) to USER_NOTIF, so the EXTERNAL notifier
+   * (multithread-safe: separate process, no in-process SIGSYS) applies the F3
+   * exec-rewrite / F2 non-exec policy at the kernel boundary. Every OTHER
+   * non-allowlisted syscall RET_ALLOWs (runs natively) — keeping steady-state
+   * overhead near-zero, since the primary route for exec + H5 is always the
+   * in-`.text` body-patch, so a USER_NOTIF wake means a genuine scan MISS.
+   *
+   * Routing the H5 non-exec set through RET_TRAP → an in-process SIGSYS handler
+   * is precisely what CRASHED real grok (a ~30-thread runtime with its own
+   * SA_ONSTACK GC/stack handlers; verified: arm-only exits 139). Moving it off
+   * in-process SIGSYS onto USER_NOTIF is the fix.
+   *
+   * The pure-in-process (want_notif==0) proof mode KEEPS RET_TRAP for exec + H5
+   * + everything else so the small single-threaded fixture backstop test still
+   * exercises the SIGSYS handler. */
+  uint32_t exec_action  = want_notif ? H3_SECCOMP_RET_USER_NOTIF
+                                     : H3_SECCOMP_RET_TRAP;
+  uint32_t h5_action    = want_notif ? H3_SECCOMP_RET_USER_NOTIF
+                                     : H3_SECCOMP_RET_TRAP;
+  uint32_t other_action = want_notif ? H3_SECCOMP_RET_ALLOW
+                                     : H3_SECCOMP_RET_TRAP;
 
   /* Absolute indices (must match the comment above). */
-  const int I_NRDISP = 10;
-  const int I_EXECACT = 13;
-  const int I_TRAP = 14;
-  const int I_ALLOW = 15;
-  const int I_KILL = 16;
-  const int I_HOOKCHK = 7;
-
-  /* SBI-H4c backstop fix — the non-exec, non-allowlisted default action.
-   *
-   * The H3 backstop's ONLY job in production hybrid mode is to catch a MISSED
-   * EXEC site (a `0f 05` the scan didn't body-patch). Routing every OTHER
-   * non-allowlisted syscall to RET_TRAP → an in-process SIGSYS handler is what
-   * CRASHES real grok: grok is a heavily multithreaded language runtime (~30+
-   * threads) that installs its OWN SA_ONSTACK SIGSEGV/SIGBUS handlers for GC /
-   * stack-growth. Our single-global-guarded SIGSYS handler races across those
-   * threads and re-issues thousands of syscalls/sec, corrupting that runtime →
-   * SIGSEGV (verified: arm-only exits 139).
-   *
-   * So in USER_NOTIF (production) mode we let non-exec misses RET_ALLOW — run
-   * natively, no in-process handler at all. The exec tail is still fully
-   * backstopped (USER_NOTIF → external notifier), and the primary exec route is
-   * the in-`.text` body-patch. The pure-in-process (want_notif==0) proof mode
-   * KEEPS RET_TRAP for non-exec so the fixture backstop test still exercises the
-   * SIGSYS handler on a small single-threaded fixture. */
-  const int I_NONEXEC = want_notif ? I_ALLOW : I_TRAP;
+  const int I_NRDISP        = 10;
+  const int I_EXECACT       = 17;
+  const int I_NONEXEC_H5    = 18;
+  const int I_NONEXEC_OTHER = 19;
+  const int I_ALLOW         = 21;
+  const int I_KILL          = 22;
+  const int I_HOOKCHK       = 7;
 
   int i = 0;
   /* 0 */ prog[i] = (struct h3_sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, H3_SD_OFF_ARCH); i++;
@@ -533,12 +578,22 @@ static int h3_build_filter(struct h3_sock_filter *prog,
   /* 11 */ prog[i] = (struct h3_sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
                         H3_NR_execve, (uint8_t)(I_EXECACT - (i + 1)), 0); i++;
   /* 12 */ prog[i] = (struct h3_sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
-                        H3_NR_execveat, (uint8_t)(I_EXECACT - (i + 1)),
-                        (uint8_t)(I_NONEXEC - (i + 1))); i++;
-  /* 13 EXECACT */ prog[i] = (struct h3_sock_filter)BPF_STMT(BPF_RET | BPF_K, exec_action); i++;
-  /* 14 TRAP */ prog[i] = (struct h3_sock_filter)BPF_STMT(BPF_RET | BPF_K, H3_SECCOMP_RET_TRAP); i++;
-  /* 15 ALLOW */ prog[i] = (struct h3_sock_filter)BPF_STMT(BPF_RET | BPF_K, H3_SECCOMP_RET_ALLOW); i++;
-  /* 16 KILL */ prog[i] = (struct h3_sock_filter)BPF_STMT(BPF_RET | BPF_K, H3_SECCOMP_RET_KILL_PROCESS); i++;
+                        H3_NR_execveat, (uint8_t)(I_EXECACT - (i + 1)), 0); i++;
+  /* 13 */ prog[i] = (struct h3_sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
+                        H3_NR_openat, (uint8_t)(I_NONEXEC_H5 - (i + 1)), 0); i++;
+  /* 14 */ prog[i] = (struct h3_sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
+                        H3_NR_write, (uint8_t)(I_NONEXEC_H5 - (i + 1)), 0); i++;
+  /* 15 */ prog[i] = (struct h3_sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
+                        H3_NR_close, (uint8_t)(I_NONEXEC_H5 - (i + 1)), 0); i++;
+  /* 16 */ prog[i] = (struct h3_sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
+                        H3_NR_connect, (uint8_t)(I_NONEXEC_H5 - (i + 1)),
+                        (uint8_t)(I_NONEXEC_OTHER - (i + 1))); i++;
+  /* 17 EXECACT */ prog[i] = (struct h3_sock_filter)BPF_STMT(BPF_RET | BPF_K, exec_action); i++;
+  /* 18 NONEXEC_H5 */ prog[i] = (struct h3_sock_filter)BPF_STMT(BPF_RET | BPF_K, h5_action); i++;
+  /* 19 NONEXEC_OTHER */ prog[i] = (struct h3_sock_filter)BPF_STMT(BPF_RET | BPF_K, other_action); i++;
+  /* 20 TRAP */ prog[i] = (struct h3_sock_filter)BPF_STMT(BPF_RET | BPF_K, H3_SECCOMP_RET_TRAP); i++;
+  /* 21 ALLOW */ prog[i] = (struct h3_sock_filter)BPF_STMT(BPF_RET | BPF_K, H3_SECCOMP_RET_ALLOW); i++;
+  /* 22 KILL */ prog[i] = (struct h3_sock_filter)BPF_STMT(BPF_RET | BPF_K, H3_SECCOMP_RET_KILL_PROCESS); i++;
 
   return i;
 }
