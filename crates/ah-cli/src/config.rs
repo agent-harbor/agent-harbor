@@ -939,6 +939,7 @@ log-level = "debug"  # overrides system
                 delete: false,
                 show_origin: false,
                 user: false,
+                explain_security: false,
             }),
         };
 
@@ -981,6 +982,7 @@ log-level = "debug"  # overrides system
                 delete: false,
                 show_origin: false,
                 user: false,
+                explain_security: false,
             }),
         };
 
@@ -1019,6 +1021,7 @@ log-level = "debug"  # overrides system
                 delete: false,
                 show_origin: false,
                 user: false,
+                explain_security: false,
             }),
         };
 
@@ -1059,6 +1062,7 @@ log-level = "debug"  # overrides system
                 delete: false,
                 show_origin: false,
                 user: false,
+                explain_security: false,
             }),
         };
 
@@ -1430,6 +1434,7 @@ editor = "vim"
                 delete: false,
                 show_origin: false,
                 user: false,
+                explain_security: false,
             }),
         };
 
@@ -1501,6 +1506,7 @@ editor = "vim"
                 delete: false,
                 show_origin: false,
                 user: false,
+                explain_security: false,
             }),
         };
 

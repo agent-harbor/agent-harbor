@@ -3,7 +3,7 @@
 
 //! REST-backed AgentFS branch commands.
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
@@ -11,7 +11,7 @@ use std::time::SystemTime;
 use ah_config_types::branch::{BranchConfig, CommandHook};
 use ah_fs_snapshots::cleanup::{BranchActivity, branch_listing, reap_branch_closure};
 use ah_fs_snapshots::resource_provider::local_resource_providers;
-use ah_local_db::{Database, ResourceIntentStore};
+use ah_local_db::{Database, HookConsentStore, ResourceIntentStore};
 use ah_rest_api_contract::{
     CreateAgentFsBranchRequest, CreateAgentFsShareRequest, ListAgentFsBranchesQuery,
 };
@@ -393,13 +393,15 @@ impl RestBranchCreateArgs {
             self.branch_pre_create.as_deref(),
             config.branch(),
             &config_result.provenance,
-        )?;
+        )
+        .await?;
         let post_hook = resolve_branch_hook(
             HookKind::PostCreate,
             self.branch_post_create.as_deref(),
             config.branch(),
             &config_result.provenance,
-        )?;
+        )
+        .await?;
 
         // Mint the provider-agnostic ownership-root id up front so it is
         // available to both hooks and the JSON contract.
@@ -425,14 +427,14 @@ impl RestBranchCreateArgs {
         // --- pre-create hook (host, source workspace, BEFORE allocation) ---
         // The obligation is recorded only after pre-create succeeds, so a failing
         // pre-hook aborts with nothing allocated (R1).
-        if let Some(hook) = &pre_hook {
+        if let Some(resolved) = &pre_hook {
             let ctx = BranchHookEnv {
                 branch_id: &branch_id,
                 exec_path: None,
                 provider: "pending",
                 task_id: self.task_id.as_deref(),
             };
-            run_branch_hook("pre-create", hook, &source_dir, &ctx)
+            run_branch_hook("pre-create", &resolved.hook, &source_dir, &ctx)
                 .context("branch pre-create hook failed; nothing allocated")?;
         }
 
@@ -445,14 +447,25 @@ impl RestBranchCreateArgs {
         output.branch_id = Some(branch_id.clone());
 
         // --- post-create hook (INSIDE the new branch, AFTER allocation) ---
-        if let Some(hook) = &post_hook {
+        if let Some(resolved) = &post_hook {
             let ctx = BranchHookEnv {
                 branch_id: &branch_id,
                 exec_path: Some(&output.exec_path),
                 provider: &output.provider,
                 task_id: output.task_branch.as_deref().or(self.task_id.as_deref()),
             };
-            if let Err(err) = run_branch_hook("post-create", hook, &output.exec_path, &ctx) {
+            // An untrusted (repo/repo-user) post-create is confined to the
+            // branch's write policy when a session sandbox is active, so a
+            // hostile hook is boxed into the same isolation the agent gets
+            // rather than running on the bare host (Configuration.md
+            // §"[branch] Section").
+            let confine = resolved.untrusted && session_sandbox_active();
+            let result = if confine {
+                run_branch_hook_confined("post-create", &resolved.hook, &output.exec_path, &ctx)
+            } else {
+                run_branch_hook("post-create", &resolved.hook, &output.exec_path, &ctx)
+            };
+            if let Err(err) = result {
                 // A failed bootstrap must not leave a half-prepared branch behind:
                 // discharge the obligation by tearing the branch down.
                 cleanup_created_branch(&output);
@@ -509,34 +522,127 @@ struct BranchHookEnv<'a> {
     task_id: Option<&'a str>,
 }
 
+/// A resolved `[branch]` hook plus the trust context needed to decide whether
+/// its `post-create` must be sandbox-confined.
+struct ResolvedHook {
+    hook: CommandHook,
+    /// True when the hook was introduced by an untrusted (`repo`/`repo-user`)
+    /// config scope and therefore consent-gated + confined.
+    untrusted: bool,
+}
+
+/// The stable scope tag used for consent-record keys and audit output (matches
+/// the `format_scope` strings the config commands print).
+fn scope_db_tag(scope: Scope) -> &'static str {
+    match scope {
+        Scope::System => "system",
+        Scope::User => "user",
+        Scope::Repo => "repo",
+        Scope::RepoUser => "repo-user",
+        Scope::Env => "environment",
+        Scope::CliConfig => "cli-config",
+        Scope::Flags => "command-line",
+    }
+}
+
+/// Whether the current session runs under a **third-party BYOS grant**. Under a
+/// grant, repo-provided hooks are refused regardless of consent (the grant's
+/// policy floor cannot be relaxed — Configuration.md §"Security-critical keys and
+/// the monotonic policy floor").
+///
+/// The normative signal is an executor-propagated **session trust class** (see
+/// Third-Party-Web-Integration.md → "Third-party-grant policy floor"), which is
+/// platform-owned and not yet wired into this repo. Until that lands, AH reads
+/// the `AH_THIRD_PARTY_GRANT` marker the executor sets when launching a grant
+/// session. This only ever makes the floor *stricter* (it can add a refusal,
+/// never relax one), so keying off it is safe; the durable session-trust-class
+/// propagation is tracked as platform work.
+fn third_party_grant_active() -> bool {
+    std::env::var("AH_THIRD_PARTY_GRANT")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+/// Whether a session sandbox is active, so an untrusted `post-create` should be
+/// confined to the branch write policy instead of running on the bare host.
+fn session_sandbox_active() -> bool {
+    if let Ok(mode) = std::env::var("AH_SANDBOX_MODE") {
+        let m = mode.trim().to_ascii_lowercase();
+        if !m.is_empty() && m != "disabled" && m != "none" && m != "off" {
+            return true;
+        }
+    }
+    std::env::var("AH_SANDBOXED")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+/// Whether the env-var non-interactive consent override is set.
+fn env_consent_granted() -> bool {
+    std::env::var("AH_BRANCH_TRUST_REPO_HOOKS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+/// Interactive y/N consent prompt (only reached on a TTY). Prints the command
+/// text and the introducing scope to stderr and reads a single line.
+fn prompt_hook_consent(kind: HookKind, scope: Scope, command_text: &str) -> Result<bool> {
+    let mut err = io::stderr();
+    writeln!(err)?;
+    writeln!(
+        err,
+        "An untrusted `branch.{}` hook was introduced by {} scope:",
+        kind.label(),
+        scope_db_tag(scope)
+    )?;
+    writeln!(err, "    {command_text}")?;
+    write!(
+        err,
+        "This runs arbitrary code from the workspace. Run it? [y/N] "
+    )?;
+    err.flush()?;
+    let mut response = String::new();
+    io::stdin().read_line(&mut response)?;
+    Ok(response.trim().eq_ignore_ascii_case("y"))
+}
+
 /// Resolve a `[branch]` hook value, applying the security trust-tiering from
 /// Configuration.md §"[branch] Section".
 ///
-/// **Enforced here (M17 enforcement skeleton):**
+/// **Trust tiering:**
 /// - A flag override (`--branch-pre/post-create`) or the `AH_BRANCH_*` env var is
 ///   an explicit, per-invocation instruction from the running user and is
-///   TRUSTED — it runs without a prompt.
+///   TRUSTED — it runs without a prompt. Hooks from `user`/`org`/`system` scope
+///   are likewise trusted.
 /// - A config-file hook whose winning scope is `repo` or `repo-user` is
-///   UNTRUSTED: it is **refused (fail-closed)** unless the running user has
-///   granted consent via `AH_BRANCH_TRUST_REPO_HOOKS=1`. When consent is granted
-///   the consented command text + introducing scope are recorded to the audit
-///   log (provenance). Hooks from `user`/`org`/`system` (and env/flag/CLI) scope
-///   are trusted.
+///   UNTRUSTED (arbitrary code execution):
+///   1. Under a **third-party BYOS grant** the hook is **refused** outright,
+///      regardless of consent (the grant floor cannot be relaxed).
+///   2. Otherwise, if the exact command text (+ introducing scope) was
+///      previously consented (persisted in the local DB), it runs without a
+///      re-prompt.
+///   3. Otherwise consent is obtained via `AH_BRANCH_TRUST_REPO_HOOKS=1`
+///      (non-interactive override) or an interactive y/N prompt on a TTY. When
+///      there is **no** TTY and no env override, the hook **fails closed**.
+///   4. A granted consent is persisted keyed by the command-text hash +
+///      introducing scope, so a **changed** command text hashes differently and
+///      re-prompts (fail-closed until re-consented).
 ///
-/// **Deferred (documented, not implemented in M17):** the interactive consent
-/// UI, persisted per-command consent records keyed by command text, sandbox
-/// confinement of an untrusted `post-create` inside the active session sandbox,
-/// and the third-party BYOS grant-floor refusal. See the milestone note.
-fn resolve_branch_hook(
+/// An untrusted `post-create` is additionally sandbox-confined by the caller
+/// when a session sandbox is active.
+async fn resolve_branch_hook(
     kind: HookKind,
     flag_override: Option<&str>,
     branch_config: Option<&BranchConfig>,
     provenance: &config_core::provenance::Provenance,
-) -> Result<Option<CommandHook>> {
+) -> Result<Option<ResolvedHook>> {
     // 1) Explicit flag override — trusted.
     if let Some(cmd) = flag_override {
         if !cmd.trim().is_empty() {
-            return Ok(Some(CommandHook::Shell(cmd.to_string())));
+            return Ok(Some(ResolvedHook {
+                hook: CommandHook::Shell(cmd.to_string()),
+                untrusted: false,
+            }));
         }
     }
     // 2) Explicit env override — trusted.
@@ -546,7 +652,10 @@ fn resolve_branch_hook(
     };
     if let Ok(cmd) = std::env::var(env_key) {
         if !cmd.trim().is_empty() {
-            return Ok(Some(CommandHook::Shell(cmd)));
+            return Ok(Some(ResolvedHook {
+                hook: CommandHook::Shell(cmd),
+                untrusted: false,
+            }));
         }
     }
     // 3) Config-file hook — trust-tiered by introducing scope.
@@ -563,32 +672,181 @@ fn resolve_branch_hook(
 
     let scope = provenance.winner.get(kind.provenance_key()).copied();
     let untrusted = matches!(scope, Some(Scope::Repo) | Some(Scope::RepoUser));
-    if untrusted {
-        let consented = std::env::var("AH_BRANCH_TRUST_REPO_HOOKS")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        if !consented {
-            bail!(
-                "refusing to run untrusted `branch.{}` hook introduced by {:?} scope \
-                 (arbitrary code execution). Review the command, then re-run with \
-                 AH_BRANCH_TRUST_REPO_HOOKS=1 to consent. Value: {}",
-                kind.label(),
-                scope.expect("checked untrusted"),
-                hook.audit_repr()
-            );
-        }
-        // Consent granted: record the consented value + provenance to the audit
-        // log (the durable provenance-audit field is deferred to the consent-UI
-        // milestone).
-        tracing::warn!(
-            target: "ah::branch::hooks",
-            hook = kind.label(),
-            scope = ?scope,
-            command = %hook.audit_repr(),
-            "consented to run repo-scope branch hook via AH_BRANCH_TRUST_REPO_HOOKS"
+    if !untrusted {
+        return Ok(Some(ResolvedHook {
+            hook,
+            untrusted: false,
+        }));
+    }
+    let scope = scope.expect("checked untrusted");
+    let scope_tag = scope_db_tag(scope);
+    let command_text = hook.audit_repr();
+
+    // (a) Third-party BYOS grant floor: repo hooks are refused outright and
+    // consent cannot relax the floor.
+    if third_party_grant_active() {
+        bail!(
+            "refusing repo-provided `branch.{}` hook under a third-party BYOS grant: \
+             the grant's policy floor forbids repo/repo-user hooks and cannot be relaxed \
+             by consent or env override. Value: {command_text}",
+            kind.label(),
         );
     }
-    Ok(Some(hook))
+
+    // (b) Persisted per-command consent — a previously consented (identical)
+    // command runs without re-prompting.
+    let db = crate::agent::branch::open_branch_intent_db().await?;
+    let store = HookConsentStore::new(db.pool());
+    if store.is_consented(kind.provenance_key(), &command_text, scope_tag).await? {
+        tracing::info!(
+            target: "ah::branch::hooks",
+            hook = kind.label(),
+            scope = scope_tag,
+            "running previously-consented repo-scope branch hook"
+        );
+        return Ok(Some(ResolvedHook {
+            hook,
+            untrusted: true,
+        }));
+    }
+
+    // (c) Obtain consent: env override, else interactive TTY prompt, else fail
+    // closed (CI / non-interactive).
+    let granted = if env_consent_granted() {
+        true
+    } else if io::stdin().is_terminal() {
+        prompt_hook_consent(kind, scope, &command_text)?
+    } else {
+        false
+    };
+    if !granted {
+        bail!(
+            "refusing to run untrusted `branch.{}` hook introduced by {scope_tag} scope \
+             (arbitrary code execution). Consent is required: run interactively on a TTY to \
+             approve it, or re-run with AH_BRANCH_TRUST_REPO_HOOKS=1 to consent. Value: {command_text}",
+            kind.label(),
+        );
+    }
+
+    // (d) Persist consent keyed by command-text hash + introducing scope so it
+    // is not re-prompted, and a CHANGED command re-prompts. Also audit-log it.
+    store
+        .record_consent(kind.provenance_key(), &command_text, scope_tag)
+        .await
+        .context("failed to persist branch-hook consent record")?;
+    tracing::warn!(
+        target: "ah::branch::hooks",
+        hook = kind.label(),
+        scope = scope_tag,
+        command = %command_text,
+        "consented to run repo-scope branch hook (persisted)"
+    );
+    Ok(Some(ResolvedHook {
+        hook,
+        untrusted: true,
+    }))
+}
+
+/// Run an untrusted `post-create` hook confined to the branch's write policy.
+///
+/// **macOS:** the hook runs under `sandbox-exec` with a Seatbelt profile that
+/// allows reads everywhere but confines writes to the branch `exec_path` (plus
+/// the standard temp dirs) and denies network — so a hostile repo hook cannot
+/// write outside the branch view or reach the host. When `sandbox-exec` is
+/// unavailable the hook falls back to an unconfined run with a loud warning.
+///
+/// **Other platforms:** namespace/branch-policy confinement of a single hook
+/// command is not yet wired here; the hook runs with `cwd = exec_path` and a
+/// warning notes the confinement is deferred to the platform sandbox.
+#[cfg(target_os = "macos")]
+fn run_branch_hook_confined(
+    label: &str,
+    hook: &CommandHook,
+    exec_path: &Path,
+    ctx: &BranchHookEnv<'_>,
+) -> Result<()> {
+    use ah_sandbox_macos::SbplBuilder;
+
+    // `sandbox-exec` must exist for confinement; otherwise run unconfined but
+    // warn (never silently drop the confinement request).
+    let sandbox_exec = Path::new("/usr/bin/sandbox-exec");
+    if !sandbox_exec.exists() {
+        tracing::warn!(
+            target: "ah::branch::hooks",
+            "sandbox-exec unavailable; running untrusted post-create hook UNCONFINED"
+        );
+        return run_branch_hook(label, hook, exec_path, ctx);
+    }
+
+    // Confine writes to the branch exec_path (canonicalized for Seatbelt) plus
+    // the shared temp dirs and /dev; read-only everywhere else; no network. The
+    // per-user `$TMPDIR` (`/var/folders/...`) is deliberately NOT allowed, so a
+    // hostile hook cannot reach a sibling workspace that happens to live under
+    // the same temp root — writes are boxed to the branch view.
+    let canonical = exec_path.canonicalize().unwrap_or_else(|_| exec_path.to_path_buf());
+    let exec_str = canonical.to_string_lossy().to_string();
+    let mut builder = SbplBuilder::new()
+        .allow_read_subpath("/")
+        .allow_write_subpath(&exec_str)
+        .allow_write_subpath("/tmp")
+        .allow_write_subpath("/private/tmp")
+        .allow_write_subpath("/dev")
+        // The profile denies process-exec by default; permit the shell + system
+        // binaries (and binaries inside the branch) so legit bootstrap commands
+        // still run while writes stay confined.
+        .allow_exec_subpath("/bin")
+        .allow_exec_subpath("/usr/bin")
+        .allow_exec_subpath("/usr/local/bin")
+        .allow_exec_subpath("/usr/lib")
+        .allow_exec_subpath("/System/Library")
+        .allow_exec_subpath(&exec_str)
+        .allow_file_map_executable()
+        .harden_process_info()
+        .allow_process_fork();
+    if Path::new("/nix/store").exists() {
+        builder = builder.allow_exec_subpath("/nix/store");
+    }
+    let profile = builder.build();
+
+    let mut command = Command::new(sandbox_exec);
+    command.arg("-p").arg(&profile);
+    match hook {
+        CommandHook::Shell(script) => {
+            // Use a hermetic POSIX shell (`/bin/sh`) for the confined run so the
+            // Seatbelt exec allowlist does not have to cover the user's login
+            // shell (which may be a Nix-store symlink path).
+            command.arg("/bin/sh").arg("-c").arg(script);
+        }
+        CommandHook::Argv(argv) => {
+            command.args(argv);
+        }
+    }
+    command.current_dir(exec_path);
+    apply_branch_env(&mut command, ctx);
+    let status = command
+        .status()
+        .with_context(|| format!("failed to spawn confined branch {label} hook"))?;
+    if !status.success() {
+        bail!("confined branch {label} hook exited with status {status}");
+    }
+    Ok(())
+}
+
+/// Non-macOS fallback: confinement of a single untrusted `post-create` command
+/// is deferred to the platform sandbox. Runs with `cwd = exec_path` and warns.
+#[cfg(not(target_os = "macos"))]
+fn run_branch_hook_confined(
+    label: &str,
+    hook: &CommandHook,
+    exec_path: &Path,
+    ctx: &BranchHookEnv<'_>,
+) -> Result<()> {
+    tracing::warn!(
+        target: "ah::branch::hooks",
+        "sandbox confinement of untrusted post-create is deferred on this platform; \
+         running with cwd = exec_path only"
+    );
+    run_branch_hook(label, hook, exec_path, ctx)
 }
 
 /// Run a `[branch]` lifecycle hook, exporting the `AH_BRANCH_*` environment.

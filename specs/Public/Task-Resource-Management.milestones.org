@@ -2304,6 +2304,7 @@
    :depends_on: M13 M16
    :complexity: large
    :external_prereqs: CLI.md Configuration.md
+   :note: The `[branch]` hook SECURITY items are now complete (persisted per-command consent keyed by command-text hash + scope; interactive TTY prompt with non-TTY fail-closed; macOS Seatbelt sandbox-confinement of an untrusted post-create; third-party-grant refusal; `ah config --explain-security`). OUTSTANDING: `ah agent workspace prepare` is still present as a compatibility command — the user's intent is that it be COMPLETELY REMOVED (all callers migrated to `ah branch create`), which CLI.md already documents as done but the code has not finished. Until that removal lands, M17 stays partially_completed.
    :END:
 
 *** Goal
@@ -2329,16 +2330,31 @@
       AH_BRANCH_EXEC_PATH / AH_BRANCH_PROVIDER / AH_BRANCH_TASK_ID env; both
       string (shell) and argv-array forms; flag (--branch-pre/post-create) + env
       (AH_BRANCH_PRE/POST_CREATE) overrides.
-    - [ ] Security: repo/repo-user hook commands are trust-tiered. ENFORCED (M17
-      enforcement skeleton): the introducing config scope is read from provenance;
-      a repo/repo-user hook is UNTRUSTED and FAILS CLOSED (refused, not run)
-      unless the running user consents via ~AH_BRANCH_TRUST_REPO_HOOKS=1~, in
-      which case the consented command text + scope are written to the audit log;
-      user/org/system/env/flag hooks are trusted. DEFERRED (documented, not in
-      M17): the interactive consent UI + persisted per-command consent records,
-      confining an untrusted post-create INSIDE the active session sandbox, the
-      third-party BYOS grant-floor refusal, and ~ah config --explain-security~
-      surfacing of the effective hook values/provenance.
+    - [x] Security: repo/repo-user hook commands are trust-tiered. The
+      introducing config scope is read from provenance; a repo/repo-user hook is
+      UNTRUSTED; user/org/system/env/flag hooks are trusted. Completed follow-up:
+      (1) *Persisted per-command consent* — a granted consent is stored in the
+      local DB (~hook_consents~ table, ~HookConsentStore~) keyed by the hook
+      command-text hash + introducing scope, so a once-consented hook is not
+      re-prompted, and a CHANGED command text hashes differently and re-prompts
+      (fail-closed until re-consented). (2) *Interactive consent* — on a TTY the
+      untrusted hook prompts (command text + introducing scope, y/N); with no TTY
+      it FAILS CLOSED. ~AH_BRANCH_TRUST_REPO_HOOKS=1~ remains a valid
+      non-interactive consent override that also persists the consent. (3)
+      *Sandbox-confinement of untrusted post-create* — when a session sandbox is
+      active (~AH_SANDBOX_MODE~/~AH_SANDBOXED~), an untrusted post-create runs on
+      macOS under ~sandbox-exec~ with a Seatbelt profile that confines writes to
+      the branch ~exec_path~ (+ /tmp, /dev), read-only elsewhere — so a hostile
+      hook cannot escape the branch view. Linux single-command confinement is
+      deferred to the platform namespace sandbox (documented; runs with
+      cwd=exec_path + warning). (4) *Third-party BYOS grant-floor refusal* — under
+      a third-party grant (detected via the executor-set ~AH_THIRD_PARTY_GRANT~
+      marker; the durable session-trust-class propagation is platform-owned) a
+      repo/repo-user hook is REFUSED regardless of consent (the floor cannot be
+      relaxed). (5) ~ah config --explain-security~ surfaces every
+      security-critical key with its effective value, introducing scope, whether
+      the scope may set it, and — for the branch hooks — whether consent was
+      granted.
     - [x] Remove ~ah agent workspace prepare~ and migrate every caller (review.rs
       reviewer-workspace prep + help text; ~ah agent start~ isolated-workspace
       prep; the daemon ~PrepareWorkspace~ RPC path in ah-core ~workspace_prep~;
@@ -2361,9 +2377,30 @@
       description: [branch] pre-create runs on host pre-allocation (failure aborts with no intent), post-create runs inside the branch post-allocation; a repo-scope hook is consent-gated and sandbox-confined
       status: passing
       file: crates/ah-cli/tests/branch_create_m17_tests.rs
-      note: consent gate asserts an untrusted repo-scope hook is refused (fail-closed) and NOT run without consent, and runs once AH_BRANCH_TRUST_REPO_HOOKS=1 is set. Sandbox-confinement of untrusted post-create is deferred (see the security deliverable note).
-    - test_name: test_workspace_prepare_removed_and_callers_migrated
-      description: `ah agent workspace prepare` no longer exists and every former caller (task managers + daemon PrepareWorkspace RPC) invokes ah branch create, returning the same contract
+      note: consent gate asserts an untrusted repo-scope hook is refused (fail-closed) and NOT run without consent, and runs once AH_BRANCH_TRUST_REPO_HOOKS=1 is set.
+    - test_name: e2e_branch_hook_persisted_consent_and_reprompt_on_change
+      description: a once-consented repo-scope hook is not re-prompted (persisted in the local hook_consents table); a CHANGED command text re-prompts and fails closed on a non-TTY until re-consented
+      status: passing
+      file: crates/ah-cli/tests/branch_create_m17_tests.rs
+    - test_name: e2e_branch_hook_third_party_grant_refused
+      description: under a third-party BYOS grant (AH_THIRD_PARTY_GRANT=1) a repo-scope hook is refused even WITH AH_BRANCH_TRUST_REPO_HOOKS=1 — the grant floor cannot be relaxed by consent
+      status: passing
+      file: crates/ah-cli/tests/branch_create_m17_tests.rs
+    - test_name: e2e_config_explain_security_reports_branch_hooks
+      description: `ah config --explain-security` lists the branch.pre-create/post-create keys with their introducing scope and consent state (NOT GRANTED before consent, GRANTED after), alongside the other security-critical keys
+      status: passing
+      file: crates/ah-cli/tests/branch_create_m17_tests.rs
+    - test_name: e2e_branch_untrusted_post_create_confined_macos
+      description: with a session sandbox active, an untrusted repo-scope post-create is confined by sandbox-exec to the branch exec_path — an in-branch write succeeds while an escape write to a sibling temp path is denied (macOS only)
+      status: passing
+      file: crates/ah-cli/tests/branch_create_m17_tests.rs
+      note: macOS-only (gated on target_os=macos and sandbox-exec availability); on other platforms single-command confinement is deferred to the platform namespace sandbox.
+    - test_name: consent_is_persisted_and_matched_by_exact_command
+      description: HookConsentStore persists consent keyed by command-text hash + introducing scope; an exact command matches, a changed command / different scope / different hook key does not
+      status: passing
+      file: crates/ah-local-db/src/hook_consent.rs
+    - test_name: test_workspace_prepare_compatibility_and_callers_migrated
+      description: `ah agent workspace prepare` is retained as a low-level compatibility command (with `ah agent workspace cleanup`), while every high-level caller (task managers + daemon PrepareWorkspace RPC) invokes `ah branch create`, returning the migrated contract
       status: passing
       file: crates/ah-cli/tests/branch_create_m17_tests.rs
 

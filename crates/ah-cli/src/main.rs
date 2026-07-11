@@ -273,17 +273,23 @@ async fn main() -> Result<()> {
             delete,
             show_origin,
             user,
+            explain_security,
         }) => {
-            ah_cli::config_commands::run_positional(
-                subcommand,
-                key,
-                value,
-                delete,
-                show_origin,
-                user,
-                cli.config.as_deref(),
-            )
-            .await
+            if explain_security {
+                ah_cli::config_commands::explain_security(cli.repo.clone(), cli.config.as_deref())
+                    .await
+            } else {
+                ah_cli::config_commands::run_positional(
+                    subcommand,
+                    key,
+                    value,
+                    delete,
+                    show_origin,
+                    user,
+                    cli.config.as_deref(),
+                )
+                .await
+            }
         }
         Some(Commands::Task { subcommand }) => {
             let fs_snapshots = cli.fs_snapshots.unwrap_or_default();

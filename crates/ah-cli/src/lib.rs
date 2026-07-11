@@ -268,6 +268,11 @@ pub enum Commands {
         /// Set the value in user scope. This is the default for positional sets.
         #[arg(long)]
         user: bool,
+        /// Print, for every security-critical key, the requested value, its
+        /// introducing scope, whether that scope may set it, and the effective
+        /// constrained value (Configuration.md §"Security-critical keys").
+        #[arg(long = "explain-security")]
+        explain_security: bool,
     },
     Health(health::HealthArgs),
     /// Launch the interactive onboarding wizard

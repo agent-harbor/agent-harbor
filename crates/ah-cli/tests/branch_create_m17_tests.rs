@@ -1,14 +1,19 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
+#![allow(clippy::disallowed_methods)] // test prints diagnostics (repo convention)
 
 //! M17 verification tests: `ah branch` unification + `[branch]` lifecycle hooks.
 //!
 //! Run with the test-resource guard set so provider allocations are permitted:
 //!   `AH_TEST_RESOURCE_GUARD=1 cargo test -p ah-cli --test branch_create_m17_tests`
 //!
-//! These cover the three milestone verification names:
+//! These cover the milestone verification names:
 //! - `e2e_branch_create_matches_removed_prepare_contract`
 //! - `e2e_branch_hooks_run_and_consent_gate`
+//! - `e2e_branch_hook_persisted_consent_and_reprompt_on_change`
+//! - `e2e_branch_hook_third_party_grant_refused`
+//! - `e2e_config_explain_security_reports_branch_hooks`
+//! - `e2e_branch_untrusted_post_create_confined_macos` (macOS only)
 //! - `test_workspace_prepare_compatibility_and_callers_migrated`
 
 use std::io::Write;
@@ -454,5 +459,297 @@ fn test_workspace_prepare_compatibility_and_callers_migrated() {
         );
     }
     assert_eq!(json["provider"], "git");
+    cleanup_workspace(&json);
+}
+
+// =============================================================================
+// Security follow-up (M17 deferred items now completed)
+// =============================================================================
+
+/// Write a repo-scope `[branch]` config with the given `post-create` command.
+fn write_repo_post_create(repo_path: &Path, command: &str) {
+    let agents_dir = repo_path.join(".agents");
+    std::fs::create_dir_all(&agents_dir).expect("mk .agents");
+    std::fs::write(
+        agents_dir.join("config.toml"),
+        format!("[branch]\npost-create = \"{command}\"\n"),
+    )
+    .expect("write repo config");
+}
+
+/// Run `ah branch create` against a repo with a repo-scope post-create hook,
+/// isolating config/state under `home`.
+fn branch_create_with_repo_hook(repo_path: &Path, home: &Path, consent_env: bool) -> Output {
+    let mut cmd = ah();
+    cmd.args(["--repo"])
+        .arg(repo_path)
+        .args([
+            "branch",
+            "create",
+            "--json",
+            "--working-copy",
+            "worktree",
+            "--fs-snapshots",
+            "git",
+        ])
+        .arg("--cwd")
+        .arg(repo_path)
+        .env("HOME", home)
+        .env("AH_HOME", home)
+        .current_dir(repo_path);
+    if consent_env {
+        cmd.env("AH_BRANCH_TRUST_REPO_HOOKS", "1");
+    }
+    cmd.output().expect("run branch create with repo hook")
+}
+
+/// A once-consented repo hook is NOT re-prompted (consent persisted in the local
+/// DB), and a CHANGED command text re-prompts — failing closed on a non-TTY
+/// until re-consented.
+#[test]
+fn e2e_branch_hook_persisted_consent_and_reprompt_on_change() {
+    let repo = create_temp_git_repo();
+    let repo_path = repo.path().to_path_buf();
+    let home = TempDir::new().expect("home");
+
+    write_repo_post_create(&repo_path, "touch v1_marker.txt");
+
+    // (1) First run consents via the env override; the hook runs AND the consent
+    // is persisted for this exact command text.
+    let first = branch_create_with_repo_hook(&repo_path, home.path(), true);
+    assert!(
+        first.status.success(),
+        "first (consented) run should succeed:\nstderr:{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let jf = parse_json(&first);
+    assert!(
+        PathBuf::from(jf["exec_path"].as_str().unwrap()).join("v1_marker.txt").exists(),
+        "consented hook should have run"
+    );
+    cleanup_workspace(&jf);
+
+    // (2) Second run WITHOUT the env override: the identical command is already
+    // consented (persisted), so it runs without re-prompting even non-TTY.
+    let second = branch_create_with_repo_hook(&repo_path, home.path(), false);
+    assert!(
+        second.status.success(),
+        "a previously-consented identical hook must run without re-prompting:\nstderr:{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let js = parse_json(&second);
+    assert!(
+        PathBuf::from(js["exec_path"].as_str().unwrap()).join("v1_marker.txt").exists(),
+        "persisted-consent hook should have run"
+    );
+    cleanup_workspace(&js);
+
+    // (3) CHANGE the command text: the new text hashes differently, so prior
+    // consent no longer matches → fail closed on a non-TTY (re-prompt required).
+    write_repo_post_create(&repo_path, "touch v2_marker.txt");
+    let third = branch_create_with_repo_hook(&repo_path, home.path(), false);
+    assert!(
+        !third.status.success(),
+        "a CHANGED hook command must re-prompt and fail closed non-TTY"
+    );
+    let err = String::from_utf8_lossy(&third.stderr);
+    assert!(
+        err.contains("untrusted") || err.contains("AH_BRANCH_TRUST_REPO_HOOKS"),
+        "changed-command refusal should mention consent, got: {err}"
+    );
+    assert!(
+        !repo_path.join("v2_marker.txt").exists(),
+        "changed hook must not run before re-consent"
+    );
+}
+
+/// Under a third-party BYOS grant, a repo-scope hook is refused REGARDLESS of
+/// consent — the grant's policy floor cannot be relaxed.
+#[test]
+fn e2e_branch_hook_third_party_grant_refused() {
+    let repo = create_temp_git_repo();
+    let repo_path = repo.path().to_path_buf();
+    let home = TempDir::new().expect("home");
+
+    write_repo_post_create(&repo_path, "touch grant_marker.txt");
+
+    // Even WITH the consent env override, the third-party grant floor refuses.
+    let out = ah()
+        .args(["--repo"])
+        .arg(&repo_path)
+        .args([
+            "branch",
+            "create",
+            "--json",
+            "--working-copy",
+            "worktree",
+            "--fs-snapshots",
+            "git",
+        ])
+        .arg("--cwd")
+        .arg(&repo_path)
+        .env("HOME", home.path())
+        .env("AH_HOME", home.path())
+        .env("AH_THIRD_PARTY_GRANT", "1")
+        .env("AH_BRANCH_TRUST_REPO_HOOKS", "1")
+        .current_dir(&repo_path)
+        .output()
+        .expect("run repo hook under third-party grant");
+    assert!(
+        !out.status.success(),
+        "a repo hook must be refused under a third-party grant even with consent"
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("third-party") || err.contains("grant"),
+        "refusal should cite the third-party grant floor, got: {err}"
+    );
+    assert!(
+        !repo_path.join("grant_marker.txt").exists(),
+        "grant-refused hook must not run"
+    );
+}
+
+/// `ah config --explain-security` lists the `[branch]` hooks with their
+/// introducing scope and consent state (NOT GRANTED before consent, GRANTED
+/// after), alongside the other security-critical keys.
+#[test]
+fn e2e_config_explain_security_reports_branch_hooks() {
+    let repo = create_temp_git_repo();
+    let repo_path = repo.path().to_path_buf();
+    let home = TempDir::new().expect("home");
+
+    write_repo_post_create(&repo_path, "touch explain_marker.txt");
+
+    let explain = |home: &Path| -> Output {
+        ah().args(["--repo"])
+            .arg(&repo_path)
+            .args(["config", "--explain-security"])
+            .env("HOME", home)
+            .env("AH_HOME", home)
+            .current_dir(&repo_path)
+            .output()
+            .expect("run config --explain-security")
+    };
+
+    // Before consent: the branch hook shows repo scope + NOT GRANTED.
+    let before = explain(home.path());
+    assert!(
+        before.status.success(),
+        "explain-security should succeed:\nstderr:{}",
+        String::from_utf8_lossy(&before.stderr)
+    );
+    let before_out = String::from_utf8_lossy(&before.stdout);
+    assert!(
+        before_out.contains("branch.post-create"),
+        "explain-security must list branch.post-create:\n{before_out}"
+    );
+    assert!(
+        before_out.contains("introducing scope: repo"),
+        "explain-security must show the introducing scope:\n{before_out}"
+    );
+    assert!(
+        before_out.contains("NOT GRANTED"),
+        "explain-security must show consent NOT GRANTED before consent:\n{before_out}"
+    );
+    // Sibling security-critical keys are surfaced too.
+    assert!(
+        before_out.contains("sandbox.mode") && before_out.contains("secret-shielding.mode"),
+        "explain-security must surface the other security-critical keys:\n{before_out}"
+    );
+
+    // Grant consent by creating the branch once with the env override (persists).
+    let created = branch_create_with_repo_hook(&repo_path, home.path(), true);
+    assert!(
+        created.status.success(),
+        "consented create should succeed:\nstderr:{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    cleanup_workspace(&parse_json(&created));
+
+    // After consent: the same hook shows GRANTED.
+    let after = explain(home.path());
+    let after_out = String::from_utf8_lossy(&after.stdout);
+    assert!(
+        after_out.contains("branch.post-create") && after_out.contains("GRANTED"),
+        "explain-security must show consent GRANTED after consent:\n{after_out}"
+    );
+    assert!(
+        !after_out.contains("NOT GRANTED"),
+        "explain-security should no longer report NOT GRANTED for the consented hook:\n{after_out}"
+    );
+}
+
+/// With a session sandbox active, an untrusted repo-scope post-create is confined
+/// by `sandbox-exec` to the branch `exec_path`: an in-branch write succeeds while
+/// an escape write to the (sibling) source workspace is denied. macOS only.
+#[cfg(target_os = "macos")]
+#[test]
+fn e2e_branch_untrusted_post_create_confined_macos() {
+    if !Path::new("/usr/bin/sandbox-exec").exists() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "note: sandbox-exec unavailable; skipping confinement assertion"
+        );
+        return;
+    }
+    let repo = create_temp_git_repo();
+    let repo_path = repo.path().to_path_buf();
+    let home = TempDir::new().expect("home");
+
+    // Hook writes an in-branch marker (allowed) and attempts to escape to the
+    // source workspace (denied under confinement; `|| true` keeps the hook's
+    // exit status 0 so the create still succeeds).
+    let escape_target = repo_path.join("escaped_marker.txt");
+    let agents_dir = repo_path.join(".agents");
+    std::fs::create_dir_all(&agents_dir).expect("mk .agents");
+    std::fs::write(
+        agents_dir.join("config.toml"),
+        format!(
+            "[branch]\npost-create = \"touch inside_marker.txt; touch '{}' || true\"\n",
+            escape_target.display()
+        ),
+    )
+    .expect("write repo config");
+
+    let out = ah()
+        .args(["--repo"])
+        .arg(&repo_path)
+        .args([
+            "branch",
+            "create",
+            "--json",
+            "--working-copy",
+            "worktree",
+            "--fs-snapshots",
+            "git",
+        ])
+        .arg("--cwd")
+        .arg(&repo_path)
+        .env("HOME", home.path())
+        .env("AH_HOME", home.path())
+        .env("AH_BRANCH_TRUST_REPO_HOOKS", "1") // consent so the hook runs
+        .env("AH_SANDBOX_MODE", "local") // activate session-sandbox confinement
+        .current_dir(&repo_path)
+        .output()
+        .expect("run confined post-create");
+    assert!(
+        out.status.success(),
+        "confined create should succeed:\nstderr:{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json = parse_json(&out);
+    let exec_path = PathBuf::from(json["exec_path"].as_str().expect("exec_path"));
+
+    // In-branch write is allowed.
+    assert!(
+        exec_path.join("inside_marker.txt").exists(),
+        "confined hook's in-branch write should succeed"
+    );
+    // Escape write to the sibling source workspace is denied by the sandbox.
+    assert!(
+        !escape_target.exists(),
+        "confined hook must NOT be able to write outside the branch exec_path"
+    );
     cleanup_workspace(&json);
 }

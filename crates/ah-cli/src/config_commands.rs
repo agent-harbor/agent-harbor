@@ -395,6 +395,130 @@ fn get_nested_value(json: &serde_json::Value, path: &str) -> Option<String> {
     Some(format!("{}", current))
 }
 
+fn get_nested_json<'a>(json: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
+    let mut current = json;
+    for part in path.split('.') {
+        current = current.get(part)?;
+    }
+    Some(current)
+}
+
+/// The security-critical key set surfaced by `ah config --explain-security`
+/// (Configuration.md §"Security-critical keys and the monotonic policy floor").
+/// Each entry is a dotted config path; the branch lifecycle hooks additionally
+/// report their consent state.
+const SECURITY_CRITICAL_KEYS: &[&str] = &[
+    "sandbox.mode",
+    "sandbox.allow-network",
+    "sandbox.debug",
+    "sandbox.containers",
+    "sandbox.vm",
+    "sandbox.allow-kvm",
+    "sandbox.rw-paths",
+    "sandbox.overlay-paths",
+    "sandbox.blacklist-paths",
+    "secret-shielding.mode",
+    "secret-shielding.patterns",
+    "branch.pre-create",
+    "branch.post-create",
+];
+
+/// Whether the winning scope is an untrusted workspace scope (repo/repo-user)
+/// for a security-critical key. Such a scope may only *narrow* a
+/// security-critical value; a relaxation is ignored/clamped.
+fn is_untrusted_scope(scope: config_core::Scope) -> bool {
+    matches!(
+        scope,
+        config_core::Scope::Repo | config_core::Scope::RepoUser
+    )
+}
+
+/// `ah config --explain-security`: print, for every security-critical key, the
+/// requested value, the scope that requested it, whether that scope is permitted
+/// to set it, and the effective constrained value — and, for the `[branch]`
+/// lifecycle hooks, whether consent was granted. See Configuration.md.
+pub async fn explain_security(repo: Option<String>, config_file: Option<&str>) -> Result<()> {
+    let resolved = crate::config::load_config(repo.as_deref(), config_file, None)?;
+    let json = &resolved.resolved_json;
+    let prov = &resolved.provenance;
+
+    // Open the local consent store once (best-effort — a missing DB just means
+    // "no persisted consent").
+    let db = ah_local_db::Database::open_default().await.ok();
+
+    println!("Security-critical configuration (effective after the monotonic policy floor):");
+    println!();
+
+    for key in SECURITY_CRITICAL_KEYS {
+        let requested = get_nested_json(json, key);
+        let winner = prov.winner.get(*key).copied();
+        let enforced = prov.enforced.contains(*key);
+
+        println!("{key}:");
+        match requested {
+            Some(value) => println!("  effective value: {value}"),
+            None => {
+                println!("  effective value: (unset)");
+                println!();
+                continue;
+            }
+        }
+        match winner {
+            Some(scope) => {
+                println!("  introducing scope: {}", format_scope(scope));
+                let permitted = !is_untrusted_scope(scope);
+                if permitted {
+                    println!("  scope permitted to set it: yes");
+                } else {
+                    println!(
+                        "  scope permitted to set it: UNTRUSTED (repo/repo-user may only narrow; a relaxation is clamped)"
+                    );
+                }
+            }
+            None => println!("  introducing scope: (default)"),
+        }
+        if enforced {
+            println!("  status: ENFORCED (cannot be overridden by lower scopes)");
+        }
+
+        // Branch lifecycle hooks additionally report consent state.
+        if *key == "branch.pre-create" || *key == "branch.post-create" {
+            let scope_is_untrusted = winner.is_some_and(is_untrusted_scope);
+            if !scope_is_untrusted {
+                println!("  consent: trusted scope — runs without consent");
+            } else if let (Some(db), Some(value)) = (db.as_ref(), requested) {
+                let scope_tag = format_scope(winner.expect("winner present"));
+                match branch_hook_consented(db, key, value, scope_tag).await {
+                    Ok(true) => println!("  consent: GRANTED (persisted for this command text)"),
+                    Ok(false) => println!(
+                        "  consent: NOT GRANTED — hook is refused (fail-closed) until consented"
+                    ),
+                    Err(_) => println!("  consent: unknown (consent store unavailable)"),
+                }
+            } else {
+                println!("  consent: unknown (consent store unavailable)");
+            }
+        }
+        println!();
+    }
+    Ok(())
+}
+
+/// Look up whether the exact branch-hook command text (from the given scope) was
+/// consented, reconstructing the same command-text key `resolve_branch_hook`
+/// persisted.
+async fn branch_hook_consented(
+    db: &ah_local_db::Database,
+    hook_key: &str,
+    value: &serde_json::Value,
+    scope_tag: &str,
+) -> anyhow::Result<bool> {
+    let hook: ah_config_types::branch::CommandHook = serde_json::from_value(value.clone())?;
+    let command_text = hook.audit_repr();
+    let store = ah_local_db::HookConsentStore::new(db.pool());
+    Ok(store.is_consented(hook_key, &command_text, scope_tag).await?)
+}
+
 fn print_json_with_provenance(
     json: &serde_json::Value,
     prefix: &str,
