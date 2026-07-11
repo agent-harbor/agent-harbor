@@ -1634,7 +1634,8 @@ impl AgentStartArgs {
             self.working_copy
         );
 
-        // Build the workspace prepare command arguments
+        // Build the `ah branch create` command arguments (M17: supersedes the
+        // removed `ah agent workspace prepare`).
         let ah_path =
             ah_full_path().map_err(|e| anyhow::anyhow!("Failed to get ah binary path: {}", e))?;
         let mut cmd = Command::new(ah_path);
@@ -1655,8 +1656,8 @@ impl AgentStartArgs {
             cmd.arg("--cwd").arg(cwd);
         }
 
-        // Forward the resolved starting point (if any) so that the workspace
-        // prepare subprocess restores from the requested snapshot.
+        // Forward the resolved starting point (if any) so that the
+        // `ah branch create` subprocess restores from the requested snapshot.
         let starting_point_repository = agent_starting_point_repository(self.cwd.as_deref());
         if let Some(ref sp) = resolve_agent_starting_point(
             &self.from_snapshot,
@@ -1666,25 +1667,25 @@ impl AgentStartArgs {
             cmd.arg("--from-snapshot").arg(sp);
         }
 
-        tracing::debug!("Executing workspace prepare command: {:?}", cmd);
+        tracing::debug!("Executing `ah branch create` command: {:?}", cmd);
 
         // Execute the command and capture output
-        let output = cmd.output().context("Failed to execute workspace prepare command")?;
+        let output = cmd.output().context("Failed to execute `ah branch create` command")?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(anyhow::anyhow!(
-                "Workspace prepare command failed: {}",
+                "`ah branch create` command failed: {}",
                 stderr.trim()
             ));
         }
 
         // Parse the JSON output
         let stdout = String::from_utf8(output.stdout)
-            .context("Failed to parse workspace prepare command output as UTF-8")?;
+            .context("Failed to parse `ah branch create` command output as UTF-8")?;
 
         let workspace_output: WorkspacePrepareOutput = serde_json::from_str(&stdout)
-            .context("Failed to parse workspace prepare JSON output")?;
+            .context("Failed to parse `ah branch create` JSON output")?;
 
         tracing::info!(
             "Successfully prepared workspace at: {} (mode: {}, provider: {})",

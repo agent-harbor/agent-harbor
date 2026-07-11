@@ -370,20 +370,21 @@ fn e2e_branch_hooks_run_and_consent_gate() {
 }
 
 // =============================================================================
-// test_workspace_prepare_compatibility_and_callers_migrated
+// test_workspace_prepare_removed_and_callers_migrated
 // =============================================================================
 
-/// `ah agent workspace prepare` remains as a low-level compatibility command,
-/// while the provider-agnostic `ah branch create` returns the migrated contract
-/// that every new high-level caller invokes.
+/// The `ah agent workspace prepare` subcommand has been removed (M17). Invoking
+/// it must now be rejected by clap, while the teardown counterpart
+/// `ah agent workspace cleanup` is retained and the provider-agnostic
+/// `ah branch create` returns the migrated contract that every production caller
+/// (agent start, task manager, review) now invokes.
 #[test]
-fn test_workspace_prepare_compatibility_and_callers_migrated() {
+fn test_workspace_prepare_removed_and_callers_migrated() {
     let repo = create_temp_git_repo();
     let repo_path = repo.path().to_path_buf();
 
-    // The compatibility command still exposes the former prepare contract for
-    // low-level scripts/tests that intentionally exercise workspace preparation
-    // directly.
+    // The removed subcommand must no longer be accepted: clap reports it as an
+    // unrecognized subcommand and exits non-zero.
     let prepare = ah()
         .args([
             "agent",
@@ -399,21 +400,13 @@ fn test_workspace_prepare_compatibility_and_callers_migrated() {
         .arg(&repo_path)
         .current_dir(&repo_path)
         .output()
-        .expect("run compatibility command");
+        .expect("run removed subcommand");
     assert!(
-        prepare.status.success(),
-        "`ah agent workspace prepare` compatibility command must succeed:\nstderr:{}",
+        !prepare.status.success(),
+        "`ah agent workspace prepare` must be rejected (removed subcommand); stdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&prepare.stdout),
         String::from_utf8_lossy(&prepare.stderr)
     );
-    let prepare_json = parse_json(&prepare);
-    assert_eq!(
-        prepare_json["exec_path"].as_str(),
-        Some(repo_path.to_string_lossy().as_ref())
-    );
-    assert_eq!(prepare_json["working_copy"], "in_place");
-    assert_eq!(prepare_json["provider"], "none");
-    assert!(prepare_json["cleanup_token"].is_null());
-    assert!(prepare_json["branch_id"].is_null());
 
     // The teardown counterpart `ah agent workspace cleanup` is retained.
     let cleanup_help =

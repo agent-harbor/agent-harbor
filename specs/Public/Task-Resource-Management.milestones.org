@@ -2300,11 +2300,11 @@
 
 ** M17: ~ah branch~ unification + ~[branch]~ lifecycle hooks
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: M13 M16
    :complexity: large
    :external_prereqs: CLI.md Configuration.md
-   :note: The `[branch]` hook SECURITY items are now complete (persisted per-command consent keyed by command-text hash + scope; interactive TTY prompt with non-TTY fail-closed; macOS Seatbelt sandbox-confinement of an untrusted post-create; third-party-grant refusal; `ah config --explain-security`). OUTSTANDING: `ah agent workspace prepare` is still present as a compatibility command — the user's intent is that it be COMPLETELY REMOVED (all callers migrated to `ah branch create`), which CLI.md already documents as done but the code has not finished. Until that removal lands, M17 stays partially_completed.
+   :note: The `[branch]` hook SECURITY items landed (persisted per-command consent keyed by command-text hash + scope; interactive TTY prompt with non-TTY fail-closed; macOS Seatbelt sandbox-confinement of an untrusted post-create; third-party-grant refusal; `ah config --explain-security`). The final deliverable — COMPLETE REMOVAL of `ah agent workspace prepare` — is now done: the clap subcommand is gone (invoking it is rejected), all three production callers already spawn `ah branch create` (agent start, local_task_manager, review), and `ah branch create` reuses the extracted `WorkspacePrepareArgs::prepare` core internally. `ah agent workspace cleanup` is retained as the teardown counterpart. CLI.md already documented the removal; code and docs are now consistent.
    :END:
 
 *** Goal
@@ -2399,10 +2399,11 @@
       description: HookConsentStore persists consent keyed by command-text hash + introducing scope; an exact command matches, a changed command / different scope / different hook key does not
       status: passing
       file: crates/ah-local-db/src/hook_consent.rs
-    - test_name: test_workspace_prepare_compatibility_and_callers_migrated
-      description: `ah agent workspace prepare` is retained as a low-level compatibility command (with `ah agent workspace cleanup`), while every high-level caller (task managers + daemon PrepareWorkspace RPC) invokes `ah branch create`, returning the migrated contract
+    - test_name: test_workspace_prepare_removed_and_callers_migrated
+      description: `ah agent workspace prepare` is REMOVED — invoking it exits non-zero (unrecognized subcommand) — while `ah agent workspace cleanup` is retained and `ah branch create --json` produces the migrated contract that every production caller now invokes
       status: passing
       file: crates/ah-cli/tests/branch_create_m17_tests.rs
+      note: all three production callers already spawn `ah branch create` (crates/ah-cli/src/agent/start.rs, crates/ah-core/src/local_task_manager.rs, crates/ah-cli/src/review.rs); the clap subcommand is deleted and `ah branch create` reuses the shared `WorkspacePrepareArgs::prepare` core; `ah agent workspace cleanup` retained.
 
 
 * References
