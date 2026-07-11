@@ -696,7 +696,8 @@ fn h3_user_notif_backstop_observes_unpatched_execve() {
                     if obs.nr == 59 || obs.nr == 322 {
                         let _ = tx.send(obs.nr);
                         // Respond CONTINUE so the kernel runs the original exec.
-                        if let Err(e) = notifier::respond_continue(listener_fd.as_raw_fd(), obs.id) {
+                        if let Err(e) = notifier::respond_continue(listener_fd.as_raw_fd(), obs.id)
+                        {
                             eprintln!("notifier: respond_continue failed: {e}");
                         }
                         break;
@@ -841,10 +842,8 @@ fn build_exec_fixture_with_env(
 ) -> Option<PathBuf> {
     let src = dir.join("h3_exec_env_fixture.c");
     let bin = dir.join("h3_exec_env_fixture");
-    let env_inits: String = env_pairs
-        .iter()
-        .map(|(k, v)| format!("(char*)\"{k}={v}\", "))
-        .collect();
+    let env_inits: String =
+        env_pairs.iter().map(|(k, v)| format!("(char*)\"{k}={v}\", ")).collect();
     let source = format!(
         r#"
 static long stub_execve(const char *p, char *const *a, char *const *e){{
@@ -981,7 +980,10 @@ fn h3_user_notif_backstop_rewrites_unpatched_execve() {
         arm.rc, arm.listener_fd, arm.send_rc, arm.last_stage, arm.last_errno
     );
     assert_eq!(arm.rc, 0, "USER_NOTIF backstop arm failed");
-    assert_eq!(arm.send_rc, 0, "listener fd was not exported via SCM_RIGHTS");
+    assert_eq!(
+        arm.send_rc, 0,
+        "listener fd was not exported via SCM_RIGHTS"
+    );
     // Publish the shim .text bounds so the notifier can find an allowlisted
     // syscall gadget to run the rewritten exec un-filtered.
     nh.set_shim_text(arm.text_start, arm.text_end);
@@ -997,9 +999,7 @@ fn h3_user_notif_backstop_rewrites_unpatched_execve() {
         let mut f = std::fs::File::from(read_fd);
         let _ = f.read_to_string(&mut captured);
     }
-    eprintln!(
-        "child exit={code:?} notifier stats={stats:?}\ncaptured child output:\n{captured}"
-    );
+    eprintln!("child exit={code:?} notifier stats={stats:?}\ncaptured child output:\n{captured}");
 
     assert!(
         captured.contains("FIXTURE pre-exec"),
@@ -1030,7 +1030,10 @@ fn h3_user_notif_backstop_rewrites_unpatched_execve() {
         !captured.contains("FIXTURE post-execve"),
         "execve unexpectedly returned (should have exec'd the route): {captured:?}"
     );
-    assert_eq!(stats.routed, 1, "notifier should report exactly one routed miss");
+    assert_eq!(
+        stats.routed, 1,
+        "notifier should report exactly one routed miss"
+    );
 }
 
 // ===========================================================================
@@ -1201,7 +1204,10 @@ fn f2_user_notif_backstop_redirects_unpatched_openat() {
     let arm = hybrid::arm_backstop(&session, arm_child, true, Some(sock_path.to_str().unwrap()))
         .expect("arm backstop (notif)");
     assert_eq!(arm.rc, 0, "USER_NOTIF backstop arm failed");
-    assert_eq!(arm.send_rc, 0, "listener fd was not exported via SCM_RIGHTS");
+    assert_eq!(
+        arm.send_rc, 0,
+        "listener fd was not exported via SCM_RIGHTS"
+    );
     // Publish the shim .text bounds so the notifier can find the allowlisted
     // `syscall;ret` gadget to run the redirected openat + write/close.
     nh.set_shim_text(arm.text_start, arm.text_end);
@@ -1217,9 +1223,7 @@ fn f2_user_notif_backstop_redirects_unpatched_openat() {
         let mut f = std::fs::File::from(read_fd);
         let _ = f.read_to_string(&mut captured);
     }
-    eprintln!(
-        "child exit={code:?} notifier stats={stats:?}\ncaptured child stderr:\n{captured}"
-    );
+    eprintln!("child exit={code:?} notifier stats={stats:?}\ncaptured child stderr:\n{captured}");
 
     // The notifier creates the redirect file with the tracee's requested mode
     // (which the raw-asm fixture may leave sparse); ensure it is readable for the
@@ -1244,6 +1248,9 @@ fn f2_user_notif_backstop_redirects_unpatched_openat() {
         !orig_path.exists(),
         "original prefix path {orig_path:?} must NOT exist (the open was redirected)"
     );
-    assert!(stats.routed >= 1, "notifier should report the openat redirect");
+    assert!(
+        stats.routed >= 1,
+        "notifier should report the openat redirect"
+    );
     assert_eq!(code, Some(0), "fixture must exit cleanly: {captured:?}");
 }
