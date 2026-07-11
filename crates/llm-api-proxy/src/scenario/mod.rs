@@ -2245,6 +2245,57 @@ impl ScenarioSession {
         idx
     }
 
+    /// qwen-only: after a scripted `agentQuestion` tool use, skip any intervening
+    /// narration `llmResponse` events and bundle the immediately-following
+    /// `agentToolUse` / `agentEdits` into the SAME model response, so qwen runs
+    /// the post-answer command in the same turn it answers the question.
+    ///
+    /// qwen-code answers `ask_user_question` CLIENT-SIDE via its ACP `onConfirm`
+    /// and continues the SAME turn, executing further tool calls that arrived in
+    /// the SAME model response; but a post-answer tool call served on a SEPARATE
+    /// model response (after the answer round-trips as a tool result) is SILENTLY
+    /// DROPPED — verified first-hand against qwen-code 0.14.5 (a question served
+    /// alone stalls; the SAME question bundled with the following
+    /// `run_shell_command` runs the command and lands the marker).
+    ///
+    /// Stops at the first bundled tool use (delegating trailing adjacent tool
+    /// actions to [`Self::collect_following_agent_actions`]) or at a boundary
+    /// (`userInputs` / `sessionStart` / another question / anything else with none
+    /// bundled). Narration text between the question and the tool use is
+    /// intentionally DROPPED, not bundled: qwen drops a tool call that follows
+    /// text in the same turn, so a tool-call-only turn is what it executes.
+    fn bundle_qwen_post_question_tool_use(
+        &self,
+        scenario: &Scenario,
+        mut idx: usize,
+        response_parts: &mut Vec<ResponsePart>,
+    ) -> usize {
+        while idx < scenario.timeline.len() {
+            let tagged = &scenario.timeline[idx];
+            if !self.event_visible(tagged) {
+                idx += 1;
+                continue;
+            }
+            match &tagged.event {
+                TimelineEvent::LlmResponse { .. } => {
+                    idx += 1;
+                }
+                TimelineEvent::AgentToolUse { agent_tool_use, .. } => {
+                    response_parts.push(ResponsePart::ToolUse(agent_tool_use.clone()));
+                    idx += 1;
+                    return self.collect_following_agent_actions(scenario, idx, response_parts);
+                }
+                TimelineEvent::AgentEdits { agent_edits, .. } => {
+                    response_parts.push(ResponsePart::FileEdit(agent_edits.clone()));
+                    idx += 1;
+                    return self.collect_following_agent_actions(scenario, idx, response_parts);
+                }
+                _ => break,
+            }
+        }
+        idx
+    }
+
     /// Find the llmResponse that follows a matching tool execution event
     fn find_response_for_tool_result(
         &mut self,
@@ -2375,6 +2426,18 @@ impl ScenarioSession {
                 TimelineEvent::AgentQuestion { agent_question, .. } => {
                     if let Some(tool_use) = self.question_tool_use_for(scenario, agent_question) {
                         response_parts.push(ResponsePart::ToolUse(tool_use));
+                        idx += 1;
+                        // qwen drops a post-answer tool call served on a separate
+                        // turn; bundle the following tool use into this question
+                        // response so it runs in the same turn (see the helper).
+                        if self.agent_type == tool_profiles::AgentSoftware::Qwen {
+                            return self.bundle_qwen_post_question_tool_use(
+                                scenario,
+                                idx,
+                                response_parts,
+                            );
+                        }
+                        continue;
                     }
                     idx += 1;
                 }

@@ -101,6 +101,30 @@ fn jsonrpc_error_summary(value: &Value) -> Option<String> {
     })
 }
 
+/// Is this raw ACP line a qwen-code `ask_user_question` surfaced as a
+/// `session/request_permission` whose `toolCall.rawInput` carries a non-empty
+/// `questions` array?
+///
+/// This is the SAME discriminator [`AcpAgentSession::build_qwen_question_permission_answer`]
+/// uses to answer the question; here it lets the message loop suppress the
+/// premature `Status: Paused` the generic translation emits for every permission
+/// request (which the non-interactive recorder treats as turn-final). A genuine
+/// question is not a turn boundary — qwen answers it client-side and continues —
+/// so keeping the recorder alive past it lets the same-turn post-answer command
+/// self-exec. Scoped strictly to question-carrying permission requests; normal
+/// approval gates (no `questions`) keep their turn-final `Paused`.
+fn is_qwen_question_permission_request(line: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<Value>(line) else {
+        return false;
+    };
+    if val.get("method").and_then(|m| m.as_str()) != Some("session/request_permission") {
+        return false;
+    }
+    val.pointer("/params/toolCall/rawInput/questions")
+        .and_then(|q| q.as_array())
+        .is_some_and(|q| !q.is_empty())
+}
+
 fn write_acp_text_file(
     workspace_dir: &Option<PathBuf>,
     path_str: &str,
@@ -2112,7 +2136,33 @@ impl AcpAgentSession {
 
         // Use the unified helper to add message to backlog and translate to SessionEvents
         // This replaces the inline backlog + translation code that was here
-        let translated_events = entry.add_message_with_translation(line).await;
+        let mut translated_events = entry.add_message_with_translation(line).await;
+
+        // qwen-code surfaces its `ask_user_question` as a
+        // `session/request_permission` whose `toolCall.rawInput` carries
+        // `questions`. The generic ACP translation maps EVERY
+        // `session/request_permission` to a `Status: Paused` event, which the
+        // non-interactive recorder treats as a TURN-FINAL signal
+        // (`non_interactive_final_status` maps `Paused -> Completed`) and exits.
+        // For qwen that fires on the QUESTION (the first permission gate), tearing
+        // the session down BEFORE the same-turn post-answer tool call
+        // (`run_shell_command`) gets to self-exec — so the marker never lands
+        // (verified first-hand: the question permission is answered and recorded,
+        // the post-answer `run_shell_command` permission is even auto-approved,
+        // but qwen's `execute()` is aborted by the teardown already in flight).
+        //
+        // A genuine agent question is NOT a turn boundary: qwen answers it
+        // client-side via `onConfirm` and CONTINUES the same turn. So we drop the
+        // premature `Status: Paused` for a qwen question-permission, keeping the
+        // recorder alive until the REAL turn-completing gate (the post-answer
+        // command's own permission request, which has no `questions` and keeps its
+        // `Paused`). Scoped strictly to qwen question-permissions (rawInput carries
+        // a non-empty `questions` array): normal approval gates, other agents, and
+        // grok's `_x.ai/ask_user_question` are untouched.
+        if is_qwen_question_permission_request(line) {
+            translated_events
+                .retain(|e| !matches!(e, SessionEvent::Status { status, .. } if *status == ah_domain_types::TaskState::Paused));
+        }
 
         // Log and emit translated events
         if !translated_events.is_empty() {
