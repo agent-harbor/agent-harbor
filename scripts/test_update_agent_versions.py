@@ -1,0 +1,622 @@
+#!/usr/bin/env python3
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+"""
+Hermetic tests for ``scripts/update-agent-versions.py`` (M8 write half).
+
+Every test constructs a self-contained fixture tree under a temp dir
+(a scratch ``toolchain-versions.env`` + ``nix/agent-versions.nix`` + a
+GitHub Releases JSON snapshot + a ``checksums.json``) and drives the
+update script in ``--dry-run`` mode against it.  Fixtures are minimal —
+they contain only the tools and versions each case exercises — so the
+tests remain readable and stay decoupled from the checked-in prod state.
+
+Cases (matching the M8 verification list):
+
+  1. add-a-new-version: fixture has an in-window release the env file
+     doesn't know about; the script's dry-run output must add the
+     version to ``DIY_*_VERSIONS``, insert the per-target
+     ``*_SHA256_*`` keys, and extend ``nix/agent-versions.nix``.
+  2. drop-out-of-window: fixture has a currently-listed version whose
+     upstream publish date is older than the window; the dry-run must
+     remove it from the plural list, its SHA keys, and the nix mirror.
+  3. singular-pin-outside-window: same as (2) but the stale version IS
+     the ``DIY_*_VERSION`` singular pin — the script must print a
+     WARNING, leave the file untouched, and exit 3.
+  4. idempotence: a tree already reflecting the fixture's in-window
+     versions produces no diff and exits 0.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = REPO_ROOT / "scripts" / "update-agent-versions.py"
+NOW_ISO = "2026-07-11T00:00:00Z"
+
+
+class TestFailure(AssertionError):
+    """Raised when a standalone regression test fails."""
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Fixture helpers
+# ─────────────────────────────────────────────────────────────────────────
+
+# Two dummy hashes per role — deterministic, distinguishable in diffs.
+_HEX_TEMPLATES = {
+    "WIN32_X64":                 "aa11" + "0" * 60,
+    "WIN32_ARM64":               "bb22" + "0" * 60,
+    "X86_64_PC_WINDOWS_MSVC":    "cc33" + "0" * 60,
+    "AARCH64_PC_WINDOWS_MSVC":   "dd44" + "0" * 60,
+    "darwin-arm64":              "ee55" + "0" * 60,
+    "darwin-x64":                "ff66" + "0" * 60,
+    "linux-arm64":               "1177" + "0" * 60,
+    "linux-x64":                 "2288" + "0" * 60,
+}
+
+
+def _mk_checksums(claude_versions: list[str], codex_versions: list[str]) -> dict:
+    """Build a checksums.json fixture matching update-agent-versions.py's
+    expected shape."""
+    result: dict = {"claude-code": {}, "codex": {}}
+    for v in claude_versions:
+        result["claude-code"][v] = {
+            "WIN32_X64":    _HEX_TEMPLATES["WIN32_X64"],
+            "WIN32_ARM64":  _HEX_TEMPLATES["WIN32_ARM64"],
+            "darwin-arm64": _HEX_TEMPLATES["darwin-arm64"],
+            "darwin-x64":   _HEX_TEMPLATES["darwin-x64"],
+            "linux-arm64":  _HEX_TEMPLATES["linux-arm64"],
+            "linux-x64":    _HEX_TEMPLATES["linux-x64"],
+        }
+    for v in codex_versions:
+        result["codex"][v] = {
+            "X86_64_PC_WINDOWS_MSVC":  _HEX_TEMPLATES["X86_64_PC_WINDOWS_MSVC"],
+            "AARCH64_PC_WINDOWS_MSVC": _HEX_TEMPLATES["AARCH64_PC_WINDOWS_MSVC"],
+            "darwin-arm64":            _HEX_TEMPLATES["darwin-arm64"],
+            "darwin-x64":              _HEX_TEMPLATES["darwin-x64"],
+            "linux-arm64":             _HEX_TEMPLATES["linux-arm64"],
+            "linux-x64":               _HEX_TEMPLATES["linux-x64"],
+        }
+    return result
+
+
+def _mk_releases(entries: list[tuple[str, str, str]]) -> list[dict]:
+    """entries: list of (tag_name, published_at, semver_core).  We ignore
+    the third value here; it's just for readability at the call site."""
+    return [
+        {
+            "tag_name": tag,
+            "name": tag,
+            "draft": False,
+            "prerelease": False,
+            "published_at": published,
+        }
+        for (tag, published, _semver) in entries
+    ]
+
+
+def _mk_env_file(
+    path: Path,
+    *,
+    claude_singular: str,
+    claude_versions: list[str],
+    claude_shas: dict[str, dict[str, str]],
+    codex_singular: str,
+    codex_versions: list[str],
+    codex_shas: dict[str, dict[str, str]],
+) -> None:
+    """Write a minimal toolchain-versions.env matching the shape the update
+    script requires: singular pins + plural lists + per-version SHA256 keys
+    (grouped below the plural key, sorted by version, X64 before ARM64)."""
+    lines: list[str] = []
+    lines.append(f"DIY_CODEX_VERSION={codex_singular}")
+    lines.append(f"DIY_CODEX_VERSIONS={','.join(codex_versions)}")
+    for ver in codex_versions:
+        under = ver.replace(".", "_").replace("-", "_")
+        for suffix in ("X86_64_PC_WINDOWS_MSVC", "AARCH64_PC_WINDOWS_MSVC"):
+            sha = claude_shas.get(ver, {}).get(suffix) or codex_shas.get(ver, {}).get(suffix)
+            if sha is None:
+                raise TestFailure(f"missing seed sha for codex {ver} {suffix}")
+            lines.append(f"CODEX_SHA256_{under}_{suffix}={sha}")
+    lines.append("")
+    lines.append(f"DIY_CLAUDE_CODE_VERSION={claude_singular}")
+    lines.append(f"DIY_CLAUDE_CODE_VERSIONS={','.join(claude_versions)}")
+    for ver in claude_versions:
+        under = ver.replace(".", "_").replace("-", "_")
+        for suffix in ("WIN32_X64", "WIN32_ARM64"):
+            sha = claude_shas.get(ver, {}).get(suffix)
+            if sha is None:
+                raise TestFailure(f"missing seed sha for claude-code {ver} {suffix}")
+            lines.append(f"CLAUDE_CODE_SHA256_{under}_{suffix}={sha}")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _mk_nix_file(
+    path: Path,
+    *,
+    claude_default: str,
+    claude_versions: list[str],
+    claude_shas: dict[str, dict[str, str]],
+    codex_default: str,
+    codex_versions: list[str],
+    codex_shas: dict[str, dict[str, str]],
+) -> None:
+    """Write a minimal agent-versions.nix matching the checked-in shape."""
+    codex_targets = {
+        "darwin-arm64": "aarch64-apple-darwin",
+        "darwin-x64":   "x86_64-apple-darwin",
+        "linux-arm64":  "aarch64-unknown-linux-musl",
+        "linux-x64":    "x86_64-unknown-linux-musl",
+    }
+    unix_plats = ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64")
+
+    lines: list[str] = []
+    lines.append("{")
+    lines.append(f'  claude-code-default = "{claude_default}";')
+    lines.append("  claude-code = [")
+    for v in claude_versions:
+        lines.append(f'    "{v}"')
+    lines.append("  ];")
+    lines.append("")
+    lines.append("  claude-code-sha256 = {")
+    for v in claude_versions:
+        lines.append(f'    "{v}" = {{')
+        for plat in unix_plats:
+            sha = claude_shas.get(v, {}).get(plat)
+            if sha is None:
+                raise TestFailure(f"seed sha missing for claude-code {v}/{plat}")
+            lines.append(f'      "{plat}" = "{sha}";')
+        lines.append("    };")
+    lines.append("  };")
+    lines.append("")
+    lines.append(f'  codex-default = "{codex_default}";')
+    lines.append("  codex = [")
+    for v in codex_versions:
+        lines.append(f'    "{v}"')
+    lines.append("  ];")
+    lines.append("")
+    lines.append("  codex-sources = {")
+    for v in codex_versions:
+        lines.append(f'    "{v}" = {{')
+        for plat in unix_plats:
+            sha = codex_shas.get(v, {}).get(plat)
+            if sha is None:
+                raise TestFailure(f"seed sha missing for codex {v}/{plat}")
+            lines.append(f'      "{plat}" = {{')
+            lines.append(f'        target = "{codex_targets[plat]}";')
+            lines.append(f'        sha256 = "{sha}";')
+            lines.append("      };")
+        lines.append("    };")
+    lines.append("  };")
+    lines.append("}")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _seed_shas(versions: list[str]) -> dict[str, dict[str, str]]:
+    """Seed pre-existing SHAs (env + nix) for versions already in the tree.
+
+    Values must be pure hex — the env-file parser rejects non-hex payloads
+    in ``<TOOL>_SHA256_*`` keys.  We fold the version into the hex string
+    by hashing it and prefixing with a role-specific tag so each seed is
+    both valid hex and distinguishable in diffs.
+    """
+    import hashlib
+    def _hex(role: str, ver: str) -> str:
+        raw = hashlib.sha256(f"{role}:{ver}".encode()).hexdigest()
+        return raw[:64]
+
+    return {
+        v: {
+            "WIN32_X64":                 _hex("win-x64", v),
+            "WIN32_ARM64":               _hex("win-arm64", v),
+            "X86_64_PC_WINDOWS_MSVC":    _hex("codex-x64", v),
+            "AARCH64_PC_WINDOWS_MSVC":   _hex("codex-arm64", v),
+            "darwin-arm64":              _hex("darwin-arm64", v),
+            "darwin-x64":                _hex("darwin-x64", v),
+            "linux-arm64":               _hex("linux-arm64", v),
+            "linux-x64":                 _hex("linux-x64", v),
+        }
+        for v in versions
+    }
+
+
+def _write_cache_dir(
+    cache_dir: Path,
+    *,
+    claude_releases: list[dict],
+    codex_releases: list[dict],
+    claude_versions_needing_hashes: list[str],
+    codex_versions_needing_hashes: list[str],
+) -> None:
+    (cache_dir / "claude-code-releases.json").write_text(
+        json.dumps(claude_releases, indent=2), encoding="utf-8"
+    )
+    (cache_dir / "codex-releases.json").write_text(
+        json.dumps(codex_releases, indent=2), encoding="utf-8"
+    )
+    checksums = _mk_checksums(claude_versions_needing_hashes, codex_versions_needing_hashes)
+    (cache_dir / "checksums.json").write_text(
+        json.dumps(checksums, indent=2), encoding="utf-8"
+    )
+
+
+def _run_script(env_file: Path, nix_file: Path, cache_dir: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [
+            sys.executable, str(SCRIPT),
+            "--env-file", str(env_file),
+            "--nix-file", str(nix_file),
+            "--cache", str(cache_dir),
+            "--now", NOW_ISO,
+            "--dry-run",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Case 1: add a new in-window version
+# ─────────────────────────────────────────────────────────────────────────
+
+def test_add_new_version() -> None:
+    with tempfile.TemporaryDirectory(prefix="ah-update-agents-add-") as tmp:
+        tmp_path = Path(tmp)
+        cache_dir = tmp_path / "cache"
+        cache_dir.mkdir()
+        env_file = tmp_path / "toolchain-versions.env"
+        nix_file = tmp_path / "agent-versions.nix"
+
+        # Env starts with two claude versions and two codex versions.
+        seed_claude_shas = _seed_shas(["2.1.150", "2.1.180"])
+        seed_codex_shas = _seed_shas(["0.140.0", "0.144.1"])
+
+        _mk_env_file(
+            env_file,
+            claude_singular="2.1.180",
+            claude_versions=["2.1.150", "2.1.180"],
+            claude_shas=seed_claude_shas,
+            codex_singular="0.144.1",
+            codex_versions=["0.140.0", "0.144.1"],
+            codex_shas=seed_codex_shas,
+        )
+        _mk_nix_file(
+            nix_file,
+            claude_default="2.1.180",
+            claude_versions=["2.1.150", "2.1.180"],
+            claude_shas=seed_claude_shas,
+            codex_default="0.144.1",
+            codex_versions=["0.140.0", "0.144.1"],
+            codex_shas=seed_codex_shas,
+        )
+
+        # Fixture: two new in-window releases upstream (one per tool),
+        # plus the existing versions all in-window.
+        _write_cache_dir(
+            cache_dir,
+            claude_releases=_mk_releases([
+                ("v2.1.150", "2026-06-15T00:00:00Z", "2.1.150"),
+                ("v2.1.180", "2026-07-01T00:00:00Z", "2.1.180"),
+                ("v2.1.201", "2026-07-08T00:00:00Z", "2.1.201"),
+            ]),
+            codex_releases=_mk_releases([
+                ("rust-v0.140.0", "2026-06-15T00:00:00Z", "0.140.0"),
+                ("rust-v0.144.1", "2026-07-05T00:00:00Z", "0.144.1"),
+                ("rust-v0.150.0", "2026-07-09T00:00:00Z", "0.150.0"),
+            ]),
+            claude_versions_needing_hashes=["2.1.201"],
+            codex_versions_needing_hashes=["0.150.0"],
+        )
+
+        result = _run_script(env_file, nix_file, cache_dir)
+        if result.returncode != 2:
+            raise TestFailure(
+                f"expected exit code 2 (changes made), got {result.returncode}\n"
+                f"stdout={result.stdout!r}\nstderr={result.stderr!r}"
+            )
+
+        expected_claude_line = (
+            "+DIY_CLAUDE_CODE_VERSIONS=2.1.150,2.1.180,2.1.201"
+        )
+        expected_codex_line = (
+            "+DIY_CODEX_VERSIONS=0.140.0,0.144.1,0.150.0"
+        )
+        expected_new_claude_sha = (
+            "+CLAUDE_CODE_SHA256_2_1_201_WIN32_X64="
+            + _HEX_TEMPLATES["WIN32_X64"]
+        )
+        expected_new_codex_sha = (
+            "+CODEX_SHA256_0_150_0_X86_64_PC_WINDOWS_MSVC="
+            + _HEX_TEMPLATES["X86_64_PC_WINDOWS_MSVC"]
+        )
+
+        for expected in (
+            expected_claude_line,
+            expected_codex_line,
+            expected_new_claude_sha,
+            expected_new_codex_sha,
+        ):
+            if expected not in result.stdout:
+                raise TestFailure(
+                    f"expected line missing from diff:\nwant {expected!r}\n"
+                    f"stdout=\n{result.stdout}"
+                )
+
+        # Nix mirror also updated.
+        if '+    "2.1.201"' not in result.stdout:
+            raise TestFailure(
+                f'nix claude-code list missing 2.1.201 addition:\n{result.stdout}'
+            )
+        if '+    "0.150.0"' not in result.stdout:
+            raise TestFailure(
+                f'nix codex list missing 0.150.0 addition:\n{result.stdout}'
+            )
+
+        # Ensure files were NOT actually mutated (dry-run).
+        env_after = env_file.read_text(encoding="utf-8")
+        if "2.1.201" in env_after or "0.150.0" in env_after:
+            raise TestFailure("dry-run mutated the env file")
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Case 2: drop an out-of-window version
+# ─────────────────────────────────────────────────────────────────────────
+
+def test_drop_out_of_window() -> None:
+    with tempfile.TemporaryDirectory(prefix="ah-update-agents-drop-") as tmp:
+        tmp_path = Path(tmp)
+        cache_dir = tmp_path / "cache"
+        cache_dir.mkdir()
+        env_file = tmp_path / "toolchain-versions.env"
+        nix_file = tmp_path / "agent-versions.nix"
+
+        # Env carries a stale version (2.1.100) plus two in-window ones.
+        seed_claude_shas = _seed_shas(["2.1.100", "2.1.150", "2.1.180"])
+        seed_codex_shas = _seed_shas(["0.140.0", "0.144.1"])
+
+        _mk_env_file(
+            env_file,
+            claude_singular="2.1.180",           # NOT the stale one — that's case 3
+            claude_versions=["2.1.100", "2.1.150", "2.1.180"],
+            claude_shas=seed_claude_shas,
+            codex_singular="0.144.1",
+            codex_versions=["0.140.0", "0.144.1"],
+            codex_shas=seed_codex_shas,
+        )
+        _mk_nix_file(
+            nix_file,
+            claude_default="2.1.180",
+            claude_versions=["2.1.100", "2.1.150", "2.1.180"],
+            claude_shas=seed_claude_shas,
+            codex_default="0.144.1",
+            codex_versions=["0.140.0", "0.144.1"],
+            codex_shas=seed_codex_shas,
+        )
+
+        # Fixture: 2.1.100 published FAR in the past; nothing new upstream.
+        _write_cache_dir(
+            cache_dir,
+            claude_releases=_mk_releases([
+                ("v2.1.100", "2026-03-01T00:00:00Z", "2.1.100"),  # out-of-window
+                ("v2.1.150", "2026-06-15T00:00:00Z", "2.1.150"),
+                ("v2.1.180", "2026-07-01T00:00:00Z", "2.1.180"),
+            ]),
+            codex_releases=_mk_releases([
+                ("rust-v0.140.0", "2026-06-15T00:00:00Z", "0.140.0"),
+                ("rust-v0.144.1", "2026-07-05T00:00:00Z", "0.144.1"),
+            ]),
+            claude_versions_needing_hashes=[],  # nothing added
+            codex_versions_needing_hashes=[],
+        )
+
+        result = _run_script(env_file, nix_file, cache_dir)
+        if result.returncode != 2:
+            raise TestFailure(
+                f"expected exit code 2 (changes made), got {result.returncode}\n"
+                f"stdout={result.stdout!r}\nstderr={result.stderr!r}"
+            )
+
+        # 2.1.100 should be gone from the plural list, from _SHA256_ entries,
+        # and from nix/agent-versions.nix (list AND sha attrset).
+        if "-DIY_CLAUDE_CODE_VERSIONS=2.1.100,2.1.150,2.1.180" not in result.stdout:
+            raise TestFailure(
+                f"expected old versions line missing:\n{result.stdout}"
+            )
+        if "+DIY_CLAUDE_CODE_VERSIONS=2.1.150,2.1.180" not in result.stdout:
+            raise TestFailure(
+                f"expected new versions line missing:\n{result.stdout}"
+            )
+        if "-CLAUDE_CODE_SHA256_2_1_100_WIN32_X64=" not in result.stdout:
+            raise TestFailure(
+                f"expected _SHA256_ removal missing for 2.1.100 WIN32_X64:\n{result.stdout}"
+            )
+        if "-CLAUDE_CODE_SHA256_2_1_100_WIN32_ARM64=" not in result.stdout:
+            raise TestFailure(
+                f"expected _SHA256_ removal missing for 2.1.100 WIN32_ARM64:\n{result.stdout}"
+            )
+        if '-    "2.1.100"' not in result.stdout:
+            raise TestFailure(
+                f'nix list should have 2.1.100 removed:\n{result.stdout}'
+            )
+        if '-    "2.1.100" = {' not in result.stdout:
+            raise TestFailure(
+                f'nix claude-code-sha256 should have 2.1.100 attrset removed:\n{result.stdout}'
+            )
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Case 3: singular pin outside the window
+# ─────────────────────────────────────────────────────────────────────────
+
+def test_singular_pin_outside_window() -> None:
+    with tempfile.TemporaryDirectory(prefix="ah-update-agents-pin-") as tmp:
+        tmp_path = Path(tmp)
+        cache_dir = tmp_path / "cache"
+        cache_dir.mkdir()
+        env_file = tmp_path / "toolchain-versions.env"
+        nix_file = tmp_path / "agent-versions.nix"
+
+        seed_claude_shas = _seed_shas(["2.1.100", "2.1.150", "2.1.180"])
+        seed_codex_shas = _seed_shas(["0.140.0", "0.144.1"])
+
+        _mk_env_file(
+            env_file,
+            claude_singular="2.1.100",           # STALE pin
+            claude_versions=["2.1.100", "2.1.150", "2.1.180"],
+            claude_shas=seed_claude_shas,
+            codex_singular="0.144.1",
+            codex_versions=["0.140.0", "0.144.1"],
+            codex_shas=seed_codex_shas,
+        )
+        _mk_nix_file(
+            nix_file,
+            claude_default="2.1.100",
+            claude_versions=["2.1.100", "2.1.150", "2.1.180"],
+            claude_shas=seed_claude_shas,
+            codex_default="0.144.1",
+            codex_versions=["0.140.0", "0.144.1"],
+            codex_shas=seed_codex_shas,
+        )
+
+        _write_cache_dir(
+            cache_dir,
+            claude_releases=_mk_releases([
+                ("v2.1.100", "2026-03-01T00:00:00Z", "2.1.100"),  # stale
+                ("v2.1.150", "2026-06-15T00:00:00Z", "2.1.150"),
+                ("v2.1.180", "2026-07-01T00:00:00Z", "2.1.180"),
+            ]),
+            codex_releases=_mk_releases([
+                ("rust-v0.140.0", "2026-06-15T00:00:00Z", "0.140.0"),
+                ("rust-v0.144.1", "2026-07-05T00:00:00Z", "0.144.1"),
+            ]),
+            claude_versions_needing_hashes=[],
+            codex_versions_needing_hashes=[],
+        )
+
+        env_before = env_file.read_text(encoding="utf-8")
+        nix_before = nix_file.read_text(encoding="utf-8")
+
+        result = _run_script(env_file, nix_file, cache_dir)
+        if result.returncode != 3:
+            raise TestFailure(
+                f"expected exit code 3 (stale singular pin), got {result.returncode}\n"
+                f"stdout={result.stdout!r}\nstderr={result.stderr!r}"
+            )
+
+        if "WARNING:" not in result.stderr:
+            raise TestFailure(
+                f"expected WARNING message on stderr; got: {result.stderr!r}"
+            )
+        if "DIY_CLAUDE_CODE_VERSION=2.1.100" not in result.stderr:
+            raise TestFailure(
+                f"expected the offending pin key/value in the warning:\n{result.stderr}"
+            )
+
+        # Files must not be touched even without --dry-run semantics — the
+        # WARNING branch always leaves them untouched.
+        env_after = env_file.read_text(encoding="utf-8")
+        nix_after = nix_file.read_text(encoding="utf-8")
+        if env_after != env_before:
+            raise TestFailure("env file was modified despite stale singular pin")
+        if nix_after != nix_before:
+            raise TestFailure("nix file was modified despite stale singular pin")
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Case 4: idempotence
+# ─────────────────────────────────────────────────────────────────────────
+
+def test_idempotence() -> None:
+    with tempfile.TemporaryDirectory(prefix="ah-update-agents-idem-") as tmp:
+        tmp_path = Path(tmp)
+        cache_dir = tmp_path / "cache"
+        cache_dir.mkdir()
+        env_file = tmp_path / "toolchain-versions.env"
+        nix_file = tmp_path / "agent-versions.nix"
+
+        seed_claude_shas = _seed_shas(["2.1.150", "2.1.180"])
+        seed_codex_shas = _seed_shas(["0.140.0", "0.144.1"])
+
+        _mk_env_file(
+            env_file,
+            claude_singular="2.1.180",
+            claude_versions=["2.1.150", "2.1.180"],
+            claude_shas=seed_claude_shas,
+            codex_singular="0.144.1",
+            codex_versions=["0.140.0", "0.144.1"],
+            codex_shas=seed_codex_shas,
+        )
+        _mk_nix_file(
+            nix_file,
+            claude_default="2.1.180",
+            claude_versions=["2.1.150", "2.1.180"],
+            claude_shas=seed_claude_shas,
+            codex_default="0.144.1",
+            codex_versions=["0.140.0", "0.144.1"],
+            codex_shas=seed_codex_shas,
+        )
+
+        # Fixture: env + nix already match the in-window set.
+        _write_cache_dir(
+            cache_dir,
+            claude_releases=_mk_releases([
+                ("v2.1.150", "2026-06-15T00:00:00Z", "2.1.150"),
+                ("v2.1.180", "2026-07-01T00:00:00Z", "2.1.180"),
+            ]),
+            codex_releases=_mk_releases([
+                ("rust-v0.140.0", "2026-06-15T00:00:00Z", "0.140.0"),
+                ("rust-v0.144.1", "2026-07-05T00:00:00Z", "0.144.1"),
+            ]),
+            claude_versions_needing_hashes=[],
+            codex_versions_needing_hashes=[],
+        )
+
+        env_before = env_file.read_text(encoding="utf-8")
+        nix_before = nix_file.read_text(encoding="utf-8")
+
+        # First run: should be a no-op.
+        result_a = _run_script(env_file, nix_file, cache_dir)
+        if result_a.returncode != 0:
+            raise TestFailure(
+                f"first run: expected exit code 0 (no-op), got {result_a.returncode}\n"
+                f"stdout={result_a.stdout!r}\nstderr={result_a.stderr!r}"
+            )
+        if "No changes" not in result_a.stdout:
+            raise TestFailure(
+                f'first run: expected "No changes" sentinel, got:\n{result_a.stdout}'
+            )
+
+        # Second run: still a no-op, files unchanged.
+        result_b = _run_script(env_file, nix_file, cache_dir)
+        if result_b.returncode != 0:
+            raise TestFailure(
+                f"second run: expected exit code 0, got {result_b.returncode}"
+            )
+
+        if env_file.read_text(encoding="utf-8") != env_before:
+            raise TestFailure("idempotence: env file changed on a no-op run")
+        if nix_file.read_text(encoding="utf-8") != nix_before:
+            raise TestFailure("idempotence: nix file changed on a no-op run")
+
+
+def main() -> int:
+    test_add_new_version()
+    test_drop_out_of_window()
+    test_singular_pin_outside_window()
+    test_idempotence()
+    print("ok")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -134,3 +134,44 @@ Do NOT re-record when:
 - You want to run the M4 matrix in CI. The recorder is a developer / PR
   tool, not a CI action. The M6 archive-gate CI job asserts every
   installed version has an archive; it does not run the recorder itself.
+
+## How the daily workflow interacts with archive recording (M8)
+
+`.github/workflows/update-agent-versions.yml` runs
+`scripts/update-agent-versions.py` daily at 06:00 UTC and opens a PR
+whenever the rolling 60-day window in
+`scripts/windows-devenv/toolchain-versions.env` +
+`nix/agent-versions.nix` drifts from upstream. The workflow is the WRITE
+half of the M1 discovery / M8 update pair: it downloads the release
+archives for newly-added versions, verifies them against the upstream
+`SHASUMS256.txt` / release checksum file when available, updates the
+plural `DIY_{CLAUDE_CODE,CODEX}_VERSIONS` lists, inserts the
+per-version `*_SHA256_<VER>_<TARGET>` keys, and mirrors the changes into
+`nix/agent-versions.nix`.
+
+What the workflow does NOT do — and why archive recording remains a
+manual step:
+
+- **Never records `agent-requests/<tool>/<ver>/tools.json` archives.**
+  Live capture requires spawning the real CLI against the mock
+  `llm-api-proxy` backend with tool-validation failure forced (see
+  "Capturing a fresh request body …" above). That path is non-trivial
+  in a scheduled CI runner. The M6 archive-coverage gate is the
+  forcing function: as soon as the workflow's PR lands a new version,
+  `just check-agent-archive-coverage` fails until a human runs
+  `just record-agent-archive <tool> <ver>` locally and pushes the
+  resulting `tools.json` onto the same PR branch.
+- **Never auto-bumps the singular `DIY_*_VERSION` pin.** The pin drives
+  which install directory the `claude.exe` / `codex.exe` shim in
+  `<customToolsDir>` points at — rolling it changes interactive-shell
+  behaviour and needs a reviewed decision. If the pin falls outside
+  the rolling window the script prints a `WARNING:` line, leaves every
+  file untouched, and exits 3 so the workflow FAILS LOUDLY and pages a
+  human to pick a fresh pin.
+
+The PR body the workflow opens carries a merge checklist that names
+every added version, points at `just record-agent-archive` for each,
+and reminds the reviewer to confirm the singular pins were not touched.
+Reviewers are expected to record the archives, push them onto the same
+branch, then merge once every M4 / M7 sub-test and the coverage gate
+are green.
