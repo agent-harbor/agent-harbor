@@ -68,7 +68,8 @@ pub struct Config {
         default,
         skip_serializing_if = "Option::is_none"
     )]
-    pub static_syscall_interception_method: Option<ah_domain_types::StaticSyscallInterceptionMethod>,
+    pub static_syscall_interception_method:
+        Option<ah_domain_types::StaticSyscallInterceptionMethod>,
 
     // Network configuration
     #[serde(flatten)]
@@ -1002,7 +1003,7 @@ log-level = "debug"  # overrides system
             repo: Some("/path/to/repo".to_string()), // This should be skipped
             fs_snapshots: None,                      // Not provided
             static_syscall_interception_method: None,
-            experimental_features: Some(vec![]),     // Empty vec provided
+            experimental_features: Some(vec![]), // Empty vec provided
             non_interactive: false,
             json: false,
             ah_lib: None,
@@ -1782,7 +1783,10 @@ editor = "vim"
             let resolved = load_all(&paths, None).unwrap();
             let config: Config = serde_json::from_value(resolved.json).unwrap();
             assert_eq!(config.static_syscall_interception_method(), None);
-            assert_eq!(effective(&config), StaticSyscallInterceptionMethod::Supervisor);
+            assert_eq!(
+                effective(&config),
+                StaticSyscallInterceptionMethod::Supervisor
+            );
         }
 
         // --- TOML (system scope) selects hybrid -------------------------------

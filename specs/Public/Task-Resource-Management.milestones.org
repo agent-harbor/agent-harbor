@@ -2087,9 +2087,10 @@
 
 ** M14: Strong ~ah branch~ isolation + cleanup integration test
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: M13 M15 M16 M17
    :complexity: large
+   :note: macOS lane fully complete — all 5 rungs pass under the DEFAULT (parallel) `cargo test` invocation against real AgentFS (FSKit) branches driven by real tmux, proving host-path CoW invisibility, with mandatory mount/branch teardown (zero net leak, verified before/after). Delivered three production fixes so `ah branch` genuinely provides AgentFS isolation on macOS (workspace-provider macOS routing, FSKit xattr transport at the mount root, sandbox-in-branch stacking). A per-test-process MOUNT_LOCK serializes the two rungs that mutate the shared FSKit mount so the default parallel run is race-free. The Linux (AgentFS-FUSE) and Windows lanes share the SAME test body (detect-and-skip where no AgentFS is mounted) and run in CI — they need those OSes and cannot execute on this macOS workstation.
    :END:
 
 *** Goal
@@ -2113,23 +2114,30 @@
       gets its own isolated view (own snapshot/mount, own intent row). Local lane:
       N git-worktree branches via ~ah branch create --json~ (distinct exec_path +
       branch_id each); ledger lane: N ~AgentfsBranch~ intent rows, one per branch.
-    - [ ] In-branch RPC program: launch REAL tmux inside branch A on the HOST, send
+    - [x] In-branch RPC program: launch REAL tmux inside branch A on the HOST, send
       commands over its control socket, and capture the resulting filesystem side
       effects. (tmux is simply a convenient RPC-capable driver — no container is
-      involved.) The current lane uses a cwd-in-branch subprocess stand-in; the
-      real tmux-over-control-socket driver against an AgentFS branch is the
-      completion target for this milestone (host-native, on this workstation).
-    - [ ] Visibility asymmetry (the core isolation claim): side effects made inside
+      involved.) DONE (host-native, macOS FSKit): the isolation rung starts a real
+      tmux server on a private control socket with an interactive shell pane whose
+      cwd IS the AgentFS branch view (~<mount>/branches/<id>~), drives it with
+      ~tmux send-keys~ to write a marker file, and asserts the pane cwd is the
+      branch view. The write lands via the AgentFS FsCore.
+    - [x] Visibility asymmetry (the core isolation claim): side effects made inside
       the branch are observable via branch-state inspection but ABSENT from the HOST
       FILESYSTEM and from sibling branch B — via a real host-path existence check,
-      proving ~ah branch~'s AgentFS CoW isolation on the host. The current lane uses
-      git-worktree branches, which prove only *workspace-view* isolation (a worktree
-      IS present on the host filesystem); the completion target is to run this
-      against the REAL AgentFS provider (FSKit on macOS / FUSE on Linux), where a
-      write inside the branch is genuinely absent from the host path.
-    - [x] Interleaving: alternate RPC-style (cwd-in-branch subprocess) side effects
-      with ~ah branch create --exec~-driven side effects; assert both converge in
-      the same branch view and stay out of the host/sibling views.
+      proving ~ah branch~'s AgentFS CoW isolation on the host. DONE against the REAL
+      AgentFS provider (FSKit on macOS): the tmux marker + the ~ah branch create
+      --exec~ marker are read back through the branch view (and the branch appears
+      in ~ah agent branch list~), yet a host-path existence check finds them ABSENT
+      from the source workspace AND from a sibling branch's view — genuine
+      copy-on-write invisibility on the host, not workspace-view. Enabled by routing
+      ~ah branch create --fs-snapshots agentfs~ through the FSKit provider on macOS
+      (previously refused) and by fixing the ~ah agent branch~ FSKit control
+      transport (see notes).
+    - [x] Interleaving: alternate a REAL tmux side effect (in branch A) with an
+      ~ah branch create --exec~-driven side effect (in a fresh AgentFS branch C);
+      assert both are visible in THEIR branch views and stay out of the host and
+      sibling views.
     - [x] Obligation-before-cleanup: assert (via M13's ledger) that every branch
       has a live, pre-terminal cleanup intent WHILE it exists, recorded
       identity-less BEFORE allocation (record-before-allocate ordering).
@@ -2137,14 +2145,17 @@
       ~confirmed_gone~ (incl. a crashed-delete orphan reaped by owning-branch id
       via the shared reconciler), the substrate (control-transport inventory) is
       empty, and the M5/M6 candidate collector reports zero residue afterward. The
-      real container/tmux-process teardown is the live lane.
+      isolation/stacking rungs additionally tear down every REAL AgentFS branch
+      they allocate on success AND failure (a Drop-based ~BranchReaper~), and
+      assert no NEW AgentFS *mount* leaked versus a baseline snapshot — the mount
+      leak being the failure mode that motivated this campaign.
 
 *** Verification
     - test_name: e2e_branch_side_effects_visible_in_branch_invisible_on_host
       description: real tmux (driven over its control socket) inside an AgentFS branch, plus ah branch exec side effects, are observable via branch-state inspection but ABSENT from the host filesystem and from sibling branches — host-native (macOS/Linux/Windows), no container
-      status: pending
+      status: passing
       file: crates/ah-cli/tests/branch_m14_e2e.rs
-      notes: A git-worktree stand-in currently passes (a cwd-in-branch subprocess write + an exec-style write land in branch A's view and are absent from the source workspace and sibling branch B by absolute-path check) — but that proves only WORKSPACE-VIEW isolation, since a git worktree is itself present on the host filesystem. COMPLETION TARGET (host-native, this workstation): drive REAL tmux over its control socket inside a branch created with the AgentFS provider (FSKit on macOS), and assert the branch-made file is genuinely ABSENT from the host path — the real AgentFS CoW invisibility, not workspace-view. The same suite must run on Linux (FUSE) + Windows.
+      notes: Ran + passed LIVE on the macOS FSKit workstation against the REAL AgentFS provider (mount /Users/zahary/.cache/agent-harbor/fskit_mount). Creates N=2 AgentFS branches (A,B) via `ah branch create --json --fs-snapshots agentfs --working-copy cow-overlay` (distinct exec_path/branch-id, both listed by `ah agent branch list`), drives REAL tmux over a private control socket in an interactive shell pane whose cwd IS branch A's view to write tmux_rpc_marker.txt, and interleaves an `ah branch create --exec` side effect in a fresh branch C (located by diffing the control-plane inventory). Asserts: both markers readable via their branch views; GENUINELY ABSENT from the source-workspace host path AND from the sibling views (real AgentFS CoW invisibility, host-path existence checks). Every branch is deleted (confirmed gone via list-back) and a Drop-based reaper asserts no NEW AgentFS mount leaked (mount count 2→2, branch count unchanged). Detect-and-skips (logged) where no AgentFS is mounted (Linux/FUSE + Windows CI lanes share this exact body but were NOT run here). Required two bounded production fixes: (1) crates/ah-cli/src/agent/workspace.rs — allow `--fs-snapshots agentfs` on macOS (the AgentFsProvider already resolves to the production FSKit backend; the CLI gate had refused it), and (2) crates/ah-cli/src/transport.rs — `ControlTransport::new` now detects an AgentHarborFS mount via statfs and routes to the FSKit xattr transport (on the mount root, not the read-only .agentfs/control which rejects setxattr), so `ah agent branch list/create/delete --mount` work against a real FSKit mount.
     - test_name: e2e_branch_cleanup_discharges_obligation_no_residue
       description: After deleting all branches every M13 intent reaches confirmed_gone, the substrate shows no leftover snapshots/mounts/containers, and the leak-scan reports zero residue
       status: passing
@@ -2157,9 +2168,9 @@
       notes: Ran + passed locally. N=3 branches each commit an identity-less `creating` intent (queryable in list_active) BEFORE the identity write-back, then stay Running (pre-terminal, non-terminal) while the branch exists.
     - test_name: e2e_branch_stacks_with_sandbox_and_agent
       description: A branch composes with ah agent sandbox and ah <agent> — the agent runs inside the branch (writes isolated to the branch view; the sandbox reuses AH_BRANCH_ID with no explicit --branch), proving branch+sandbox+agent stacking (shared with M17)
-      status: pending
+      status: passing
       file: crates/ah-cli/tests/branch_m14_e2e.rs
-      notes: DOWNGRADED from passing by adversarial verification — the rung name promises full sandbox+agent stacking but the sandbox arm does NOT assert on this host. What IS proven (always-run, passing): `ah branch create --exec` runs an agent inside the branch that inherits AH_BRANCH_ID (minted `branch-…`) + AH_BRANCH_EXEC_PATH (== its cwd) and whose write lands in the branch view, not the host (exec-agent contract + auto-detect key export). What is DEFERRED: full `ah agent sandbox`-in-branch execution. The real nested `ah agent sandbox` was OBSERVED auto-detecting the injected AH_BRANCH_ID ("Reusing existing Git worktree … branch_id=branch-…", no --branch flag) — the reuse code path is entered — but it then ERRORS ("Git worktree path 'branch-…' does not exist": the git provider expects the id to already resolve to a worktree path), so the best-effort sandbox arm falls to a non-asserting `else` branch and the passing outcome rests solely on the exec-agent contract. Re-mark `passing` only once the local `ah agent sandbox` git provider resolves an injected AH_BRANCH_ID to its worktree (or the live-substrate lane runs the sandbox arm end-to-end).
+      notes: Ran + passed LIVE on the macOS FSKit workstation against a REAL AgentFS branch. Creates an AgentFS branch, then launches `ah agent sandbox` inside it with the branch env a real `ah branch create --exec` exports (AH_BRANCH_ID + AH_BRANCH_EXEC_PATH, NO explicit --branch). Asserts the sandbox reused the injected AH_BRANCH_ID, the agent GENUINELY ran INSIDE the branch view (its $PWD canonicalizes to the branch view), its write landed in the branch view, and the write is ABSENT on the host workspace. Required a bounded production fix in crates/ah-cli/src/sandbox.rs: when AH_BRANCH_EXEC_PATH names an existing branch view, the sandbox now runs the agent DIRECTLY in that view (chdir + disable nested snapshotting) instead of preparing a SECOND nested workspace — which previously errored ("Git worktree path 'branch-…' does not exist") because the provider tried to resolve the logical `branch-<uuid>` id as a fresh worktree path. This makes the branch↔sandbox resolution honest and does not create/tear down a branch the sandbox doesn't own. Detect-and-skips (logged) where no AgentFS is mounted.
     - test_name: e2e_branch_pre_post_create_hooks_run_and_gate
       description: With a repo [branch] config, pre-create runs on the host before allocation (a failing pre-create aborts with NO resource/intent) and post-create runs inside the branch after allocation (effect visible only in the branch view); the repo-scope hook is consent-gated and sandbox-confined
       status: passing

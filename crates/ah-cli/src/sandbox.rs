@@ -578,7 +578,7 @@ impl SandboxRunArgs {
         fs_snapshots: Option<FsSnapshotsType>,
         config: Option<&SandboxConfig>,
     ) -> Result<()> {
-        let fs_snapshots = fs_snapshots.unwrap_or(FsSnapshotsType::Auto);
+        let mut fs_snapshots = fs_snapshots.unwrap_or(FsSnapshotsType::Auto);
         let phase_clock = std::time::Instant::now();
         tracing::info!(
             target: "ah::sandbox::phases",
@@ -603,6 +603,41 @@ impl SandboxRunArgs {
 
         // Auto-detect branch ID from environment (set by `ah agent branch enter`)
         let branch_id = branch_id.or_else(|| std::env::var("AH_BRANCH_ID").ok());
+
+        // Branch stacking (M14): when we are launched *inside* an already-prepared
+        // branch, `ah branch create --exec` / `ah agent branch enter` export
+        // `AH_BRANCH_EXEC_PATH` pointing at that branch's isolated view. The
+        // branch view is itself the host-isolated working copy (an AgentFS
+        // CoW branch, a git worktree, …), so the sandbox must run the agent
+        // *directly inside it* rather than preparing a SECOND nested workspace —
+        // which previously failed because the provider tried to resolve the
+        // logical `AH_BRANCH_ID` (`branch-<uuid>`) as a fresh worktree path
+        // ("Git worktree path 'branch-…' does not exist"). Running in-place in
+        // the branch view keeps the agent's writes in the branch (host-isolated)
+        // and, critically, does NOT create or tear down a branch we don't own.
+        if let Some(branch_exec_path) = std::env::var("AH_BRANCH_EXEC_PATH")
+            .ok()
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+        {
+            tracing::info!(
+                branch_exec_path = %branch_exec_path.display(),
+                branch_id = ?branch_id,
+                "Sandbox launched inside an existing branch view; running the agent \
+                 directly in the branch (no nested workspace preparation)"
+            );
+            std::env::set_current_dir(&branch_exec_path).with_context(|| {
+                format!(
+                    "Failed to chdir into branch view {}",
+                    branch_exec_path.display()
+                )
+            })?;
+            // The branch view already provides isolation; disabling nested
+            // snapshotting makes `prepare_writable_workspace` return the branch
+            // view in-place with a no-op cleanup token.
+            fs_snapshots = FsSnapshotsType::Disable;
+        }
 
         if sandbox_type != "local" {
             return Err(anyhow::anyhow!(

@@ -449,16 +449,24 @@ impl WorkspacePrepareArgs {
                 }
             }
             FsSnapshotsType::Agentfs => {
-                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                // macOS is included: `AgentFsProvider` resolves `AgentFsMode::Auto`
+                // to the production FSKit backend there (see
+                // `prepare_fskit_workspace`), which reuses the live FSKit mount and
+                // creates a logical branch whose writes are CoW-isolated from the
+                // host repo. This is the vehicle M14's host-native AgentFS isolation
+                // gate runs on macOS.
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                 {
                     tracing::debug!("Selected AgentFS provider");
                     Box::new(ah_fs_snapshots::AgentFsProvider::new())
                 }
-                #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+                #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
                 {
-                    tracing::error!("AgentFS provider not available - requires Linux/Windows");
+                    tracing::error!(
+                        "AgentFS provider not available - requires Linux/macOS/Windows"
+                    );
                     anyhow::bail!(
-                        "Provider 'agentfs' is only available on Linux/Windows. \
+                        "Provider 'agentfs' is only available on Linux/macOS/Windows. \
                          Try --fs-snapshots=git or --fs-snapshots=auto"
                     );
                 }

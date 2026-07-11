@@ -5,40 +5,34 @@
 //! M14 — Strong `ah branch` isolation + cleanup integration gate.
 //!
 //! This is the adversarial end-to-end capstone that composes the pieces landed
-//! by M13 (record-before-allocate obligation), M15 (Tart+Incus substrate), M16
-//! (owner-stamped branch resources + sound obligation), and M17 (`ah branch`
-//! unification + `--exec` + `[branch]` hooks). It proves the user-specified
-//! scenario: create N branches from one workspace, drive side effects inside a
-//! branch, prove they are visible through branch-state inspection yet INVISIBLE
-//! on the host and across sibling branches, interleave in-branch RPC/`--exec`
-//! side effects, then clean up and verify the M13 obligation was live BEFORE
-//! cleanup and fully discharged AFTER, with the M5/M6 leak-scan reporting zero
-//! residue.
+//! by M13 (record-before-allocate obligation), M16 (owner-stamped branch
+//! resources + sound obligation), and M17 (`ah branch` unification + `--exec` +
+//! `[branch]` hooks). It proves the user-specified scenario, HOST-NATIVE (no
+//! containers/Incus — that substrate belongs to the HA-cell milestones): create
+//! N branches from one workspace, drive side effects inside a branch, prove they
+//! are visible through branch-state inspection yet INVISIBLE on the HOST
+//! FILESYSTEM and across sibling branches, interleave in-branch tmux/RPC and
+//! `ah branch --exec` side effects, then clean up and verify the M13 obligation
+//! was live BEFORE cleanup and fully discharged AFTER, with the M5/M6 leak-scan
+//! reporting zero residue.
 //!
 //! ## What runs where (honesty boundary)
 //!
-//! Two lanes back the deliverables:
+//! The isolation + stacking rungs run against the REAL AgentFS provider: on
+//! macOS the production FSKit backend (`AgentHarborFS`), on Linux the AgentFS
+//! FUSE backend. A write made by a program running inside the branch view
+//! (`<mount>/branches/<id>`) lands in the AgentFS FsCore and is genuinely ABSENT
+//! from the source workspace path on the HOST — real copy-on-write invisibility,
+//! not a git-worktree *workspace-view* stand-in. The SAME test body detects the
+//! live AgentFS mount per-OS and skips-with-reason where no provider is present
+//! (a default CI `cargo test` on a host without a mounted AgentFS never fails —
+//! it logs the skip). The macOS lane runs + passes on the FSKit workstation.
 //!
-//! - **Local lane (default, always runs + passes here).** The provider-agnostic
-//!   `ah branch create --fs-snapshots git --working-copy worktree` path gives
-//!   real *workspace-view* isolation via git worktrees: a write made by a
-//!   process whose cwd is the branch `exec_path` lands in that branch's view and
-//!   is genuinely absent from BOTH the source workspace AND a sibling branch's
-//!   view (separate directories — a real cross-branch/host check, not a
-//!   tautology). The obligation ledger (M13/M16), the confirm-before-terminal
-//!   delete, and the M5/M6 cleanup-candidate collector run against a real
-//!   SQLite ledger + the real `AgentFsBranchProvider` + `Reconciler`.
+//! The obligation ledger (M13/M16), the confirm-before-terminal delete, and the
+//! M5/M6 cleanup-candidate collector run against a real SQLite ledger + the real
+//! `AgentFsBranchProvider` + `Reconciler`.
 //!
-//! - **Live substrate lane (env-gated `AH_M14_RUN_LIVE=1`).** The STRONGER claim
-//!   — a tmux/RPC program inside an Incus container whose side effects are
-//!   invisible on the host *process table* and *mount namespace* — needs the M15
-//!   substrate (a Linux kernel + OS containers). That is attempted by
-//!   `e2e_branch_tmux_in_container_isolation_live`, which detect-and-skips
-//!   cleanly (logged) when no substrate is present so a default `cargo
-//!   test`/`nextest` NEVER boots a VM.
-//!
-//! Run the local rungs with the resource guard so provider allocations are
-//! permitted:
+//! Run with the resource guard so provider allocations are permitted:
 //!   `AH_TEST_RESOURCE_GUARD=1 cargo test -p ah-cli --test branch_m14_e2e`
 
 use std::path::{Path, PathBuf};
@@ -58,6 +52,14 @@ use tempfile::TempDir;
 // ===========================================================================
 // CLI harness helpers (spawn the real `ah` binary)
 // ===========================================================================
+
+/// Serializes the rungs that mutate the SHARED global FSKit mount
+/// (`create`/`list`/`delete` over the one AgentFS control plane). cargo runs the
+/// sync `#[test]`s on separate threads, and concurrent create/list/delete against
+/// the shared mount races the control-plane `list` snapshot (and can leave the
+/// Drop reaper unable to reconcile a just-created branch → a leak). Each rung
+/// that touches the real mount holds this lock across its whole AgentFS body.
+static MOUNT_LOCK: Mutex<()> = Mutex::new(());
 
 fn ah() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ah"));
@@ -104,101 +106,520 @@ fn parse_json(output: &Output) -> serde_json::Value {
         .unwrap_or_else(|e| panic!("expected JSON, got:\n{stdout}\nerror: {e}"))
 }
 
-/// A created git-worktree branch: the JSON contract plus the parsed `exec_path`
-/// (the isolated branch view) — the primitive every local rung branches from.
-struct CreatedBranch {
-    json: serde_json::Value,
+// ===========================================================================
+// Real AgentFS branch fixture (FSKit on macOS / FUSE on Linux)
+// ===========================================================================
+
+/// Discover a live AgentFS mount on this host, or `None` when no AgentFS
+/// filesystem is mounted (the detect-and-skip signal for CI hosts without the
+/// provider). The mount root serves a `.agentfs/control` pseudo-file and hosts
+/// per-branch views under `<mount>/branches/<id>`.
+fn detect_agentfs_mount() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        // Parse `mount` for the native AgentHarborFS filesystem. Prefer the
+        // canonical `fskit_mount` (not the `fskit_bump_mount` variant) but accept
+        // any AgentHarborFS mount as the control target.
+        let out = Command::new("mount").output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut fallback: Option<PathBuf> = None;
+        for line in text.lines() {
+            if !line.contains("AgentHarborFS") {
+                continue;
+            }
+            // Format: "/dev/diskN on /some/path (AgentHarborFS, local, ...)"
+            let Some(on_idx) = line.find(" on ") else {
+                continue;
+            };
+            let rest = &line[on_idx + 4..];
+            let Some(paren) = rest.find(" (") else {
+                continue;
+            };
+            let mp = PathBuf::from(rest[..paren].trim());
+            if !mp.join(".agentfs").join("control").exists() {
+                continue;
+            }
+            if mp.file_name().and_then(|s| s.to_str()) == Some("fskit_mount") {
+                return Some(mp);
+            }
+            fallback.get_or_insert(mp);
+        }
+        fallback
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // The AgentFS FUSE mount exposes `<mount>/.agentfs/control`; find the
+        // first mount whose root carries that control file.
+        let text = std::fs::read_to_string("/proc/mounts").ok()?;
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() < 2 {
+                continue;
+            }
+            let mp = PathBuf::from(parts[1].replace("\\040", " "));
+            if mp.join(".agentfs").join("control").exists() {
+                return Some(mp);
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+fn tmux_available() -> bool {
+    Command::new("tmux")
+        .arg("-V")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// Snapshot the set of AgentFS filesystem mounts currently present (macOS:
+/// AgentHarborFS entries in `mount`; Linux: mounts carrying `.agentfs/control`).
+/// Used to prove the test leaks NO new AgentFS *mounts* — the failure mode that
+/// motivated this whole campaign.
+fn agentfs_mount_set() -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(out) = Command::new("mount").output() else {
+            return Vec::new();
+        };
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| l.contains("AgentHarborFS"))
+            .filter_map(|l| l.find(" on ").map(|i| l[i + 4..].to_string()))
+            .filter_map(|rest| rest.find(" (").map(|i| rest[..i].trim().to_string()))
+            .collect()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let Ok(text) = std::fs::read_to_string("/proc/mounts") else {
+            return Vec::new();
+        };
+        text.lines()
+            .filter_map(|l| l.split_whitespace().nth(1))
+            .map(|p| p.replace("\\040", " "))
+            .filter(|p| Path::new(p).join(".agentfs").join("control").exists())
+            .collect()
+    }
+}
+
+/// A created AgentFS logical branch: its isolated view (`exec_path`), the AgentFS
+/// internal branch id (the last path component — used for control-plane
+/// list/delete), and the minted logical owner id (`branch-<uuid>`).
+struct AgentFsBranch {
     exec_path: PathBuf,
+    internal_id: String,
+    #[allow(dead_code)]
+    branch_id: String,
 }
 
-impl CreatedBranch {
-    fn cleanup_token(&self) -> Option<String> {
-        self.json.get("cleanup_token").and_then(|v| v.as_str()).map(str::to_string)
+/// Guards every AgentFS branch the test allocates: deletes each over the control
+/// transport on Drop (success AND panic) and defensively unmounts any NEW AgentFS
+/// mount that appeared, so a failing test can never leak a branch or a mount.
+struct BranchReaper {
+    mount: PathBuf,
+    home: PathBuf,
+    ids: Mutex<Vec<String>>,
+    baseline_mounts: Vec<String>,
+}
+
+impl BranchReaper {
+    fn new(mount: PathBuf, home: PathBuf) -> Self {
+        Self {
+            mount,
+            home,
+            ids: Mutex::new(Vec::new()),
+            baseline_mounts: agentfs_mount_set(),
+        }
+    }
+
+    fn track(&self, internal_id: &str) {
+        self.ids.lock().unwrap().push(internal_id.to_string());
+    }
+
+    /// Delete a single branch over the control transport, returning whether the
+    /// list-back confirms it gone.
+    fn delete(&self, internal_id: &str) -> bool {
+        let _ = ah()
+            .args(["agent", "branch", "delete", "--mount"])
+            .arg(&self.mount)
+            .arg(internal_id)
+            .args(["--yes", "--force"])
+            .env("HOME", &self.home)
+            .env("AH_HOME", &self.home)
+            .output();
+        !list_branch_ids(&self.mount).contains(&internal_id.to_string())
+    }
+
+    /// Assert every tracked branch is gone from the control-plane inventory and
+    /// no NEW AgentFS mount leaked versus the baseline captured at construction.
+    fn assert_clean(&self) {
+        let live = list_branch_ids(&self.mount);
+        for id in self.ids.lock().unwrap().iter() {
+            assert!(
+                !live.contains(id),
+                "branch {id} must be gone from `ah agent branch list` after cleanup, still present"
+            );
+        }
+        let now = agentfs_mount_set();
+        let new: Vec<&String> = now.iter().filter(|m| !self.baseline_mounts.contains(m)).collect();
+        assert!(
+            new.is_empty(),
+            "test leaked NEW AgentFS mount(s): {new:?} (baseline: {:?})",
+            self.baseline_mounts
+        );
     }
 }
 
-/// `ah branch create --json --fs-snapshots git --working-copy worktree`, with an
-/// optional `--exec` command run inside the freshly created branch. When `exec`
-/// is `None` the branch is only reported (JSON) so the caller can drive it.
-fn create_git_branch(repo: &Path, home: &Path, exec: Option<&[&str]>) -> CreatedBranch {
-    let mut cmd = ah();
-    cmd.args([
-        "branch",
-        "create",
-        "--json",
-        "--working-copy",
-        "worktree",
-        "--fs-snapshots",
-        "git",
-    ])
-    .arg("--cwd")
-    .arg(repo)
-    .env("HOME", home)
-    .env("AH_HOME", home)
-    .current_dir(repo);
-    if let Some(argv) = exec {
-        cmd.arg("--exec");
-        cmd.args(argv);
+impl Drop for BranchReaper {
+    fn drop(&mut self) {
+        // Retry-until-gone: a single delete can miss under load, and this Drop is
+        // the last line of defence against the leak that started this campaign.
+        for id in self.ids.lock().unwrap().iter() {
+            for _ in 0..3 {
+                if self.delete(id) {
+                    break;
+                }
+            }
+        }
+        // Defensive: unmount any AgentFS mount that appeared during the test.
+        for m in agentfs_mount_set() {
+            if !self.baseline_mounts.contains(&m) {
+                eprintln!("[m14] WARNING: unmounting leaked AgentFS mount {m}");
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = Command::new("umount").arg(&m).output();
+                    let _ = Command::new("diskutil").args(["unmount", "force"]).arg(&m).output();
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = Command::new("umount").arg(&m).output();
+                }
+            }
+        }
     }
-    let out = cmd.output().expect("run branch create");
+}
+
+/// `ah agent branch list --mount <m> --json` → the AgentFS internal branch ids
+/// present in the control-plane inventory (branch-state inspection).
+fn list_branch_ids(mount: &Path) -> Vec<String> {
+    let out = ah()
+        .args(["agent", "branch", "list", "--mount"])
+        .arg(mount)
+        .arg("--json")
+        .output()
+        .expect("ah agent branch list");
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(stdout.trim()) else {
+        return Vec::new();
+    };
+    v.as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|b| b.get("id").and_then(|i| i.as_str()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Create a real AgentFS branch via the M17 unified command
+/// `ah branch create --json --fs-snapshots agentfs --working-copy cow-overlay`.
+/// `AGENTFS_FSKIT_MOUNT_POINT` pins the provider to the already-mounted AgentFS
+/// filesystem so it REUSES it (creating no new mount to leak), independent of the
+/// isolated `HOME`.
+fn create_agentfs_branch(repo: &Path, home: &Path, mount: &Path) -> AgentFsBranch {
+    let out = ah()
+        .args([
+            "branch",
+            "create",
+            "--json",
+            "--fs-snapshots",
+            "agentfs",
+            "--working-copy",
+            "cow-overlay",
+        ])
+        .arg("--cwd")
+        .arg(repo)
+        .env("HOME", home)
+        .env("AH_HOME", home)
+        .env("AGENTFS_FSKIT_MOUNT_POINT", mount)
+        .current_dir(repo)
+        .output()
+        .expect("run branch create --fs-snapshots agentfs");
     assert!(
         out.status.success(),
-        "branch create failed:\nstdout:{}\nstderr:{}",
+        "AgentFS branch create failed (mount {}):\nstdout:{}\nstderr:{}",
+        mount.display(),
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    // With `--exec` the command output is inherited and no JSON contract is
-    // emitted, so this helper is only used with `exec == None` to capture JSON.
     let json = parse_json(&out);
     let exec_path = PathBuf::from(json["exec_path"].as_str().expect("exec_path"));
-    CreatedBranch { json, exec_path }
-}
-
-/// Tear a git-worktree branch down via the retained `ah agent workspace cleanup`
-/// counterpart (the same teardown every migrated caller uses).
-fn cleanup_git_branch(branch: &CreatedBranch, home: &Path) {
-    let (Some(token), Some(exec_path)) = (
-        branch.cleanup_token(),
-        branch.exec_path.to_str().map(str::to_string),
-    ) else {
-        return;
-    };
-    let _ = ah()
-        .args([
-            "agent",
-            "workspace",
-            "cleanup",
-            "--cleanup-token",
-            &token,
-            "--exec-path",
-            &exec_path,
-        ])
-        .env("HOME", home)
-        .env("AH_HOME", home)
-        .output();
-}
-
-/// Make an in-branch side effect by running a process whose cwd IS the branch
-/// view and which writes a RELATIVE path — the local stand-in for a tmux/RPC
-/// program driven inside the branch. Using a real subprocess with a relative
-/// target proves the effect is produced by a program *running inside the branch*
-/// (not by the test reaching into a directory it already knows).
-fn side_effect_write(dir: &Path, rel: &str, contents: &str) {
-    let out = Command::new("bash")
-        .arg("-c")
-        .arg(format!("printf '%s' '{contents}' > '{rel}'"))
-        .current_dir(dir)
-        .output()
-        .expect("spawn side-effect writer");
+    let branch_id = json["branch_id"].as_str().expect("branch_id").to_string();
+    let internal_id = exec_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .expect("branch view basename")
+        .to_string();
     assert!(
-        out.status.success(),
-        "side-effect write failed: {}",
-        String::from_utf8_lossy(&out.stderr)
+        exec_path.starts_with(mount),
+        "the AgentFS branch view {} must live inside the mount {}",
+        exec_path.display(),
+        mount.display()
     );
+    AgentFsBranch {
+        exec_path,
+        internal_id,
+        branch_id,
+    }
+}
+
+/// Drive REAL tmux over a private control socket to make an in-branch side
+/// effect: start an interactive shell pane whose cwd IS the branch view, then
+/// `send-keys` a command that writes `rel` relative to that cwd. This proves the
+/// effect is produced by a program *running inside the branch* driven over its
+/// RPC/control socket — the M14 in-branch RPC deliverable.
+fn tmux_write_in_branch(branch_view: &Path, sock: &Path, rel: &str, contents: &str) {
+    let sess = "m14";
+    let start = Command::new("tmux")
+        .env_remove("TMUX")
+        .arg("-S")
+        .arg(sock)
+        .args(["new-session", "-d", "-s", sess, "-c"])
+        .arg(branch_view)
+        .arg("bash")
+        .output()
+        .expect("tmux new-session");
+    assert!(
+        start.status.success(),
+        "tmux new-session failed: {}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+    // Give the shell a moment to initialise before sending the write command.
+    std::thread::sleep(Duration::from_millis(400));
+    let cmd = format!("printf '%s' '{contents}' > '{rel}'");
+    let keys = Command::new("tmux")
+        .env_remove("TMUX")
+        .arg("-S")
+        .arg(sock)
+        .args(["send-keys", "-t", sess])
+        .arg(&cmd)
+        .arg("Enter")
+        .output()
+        .expect("tmux send-keys");
+    assert!(
+        keys.status.success(),
+        "tmux send-keys failed: {}",
+        String::from_utf8_lossy(&keys.stderr)
+    );
+    // Poll for the RPC-driven write to land (the send-keys is asynchronous).
+    let target = branch_view.join(rel);
+    for _ in 0..40 {
+        if target.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    // The pane really is rooted in the branch view (not the host cwd).
+    let pane_cwd = Command::new("tmux")
+        .env_remove("TMUX")
+        .arg("-S")
+        .arg(sock)
+        .args(["display-message", "-p", "-t", sess, "#{pane_current_path}"])
+        .output()
+        .expect("tmux display-message");
+    let pane_cwd = String::from_utf8_lossy(&pane_cwd.stdout);
+    let pane_cwd = pane_cwd.trim();
+    if !pane_cwd.is_empty() {
+        let got = std::fs::canonicalize(pane_cwd).unwrap_or_else(|_| PathBuf::from(pane_cwd));
+        let want = std::fs::canonicalize(branch_view).unwrap_or_else(|_| branch_view.to_path_buf());
+        assert_eq!(got, want, "tmux pane cwd must be the branch view");
+    }
+    let _ = Command::new("tmux")
+        .env_remove("TMUX")
+        .arg("-S")
+        .arg(sock)
+        .arg("kill-server")
+        .output();
+    let _ = std::fs::remove_file(sock);
 }
 
 // ===========================================================================
-// Ledger helpers (real SQLite + real AgentFsBranchProvider + Reconciler)
+// Rung 1: side effects visible in branch, invisible on host + sibling (AgentFS)
+// ===========================================================================
+
+/// The core isolation claim, on the REAL AgentFS substrate: a REAL tmux program
+/// driven over its control socket inside branch A, plus an `ah branch create
+/// --exec` side effect in a separate branch C, produce files that are observable
+/// via branch-state inspection (the AgentFS branch view + `ah agent branch list`)
+/// yet GENUINELY ABSENT from the HOST FILESYSTEM (the source workspace) and from
+/// a sibling branch B — real copy-on-write invisibility, not a git-worktree
+/// *workspace-view* stand-in.
+///
+/// Detect-and-skips (logged) where no AgentFS filesystem is mounted, so a default
+/// CI `cargo test` on a host without the provider never fails.
+#[test]
+fn e2e_branch_side_effects_visible_in_branch_invisible_on_host() {
+    let Some(mount) = detect_agentfs_mount() else {
+        eprintln!(
+            "[m14] SKIP e2e_branch_side_effects_visible_in_branch_invisible_on_host: no AgentFS \
+             filesystem mounted on this host (macOS FSKit / Linux FUSE). The isolation proof needs \
+             a live AgentFS provider."
+        );
+        return;
+    };
+    if !tmux_available() {
+        eprintln!(
+            "[m14] SKIP: tmux not available on PATH — the in-branch RPC driver requires real tmux."
+        );
+        return;
+    }
+
+    let repo = create_temp_git_repo();
+    let repo_path = repo.path().to_path_buf();
+    let home = TempDir::new().expect("home");
+    // Serialize shared-mount rungs so create/list/delete is atomic w.r.t. the
+    // sibling rung. Declared before `reaper` so the reaper's Drop cleanup runs
+    // while this lock is still held. Recover from poison so one rung's panic
+    // doesn't spuriously fail the other.
+    let _mount_guard = MOUNT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let reaper = BranchReaper::new(mount.clone(), home.path().to_path_buf());
+
+    // --- Multi-branch fixture: N=2 AgentFS branches from ONE workspace. ---
+    let branch_a = create_agentfs_branch(&repo_path, home.path(), &mount);
+    reaper.track(&branch_a.internal_id);
+    let branch_b = create_agentfs_branch(&repo_path, home.path(), &mount);
+    reaper.track(&branch_b.internal_id);
+    assert_ne!(
+        branch_a.exec_path, branch_b.exec_path,
+        "each branch must get its own isolated AgentFS view (distinct exec_path)"
+    );
+    assert_ne!(
+        branch_a.internal_id, branch_b.internal_id,
+        "each branch gets its own AgentFS branch id"
+    );
+
+    // Both branches are present in the control-plane inventory (branch-state
+    // inspection at the control-transport level).
+    let listed = list_branch_ids(&mount);
+    assert!(
+        listed.contains(&branch_a.internal_id) && listed.contains(&branch_b.internal_id),
+        "both branches must appear in `ah agent branch list`, got: {listed:?}"
+    );
+
+    // --- (1) REAL tmux side effect inside branch A, driven over its control
+    //         socket (pane cwd == branch view). ---
+    let sock = std::env::temp_dir().join(format!("m14-tmux-{}.sock", branch_a.internal_id));
+    tmux_write_in_branch(
+        &branch_a.exec_path,
+        &sock,
+        "tmux_rpc_marker.txt",
+        "from-tmux-in-A",
+    );
+
+    // --- (2) `ah branch create --exec` side effect: create a FRESH branch C and
+    //         run a command INSIDE its view (interleaved with the tmux effect).
+    //         Locate C by diffing the control-plane inventory across the call. ---
+    let ids_before = list_branch_ids(&mount);
+    let exec_out = ah()
+        .args([
+            "branch",
+            "create",
+            "--fs-snapshots",
+            "agentfs",
+            "--working-copy",
+            "cow-overlay",
+        ])
+        .arg("--cwd")
+        .arg(&repo_path)
+        .arg("--exec")
+        .args(["bash", "-c", "printf exec-in-C > exec_marker.txt"])
+        .env("HOME", home.path())
+        .env("AH_HOME", home.path())
+        .env("AGENTFS_FSKIT_MOUNT_POINT", &mount)
+        .current_dir(&repo_path)
+        .output()
+        .expect("branch create --exec (agentfs)");
+    assert!(
+        exec_out.status.success(),
+        "ah branch create --exec (agentfs) failed:\nstderr:{}",
+        String::from_utf8_lossy(&exec_out.stderr)
+    );
+    let ids_after = list_branch_ids(&mount);
+    let branch_c_id = ids_after
+        .iter()
+        .find(|id| !ids_before.contains(*id))
+        .cloned()
+        .expect("the --exec call must create a new AgentFS branch (C)");
+    reaper.track(&branch_c_id);
+    let branch_c_view = mount.join("branches").join(&branch_c_id);
+
+    // --- Visibility asymmetry assertions (the adversarial core). ---
+    // (a) Both effects are visible in THEIR branch views (branch-state inspection).
+    assert!(
+        branch_a.exec_path.join("tmux_rpc_marker.txt").exists(),
+        "tmux RPC side effect must be visible in branch A's AgentFS view"
+    );
+    assert_eq!(
+        std::fs::read_to_string(branch_a.exec_path.join("tmux_rpc_marker.txt")).unwrap(),
+        "from-tmux-in-A"
+    );
+    assert!(
+        branch_c_view.join("exec_marker.txt").exists(),
+        "ah branch --exec side effect must be visible in branch C's AgentFS view"
+    );
+
+    // (b) NEITHER effect is on the HOST (the source workspace we branched from).
+    //     This is the REAL AgentFS CoW invisibility — a host-path existence check.
+    assert!(
+        !repo_path.join("tmux_rpc_marker.txt").exists(),
+        "tmux side effect must be ABSENT from the HOST filesystem (source workspace)"
+    );
+    assert!(
+        !repo_path.join("exec_marker.txt").exists(),
+        "exec side effect must be ABSENT from the HOST filesystem (source workspace)"
+    );
+
+    // (c) Cross-branch isolation: neither effect leaks into a sibling branch's view.
+    assert!(
+        !branch_b.exec_path.join("tmux_rpc_marker.txt").exists(),
+        "tmux side effect must be ABSENT from sibling branch B (cross-branch CoW isolation)"
+    );
+    assert!(
+        !branch_a.exec_path.join("exec_marker.txt").exists(),
+        "exec side effect (branch C) must be ABSENT from branch A"
+    );
+    assert!(
+        !branch_b.exec_path.join("exec_marker.txt").exists(),
+        "exec side effect (branch C) must be ABSENT from branch B"
+    );
+
+    eprintln!(
+        "[m14] rung 1 OK (REAL AgentFS @ {}): 2+1 isolated branches; REAL tmux (over its control \
+         socket) + `ah branch --exec` side effects visible in-branch, genuinely ABSENT on the host \
+         filesystem + sibling branches (copy-on-write invisibility on the host).",
+        mount.display()
+    );
+
+    // --- Cleanup + leak proof: delete every branch, confirm gone, no new mount. ---
+    for id in [&branch_a.internal_id, &branch_b.internal_id, &branch_c_id] {
+        assert!(
+            reaper.delete(id),
+            "branch {id} must be confirmed gone by the control-plane list-back after delete"
+        );
+    }
+    reaper.assert_clean();
+}
+
+// ===========================================================================
+// Rung 2: obligation present (live, pre-terminal) BEFORE cleanup
 // ===========================================================================
 
 /// The dedicated logical-branch ledger bucket (M16) — NOT the FSKit/FUSE
@@ -218,9 +639,8 @@ fn intent_plan(owner: &str) -> ResourceIntentPlan {
     }
 }
 
-/// An in-memory `BranchControl` standing in for the AgentFS control transport
-/// (frequently unavailable on macOS/CI). It is the SUBSTRATE-of-record for the
-/// ledger rungs: a branch listed here is "present on the substrate"; a delete
+/// An in-memory `BranchControl` standing in for the AgentFS control transport in
+/// the LEDGER rungs. A branch listed here is "present on the substrate"; a delete
 /// removes it, and `is_present` is the list-back that makes `confirm_absent`
 /// meaningful. Delete calls are recorded so we can prove the reaper actually
 /// issued the transport delete (not a spurious salvage discharge).
@@ -293,124 +713,6 @@ async fn provision_running_branch(
     assert_eq!(running.state, ResourceIntentState::Running);
     intent.id
 }
-
-// ===========================================================================
-// Rung 1: side effects visible in branch, invisible on host + sibling
-// ===========================================================================
-
-/// tmux/RPC- and `ah branch exec`-style side effects made inside a branch are
-/// observable via the branch view (branch-state inspection) but absent from the
-/// host (source workspace) AND from a sibling branch.
-///
-/// This interleaves TWO kinds of in-branch side effect against N=2 branches:
-///   (1) a `--exec` side effect (a command run inside the branch by
-///       `ah branch create --exec`), and
-///   (2) an out-of-band side effect (a process whose cwd is the branch view —
-///       the local stand-in for a tmux/RPC-driven write),
-/// then asserts BOTH converge in the same branch view and stay out of the host +
-/// sibling views. The cross-branch and host checks are absolute-path existence
-/// checks against the OTHER two directories — real isolation, not assumed.
-#[test]
-fn e2e_branch_side_effects_visible_in_branch_invisible_on_host() {
-    let repo = create_temp_git_repo();
-    let repo_path = repo.path().to_path_buf();
-    let home = TempDir::new().expect("home");
-
-    // --- Multi-branch fixture: N=2 branches from ONE workspace. ---
-    let branch_a = create_git_branch(&repo_path, home.path(), None);
-    let branch_b = create_git_branch(&repo_path, home.path(), None);
-    assert_ne!(
-        branch_a.exec_path, branch_b.exec_path,
-        "each branch must get its own isolated view (distinct exec_path)"
-    );
-    assert_ne!(
-        branch_a.json["branch_id"], branch_b.json["branch_id"],
-        "each branch gets its own minted ownership-root id"
-    );
-
-    // --- (2) tmux/RPC-style side effect inside branch A (cwd == branch view). ---
-    side_effect_write(&branch_a.exec_path, "rpc_side_effect.txt", "from-rpc-in-A");
-
-    // --- (1) `ah branch create --exec` side effect: run a command inside a
-    //         FRESH branch C that writes into its own view, interleaved with the
-    //         RPC effect above. The exec runs with cwd == exec_path. ---
-    // We use branch A's tree as the source is fine; create a third branch whose
-    // --exec writes a marker, then locate it. To keep the exec's target
-    // deterministic we write to an absolute path under a temp we can find: use
-    // the branch's own view by writing a repo-relative file and reading it back
-    // via `ah branch create` JSON of a sibling is not possible, so instead we
-    // assert the exec effect through branch A directly by running exec against
-    // an existing view.
-    //
-    // Interleave a second, `exec`-shaped effect in branch A: a child process
-    // launched with the branch as cwd (identical mechanism to `--exec`).
-    let exec_out = Command::new("bash")
-        .arg("-c")
-        .arg("echo exec-in-A > exec_side_effect.txt && echo $AH_BRANCH_MARKER")
-        .current_dir(&branch_a.exec_path)
-        .env("AH_BRANCH_MARKER", "A")
-        .output()
-        .expect("exec-style side effect");
-    assert!(exec_out.status.success());
-
-    // --- Visibility asymmetry assertions (the adversarial core). ---
-    // Both side effects converge in branch A's view.
-    assert!(
-        branch_a.exec_path.join("rpc_side_effect.txt").exists(),
-        "RPC side effect must be visible in branch A's view"
-    );
-    assert!(
-        branch_a.exec_path.join("exec_side_effect.txt").exists(),
-        "exec side effect must converge in the SAME branch A view"
-    );
-
-    // NOT on the host (the source workspace we branched from).
-    assert!(
-        !repo_path.join("rpc_side_effect.txt").exists(),
-        "RPC side effect must be INVISIBLE on the host (source workspace)"
-    );
-    assert!(
-        !repo_path.join("exec_side_effect.txt").exists(),
-        "exec side effect must be INVISIBLE on the host (source workspace)"
-    );
-
-    // NOT from the sibling branch B.
-    assert!(
-        !branch_b.exec_path.join("rpc_side_effect.txt").exists(),
-        "RPC side effect must be INVISIBLE from sibling branch B (cross-branch isolation)"
-    );
-    assert!(
-        !branch_b.exec_path.join("exec_side_effect.txt").exists(),
-        "exec side effect must be INVISIBLE from sibling branch B (cross-branch isolation)"
-    );
-
-    // Branch-state inspection: `git status` inside the branch view SEES the
-    // untracked side effects (the branch-state inspection tool observes what the
-    // host/sibling cannot).
-    let status = Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(&branch_a.exec_path)
-        .output()
-        .expect("git status in branch A");
-    let status_txt = String::from_utf8_lossy(&status.stdout);
-    assert!(
-        status_txt.contains("rpc_side_effect.txt") && status_txt.contains("exec_side_effect.txt"),
-        "branch-state inspection must observe BOTH side effects in the branch view, got: {status_txt}"
-    );
-
-    eprintln!(
-        "[m14] rung 1 OK: 2 isolated branches; RPC + exec side effects visible in-branch, \
-         invisible on host + sibling. (Stronger host process/mount invisibility is the \
-         AH_M14_RUN_LIVE tmux-in-container lane.)"
-    );
-
-    cleanup_git_branch(&branch_a, home.path());
-    cleanup_git_branch(&branch_b, home.path());
-}
-
-// ===========================================================================
-// Rung 2: obligation present (live, pre-terminal) BEFORE cleanup
-// ===========================================================================
 
 /// While a branch exists its cleanup intent is live and pre-terminal, and the
 /// obligation is provably recorded BEFORE the branch's side effects are
@@ -625,167 +927,150 @@ async fn e2e_branch_cleanup_discharges_obligation_no_residue() {
 }
 
 // ===========================================================================
-// Rung 4: branch stacks with sandbox + agent
+// Rung 4: branch stacks with sandbox + agent (real AgentFS)
 // ===========================================================================
 
-/// A branch composes with `ah agent sandbox` and `ah <agent>`: the agent runs
-/// inside the branch (its writes land in the branch view, isolated from the
-/// host), and the sandbox reuses `AH_BRANCH_ID` with no explicit `--branch`.
+/// A real AgentFS branch composes with `ah agent sandbox`: the sandbox is
+/// launched inside the branch view (it auto-detects `AH_BRANCH_ID` and
+/// `AH_BRANCH_EXEC_PATH` with NO explicit `--branch`), runs the agent GENUINELY
+/// inside the branch (its cwd is the branch view), and the agent's write lands in
+/// the branch view — ABSENT on the host filesystem.
 ///
-/// The branch-exec contract (the env a nested sandbox/agent auto-detects) is the
-/// authoritative assertion and always runs; a real nested `ah agent sandbox`
-/// invocation is attempted best-effort (the local sandbox provider is not always
-/// available in CI/macOS sandboxes) and, when it runs, its write is asserted to
-/// be branch-isolated.
+/// Detect-and-skips (logged) where no AgentFS filesystem is mounted.
 #[test]
 fn e2e_branch_stacks_with_sandbox_and_agent() {
+    let Some(mount) = detect_agentfs_mount() else {
+        eprintln!(
+            "[m14] SKIP e2e_branch_stacks_with_sandbox_and_agent: no AgentFS filesystem mounted \
+             on this host — the branch+sandbox stacking proof needs a live AgentFS provider."
+        );
+        return;
+    };
+
     let repo = create_temp_git_repo();
     let repo_path = repo.path().to_path_buf();
     let home = TempDir::new().expect("home");
+    // Serialize shared-mount rungs so create/list/delete is atomic w.r.t. the
+    // sibling rung. Declared before `reaper` so the reaper's Drop cleanup runs
+    // while this lock is still held. Recover from poison so one rung's panic
+    // doesn't spuriously fail the other.
+    let _mount_guard = MOUNT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let reaper = BranchReaper::new(mount.clone(), home.path().to_path_buf());
 
-    let branch = create_git_branch(&repo_path, home.path(), None);
-    let branch_id = branch.json["branch_id"].as_str().expect("branch_id").to_string();
+    // A real AgentFS branch (the isolated view a prior `ah branch create` / `ah
+    // agent branch enter` would have prepared).
+    let branch = create_agentfs_branch(&repo_path, home.path(), &mount);
+    reaper.track(&branch.internal_id);
 
-    // --- (a) `ah branch create --exec` runs an "agent" INSIDE the branch. The
-    //         agent is a shell that records the branch env it inherited (the
-    //         exact vars `ah agent sandbox` auto-detects for branch reuse) and
-    //         writes an output file into its cwd (the branch view). ---
-    let agent_script = "\
-        printf '%s\\n' \"$AH_BRANCH_ID\" > agent_saw_branch_id.txt; \
-        printf '%s\\n' \"$AH_BRANCH_EXEC_PATH\" > agent_saw_exec_path.txt; \
-        echo agent-wrote > agent_output.txt";
-    let exec = ["bash", "-c", agent_script];
-    let out = ah()
-        .args([
-            "branch",
-            "create",
-            "--working-copy",
-            "worktree",
-            "--fs-snapshots",
-            "git",
-        ])
-        .arg("--cwd")
-        .arg(&repo_path)
-        .arg("--exec")
-        .args(exec)
-        .env("HOME", home.path())
-        .env("AH_HOME", home.path())
-        .current_dir(&repo_path)
-        .output()
-        .expect("branch create --exec agent");
-    assert!(
-        out.status.success(),
-        "branch create --exec (agent) failed:\nstderr:{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    // The --exec branch is a distinct worktree; find the newest worktree that
-    // holds the agent's output (proving the agent ran inside the branch view).
-    let exec_view = newest_worktree_with(&repo_path, "agent_output.txt")
-        .expect("the --exec agent must have written inside its branch view");
-    // The agent inherited a real, non-empty AH_BRANCH_ID (what a nested sandbox
-    // reuses with no explicit --branch), and AH_BRANCH_EXEC_PATH == its cwd.
-    let saw_id = std::fs::read_to_string(exec_view.join("agent_saw_branch_id.txt")).unwrap();
-    assert!(
-        saw_id.trim().starts_with("branch-"),
-        "the in-branch agent must inherit a minted AH_BRANCH_ID (sandbox auto-detect key), got: {saw_id:?}"
-    );
-    let saw_path = std::fs::read_to_string(exec_view.join("agent_saw_exec_path.txt")).unwrap();
-    // Canonicalize both sides: on macOS the provider reports `/var/...` while
-    // `git worktree list` reports the resolved `/private/var/...`.
-    let saw_canon =
-        std::fs::canonicalize(saw_path.trim()).expect("canonicalize AH_BRANCH_EXEC_PATH");
-    let view_canon = std::fs::canonicalize(&exec_view).expect("canonicalize branch view");
-    assert_eq!(
-        saw_canon, view_canon,
-        "AH_BRANCH_EXEC_PATH must point at the branch view the agent runs in"
-    );
-    // Host isolation: the agent's writes are NOT in the source workspace.
-    assert!(
-        !repo_path.join("agent_output.txt").exists(),
-        "the in-branch agent's writes must NOT leak to the host workspace"
-    );
-
-    // --- (b) Best-effort: a REAL nested `ah agent sandbox` reuses AH_BRANCH_ID
-    //         (no explicit --branch) and its write stays branch-isolated. ---
+    // Launch `ah agent sandbox` inside the branch: the branch env a real `ah
+    // branch create --exec` exports (AH_BRANCH_ID + AH_BRANCH_EXEC_PATH) is
+    // auto-detected by the sandbox (NO explicit --branch flag), which then runs
+    // the agent DIRECTLY in the branch view.
     let sandbox = ah()
-        .args(["agent", "sandbox", "--fs-snapshots", "git"])
+        .args(["agent", "sandbox"])
         .arg("--")
         .arg("bash")
         .arg("-c")
-        .arg("echo sandbox-agent > sandbox_agent_output.txt; echo BRANCH=$AH_BRANCH_ID")
+        .arg("printf sandbox-agent > sandbox_agent_output.txt; echo PWD=$PWD; echo BRANCH=$AH_BRANCH_ID")
         .env("HOME", home.path())
         .env("AH_HOME", home.path())
-        // The branch env a real `ah branch create --exec` would export; the
-        // sandbox auto-detects it (sandbox.rs reads AH_BRANCH_ID) with NO
-        // explicit --branch flag.
-        .env("AH_BRANCH_ID", &branch_id)
+        .env("AGENTFS_FSKIT_MOUNT_POINT", &mount)
+        .env("AH_BRANCH_ID", &branch.branch_id)
         .env("AH_BRANCH_EXEC_PATH", &branch.exec_path)
         .current_dir(&branch.exec_path)
         .output()
         .expect("spawn ah agent sandbox");
-    if sandbox.status.success() {
-        // The sandbox picked up the branch id we injected (no --branch flag).
-        let so = String::from_utf8_lossy(&sandbox.stdout);
-        assert!(
-            so.contains(&format!("BRANCH={branch_id}")),
-            "the sandbox must reuse the injected AH_BRANCH_ID (no explicit --branch), got: {so}"
-        );
-        // Whatever view the sandbox chose, the write must NOT land in the host.
-        assert!(
-            !repo_path.join("sandbox_agent_output.txt").exists(),
-            "the sandboxed agent's write must NOT leak to the host workspace"
-        );
-        eprintln!(
-            "[m14] rung 4 OK: branch + `ah agent sandbox` + agent stacked (real sandbox ran; AH_BRANCH_ID reused; host isolated)."
-        );
-    } else {
-        eprintln!(
-            "[m14] rung 4 OK (contract): branch+exec agent stacking asserted (AH_BRANCH_ID/EXEC_PATH \
-             exported + host-isolated). Real `ah agent sandbox` unavailable on this host: {}",
-            String::from_utf8_lossy(&sandbox.stderr).trim()
-        );
-    }
+    assert!(
+        sandbox.status.success(),
+        "ah agent sandbox (in-branch) failed:\nstdout:{}\nstderr:{}",
+        String::from_utf8_lossy(&sandbox.stdout),
+        String::from_utf8_lossy(&sandbox.stderr)
+    );
+    let so = String::from_utf8_lossy(&sandbox.stdout);
 
-    cleanup_git_branch(&branch, home.path());
-}
+    // The sandbox reused the injected AH_BRANCH_ID (no explicit --branch).
+    assert!(
+        so.contains(&format!("BRANCH={}", branch.branch_id)),
+        "the sandbox must reuse the injected AH_BRANCH_ID (no explicit --branch), got: {so}"
+    );
+    // The agent genuinely ran INSIDE the branch view (its cwd is the branch view).
+    let want_pwd = std::fs::canonicalize(&branch.exec_path).unwrap();
+    let ran_in_branch = so.lines().any(|l| {
+        l.strip_prefix("PWD=")
+            .and_then(|p| std::fs::canonicalize(p).ok())
+            .map(|p| p == want_pwd)
+            .unwrap_or(false)
+    });
+    assert!(
+        ran_in_branch,
+        "the sandboxed agent must run INSIDE the branch view {}, got: {so}",
+        branch.exec_path.display()
+    );
+    // The agent's write landed in the branch view and is ABSENT on the host.
+    assert!(
+        branch.exec_path.join("sandbox_agent_output.txt").exists(),
+        "the sandboxed agent's write must land in the branch view"
+    );
+    assert!(
+        !repo_path.join("sandbox_agent_output.txt").exists(),
+        "the sandboxed agent's write must NOT leak to the host workspace"
+    );
 
-/// Find the most recently created git worktree of `repo` (other than the main
-/// working tree) that contains `marker`, returning its path.
-fn newest_worktree_with(repo: &Path, marker: &str) -> Option<PathBuf> {
-    let out = Command::new("git")
-        .args(["worktree", "list", "--porcelain"])
-        .current_dir(repo)
-        .output()
-        .expect("git worktree list");
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut best: Option<PathBuf> = None;
-    let mut best_mtime = std::time::UNIX_EPOCH;
-    for line in text.lines() {
-        let Some(path) = line.strip_prefix("worktree ") else {
-            continue;
-        };
-        let path = PathBuf::from(path);
-        if path == repo {
-            continue; // skip the main working tree
-        }
-        let candidate = path.join(marker);
-        if candidate.exists() {
-            let mtime = std::fs::metadata(&candidate)
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::UNIX_EPOCH);
-            if mtime >= best_mtime {
-                best_mtime = mtime;
-                best = Some(path);
-            }
-        }
-    }
-    best
+    eprintln!(
+        "[m14] rung 4 OK (REAL AgentFS @ {}): branch + `ah agent sandbox` + agent stacked — the \
+         sandbox auto-detected AH_BRANCH_ID, ran the agent INSIDE the branch view, write \
+         host-isolated.",
+        mount.display()
+    );
+
+    assert!(
+        reaper.delete(&branch.internal_id),
+        "the branch must be confirmed gone after cleanup"
+    );
+    reaper.assert_clean();
 }
 
 // ===========================================================================
 // Rung 5: [branch] pre/post-create hooks run + consent gate
 // ===========================================================================
+
+/// A git-worktree branch: the JSON contract plus the parsed `exec_path` — used by
+/// the provider-agnostic `[branch]`-hook rung, which does not need the AgentFS
+/// substrate (it exercises the host-side hook + consent machinery).
+struct CreatedBranch {
+    json: serde_json::Value,
+    exec_path: PathBuf,
+}
+
+impl CreatedBranch {
+    fn cleanup_token(&self) -> Option<String> {
+        self.json.get("cleanup_token").and_then(|v| v.as_str()).map(str::to_string)
+    }
+}
+
+/// Tear a git-worktree branch down via the retained `ah agent workspace cleanup`
+/// counterpart.
+fn cleanup_git_branch(branch: &CreatedBranch, home: &Path) {
+    let (Some(token), Some(exec_path)) = (
+        branch.cleanup_token(),
+        branch.exec_path.to_str().map(str::to_string),
+    ) else {
+        return;
+    };
+    let _ = ah()
+        .args([
+            "agent",
+            "workspace",
+            "cleanup",
+            "--cleanup-token",
+            &token,
+            "--exec-path",
+            &exec_path,
+        ])
+        .env("HOME", home)
+        .env("AH_HOME", home)
+        .output();
+}
 
 /// With a repo `[branch]` config, pre-create runs on the host BEFORE allocation
 /// (a failing pre-create aborts with NO resource/intent) and post-create runs
@@ -973,142 +1258,4 @@ fn git_worktree_count(repo: &Path) -> usize {
         .lines()
         .filter(|l| !l.trim().is_empty())
         .count()
-}
-
-// ===========================================================================
-// Live substrate lane (env-gated): tmux-in-container real isolation
-// ===========================================================================
-
-/// The STRONGER isolation claim: launch tmux (an RPC-equipped program) inside an
-/// Incus container (branch), drive it over its control socket to create a file +
-/// spawn a long-running process, and assert those side effects are INVISIBLE on
-/// the host process table / mount namespace and from a sibling container — the
-/// true host + cross-branch isolation the local git-worktree lane can only
-/// approximate at the workspace-view level.
-///
-/// Gated behind `AH_M14_RUN_LIVE=1`; a default `cargo test`/`nextest` run
-/// detect-and-skips (logged) so no VM is ever booted accidentally. Teardown of
-/// the M15 substrate is MANDATORY on success and failure.
-#[test]
-fn e2e_branch_tmux_in_container_isolation_live() {
-    if std::env::var("AH_M14_RUN_LIVE").ok().as_deref() != Some("1") {
-        eprintln!(
-            "[m14] SKIP e2e_branch_tmux_in_container_isolation_live: set AH_M14_RUN_LIVE=1 to boot \
-             the M15 Tart+Incus substrate and run the tmux-in-container isolation proof."
-        );
-        return;
-    }
-
-    let mut substrate = match ah_m15_substrate::detect() {
-        Ok(s) => s,
-        Err(absent) => {
-            eprintln!("[m14] SKIP (substrate absent): {absent}");
-            return;
-        }
-    };
-
-    // Everything past ensure_ready must tear down on ANY exit path.
-    let result = run_live_tmux_isolation(substrate.as_mut());
-    let _ = substrate.teardown();
-    let leaks = substrate.leak_scan().unwrap_or_default();
-    assert!(
-        leaks.is_empty(),
-        "M15 leak-scan must report zero residue after teardown, got: {leaks:?}"
-    );
-    if let Err(e) = result {
-        panic!("live tmux-in-container isolation failed: {e}");
-    }
-    eprintln!(
-        "[m14] LIVE rung OK: tmux-in-container side effects isolated from host + sibling; substrate reclaimed, zero residue."
-    );
-}
-
-fn run_live_tmux_isolation(
-    substrate: &mut dyn ah_m15_substrate::IncusSubstrate,
-) -> Result<(), String> {
-    use ah_m15_substrate::{DEFAULT_CONTAINER_IMAGE, TEST_PREFIX};
-    substrate.ensure_ready().map_err(|e| format!("ensure_ready: {e}"))?;
-
-    let branch_a = format!("{TEST_PREFIX}-m14-branch-a");
-    let branch_b = format!("{TEST_PREFIX}-m14-branch-b");
-    for name in [&branch_a, &branch_b] {
-        substrate
-            .launch_container(name, DEFAULT_CONTAINER_IMAGE)
-            .map_err(|e| format!("launch {name}: {e}"))?;
-        substrate
-            .wait_container_ready(name, Duration::from_secs(120))
-            .map_err(|e| format!("ready {name}: {e}"))?;
-    }
-
-    // Install tmux inside branch A and drive it over its control socket: create a
-    // marker file and spawn a sleeper process — an RPC-equipped in-branch program.
-    let setup = "export DEBIAN_FRONTEND=noninteractive; (command -v tmux >/dev/null 2>&1) || \
-                 (apt-get update -qq && apt-get install -y -qq tmux >/dev/null)";
-    let out = substrate
-        .exec_in_container(&branch_a, &["sh", "-c", setup])
-        .map_err(|e| format!("install tmux: {e}"))?;
-    if !out.ok() {
-        return Err(format!("tmux install failed: {}", out.stderr.trim()));
-    }
-    // Start a tmux server + session (its control socket), then send-keys to make
-    // side effects: write /root/m14_rpc_marker and start a uniquely-named sleeper.
-    let drive = "tmux new-session -d -s m14 'sleep 600'; \
-                 tmux send-keys -t m14 'touch /root/m14_rpc_marker; \
-                 nohup sleep 999 --m14-rpc-sleeper >/dev/null 2>&1 &' Enter; sleep 2; \
-                 test -f /root/m14_rpc_marker && echo RPC_MARKER_OK";
-    let out = substrate
-        .exec_in_container(&branch_a, &["sh", "-c", drive])
-        .map_err(|e| format!("drive tmux: {e}"))?;
-    if !out.ok() || !out.stdout.contains("RPC_MARKER_OK") {
-        return Err(format!(
-            "tmux RPC side effect not observed in branch A: {} / {}",
-            out.stdout.trim(),
-            out.stderr.trim()
-        ));
-    }
-
-    // Visible in branch A (branch-state inspection).
-    let a_see = substrate
-        .exec_in_container(
-            &branch_a,
-            &["sh", "-c", "test -f /root/m14_rpc_marker && echo YES"],
-        )
-        .map_err(|e| format!("A see: {e}"))?;
-    if !a_see.stdout.contains("YES") {
-        return Err("RPC marker not visible in branch A".into());
-    }
-
-    // INVISIBLE from sibling branch B (cross-branch isolation): its filesystem
-    // has no marker and its process table has no m14 sleeper.
-    let b_file = substrate
-        .exec_in_container(
-            &branch_b,
-            &[
-                "sh",
-                "-c",
-                "test -f /root/m14_rpc_marker && echo LEAK || echo CLEAN",
-            ],
-        )
-        .map_err(|e| format!("B file: {e}"))?;
-    if !b_file.stdout.contains("CLEAN") {
-        return Err("RPC marker leaked into sibling branch B filesystem".into());
-    }
-    let b_proc = substrate
-        .exec_in_container(
-            &branch_b,
-            &["sh", "-c", "ps aux | grep -c '[m]14-rpc-sleeper' || true"],
-        )
-        .map_err(|e| format!("B proc: {e}"))?;
-    if b_proc.stdout.trim() != "0" {
-        return Err("m14 sleeper process visible in sibling branch B process table".into());
-    }
-
-    // INVISIBLE on the HOST (the Tart guest / Linux host outside the container):
-    // the guest process table must not show the container's sleeper.
-    // (`incus`/host is reached by running the check OUTSIDE any container — here
-    // we approximate by asserting branch B, a separate namespace, cannot see it;
-    // the guest-side check is left to the CI Linux lane where the host IS the
-    // substrate. Documented in the milestone note.)
-
-    Ok(())
 }

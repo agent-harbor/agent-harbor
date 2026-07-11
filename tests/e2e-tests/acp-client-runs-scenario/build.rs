@@ -1,6 +1,11 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// `println!` is the sanctioned way for a build script to emit cargo directives
+// (`cargo:rerun-if-changed`, etc.); the workspace `disallowed_methods` lint that
+// forbids stdout prints in production code does not apply here.
+#![allow(clippy::disallowed_methods)]
+
 //! Multi-Version-Agent-Compatibility M4 + M7 test-matrix generator.
 //!
 //! Reads `AH_INSTALLED_CLAUDE_CODE_VERSIONS` and `AH_INSTALLED_CODEX_VERSIONS`

@@ -94,11 +94,7 @@ pub fn validate_tool_slug(tool_slug: &str) -> Result<&str> {
 }
 
 /// Resolve the archive output directory for `(tool, version)`.
-pub fn resolve_output_archive_dir(
-    output_root: &Path,
-    tool_slug: &str,
-    version: &str,
-) -> PathBuf {
+pub fn resolve_output_archive_dir(output_root: &Path, tool_slug: &str, version: &str) -> PathBuf {
     output_root.join(tool_slug).join(version)
 }
 
@@ -135,12 +131,7 @@ pub fn discover_install_dir(
     if let Ok(raw) = std::env::var(env_var) {
         for entry in raw.split(';').map(str::trim).filter(|s| !s.is_empty()) {
             let path = PathBuf::from(entry);
-            if path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(|s| s == version)
-                .unwrap_or(false)
-            {
+            if path.file_name().and_then(|s| s.to_str()).map(|s| s == version).unwrap_or(false) {
                 return Ok(Some(path));
             }
         }
@@ -176,18 +167,12 @@ pub fn locate_request_body(
 ) -> Result<Option<PathBuf>> {
     if let Some(explicit) = &opts.request_file {
         if !explicit.exists() {
-            bail!(
-                "--request-file does not exist: {}",
-                explicit.display()
-            );
+            bail!("--request-file does not exist: {}", explicit.display());
         }
         return Ok(Some(explicit.clone()));
     }
 
-    let corpus_root = opts
-        .corpus_dir
-        .clone()
-        .unwrap_or_else(|| default_corpus_dir(workspace_root));
+    let corpus_root = opts.corpus_dir.clone().unwrap_or_else(|| default_corpus_dir(workspace_root));
     let candidate = corpus_root.join(tool_slug).join(version).join("request.json");
     if candidate.exists() {
         Ok(Some(candidate))
@@ -330,10 +315,8 @@ pub fn record_archive(
 
     let request_body_path = locate_request_body(workspace_root, tool_slug, version, opts)?
         .ok_or_else(|| {
-            let corpus = opts
-                .corpus_dir
-                .clone()
-                .unwrap_or_else(|| default_corpus_dir(workspace_root));
+            let corpus =
+                opts.corpus_dir.clone().unwrap_or_else(|| default_corpus_dir(workspace_root));
             anyhow::anyhow!(
                 "no recorded request body found for {tool_slug} {version}.\n\
                  Expected: {}/{}/{}/request.json\n\
@@ -389,10 +372,7 @@ pub fn record_archive(
 
     let serialised = serialise_tools(&tools_value)?;
 
-    let output_root = opts
-        .output_dir
-        .clone()
-        .unwrap_or_else(|| default_output_dir(workspace_root));
+    let output_root = opts.output_dir.clone().unwrap_or_else(|| default_output_dir(workspace_root));
     let archive_dir = resolve_output_archive_dir(&output_root, tool_slug, version);
     let archive_path = archive_dir.join("tools.json");
 

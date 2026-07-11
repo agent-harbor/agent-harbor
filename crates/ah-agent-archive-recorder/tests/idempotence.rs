@@ -106,15 +106,15 @@ fn recorder_is_byte_identical_across_two_runs() {
     };
 
     // Run #1: write from scratch.
-    let outcome1 = record_archive(workspace_root, tool_slug, version, &opts)
-        .expect("first recorder run");
+    let outcome1 =
+        record_archive(workspace_root, tool_slug, version, &opts).expect("first recorder run");
     assert!(outcome1.written, "first run must have written the archive");
     let bytes1 = fs::read(&outcome1.archive_path).expect("read first-run archive");
 
     // Run #2: same inputs, same outputs — write_atomic must short-circuit
     // and the on-disk bytes must be byte-identical.
-    let outcome2 = record_archive(workspace_root, tool_slug, version, &opts)
-        .expect("second recorder run");
+    let outcome2 =
+        record_archive(workspace_root, tool_slug, version, &opts).expect("second recorder run");
     assert!(
         !outcome2.written,
         "second run must be a no-op (byte-identical): {}",
@@ -123,8 +123,7 @@ fn recorder_is_byte_identical_across_two_runs() {
     let bytes2 = fs::read(&outcome2.archive_path).expect("read second-run archive");
 
     assert_eq!(
-        bytes1,
-        bytes2,
+        bytes1, bytes2,
         "recorder output drifted between runs — canonicalisation is not stable"
     );
 

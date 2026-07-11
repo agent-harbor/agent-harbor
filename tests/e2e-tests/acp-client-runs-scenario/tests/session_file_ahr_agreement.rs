@@ -1949,10 +1949,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
             _ => None,
         };
         if let Some(var) = override_var {
-            agent_env_overrides.push((
-                var.to_string(),
-                binary_path.to_string_lossy().to_string(),
-            ));
+            agent_env_overrides.push((var.to_string(), binary_path.to_string_lossy().to_string()));
             tracing::info!(
                 "[{}] M4: pinning {}={}",
                 config.name,
@@ -3444,7 +3441,11 @@ fn workspace_root() -> PathBuf {
 /// typically `<dir>/bin/<name>`. We try the well-known layouts in order
 /// and finally scan for a triple-suffixed binary before giving up.
 fn resolve_agent_binary_in_install(install_dir: &Path, tool: &str) -> Result<PathBuf> {
-    let ext_variants: &[&str] = if cfg!(windows) { &[".exe", ""] } else { &["", ".exe"] };
+    let ext_variants: &[&str] = if cfg!(windows) {
+        &[".exe", ""]
+    } else {
+        &["", ".exe"]
+    };
 
     let mut tried: Vec<PathBuf> = Vec::new();
     let mut probe = |candidate: PathBuf| -> Option<PathBuf> {
