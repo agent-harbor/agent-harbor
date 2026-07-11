@@ -24,6 +24,7 @@ use ah_local_db::{
 use anyhow::Context;
 use clap::{Args, Subcommand};
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -36,13 +37,17 @@ pub struct WorkspaceArgs {
 
 #[derive(Subcommand, Clone)]
 pub enum WorkspaceCommands {
+    /// Prepare an isolated workspace and output the workspace metadata.
+    ///
+    /// `ah branch create` is the preferred provider-agnostic entry point for
+    /// new callers. This compatibility command is still used by lower-level
+    /// tests and scripts that intentionally exercise the workspace-preparation
+    /// contract directly.
+    Prepare(WorkspacePrepareArgs),
+
     /// Tear down a workspace previously created via `ah branch create` using its
     /// cleanup token. Used by the daemon's `CleanupWorkspace` RPC and by
     /// any caller that retains a token from `ah branch create --json`.
-    ///
-    /// NOTE (M17): `ah agent workspace prepare` was removed and superseded by
-    /// the provider-agnostic `ah branch create`. `cleanup` is retained as the
-    /// teardown counterpart.
     Cleanup(WorkspaceCleanupArgs),
 }
 
@@ -109,6 +114,7 @@ pub struct WorkspacePrepareArgs {
 impl WorkspaceArgs {
     pub async fn run(self, fs_snapshots: Option<FsSnapshotsType>) -> anyhow::Result<()> {
         match self.command {
+            WorkspaceCommands::Prepare(args) => args.run().await,
             WorkspaceCommands::Cleanup(args) => args.run(fs_snapshots).await,
         }
     }
@@ -210,6 +216,12 @@ fn cleanup_provider_for_explicit_request(
 }
 
 impl WorkspacePrepareArgs {
+    pub async fn run(self) -> anyhow::Result<()> {
+        let json = self.json;
+        let output = self.prepare().await?;
+        emit_workspace_prepare_output(&output, json)
+    }
+
     /// Provider-agnostic workspace preparation core (the former
     /// `ah agent workspace prepare` body).
     ///
@@ -604,6 +616,31 @@ impl WorkspacePrepareArgs {
             branch_id: None,
         })
     }
+}
+
+fn emit_workspace_prepare_output(
+    output: &WorkspacePrepareOutput,
+    json: bool,
+) -> anyhow::Result<()> {
+    if json {
+        writeln!(io::stdout(), "{}", serde_json::to_string(output)?)?;
+    } else {
+        writeln!(
+            io::stdout(),
+            "Prepared workspace at: {}",
+            output.exec_path.display()
+        )?;
+        writeln!(io::stdout(), "Working copy mode: {}", output.working_copy)?;
+        writeln!(io::stdout(), "Provider: {}", output.provider)?;
+        match output.cleanup_token.as_deref() {
+            Some(token) => writeln!(io::stdout(), "Cleanup token: {token}")?,
+            None => writeln!(io::stdout(), "Cleanup token: (none)")?,
+        }
+        if let Some(branch) = output.task_branch.as_deref() {
+            writeln!(io::stdout(), "Task branch: {branch}")?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1647,6 +1684,12 @@ mod tests {
         common: CommonAgentFlags,
     }
 
+    #[derive(Parser)]
+    struct WorkspaceCommandHarness {
+        #[command(subcommand)]
+        command: WorkspaceCommands,
+    }
+
     fn create_test_log(test_name: &str) -> PathBuf {
         let log_dir = std::env::temp_dir().join("agent-harbor-test-logs/ah-cli-workspace");
         fs::create_dir_all(&log_dir).expect("create workspace test log directory");
@@ -1760,6 +1803,49 @@ mod tests {
             b"auto=false\nlegacy_auto=false\nclean=true\ndirty=true\nspecific=true\n",
         )
         .expect("write workspace in-place guard test result log");
+    }
+
+    #[test]
+    fn agent_workspace_prepare_subcommand_remains_parseable() {
+        let log_path = create_test_log("agent-workspace-prepare-subcommand-remains-parseable");
+        let parsed = WorkspaceCommandHarness::try_parse_from([
+            "test-bin",
+            "prepare",
+            "--cwd",
+            "/workspace/repo",
+            "--working-copy",
+            "isolated",
+            "--fs-snapshots",
+            "git",
+            "--json",
+        ])
+        .expect("ah agent workspace prepare arguments should parse");
+
+        let WorkspaceCommands::Prepare(args) = parsed.command else {
+            panic!(
+                "expected prepare subcommand to parse as WorkspaceCommands::Prepare; log={}",
+                log_path.display()
+            );
+        };
+        assert_eq!(
+            args.cwd,
+            Some(PathBuf::from("/workspace/repo")),
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            args.working_copy,
+            WorkingCopyMode::Isolated,
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            args.fs_snapshots,
+            FsSnapshotsType::Git,
+            "log={}",
+            log_path.display()
+        );
+        assert!(args.json, "log={}", log_path.display());
     }
 
     /// Return the clap-declared default-value string for the given long flag
