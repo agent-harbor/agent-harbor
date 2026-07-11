@@ -25,7 +25,7 @@ use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ah_rest_server::enrollment::svid::SvidIssuer;
 
@@ -135,6 +135,38 @@ fn nonempty_env(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
         .and_then(|value| (!value.trim().is_empty()).then_some(value))
+}
+
+fn resolve_presence_tick_interval() -> Duration {
+    std::env::var("AH_PRESENCE_TICK_INTERVAL_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| Duration::from_millis(500))
+        .max(Duration::from_millis(25))
+}
+
+fn spawn_executor_presence_tick_loop(
+    presence: Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>,
+    interval: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let outcomes = presence.tick_all(Instant::now()).await;
+            for outcome in outcomes {
+                tracing::debug!(
+                    executor_id = %outcome.executor_id,
+                    from = %outcome.from.as_str(),
+                    to = %outcome.to.as_str(),
+                    action_count = outcome.actions.len(),
+                    "executor presence tick advanced executor state"
+                );
+            }
+        }
+    })
 }
 
 #[cfg(unix)]
@@ -750,6 +782,15 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         if let Some(shared_presence) = executor_presence.clone() {
             state.executor_presence = shared_presence;
         }
+        let presence_tick_interval = resolve_presence_tick_interval();
+        let _presence_tick_loop = spawn_executor_presence_tick_loop(
+            state.executor_presence.clone(),
+            presence_tick_interval,
+        );
+        tracing::info!(
+            interval_ms = presence_tick_interval.as_millis(),
+            "executor presence tick loop running"
+        );
         // LR1: install the platform-default service activator so the
         // REST dispatch path can materialize a currently-offline
         // enrolled executor before forwarding the request. Also share
@@ -2165,6 +2206,39 @@ mod tests {
             "unexpected error: {err:#}; log={}",
             log.display()
         );
+    }
+
+    #[tokio::test]
+    async fn executor_presence_tick_loop_reaps_stale_executor() {
+        let log = create_test_log("executor-presence-tick-loop-reaps-stale-executor");
+        let presence = Arc::new(
+            ah_rest_server::executor_presence::ExecutorPresenceRegistry::new(
+                ah_rest_server::executor_presence::PresenceConfig::tight_for_tests(),
+            ),
+        );
+        presence.register("executor-stale", "vm-stale", Instant::now()).await;
+
+        let handle = spawn_executor_presence_tick_loop(presence.clone(), Duration::from_millis(25));
+        let wait = async {
+            loop {
+                if matches!(
+                    presence.snapshot("executor-stale").await.map(|row| row.state.presence),
+                    Some(ah_rest_server::executor_presence::ExecutorPresence::Reaped)
+                ) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        };
+
+        tokio::time::timeout(Duration::from_secs(3), wait).await.unwrap_or_else(|_| {
+            handle.abort();
+            panic!(
+                "presence tick loop did not reap stale executor; log={}",
+                log.display()
+            )
+        });
+        handle.abort();
     }
 
     #[tokio::test]
