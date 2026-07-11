@@ -1730,6 +1730,20 @@ lint-specs:
 lint-milestone-files:
     cargo run -q -p ah-cli --bin ah -- lint --check-tests specs/Public
 
+# Multi-Version-Agent-Compatibility M6 coverage gate: assert every
+# claude-code / codex version listed in DIY_{CLAUDE_CODE,CODEX}_VERSIONS
+# (scripts/windows-devenv/toolchain-versions.env) and in the
+# claude-code / codex attrs of nix/agent-versions.nix has a matching
+# agent-requests/<tool>/<version>/tools.json.  See the M6 section of
+# specs/Public/Multi-Version-Agent-Compatibility.milestones.org.
+#
+# Failing this gate means either:
+#   (a) run `just record-agent-archive <tool> <version>` for each missing
+#       version (preferred — the version is still in the rolling window), or
+#   (b) drop the version from the plural lists in both files.
+check-agent-archive-coverage:
+    python3 "{{root-dir}}/scripts/check-agent-archive-coverage.py"
+
 # Build cgroup enforcement test binaries (fork_bomb, memory_hog, cpu_burner, test_orchestrator)
 build-cgroup-test-binaries:
     cargo build {{CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS}}

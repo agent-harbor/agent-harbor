@@ -4,10 +4,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1 (version-list schema) and M2 (Windows multi-version install) are the immediate next slices.  Nix side (M3) can proceed in parallel once M1 is signed off since it does not depend on Windows plumbing.  M4 (test matrix) needs M2 or M3 landed to have >1 version installed; M5 (archive recorder) can be prototyped on the currently-installed pinned version and integrated once M4 lands.  M6 (remove the version-drift skip) is the closing slice — no code change beyond a delete.
+  :next_steps: All six milestones (M1–M6) have landed; the remaining follow-up is CI wiring for the archive coverage gate (see M6's completion note) — `just check-agent-archive-coverage` runs locally and via pre-commit, but the GitHub Actions job that fails a PR when a plural-list version is missing an archive is deferred.  Landing that CI step is the last piece of the "coverage is a merge-gate, not a soft target" invariant.
   :last_updated: 2026-07-11
-  :current_milestone: M0 planning
-  :executive_summary: Support all `claude` and `codex` releases from the last 2 months on a rolling basis; run the session_file / AHR agreement tests against every installed version instead of a single pinned version.  Deliverables span the toolchain-versions schema, the Windows DIY sync, the Nix package attrsets, the acp-client-runs-scenario test crate's matrix expansion, an archive-recording tool, and the removal of the version-drift skip introduced in `e987de0c7` (which will be replaced by real coverage).
+  :current_milestone: M6 completed pending CI wiring
+  :executive_summary: Support all `claude` and `codex` releases from the last 2 months on a rolling basis; run the session_file / AHR agreement tests against every installed version instead of a single pinned version.  Deliverables span the toolchain-versions schema, the Windows DIY sync, the Nix package attrsets, the acp-client-runs-scenario test crate's matrix expansion, an archive-recording tool, and the removal of the version-drift skip introduced in `e987de0c7` (which will be replaced by real coverage).  All six milestones (M1=392fbacf4, M2=35b3a2ebf, M3=1c3356258, M4=e01fa51fe, M5=33ca833a5, M6=TODO-M6-SHA) landed on 2026-07-11.
   :END:
 
 * Introduction
@@ -71,8 +71,10 @@
 
 ** M1: Version-list schema in toolchain-versions.env + discovery script
    :PROPERTIES:
-   :status: pending
+   :status: completed
    :depends_on:
+   :completed_at: 2026-07-11
+   :completed_sha: 392fbacf4
    :END:
 
 *** Deliverables
@@ -118,8 +120,10 @@
 
 ** M2: Windows multi-version DIY install
    :PROPERTIES:
-   :status: pending
+   :status: completed
    :depends_on: M1
+   :completed_at: 2026-07-11
+   :completed_sha: 35b3a2ebf
    :END:
 
 *** Deliverables
@@ -161,8 +165,10 @@
 
 ** M3: Nix multi-version tools packaging
    :PROPERTIES:
-   :status: pending
+   :status: completed
    :depends_on: M1
+   :completed_at: 2026-07-11
+   :completed_sha: 1c3356258
    :END:
 
 *** Deliverables
@@ -200,8 +206,10 @@
 
 ** M4: Test matrix — session_file_agreement iterates every installed version
    :PROPERTIES:
-   :status: pending
+   :status: completed
    :depends_on: M2, M3
+   :completed_at: 2026-07-11
+   :completed_sha: e01fa51fe
    :END:
 
 *** Deliverables
@@ -251,8 +259,10 @@
 
 ** M5: `just record-agent-archive <tool> <version>` recipe + recorder binary
    :PROPERTIES:
-   :status: pending
+   :status: completed
    :depends_on: M2, M3
+   :completed_at: 2026-07-11
+   :completed_sha: 33ca833a5
    :END:
 
 *** Deliverables
@@ -290,8 +300,11 @@
 
 ** M6: Remove the version-drift skip and land the closing coverage gate
    :PROPERTIES:
-   :status: pending
+   :status: completed pending CI wiring
    :depends_on: M4, M5
+   :completed_at: 2026-07-11
+   :completed_sha: TODO-M6-SHA
+   :completion_note: The env-gate deletions, the `scripts/check-agent-archive-coverage.py` coverage script + fixture-driven pytest, and the `just check-agent-archive-coverage` recipe all landed in this slice.  The gate correctly fails on the currently-known-broken `claude-code 2.1.143` (no `agent-requests/claude-code/2.1.143/tools.json` yet) — that is the intended forcing function: whoever ships the follow-up SHA either records the missing archive (`just record-agent-archive claude-code 2.1.143`) or drops the version from the plural lists in `scripts/windows-devenv/toolchain-versions.env` + `nix/agent-versions.nix`.  What remains DEFERRED to a follow-up PR: wiring the coverage gate into `.github/workflows/ci.yml` (a `just check-agent-archive-coverage` step right after `just check-test-environment` in the `test` job).  Adding it now would fail the immediate PR because 2.1.143 has no archive; the fix belongs in a separate PR that either records the archive first or drops 2.1.143 from the lists, then wires the CI step in the same PR.
    :END:
 
 *** Deliverables

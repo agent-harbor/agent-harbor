@@ -3408,8 +3408,14 @@ fn opencode_unknown_part_type_stays_visible() {
 // `parse_semver_triplet` helpers that guarded the old fixed-ceiling tests
 // have been deleted as part of M4 — the matrix supersedes them. The
 // `AH_TEST_CLAUDE_INCOMPATIBLE` / `AH_TEST_CODEX_INCOMPATIBLE` env gates
-// stay in place as manual escape hatches (removed by M6 once every
-// installed version has coverage).
+// were also removed in M6 — the per-version archive coverage gate
+// (`scripts/check-agent-archive-coverage.py`, wired via
+// `just check-agent-archive-coverage`) is what now enforces that every
+// installed claude-code / codex version has a matching
+// `agent-requests/<tool>/<version>/tools.json` before merge. Other agents'
+// env gates (`AH_TEST_OPENCODE_INCOMPATIBLE`, etc.) remain in place —
+// they're outside the scope of the Multi-Version-Agent-Compatibility
+// initiative.
 
 // The next four helpers are called by the build-generated matrix. Depending
 // on whether `AH_INSTALLED_*_VERSIONS` was set at build time, only one of
@@ -3509,10 +3515,6 @@ fn agent_archive_dir_for(tool_slug: &str, version: &str) -> PathBuf {
 
 #[allow(dead_code)]
 async fn run_claude_code_agreement_for_install(version: &str, install_dir: &str) -> Result<()> {
-    ci_skip_tracker::skip_if_env_set!(
-        "AH_TEST_CLAUDE_INCOMPATIBLE",
-        "Claude Code binary is incompatible with this host (runner pre-flight)"
-    );
     let install_path = PathBuf::from(install_dir);
     let binary = resolve_agent_binary_in_install(&install_path, "claude")?;
     let archive_dir = agent_archive_dir_for("claude-code", version);
@@ -3531,10 +3533,6 @@ async fn run_claude_code_agreement_for_install(version: &str, install_dir: &str)
 
 #[allow(dead_code)]
 async fn run_codex_agreement_for_install(version: &str, install_dir: &str) -> Result<()> {
-    ci_skip_tracker::skip_if_env_set!(
-        "AH_TEST_CODEX_INCOMPATIBLE",
-        "Codex binary is incompatible with this host (runner pre-flight)"
-    );
     let install_path = PathBuf::from(install_dir);
     let binary = resolve_agent_binary_in_install(&install_path, "codex")?;
     let archive_dir = agent_archive_dir_for("codex", version);
@@ -3553,10 +3551,6 @@ async fn run_codex_agreement_for_install(version: &str, install_dir: &str) -> Re
 
 #[allow(dead_code)]
 async fn run_claude_code_agreement_via_which(env_var: &str) -> Result<()> {
-    ci_skip_tracker::skip_if_env_set!(
-        "AH_TEST_CLAUDE_INCOMPATIBLE",
-        "Claude Code binary is incompatible with this host (runner pre-flight)"
-    );
     let test_name = ci_skip_tracker::current_test_name();
     let reason = format!(
         "[skip] {env_var} not set — session_file_agreement_claude_code matrix \
@@ -3585,10 +3579,6 @@ async fn run_claude_code_agreement_via_which(env_var: &str) -> Result<()> {
 
 #[allow(dead_code)]
 async fn run_codex_agreement_via_which(env_var: &str) -> Result<()> {
-    ci_skip_tracker::skip_if_env_set!(
-        "AH_TEST_CODEX_INCOMPATIBLE",
-        "Codex binary is incompatible with this host (runner pre-flight)"
-    );
     let test_name = ci_skip_tracker::current_test_name();
     let reason = format!(
         "[skip] {env_var} not set — session_file_agreement_codex matrix \
