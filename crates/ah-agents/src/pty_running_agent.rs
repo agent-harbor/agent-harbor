@@ -915,11 +915,13 @@ fn static_supervise_wrap(
         .or_else(|| std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned()))
         .unwrap_or_else(|| "ah".to_string());
 
-    // SBI-H4 selection: `AH_STATIC_INTERCEPT=hybrid` opts into the hybrid
-    // inject+body-patch+backstop launcher (`static-hybrid`); anything else
-    // (incl. unset) keeps the SHIPPED, DEFAULT external ptrace supervisor
+    // SBI-H4 selection: `AH_STATIC_SYSCALL_INTERCEPTION_METHOD=hybrid` opts into
+    // the hybrid inject+body-patch+backstop launcher (`static-hybrid`); anything
+    // else (incl. unset) keeps the SHIPPED, DEFAULT external ptrace supervisor
     // (`static-supervise`). Loud fallback to the supervisor / ACP happens INSIDE
-    // the hybrid subcommand if arming fails.
+    // the hybrid subcommand if arming fails. `ah-cli` resolves the config knob
+    // (CLI flag / env / TOML) and exports the canonical env var into this
+    // process before launch, so reading the ambient env here is correct.
     let subcommand = static_intercept_subcommand();
     let mut supervise_args = vec![
         "agent".to_string(),
@@ -933,15 +935,25 @@ fn static_supervise_wrap(
     Some((ah_bin, supervise_args))
 }
 
-/// SBI-H4: pick the static-interception subcommand from `AH_STATIC_INTERCEPT`.
+/// SBI-H4: pick the static-interception subcommand from the canonical
+/// `AH_STATIC_SYSCALL_INTERCEPTION_METHOD` env var.
 ///
 /// `hybrid` ⇒ the inject+body-patch+seccomp-backstop launcher (`static-hybrid`);
 /// `supervisor` / unset / anything else ⇒ the SHIPPED, DEFAULT external ptrace
 /// execve-supervisor (`static-supervise`). Keeping the default at the supervisor
 /// is the regression guarantee: dynamic agents never reach here at all, and
 /// static agents keep the proven supervisor unless hybrid is explicitly opted in.
+///
+/// The value is exported by `ah-cli` after it resolves the
+/// `static-syscall-interception-method` config knob (CLI flag > env > TOML >
+/// default `supervisor`). The pre-promotion `AH_STATIC_INTERCEPT` name is kept
+/// as a one-line back-compat fallback (deprecated; never released).
 fn static_intercept_subcommand() -> &'static str {
-    match std::env::var("AH_STATIC_INTERCEPT").ok().as_deref() {
+    let method = std::env::var("AH_STATIC_SYSCALL_INTERCEPTION_METHOD")
+        .ok()
+        // Back-compat: the pre-promotion knob (deprecated).
+        .or_else(|| std::env::var("AH_STATIC_INTERCEPT").ok());
+    match method.as_deref() {
         Some("hybrid") => "static-hybrid",
         _ => "static-supervise",
     }

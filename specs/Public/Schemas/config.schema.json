@@ -42,6 +42,10 @@
       "enum": ["auto", "zfs", "btrfs", "agentfs", "git", "disable"]
     },
     "WorkingCopy": { "type": "string", "enum": ["auto", "cow-overlay", "worktree", "in-place"] },
+    "StaticSyscallInterceptionMethod": {
+      "type": "string",
+      "enum": ["supervisor", "hybrid"]
+    },
     "AutoAnswerCategory": {
       "type": "string",
       "enum": ["questions", "permissions", "feedback", "product-decisions", "all", "none"]
@@ -180,7 +184,11 @@
     "logLevel": { "$ref": "#/$defs/LogLevel" },
     "mode": { "$ref": "#/$defs/Mode" },
     "fs-snapshots": { "$ref": "#/$defs/SnapshotProvider" },
-    "working-copy": { "$ref": "#/$defs/WorkingCopy" }
+    "working-copy": { "$ref": "#/$defs/WorkingCopy" },
+    "static-syscall-interception-method": {
+      "description": "Mechanism used to intercept tool-command execve()s from a static (LD_PRELOAD-immune) agent under remote command routing. `supervisor` (default) = persistent ptrace exec-supervisor (robust, linkage-agnostic); `hybrid` = inject shim + body-patch + seccomp backstop + detach (near-zero steady-state overhead, x86_64-linux only; falls back to supervisor if arming fails). Precedence-participating; the default (supervisor) is applied after config merge, so it is intentionally not encoded as a schema default. See Configuration.md.",
+      "$ref": "#/$defs/StaticSyscallInterceptionMethod"
+    }
   }
 }
 

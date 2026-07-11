@@ -1712,13 +1712,20 @@ fn maybe_wrap_static_supervise(command: Vec<String>, allowlist_mode: bool) -> Ve
         .or_else(|| std::env::var("AH_CLI_BIN").ok().filter(|v| !v.trim().is_empty()))
         .unwrap_or_else(|| "ah".to_string());
 
-    // SBI-H4 selection: `AH_STATIC_INTERCEPT=hybrid` opts into the hybrid
-    // inject+body-patch+backstop launcher (`static-hybrid`); anything else
-    // (incl. unset) keeps the SHIPPED, DEFAULT external ptrace supervisor
+    // SBI-H4 selection: `AH_STATIC_SYSCALL_INTERCEPTION_METHOD=hybrid` opts into
+    // the hybrid inject+body-patch+backstop launcher (`static-hybrid`); anything
+    // else (incl. unset) keeps the SHIPPED, DEFAULT external ptrace supervisor
     // (`static-supervise`). The hybrid subcommand falls back loudly to the
     // supervisor / ACP internally if arming fails, so the default path is never
-    // silently replaced.
-    let subcommand = match std::env::var("AH_STATIC_INTERCEPT").ok().as_deref() {
+    // silently replaced. `ah-cli` resolves the config knob (CLI flag > env >
+    // TOML > default `supervisor`) and exports the canonical env var; this proxy
+    // is an `ah`-launched subprocess and inherits it. The pre-promotion
+    // `AH_STATIC_INTERCEPT` name is kept as a one-line back-compat fallback
+    // (deprecated; never released).
+    let method = std::env::var("AH_STATIC_SYSCALL_INTERCEPTION_METHOD")
+        .ok()
+        .or_else(|| std::env::var("AH_STATIC_INTERCEPT").ok());
+    let subcommand = match method.as_deref() {
         Some("hybrid") => "static-hybrid",
         _ => "static-supervise",
     };

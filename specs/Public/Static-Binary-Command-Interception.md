@@ -177,7 +177,8 @@ Advantages over the shipped exec-supervisor: near-zero steady-state overhead (no
 > **Status (2026-07-10): SBI-H1..H5 implemented on x86_64-linux.** The exec route
 > (H2) and the non-exec file/`connect`/sudo in-process policies (H5) are proven on
 > static-pie musl fixtures; the shipped `ExecSupervisor` / `ah agent static-supervise`
-> / default `AH_STATIC_INTERCEPT` + dynamic-agent paths are unchanged. H5's non-exec
+> / default `static-syscall-interception-method` (`AH_STATIC_SYSCALL_INTERCEPTION_METHOD`)
+> + dynamic-agent paths are unchanged. H5's non-exec
 > interposition is a per-patched-site capability (see the H5 milestone below for the
 > honest grok-applicability + multithreaded-backstop notes).
 

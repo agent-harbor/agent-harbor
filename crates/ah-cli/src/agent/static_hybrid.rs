@@ -6,8 +6,10 @@
 //! This is the launch-time wiring of the SBI-Hybrid engine
 //! ([`ah_static_inject::run_hybrid_launch`]) into `ah`'s native agent launch —
 //! the PARALLEL of [`crate::agent::static_supervise`] (the SHIPPED, DEFAULT
-//! external ptrace execve-supervisor). It is selected only when
-//! `AH_STATIC_INTERCEPT=hybrid`; otherwise the supervisor stays the default.
+//! external ptrace execve-supervisor). It is selected only when the resolved
+//! `static-syscall-interception-method` config knob is `hybrid`
+//! (`AH_STATIC_SYSCALL_INTERCEPTION_METHOD=hybrid`); otherwise the supervisor
+//! stays the default.
 //!
 //! ## What it does (vs. the supervisor)
 //!
@@ -157,7 +159,7 @@ impl StaticHybridArgs {
                     // shipped ptrace supervisor DOES follow the wrapper chain
                     // (PTRACE_O_TRACEEXEC over the whole tree), so fall back to it
                     // transparently: grok stays intercepted + green even under
-                    // `AH_STATIC_INTERCEPT=hybrid`. NEVER run the agent
+                    // `AH_STATIC_SYSCALL_INTERCEPTION_METHOD=hybrid`. NEVER run the agent
                     // un-intercepted.
                     let _ = std::fs::remove_file(&notify_sock);
                     tracing::warn!(

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ah_domain_types::ExperimentalFeature;
+use ah_domain_types::StaticSyscallInterceptionMethod;
 use ah_logging::CliLoggingArgs;
 use clap::Subcommand;
 use serde_json::{Map, Value};
@@ -121,6 +122,18 @@ pub struct Cli {
     pub fs_snapshots: Option<tui::FsSnapshotsType>,
     #[arg(long = "experimental-features", value_enum, num_args = 1.., value_delimiter = ',')]
     pub experimental_features: Option<Vec<ExperimentalFeature>>,
+
+    /// Mechanism used to intercept tool-command `execve`s from a static
+    /// (LD_PRELOAD-immune) agent under remote command routing.
+    ///
+    /// `supervisor` (default) is the persistent ptrace exec-supervisor — robust
+    /// and linkage-agnostic. `hybrid` injects a shim + body-patches the agent's
+    /// execve sites + arms a seccomp backstop, then detaches (near-zero
+    /// steady-state overhead; x86_64-linux only; falls back to the supervisor if
+    /// arming fails). Precedence-participating: declared as `Option<T>` with no
+    /// clap default; the default (`supervisor`) is applied after config merge.
+    #[arg(long = "static-syscall-interception-method", value_enum, global = true)]
+    pub static_syscall_interception_method: Option<StaticSyscallInterceptionMethod>,
 
     /// Enable non-interactive mode for agent commands.
     ///
@@ -480,7 +493,9 @@ CONFIGURATION:
     StaticSupervise(agent::static_supervise::StaticSuperviseArgs),
     /// (Hidden, internal — SBI-H4) hybrid inject+body-patch+seccomp-backstop
     /// launcher for a static (LD_PRELOAD-immune) agent. Parallel to
-    /// `static-supervise` but selected only when `AH_STATIC_INTERCEPT=hybrid`:
+    /// `static-supervise` but selected only when the resolved
+    /// `static-syscall-interception-method` is `hybrid`
+    /// (`AH_STATIC_SYSCALL_INTERCEPTION_METHOD=hybrid`):
     /// it injects the hybrid shim, body-patches the agent's execve sites
     /// in-process, arms a seccomp PC-range backstop, then DETACHES — so there is
     /// no persistent tracer on the agent's syscall path.
@@ -505,6 +520,12 @@ impl ToJsonOverrides for Cli {
         }
         if let Some(fs) = &self.fs_snapshots {
             map.insert("fs-snapshots".into(), serde_json::to_value(fs).unwrap());
+        }
+        if let Some(method) = &self.static_syscall_interception_method {
+            map.insert(
+                "static-syscall-interception-method".into(),
+                serde_json::to_value(method).unwrap(),
+            );
         }
         if let Some(features) = &self.experimental_features {
             if !features.is_empty() {

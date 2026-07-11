@@ -53,6 +53,23 @@ pub struct Config {
     #[serde(flatten)]
     pub fs_snapshots: FsSnapshotsConfig,
 
+    /// Mechanism used to intercept tool-command `execve`s from a static
+    /// (LD_PRELOAD-immune) agent under remote command routing
+    /// (`static-syscall-interception-method` top-level key).
+    ///
+    /// Precedence-participating with **no default here**: `None` when no layer
+    /// set it. The default (`supervisor`) is applied after all layers merge, in
+    /// `ah-cli`, then exported to the launched agent/proxy child environment as
+    /// `AH_STATIC_SYSCALL_INTERCEPTION_METHOD`. See
+    /// `specs/Public/Configuration.md` §"Filesystem Snapshots" neighbors and the
+    /// dedicated key description.
+    #[serde(
+        rename = "static-syscall-interception-method",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub static_syscall_interception_method: Option<ah_domain_types::StaticSyscallInterceptionMethod>,
+
     // Network configuration
     #[serde(flatten)]
     pub network: NetworkConfig,
@@ -356,6 +373,16 @@ impl Config {
         &self.fs_snapshots
     }
 
+    /// The `static-syscall-interception-method` value from the merged config, if
+    /// any layer (CLI/env/repo/user/system) set it. `None` means "no layer set
+    /// it" — the caller applies the `supervisor` default
+    /// ([`ah_domain_types::DEFAULT_STATIC_SYSCALL_INTERCEPTION_METHOD`]).
+    pub fn static_syscall_interception_method(
+        &self,
+    ) -> Option<ah_domain_types::StaticSyscallInterceptionMethod> {
+        self.static_syscall_interception_method
+    }
+
     /// Get network configuration
     pub fn network(&self) -> &NetworkConfig {
         &self.network
@@ -531,6 +558,7 @@ mod tests {
                 provider: Some("zfs".to_string()),
                 working_copy: Some("worktree".to_string()),
             },
+            static_syscall_interception_method: None,
             network: NetworkConfig {
                 service_base_url: Some("https://service.example.com".to_string()),
             },
@@ -893,6 +921,7 @@ log-level = "debug"  # overrides system
             logging: logging_with_level(ah_logging::CliLogLevel::Debug),
             repo: None,
             fs_snapshots: Some(crate::tui::FsSnapshotsType::Git),
+            static_syscall_interception_method: None,
             experimental_features: Some(vec![ah_domain_types::ExperimentalFeature::Gemini]),
             non_interactive: false,
             json: false,
@@ -934,6 +963,7 @@ log-level = "debug"  # overrides system
             logging: logging_args(),
             repo: None,
             fs_snapshots: None,
+            static_syscall_interception_method: None,
             experimental_features: None,
             non_interactive: false,
             json: false,
@@ -971,6 +1001,7 @@ log-level = "debug"  # overrides system
             logging: logging_with_level(ah_logging::CliLogLevel::Info),
             repo: Some("/path/to/repo".to_string()), // This should be skipped
             fs_snapshots: None,                      // Not provided
+            static_syscall_interception_method: None,
             experimental_features: Some(vec![]),     // Empty vec provided
             non_interactive: false,
             json: false,
@@ -1010,6 +1041,7 @@ log-level = "debug"  # overrides system
             logging: logging_with_all_cli_file_options(),
             repo: None,
             fs_snapshots: None,
+            static_syscall_interception_method: None,
             experimental_features: None,
             non_interactive: false,
             json: false,
@@ -1380,6 +1412,7 @@ editor = "vim"
             logging: logging_with_level(ah_logging::CliLogLevel::Debug), // Should override env
             repo: Some(repo_dir.to_string_lossy().to_string()),
             fs_snapshots: Some(crate::tui::FsSnapshotsType::Git), // Should add new setting
+            static_syscall_interception_method: None,
             experimental_features: None,
             non_interactive: false,
             json: false,
@@ -1450,6 +1483,7 @@ editor = "vim"
             logging: logging_with_level(ah_logging::CliLogLevel::Info),
             repo: None,
             fs_snapshots: None,
+            static_syscall_interception_method: None,
             experimental_features: None,
             non_interactive: false,
             json: false,
@@ -1513,6 +1547,7 @@ editor = "vim"
             logging: logging_with_level(ah_logging::CliLogLevel::Debug),
             repo: None,
             fs_snapshots: None,
+            static_syscall_interception_method: None,
             experimental_features: None,
             non_interactive: false,
             json: false,
@@ -1563,6 +1598,7 @@ editor = "vim"
             logging: logging_with_level(ah_logging::CliLogLevel::Info),
             repo: None,
             fs_snapshots: None,
+            static_syscall_interception_method: None,
             experimental_features: None,
             non_interactive: false,
             json: false,
@@ -1607,6 +1643,7 @@ editor = "vim"
             logging: logging_with_level(ah_logging::CliLogLevel::Warn),
             repo: None,
             fs_snapshots: None,
+            static_syscall_interception_method: None,
             experimental_features: None,
             non_interactive: false,
             json: false,
@@ -1704,5 +1741,131 @@ editor = "vim"
             resolve_auto_answer(empty.auto_answer(), Eng::AgentHarbor),
             vec![Cat::All]
         );
+    }
+
+    /// The `static-syscall-interception-method` knob resolves through the
+    /// standard precedence chain (CLI flag > env > repo-user > repo > user >
+    /// system), and an unset knob falls back to the `supervisor` default. This
+    /// mirrors the other precedence-participating flags (`--auto-answer`,
+    /// `--log-level`). The unwrap-with-default at the call site is what `main.rs`
+    /// exports as `AH_STATIC_SYSCALL_INTERCEPTION_METHOD`.
+    #[test]
+    #[serial]
+    fn test_static_syscall_interception_method_precedence_and_default() {
+        use ah_domain_types::{
+            DEFAULT_STATIC_SYSCALL_INTERCEPTION_METHOD, StaticSyscallInterceptionMethod,
+        };
+        use std::fs;
+        use tempfile::TempDir;
+
+        // Helper: resolve as `main.rs` does — the merged config value, or the
+        // shipped `supervisor` default when no layer set the knob.
+        fn effective(config: &Config) -> StaticSyscallInterceptionMethod {
+            config
+                .static_syscall_interception_method()
+                .unwrap_or(DEFAULT_STATIC_SYSCALL_INTERCEPTION_METHOD)
+        }
+
+        let temp_dir = TempDir::new().unwrap();
+
+        // --- Default: no layer sets the knob → supervisor ---------------------
+        {
+            let system_path = temp_dir.path().join("default-system.toml");
+            fs::write(&system_path, "ui = \"tui\"\n").unwrap();
+            let paths = config_core::paths::Paths {
+                system: system_path,
+                user: Default::default(),
+                repo: None,
+                repo_user: None,
+                cli_config: None,
+            };
+            let resolved = load_all(&paths, None).unwrap();
+            let config: Config = serde_json::from_value(resolved.json).unwrap();
+            assert_eq!(config.static_syscall_interception_method(), None);
+            assert_eq!(effective(&config), StaticSyscallInterceptionMethod::Supervisor);
+        }
+
+        // --- TOML (system scope) selects hybrid -------------------------------
+        {
+            let system_path = temp_dir.path().join("toml-system.toml");
+            fs::write(
+                &system_path,
+                "static-syscall-interception-method = \"hybrid\"\n",
+            )
+            .unwrap();
+            let paths = config_core::paths::Paths {
+                system: system_path,
+                user: Default::default(),
+                repo: None,
+                repo_user: None,
+                cli_config: None,
+            };
+            let resolved = load_all(&paths, None).unwrap();
+            let config: Config = serde_json::from_value(resolved.json).unwrap();
+            assert_eq!(
+                config.static_syscall_interception_method(),
+                Some(StaticSyscallInterceptionMethod::Hybrid)
+            );
+            assert_eq!(effective(&config), StaticSyscallInterceptionMethod::Hybrid);
+        }
+
+        // --- ENV overrides a system-scope supervisor -> hybrid ----------------
+        {
+            let system_path = temp_dir.path().join("env-system.toml");
+            fs::write(
+                &system_path,
+                "static-syscall-interception-method = \"supervisor\"\n",
+            )
+            .unwrap();
+            unsafe {
+                std::env::set_var("AH_STATIC_SYSCALL_INTERCEPTION_METHOD", "hybrid");
+            }
+            let paths = config_core::paths::Paths {
+                system: system_path,
+                user: Default::default(),
+                repo: None,
+                repo_user: None,
+                cli_config: None,
+            };
+            let resolved = load_all(&paths, None).unwrap();
+            let config: Config = serde_json::from_value(resolved.json).unwrap();
+            assert_eq!(
+                config.static_syscall_interception_method(),
+                Some(StaticSyscallInterceptionMethod::Hybrid)
+            );
+            unsafe {
+                std::env::remove_var("AH_STATIC_SYSCALL_INTERCEPTION_METHOD");
+            }
+        }
+
+        // --- CLI flag override outranks env (env=supervisor, CLI=hybrid) ------
+        {
+            let system_path = temp_dir.path().join("cli-system.toml");
+            fs::write(&system_path, "ui = \"tui\"\n").unwrap();
+            unsafe {
+                std::env::set_var("AH_STATIC_SYSCALL_INTERCEPTION_METHOD", "supervisor");
+            }
+            let paths = config_core::paths::Paths {
+                system: system_path,
+                user: Default::default(),
+                repo: None,
+                repo_user: None,
+                cli_config: None,
+            };
+            // `to_json_overlay` for the CLI flag lands as the top-level key.
+            let cli_overrides = serde_json::json!({
+                "static-syscall-interception-method": "hybrid"
+            });
+            let resolved = load_all(&paths, Some(&cli_overrides)).unwrap();
+            let config: Config = serde_json::from_value(resolved.json).unwrap();
+            assert_eq!(
+                config.static_syscall_interception_method(),
+                Some(StaticSyscallInterceptionMethod::Hybrid)
+            );
+            assert_eq!(effective(&config), StaticSyscallInterceptionMethod::Hybrid);
+            unsafe {
+                std::env::remove_var("AH_STATIC_SYSCALL_INTERCEPTION_METHOD");
+            }
+        }
     }
 }

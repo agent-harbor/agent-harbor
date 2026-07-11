@@ -4407,9 +4407,14 @@ fn run_native_real_agent_recorded(
     // (grok). Threaded down the whole chain via the recorder's `--env`, so the
     // proxy gate (`maybe_wrap_static_supervise`) wraps the launch in
     // `ah agent static-hybrid` instead of `static-supervise` when
-    // `AH_STATIC_INTERCEPT=hybrid`. Absent ⇒ the shipped default supervisor.
+    // `AH_STATIC_SYSCALL_INTERCEPTION_METHOD=hybrid` (the canonical env for the
+    // promoted `static-syscall-interception-method` config knob). Absent ⇒ the
+    // shipped default supervisor.
     if let Some(mode) = static_intercept {
-        child_env.push(("AH_STATIC_INTERCEPT".into(), mode.to_string()));
+        child_env.push((
+            "AH_STATIC_SYSCALL_INTERCEPTION_METHOD".into(),
+            mode.to_string(),
+        ));
     }
     // SBI-H4c mechanism proof: thread the breadcrumb-log path (set by the hybrid
     // cell) down to the innermost `ah agent static-hybrid`, which appends INJECT
@@ -4521,8 +4526,10 @@ async fn run_native_real_agent_cell_inner(
 /// As [`run_native_real_agent_cell_inner`] but with an explicit SBI static-
 /// interception `mode` (`Some("hybrid")` selects the SBI-H4 inject+body-patch
 /// launcher; `None` keeps the shipped default supervisor). Threaded to
-/// `AH_STATIC_INTERCEPT` on the inner launcher chain so a single grok cell can
-/// run under EITHER mechanism without touching process-global env.
+/// `AH_STATIC_SYSCALL_INTERCEPTION_METHOD` (the canonical env for the promoted
+/// `static-syscall-interception-method` config knob) on the inner launcher chain
+/// so a single grok cell can run under EITHER mechanism without touching
+/// process-global env.
 async fn run_native_real_agent_cell_inner_mode(
     agent: AgentType,
     expect_routing: bool,
@@ -4760,8 +4767,8 @@ async fn remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs() {
 
 /// `remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs_hybrid`
 /// (SBI-H4): the SAME real grok native-TUI cell, but driven through the HYBRID
-/// static-interception mechanism (`AH_STATIC_INTERCEPT=hybrid`) instead of the
-/// shipped default supervisor.
+/// static-interception mechanism (`AH_STATIC_SYSCALL_INTERCEPTION_METHOD=hybrid`)
+/// instead of the shipped default supervisor.
 ///
 /// Instead of a persistent `PTRACE_SYSCALL` supervisor, the launch is wrapped in
 /// `ah agent static-hybrid`, which INJECTS the freestanding hybrid shim into the

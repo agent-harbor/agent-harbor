@@ -79,6 +79,31 @@ async fn main() -> Result<()> {
         Some(&cli_overrides),
     )?;
 
+    // Resolve the effective static-syscall-interception method (CLI > env >
+    // repo-user > repo > user > system > default `supervisor`) and export it to
+    // this process's environment as the canonical
+    // `AH_STATIC_SYSCALL_INTERCEPTION_METHOD`. Both read sites consume it from
+    // the ambient environment: the in-process PTY launcher
+    // (`ah-agents::pty_running_agent`) reads `ah`'s own env, and the LLM proxy
+    // (`llm-api-proxy`) is a subprocess that inherits it. The CLI/env values
+    // already participated in `load_config`'s precedence merge (both surfaces
+    // land on the top-level `static-syscall-interception-method` key), so
+    // re-exporting the resolved value is idempotent and gives the read sites one
+    // canonical name to read.
+    {
+        let resolved = config_result
+            .config
+            .static_syscall_interception_method()
+            .unwrap_or(ah_domain_types::DEFAULT_STATIC_SYSCALL_INTERCEPTION_METHOD);
+        // Safety: single-threaded startup, before any agent/proxy launch.
+        unsafe {
+            std::env::set_var(
+                "AH_STATIC_SYSCALL_INTERCEPTION_METHOD",
+                resolved.to_string(),
+            );
+        }
+    }
+
     // Determine if this is a command that should log to file
     let should_log_to_file = match &cli.command {
         None => true,
