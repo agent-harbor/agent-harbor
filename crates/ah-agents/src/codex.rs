@@ -554,6 +554,50 @@ async fn auth_json_contains_only_placeholder_api_key(auth_path: &Path) -> bool {
     saw_placeholder && !saw_usable
 }
 
+async fn ensure_noninteractive_codex_launch_uses_real_auth(
+    config: &AgentLaunchConfig,
+    codex_home: &Path,
+    api_server: Option<&str>,
+    api_key: Option<&str>,
+) -> AgentResult<()> {
+    let unattended = config.output_config.non_interactive || !config.interactive;
+    if !unattended || api_server.is_some() {
+        return Ok(());
+    }
+
+    if api_key.is_some_and(codex_api_key_is_known_placeholder) {
+        return Err(AgentError::ConfigurationError(
+            "Codex launch would use a known placeholder API key against the real OpenAI provider; configure real Codex credentials, select an OAuth CODEX_HOME profile, or pass --llm-api for an explicit mock/custom endpoint".to_string(),
+        ));
+    }
+
+    let auth_path = codex_home.join("auth.json");
+    if auth_json_contains_only_placeholder_api_key(&auth_path).await {
+        return Err(AgentError::ConfigurationError(format!(
+            "Codex launch would use placeholder-only credentials from {}; configure real Codex credentials, select an OAuth CODEX_HOME profile, or pass --llm-api for an explicit mock/custom endpoint",
+            auth_path.display()
+        )));
+    }
+
+    Ok(())
+}
+
+fn host_home_custom_api_codex_home(home_dir: &Path) -> AgentResult<PathBuf> {
+    let codex_home = home_dir
+        .join(".cache")
+        .join("agent-harbor")
+        .join("codex-custom-api-homes")
+        .join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&codex_home).map_err(|error| {
+        AgentError::ConfigCreationFailed(format!(
+            "Failed to create isolated Codex home for custom API launch {}: {}",
+            codex_home.display(),
+            error
+        ))
+    })?;
+    Ok(codex_home)
+}
+
 async fn auth_json_contains_oauth_tokens(auth_path: &Path) -> bool {
     let Ok(contents) = fs::read_to_string(auth_path).await else {
         return false;
@@ -1284,10 +1328,10 @@ impl AgentExecutor for CodexAgent {
         // Set up CODEX_HOME and copy credentials only when Agent Harbor is
         // actually isolating HOME. Host-home mode must not mutate Codex's
         // native setup files just to skip onboarding.
-        let codex_home = if using_custom_home {
+        let mut codex_home = if using_custom_home {
             prepare_session_codex_home(&config.home_dir, config.copy_credentials).await?
         } else {
-            config.home_dir.join(".codex")
+            explicit_codex_home().unwrap_or_else(|| config.home_dir.join(".codex"))
         };
 
         let mut cmd = tokio::process::Command::new(&self.binary_path);
@@ -1360,14 +1404,19 @@ impl AgentExecutor for CodexAgent {
             // URL override, so without this it would still hit OpenAI.
             // Remove any copied OAuth auth.json from the session CODEX_HOME
             // and ensure OPENAI_API_KEY is set so Codex selects ApiKey mode.
-            let auth_path = codex_home.join("auth.json");
-            if auth_path.exists() {
-                if let Err(e) = std::fs::remove_file(&auth_path) {
-                    debug!(
-                        "Failed to remove session auth.json before launching with custom API server: {}",
-                        e
-                    );
+            if using_custom_home {
+                let auth_path = codex_home.join("auth.json");
+                if auth_path.exists() {
+                    if let Err(e) = std::fs::remove_file(&auth_path) {
+                        debug!(
+                            "Failed to remove session auth.json before launching with custom API server: {}",
+                            e
+                        );
+                    }
                 }
+            } else {
+                codex_home = host_home_custom_api_codex_home(&config.home_dir)?;
+                cmd.env("CODEX_HOME", &codex_home);
             }
             if config.api_key.is_none() {
                 cmd.env("OPENAI_API_KEY", "ah-mock-api-key");
@@ -1379,6 +1428,13 @@ impl AgentExecutor for CodexAgent {
         // config uses OPENAI_API_KEY as env_key, while older Agent Harbor paths
         // and wrappers may still provide CODEX_API_KEY.
         let api_key = config.api_key.clone().or_else(Self::inherited_api_key);
+        ensure_noninteractive_codex_launch_uses_real_auth(
+            &config,
+            &codex_home,
+            api_server.as_deref(),
+            api_key.as_deref(),
+        )
+        .await?;
         if let Some(api_key) = &api_key {
             cmd.env("OPENAI_API_KEY", api_key);
             cmd.env("CODEX_API_KEY", api_key);
@@ -2056,6 +2112,213 @@ mod tests {
         assert!(
             copied_auth.contains("test-api-key"),
             "OAuth-bearing auth.json should be preserved even when it also contains a placeholder key"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn prepare_launch_rejects_placeholder_host_auth_for_real_provider() {
+        use tempfile::TempDir;
+
+        let host_home = TempDir::new().unwrap();
+        let work_dir = TempDir::new().unwrap();
+        let _home = EnvVarGuard::set_home(host_home.path().as_os_str());
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+        let _openai_base = EnvVarGuard::remove("OPENAI_BASE_URL");
+        let _openai_api_base = EnvVarGuard::remove("OPENAI_API_BASE");
+        let _codex_api_base = EnvVarGuard::remove("CODEX_API_BASE");
+
+        let auth_path = host_home.path().join(".codex/auth.json");
+        fs::create_dir_all(auth_path.parent().unwrap()).await.unwrap();
+        fs::write(
+            &auth_path,
+            r#"{"auth_mode":"apikey","OPENAI_API_KEY":"test-api-key"}"#,
+        )
+        .await
+        .unwrap();
+
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let config = AgentLaunchConfig::new(host_home.path())
+            .working_dir(work_dir.path())
+            .copy_credentials(false)
+            .interactive(false)
+            .prompt("hello");
+
+        let err = agent
+            .prepare_launch(config)
+            .await
+            .expect_err("placeholder host Codex auth must not launch against the real provider");
+        let message = err.to_string();
+        assert!(
+            message.contains("placeholder-only credentials"),
+            "expected placeholder-only credential error, got {message}"
+        );
+        assert!(
+            message.contains(&auth_path.display().to_string()),
+            "error should identify the rejected credential file, got {message}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn prepare_launch_allows_custom_api_placeholder_auth() {
+        use tempfile::TempDir;
+
+        let host_home = TempDir::new().unwrap();
+        let work_dir = TempDir::new().unwrap();
+        let _home = EnvVarGuard::set_home(host_home.path().as_os_str());
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let config = AgentLaunchConfig::new(host_home.path())
+            .working_dir(work_dir.path())
+            .copy_credentials(false)
+            .interactive(false)
+            .api_server("http://127.0.0.1:52795/v1")
+            .api_key("agent-harbor-custom-llm-api-key")
+            .prompt("hello");
+
+        let cmd = agent
+            .prepare_launch(config)
+            .await
+            .expect("custom API placeholder should be allowed for explicit mock/custom endpoints");
+        let env_map: std::collections::HashMap<String, String> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                value.map(|v| {
+                    (
+                        key.to_string_lossy().into_owned(),
+                        v.to_string_lossy().into_owned(),
+                    )
+                })
+            })
+            .collect();
+
+        assert_eq!(
+            env_map.get("OPENAI_API_KEY").map(String::as_str),
+            Some("agent-harbor-custom-llm-api-key")
+        );
+        assert_eq!(
+            env_map.get("OPENAI_BASE_URL").map(String::as_str),
+            Some("http://127.0.0.1:52795/v1")
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn prepare_launch_allows_explicit_oauth_codex_home_with_placeholder_default() {
+        use tempfile::TempDir;
+
+        let host_home = TempDir::new().unwrap();
+        let profile_home = TempDir::new().unwrap();
+        let work_dir = TempDir::new().unwrap();
+        let _home = EnvVarGuard::set_home(host_home.path().as_os_str());
+        let _codex_home = EnvVarGuard::set("CODEX_HOME", profile_home.path().as_os_str());
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+        let _openai_base = EnvVarGuard::remove("OPENAI_BASE_URL");
+        let _openai_api_base = EnvVarGuard::remove("OPENAI_API_BASE");
+        let _codex_api_base = EnvVarGuard::remove("CODEX_API_BASE");
+
+        let default_auth = host_home.path().join(".codex/auth.json");
+        fs::create_dir_all(default_auth.parent().unwrap()).await.unwrap();
+        fs::write(
+            &default_auth,
+            r#"{"auth_mode":"apikey","OPENAI_API_KEY":"test-api-key"}"#,
+        )
+        .await
+        .unwrap();
+        fs::write(
+            profile_home.path().join("auth.json"),
+            r#"{"auth_mode":"chatgpt","tokens":{"access_token":"oauth-access-token","id_token":"oauth-id-token"}}"#,
+        )
+        .await
+        .unwrap();
+
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let config = AgentLaunchConfig::new(host_home.path())
+            .working_dir(work_dir.path())
+            .copy_credentials(false)
+            .interactive(false)
+            .prompt("hello");
+
+        agent
+            .prepare_launch(config)
+            .await
+            .expect("explicit OAuth CODEX_HOME should satisfy unattended real-provider auth");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn prepare_launch_custom_api_host_home_does_not_remove_host_auth() {
+        use tempfile::TempDir;
+
+        let host_home = TempDir::new().unwrap();
+        let work_dir = TempDir::new().unwrap();
+        let _home = EnvVarGuard::set_home(host_home.path().as_os_str());
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+
+        let auth_path = host_home.path().join(".codex/auth.json");
+        let auth_contents = r#"{"auth_mode":"chatgpt","tokens":{"access_token":"do-not-delete"}}"#;
+        fs::create_dir_all(auth_path.parent().unwrap()).await.unwrap();
+        fs::write(&auth_path, auth_contents).await.unwrap();
+
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let config = AgentLaunchConfig::new(host_home.path())
+            .working_dir(work_dir.path())
+            .copy_credentials(false)
+            .interactive(false)
+            .api_server("http://127.0.0.1:52795/v1")
+            .api_key("agent-harbor-custom-llm-api-key")
+            .prompt("hello");
+
+        let cmd = agent
+            .prepare_launch(config)
+            .await
+            .expect("custom API launch should prepare without modifying host auth");
+        let preserved = fs::read_to_string(&auth_path)
+            .await
+            .expect("host Codex auth should still exist");
+        assert_eq!(preserved, auth_contents);
+
+        let env_map: std::collections::HashMap<String, String> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                value.map(|v| {
+                    (
+                        key.to_string_lossy().into_owned(),
+                        v.to_string_lossy().into_owned(),
+                    )
+                })
+            })
+            .collect();
+        let isolated_codex_home = env_map
+            .get("CODEX_HOME")
+            .expect("host-home custom API launches must override CODEX_HOME");
+        assert!(
+            isolated_codex_home.contains("codex-custom-api-homes"),
+            "expected isolated custom API CODEX_HOME, got {isolated_codex_home}"
+        );
+        assert_ne!(
+            isolated_codex_home,
+            &host_home.path().join(".codex").display().to_string(),
+            "custom API mode must not point Codex at the host auth directory"
         );
     }
 
