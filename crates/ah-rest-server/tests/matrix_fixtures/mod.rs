@@ -50,6 +50,7 @@ use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use reqwest::StatusCode;
 use tempfile::TempDir;
 
 /// Stable server-name used by the fixture.  All test mxids are of the
@@ -64,6 +65,15 @@ pub fn pick_free_port() -> u16 {
     port
 }
 
+fn read_file_tail(path: &std::path::Path, max_bytes: usize) -> String {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => return format!("unavailable: {err}"),
+    };
+    let start = bytes.len().saturating_sub(max_bytes);
+    String::from_utf8_lossy(&bytes[start..]).into_owned()
+}
+
 /// One dendrite subprocess + the HTTP port it listens on + its tempdir.
 pub struct DendriteFixture {
     http_port: u16,
@@ -75,7 +85,8 @@ pub struct DendriteFixture {
 }
 
 pub const DENDRITE_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
-pub const DENDRITE_READY_TIMEOUT: Duration = Duration::from_secs(180);
+pub const DENDRITE_READY_TIMEOUT: Duration = Duration::from_secs(300);
+const DENDRITE_LOG_TAIL_BYTES: usize = 16 * 1024;
 
 pub fn dendrite_http_client() -> reqwest::Client {
     reqwest::Client::builder()
@@ -168,6 +179,9 @@ impl DendriteFixture {
         // startup failures. Pre-creating the dir keeps the run quiet.
         let _ = std::fs::create_dir_all(dir_path.join("log"));
 
+        let stdout_log = dir_path.join("dendrite.stdout.log");
+        let stderr_log = dir_path.join("dendrite.stderr.log");
+
         // 3. Spawn the long-running dendrite server.  Run from the
         //    tempdir so the relative `matrix_key.pem` path in the
         //    config resolves.
@@ -178,14 +192,18 @@ impl DendriteFixture {
             .arg(format!("127.0.0.1:{port}"))
             .arg("--really-enable-open-registration")
             .current_dir(dir_path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::from(
+                std::fs::File::create(&stdout_log).expect("create dendrite stdout log"),
+            ))
+            .stderr(Stdio::from(
+                std::fs::File::create(&stderr_log).expect("create dendrite stderr log"),
+            ))
             .spawn()
             .unwrap_or_else(|e| panic!("spawn dendrite: {e}"));
 
         let http = dendrite_http_client();
 
-        let fixture = Self {
+        let mut fixture = Self {
             http_port: port,
             child: Some(child),
             http,
@@ -199,22 +217,34 @@ impl DendriteFixture {
         //    full-workspace contention while still failing loudly if dendrite
         //    never comes up.
         let deadline = Instant::now() + DENDRITE_READY_TIMEOUT;
+        let mut last_http_error: Option<String> = None;
         loop {
             if Instant::now() > deadline {
+                let diagnostics = fixture.readiness_diagnostics(last_http_error.as_deref());
                 panic!(
-                    "dendrite subprocess did not become ready within {:?} (HTTP at {})",
+                    "dendrite subprocess did not become ready within {:?} (HTTP at {}). {diagnostics}",
                     DENDRITE_READY_TIMEOUT,
                     fixture.base_url(),
                 );
+            }
+            if let Some(status) = fixture.poll_child_exit_status() {
+                let diagnostics = fixture.readiness_diagnostics(last_http_error.as_deref());
+                panic!("dendrite subprocess exited before readiness with {status}. {diagnostics}");
             }
             let resp = fixture
                 .http
                 .get(format!("{}/_matrix/client/versions", fixture.base_url()))
                 .send()
                 .await;
-            if let Ok(r) = resp {
-                if r.status().is_success() {
-                    break;
+            match resp {
+                Ok(r) => {
+                    if r.status().is_success() {
+                        break;
+                    }
+                    last_http_error = Some(format!("versions endpoint returned {}", r.status()));
+                }
+                Err(err) => {
+                    last_http_error = Some(err.to_string());
                 }
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -222,9 +252,40 @@ impl DendriteFixture {
         fixture
     }
 
+    fn poll_child_exit_status(&mut self) -> Option<std::process::ExitStatus> {
+        self.child
+            .as_mut()
+            .and_then(|child| child.try_wait().expect("poll dendrite child status"))
+    }
+
+    fn readiness_diagnostics(&mut self, last_http_error: Option<&str>) -> String {
+        let child_status = match self.child.as_mut() {
+            Some(child) => match child.try_wait() {
+                Ok(Some(status)) => status.to_string(),
+                Ok(None) => "still running".to_string(),
+                Err(err) => format!("status unavailable: {err}"),
+            },
+            None => "child handle missing".to_string(),
+        };
+        let stdout_path = self._tempdir.path().join("dendrite.stdout.log");
+        let stderr_path = self._tempdir.path().join("dendrite.stderr.log");
+        format!(
+            "child_status={child_status}; last_http_error={last_http_error:?}; stdout_log={}; stdout_tail={:?}; stderr_log={}; stderr_tail={:?}",
+            stdout_path.display(),
+            read_file_tail(&stdout_path, DENDRITE_LOG_TAIL_BYTES),
+            stderr_path.display(),
+            read_file_tail(&stderr_path, DENDRITE_LOG_TAIL_BYTES)
+        )
+    }
+
     /// Base URL `http://127.0.0.1:<port>` (no trailing slash).
     pub fn base_url(&self) -> String {
         format!("http://127.0.0.1:{}", self.http_port)
+    }
+
+    /// Matrix user id for `localpart` on this fixture's server.
+    pub fn mxid_for(localpart: &str) -> String {
+        format!("@{localpart}:{FIXTURE_SERVER_NAME}")
     }
 
     /// HTTP port half of [`Self::base_url`].
@@ -436,6 +497,36 @@ impl DendriteFixture {
         }
         Ok(body)
     }
+
+    /// Return the current membership state event for `user_id` in
+    /// `room_id`, as visible to `access_token`.
+    pub async fn room_member_state(
+        &self,
+        access_token: &str,
+        room_id: &str,
+        user_id: &str,
+    ) -> anyhow::Result<Option<serde_json::Value>> {
+        let path = format!(
+            "/_matrix/client/v3/rooms/{}/state/m.room.member/{}",
+            urlencoding::encode(room_id),
+            urlencoding::encode(user_id),
+        );
+        let resp = self
+            .http
+            .get(format!("{}{}", self.base_url(), path))
+            .bearer_auth(access_token)
+            .send()
+            .await?;
+        let status = resp.status();
+        let body: serde_json::Value = resp.json().await?;
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            anyhow::bail!("room member state failed ({status}): {body}");
+        }
+        Ok(Some(body))
+    }
 }
 
 impl Drop for DendriteFixture {
@@ -449,15 +540,31 @@ impl Drop for DendriteFixture {
 
 #[cfg(test)]
 mod readiness_budget_tests {
-    use super::DENDRITE_READY_TIMEOUT;
+    use super::{DENDRITE_READY_TIMEOUT, read_file_tail};
     use std::time::Duration;
 
     #[test]
     fn dendrite_readiness_timeout_leaves_nextest_fixture_headroom() {
         assert!(
-            DENDRITE_READY_TIMEOUT >= Duration::from_secs(180),
+            DENDRITE_READY_TIMEOUT >= Duration::from_secs(300),
             "Dendrite startup can be CPU-starved by the full Rust suite and \
              must have enough fixture-level headroom to emit diagnostics"
+        );
+    }
+
+    #[test]
+    fn dendrite_log_tail_reports_recent_output() {
+        let tempdir = tempfile::TempDir::new().expect("tempdir");
+        let path = tempdir.path().join("dendrite.stderr.log");
+        std::fs::write(&path, "old diagnostic\nrecent diagnostic\n").expect("write test log");
+
+        assert_eq!(
+            read_file_tail(&path, "recent diagnostic\n".len()),
+            "recent diagnostic\n"
+        );
+        assert!(
+            read_file_tail(&tempdir.path().join("missing.log"), 128).starts_with("unavailable:"),
+            "missing logs should be reported as unavailable"
         );
     }
 }

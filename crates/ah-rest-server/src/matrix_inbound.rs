@@ -643,13 +643,20 @@ async fn run_sync_worker(
                     }
                 }
                 backoff = MATRIX_INITIAL_BACKOFF;
+                let bot_mxid = install
+                    .metadata_json()
+                    .get("bot_mxid")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+
                 // M2: refresh the per-room DM cache from any room
                 // summary present in this batch.  Matrix only re-sends
                 // the summary when the membership changes — so we keep
                 // the prior observation when it's absent.
                 if let Some(join) = resp.rooms.get("join").and_then(|v| v.as_object()) {
                     for (rid, room) in join {
-                        if let Some(is_dm) = dm_observed(room) {
+                        if let Some(is_dm) = dm_observed(room, &bot_mxid) {
                             dm_cache.insert(rid.clone(), is_dm);
                         }
                     }
@@ -682,12 +689,6 @@ async fn run_sync_worker(
                 }
 
                 // 2. Dispatch mention-bearing messages.
-                let bot_mxid = install
-                    .metadata_json()
-                    .get("bot_mxid")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
                 for mut ev in events {
                     // Self-echo guard: ignore messages the bot itself
                     // sent (the /sync response carries the bot's own
@@ -817,22 +818,24 @@ fn install_mode(install: &ChatOrgInstall) -> String {
 
 /// M2: probe `room_obj` for a DM-indicating signal.
 ///
-/// Three signals (in priority order):
+/// Four signals (in priority order):
 ///
 /// 1. `summary.m.joined_member_count <= 2` (canonical; sent on join
 ///    + on membership changes).
 /// 2. `summary.m.heroes.len() <= 1` (fallback when joined_member_count
 ///    isn't populated by the server).
-/// 3. The timeline carries an `m.room.member` event with
-///    `membership = "join"` for a third user — switches the cached
-///    is_dm to `false`.  This catches the case where the bot joins
-///    a room first (sees 2 members in the summary), and a third user
-///    joins later (their membership event arrives in the timeline of
-///    an incremental sync that lacks the summary).
+/// 3. The state block carries joined member state; count it directly.
+/// 4. The timeline carries an `m.room.member` join event for a non-bot
+///    user — switches the cached is_dm to `false`. This catches the
+///    case where the bot joins a room first (sees 2 members in the
+///    summary), and a third user joins later (their membership event
+///    arrives in the timeline of an incremental sync that lacks the
+///    summary). A join event for the bot itself is not enough evidence
+///    to demote a two-member DM.
 ///
 /// Returns `Some(true|false)` when any signal fires, else `None` so
 /// the caller falls back to the prior cached observation.
-fn dm_observed(room_obj: &serde_json::Value) -> Option<bool> {
+fn dm_observed(room_obj: &serde_json::Value, bot_mxid: &str) -> Option<bool> {
     if let Some(n) = room_obj
         .get("summary")
         .and_then(|s| s.get("m.joined_member_count"))
@@ -847,30 +850,48 @@ fn dm_observed(room_obj: &serde_json::Value) -> Option<bool> {
     {
         return Some(heroes.len() <= 1);
     }
-    // Walk the timeline for new joins.  If we see ANY non-self join
-    // event the room is gaining a member — flip is_dm to `false`
-    // because the next user makes the room a multi-user one.
-    for path in &["/state/events", "/timeline/events"] {
-        if let Some(events) = room_obj.pointer(path).and_then(|v| v.as_array()) {
-            for ev in events {
-                let ty = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                if ty != "m.room.member" {
-                    continue;
-                }
-                let mem = ev
-                    .get("content")
-                    .and_then(|c| c.get("membership"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if mem == "join" {
-                    // A NEW join event in an incremental batch — the
-                    // room is at least 2 members now.  Without the
-                    // joined_member_count we can't tell 2 vs 3+, so
-                    // conservatively flip to `false` (the cached
-                    // is_dm=true from the first sync gets cleared).
-                    return Some(false);
-                }
+
+    if let Some(events) = room_obj.pointer("/state/events").and_then(|v| v.as_array()) {
+        let mut joined = 0u32;
+        let mut saw_member_event = false;
+        for ev in events {
+            if ev.get("type").and_then(|v| v.as_str()) != Some("m.room.member") {
+                continue;
             }
+            saw_member_event = true;
+            let mem = ev
+                .get("content")
+                .and_then(|c| c.get("membership"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if mem == "join" {
+                joined += 1;
+            }
+        }
+        if saw_member_event {
+            return Some(joined <= 2);
+        }
+    }
+
+    if let Some(events) = room_obj.pointer("/timeline/events").and_then(|v| v.as_array()) {
+        for ev in events {
+            let ty = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if ty != "m.room.member" {
+                continue;
+            }
+            let mem = ev
+                .get("content")
+                .and_then(|c| c.get("membership"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if mem != "join" {
+                continue;
+            }
+            let state_key = ev.get("state_key").and_then(|v| v.as_str()).unwrap_or("");
+            if !bot_mxid.is_empty() && state_key == bot_mxid {
+                continue;
+            }
+            return Some(false);
         }
     }
     None
@@ -1461,5 +1482,94 @@ impl MatrixInboundDispatcher for ProductionMatrixDispatcher {
             ..event
         };
         self.inner.dispatch(install, forwarded, client).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dm_observed;
+
+    #[test]
+    fn dm_observed_does_not_demote_on_bot_join_without_summary() {
+        let room = serde_json::json!({
+            "timeline": {
+                "events": [{
+                    "type": "m.room.member",
+                    "state_key": "@ahbot:test.local",
+                    "content": { "membership": "join" }
+                }]
+            }
+        });
+
+        assert_eq!(
+            dm_observed(&room, "@ahbot:test.local"),
+            None,
+            "a bot's own join event alone does not prove a DM became a multi-user room"
+        );
+    }
+
+    #[test]
+    fn dm_observed_demotes_on_non_bot_join_without_summary() {
+        let room = serde_json::json!({
+            "timeline": {
+                "events": [{
+                    "type": "m.room.member",
+                    "state_key": "@bob:test.local",
+                    "content": { "membership": "join" }
+                }]
+            }
+        });
+
+        assert_eq!(dm_observed(&room, "@ahbot:test.local"), Some(false));
+    }
+
+    #[test]
+    fn dm_observed_counts_state_members_when_summary_is_absent() {
+        let two_member_room = serde_json::json!({
+            "state": {
+                "events": [
+                    {
+                        "type": "m.room.member",
+                        "state_key": "@alice:test.local",
+                        "content": { "membership": "join" }
+                    },
+                    {
+                        "type": "m.room.member",
+                        "state_key": "@ahbot:test.local",
+                        "content": { "membership": "join" }
+                    }
+                ]
+            }
+        });
+        let three_member_room = serde_json::json!({
+            "state": {
+                "events": [
+                    {
+                        "type": "m.room.member",
+                        "state_key": "@alice:test.local",
+                        "content": { "membership": "join" }
+                    },
+                    {
+                        "type": "m.room.member",
+                        "state_key": "@bob:test.local",
+                        "content": { "membership": "join" }
+                    },
+                    {
+                        "type": "m.room.member",
+                        "state_key": "@ahbot:test.local",
+                        "content": { "membership": "join" }
+                    }
+                ]
+            }
+        });
+
+        assert_eq!(
+            dm_observed(&two_member_room, "@ahbot:test.local"),
+            Some(true)
+        );
+        assert_eq!(
+            dm_observed(&three_member_room, "@ahbot:test.local"),
+            Some(false)
+        );
     }
 }
