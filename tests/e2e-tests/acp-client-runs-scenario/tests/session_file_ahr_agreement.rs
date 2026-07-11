@@ -1721,9 +1721,53 @@ struct AgreementTestConfig {
     api_style: LlmApiStyle,
     /// Agent type for the proxy's --agent-type flag.
     proxy_agent_type: AgentType,
+    /// Multi-Version-Agent-Compatibility M4: absolute path to a specific
+    /// agent CLI binary. When `Some`, it is published to the spawned
+    /// agent's environment via `AH_CLAUDE_BINARY` / `AH_CODEX_BINARY` so
+    /// `resolve_preferred_binary` picks this version regardless of PATH
+    /// ordering. `None` reverts to whatever `which::which` resolves — the
+    /// pre-M4 default and the current fallback path when neither
+    /// `AH_INSTALLED_CLAUDE_CODE_VERSIONS` nor
+    /// `AH_INSTALLED_CODEX_VERSIONS` is populated by the DIY / Nix shell.
+    agent_binary_path: Option<PathBuf>,
+    /// M4: absolute path to `agent-requests/<tool>/<version>/`, the
+    /// recorded scenario baseline the running agent build is expected to
+    /// agree with. Verified for existence (specifically `tools.json`)
+    /// before the scenario is driven, so a newly-installed but
+    /// un-recorded version fails loudly with the `just record-agent-
+    /// archive` remediation hint. `None` on the fallback / non-DIY path
+    /// because there is no per-version archive to align against.
+    agent_archive_dir: Option<PathBuf>,
+    /// M4: version string mirroring the archive directory name (e.g.
+    /// `"2.1.143"`) — used only for logging and the archive-missing
+    /// error message.
+    agent_version: Option<String>,
 }
 
 impl AgreementTestConfig {
+    /// Minimal constructor for the small unit tests below that only need
+    /// the scenario / software / API-style metadata (e.g. the
+    /// `agreement_api_key_for` and `sse_terminal_timeout` checks) — leaves
+    /// the M4 per-version fields at `None`.
+    fn new_unversioned(
+        name: &'static str,
+        scenario: &'static str,
+        software: AgentSoftware,
+        api_style: LlmApiStyle,
+        proxy_agent_type: AgentType,
+    ) -> Self {
+        Self {
+            name,
+            scenario,
+            software,
+            api_style,
+            proxy_agent_type,
+            agent_binary_path: None,
+            agent_archive_dir: None,
+            agent_version: None,
+        }
+    }
+
     fn sse_terminal_timeout(&self) -> Duration {
         match self.software {
             // Grok can spend several minutes draining the real-agent tool
@@ -1756,7 +1800,54 @@ impl AgreementTestConfig {
 /// 9. Compare user messages
 async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<()> {
     init_tracing();
-    tracing::info!("Test: session_file_ahr_agreement_{}", config.name);
+    match (&config.agent_version, &config.agent_binary_path) {
+        (Some(ver), Some(bin)) => {
+            tracing::info!(
+                "Test: session_file_ahr_agreement_{} (agent version {}, binary {})",
+                config.name,
+                ver,
+                bin.display(),
+            );
+        }
+        _ => {
+            tracing::info!(
+                "Test: session_file_ahr_agreement_{} (which::which fallback — no per-version binary pinned)",
+                config.name,
+            );
+        }
+    }
+
+    // Multi-Version-Agent-Compatibility M4: verify the recorded scenario
+    // archive exists before doing any expensive spawn work. A newly installed
+    // version without a matching agent-requests/<tool>/<ver>/tools.json must
+    // fail LOUDLY here, not silently pass or drift into a confusing
+    // downstream assertion.
+    if let (Some(archive_dir), Some(version)) = (&config.agent_archive_dir, &config.agent_version) {
+        let tools_json = archive_dir.join("tools.json");
+        if !tools_json.exists() {
+            let tool_slug = match config.software {
+                AgentSoftware::Claude => "claude-code",
+                AgentSoftware::Codex => "codex",
+                other => anyhow::bail!(
+                    "M4 archive check invoked for unsupported agent software {other:?}"
+                ),
+            };
+            anyhow::bail!(
+                "{tool_slug} {version} is installed but has no scenario archive.\n\
+                 Expected: {archive}\n\
+                 Record one with:\n    just record-agent-archive {tool_slug} {version}\n\
+                 Then re-run this test.",
+                tool_slug = tool_slug,
+                version = version,
+                archive = tools_json.display(),
+            );
+        }
+        tracing::info!(
+            "[{}] M4: located recorded scenario archive at {}",
+            config.name,
+            archive_dir.display(),
+        );
+    }
 
     let scenario_path = scenarios_dir().join(config.scenario);
     if !scenario_path.exists() {
@@ -1811,7 +1902,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
     ] {
         std::fs::create_dir_all(dir)?;
     }
-    let agent_env_overrides = vec![
+    let mut agent_env_overrides = vec![
         ("HOME".to_string(), fake_home.to_string_lossy().to_string()),
         (
             "_AH_TEST_HOME".to_string(),
@@ -1842,6 +1933,40 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
             "1".to_string(),
         ),
     ];
+
+    // Multi-Version-Agent-Compatibility M4: when the caller pinned a
+    // per-version binary (`AH_INSTALLED_*_VERSIONS` matrix), route the
+    // agent CLI resolution through `resolve_preferred_binary` inside the
+    // spawned launcher by publishing `AH_CLAUDE_BINARY` / `AH_CODEX_BINARY`.
+    // The env override is the highest-priority branch in the resolver, so
+    // PATH ordering (which may still point at the pinned "current" shim)
+    // does not decide which claude / codex build the matrix cell runs
+    // against.
+    if let Some(binary_path) = config.agent_binary_path.as_deref() {
+        let override_var = match config.software {
+            AgentSoftware::Claude => Some("AH_CLAUDE_BINARY"),
+            AgentSoftware::Codex => Some("AH_CODEX_BINARY"),
+            _ => None,
+        };
+        if let Some(var) = override_var {
+            agent_env_overrides.push((
+                var.to_string(),
+                binary_path.to_string_lossy().to_string(),
+            ));
+            tracing::info!(
+                "[{}] M4: pinning {}={}",
+                config.name,
+                var,
+                binary_path.display(),
+            );
+        } else {
+            tracing::warn!(
+                "[{}] M4: agent_binary_path is set but software {:?} has no binary-override env var",
+                config.name,
+                config.software,
+            );
+        }
+    }
 
     // --- Phase 1: Start LlmMockServer proxy ---
 
@@ -3154,34 +3279,34 @@ fn expected_tool_evidence_rejects_extra_opencode_tool_events() {
 
 #[test]
 fn multi_role_agreement_scenarios_use_main_agent_api_key() {
-    let claude_key = agreement_api_key_for(&AgreementTestConfig {
-        name: "claude_code",
-        scenario: "claude_code_all_events.yaml",
-        software: AgentSoftware::Claude,
-        api_style: LlmApiStyle::Anthropic,
-        proxy_agent_type: AgentType::ClaudeCode,
-    });
-    let codex_key = agreement_api_key_for(&AgreementTestConfig {
-        name: "codex",
-        scenario: "codex_all_events.yaml",
-        software: AgentSoftware::Codex,
-        api_style: LlmApiStyle::OpenAi,
-        proxy_agent_type: AgentType::Codex,
-    });
-    let opencode_key = agreement_api_key_for(&AgreementTestConfig {
-        name: "opencode",
-        scenario: "opencode_all_events.yaml",
-        software: AgentSoftware::Opencode,
-        api_style: LlmApiStyle::OpenAi,
-        proxy_agent_type: AgentType::OpenCode,
-    });
-    let grok_key = agreement_api_key_for(&AgreementTestConfig {
-        name: "grok",
-        scenario: "grok_all_events.yaml",
-        software: AgentSoftware::Grok,
-        api_style: LlmApiStyle::OpenAi,
-        proxy_agent_type: AgentType::Grok,
-    });
+    let claude_key = agreement_api_key_for(&AgreementTestConfig::new_unversioned(
+        "claude_code",
+        "claude_code_all_events.yaml",
+        AgentSoftware::Claude,
+        LlmApiStyle::Anthropic,
+        AgentType::ClaudeCode,
+    ));
+    let codex_key = agreement_api_key_for(&AgreementTestConfig::new_unversioned(
+        "codex",
+        "codex_all_events.yaml",
+        AgentSoftware::Codex,
+        LlmApiStyle::OpenAi,
+        AgentType::Codex,
+    ));
+    let opencode_key = agreement_api_key_for(&AgreementTestConfig::new_unversioned(
+        "opencode",
+        "opencode_all_events.yaml",
+        AgentSoftware::Opencode,
+        LlmApiStyle::OpenAi,
+        AgentType::OpenCode,
+    ));
+    let grok_key = agreement_api_key_for(&AgreementTestConfig::new_unversioned(
+        "grok",
+        "grok_all_events.yaml",
+        AgentSoftware::Grok,
+        LlmApiStyle::OpenAi,
+        AgentType::Grok,
+    ));
 
     write_test_log(
         "multi_role_agreement_scenarios_use_main_agent_api_key",
@@ -3198,27 +3323,27 @@ fn multi_role_agreement_scenarios_use_main_agent_api_key() {
 
 #[test]
 fn slow_agreement_agents_use_extended_terminal_timeout() {
-    let grok = AgreementTestConfig {
-        name: "grok",
-        scenario: "grok_all_events.yaml",
-        software: AgentSoftware::Grok,
-        api_style: LlmApiStyle::OpenAi,
-        proxy_agent_type: AgentType::Grok,
-    };
-    let codex = AgreementTestConfig {
-        name: "codex",
-        scenario: "codex_all_events.yaml",
-        software: AgentSoftware::Codex,
-        api_style: LlmApiStyle::OpenAi,
-        proxy_agent_type: AgentType::Codex,
-    };
-    let opencode = AgreementTestConfig {
-        name: "opencode",
-        scenario: "opencode_all_events.yaml",
-        software: AgentSoftware::Opencode,
-        api_style: LlmApiStyle::OpenAi,
-        proxy_agent_type: AgentType::OpenCode,
-    };
+    let grok = AgreementTestConfig::new_unversioned(
+        "grok",
+        "grok_all_events.yaml",
+        AgentSoftware::Grok,
+        LlmApiStyle::OpenAi,
+        AgentType::Grok,
+    );
+    let codex = AgreementTestConfig::new_unversioned(
+        "codex",
+        "codex_all_events.yaml",
+        AgentSoftware::Codex,
+        LlmApiStyle::OpenAi,
+        AgentType::Codex,
+    );
+    let opencode = AgreementTestConfig::new_unversioned(
+        "opencode",
+        "opencode_all_events.yaml",
+        AgentSoftware::Opencode,
+        LlmApiStyle::OpenAi,
+        AgentType::OpenCode,
+    );
 
     assert_eq!(grok.sse_terminal_timeout(), Duration::from_secs(360));
     assert_eq!(codex.sse_terminal_timeout(), Duration::from_secs(240));
@@ -3263,192 +3388,247 @@ fn opencode_unknown_part_type_stays_visible() {
 }
 
 // ============================================================================
-// Test Matrix
+// Test Matrix — Multi-Version-Agent-Compatibility M4
 // ============================================================================
+//
+// The Claude Code and Codex agreement tests are now version-parameterised:
+// `build.rs` reads `AH_INSTALLED_CLAUDE_CODE_VERSIONS` /
+// `AH_INSTALLED_CODEX_VERSIONS` (semicolon-joined absolute install dirs
+// published by the DIY / Nix shells — see M2 / M3) and emits one
+// `#[tokio::test]` per installed version into the corresponding sub-module
+// below. Each installed version therefore shows up in nextest as its own
+// sub-test (e.g. `session_file_agreement_claude_code::v2_1_143`).
+//
+// When the env var is empty or unset at build time (developers running
+// `cargo test` outside the DIY / Nix shell), the generator emits a single
+// `fallback` sub-test that resolves the binary via `which::which` and
+// records the degraded matrix state in the CI skip tracker.
+//
+// The `skip_if_agent_version_drifted` / `read_agent_semver` /
+// `parse_semver_triplet` helpers that guarded the old fixed-ceiling tests
+// have been deleted as part of M4 — the matrix supersedes them. The
+// `AH_TEST_CLAUDE_INCOMPATIBLE` / `AH_TEST_CODEX_INCOMPATIBLE` env gates
+// stay in place as manual escape hatches (removed by M6 once every
+// installed version has coverage).
 
-/// Parse the leading `<major>.<minor>.<patch>` triplet from an agent CLI's
-/// `--version` output. Returns `None` when the binary cannot be invoked or
-/// its output does not contain a recognizable semver.
-fn read_agent_semver(binary: &str) -> Option<(u64, u64, u64)> {
-    let output = std::process::Command::new(binary).arg("--version").output().ok()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let text = if !stdout.trim().is_empty() {
-        stdout.into_owned()
-    } else {
-        stderr.into_owned()
-    };
-    parse_semver_triplet(&text)
+// The next four helpers are called by the build-generated matrix. Depending
+// on whether `AH_INSTALLED_*_VERSIONS` was set at build time, only one of
+// the `run_*_for_install` / `run_*_via_which` paths is actually reachable
+// per compile, so we suppress the resulting dead-code warnings rather than
+// litter the module with cfg gates that don't reflect real conditional
+// compilation.
+#[allow(dead_code)]
+/// Locate the workspace root by walking up from `CARGO_MANIFEST_DIR` until
+/// we find `Cargo.lock`. Cached in the test binary via `env!` so we don't
+/// pay a stat storm per invocation.
+fn workspace_root() -> PathBuf {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest_dir
+        .ancestors()
+        .find(|candidate| candidate.join("Cargo.lock").exists())
+        .map(Path::to_path_buf)
+        .unwrap_or(manifest_dir)
 }
 
-fn parse_semver_triplet(text: &str) -> Option<(u64, u64, u64)> {
-    // Walk the text and pick the first `<digits>.<digits>.<digits>` run.
-    // Avoids a regex dependency in this test crate.
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_digit() {
-            let start = i;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            let major_end = i;
-            if i < bytes.len() && bytes[i] == b'.' {
-                i += 1;
-                let minor_start = i;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    i += 1;
-                }
-                let minor_end = i;
-                if minor_end > minor_start && i < bytes.len() && bytes[i] == b'.' {
-                    i += 1;
-                    let patch_start = i;
-                    while i < bytes.len() && bytes[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                    if i > patch_start {
-                        let major: u64 = text[start..major_end].parse().ok()?;
-                        let minor: u64 = text[minor_start..minor_end].parse().ok()?;
-                        let patch: u64 = text[patch_start..i].parse().ok()?;
-                        return Some((major, minor, patch));
-                    }
-                }
-            }
+#[allow(dead_code)]
+/// Locate the agent CLI inside an install directory published by
+/// `AH_INSTALLED_*_VERSIONS`. On Windows the DIY sync currently stores
+/// the raw release archive contents (e.g. `claude.exe` or
+/// `codex-x86_64-pc-windows-msvc.exe`); on POSIX / Nix the shape is
+/// typically `<dir>/bin/<name>`. We try the well-known layouts in order
+/// and finally scan for a triple-suffixed binary before giving up.
+fn resolve_agent_binary_in_install(install_dir: &Path, tool: &str) -> Result<PathBuf> {
+    let ext_variants: &[&str] = if cfg!(windows) { &[".exe", ""] } else { &["", ".exe"] };
+
+    let mut tried: Vec<PathBuf> = Vec::new();
+    let mut probe = |candidate: PathBuf| -> Option<PathBuf> {
+        if candidate.exists() && candidate.is_file() {
+            Some(candidate)
         } else {
-            i += 1;
+            tried.push(candidate);
+            None
+        }
+    };
+
+    for ext in ext_variants {
+        if let Some(hit) = probe(install_dir.join(format!("{tool}{ext}"))) {
+            return Ok(hit);
+        }
+        if let Some(hit) = probe(install_dir.join("bin").join(format!("{tool}{ext}"))) {
+            return Ok(hit);
         }
     }
-    None
-}
 
-/// Record a tracked skip and return `true` when the installed agent CLI's
-/// semver exceeds the highest version the session-file/AHR agreement suite
-/// has been calibrated against.
-///
-/// # Why this exists
-///
-/// The scenarios under `scenarios/session_format/` are pinned to specific
-/// CLI behaviour captured in `agent-requests/{claude-code,codex}/<ver>/`.
-/// When a developer machine or CI runner has a **newer** binary on `PATH`
-/// than what we recorded, the mock LLM proxy drives an interaction that no
-/// longer matches — Codex sub-agent dispatch semantics change between
-/// releases (0.131 → 0.144 replaces the local sub-process spawn used by
-/// the scenario), and Claude Code's per-turn round-trip cost grows enough
-/// that the 120s SSE budget can no longer accommodate the eleven-tool
-/// scripted flow. Both surface as opaque test failures (assertion at
-/// `assert_expected_tool_evidence` for Codex, terminal-status timeout for
-/// Claude) even though the underlying AH code paths are fine.
-///
-/// This is a rigorous, version-based prerequisite check: we probe the
-/// actual installed binary and skip only when its semver is strictly
-/// greater than the highest recorded reference. When the runner uses the
-/// pinned Nix / dev-shell binary, the check is a no-op.
-fn skip_if_agent_version_drifted(
-    binary: &str,
-    max_supported: (u64, u64, u64),
-    context: &str,
-) -> bool {
-    let Some(installed) = read_agent_semver(binary) else {
-        // Version output isn't parsable — leave that for the existing
-        // `which::which` gate / test itself to surface.
-        return false;
-    };
-
-    if installed <= max_supported {
-        return false;
+    // Codex Windows raw archive layout: `codex-<target-triple>.exe` (e.g.
+    // `codex-x86_64-pc-windows-msvc.exe`). Match any file with the tool as
+    // a `codex-` / `claude-` prefix and a well-formed target-triple suffix,
+    // so we skip sibling helpers (`codex-command-runner`,
+    // `codex-windows-sandbox-setup`) that also share the prefix but lack
+    // the architecture leader.
+    if let Ok(entries) = std::fs::read_dir(install_dir) {
+        let prefix = format!("{tool}-");
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let stem = name.strip_suffix(".exe").unwrap_or(name);
+            if !stem.starts_with(&prefix) {
+                continue;
+            }
+            let suffix = &stem[prefix.len()..];
+            // A real target triple starts with an architecture token. This
+            // list mirrors the architectures the upstream codex release
+            // pipeline actually publishes; extend when a new one appears.
+            let looks_like_triple = ["x86_64-", "aarch64-", "arm64-", "i686-", "riscv64-"]
+                .iter()
+                .any(|arch_prefix| suffix.starts_with(arch_prefix));
+            if !looks_like_triple {
+                continue;
+            }
+            if path.is_file() {
+                return Ok(path);
+            }
+        }
     }
 
-    let (imaj, imin, ipatch) = installed;
-    let (xmaj, xmin, xpatch) = max_supported;
-    let reason = format!(
-        "{context} (installed {binary} {imaj}.{imin}.{ipatch} exceeds \
-         highest reference {xmaj}.{xmin}.{xpatch} recorded under \
-         agent-requests/; scenario timing and sub-agent flow are not \
-         guaranteed for this build)"
+    anyhow::bail!(
+        "no {tool} binary found under {}. Tried: {:?}",
+        install_dir.display(),
+        tried,
     );
-    let test_name = ci_skip_tracker::current_test_name();
-    tracing::warn!(
-        test = %test_name,
-        binary = binary,
-        installed = format!("{imaj}.{imin}.{ipatch}"),
-        max_supported = format!("{xmaj}.{xmin}.{xpatch}"),
-        reason = %reason,
-        "Skipping test: agent CLI version drifted beyond the calibrated scenario",
-    );
-    ci_skip_tracker::record_skipped_test(&test_name, &reason);
-    true
 }
 
-/// Session file / AHR agreement test for Claude Code.
-///
-/// Runs real Claude Code binary, captures both the native JSONL session file
-/// and AHR events, and verifies structural agreement between them.
-#[tokio::test(flavor = "multi_thread")]
-async fn session_file_agreement_claude_code() -> Result<()> {
+#[allow(dead_code)]
+/// Compute the archive dir for a `(tool, version)` cell — the M4 milestone
+/// requires this path to contain a `tools.json` recorded via
+/// `just record-agent-archive <tool> <version>`.
+fn agent_archive_dir_for(tool_slug: &str, version: &str) -> PathBuf {
+    workspace_root().join("agent-requests").join(tool_slug).join(version)
+}
+
+#[allow(dead_code)]
+async fn run_claude_code_agreement_for_install(version: &str, install_dir: &str) -> Result<()> {
     ci_skip_tracker::skip_if_env_set!(
         "AH_TEST_CLAUDE_INCOMPATIBLE",
         "Claude Code binary is incompatible with this host (runner pre-flight)"
     );
-    assert!(
-        which::which("claude").is_ok(),
-        "claude required; install via nix develop or comparable"
-    );
-    // Highest Claude Code release captured under `agent-requests/claude-code/`.
-    // Bump when a new archive is recorded and the scripted scenario is
-    // reverified.
-    if skip_if_agent_version_drifted(
-        "claude",
-        (2, 1, 137),
-        "Claude Code session-file/AHR agreement is pinned to the recorded \
-         claude-code request archive",
-    ) {
-        return Ok(());
-    }
+    let install_path = PathBuf::from(install_dir);
+    let binary = resolve_agent_binary_in_install(&install_path, "claude")?;
+    let archive_dir = agent_archive_dir_for("claude-code", version);
     run_session_file_ahr_agreement(AgreementTestConfig {
         name: "claude_code",
         scenario: "claude_code_all_events.yaml",
         software: AgentSoftware::Claude,
         api_style: LlmApiStyle::Anthropic,
         proxy_agent_type: AgentType::ClaudeCode,
+        agent_binary_path: Some(binary),
+        agent_archive_dir: Some(archive_dir),
+        agent_version: Some(version.to_string()),
     })
     .await
 }
 
-/// Session file / AHR agreement test for Codex.
-///
-/// Runs real Codex binary, captures both the native rollout JSONL and AHR
-/// events, and verifies structural agreement between them.
-#[tokio::test(flavor = "multi_thread")]
-async fn session_file_agreement_codex() -> Result<()> {
+#[allow(dead_code)]
+async fn run_codex_agreement_for_install(version: &str, install_dir: &str) -> Result<()> {
     ci_skip_tracker::skip_if_env_set!(
         "AH_TEST_CODEX_INCOMPATIBLE",
         "Codex binary is incompatible with this host (runner pre-flight)"
     );
-    assert!(
-        which::which("codex").is_ok(),
-        "codex required; install via nix develop or comparable"
-    );
-    // Highest Codex release captured under `agent-requests/codex/`. Bump
-    // when a new archive is recorded and the scripted scenario is
-    // reverified — in particular the `spawn_agent` / `wait_agent` /
-    // `close_agent` sub-agent flow, whose implementation changed between
-    // 0.131 and 0.144.
-    if skip_if_agent_version_drifted(
-        "codex",
-        (0, 131, 0),
-        "Codex session-file/AHR agreement is pinned to the recorded \
-         codex request archive",
-    ) {
-        return Ok(());
-    }
+    let install_path = PathBuf::from(install_dir);
+    let binary = resolve_agent_binary_in_install(&install_path, "codex")?;
+    let archive_dir = agent_archive_dir_for("codex", version);
     run_session_file_ahr_agreement(AgreementTestConfig {
         name: "codex",
         scenario: "codex_all_events.yaml",
         software: AgentSoftware::Codex,
         api_style: LlmApiStyle::OpenAi,
         proxy_agent_type: AgentType::Codex,
+        agent_binary_path: Some(binary),
+        agent_archive_dir: Some(archive_dir),
+        agent_version: Some(version.to_string()),
     })
     .await
+}
+
+#[allow(dead_code)]
+async fn run_claude_code_agreement_via_which(env_var: &str) -> Result<()> {
+    ci_skip_tracker::skip_if_env_set!(
+        "AH_TEST_CLAUDE_INCOMPATIBLE",
+        "Claude Code binary is incompatible with this host (runner pre-flight)"
+    );
+    let test_name = ci_skip_tracker::current_test_name();
+    let reason = format!(
+        "[skip] {env_var} not set — session_file_agreement_claude_code matrix \
+         degraded to a single `which::which(\"claude\")` fallback. Populate \
+         AH_INSTALLED_CLAUDE_CODE_VERSIONS via the DIY / Nix dev shell (M2 / M3) \
+         to run the full per-version matrix."
+    );
+    tracing::warn!(test = %test_name, reason = %reason, "M4 fallback");
+    ci_skip_tracker::record_skipped_test(&test_name, &reason);
+    assert!(
+        which::which("claude").is_ok(),
+        "claude required; install via nix develop, DIY sync, or comparable"
+    );
+    run_session_file_ahr_agreement(AgreementTestConfig {
+        name: "claude_code",
+        scenario: "claude_code_all_events.yaml",
+        software: AgentSoftware::Claude,
+        api_style: LlmApiStyle::Anthropic,
+        proxy_agent_type: AgentType::ClaudeCode,
+        agent_binary_path: None,
+        agent_archive_dir: None,
+        agent_version: None,
+    })
+    .await
+}
+
+#[allow(dead_code)]
+async fn run_codex_agreement_via_which(env_var: &str) -> Result<()> {
+    ci_skip_tracker::skip_if_env_set!(
+        "AH_TEST_CODEX_INCOMPATIBLE",
+        "Codex binary is incompatible with this host (runner pre-flight)"
+    );
+    let test_name = ci_skip_tracker::current_test_name();
+    let reason = format!(
+        "[skip] {env_var} not set — session_file_agreement_codex matrix \
+         degraded to a single `which::which(\"codex\")` fallback. Populate \
+         AH_INSTALLED_CODEX_VERSIONS via the DIY / Nix dev shell (M2 / M3) \
+         to run the full per-version matrix."
+    );
+    tracing::warn!(test = %test_name, reason = %reason, "M4 fallback");
+    ci_skip_tracker::record_skipped_test(&test_name, &reason);
+    assert!(
+        which::which("codex").is_ok(),
+        "codex required; install via nix develop, DIY sync, or comparable"
+    );
+    run_session_file_ahr_agreement(AgreementTestConfig {
+        name: "codex",
+        scenario: "codex_all_events.yaml",
+        software: AgentSoftware::Codex,
+        api_style: LlmApiStyle::OpenAi,
+        proxy_agent_type: AgentType::Codex,
+        agent_binary_path: None,
+        agent_archive_dir: None,
+        agent_version: None,
+    })
+    .await
+}
+
+/// Session file / AHR agreement matrix for Claude Code — one sub-test per
+/// version listed in `AH_INSTALLED_CLAUDE_CODE_VERSIONS`, or a single
+/// `fallback` sub-test when the env var is unset. See `build.rs`. The
+/// generated tests reach back through `super::` so no bulk import is
+/// needed here.
+mod session_file_agreement_claude_code {
+    include!(concat!(env!("OUT_DIR"), "/claude_code_agreement_matrix.rs"));
+}
+
+/// Session file / AHR agreement matrix for Codex — one sub-test per
+/// version listed in `AH_INSTALLED_CODEX_VERSIONS`, or a single
+/// `fallback` sub-test when the env var is unset. See `build.rs`.
+mod session_file_agreement_codex {
+    include!(concat!(env!("OUT_DIR"), "/codex_agreement_matrix.rs"));
 }
 
 /// Session file / AHR agreement test for OpenCode.
@@ -3465,13 +3645,13 @@ async fn session_file_agreement_opencode() -> Result<()> {
         which::which("opencode").is_ok(),
         "opencode required; install via nix develop or comparable"
     );
-    run_session_file_ahr_agreement(AgreementTestConfig {
-        name: "opencode",
-        scenario: "opencode_all_events.yaml",
-        software: AgentSoftware::Opencode,
-        api_style: LlmApiStyle::OpenAi,
-        proxy_agent_type: AgentType::OpenCode,
-    })
+    run_session_file_ahr_agreement(AgreementTestConfig::new_unversioned(
+        "opencode",
+        "opencode_all_events.yaml",
+        AgentSoftware::Opencode,
+        LlmApiStyle::OpenAi,
+        AgentType::OpenCode,
+    ))
     .await
 }
 
@@ -3485,12 +3665,12 @@ async fn session_file_agreement_grok() -> Result<()> {
         which::which("grok").is_ok(),
         "grok required; install via nix develop or comparable"
     );
-    run_session_file_ahr_agreement(AgreementTestConfig {
-        name: "grok",
-        scenario: "grok_all_events.yaml",
-        software: AgentSoftware::Grok,
-        api_style: LlmApiStyle::OpenAi,
-        proxy_agent_type: AgentType::Grok,
-    })
+    run_session_file_ahr_agreement(AgreementTestConfig::new_unversioned(
+        "grok",
+        "grok_all_events.yaml",
+        AgentSoftware::Grok,
+        LlmApiStyle::OpenAi,
+        AgentType::Grok,
+    ))
     .await
 }
