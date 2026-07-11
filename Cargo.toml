@@ -35,6 +35,9 @@ members = [
   "crates/ah-acp-bridge",
   "crates/ah-activation-store",
   "crates/ah-admin-api",
+  # Multi-Version-Agent-Compatibility M5 recorder binary — canonicalises
+  # agent-requests/<tool>/<version>/tools.json from a recorded request body.
+  "crates/ah-agent-archive-recorder",
   # Agent abstraction layer (monolith + facades)
   "crates/ah-agents",
   # AMPA Adapter Manifest parser (Phase E.1 of AMPA v1.1)
@@ -324,6 +327,7 @@ agentfs-winfsp-host = { path = "./crates/agentfs-winfsp-host" }
 ah-access-pointd = { path = "./crates/ah-access-pointd" }
 ah-acp-bridge = { path = "./crates/ah-acp-bridge" }
 ah-activation-store = { path = "./crates/ah-activation-store" }
+ah-agent-archive-recorder = { path = "./crates/ah-agent-archive-recorder" }
 ah-agents = { path = "./crates/ah-agents" }
 ah-ampa-manifest = { path = "./crates/ah-ampa-manifest" }
 ah-ampa-placement = { path = "./crates/ah-ampa-placement" }
