@@ -341,13 +341,97 @@
 
 *** Estimated LOC: -145 (delete) + ~50 (CI gate)
 
+** M7: Extend the star topology's RESUME arm to iterate every installed version
+   :PROPERTIES:
+   :status: pending
+   :depends_on: M4
+   :END:
+
+*** Context
+
+    The "star topology" of the third-party-agent test surface has TWO
+    arms — see `tests/e2e-tests/acp-client-runs-scenario/
+    AHR-Resume-Migration-Test-Design.md`:
+
+    1. **Record arm** (`session_file_ahr_agreement.rs`): for each
+       client, verify that the recorder produces an AHR that agrees
+       with the client's native session file.  M4 already iterates
+       every installed version here — `session_file_agreement_{claude_
+       code,codex}::v<ver>` is a first-class per-version sub-test.
+    2. **Resume arm** (`resume_from_ahr_matrix.rs`): for each client,
+       verify that a native session file (converted from AHR) can be
+       resumed by the client — the "AHR is the canonical replay
+       format" claim.  This currently uses ONE test per client,
+       resolving the binary via `which::which` — it does NOT iterate
+       versions.
+
+    Extending the resume arm to iterate installed versions completes
+    the "star topology across versions" invariant: every installed
+    version must be able to BOTH record an AHR AND resume from an
+    AHR-derived session file.  A regression in either direction on
+    ANY supported version fails a sub-test with a clear per-version
+    diagnostic.
+
+*** Deliverables
+
+    - `tests/e2e-tests/acp-client-runs-scenario/build.rs` extended
+      to also emit a resume-side matrix into
+      `$OUT_DIR/{claude_code,codex}_resume_matrix.rs`.  Reuse the M4
+      version-list resolution (env vars → per-version install
+      dirs → fallback) verbatim; the two matrices differ only in
+      what test body they instantiate.
+    - `tests/e2e-tests/acp-client-runs-scenario/tests/
+      resume_from_ahr_matrix.rs`:
+        * Extract the existing `resume_from_ahr_claude_code` /
+          `resume_from_ahr_codex` test bodies into shared helpers
+          parameterised by `(binary_path, version, archive_dir)`.
+        * Replace the top-level `#[tokio::test]` entry points with
+          `mod resume_from_ahr_{claude_code,codex} { include!(...) }`
+          wrappers matching M4's shape.
+        * The archive-missing diagnostic mirrors M4's message:
+          "record via `just record-agent-archive <tool> <version>`".
+        * The `fallback` sub-test (env var unset) preserves the pre-
+          M7 `which::which` lookup path with a `ci_skip_tracker`
+          note.
+    - Extend the M6 archive coverage gate
+      (`scripts/check-agent-archive-coverage.py`) to assert BOTH the
+      record-side and resume-side scenarios have their required
+      archive shapes.  If they share a single per-version fixture
+      dir today, no change is needed — otherwise add the second-shape
+      check.
+
+*** Verification (required tests)
+
+    - Each installed version shows up as its own passing sub-test in
+      BOTH matrices (`session_file_agreement_...` AND
+      `resume_from_ahr_...`).
+    - Removing the archive dir for a currently-installed version
+      makes BOTH the record and resume sub-tests for that version
+      fail with the expected actionable message.
+    - With env vars unset (bare `cargo test`), both fallback
+      sub-tests take the pre-M7 `which::which` path and skip via
+      `ci_skip_tracker` as expected.
+
+*** Non-goals
+
+    - Do NOT extend to opencode / gemini / grok / goose / amp resume
+      paths — the base `resume_from_ahr_matrix.rs` already skips
+      those (SQLite-backed session state is a separate migration
+      story).
+    - Do NOT alter the AHR canonicalisation or the migration
+      converter — those are AHR-shape work, not
+      multi-version-compat.
+
+*** Estimated LOC: ~200 (test-side generator + resume helpers)
+
 * Milestone dependency graph
 
   #+BEGIN_SRC
   M1 (schema + discovery)
     ├─→ M2 (Windows install)   ┐
-    └─→ M3 (Nix install)       ├─→ M4 (test matrix) ─→ M6 (skip removal)
-                               └─→ M5 (archive recorder) ┘
+    └─→ M3 (Nix install)       ├─→ M4 (record matrix) ┬─→ M6 (skip removal)
+                               │                       └─→ M7 (resume matrix)
+                               └─→ M5 (archive recorder) ─┘
   #+END_SRC
 
 * Rolling-window policy
