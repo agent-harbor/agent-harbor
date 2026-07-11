@@ -9,7 +9,7 @@
 //! These cover the three milestone verification names:
 //! - `e2e_branch_create_matches_removed_prepare_contract`
 //! - `e2e_branch_hooks_run_and_consent_gate`
-//! - `test_workspace_prepare_removed_and_callers_migrated`
+//! - `test_workspace_prepare_compatibility_and_callers_migrated`
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -365,32 +365,50 @@ fn e2e_branch_hooks_run_and_consent_gate() {
 }
 
 // =============================================================================
-// test_workspace_prepare_removed_and_callers_migrated
+// test_workspace_prepare_compatibility_and_callers_migrated
 // =============================================================================
 
-/// `ah agent workspace prepare` no longer exists as a command (the CLI rejects
-/// it), and the provider-agnostic `ah branch create` returns the migrated
-/// contract that every former caller now invokes.
+/// `ah agent workspace prepare` remains as a low-level compatibility command,
+/// while the provider-agnostic `ah branch create` returns the migrated contract
+/// that every new high-level caller invokes.
 #[test]
-fn test_workspace_prepare_removed_and_callers_migrated() {
-    // The removed subcommand must be rejected by clap.
-    let removed = ah()
-        .args(["agent", "workspace", "prepare", "--json"])
+fn test_workspace_prepare_compatibility_and_callers_migrated() {
+    let repo = create_temp_git_repo();
+    let repo_path = repo.path().to_path_buf();
+
+    // The compatibility command still exposes the former prepare contract for
+    // low-level scripts/tests that intentionally exercise workspace preparation
+    // directly.
+    let prepare = ah()
+        .args([
+            "agent",
+            "workspace",
+            "prepare",
+            "--json",
+            "--working-copy",
+            "in-place",
+            "--fs-snapshots",
+            "disable",
+        ])
+        .arg("--cwd")
+        .arg(&repo_path)
+        .current_dir(&repo_path)
         .output()
-        .expect("run removed command");
+        .expect("run compatibility command");
     assert!(
-        !removed.status.success(),
-        "`ah agent workspace prepare` must no longer be a valid command"
+        prepare.status.success(),
+        "`ah agent workspace prepare` compatibility command must succeed:\nstderr:{}",
+        String::from_utf8_lossy(&prepare.stderr)
     );
-    let stderr = String::from_utf8_lossy(&removed.stderr);
-    assert!(
-        stderr.contains("unrecognized subcommand")
-            || stderr.contains("unexpected argument")
-            || stderr.contains("subcommand")
-            || stderr.contains("USAGE")
-            || stderr.contains("Usage"),
-        "rejection should be a clap usage error, got: {stderr}"
+    let prepare_json = parse_json(&prepare);
+    assert_eq!(
+        prepare_json["exec_path"].as_str(),
+        Some(repo_path.to_string_lossy().as_ref())
     );
+    assert_eq!(prepare_json["working_copy"], "in_place");
+    assert_eq!(prepare_json["provider"], "none");
+    assert!(prepare_json["cleanup_token"].is_null());
+    assert!(prepare_json["branch_id"].is_null());
 
     // The teardown counterpart `ah agent workspace cleanup` is retained.
     let cleanup_help =
@@ -402,8 +420,6 @@ fn test_workspace_prepare_removed_and_callers_migrated() {
 
     // The migrated command returns the contract every former caller consumes
     // (review.rs, the daemon PrepareWorkspace RPC, task managers, executor).
-    let repo = create_temp_git_repo();
-    let repo_path = repo.path().to_path_buf();
     let out = ah()
         .args([
             "branch",
