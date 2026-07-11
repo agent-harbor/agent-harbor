@@ -1780,18 +1780,141 @@ fn first_request_payload(log_content: &str) -> std::result::Result<serde_json::V
 }
 
 // ---------------------------------------------------------------------------
-// Test: Resume Claude Code from AHR
+// Multi-Version-Agent-Compatibility M7 — resume matrix
 // ---------------------------------------------------------------------------
+//
+// The next helpers implement the resume-side counterpart of M4's record-arm
+// matrix. `build.rs` reads `AH_INSTALLED_CLAUDE_CODE_VERSIONS` /
+// `AH_INSTALLED_CODEX_VERSIONS` and emits one `#[tokio::test]` per installed
+// version that dispatches to `run_resume_from_ahr_{claude_code,codex}_for_
+// install`. When the env var is empty (developers running `cargo test`
+// outside the DIY / Nix shell), the generator emits a single `fallback`
+// sub-test that dispatches to the `_via_which` helper — the pre-M7
+// `which::which` lookup path, tracked as a soft skip in
+// `ci_skip_tracker`.
+//
+// The archive-missing diagnostic ("record via `just record-agent-archive
+// <tool> <version>`") is emitted by
+// `version_matrix::assert_agent_archive_recorded` so BOTH arms share one
+// wording — that invariant is enforced offline by the M6 coverage gate
+// (`scripts/check-agent-archive-coverage.py`).
+//
+// Only the version discovery + binary resolution changes here; the resume
+// assertion body (record → convert → seed → launch → verify first LLM
+// request) is identical to the pre-M7 tests.
 
-/// Level 3 test: record a session via AHR, generate a Claude Code native
-/// session file, resume Claude Code from it, and verify the first LLM request
-/// contains conversation history from the original recording.
-#[tokio::test(flavor = "multi_thread")]
-async fn resume_from_ahr_claude_code() -> Result<()> {
-    init();
-    tracing::info!("Test: resume_from_ahr_claude_code");
+/// Locate the Claude Code CLI resolved via `which::which`.
+///
+/// Kept as a fallback helper for the `fallback` sub-test when the DIY / Nix
+/// shell has NOT published `AH_INSTALLED_CLAUDE_CODE_VERSIONS`. This is the
+/// pre-M7 behaviour and is tracked as a soft skip so CI can still detect the
+/// degraded matrix state.
+#[allow(dead_code)]
+async fn run_resume_from_ahr_claude_code_via_which(env_var: &str) -> Result<()> {
+    let test_name = ci_skip_tracker::current_test_name();
+    let reason = format!(
+        "{env_var} not set — resume_from_ahr_claude_code matrix degraded to a \
+         single `which::which(\"claude\")` fallback. Populate \
+         AH_INSTALLED_CLAUDE_CODE_VERSIONS via the DIY / Nix dev shell \
+         (M2 / M3) to run the full per-version matrix."
+    );
+    tracing::warn!(test = %test_name, reason = %reason, "M7 fallback");
+    ci_skip_tracker::record_skipped_test(&test_name, &reason);
 
     assert_agent_binary("claude");
+    let binary = which::which("claude").context("claude binary not on PATH")?;
+    run_resume_from_ahr_claude_code_impl(binary, None, None).await
+}
+
+/// Locate the Codex CLI resolved via `which::which`.
+#[allow(dead_code)]
+async fn run_resume_from_ahr_codex_via_which(env_var: &str) -> Result<()> {
+    let test_name = ci_skip_tracker::current_test_name();
+    let reason = format!(
+        "{env_var} not set — resume_from_ahr_codex matrix degraded to a \
+         single `which::which(\"codex\")` fallback. Populate \
+         AH_INSTALLED_CODEX_VERSIONS via the DIY / Nix dev shell \
+         (M2 / M3) to run the full per-version matrix."
+    );
+    tracing::warn!(test = %test_name, reason = %reason, "M7 fallback");
+    ci_skip_tracker::record_skipped_test(&test_name, &reason);
+
+    assert_agent_binary("codex");
+    let binary = which::which("codex").context("codex binary not on PATH")?;
+    run_resume_from_ahr_codex_impl(binary, None, None).await
+}
+
+/// Multi-Version-Agent-Compatibility M7 per-install entry point for Claude
+/// Code. `install_dir` is the absolute path to
+/// `<InstallRoot>/claude-code/<version>/` (or the Nix per-version symlink);
+/// this helper resolves the versioned binary inside it and drives the same
+/// resume assertion the pre-M7 test used.
+#[allow(dead_code)]
+async fn run_resume_from_ahr_claude_code_for_install(
+    version: &str,
+    install_dir: &str,
+) -> Result<()> {
+    let install_path = PathBuf::from(install_dir);
+    let binary =
+        acp_client_runs_scenario::version_matrix::resolve_agent_binary_in_install(
+            &install_path,
+            "claude",
+        )?;
+    let archive_dir =
+        acp_client_runs_scenario::version_matrix::require_agent_archive_dir(
+            "claude-code",
+            version,
+        )?;
+    run_resume_from_ahr_claude_code_impl(binary, Some(version.to_string()), Some(archive_dir))
+        .await
+}
+
+/// Multi-Version-Agent-Compatibility M7 per-install entry point for Codex.
+#[allow(dead_code)]
+async fn run_resume_from_ahr_codex_for_install(version: &str, install_dir: &str) -> Result<()> {
+    let install_path = PathBuf::from(install_dir);
+    let binary =
+        acp_client_runs_scenario::version_matrix::resolve_agent_binary_in_install(
+            &install_path,
+            "codex",
+        )?;
+    let archive_dir =
+        acp_client_runs_scenario::version_matrix::require_agent_archive_dir("codex", version)?;
+    run_resume_from_ahr_codex_impl(binary, Some(version.to_string()), Some(archive_dir)).await
+}
+
+/// Level 3 test body: record a session via AHR, generate a Claude Code
+/// native session file, resume Claude Code from it, and verify the first
+/// LLM request contains conversation history from the original recording.
+///
+/// The `binary` is the Claude Code CLI to spawn — resolved either from a
+/// per-version install dir (M7 matrix path) or via `which::which` (the
+/// `fallback` sub-test). `version` and `archive_dir` are `Some` on the
+/// matrix path and `None` on the fallback path — they only influence
+/// logging.
+async fn run_resume_from_ahr_claude_code_impl(
+    binary: PathBuf,
+    version: Option<String>,
+    archive_dir: Option<PathBuf>,
+) -> Result<()> {
+    init();
+    match (&version, &archive_dir) {
+        (Some(ver), Some(dir)) => {
+            tracing::info!(
+                "Test: resume_from_ahr_claude_code (version {}, binary {}, archive {})",
+                ver,
+                binary.display(),
+                dir.display(),
+            );
+        }
+        _ => {
+            tracing::info!(
+                "Test: resume_from_ahr_claude_code (fallback — no per-version binary pinned; binary {})",
+                binary.display(),
+            );
+        }
+    }
+
     let _ = assert_mock_agent_binary();
 
     // ------------------------------------------------------------------ //
@@ -1888,9 +2011,9 @@ async fn resume_from_ahr_claude_code() -> Result<()> {
 
     let base_url = format!("http://localhost:{}", proxy.port());
 
-    // Resolve via `which::which` so the Windows `.cmd` shim is found.
-    let claude_path = which::which("claude").context("claude binary not on PATH")?;
-    let mut cmd = tokio::process::Command::new(claude_path);
+    // Spawn the resolved Claude binary (per-version install or `which::which`
+    // fallback, depending on which caller reached us).
+    let mut cmd = tokio::process::Command::new(&binary);
     cmd.arg("--resume")
         .arg(&resume_session_id)
         .arg("--print")
@@ -1911,7 +2034,8 @@ async fn resume_from_ahr_claude_code() -> Result<()> {
         .stderr(std::process::Stdio::piped());
 
     tracing::info!(
-        "Launching: claude --resume {} --print ...",
+        "Launching: {} --resume {} --print ...",
+        binary.display(),
         resume_session_id
     );
 
@@ -1976,19 +2100,32 @@ async fn resume_from_ahr_claude_code() -> Result<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Test: Resume Codex from AHR
-// ---------------------------------------------------------------------------
-
-/// Level 3 test: record a session via AHR, generate a Codex native rollout
-/// session file, resume Codex from it, and verify the first LLM request
-/// contains conversation history from the original recording.
-#[tokio::test(flavor = "multi_thread")]
-async fn resume_from_ahr_codex() -> Result<()> {
+/// Level 3 test body: record a session via AHR, generate a Codex native
+/// rollout session file, resume Codex from it, and verify the first LLM
+/// request contains conversation history from the original recording.
+async fn run_resume_from_ahr_codex_impl(
+    binary: PathBuf,
+    version: Option<String>,
+    archive_dir: Option<PathBuf>,
+) -> Result<()> {
     init();
-    tracing::info!("Test: resume_from_ahr_codex");
+    match (&version, &archive_dir) {
+        (Some(ver), Some(dir)) => {
+            tracing::info!(
+                "Test: resume_from_ahr_codex (version {}, binary {}, archive {})",
+                ver,
+                binary.display(),
+                dir.display(),
+            );
+        }
+        _ => {
+            tracing::info!(
+                "Test: resume_from_ahr_codex (fallback — no per-version binary pinned; binary {})",
+                binary.display(),
+            );
+        }
+    }
 
-    assert_agent_binary("codex");
     let _ = assert_mock_agent_binary();
 
     // ------------------------------------------------------------------ //
@@ -2098,9 +2235,9 @@ async fn resume_from_ahr_codex() -> Result<()> {
     // Codex's top-level `resume` command is interactive and requires a TTY.
     // `codex exec resume` is the non-interactive resume path that still loads
     // the native rollout file and sends a continuation prompt to the model.
-    // Resolve via `which::which` so the Windows `.cmd` shim is found.
-    let codex_path = which::which("codex").context("codex binary not on PATH")?;
-    let mut cmd = tokio::process::Command::new(codex_path);
+    // Spawn the resolved Codex binary (per-version install or `which::which`
+    // fallback, depending on which caller reached us).
+    let mut cmd = tokio::process::Command::new(&binary);
     cmd.arg("-c")
         .arg(format!("openai_base_url=\"{}\"", base_url))
         .arg("-c")
@@ -2140,7 +2277,11 @@ async fn resume_from_ahr_codex() -> Result<()> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
-    tracing::info!("Launching: codex exec resume {} ...", resume_session_id);
+    tracing::info!(
+        "Launching: {} exec resume {} ...",
+        binary.display(),
+        resume_session_id
+    );
 
     let child = cmd.spawn();
 
@@ -2200,6 +2341,21 @@ async fn resume_from_ahr_codex() -> Result<()> {
     );
 
     Ok(())
+}
+
+/// M7 resume matrix for Claude Code — one sub-test per version listed in
+/// `AH_INSTALLED_CLAUDE_CODE_VERSIONS`, or a single `fallback` sub-test when
+/// the env var is unset. See `build.rs`. The generated tests reach back
+/// through `super::` so no bulk import is needed here.
+mod resume_from_ahr_claude_code {
+    include!(concat!(env!("OUT_DIR"), "/claude_code_resume_matrix.rs"));
+}
+
+/// M7 resume matrix for Codex — one sub-test per version listed in
+/// `AH_INSTALLED_CODEX_VERSIONS`, or a single `fallback` sub-test when the
+/// env var is unset. See `build.rs`.
+mod resume_from_ahr_codex {
+    include!(concat!(env!("OUT_DIR"), "/codex_resume_matrix.rs"));
 }
 
 // ---------------------------------------------------------------------------

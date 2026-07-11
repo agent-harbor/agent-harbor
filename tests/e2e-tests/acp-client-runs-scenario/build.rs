@@ -1,19 +1,26 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Multi-Version-Agent-Compatibility M4 test-matrix generator.
+//! Multi-Version-Agent-Compatibility M4 + M7 test-matrix generator.
 //!
 //! Reads `AH_INSTALLED_CLAUDE_CODE_VERSIONS` and `AH_INSTALLED_CODEX_VERSIONS`
 //! at build time and emits one `#[tokio::test]` per installed version into
-//! `$OUT_DIR/{claude_code,codex}_agreement_matrix.rs`. The
-//! `session_file_ahr_agreement.rs` integration test `include!`s those files
-//! inside per-tool `mod` blocks, so each installed version shows up in
-//! nextest output as e.g. `session_file_agreement_claude_code::v2_1_143`.
+//! four generated files under `$OUT_DIR`:
+//!
+//! * `{claude_code,codex}_agreement_matrix.rs` — the M4 record-arm matrix,
+//!   `include!`d by `session_file_ahr_agreement.rs`.
+//! * `{claude_code,codex}_resume_matrix.rs` — the M7 resume-arm matrix,
+//!   `include!`d by `resume_from_ahr_matrix.rs`.
+//!
+//! Both matrices resolve installed versions IDENTICALLY (env var → per-
+//! version dirs → fallback); the only difference is which `super::run_*`
+//! entry point the generated body dispatches to. Every discovery / render
+//! helper is factored so both arms iterate the same list.
 //!
 //! When the corresponding env var is empty or unset (developers running
-//! `cargo test` outside the DIY / Nix shell), the generator emits a single
+//! `cargo test` outside the DIY / Nix shell), each generator emits a single
 //! `fallback` sub-test that runs against whatever binary `which::which`
-//! resolves. See the M4 milestone in
+//! resolves. See the M4 and M7 milestones in
 //! `specs/Public/Multi-Version-Agent-Compatibility.milestones.org`.
 
 use std::env;
@@ -27,24 +34,64 @@ fn main() {
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is set by cargo"));
 
+    // Resolve the version list ONCE per tool — both matrices reuse it so a
+    // discrepancy between arms is impossible.
     let claude_code_installs = parse_installs("AH_INSTALLED_CLAUDE_CODE_VERSIONS");
     let codex_installs = parse_installs("AH_INSTALLED_CODEX_VERSIONS");
 
-    fs::write(
-        out_dir.join("claude_code_agreement_matrix.rs"),
-        render_matrix(
-            "claude_code",
-            "AH_INSTALLED_CLAUDE_CODE_VERSIONS",
-            &claude_code_installs,
-        ),
-    )
-    .expect("write claude_code_agreement_matrix.rs");
+    // M4 record arm.
+    write_matrix(
+        &out_dir,
+        "claude_code_agreement_matrix.rs",
+        Matrix {
+            tool_ident: "claude_code",
+            env_var: "AH_INSTALLED_CLAUDE_CODE_VERSIONS",
+            per_install_fn: "run_claude_code_agreement_for_install",
+            fallback_fn: "run_claude_code_agreement_via_which",
+            top_level_test_prefix: "session_file_agreement_claude_code",
+            installs: &claude_code_installs,
+        },
+    );
 
-    fs::write(
-        out_dir.join("codex_agreement_matrix.rs"),
-        render_matrix("codex", "AH_INSTALLED_CODEX_VERSIONS", &codex_installs),
-    )
-    .expect("write codex_agreement_matrix.rs");
+    write_matrix(
+        &out_dir,
+        "codex_agreement_matrix.rs",
+        Matrix {
+            tool_ident: "codex",
+            env_var: "AH_INSTALLED_CODEX_VERSIONS",
+            per_install_fn: "run_codex_agreement_for_install",
+            fallback_fn: "run_codex_agreement_via_which",
+            top_level_test_prefix: "session_file_agreement_codex",
+            installs: &codex_installs,
+        },
+    );
+
+    // M7 resume arm — same discovery, different test bodies.
+    write_matrix(
+        &out_dir,
+        "claude_code_resume_matrix.rs",
+        Matrix {
+            tool_ident: "claude_code",
+            env_var: "AH_INSTALLED_CLAUDE_CODE_VERSIONS",
+            per_install_fn: "run_resume_from_ahr_claude_code_for_install",
+            fallback_fn: "run_resume_from_ahr_claude_code_via_which",
+            top_level_test_prefix: "resume_from_ahr_claude_code",
+            installs: &claude_code_installs,
+        },
+    );
+
+    write_matrix(
+        &out_dir,
+        "codex_resume_matrix.rs",
+        Matrix {
+            tool_ident: "codex",
+            env_var: "AH_INSTALLED_CODEX_VERSIONS",
+            per_install_fn: "run_resume_from_ahr_codex_for_install",
+            fallback_fn: "run_resume_from_ahr_codex_via_which",
+            top_level_test_prefix: "resume_from_ahr_codex",
+            installs: &codex_installs,
+        },
+    );
 }
 
 /// A single installed agent version discovered via the corresponding
@@ -53,6 +100,31 @@ fn main() {
 struct Install {
     version: String,
     install_dir: String,
+}
+
+/// Shape of one generated matrix — the record and resume arms differ only in
+/// the four `*_fn` / `*_prefix` fields.
+struct Matrix<'a> {
+    /// Human-readable tool identifier used in generated comments
+    /// (`claude_code`, `codex`).
+    tool_ident: &'a str,
+    /// Name of the env var whose absence triggers the fallback branch.
+    env_var: &'a str,
+    /// Fully-qualified `super::` helper the per-install sub-test calls.
+    per_install_fn: &'a str,
+    /// Fully-qualified `super::` helper the `fallback` sub-test calls when
+    /// `env_var` is unset at build time.
+    fallback_fn: &'a str,
+    /// The top-level test group name — used only in doc comments so the
+    /// generated file matches the nextest output the reader is looking for.
+    top_level_test_prefix: &'a str,
+    /// Discovered per-version install directories.
+    installs: &'a [Install],
+}
+
+fn write_matrix(out_dir: &Path, file_name: &str, matrix: Matrix<'_>) {
+    fs::write(out_dir.join(file_name), render_matrix(&matrix))
+        .unwrap_or_else(|err| panic!("write {file_name}: {err}"));
 }
 
 fn parse_installs(env_var: &str) -> Vec<Install> {
@@ -71,41 +143,45 @@ fn parse_installs(env_var: &str) -> Vec<Install> {
         .collect()
 }
 
-fn render_matrix(tool_ident: &str, env_var: &str, installs: &[Install]) -> String {
+fn render_matrix(matrix: &Matrix<'_>) -> String {
     let mut out = String::new();
     out.push_str("// Auto-generated by build.rs — do NOT edit by hand.\n");
     out.push_str("// Source: tests/e2e-tests/acp-client-runs-scenario/build.rs\n\n");
 
-    if installs.is_empty() {
+    if matrix.installs.is_empty() {
         out.push_str(&format!(
-            "/// {env_var} was empty or unset at build time. Fall back to the pre-M4\n\
+            "/// {env_var} was empty or unset at build time. Fall back to the pre-M4/M7\n\
              /// behaviour of resolving the agent binary via `which::which` and\n\
-             /// record the degraded matrix state in the CI skip tracker.\n\
+             /// record the degraded matrix state in the CI skip tracker. This\n\
+             /// preserves the {top_level} entry point so nextest can still list\n\
+             /// a single sub-test even outside the DIY / Nix shell.\n\
              #[tokio::test(flavor = \"multi_thread\")]\n\
              async fn fallback() -> anyhow::Result<()> {{\n    \
-                 super::run_{tool_ident}_agreement_via_which(\"{env_var}\").await\n\
+                 super::{fallback_fn}(\"{env_var}\").await\n\
              }}\n",
-            env_var = env_var,
-            tool_ident = tool_ident,
+            env_var = matrix.env_var,
+            fallback_fn = matrix.fallback_fn,
+            top_level = matrix.top_level_test_prefix,
         ));
         return out;
     }
 
-    for install in installs {
+    for install in matrix.installs {
         let sanitized = sanitize_version_identifier(&install.version);
         out.push_str(&format!(
             "/// {tool_ident} {ver} discovered via {env_var} = {dir}\n\
              #[tokio::test(flavor = \"multi_thread\")]\n\
              async fn v{sanitized}() -> anyhow::Result<()> {{\n    \
-                 super::run_{tool_ident}_agreement_for_install(\n        \
+                 super::{per_install_fn}(\n        \
                      \"{ver}\",\n        \
                      r#\"{dir}\"#,\n    \
                  ).await\n\
              }}\n\n",
-            tool_ident = tool_ident,
+            tool_ident = matrix.tool_ident,
             ver = install.version,
             dir = install.install_dir,
-            env_var = env_var,
+            env_var = matrix.env_var,
+            per_install_fn = matrix.per_install_fn,
             sanitized = sanitized,
         ));
     }

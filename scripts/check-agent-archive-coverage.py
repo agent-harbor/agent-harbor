@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 """
-Multi-Version-Agent-Compatibility M6 coverage gate.
+Multi-Version-Agent-Compatibility M6 + M7 coverage gate.
 
 Every claude-code and codex version enumerated by the rolling two-month
 compatibility window (see the milestone file
@@ -14,6 +14,23 @@ generator tests would fail at run time with a "record via
 ``just record-agent-archive <tool> <version>``" hint.  This script
 front-loads that check to lint time so the coverage gap surfaces before
 tests even start.
+
+Shared invariant across arms (M7).  The star topology has TWO test arms
+that iterate every installed version:
+
+  * ``session_file_ahr_agreement.rs`` (record arm, M4) — reads
+    ``agent-requests/<tool>/<version>/tools.json`` as the expected
+    scenario baseline.
+  * ``resume_from_ahr_matrix.rs``     (resume arm, M7) — records fresh
+    via mock-agent, converts AHR to native, seeds the resume session,
+    and verifies the first LLM request.  The archive dir is used only
+    as the "was this version covered?" gate; the resume assertions
+    themselves consume no per-version fixture.
+
+Both arms therefore depend on the SAME per-version fixture shape — a
+single ``tools.json`` — so one archive-coverage check is enough.  If a
+future refactor adds resume-specific fixtures (e.g. a
+``resume.json``), extend ``missing_archives`` to require both shapes.
 
 The tool versions are sourced from two files:
 
