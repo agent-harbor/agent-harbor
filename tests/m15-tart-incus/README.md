@@ -37,15 +37,15 @@ run on macOS.
 
 `ah_m15_substrate::IncusSubstrate` is the harness surface:
 
-| method | meaning |
-| --- | --- |
-| `ensure_ready()` | Linux: verify `incus info`. macOS: boot the Tart guest + install/init Incus inside it. Idempotent. |
-| `launch_container(name, image)` | `incus launch` (name must carry the `ah-m15` prefix). |
-| `wait_container_ready(name, t)` | poll `incus exec … true` until up. |
-| `exec_in_container(name, argv)` | `incus exec name -- argv…`. |
-| `destroy_container(name)` | `incus delete --force` (missing == ok). |
-| `leak_scan()` | list surviving `ah-m15-*` containers (must be empty post-run). |
-| `teardown()` | reclaim harness containers + (macOS) the guest. |
+| method                          | meaning                                                                                            |
+| ------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `ensure_ready()`                | Linux: verify `incus info`. macOS: boot the Tart guest + install/init Incus inside it. Idempotent. |
+| `launch_container(name, image)` | `incus launch` (name must carry the `ah-m15` prefix).                                              |
+| `wait_container_ready(name, t)` | poll `incus exec … true` until up.                                                                 |
+| `exec_in_container(name, argv)` | `incus exec name -- argv…`.                                                                        |
+| `destroy_container(name)`       | `incus delete --force` (missing == ok).                                                            |
+| `leak_scan()`                   | list surviving `ah-m15-*` containers (must be empty post-run).                                     |
+| `teardown()`                    | reclaim harness containers + (macOS) the guest.                                                    |
 
 `detect()` resolves the substrate for the current host or returns
 `SubstrateAbsent { reason }` so callers **skip cleanly** where neither

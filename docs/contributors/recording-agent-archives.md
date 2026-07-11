@@ -25,7 +25,7 @@ The recipe drives the `ah-agent-archive-recorder` binary
 (`crates/ah-agent-archive-recorder/`). It is safe to re-run: two consecutive
 invocations against the same recorded request body produce a byte-identical
 archive (the `write_atomic` short-circuits the second write and the
-canonicalisation itself is deterministic — sorted keys, `cache_control`
+canonicalization itself is deterministic — sorted keys, `cache_control`
 stripped, tools sorted by canonical capability name).
 
 ## What the recorder actually does
@@ -43,17 +43,17 @@ stripped, tools sorted by canonical capability name).
 3. Confirms that directory exists — a version listed in the plural
    `_VERSIONS` key that has NOT been synced yet must fail HERE, not later
    inside the CLI subprocess.
-4. Loads the *recorded request body* for that `(tool, version)`, in priority
+4. Loads the _recorded request body_ for that `(tool, version)`, in priority
    order:
    1. `--request-file <PATH>` — an ad-hoc override.
    2. `crates/llm-api-proxy/tests/fixtures/recorded-agent-requests/<tool>/<version>/request.json`
       — the canonical corpus.
-5. Extracts and canonicalises the request body's `tools` array via
+5. Extracts and canonicalizes the request body's `tools` array via
    [`llm_api_proxy::scenario::canonical_tool_definitions`]. This is the SAME
    function `ScenarioPlayer::save_agent_request` uses at runtime, so the
    recorder's output stays byte-identical with what the mock LLM proxy
    would write on its own.
-6. Serialises with `serde_json::to_string_pretty` (2-space indent,
+6. Serializes with `serde_json::to_string_pretty` (2-space indent,
    trailing-newline-free — matching every existing archive) and writes
    atomically to `agent-requests/<tool>/<version>/tools.json` via a
    `tempfile::NamedTempFile::persist` dance. A Ctrl-C mid-record leaves
@@ -86,7 +86,7 @@ fail so the backend saves the incoming request. High-level recipe:
    `request.json`.
 5. Copy that `request.json` into
    `crates/llm-api-proxy/tests/fixtures/recorded-agent-requests/<tool>/<version>/request.json`.
-6. Re-run `just record-agent-archive <tool> <version>` to canonicalise the
+6. Re-run `just record-agent-archive <tool> <version>` to canonicalize the
    captured request into `agent-requests/<tool>/<version>/tools.json`.
 7. Commit both the new `request.json` and `tools.json`.
 

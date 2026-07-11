@@ -84,12 +84,8 @@
         builtins.concatStringsSep ";" (map (version: "${versionAttrset.${version}}") versions);
 
       agentVersionsEnv = ''
-        export AH_INSTALLED_CLAUDE_CODE_VERSIONS="${
-          mkAgentVersionsPathList claude-code-versions agentVersions.claude-code
-        }"
-        export AH_INSTALLED_CODEX_VERSIONS="${
-          mkAgentVersionsPathList codex-versions agentVersions.codex
-        }"
+        export AH_INSTALLED_CLAUDE_CODE_VERSIONS="${mkAgentVersionsPathList claude-code-versions agentVersions.claude-code}"
+        export AH_INSTALLED_CODEX_VERSIONS="${mkAgentVersionsPathList codex-versions agentVersions.codex}"
       '';
 
       # Yarn plugins

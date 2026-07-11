@@ -1,3 +1,8 @@
+/*
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
 /* stackable_linux_bodypatch.c — VENDORED from nim-stackable-hooks, plus a
  * SBI-H4c rel32-relocation extension.
  *

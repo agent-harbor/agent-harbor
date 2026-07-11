@@ -17,7 +17,7 @@ wrapper class `wE$` just forwards frames (`send(H){this.#H.send(H)}` and re-emit
 `open/message/close/error` unchanged). There is **no BARE engine framing** on amp's
 thread path. The engine tagged-union decoder (`Init`/`ActionResponse`/`Event`/`Error`,
 BARE-encoded, class near byte 0 of the threadactor line, methods `#y`/`#z`/`#k`) is a
-*different, unused-for-thread* transport.
+_different, unused-for-thread_ transport.
 
 The amp thread-actor transport class is `jT` (byte 76552). It sets
 `threadActorTransport ?? "json-rpc"` (default json-rpc). Its outbound path:
@@ -49,7 +49,7 @@ response), or plain notifications otherwise.
 2. `POST /api/internal?loadPlugins` → `{ ok:true, result:[] }`.
 3. `POST /api/thread-actors` body `{executorType:"local-client",agentMode:"smart"}` →
    MUST return `{ threadId, wsToken, ownerUserId, threadVersion:<number>, usesDtw?,
-   usesThreadActors?, executorType?, agentMode? }`. amp throws if threadId/wsToken
+usesThreadActors?, executorType?, agentMode? }`. amp throws if threadId/wsToken
    missing or ownerUserId missing or threadVersion not a number.
 
 ## RivetKit engine endpoint / metadata / gateway URL
@@ -57,23 +57,23 @@ response), or plain notifications otherwise.
 RivetKit client base endpoint = `<AMP_URL origin>` with `pathname="/actors"`. Then:
 
 4. `GET /actors/metadata?namespace=default` → `{ clientEndpoint, clientNamespace?,
-   clientToken? }`. `clientEndpoint` overrides where amp dials the gateway WS
+clientToken? }`. `clientEndpoint` overrides where amp dials the gateway WS
    (`this.#H.endpoint = $.clientEndpoint`). Return `clientEndpoint` = the same
    AMP_URL/actors base so amp keeps dialing us.
 
 5. Gateway WS upgrade (the raw path, built by `EE$`→`openWebSocket`→`yE$`):
    `GET /actors/gateway/threadActor/websocket/?rvt-namespace=default&rvt-method=get&
-   rvt-key=<threadId>&rvt-skip-ready-wait=true`  (method=get; getOrCreate adds
+rvt-key=<threadId>&rvt-skip-ready-wait=true` (method=get; getOrCreate adds
    rvt-runner/rvt-input/rvt-crash-policy). Connection params (`{apiKey, threadId,
-   executorClientId, transport:"json-rpc"}`) ride as WS subprotocols, not query on this
+executorClientId, transport:"json-rpc"}`) ride as WS subprotocols, not query on this
    path. `rvt-input` may also carry them base64url.
 
    **WS subprotocols requested by amp** (function `rlH`, constants confirmed):
-   - `rivetkit`                              (NC$)
-   - `rivet_encoding.bare`                   (wC$ + encoding; hardcoded "bare")
-   - `rivet_skip_ready_wait`                 (kC$, present because skipReadyWait:true)
-   - `rivet_conn_params.<urlencoded JSON>`   (bC$ + encodeURIComponent(JSON.stringify(params)))
-   (target/actor/token subprotocols only added when directActorId is set — not here.)
+   - `rivetkit` (NC$)
+   - `rivet_encoding.bare` (wC$ + encoding; hardcoded "bare")
+   - `rivet_skip_ready_wait` (kC$, present because skipReadyWait:true)
+   - `rivet_conn_params.<urlencoded JSON>` (bC$ + encodeURIComponent(JSON.stringify(params)))
+     (target/actor/token subprotocols only added when directActorId is set — not here.)
 
    The server MUST accept the upgrade. Echoing the `rivetkit` subprotocol in
    Sec-WebSocket-Protocol is the safe choice. After upgrade the socket is a transparent
@@ -83,6 +83,7 @@ RivetKit client base endpoint = `<AMP_URL origin>` with `pathname="/actors"`. Th
 ## Thread-actor message set (Zod schemas, decoded from line 245277)
 
 Client→server (`client_*` and `executor_*`), examples:
+
 - `executor_connect { type, clientId, handshakeSeq?, capabilities, executorType? }`
 - `executor_tools_register { type, tools:[...] }`
 - `executor_tools_bootstrap_complete { type, ok, error? }`
@@ -90,10 +91,11 @@ Client→server (`client_*` and `executor_*`), examples:
 - `executor_tool_lease_ack { type, toolCallId }`
 - `executor_tool_result { type, toolCallId, run, workspaceChanged? }`
 - `client_append_user_msg { type, content, messageId, agentMode?, ... }`
-- `client_tool_approval_response { type, toolCallId, accepted, input? }`  ← the approval answer
+- `client_tool_approval_response { type, toolCallId, accepted, input? }` ← the approval answer
 
 Server→client events (union `Nl`), examples we care about:
-- `tool_approval_queue { type, approvals:[ approval ] }`  ← triggers the native TUI
+
+- `tool_approval_queue { type, approvals:[ approval ] }` ← triggers the native TUI
 - `executor_tool_lease { ... }` / `executor_tool_lease_revoked { type, toolCallId, reason }`
 - `executor_tool_approval_response { type, toolCallId, accepted, input? }`
 - `delta { type, messageId, role:"assistant", blocks?, state, ... }`
@@ -139,14 +141,14 @@ This amp build is NEWER than the earlier probe and adds a **userActor** gate:
      2 `ActionResponse{id:u64,output:data}`, 3 `Event{name:str,args:data}`
    - ToServer: 0 `ActionRequest{id:u64,name:str,args:data}`,
      1 `SubscriptionRequest{eventName:str,subscribe:bool}`
-   BARE primitives: tag/bool = 1 byte; string/data = uvarint(len)+bytes; u64 = LEB128
-   varint; `args`/`output`/`metadata` are BARE `data` blobs (app-level CBOR — an
-   empty array is CBOR `0x80`). Implemented in `src/bare_engine.rs` (unit-tested).
-   The WS subprotocol constant is **`rivet`** (not "rivetkit"): amp requests
-   `[rivet, rivet_encoding.bare, (rivet_skip_ready_wait), rivet_conn_params.<urlenc JSON>]`.
-   On connect: server sends `Init`; amp then sends `SubscriptionRequest
-   threadStatusUpdated` and `ActionRequest getRecentThreads` — reply with
-   `ActionResponse{output: cbor []}` and amp proceeds.
+     BARE primitives: tag/bool = 1 byte; string/data = uvarint(len)+bytes; u64 = LEB128
+     varint; `args`/`output`/`metadata` are BARE `data` blobs (app-level CBOR — an
+     empty array is CBOR `0x80`). Implemented in `src/bare_engine.rs` (unit-tested).
+     The WS subprotocol constant is **`rivet`** (not "rivetkit"): amp requests
+     `[rivet, rivet_encoding.bare, (rivet_skip_ready_wait), rivet_conn_params.<urlenc JSON>]`.
+     On connect: server sends `Init`; amp then sends `SubscriptionRequest
+threadStatusUpdated` and `ActionRequest getRecentThreads` — reply with
+     `ActionResponse{output: cbor []}` and amp proceeds.
 
 3. **First-run welcome.** Interactive amp shows a "Welcome to Amp / Space to
    continue" splash that must be dismissed (Space) before the prompt is usable.
@@ -160,16 +162,16 @@ This amp build is NEWER than the earlier probe and adds a **userActor** gate:
    `executor_tools_bootstrap_complete`, and finally **`client_append_user_msg`** with
    the user's text.
 
-5. **Server→client frames MUST carry `jsonrpc:"2.0"`.** JSON-RPC *responses* without
+5. **Server→client frames MUST carry `jsonrpc:"2.0"`.** JSON-RPC _responses_ without
    it are dropped ("Failed to decode received server message") and the executor
-   bootstrap stalls. The response to the `executor_connect` REQUEST *is* the
+   bootstrap stalls. The response to the `executor_connect` REQUEST _is_ the
    `executor_connected` payload (`{executorId, registeredToolCount, guidanceInventory,
-   resumeBootstrap, rejectedTools}`) — amp reads `C.guidanceInventory`/`C.resumeBootstrap`
+resumeBootstrap, rejectedTools}`) — amp reads `C.guidanceInventory`/`C.resumeBootstrap`
    off the RPC result.
 
 6. **Approval object schema (YlH), corrected & schema-valid live:**
    `{ id:str, toolCallId: "TU-<...>" (template literal!), toolName:str,
-   args:record, reason?:str, context: "thread"|"subagent", timestamp:number }`.
+args:record, reason?:str, context: "thread"|"subagent", timestamp:number }`.
    Sent inside `tool_approval_queue{approvals:[...]}`. With the wrong shape amp
    silently drops the whole frame (Zod). We got this accepted with zero decode
    failures.
@@ -184,16 +186,16 @@ thread-client resolves `role="executor"` and `oc$` (`transport.state==="connecte
 reasons, each fixed:
 
 1. **Wrong surface.** `tool_approval_queue`→`toolApprovalQueue$`/`pendingApprovals`
-   feeds the OBSERVER's read-only view of a *remote* executor's approvals; it does
+   feeds the OBSERVER's read-only view of a _remote_ executor's approvals; it does
    NOT drive the native modal. The native `ui.select({title:"Approval Required",
-   options:["Allow Once",…]})` (`T$L`) is fired by amp's LOCAL executor permission
+options:["Allow Once",…]})` (`T$L`) is fired by amp's LOCAL executor permission
    gate `B$L`, registered as `H.on("tool.call", …)`. So the server must make amp's
    executor RUN a tool. The correct server→client event is **`tool_lease`** (schema
    `U1$`: `type`, `toolCallId`=`TU-`+22 alnum, `toolName`, `args`, `messageId`=`M-`+
    22 alnum). amp then `handleToolLease`→`invokeTool`→`tool.call`→permission gate.
 
 2. **Events were dropped by the inbound parser.** amp's `onRawMessage` runs `cc$`
-   FIRST: any frame WITHOUT a `method` field is treated as a JSON-RPC *response* and
+   FIRST: any frame WITHOUT a `method` field is treated as a JSON-RPC _response_ and
    dropped (no matching pending id). Raw `{type:…}` events therefore never reach
    `handleServerMessage`. Server→client events MUST be JSON-RPC **notifications**
    `{jsonrpc:"2.0", method:"<type>", params:{…}}` so `Sc$` routes them through

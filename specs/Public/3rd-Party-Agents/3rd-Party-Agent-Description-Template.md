@@ -201,7 +201,7 @@ optional extras — CI enforces most of them. See
      `recognize_approval_prompt` fallback heuristic. A real per-agent golden is
      tracked/pending.
    - **NoNativeTuiSurface** — the agent asks only over a tool result / schema-form
-     (no scrapeable TUI layout); `recognize` returns `None`. Never fake a
+     (no TUI layout available to scraping); `recognize` returns `None`. Never fake a
      recognizer to avoid a `None`.
 
 5. **Golden screen (for StructuredChoice agents).** Add a real captured (or

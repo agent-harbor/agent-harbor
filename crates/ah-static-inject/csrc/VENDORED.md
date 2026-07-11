@@ -90,7 +90,7 @@ into a trampoline / hook page. This was required because real grok's musl
 (diag 11 UNSUPPORTED_INSTRUCTION → patched=0).
 
 - **Provenance:** the displacement-rebase arithmetic (`new_disp = old_disp +
-  (orig_addr - tramp_addr)`, algebraically the Detours `AdjustTarget` identity)
+(orig_addr - tramp_addr)`, algebraically the Detours `AdjustTarget` identity)
   and the `fits_int32` fit-check are copied from Metacraft Labs' MIT-licensed
   `nim-stackable-hooks/src/stackable_hooks/inline_hook/windows/rel32_fixup.c`
   (+ `.h`) — the same MIT→AGPL one-way-compatible inclusion as the rest of this
@@ -106,7 +106,7 @@ into a trampoline / hook page. This was required because real grok's musl
   relocated tail, so the `call __syscall_ret` must reach musl's real
   `__syscall_ret` from the hook page — which the relocation guarantees and a
   musl-fixture passthrough test (`hybrid_scan_patch.rs
-  ::h4c_call_rel32_passthrough_replays_correctly`) proves end-to-end.
+::h4c_call_rel32_passthrough_replays_correctly`) proves end-to-end.
 - **Fail-loud:** a displacement that no longer fits (rel32 > ±2 GB, or a rel8
   target moved out of ±127) returns UNSUPPORTED_INSTRUCTION rather than emitting
   a silently-wrong branch.

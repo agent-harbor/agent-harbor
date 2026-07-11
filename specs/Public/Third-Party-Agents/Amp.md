@@ -21,7 +21,7 @@ Agent Harbor's SSH remote-session integration; see
 **Status: BLOCKED at the provider-MITM layer — the proxy does not yet emulate amp's
 proprietary provider transport. Every layer below it is viable.**
 
-The lower layers are favourable: amp runs on the host, and its **shim-injection**
+The lower layers are favorable: amp runs on the host, and its **shim-injection**
 and **command-routing** layers are sound — the real `amp-cli` is
 **route-everything-viable**, a single Bun single-executable application that does
 **not** relaunch its runtime and self-execs only benign, remote-safe probes
@@ -42,7 +42,7 @@ reached**, even though each would work on its own.
 Amp does not talk to a standard chat-completions endpoint. Reverse-engineered by
 driving the real `amp-cli` against a local capture, its provider protocol is:
 
-- **HTTP handshake (emulatable):**
+- **HTTP handshake (can be emulated):**
   - `POST /api/internal?getUserInfo` → a user object whose email ends `@ampcode.com`
     (or set `AMP_EXECUTOR=1`) to unlock headless `-x` execution.
   - `POST /api/internal?loadPlugins` → a plugins array.

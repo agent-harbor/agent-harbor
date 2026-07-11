@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """Drive real amp under a PTY against the POC backend, capture output."""
 import os, sys, pty, select, time, subprocess
 

@@ -349,9 +349,9 @@ fi
 # clang-as-cc on POSIX (which is where 438b62a8c's macOS interpose fix
 # originally needed the clang backend).
 if [ "$is_windows" = "1" ]; then
-	nim_cc_flags=(--lib:"$repo_root/lib" --cc:gcc --nimcache:"$nimcache_dir")
+  nim_cc_flags=(--lib:"$repo_root/lib" --cc:gcc --nimcache:"$nimcache_dir")
 else
-	nim_cc_flags=(--lib:"$repo_root/lib" --cc:clang --clang.exe:cc --clang.linkerexe:cc --nimcache:"$nimcache_dir")
+  nim_cc_flags=(--lib:"$repo_root/lib" --cc:clang --clang.exe:cc --clang.linkerexe:cc --nimcache:"$nimcache_dir")
 fi
 "$stage0_cmd" c --noNimblePath --skipUserCfg --skipParentCfg --hints:off "${nim_cc_flags[@]}" koch
 ah_phase_end

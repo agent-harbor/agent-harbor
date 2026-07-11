@@ -1,3 +1,6 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
 name: Native TUI AskUserQuestion Question E2E
 description: Real Claude Code (native TUI) renders a genuine single_choice AskUserQuestion question; the M12 pipe detects, parks, answers via injected keystrokes, and the same real agent continues. AskUserQuestion is available in Claude's default mode (no Plan-mode entry needed), unlike Codex request_user_input.
 tags: [e2e, live, agent-question, aqa, m14, native-tui]

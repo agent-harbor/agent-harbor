@@ -59,7 +59,7 @@ extracts the reusable raw-syscall / trampoline / `0f 05` scanner primitives.
 ## Approach (this spec — Linux)
 
 Adopt the **ptrace suspended-start bootstrap** because it preserves our entire
-passthrough architecture: only the *loading mechanism* changes; once the shim's
+passthrough architecture: only the _loading mechanism_ changes; once the shim's
 constructor runs inside grok, the existing `execve`/`posix_spawn` rewrite and
 allowlist logic run unchanged.
 
@@ -87,10 +87,10 @@ For grok we need to catch grok's **exec of its shell tool** (grok runs
 `printf … > marker; …; cat marker`) and rewrite it to route the whole `sh -c '…'`
 (builtin write included) to the remote command-exec daemon.
 
-**Critical correction (2026-07-09):** the LD_PRELOAD shim catches `execve` by
-**symbol interposition** (overriding the PLT entry) — but a *static* binary has no
+**Critical correction (2026-07-09):** the LD*PRELOAD shim catches `execve` by
+**symbol interposition** (overriding the PLT entry) — but a \_static* binary has no
 PLT and issues `execve` as a **raw syscall** from its in-image static libc.
-Injecting our runtime (SBI-M1..M3) makes our *code* resident, but it does **not**
+Injecting our runtime (SBI-M1..M3) makes our _code_ resident, but it does **not**
 by itself let us catch grok's `execve`: there is no symbol to interpose. Catching a
 static binary's syscalls requires one of:
 
@@ -111,7 +111,7 @@ static binary's syscalls requires one of:
   bookkeeping. This is the MCR `program_syscall_scan` / seccomp territory.
 
 Either way, the **syscall-trapping layer is on grok's critical path**, not optional.
-Raw file-mutating syscalls grok issues *without* a shell remain out of v1 scope
+Raw file-mutating syscalls grok issues _without_ a shell remain out of v1 scope
 (they are caught for free by mechanism (a)/(b) once the exec is routed to a shell on
 the remote).
 
@@ -151,18 +151,19 @@ a **kernel-boundary trap is the backstop** that catches whatever the scan missed
 only pay the backstop's cost on missed sites, so the common path never traps.
 
 Mechanism:
+
 1. **Inject** the shim (SBI-M1..M3).
 2. **Scan + body-patch** all reachable `0f 05` syscall sites in the target's `.text`
    (classify by the preceding `mov eax, <nr>`; patch each prologue/site with a jump
    to a per-nr hook; build an instruction-aware **trampoline** to re-issue the
    original via an allowlisted PC). Primary interception, in-process.
 3. **Arm a seccomp-BPF backstop** with a **PC-range allowlist** (shim code +
-   trampolines/re-issue stubs → `RET_ALLOW`). Any *other* (missed) syscall is routed
+   trampolines/re-issue stubs → `RET_ALLOW`). Any _other_ (missed) syscall is routed
    by syscall **nr**:
    - non-exec (openat/connect/…) → **`RET_TRAP` → in-process `SIGSYS` handler** (no
      address-space replacement, so no handler-reset problem);
    - `execve`/`execveat` → **thin external notifier** (`seccomp` →
-     `PTRACE_EVENT_SECCOMP` / `SECCOMP_RET_USER_NOTIF`) woken *only* on a missed exec
+     `PTRACE_EVENT_SECCOMP` / `SECCOMP_RET_USER_NOTIF`) woken _only_ on a missed exec
      (the `execve` stub is a single unique site the scan reliably hits, so this
      essentially never fires — it exists purely for version-drift robustness). This
      is required because a rewritten `execve` resets the in-process `SIGSYS` handler
@@ -178,11 +179,13 @@ Advantages over the shipped exec-supervisor: near-zero steady-state overhead (no
 > (H2) and the non-exec file/`connect`/sudo in-process policies (H5) are proven on
 > static-pie musl fixtures; the shipped `ExecSupervisor` / `ah agent static-supervise`
 > / default `static-syscall-interception-method` (`AH_STATIC_SYSCALL_INTERCEPTION_METHOD`)
-> + dynamic-agent paths are unchanged. H5's non-exec
-> interposition is a per-patched-site capability (see the H5 milestone below for the
-> honest grok-applicability + multithreaded-backstop notes).
+>
+> - dynamic-agent paths are unchanged. H5's non-exec
+>   interposition is a per-patched-site capability (see the H5 milestone below for the
+>   honest grok-applicability + multithreaded-backstop notes).
 
 Milestones:
+
 - **SBI-H1 — scanner + body-patcher + trampoline** (in the injected shim): scan
   `.text` for `0f 05`, classify by nr, patch, and re-issue via an allowlisted
   trampoline. Prove in-process capture of `execve` + `openat` on a static-pie musl
@@ -249,14 +252,14 @@ Milestones:
 macOS has no `PTRACE_SYSCALL`-style pre-syscall stop, no seccomp, and no
 `EXC_SYSCALL`; interception there is dyld-symbol-level (`__DATA,__interpose` /
 fishhook / `mach_vm_remap` body-patch), which a static or non-symbol-routed `svc`
-bypasses. Cross-process injection of an *unmodified* binary
+bypasses. Cross-process injection of an _unmodified_ binary
 (`posix_spawn(START_SUSPENDED)` + `task_for_pid` + `mach_vm_write` +
 `thread_set_state`) exists but requires the **private, un-shippable**
 `com.apple.private.thread-set-state` entitlement plus SIP-off plus the target
 carrying `get-task-allow` — so it does not apply to stock hardened agents. The
 endorsed macOS options are **cooperative compile-time linking** (needs build
 control we lack for third-party agents) or the higher-level **EndpointSecurity**
-`AUTH_EXEC` events (observe/allow/deny, but cannot *rewrite* an exec).
+`AUTH_EXEC` events (observe/allow/deny, but cannot _rewrite_ an exec).
 
 **Decision:** static-binary command interception is a **Linux-only** capability.
 On macOS, LD_PRELOAD-immune agents remain limited (documented per-agent under

@@ -98,7 +98,7 @@
       lists in `toolchain-versions.env`, (b) adds the corresponding
       `_SHA256_*` entries for the new archive hashes.
 
-*** Verification (required tests)
+*** Verification
 
     - `scripts/discover-agent-versions` unit-tested against a
       recorded GitHub Releases API JSON fixture (checked in under
@@ -146,7 +146,7 @@
       of installed version directories (absolute paths).  This is what
       the test matrix consumes.
 
-*** Verification (required tests)
+*** Verification
 
     - Manual: sync with two versions in the list; verify both
       directories exist and both `claude.exe` binaries run
@@ -190,7 +190,7 @@
       / `AH_INSTALLED_CODEX_VERSIONS` from the dev shell hook, same
       shape as M2.
 
-*** Verification (required tests)
+*** Verification
 
     - `nix build .#tools` succeeds with a two-version list.
     - `nix develop` prints both `claude-<ver>` and `codex-<ver>`
@@ -243,7 +243,7 @@
       shim that emits one `#[test] fn foo_<ver>()` per version.  Grep
       first — the project may already have similar plumbing.
 
-*** Verification (required tests)
+*** Verification
 
     - Each installed version shows up as its own passing sub-test.
     - Removing a per-version archive dir makes THAT sub-test fail
@@ -282,7 +282,7 @@
       describing the recipe usage and the rare cases where a re-record
       is needed (upstream tool metadata change vs a version bump).
 
-*** Verification (required tests)
+*** Verification
 
     - Recorder unit test with a stubbed CLI that writes a canned
       response; test asserts the recorder produces the same
@@ -300,7 +300,7 @@
 
 ** M6: Remove the version-drift skip and land the closing coverage gate
    :PROPERTIES:
-   :status: completed pending CI wiring
+   :status: completed
    :depends_on: M4, M5
    :completed_at: 2026-07-11
    :completed_sha: TODO-M6-SHA
@@ -324,7 +324,7 @@
       cross-reference this milestone as the resolution of the
       version-drift skip introduced in `e987de0c7`.
 
-*** Verification (required tests)
+*** Verification
 
     - Full `sandbox_path_classes` and `session_file_agreement`
       suites pass on Windows + Linux + macOS with the current
@@ -343,7 +343,7 @@
 
 ** M7: Extend the star topology's RESUME arm to iterate every installed version
    :PROPERTIES:
-   :status: pending
+   :status: planned
    :depends_on: M4
    :END:
 
@@ -400,7 +400,7 @@
       dir today, no change is needed — otherwise add the second-shape
       check.
 
-*** Verification (required tests)
+*** Verification
 
     - Each installed version shows up as its own passing sub-test in
       BOTH matrices (`session_file_agreement_...` AND
@@ -426,7 +426,7 @@
 
 ** M8: Daily CI workflow that keeps the version lists current
    :PROPERTIES:
-   :status: pending
+   :status: planned
    :depends_on: M1, M2, M3, M5, M6
    :END:
 
@@ -527,7 +527,7 @@
        daily workflow's PR interacts with the manual archive
        recording step.
 
-*** Verification (required tests)
+*** Verification
 
     - `python3 scripts/test_update_agent_versions.py` — all four
       cases pass.

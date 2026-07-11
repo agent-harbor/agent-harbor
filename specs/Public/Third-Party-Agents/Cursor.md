@@ -21,7 +21,7 @@ shell tool is delivered inside an `ExecServerMessage`:
 
 Cursor's `LocalShellExecutor.execute` **requires** the `ShellArgs.parsing_result`
 (field 8, a `ShellCommandParsingResult`) to be present; without it, cursor bails
-with `spawnError("Parsing result is required")` *before* it would honour
+with `spawnError("Parsing result is required")` _before_ it would honour
 skip-approval — which is why the write tool ran but the shell tool was inert until
 the proxy began emitting `parsing_result`. (`WriteArgs` has no such guard.)
 
@@ -49,7 +49,7 @@ Two cursor-specific pieces were required beyond the standard allowlist model:
    `&&` chain aborted before the actual command ran. The daemon now provisions fd 3
    (readable, immediate EOF) and fd 4 (writable sink) to every routed command via a
    POSIX-`sh` prologue (`exec 3</dev/null 4>/dev/null; exec "$@"`) that
-   re-establishes the descriptors *inside* the child — after `portable-pty`'s
+   re-establishes the descriptors _inside_ the child — after `portable-pty`'s
    `close_random_fds()` runs — then execs the original argv in place. Cursor's
    harness now degrades gracefully (`snap=""`, `dump_bash_state` discarded) and the
    real command runs on the remote filesystem. Agents that don't use fds 3/4 ignore
