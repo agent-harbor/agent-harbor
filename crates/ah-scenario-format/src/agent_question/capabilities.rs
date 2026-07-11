@@ -378,8 +378,45 @@ pub const REGISTRY: &[AgentCapability] = &[
         surfaced_over: &[QuestionTransport::Acp, QuestionTransport::Native],
         request_permission_gate: false,
     },
-    // The ACP build (v0.16.1-acp) does not surface AskUserQuestion: no genuine
-    // question capability there. request_permission is the approval gate.
+    // claude-agent-acp adapter builds (v0.32.0-acp+) embed a modern Claude Code
+    // CLI (>= 2.1.119, pinned via CLAUDE_CODE_EXECUTABLE) whose `AskUserQuestion`
+    // tool exists in the model's tool set — so this capability describes the tool's
+    // NOMINAL surface (like the Gemini `ask_user` entry) and lets the proxy SERVE
+    // the genuine `AskUserQuestion` tool call for reproduction. However, the ACP
+    // round-trip is an EVIDENCED BLOCKER: verified first-hand driving
+    // claude-agent-acp 0.32.0 over its ACP server against the mock LLM (captured
+    // first-hand from the ACP session/update stream, see
+    // `e2e_claude_question_round_trip`), the adapter
+    // does NOT route the question to the client as an answerable request — it
+    // surfaces it only as an informational `session/update` (`tool_call` →
+    // `tool_call_update`, `kind: "other"`, no answerable `session/request_permission`
+    // and no custom method) and the tool then FAILS inside claude with
+    // "AskUserQuestion exists but is not enabled in this context". `surfaced_over`
+    // records the tool's nominal ACP presence (mirroring the Gemini entry, whose
+    // ACP round-trip is likewise a documented blocker); the un-answerability is
+    // documented at the test level via the `#[ignore]`d `e2e_claude_question_round_trip`.
+    AgentCapability {
+        agent: QuestionAgent::Claude,
+        versions: VersionScope::Exact(&["v0.32.0-acp"]),
+        question_tool: Some("AskUserQuestion"),
+        mechanism: Some(QuestionMechanism::QuestionTool {
+            tool_name: "AskUserQuestion",
+        }),
+        supported_kinds: &[
+            QuestionKind::SingleChoice,
+            QuestionKind::MultiChoice,
+            QuestionKind::FreeForm,
+        ],
+        plan_mode_only: false,
+        max_questions: 4,
+        option_descriptions: true,
+        header_char_limit: None,
+        transport: Some(AnswerTransport::ToolResult),
+        surfaced_over: &[QuestionTransport::Acp, QuestionTransport::Native],
+        request_permission_gate: false,
+    },
+    // The older ACP build (v0.16.1-acp) does not surface AskUserQuestion: no
+    // genuine question capability there. request_permission is the approval gate.
     AgentCapability {
         agent: QuestionAgent::Claude,
         versions: VersionScope::Exact(&["v0.16.1-acp"]),

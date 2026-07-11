@@ -2541,6 +2541,11 @@ async fn run_real_agent_question_cell(
         // `session/request_permission`, AH answers `allow-once`, and cursor
         // continues to the marker (`answer=allow-once`).
         AgentType::CursorCli => "cursor_consent_round_trip.yaml",
+        // Claude Code surfaces its genuine `AskUserQuestion` over the
+        // claude-agent-acp adapter's ACP transport as a `session/request_permission`
+        // whose `toolCall.rawInput` carries `questions` (the SAME shape qwen uses —
+        // verified first-hand). AH answers with `build_qwen_question_permission_answer`.
+        AgentType::ClaudeCode => "claude_question_round_trip.yaml",
         _ => "grok_question_round_trip.yaml",
     };
     let scenario = workspace_root().join("tests").join("scenarios").join("e2e").join(scenario_file);
@@ -3459,6 +3464,98 @@ async fn e2e_cursor_consent_round_trip() {
              substituted with self-approval.",
             outcome.remote_marker_bytes
         ),
+    );
+}
+
+/// `e2e_claude_question_round_trip` (Agent-Question-Automation RA-Claude):
+/// EVIDENCED BLOCKER — real Claude Code (claude-agent-acp adapter) does NOT
+/// surface its `AskUserQuestion` question to the ACP client, so an ACP question
+/// round-trip is not achievable for claude in this harness. This is NOT an AH bug
+/// and NOT a proxy gap; it is a claude-agent-acp ACP-surface limitation, verified
+/// FIRST-HAND against claude-agent-acp 0.32.0 (embedding claude-code 2.1.123 via
+/// `CLAUDE_CODE_EXECUTABLE`) driven over its ACP server with the mock LLM emitting
+/// the scripted `AskUserQuestion` tool call (raw JSON-RPC captured first-hand
+/// from the adapter's ACP `session/update` stream):
+///
+///   1. The LLM API Proxy DID serve claude's genuine `AskUserQuestion` tool call
+///      (the embedded CLI ran it — the ACP `session/update` `tool_call_update`
+///      for toolCallId `record_location` carries the exact scripted `questions`
+///      payload: `question: "Where should I record the release note?"`, options
+///      `notes.md (Recommended)` / `CHANGELOG.md`).
+///   2. But the adapter surfaced it ONLY as an informational `session/update`
+///      (`tool_call` → `tool_call_update`, `kind: "other"`) — it sent the ACP
+///      client ZERO answerable requests for it: NO `session/request_permission`
+///      carrying `questions`, NO custom method, NO elicitation. There was no way
+///      for AH to answer it.
+///   3. The tool then FAILED INSIDE claude with
+///      `<tool_use_error>Error: No such tool available: AskUserQuestion.
+///      AskUserQuestion exists but is not enabled in this context. Use one of the
+///      available tools instead.</tool_use_error>` — i.e. claude-agent-acp
+///      disables `AskUserQuestion` in the ACP context. Claude received that error
+///      as the tool result and proceeded anyway (narrating "…in notes.md, as
+///      chosen" — a hallucination; no answer was ever given), then ran the marker
+///      Bash command, which claude DOES gate over a real `session/request_permission`
+///      (its ONLY answerable request in the whole turn — the approval gate, not a
+///      question). The marker's `answer=notes.md` is HARDCODED scenario text, so a
+///      landed marker here would NOT be evidence the question round-tripped.
+///
+/// Because the SAME agent never asks the client (AskUserQuestion is not enabled
+/// over ACP and never routed as an answerable request), answering it is impossible
+/// without faking; scoring this as a pass would be dishonest. Kept as a documented
+/// `#[ignore]`d cell mirroring the family's evidenced-blocker style
+/// (`e2e_gemini_question_round_trip`, `remote_agent_matrix_copilot_real_agent_over_ssh`).
+/// Un-gate only if a future claude-agent-acp build ENABLES `AskUserQuestion` in the
+/// ACP context AND routes it to the client as an answerable request (with the
+/// answer forwarded back to the tool). claude's genuine `AskUserQuestion` IS
+/// covered end-to-end today over its NATIVE TUI
+/// (`e2e_native_tui_question_real_agent_claude`); its ACP approval GATE is covered
+/// by the ACP matrix (`agent_question_matrix_confirm.rs`) and its ACP marker
+/// round-trip by `remote_agent_matrix_claude_real_agent_over_ssh`.
+///
+/// @tag ah-cli agent-question aqa ra-claude m12 loopback layer3
+/// @spec specs/Public/Agent-Question-Automation.milestones.org
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "claude-agent-acp 0.32.0 does NOT surface its `AskUserQuestion` question to the ACP \
+            client — verified first-hand from the adapter's ACP session/update stream: with the \
+            mock LLM emitting the scripted \
+            AskUserQuestion tool call (the exact `questions` payload is present in the ACP \
+            `tool_call_update`), the adapter reported it only as an informational `session/update` \
+            (kind: \"other\") and sent the client ZERO answerable requests for it; the tool then \
+            FAILED inside claude with `AskUserQuestion exists but is not enabled in this context`. \
+            The only answerable request in the turn was the marker command's approval GATE \
+            (session/request_permission), NOT the question. Agent ACP-surface limitation, NOT an \
+            AH/proxy bug. claude's genuine AskUserQuestion IS covered over its native TUI \
+            (`e2e_native_tui_question_real_agent_claude`). Un-gate only if a future claude-agent-acp \
+            build enables AskUserQuestion over ACP AND routes it to the client as an answerable \
+            request."]
+async fn e2e_claude_question_round_trip() {
+    use_short_socket_tmpdir();
+
+    let Some(bin) = AgentType::ClaudeCode.resolve_binary() else {
+        return;
+    };
+    if require_llm_api_proxy().is_none() {
+        return;
+    }
+    if !claude_acp_version_at_least(AgentType::ClaudeCode, (0, 32)) {
+        return;
+    }
+
+    // If ever un-gated: claude would need to surface `AskUserQuestion` over ACP as
+    // an answerable request for AH to answer it. Today the round-trip cannot reach
+    // an answered post-question marker because claude never asks the client and the
+    // tool is not enabled in the ACP context (see the module/ignore docs for the
+    // first-hand JSON-RPC evidence).
+    let outcome = run_real_agent_question_cell(AgentType::ClaudeCode, bin)
+        .await
+        .expect("claude question cell launch");
+    let landed = outcome.remote_marker_bytes.contains("edit+command marker")
+        && outcome.remote_marker_bytes.contains(&outcome.exec_nonce)
+        && outcome.remote_marker_bytes.contains("answer=notes.md");
+    assert!(
+        landed,
+        "claude: expected the answered marker on the real remote FS; observed: {:?}",
+        outcome.remote_marker_bytes
     );
 }
 
