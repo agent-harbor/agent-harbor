@@ -31,12 +31,29 @@ pub enum PutOutcome {
 }
 
 /// A thin authenticated HTTP client for the platform vault object store.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct VaultSyncTransport {
     http: Client,
     base_url: Url,
     bearer: String,
     tenant_id: Option<String>,
+}
+
+// Manual `Debug` impl: `bearer` is a live platform JWT that grants access to
+// the caller's vault objects — the very material `server_error` already
+// scrubs from response bodies (see `REDACTED_RESPONSE_BODY`). A derived
+// `Debug` would print it verbatim in `{:?}` output, so any caller that
+// debug-formats a transport (a trace span field, an error chain rendering,
+// a panic backtrace) would leak the bearer. Redact the bearer while leaving
+// the non-secret transport-shape fields (base URL, tenant hint) visible.
+impl std::fmt::Debug for VaultSyncTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultSyncTransport")
+            .field("base_url", &self.base_url)
+            .field("bearer", &"[REDACTED]")
+            .field("tenant_id", &self.tenant_id)
+            .finish()
+    }
 }
 
 impl VaultSyncTransport {
@@ -238,6 +255,45 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         (base_url, touched, handle)
+    }
+
+    // Regression: `VaultSyncTransport` used to derive `Debug`, which
+    // formatted the `bearer: String` field verbatim. Any caller that
+    // debug-formatted a transport (a trace span, an error chain, a panic
+    // rendering) therefore leaked the live platform JWT into log sinks —
+    // the very kind of data `server_error` already scrubs from response
+    // bodies. The manual `Debug` impl MUST redact the bearer while
+    // preserving the non-secret transport shape (URL + tenant hint).
+    #[tokio::test]
+    async fn debug_redacts_bearer_token() {
+        let attack_bearer =
+            "eyJhbGciOiJIUzI1NiJ9.attack-vault-sync-bearer.should-not-leak-into-logs";
+        let transport = VaultSyncTransport::from_url("https://vault.example.test", attack_bearer)
+            .expect("build transport")
+            .with_tenant_id("acme");
+
+        for rendering in [format!("{transport:?}"), format!("{transport:#?}")] {
+            assert!(
+                !rendering.contains(attack_bearer),
+                "VaultSyncTransport Debug leaked bearer: {rendering}"
+            );
+            assert!(
+                rendering.contains("[REDACTED]"),
+                "VaultSyncTransport Debug must carry a redaction marker: {rendering}"
+            );
+            // Non-secret shape stays visible so operator diagnostics still work.
+            assert!(
+                rendering.contains("vault.example.test"),
+                "base URL must remain visible for diagnostics: {rendering}"
+            );
+            assert!(
+                rendering.contains("acme"),
+                "tenant hint must remain visible: {rendering}"
+            );
+        }
+
+        // Behaviour unchanged: bearer accessor still returns the raw token.
+        assert_eq!(transport.bearer(), attack_bearer);
     }
 
     #[tokio::test]

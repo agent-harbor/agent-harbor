@@ -46,7 +46,7 @@ use serde::{Deserialize, Serialize};
 /// Supports both API key and JWT authentication. JWT validation can be
 /// configured with strict security settings including issuer and audience
 /// validation.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct AuthConfig {
     /// API key for simple authentication (ApiKey header)
     pub api_key: Option<String>,
@@ -58,6 +58,28 @@ pub struct AuthConfig {
     /// Expected JWT audience(s). If set, tokens must have a matching `aud` claim.
     /// Multiple audiences can be specified for multi-service environments.
     pub jwt_audiences: Option<Vec<String>>,
+}
+
+// Manual `Debug` impl: the `api_key` (a full ApiKey capability) and
+// `jwt_secret` (the HS256 signing key for the entire deployment) are both
+// capability-bearing and MUST NOT appear in `{:?}` output. The derived
+// `Debug` would print them as `Some("sk-live-…")` / `Some("hs256-…")`,
+// leaking them into any log line, error rendering, or transcript that
+// formats an `AuthConfig`. Redact both while keeping the diagnostic
+// present/absent shape so a "no auth configured" misdeployment can still
+// be diagnosed at a glance.
+impl std::fmt::Debug for AuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthConfig")
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "jwt_secret",
+                &self.jwt_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("jwt_issuers", &self.jwt_issuers)
+            .field("jwt_audiences", &self.jwt_audiences)
+            .finish()
+    }
 }
 
 impl AuthConfig {
@@ -697,5 +719,66 @@ mod tests {
         let result = config.validate_api_key("any-key");
         assert!(result.is_err());
         assert!(format!("{}", result.unwrap_err()).contains("not configured"));
+    }
+
+    // Regression: `AuthConfig` used to derive `Debug`, which would render the
+    // configured API key and JWT signing secret verbatim in `{:?}` output.
+    // Any caller (a startup diagnostic, an axum extractor error trace, an
+    // `anyhow`-wrapped error propagation, etc.) that debug-formatted the
+    // config value therefore emitted the process-wide credentials into log
+    // sinks. The manual `Debug` impl MUST redact both fields while keeping
+    // their present/absent shape and the non-secret issuer/audience lists.
+    #[test]
+    fn debug_redacts_api_key_and_jwt_secret() {
+        let secret_api_key = "sk-live-attack-api-key-should-not-leak";
+        let secret_jwt = "hs256-attack-jwt-signing-secret-should-not-leak";
+
+        let config = AuthConfig {
+            api_key: Some(secret_api_key.to_string()),
+            jwt_secret: Some(secret_jwt.to_string()),
+            jwt_issuers: Some(vec!["issuer-a".to_string()]),
+            jwt_audiences: Some(vec!["audience-a".to_string()]),
+        };
+
+        for rendering in [format!("{config:?}"), format!("{config:#?}")] {
+            assert!(
+                !rendering.contains(secret_api_key),
+                "AuthConfig Debug leaked API key: {rendering}"
+            );
+            assert!(
+                !rendering.contains(secret_jwt),
+                "AuthConfig Debug leaked JWT secret: {rendering}"
+            );
+            assert!(
+                rendering.contains("[REDACTED]"),
+                "AuthConfig Debug must carry a redaction marker: {rendering}"
+            );
+            // Non-secret diagnostics stay visible so misconfigurations remain debuggable.
+            assert!(
+                rendering.contains("issuer-a"),
+                "issuer list must remain visible: {rendering}"
+            );
+            assert!(
+                rendering.contains("audience-a"),
+                "audience list must remain visible: {rendering}"
+            );
+        }
+    }
+
+    #[test]
+    fn debug_of_empty_auth_config_shows_none_without_leaking() {
+        let config = AuthConfig::default();
+        let rendering = format!("{config:?}");
+        // A default AuthConfig should render as unauthenticated, not as
+        // ambiguous [REDACTED] slots. This lets operators spot a deployment
+        // that silently accepts unauthenticated requests.
+        assert!(
+            rendering.contains("None"),
+            "empty auth config should show None: {rendering}"
+        );
+        assert!(
+            !rendering.contains("[REDACTED]"),
+            "no secret to redact: {rendering}"
+        );
     }
 }

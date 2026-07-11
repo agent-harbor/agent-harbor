@@ -51,10 +51,25 @@ pub struct SdkTokenClaims {
 }
 
 /// In-process signer/verifier for Manager SDK tokens.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SdkTokenIssuer {
     secret: Arc<Vec<u8>>,
     ttl_secs: i64,
+}
+
+// Manual `Debug` impl: `secret` is the HMAC signing key for every SDK token
+// the process ever mints, so anyone who reads it can forge manager-scoped
+// tokens for any task. The derived `Debug` would print `secret: Arc<Vec<u8>>`
+// as `[…numeric bytes…]`, leaking that key into any log, error rendering, or
+// panic backtrace that formats an `SdkTokenIssuer`. Keep the (non-secret)
+// TTL visible so operator diagnostics still work.
+impl std::fmt::Debug for SdkTokenIssuer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SdkTokenIssuer")
+            .field("secret", &"[REDACTED]")
+            .field("ttl_secs", &self.ttl_secs)
+            .finish()
+    }
 }
 
 impl SdkTokenIssuer {
@@ -438,5 +453,54 @@ mod tests {
         assert!(authorize_task_sdk_tail(&Method::PUT, "/loop-state").is_ok());
         let err = authorize_task_sdk_tail(&Method::PATCH, "/loop-state").unwrap_err();
         assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
+    }
+
+    // Regression: `SdkTokenIssuer` used to derive `Debug`, which formatted the
+    // wrapped `Arc<Vec<u8>>` HMAC signing key as its raw bytes. Anyone who
+    // reads the key can forge manager-scoped SDK tokens for any task, so a
+    // `debug!("issuer={issuer:?}")` in the middleware, a panic backtrace, or
+    // an error-chain rendering would compromise the whole SDK auth model.
+    // The manual `Debug` impl must redact the key while keeping the
+    // non-secret TTL visible.
+    #[test]
+    fn debug_redacts_hmac_signing_secret() {
+        let secret: Vec<u8> = b"attack-hmac-signing-key-should-not-leak".to_vec();
+        let secret_needle = std::str::from_utf8(&secret).expect("attack secret is ascii");
+        // Also assert the raw-byte-array shape (`[97, 116, ...]`) that
+        // `Vec<u8>` Debug would produce is absent, catching a future author
+        // who reintroduces `#[derive(Debug)]` on the struct.
+        let byte_needle = format!("{}", secret[0] as i32);
+
+        let issuer = SdkTokenIssuer::with_secret(secret.clone());
+
+        for rendering in [format!("{issuer:?}"), format!("{issuer:#?}")] {
+            assert!(
+                !rendering.contains(secret_needle),
+                "SdkTokenIssuer Debug leaked HMAC secret (ascii form): {rendering}"
+            );
+            // The first byte of `secret` is ASCII 'a' == 97 decimal. If the
+            // derived Debug were reintroduced, the vector would render as
+            // `[97, ...]`, so the presence of that leading token proves a
+            // raw-bytes leak. We accept the marker only inside `ttl_secs`
+            // rendering by looking for the byte-array `[` prefix directly.
+            assert!(
+                !rendering.contains(&format!("[{byte_needle}")),
+                "SdkTokenIssuer Debug leaked HMAC secret (byte form): {rendering}"
+            );
+            assert!(
+                rendering.contains("[REDACTED]"),
+                "SdkTokenIssuer Debug must carry a redaction marker: {rendering}"
+            );
+            assert!(
+                rendering.contains("ttl_secs"),
+                "ttl_secs must stay visible for diagnostics: {rendering}"
+            );
+        }
+
+        // The issuer must still mint and validate tokens after redaction —
+        // i.e. the manual Debug did not alter behaviour, only representation.
+        let token = issuer.mint_manager_token("task-debug").expect("mint token");
+        let claims = issuer.validate(&token).expect("validate token");
+        assert_eq!(claims.task_id, "task-debug");
     }
 }
