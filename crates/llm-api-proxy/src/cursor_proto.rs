@@ -36,6 +36,16 @@ pub struct CursorShellCommand {
     pub tool_call_id: String,
     pub command: String,
     pub expected_args: JsonValue,
+    /// Whether the emitted `ShellArgs` frame sets `skip_approval = true` (field
+    /// 12). `true` (the default) lets the non-interactive CLI + the self-approving
+    /// native `--print` path run the command without an approval round-trip. When
+    /// a scenario emits the shell tool with `skip_approval: false` AND the CLI
+    /// config is NOT `approvalMode: unrestricted`, cursor's
+    /// `shouldBlockShellCommand` raises `needsApproval` → over the ACP transport
+    /// this surfaces as a genuine `session/request_permission` request (the
+    /// RA-Cursor consent round-trip); over the native TUI it renders the on-screen
+    /// approval prompt.
+    pub skip_approval: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,7 +209,12 @@ pub fn encode_agent_shell_command(command: &CursorShellCommand) -> Vec<u8> {
     encode_string_field(&mut shell_args, 5, &command.command);
     let parsing_result = encode_shell_parsing_result(&command.command);
     encode_len_field(&mut shell_args, 8, &parsing_result);
-    encode_bool_field(&mut shell_args, 12, true);
+    // field 12 = skip_approval. Default `true` (self-approve, native `--print`
+    // path). A scenario can set it `false` to force cursor's approval gate — over
+    // ACP this becomes a genuine `session/request_permission`.
+    if command.skip_approval {
+        encode_bool_field(&mut shell_args, 12, true);
+    }
 
     let mut exec_message = Vec::new();
     encode_varint_field(&mut exec_message, 1, u64::from(command.exec_id));
@@ -337,6 +352,9 @@ fn parse_agent_shell_command(payload: &[u8]) -> Option<CursorShellCommand> {
         tool_call_id,
         command: command.clone(),
         expected_args: serde_json::json!({ "command": command }),
+        // Read-side parse (extracting cursor's OWN shell frame for the allowlist
+        // populator); the value is not re-encoded, so keep the neutral default.
+        skip_approval: true,
     })
 }
 
@@ -617,11 +635,18 @@ pub fn cursor_shell_from_openai_tool_call(
         return None;
     }
 
+    // A scenario forces cursor's genuine approval gate by emitting the shell tool
+    // with `"skip_approval": false` in its args (default `true` preserves the
+    // self-approving native `--print` marker path). Over ACP this makes cursor
+    // raise `session/request_permission`.
+    let skip_approval = args.get("skip_approval").and_then(|value| value.as_bool()).unwrap_or(true);
+
     Some(CursorShellCommand {
         exec_id,
         tool_call_id: id,
         command: command.clone(),
         expected_args: serde_json::json!({ "command": command }),
+        skip_approval,
     })
 }
 
@@ -1107,6 +1132,7 @@ mod tests {
             tool_call_id: "cursor-shell".to_string(),
             command: "sh -c 'printf marker > m.txt'".to_string(),
             expected_args: serde_json::json!({ "command": "sh -c 'printf marker > m.txt'" }),
+            skip_approval: true,
         };
         let frame = encode_agent_shell_command(&command);
         // outer server message field 2 = ExecServerMessage
@@ -1175,6 +1201,66 @@ mod tests {
         );
     }
 
+    /// `skip_approval: false` OMITS `ShellArgs` field 12 so cursor's
+    /// `shouldBlockShellCommand` raises `needsApproval` (over ACP: a genuine
+    /// `session/request_permission`) instead of self-approving — the RA-Cursor
+    /// consent round-trip. The rest of the frame is unchanged.
+    #[test]
+    fn encoded_shell_command_omits_skip_approval_when_gating() {
+        let command = CursorShellCommand {
+            exec_id: 3,
+            tool_call_id: "cursor-gate".to_string(),
+            command: "printf gate > g.txt".to_string(),
+            expected_args: serde_json::json!({}),
+            skip_approval: false,
+        };
+        let frame = encode_agent_shell_command(&command);
+        let exec = length_field(&frame, 2).expect("exec server message");
+        let shell_args = length_field(exec, 2).expect("shell_args field 2");
+        // field 12 (skip_approval) is ABSENT.
+        assert!(
+            !parse_proto_fields(shell_args)
+                .expect("shell_args fields")
+                .iter()
+                .any(|f| f.number == 12),
+            "gating shell frame must omit skip_approval (field 12)"
+        );
+        // parsing_result (field 8) is STILL present (mandatory) so the frame is
+        // delivered and the gate — not a spawnError — fires.
+        assert!(
+            length_field(shell_args, 8).is_some(),
+            "parsing_result stays present"
+        );
+    }
+
+    /// `cursor_shell_from_openai_tool_call` reads `skip_approval` from the scenario
+    /// tool args: default `true` (self-approve, native path), explicit `false`
+    /// forces the gate. This is how the committed `cursor_consent_round_trip.yaml`
+    /// scenario drives cursor's genuine approval.
+    #[test]
+    fn cursor_shell_reads_skip_approval_from_args() {
+        let default_call = serde_json::json!({
+            "id": "c1",
+            "function": { "name": "shell", "arguments": "{\"command\":\"echo hi\"}" }
+        });
+        assert!(
+            cursor_shell_from_openai_tool_call(&default_call, 1).unwrap().skip_approval,
+            "skip_approval defaults to true (self-approve) when absent"
+        );
+
+        let gating_call = serde_json::json!({
+            "id": "c2",
+            "function": {
+                "name": "shell",
+                "arguments": "{\"command\":\"echo hi\",\"skip_approval\":false}"
+            }
+        });
+        assert!(
+            !cursor_shell_from_openai_tool_call(&gating_call, 1).unwrap().skip_approval,
+            "skip_approval:false in the scenario args forces the gate"
+        );
+    }
+
     #[test]
     fn parses_agent_shell_commands_from_connect_stream() {
         let command = CursorShellCommand {
@@ -1185,6 +1271,7 @@ mod tests {
                       cat 'm12_marker.txt'"
                     .to_string(),
             expected_args: serde_json::json!({}),
+            skip_approval: true,
         };
         let mut body = Vec::new();
         body.extend(encode_connect_frame(

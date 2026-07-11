@@ -366,7 +366,7 @@ fn agent_self_execs_commands(binary: &std::path::Path) -> bool {
 /// (`AH_CMDTRACE_ALLOWLIST_SOCKET`); the command-trace shim rewrite-routes ONLY
 /// allowlisted commands (consume-on-match), leaving helpers local.
 ///
-/// Two agents are in this class:
+/// Three agents are in this class:
 ///   * **claude-agent-acp** (an embedded Claude Code CLI): self-execs its Bash
 ///     tool through a persistent shell. In addition to the allowlist it also
 ///     gets a Claude Code `PreToolUse` Bash hook (see
@@ -379,13 +379,22 @@ fn agent_self_execs_commands(binary: &std::path::Path) -> bool {
 ///     service while qwen's Node/git/ripgrep helpers stay local. Without this
 ///     classification the routing env is stripped (see [`spawn_and_initialize`])
 ///     and qwen's in-process shell child writes the marker to its LOCAL cwd.
+///   * **cursor-agent** (`cursor-agent acp`): its shell tool self-execs the
+///     command through a local bash-state-continuity harness (NOT ACP
+///     `terminal/create`), so the command-trace shim is the only interception
+///     point. Cursor also forks local launch helpers, so route-everything mis-routed
+///     the WHOLE process; the allowlist inserts ONLY the declared shell command
+///     (learned from the `session/request_permission` `toolCall.title`, which
+///     cursor sets to the backtick-wrapped command — see
+///     [`crate::acp_session::AcpAgentSession::maybe_append_allowlisted_command`])
+///     so only that command routes remote while cursor's helpers stay local.
 ///
 /// @spec specs/Public/SSH-Remote-Sessions.md §4.5
 pub fn agent_uses_command_allowlist(binary: &std::path::Path) -> bool {
     binary
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| n.contains("claude") || n.contains("qwen"))
+        .is_some_and(|n| n.contains("claude") || n.contains("qwen") || n.contains("cursor"))
 }
 
 /// Whether the agent is a Claude Code build that honors a `PreToolUse` Bash hook
@@ -413,12 +422,19 @@ mod agent_self_execs_tests {
     use std::path::Path;
 
     #[test]
-    fn qwen_and_claude_use_command_allowlist() {
+    fn qwen_claude_and_cursor_use_command_allowlist() {
         assert!(agent_uses_command_allowlist(Path::new("claude-agent-acp")));
         assert!(agent_uses_command_allowlist(Path::new(
             "/nix/store/abc/bin/qwen"
         )));
         assert!(agent_uses_command_allowlist(Path::new("qwen-code")));
+        // cursor-agent (`cursor-agent acp`) self-execs its shell tool through a
+        // local bash harness (not ACP terminal/create), so it needs the allowlist
+        // to route ONLY the declared command remote (RA-Cursor consent round-trip).
+        assert!(agent_uses_command_allowlist(Path::new("cursor-agent")));
+        assert!(agent_uses_command_allowlist(Path::new(
+            "/nix/store/abc/bin/cursor-agent"
+        )));
         // Delegating / self-exec-clean agents do NOT use the allowlist.
         assert!(!agent_uses_command_allowlist(Path::new("goose")));
         assert!(!agent_uses_command_allowlist(Path::new("codex-acp")));

@@ -2938,6 +2938,14 @@ fn add_cursor_routes(app: Router, state: CursorMockState) -> Router {
         "/aiserver.v1.AiService/GetDefaultModelForCli",
         post(handle_cursor_get_default_model),
     )
+    // ACP-mode bootstrap analytics: `cursor-agent acp`'s `initSharedServices()`
+    // POSTs `BootstrapStatsig` (twice) before GetMe. Serve empty 200 protobuf so
+    // the session-services init does not abort (verified first-hand: without this
+    // it routed upstream and 401'd, failing `session/new`).
+    .route(
+        "/aiserver.v1.AnalyticsService/BootstrapStatsig",
+        post(handle_cursor_analytics_json),
+    )
     .route(
         "/aiserver.v1.AnalyticsService/TrackEvents",
         post(handle_cursor_analytics_json),

@@ -1,0 +1,80 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Agent-Question-Automation RA-Cursor — real Cursor CLI approval-gate consent
+# round-trip over its NATIVE ACP transport (`cursor-agent acp`).
+#
+# Cursor (cursor-cli, ApprovalPromptOnly) has NO structured question tool; its
+# genuine agent↔client interaction is an APPROVAL GATE. Cursor's
+# `permissionsService.shouldBlockShellCommand` consults a local
+# `pendingDecisionProvider`; over the ACP transport that provider issues a
+# STANDARD ACP `session/request_permission` request with options
+# {allow-once, allow-always, reject-once} (verified FIRST-HAND driving
+# `cursor-agent acp` against the cursor_proto mock — the request carries
+# `toolCall.kind: "execute"`, `status: "pending"`, and content "Not in
+# allowlist: <command>").
+#
+# This scenario emits the shell tool with `skip_approval: false` (the mock's
+# `agent.v1.ShellArgs` frame then OMITS the self-approve field), and the ACP cell
+# launches cursor with a cli-config that DROPS `approvalMode: unrestricted` + the
+# `Shell(*)` allowlist. So cursor GENUINELY gates: it raises
+# `session/request_permission` to AH, AH answers `allow-once`
+# (`AcpAgentSession::select_permission_allow_option` picks the offered
+# `allow_once` option → `{"outcome":"selected","optionId":"allow-once"}`, the SAME
+# handler qwen/claude use), and ONLY THEN does cursor self-exec the shell command
+# → BidiAppend `shell_result` → the marker lands on the real remote FS.
+#
+# This is NOT self-approval: without AH's allow-once answer the gate blocks and
+# the command never runs (cursor's self-approve path is disabled here — no
+# `approvalMode: unrestricted`, no `Shell(*)`, and `skip_approval: false`).
+#
+# Only the LLM/backend is mocked (the cursor_proto Connect/protobuf mock reached
+# via the connect-redirected loopback MITM); the cursor-agent binary is real.
+#
+# The marker (m12_marker.txt) + "edit+command marker <NONCE>" content mirror the
+# canonical real-agent marker idiom so the same real-remote-FS probe +
+# daemon-nonce assertion apply; `answer=allow-once` embeds the answered outcome so
+# a landed+nonce'd marker is decisive evidence the consent round-tripped.
+
+name: cursor_consent_round_trip
+description: 'Real Cursor CLI gates a shell command over ACP session/request_permission; AH answers allow-once; Cursor continues and lands a marker on the real remote FS'
+tags: [acp, agent-question, aqa, ra-cursor, ssh-remote-sessions, m12]
+
+server:
+  mode: mock
+
+timeline:
+  # User asks cursor to run a command that its approval policy will gate.
+  - userInputs:
+      - relativeTime: 0
+        input: 'Create the marker file and read it back'
+
+  # Cursor narrates before running the tool.
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'I will run the command to create and read the marker file.'
+
+  # The shell tool with skip_approval:false → cursor's shouldBlockShellCommand
+  # raises needsApproval → ACP session/request_permission. Cursor self-execs the
+  # command ONLY after AH answers allow-once, at which point the marker lands.
+  # The marker embeds the daemon-injected AH_REMOTE_EXEC_NONCE (proves daemon
+  # routing) AND the answered outcome (answer=allow-once).
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: ra-cursor-gated-marker
+      args:
+        skip_approval: false
+        cmd: "printf 'edit+command marker %s answer=allow-once\\n' \"$AH_REMOTE_EXEC_NONCE\" > 'm12_marker.txt'; printf 'READBACK '; cat 'm12_marker.txt'; printf 'DONE\\n'"
+      result: 'READBACK edit+command marker\nDONE'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'Done. Created and read the marker file after approval.'
+
+  - complete: true
+
+expect:
+  exitCode: 0

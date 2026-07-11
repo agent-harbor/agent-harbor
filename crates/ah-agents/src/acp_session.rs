@@ -1901,7 +1901,8 @@ impl AcpAgentSession {
             return;
         };
         // Prefer the structured command; fall back to the human title (the
-        // claude Bash tool sets `title` to the command string itself).
+        // claude Bash tool sets `title` to the command string itself; cursor sets
+        // it to the backtick-wrapped command).
         let cmd = update
             .pointer("/rawInput/command")
             .and_then(|c| c.as_str())
@@ -1909,7 +1910,14 @@ impl AcpAgentSession {
         let Some(cmd) = cmd else {
             return;
         };
-        let cmd = cmd.trim();
+        let mut cmd = cmd.trim();
+        // cursor-agent's `session/request_permission` `toolCall.title` wraps the
+        // command in a single pair of backticks (e.g. "`printf … > file; …`").
+        // Strip them so the allowlist entry matches the actual exec'd command
+        // string (which has no backticks). Only strip a MATCHED surrounding pair.
+        if cmd.len() >= 2 && cmd.starts_with('`') && cmd.ends_with('`') {
+            cmd = cmd[1..cmd.len() - 1].trim();
+        }
         if cmd.is_empty() {
             return;
         }
@@ -3392,6 +3400,56 @@ mod tests {
         assert_eq!(config.protocol_version, 1);
         assert_eq!(config.pty_cols, 120);
         assert_eq!(config.pty_rows, 40);
+    }
+
+    /// cursor-agent surfaces its shell command over `session/request_permission`
+    /// with `toolCall.title` set to the BACKTICK-WRAPPED command. The allowlist
+    /// populator must strip the surrounding backticks so the inserted entry matches
+    /// the actual (unwrapped) exec — otherwise cursor's command never routes to the
+    /// remote command-exec service and the marker leaks locally (RA-Cursor).
+    #[test]
+    fn cursor_request_permission_backtick_title_is_allowlisted_unwrapped() {
+        use std::sync::{Arc, Mutex};
+        let list: ah_command_trace_server::SharedAllowlist =
+            Arc::new(Mutex::new(ah_cmdtrace_allowlist::Allowlist::new()));
+        let cmd = "printf 'edit+command marker %s answer=allow-once\\n' \
+                   \"$AH_REMOTE_EXEC_NONCE\" > 'm12_marker.txt'; cat 'm12_marker.txt'";
+        let line = json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "s",
+                "toolCall": {
+                    "toolCallId": "ra-cursor",
+                    "kind": "execute",
+                    "status": "pending",
+                    // cursor wraps the command in a single pair of backticks.
+                    "title": format!("`{cmd}`"),
+                },
+                "options": [
+                    {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "reject-once", "name": "Reject", "kind": "reject_once"},
+                ]
+            }
+        })
+        .to_string();
+
+        AcpAgentSession::maybe_append_allowlisted_command(Some(&list), &line);
+
+        let guard = list.lock().unwrap();
+        // The UNWRAPPED command is allowlisted, so cursor's re-wrapped bash-harness
+        // exec (which contains the same normalized body) matches and routes remote.
+        assert!(
+            guard.command_is_allowed(cmd),
+            "unwrapped cursor command must be allowlisted"
+        );
+        // The backtick-wrapped literal must NOT be what was stored (it would not
+        // match the real exec after quote/space normalization keeps the backticks).
+        assert!(
+            !guard.contains_signature(&format!("`{cmd}`")),
+            "the stored entry must be the unwrapped command, not the backticked title"
+        );
     }
 
     #[test]
