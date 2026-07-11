@@ -270,7 +270,7 @@ pub fn pack_bundle(
 ) -> Result<String> {
     let format = format_override.or(config.format).unwrap_or_default();
     let header = config.header.as_deref().unwrap_or(name);
-    let use_repomix = which::which("repomix").is_ok();
+    let use_repomix = should_use_repomix();
 
     let mut parts: Vec<String> = Vec::new();
 
@@ -316,6 +316,17 @@ pub fn pack_bundle(
     }
 
     Ok(parts.join("\n\n"))
+}
+
+fn should_use_repomix() -> bool {
+    #[cfg(test)]
+    {
+        false
+    }
+    #[cfg(not(test))]
+    {
+        which::which("repomix").is_ok()
+    }
 }
 
 /// Native packer: expand globs relative to `repo_root` and concatenate files.
@@ -423,17 +434,7 @@ fn pack_with_repomix(
 
     let mut cmd = Command::new(repomix_bin);
     cmd.current_dir(repo_root)
-        .arg(".")
-        .arg("--output")
-        .arg(&tmp_path)
-        .arg("--style")
-        .arg(style)
-        .arg("--header-text")
-        .arg(header)
-        .arg("--include")
-        .arg(&include_arg)
-        // Suppress repomix's own progress output
-        .arg("--no-progress-bar")
+        .args(repomix_args(&tmp_path, style, header, &include_arg))
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
 
@@ -443,6 +444,25 @@ fn pack_with_repomix(
     }
 
     std::fs::read_to_string(&tmp_path).context("failed to read repomix output")
+}
+
+fn repomix_args(
+    output_path: &Path,
+    style: &str,
+    header: &str,
+    include_arg: &str,
+) -> Vec<std::ffi::OsString> {
+    vec![
+        ".".into(),
+        "--output".into(),
+        output_path.as_os_str().to_os_string(),
+        "--style".into(),
+        style.into(),
+        "--header-text".into(),
+        header.into(),
+        "--include".into(),
+        include_arg.into(),
+    ]
 }
 
 /// Rough token estimate: 1 token ≈ 4 chars (OpenAI heuristic).
@@ -593,6 +613,36 @@ mod tests {
         // verify the invariant holds via pack_native above since the join order
         // in pack_bundle is identical to what we assembled above.
         // (Integration tests against repomix live in tests/e2e-tests/.)
+    }
+
+    #[test]
+    fn repomix_args_do_not_use_version_specific_progress_flag() {
+        let args = repomix_args(
+            Path::new("/tmp/out.md"),
+            "markdown",
+            "Demo bundle",
+            "src/**/*.rs,README.md",
+        );
+        let args = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>();
+
+        assert!(
+            !args.iter().any(|arg| arg == "--no-progress-bar"),
+            "repomix 1.14 rejects --no-progress-bar; args={args:?}"
+        );
+        assert_eq!(
+            args,
+            vec![
+                ".",
+                "--output",
+                "/tmp/out.md",
+                "--style",
+                "markdown",
+                "--header-text",
+                "Demo bundle",
+                "--include",
+                "src/**/*.rs,README.md",
+            ]
+        );
     }
 
     #[test]
