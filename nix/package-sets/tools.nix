@@ -291,10 +291,109 @@
         exit 1
       '';
 
+      # ─────────────────────────────────────────────────────────────────────
+      # Rolling multi-version compatibility (Multi-Version-Agent-Compatibility
+      # M3). Version lists mirror DIY_CLAUDE_CODE_VERSIONS /
+      # DIY_CODEX_VERSIONS from scripts/windows-devenv/toolchain-versions.env
+      # via nix/agent-versions.nix. See the header of that file for the
+      # "keep in sync" contract.
+      #
+      # For each version in the list, the derivation is chosen as follows:
+      #   - If the requested version equals the version the pinned nixpkgs
+      #     input provides (pkgs.<tool>.version), reuse the upstream pkg
+      #     directly. This is the common case and keeps the binary-cache
+      #     path fast.
+      #   - Otherwise, throw a build-time error asking the caller to either
+      #     bump nixpkgs to match, or extend this file with a per-version
+      #     fetchurl/buildRustPackage derivation carrying the new hash.
+      #     Silently building the wrong version would defeat the whole
+      #     matrix, so this is deliberately loud.
+      #
+      # This mirrors the Windows DIY side (M2): every version listed there
+      # is installed under <InstallRoot>/{tool}/<version>/ and surfaced
+      # through AH_INSTALLED_*_VERSIONS.
+      # ─────────────────────────────────────────────────────────────────────
+      agentVersions = import ../agent-versions.nix;
+
+      mkAgentVersionEntry =
+        {
+          tool,
+          upstream,
+          version,
+        }:
+        if version == upstream.version then
+          upstream
+        else
+          throw ''
+            ${tool} ${version} is listed in nix/agent-versions.nix but the pinned
+            nixpkgs input provides ${tool} ${upstream.version}. Either bump the
+            nixpkgs input so pkgs.${tool}.version matches, or extend
+            nix/package-sets/tools.nix with a per-version fetchurl derivation
+            (and record its hash in nix/agent-versions.nix). See
+            specs/Public/Multi-Version-Agent-Compatibility.milestones.org M3.
+          '';
+
+      claude-code-versions = builtins.listToAttrs (
+        map (version: {
+          name = version;
+          value = mkAgentVersionEntry {
+            tool = "claude-code";
+            upstream = pkgs.claude-code;
+            inherit version;
+          };
+        }) agentVersions.claude-code
+      );
+
+      codex-versions = builtins.listToAttrs (
+        map (version: {
+          name = version;
+          value = mkAgentVersionEntry {
+            tool = "codex";
+            upstream = pkgs.codex;
+            inherit version;
+          };
+        }) agentVersions.codex
+      );
+
+      # Per-version binary symlinks: `bin/claude-<ver>` and `bin/codex-<ver>`
+      # in a single derivation that the dev shell adds to $PATH alongside
+      # the pinned-default `claude` / `codex`. The M4 test matrix consumes
+      # these via AH_INSTALLED_*_VERSIONS (below).
+      agentVersionSymlinks =
+        pkgs.runCommand "agent-version-symlinks"
+          {
+            passthru = {
+              claudeCodeVersions = claude-code-versions;
+              codexVersions = codex-versions;
+            };
+          }
+          ''
+            mkdir -p "$out/bin"
+            ${lib.concatMapStringsSep "\n" (version: ''
+              if [ -x "${claude-code-versions.${version}}/bin/claude" ]; then
+                ln -s "${claude-code-versions.${version}}/bin/claude" "$out/bin/claude-${version}"
+              fi
+            '') agentVersions.claude-code}
+            ${lib.concatMapStringsSep "\n" (version: ''
+              if [ -x "${codex-versions.${version}}/bin/codex" ]; then
+                ln -s "${codex-versions.${version}}/bin/codex" "$out/bin/codex-${version}"
+              fi
+            '') agentVersions.codex}
+          '';
+
     in
     {
       legacyPackages = rec {
         inherit wf-recorder-patched;
+
+        # Multi-Version-Agent-Compatibility M3: see the block above the
+        # `legacyPackages` attrset for the semantics of these attributes.
+        inherit
+          agentVersions
+          claude-code-versions
+          codex-versions
+          agentVersionSymlinks
+          ;
 
         # AI-powered coding assistants reused by the full developer and CI
         # package sets.
