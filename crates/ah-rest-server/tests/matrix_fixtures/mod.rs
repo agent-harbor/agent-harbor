@@ -50,6 +50,7 @@ use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use reqwest::StatusCode;
 use tempfile::TempDir;
 
@@ -84,8 +85,10 @@ pub struct DendriteFixture {
     _tempdir: TempDir,
 }
 
-pub const DENDRITE_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DENDRITE_HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DENDRITE_READY_TIMEOUT: Duration = Duration::from_secs(300);
+const DENDRITE_SEND_MESSAGE_MAX_ATTEMPTS: usize = 3;
+const DENDRITE_SEND_MESSAGE_RETRY_DELAY: Duration = Duration::from_millis(250);
 const DENDRITE_LOG_TAIL_BYTES: usize = 16 * 1024;
 
 pub fn dendrite_http_client() -> reqwest::Client {
@@ -93,6 +96,101 @@ pub fn dendrite_http_client() -> reqwest::Client {
         .timeout(DENDRITE_HTTP_TIMEOUT)
         .build()
         .expect("build dendrite fixture reqwest client")
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SendMessageRetryPolicy {
+    max_attempts: usize,
+    retry_delay: Duration,
+}
+
+impl Default for SendMessageRetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: DENDRITE_SEND_MESSAGE_MAX_ATTEMPTS,
+            retry_delay: DENDRITE_SEND_MESSAGE_RETRY_DELAY,
+        }
+    }
+}
+
+fn fresh_fixture_transaction_id() -> String {
+    format!(
+        "fixture-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    )
+}
+
+async fn send_message_with_retry(
+    http: &reqwest::Client,
+    base_url: &str,
+    room_id: &str,
+    sender_token: &str,
+    body_text: &str,
+    txn: &str,
+    policy: SendMessageRetryPolicy,
+) -> anyhow::Result<String> {
+    let attempts = policy.max_attempts.max(1);
+    let path = format!(
+        "/_matrix/client/v3/rooms/{}/send/m.room.message/{}",
+        urlencoding::encode(room_id),
+        urlencoding::encode(txn),
+    );
+    let url = format!("{base_url}{path}");
+    let payload = serde_json::json!({
+        "msgtype": "m.text",
+        "body": body_text,
+    });
+    let mut last_timeout: Option<String> = None;
+
+    for attempt in 1..=attempts {
+        let resp = http.put(&url).bearer_auth(sender_token).json(&payload).send().await;
+
+        let resp = match resp {
+            Ok(resp) => resp,
+            Err(err) if err.is_timeout() && attempt < attempts => {
+                last_timeout = Some(err.to_string());
+                tokio::time::sleep(policy.retry_delay).await;
+                continue;
+            }
+            Err(err) if err.is_timeout() => {
+                let previous = last_timeout.as_deref().unwrap_or("none");
+                anyhow::bail!(
+                    "send_message timed out after {attempts} attempt(s) to {path}; \
+                     previous_timeout={previous}; final_error={err}"
+                );
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "send_message HTTP request failed on attempt {attempt}/{attempts} to {path}"
+                    )
+                });
+            }
+        };
+
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .with_context(|| format!("read send_message response body from {path}"))?;
+        let body: serde_json::Value = serde_json::from_str(&body).with_context(|| {
+            format!("send_message returned non-JSON response ({status}) from {path}: {body}")
+        })?;
+        if !status.is_success() {
+            anyhow::bail!("send_message failed ({status}) at {path}: {body}");
+        }
+        let event_id = body
+            .get("event_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("missing event_id: {body}"))?
+            .to_string();
+        return Ok(event_id);
+    }
+
+    unreachable!("attempts is clamped to at least one");
 }
 
 impl DendriteFixture {
@@ -427,48 +525,25 @@ impl DendriteFixture {
     }
 
     /// Send an `m.text` message into `room_id` as `sender_token`.  The
-    /// transaction id is monotonic per-call so retries are safe.
+    /// transaction id is monotonic per-call and stable across bounded
+    /// retries so request timeouts remain idempotent.
     pub async fn send_message(
         &self,
         room_id: &str,
         sender_token: &str,
         body: &str,
     ) -> anyhow::Result<String> {
-        // Per-call monotonic txn id using nanos to avoid collisions
-        // across rapid sends.
-        let txn = format!(
-            "fixture-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        );
-        let path = format!(
-            "/_matrix/client/v3/rooms/{}/send/m.room.message/{}",
-            urlencoding::encode(room_id),
-            urlencoding::encode(&txn),
-        );
-        let resp = self
-            .http
-            .put(format!("{}{}", self.base_url(), path))
-            .bearer_auth(sender_token)
-            .json(&serde_json::json!({
-                "msgtype": "m.text",
-                "body": body,
-            }))
-            .send()
-            .await?;
-        let status = resp.status();
-        let body: serde_json::Value = resp.json().await?;
-        if !status.is_success() {
-            anyhow::bail!("send_message failed ({status}): {body}");
-        }
-        let event_id = body
-            .get("event_id")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow::anyhow!("missing event_id: {body}"))?
-            .to_string();
-        Ok(event_id)
+        let txn = fresh_fixture_transaction_id();
+        send_message_with_retry(
+            &self.http,
+            &self.base_url(),
+            room_id,
+            sender_token,
+            body,
+            &txn,
+            SendMessageRetryPolicy::default(),
+        )
+        .await
     }
 
     /// Perform an authenticated `/sync` long-poll for the caller (used
@@ -540,8 +615,28 @@ impl Drop for DendriteFixture {
 
 #[cfg(test)]
 mod readiness_budget_tests {
-    use super::{DENDRITE_READY_TIMEOUT, read_file_tail};
+    use super::{
+        DENDRITE_HTTP_TIMEOUT, DENDRITE_READY_TIMEOUT, DENDRITE_SEND_MESSAGE_MAX_ATTEMPTS,
+        DENDRITE_SEND_MESSAGE_RETRY_DELAY, SendMessageRetryPolicy, read_file_tail,
+        send_message_with_retry,
+    };
     use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn send_message_worst_case_timeout_budget() -> Duration {
+        let mut budget = Duration::ZERO;
+        for _ in 0..DENDRITE_SEND_MESSAGE_MAX_ATTEMPTS {
+            budget += DENDRITE_HTTP_TIMEOUT;
+        }
+        for _ in 1..DENDRITE_SEND_MESSAGE_MAX_ATTEMPTS {
+            budget += DENDRITE_SEND_MESSAGE_RETRY_DELAY;
+        }
+        budget
+    }
+
+    fn retry_attempt_budget_includes_a_retry(max_attempts: usize) -> bool {
+        max_attempts >= 2
+    }
 
     #[test]
     fn dendrite_readiness_timeout_leaves_nextest_fixture_headroom() {
@@ -549,6 +644,24 @@ mod readiness_budget_tests {
             DENDRITE_READY_TIMEOUT >= Duration::from_secs(300),
             "Dendrite startup can be CPU-starved by the full Rust suite and \
              must have enough fixture-level headroom to emit diagnostics"
+        );
+    }
+
+    #[test]
+    fn dendrite_send_message_retry_budget_has_full_suite_headroom() {
+        assert!(
+            DENDRITE_HTTP_TIMEOUT >= Duration::from_secs(60),
+            "individual Dendrite HTTP calls can be CPU-starved under the full \
+             Rust suite and need more than the old 30s budget"
+        );
+        assert!(
+            retry_attempt_budget_includes_a_retry(DENDRITE_SEND_MESSAGE_MAX_ATTEMPTS),
+            "Matrix sends are idempotent by transaction id, so transient \
+             request timeouts should get at least one retry"
+        );
+        assert!(
+            send_message_worst_case_timeout_budget() < DENDRITE_READY_TIMEOUT,
+            "send retries must remain bounded below the fixture readiness budget"
         );
     }
 
@@ -566,5 +679,109 @@ mod readiness_budget_tests {
             read_file_tail(&tempdir.path().join("missing.log"), 128).starts_with("unavailable:"),
             "missing logs should be reported as unavailable"
         );
+    }
+
+    #[tokio::test]
+    async fn send_message_retries_timeout_with_stable_transaction_id() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local HTTP listener");
+        let base_url = format!("http://{}", listener.local_addr().expect("local addr"));
+        let seen_paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server_paths = seen_paths.clone();
+
+        let server = tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (stream, _) = listener.accept().await.expect("accept request");
+                let server_paths = server_paths.clone();
+                tokio::spawn(async move {
+                    serve_retry_probe_request(stream, attempt, server_paths).await;
+                });
+            }
+        });
+
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(50))
+            .build()
+            .expect("build short-timeout client");
+        let event_id = send_message_with_retry(
+            &http,
+            &base_url,
+            "!room:test.local",
+            "fixture-token",
+            "/bind fixture",
+            "stable-txn",
+            SendMessageRetryPolicy {
+                max_attempts: 2,
+                retry_delay: Duration::from_millis(1),
+            },
+        )
+        .await
+        .expect("retrying send_message should succeed");
+
+        assert_eq!(event_id, "$event:test.local");
+        server.await.expect("server accept loop completes");
+
+        let paths = seen_paths.lock().expect("seen paths lock").clone();
+        assert_eq!(paths.len(), 2, "expected one timeout and one retry");
+        assert_eq!(
+            paths[0], paths[1],
+            "retries must reuse the same Matrix transaction id path"
+        );
+        assert!(
+            paths[0].ends_with("/send/m.room.message/stable-txn"),
+            "unexpected send path: {}",
+            paths[0]
+        );
+    }
+
+    async fn serve_retry_probe_request(
+        mut stream: tokio::net::TcpStream,
+        attempt: usize,
+        seen_paths: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let path = read_request_path(&mut stream).await.expect("read request path");
+        seen_paths.lock().expect("seen paths lock").push(path);
+        if attempt == 0 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            return;
+        }
+
+        let body = r#"{"event_id":"$event:test.local"}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\n\
+             content-type: application/json\r\n\
+             content-length: {}\r\n\
+             connection: close\r\n\
+             \r\n\
+             {}",
+            body.len(),
+            body
+        );
+        stream.write_all(response.as_bytes()).await.expect("write response");
+    }
+
+    async fn read_request_path(stream: &mut tokio::net::TcpStream) -> anyhow::Result<String> {
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        loop {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+
+        let request = String::from_utf8_lossy(&buf);
+        let first_line =
+            request.lines().next().ok_or_else(|| anyhow::anyhow!("empty HTTP request"))?;
+        let path = first_line
+            .split_whitespace()
+            .nth(1)
+            .ok_or_else(|| anyhow::anyhow!("request line missing path: {first_line}"))?;
+        Ok(path.to_string())
     }
 }
