@@ -31,12 +31,14 @@
 //!    complete scenario that a CI lane with Moto running executes for real.
 //!
 //! 3. **`e2e_real_boot_restart_incus`** — the real-boot rung (the agent process
-//!    actually dies): a Linux/Incus-gated scenario following the
-//!    `ah-m8-faults-check` / `sc15-incus` pattern. Platform+env-gated
-//!    (`cfg!(linux)` && `AH_M11_INCUS_BOOT`), NOT `#[ignore]`; the body drives a
-//!    real container-hosted agent through kill → classify-Suspect →
-//!    fence→STONITH→confirm-gone→resume against the `incus` CLI. On macOS it logs
-//!    a skip and returns.
+//!    actually dies): rewired onto the M15 Tart+Incus substrate
+//!    ([`ah_m15_substrate`]) so it runs on macOS-via-Tart AND Linux-direct.
+//!    Env-gated (`AH_M11_RUN_LIVE=1`), NOT `#[ignore]`; the body launches a real
+//!    Incus container, GENUINELY `kill -9`s the container-hosted agent process,
+//!    then drives fence→STONITH→confirm-gone→resume with the substrate's own
+//!    `incus delete --force` / `incus list` as the arbiter, asserting the fence
+//!    at the REAL durable `ExecutorEpochStore` + `SessionEpochStore` /
+//!    `SessionEventStore`. Unset gate (or absent substrate) → clean skip.
 //!
 //! [`LedgerSubstrateController`]: ah_cli::agent::session_restart::LedgerSubstrateController
 //! [`RestartCoordinator`]: ah_local_db::RestartCoordinator
@@ -56,10 +58,10 @@ use ah_cli::agent::session_restart::{
 };
 use ah_cloud_vm::{CloudOrchestrator, ListFilter, TaggedResource};
 use ah_local_db::{
-    AnyPool, DEFAULT_CELL_ID, Database, EffectKind, EnqueueOp, IdentityTuple, IntendParams,
-    LeaseKind, LeaseStore, LivenessVerdict, OperationsStore, RestartCoordinator, RestartPhase,
-    ResumeSource, SessionEpoch, SessionEpochFence, SessionEpochStore, SessionEventStore,
-    shard_id_for,
+    AnyPool, DEFAULT_CELL_ID, Database, EffectKind, EnqueueOp, EpochCheck, ExecutorEpochStore,
+    FenceDecision, IdentityTuple, IntendParams, LeaseKind, LeaseStore, LivenessVerdict,
+    OperationsStore, RestartCoordinator, RestartPhase, ResumeSource, SessionEpoch,
+    SessionEpochFence, SessionEpochStore, SessionEventStore, SubstrateController, shard_id_for,
 };
 use ah_rest_server::executor_presence::{ExecutorPresenceRegistry, PresenceConfig};
 use ah_vm::{
@@ -628,181 +630,330 @@ async fn e2e_stonith_terminates_vm_before_replacement_launch_moto() {
 }
 
 // ===========================================================================
-// Rung 3 — Linux/Incus CI lane: the real-boot rung (the agent actually dies).
+// Rung 3 — real-boot rung on the M15 Tart+Incus substrate (the agent process
+// genuinely dies inside a real Incus container).
 // ===========================================================================
 
-/// The real-boot rung: a container-hosted agent is genuinely killed, then
-/// recovered through the REAL fence→STONITH→confirm-gone→resume path with the
-/// substrate arbiter being the `incus` CLI. Platform+env-gated
-/// (`cfg!(target_os = "linux")` && `AH_M11_INCUS_BOOT=1` && an `incus` binary on
-/// PATH) following the `ah-m8-faults-check` / `sc15-incus` pattern; NOT
-/// `#[ignore]`. On any host that does not satisfy the gate (e.g. macOS dev hosts)
-/// it logs a skip and returns, so it is a real, complete scenario that the Incus
-/// CI lane executes without a spurious failure elsewhere.
-#[test]
-fn e2e_real_boot_restart_incus() {
-    let gated = cfg!(target_os = "linux")
-        && std::env::var("AH_M11_INCUS_BOOT").as_deref() == Ok("1")
-        && which_incus().is_some();
-    if !gated {
-        eprintln!(
-            "SKIP e2e_real_boot_restart_incus: requires Linux + AH_M11_INCUS_BOOT=1 + `incus` on \
-             PATH (the sc15-incus CI lane); current host does not satisfy the gate"
-        );
-        return;
-    }
-    real_boot_restart_incus_body().expect("real-boot Incus restart scenario");
-}
-
-/// Resolve the `incus` binary, if present.
-fn which_incus() -> Option<std::path::PathBuf> {
-    let out = std::process::Command::new("sh")
-        .args(["-c", "command -v incus"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if path.is_empty() {
-        None
-    } else {
-        Some(std::path::PathBuf::from(path))
+/// The real-boot rung: a container-hosted agent process is GENUINELY
+/// `kill -9`ed inside a real Incus container, then the session is recovered
+/// through the REAL fence→STONITH→confirm-gone→resume path, with the substrate
+/// arbiter being the M15 [`ah_m15_substrate::IncusSubstrate`] (Incus driven
+/// inside a Tart Linux guest on Apple-Silicon macOS, or directly on a Linux CI
+/// host). Env-gated on `AH_M11_RUN_LIVE=1` following the `ah-m8-faults-check` /
+/// `sc15-incus` pattern; NOT `#[ignore]`. Unlike a mock, the STONITH is a real
+/// `incus delete --force` and confirm-gone is a real `incus list`, and — the
+/// point of this rung — the revived owner's stale-epoch operations are rejected
+/// at the REAL durable [`ExecutorEpochStore`] (server level) AND the REAL
+/// [`SessionEpochStore`] / [`SessionEventStore`] sink (session level).
+///
+/// On any host where the gate is unset, or where no M15 substrate is present, it
+/// logs a skip and returns Ok — "cannot run" is not "ran and failed".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_real_boot_restart_incus() {
+    match run_real_boot_restart_incus().await {
+        Ok(true) => eprintln!(
+            "[m11] PASS e2e_real_boot_restart_incus (live: real SIGKILL in an Incus container; \
+             revived owner fenced at BOTH the executor-epoch and session-epoch stores; STONITH \
+             idempotent; zero container residue)"
+        ),
+        Ok(false) => {}
+        Err(e) => panic!("M11 real-boot Incus rung failed: {e}"),
     }
 }
 
-/// A `SubstrateController` whose arbiter is the real `incus` CLI: `terminate`
-/// force-deletes the container; `is_gone` is confirmed by `incus list` no longer
-/// showing it. This is the container analogue of the cloud `delete_vm` + `list`
-/// confirm, so the same [`RestartCoordinator`] drives the real-boot rung.
-struct IncusSubstrate {
+fn m11_live_requested() -> bool {
+    std::env::var("AH_M11_RUN_LIVE")
+        .map(|v| v == "1" || v == "true")
+        .unwrap_or(false)
+}
+
+/// A [`SubstrateController`] whose arbiter is the M15 substrate: `terminate`
+/// force-destroys the container; `is_gone` is confirmed by the container no
+/// longer appearing in the substrate's `incus list`. This is the container
+/// analogue of the cloud `delete_vm` + `list` confirm, so the same
+/// [`RestartCoordinator`] drives the real-boot rung on macOS-via-Tart and Linux
+/// alike.
+///
+/// [`SubstrateController`]: ah_local_db::SubstrateController
+struct M15StonithArbiter<'a> {
+    substrate: &'a dyn ah_m15_substrate::IncusSubstrate,
     container: String,
 }
 
-impl ah_local_db::SubstrateController for IncusSubstrate {
+impl ah_local_db::SubstrateController for M15StonithArbiter<'_> {
     fn terminate(&self, _instance_id: &str) -> Result<(), String> {
         // Idempotent force-delete of the container (the STONITH). A repeat on an
-        // already-gone container is treated as success (confirm-gone is separate).
-        let status = std::process::Command::new("incus")
-            .args(["delete", "--force", &self.container])
-            .status()
-            .map_err(|e| format!("incus delete: {e}"))?;
-        let _ = status; // success OR "not found" both leave the container gone.
-        Ok(())
+        // already-gone container is a no-op success (confirm-gone is separate).
+        self.substrate
+            .destroy_container(&self.container)
+            .map_err(|e| format!("incus delete {}: {e}", self.container))
     }
     fn is_gone(&self, _instance_id: &str) -> bool {
-        // The substrate control plane's answer: the container no longer appears in
-        // `incus list` (name-filtered, CSV name column).
-        let out = std::process::Command::new("incus")
-            .args(["list", &self.container, "--format", "csv", "--columns", "n"])
-            .output();
-        match out {
-            Ok(o) => {
-                let listed = String::from_utf8_lossy(&o.stdout);
-                !listed.lines().any(|l| l.trim() == self.container)
-            }
+        // The substrate control plane's own answer: the container name no longer
+        // appears in `incus list`.
+        match self.substrate.list_containers() {
+            Ok(list) => !list.iter().any(|n| n == &self.container),
             Err(_) => false,
         }
     }
 }
 
-/// The complete real-boot scenario body (only executed on the gated Incus lane).
-fn real_boot_restart_incus_body() -> anyhow::Result<()> {
-    use ah_local_db::{RestartCoordinator, SessionEpochFence};
+/// The complete real-boot scenario body. Returns `Ok(true)` if the live rung
+/// actually ran, `Ok(false)` if it was cleanly skipped (with a logged reason),
+/// `Err` on a genuine failure. Teardown (container + Tart guest) is MANDATORY on
+/// every path and a post-run leak scan asserts zero residue.
+async fn run_real_boot_restart_incus() -> Result<bool, String> {
+    use ah_m15_substrate::{DEFAULT_CONTAINER_IMAGE, TEST_PREFIX, detect};
 
-    let container = format!("ah-m11-boot-{}", std::process::id());
-    let base_image =
-        std::env::var("AH_M11_INCUS_IMAGE").unwrap_or_else(|_| "images:alpine/edge".to_string());
-
-    // Launch a real container-hosted "agent".
-    let launch = std::process::Command::new("incus")
-        .args(["launch", &base_image, &container])
-        .status()
-        .map_err(|e| anyhow::anyhow!("incus launch: {e}"))?;
-    anyhow::ensure!(launch.success(), "incus launch failed for {container}");
-
-    // Ensure teardown even on assertion failure.
-    struct Guard(String);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            let _ = std::process::Command::new("incus")
-                .args(["delete", "--force", &self.0])
-                .status();
-        }
+    if !m11_live_requested() {
+        eprintln!(
+            "[m11] SKIP e2e_real_boot_restart_incus — AH_M11_RUN_LIVE not set (the mock-cloud \
+             STONITH rung + multiprocess fence already run here; set AH_M11_RUN_LIVE=1 on an \
+             Apple-Silicon macOS host with tart, or a Linux host with incus, to boot the real \
+             container real-boot rung)."
+        );
+        return Ok(false);
     }
-    let _guard = Guard(container.clone());
 
-    // The agent process inside the container "dies": kill its main workload. We
-    // model the agent by a long-lived process; SIGKILL it so the executor goes
-    // silent (the real-boot death §8.1 classifies as Suspect after the window).
-    let _ = std::process::Command::new("incus")
-        .args([
-            "exec",
-            &container,
-            "--",
-            "sh",
-            "-c",
-            "sleep 3600 & echo $! > /run/agent.pid",
-        ])
-        .status();
-    let _ = std::process::Command::new("incus")
-        .args([
-            "exec",
-            &container,
-            "--",
-            "sh",
-            "-c",
-            "kill -9 $(cat /run/agent.pid)",
-        ])
-        .status();
-
-    // §8.1: past the reattach window with the agent silent → Suspect (modelled
-    // directly here; the cloud rungs exercise the presence-registry classifier).
-    let verdict = LivenessVerdict::Suspect;
-
-    // §8.2 → §8.3 → §8.6 with the REAL RestartCoordinator + a real `incus`
-    // substrate arbiter.
-    let mut fence = SessionEpochFence::new();
-    let mut coord = RestartCoordinator::new("sess-incus", container.clone(), "snap-incus-0");
-    let epoch = coord.fence(verdict, &mut fence).map_err(|e| anyhow::anyhow!("fence: {e}"))?;
-    anyhow::ensure!(epoch == SessionEpoch::new(1));
-
-    let substrate = IncusSubstrate {
-        container: container.clone(),
+    let mut substrate = match detect() {
+        Ok(s) => s,
+        Err(absent) => {
+            eprintln!("[m11] SKIP e2e_real_boot_restart_incus — {}", absent.reason);
+            return Ok(false);
+        }
     };
-    coord.stonith(&substrate).map_err(|e| anyhow::anyhow!("stonith: {e}"))?;
 
-    // Poll confirm-gone (the substrate arbiter) with a bounded wait.
-    let mut confirmed = false;
-    for _ in 0..30 {
-        if coord
-            .confirm_gone(&substrate)
-            .map_err(|e| anyhow::anyhow!("confirm_gone: {e}"))?
-        {
-            confirmed = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(500));
+    // Boot/clone the Tart guest (macOS) or verify the Incus daemon (Linux), then
+    // initialise Incus inside it — the point where `incus` container ops succeed.
+    if let Err(e) = substrate.ensure_ready() {
+        let _ = substrate.teardown();
+        return Err(format!("ensure_ready: {e}"));
     }
-    anyhow::ensure!(
-        confirmed,
-        "the container must be confirmed gone before relaunch"
-    );
 
-    // §8.6 + §8.4: only now launch the replacement, resuming from the fenced
-    // snapshot under the bumped epoch.
-    let plan = coord.launch_replacement(true).map_err(|e| anyhow::anyhow!("launch: {e}"))?;
-    anyhow::ensure!(plan.resume_source == ResumeSource::FencedSnapshot);
-    anyhow::ensure!(plan.epoch == SessionEpoch::new(1));
+    // --- Durable stores shared by the crashed owner and its replacement. ---
+    let db = Database::open_in_memory().await.map_err(|e| format!("db: {e}"))?;
+    let pool: AnyPool = db.pool().clone();
+    let epochs = SessionEpochStore::new(&pool);
+    let events = SessionEventStore::new(&pool);
+    let exec_epochs = ExecutorEpochStore::new(&pool);
+    let sid = shard_id_for(ORG, "session", "0");
 
-    let relaunch = std::process::Command::new("incus")
-        .args(["launch", &base_image, &container])
-        .status()
-        .map_err(|e| anyhow::anyhow!("incus relaunch: {e}"))?;
-    anyhow::ensure!(
-        relaunch.success(),
-        "the replacement container must launch after confirmed-gone"
-    );
+    // The owner ran at shard epoch 1 (accepted by the executor) before the crash.
+    let owner_epoch: i64 = 1;
+    match exec_epochs
+        .check_and_record(DEFAULT_CELL_ID, &sid, owner_epoch)
+        .await
+        .map_err(|e| format!("exec-epoch record: {e}"))?
+    {
+        EpochCheck::Accepted => {}
+        EpochCheck::Rejected { .. } => return Err("owner epoch unexpectedly rejected".into()),
+    }
+    // The session's pre-restart snapshot, recorded in the REAL durable sink at the
+    // INITIAL session epoch — the replacement resumes from exactly this record.
+    let snap_id = record_fenced_snapshot(
+        &events,
+        &epochs,
+        SESSION,
+        SessionEpoch::INITIAL,
+        Some(r#"{"snapshot":"pre-restart-incus"}"#),
+    )
+    .await
+    .map_err(|e| format!("record snapshot: {e}"))?
+    .ok_or("snapshot write rejected")?;
 
-    Ok(())
+    let container = format!("{TEST_PREFIX}-m11-boot-{}", std::process::id());
+
+    let outcome: Result<(), String> = async {
+        let sref: &dyn ah_m15_substrate::IncusSubstrate = substrate.as_ref();
+        sref.launch_container(&container, DEFAULT_CONTAINER_IMAGE)
+            .map_err(|e| format!("launch: {e}"))?;
+        sref.wait_container_ready(&container, Duration::from_secs(120))
+            .map_err(|e| format!("wait ready: {e}"))?;
+
+        // Model the container-hosted agent by a real long-lived process, then
+        // GENUINELY `kill -9` it — the non-cooperative death (§8.1). Confirm the
+        // process is actually gone.
+        sref.exec_in_container(
+            &container,
+            &["sh", "-c", "sleep 3600 & echo $! > /run/agent.pid"],
+        )
+        .map_err(|e| format!("agent spawn: {e}"))?;
+        let kill = sref
+            .exec_in_container(
+                &container,
+                &["sh", "-c", "kill -9 $(cat /run/agent.pid); echo killed"],
+            )
+            .map_err(|e| format!("SIGKILL: {e}"))?;
+        if !kill.stdout.contains("killed") {
+            return Err(format!(
+                "agent SIGKILL did not confirm: {}",
+                kill.stdout.trim()
+            ));
+        }
+        let dead = sref
+            .exec_in_container(
+                &container,
+                &[
+                    "sh",
+                    "-c",
+                    "kill -0 $(cat /run/agent.pid) 2>/dev/null && echo alive || echo dead",
+                ],
+            )
+            .map_err(|e| format!("agent liveness probe: {e}"))?;
+        if !dead.stdout.contains("dead") {
+            return Err(format!(
+                "agent process still alive after SIGKILL: {}",
+                dead.stdout.trim()
+            ));
+        }
+        eprintln!("[m11] live-boot: SIGKILLed the container-hosted agent process in {container}");
+
+        // §8.1: the agent is silent past the reattach window → Suspect (the
+        // mock-cloud rung exercises the presence-registry classifier itself).
+        let verdict = LivenessVerdict::Suspect;
+
+        // §8.2: fence — bump the in-memory sink AND the durable session epoch.
+        let mut fence = SessionEpochFence::new();
+        let mut coord = RestartCoordinator::new(SESSION, container.clone(), snap_id.clone());
+        let sink_epoch = coord.fence(verdict, &mut fence).map_err(|e| format!("fence: {e}"))?;
+        let durable_session_epoch = epochs.bump(SESSION).await.map_err(|e| format!("bump: {e}"))?;
+        if sink_epoch != durable_session_epoch || sink_epoch != SessionEpoch::new(1) {
+            return Err(format!(
+                "epoch bump disagreement: sink={sink_epoch:?} durable={durable_session_epoch:?}"
+            ));
+        }
+        // The executor accepts the new owner's higher shard epoch (takeover bump).
+        let new_shard_epoch = owner_epoch + 1;
+        match exec_epochs
+            .check_and_record(DEFAULT_CELL_ID, &sid, new_shard_epoch)
+            .await
+            .map_err(|e| format!("exec-epoch takeover: {e}"))?
+        {
+            EpochCheck::Accepted => {}
+            EpochCheck::Rejected { .. } => return Err("takeover epoch rejected".into()),
+        }
+
+        // §8.3: STONITH via the REAL RestartCoordinator over the M15 substrate
+        // arbiter (a genuine `incus delete --force`), then confirm-gone from the
+        // substrate's own `incus list`.
+        let arbiter = M15StonithArbiter {
+            substrate: sref,
+            container: container.clone(),
+        };
+        coord.stonith(&arbiter).map_err(|e| format!("stonith: {e}"))?;
+        let mut confirmed = false;
+        for _ in 0..30 {
+            if coord.confirm_gone(&arbiter).map_err(|e| format!("confirm_gone: {e}"))? {
+                confirmed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        if !confirmed {
+            return Err("the container was not confirmed gone before relaunch".into());
+        }
+        if coord.phase() != RestartPhase::ConfirmedGone {
+            return Err(format!(
+                "phase must be ConfirmedGone, got {:?}",
+                coord.phase()
+            ));
+        }
+        // STONITH is idempotent: a second terminate is a no-op success and the
+        // container stays gone.
+        arbiter.terminate("x").map_err(|e| format!("idempotent terminate: {e}"))?;
+        if !arbiter.is_gone("x") {
+            return Err("container reappeared after idempotent STONITH".into());
+        }
+
+        // §8.6 + §8.4: only NOW compose the replacement, resuming from the fenced
+        // snapshot under the bumped epoch.
+        let plan =
+            coord.launch_replacement(true).map_err(|e| format!("launch replacement: {e}"))?;
+        if plan.resume_source != ResumeSource::FencedSnapshot
+            || plan.fenced_snapshot_id != snap_id
+            || plan.epoch != durable_session_epoch
+        {
+            return Err(format!("resume plan mismatch: {plan:?}"));
+        }
+
+        // ---- FENCE PROOF (no split-brain), against the REAL durable stores. ----
+        // (1) Server level: the revived owner's RPC at its OLD shard epoch is
+        //     REJECTED by the real ExecutorEpochStore.
+        match exec_epochs
+            .check_and_record(DEFAULT_CELL_ID, &sid, owner_epoch)
+            .await
+            .map_err(|e| format!("exec-epoch fence: {e}"))?
+        {
+            EpochCheck::Rejected { highest_accepted } if highest_accepted == new_shard_epoch => {}
+            other => {
+                return Err(format!(
+                    "revived owner's stale RPC must be rejected, got {other:?}"
+                ));
+            }
+        }
+        // (2) Session level: the revived owner's session output at the OLD session
+        //     epoch is REJECTED by the real SessionEpochStore, and its durable
+        //     publish is a fenced no-op at the real SessionEventStore sink.
+        let bumped = epochs.current(SESSION).await.map_err(|e| format!("current: {e}"))?;
+        match epochs
+            .admit(SESSION, SessionEpoch::INITIAL)
+            .await
+            .map_err(|e| format!("admit: {e}"))?
+        {
+            FenceDecision::RejectedStale {
+                highest_accepted, ..
+            } if highest_accepted == bumped => {}
+            other => {
+                return Err(format!(
+                    "stale session output must be rejected, got {other:?}"
+                ));
+            }
+        }
+        let zombie = events
+            .append_session_fenced(
+                &epochs,
+                SESSION,
+                SessionEpoch::INITIAL,
+                EffectKind::ResultPublish,
+                "result",
+                Some(r#"{"zombie":true}"#),
+            )
+            .await
+            .map_err(|e| format!("zombie append: {e}"))?;
+        if zombie.is_some() {
+            return Err("the zombie's stale-epoch publish must be fenced (no-op)".into());
+        }
+        let admitted = events
+            .append_session_fenced(
+                &epochs,
+                SESSION,
+                bumped,
+                EffectKind::ResultPublish,
+                "result",
+                Some(r#"{"replacement":true}"#),
+            )
+            .await
+            .map_err(|e| format!("replacement append: {e}"))?;
+        if admitted.is_none() {
+            return Err("the replacement's current-epoch publish must be admitted".into());
+        }
+        Ok(())
+    }
+    .await;
+
+    // TEARDOWN — mandatory on both paths (container + Tart guest).
+    let _ = substrate.destroy_container(&container);
+    let _ = substrate.teardown();
+
+    // Zero-residue leak scan.
+    if let Ok(leaks) = substrate.leak_scan() {
+        if !leaks.is_empty() {
+            let _ = substrate.teardown();
+            return Err(format!(
+                "leaked harness containers after teardown: {leaks:?}"
+            ));
+        }
+    }
+
+    outcome.map(|()| true)
 }
