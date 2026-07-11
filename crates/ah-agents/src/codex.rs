@@ -14,8 +14,10 @@ use ah_domain_types::{McpTransportType, OutputFormat};
 use async_trait::async_trait;
 use regex::Regex;
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
 };
 use tokio::fs;
 use tokio::io::AsyncWriteExt as _;
@@ -156,6 +158,202 @@ fn wrap_command_with_prompt_stdin(original: Command, prompt_file: &Path) -> Comm
             .arg(program)
             .args(args);
         wrapped
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CodexTaskCompleteSupervision {
+    poll_interval: Duration,
+    exit_grace: Duration,
+    kill_grace: Duration,
+}
+
+impl Default for CodexTaskCompleteSupervision {
+    fn default() -> Self {
+        Self {
+            poll_interval: Duration::from_millis(100),
+            exit_grace: Duration::from_secs(5),
+            kill_grace: Duration::from_secs(2),
+        }
+    }
+}
+
+fn should_supervise_codex_exec_completion(config: &AgentLaunchConfig) -> bool {
+    config.output_config.output_format == OutputFormat::BasicText
+        || config.output_config.non_interactive
+        || !config.interactive
+        || config.output_config.output_format != OutputFormat::Text
+}
+
+fn command_env_path(cmd: &Command, key: &str) -> Option<PathBuf> {
+    cmd.as_std()
+        .get_envs()
+        .find_map(|(env_key, value)| (env_key == OsStr::new(key)).then_some(value).flatten())
+        .map(PathBuf::from)
+}
+
+fn codex_home_for_prepared_command(cmd: &Command, fallback_home: &Path) -> PathBuf {
+    command_env_path(cmd, "CODEX_HOME").unwrap_or_else(|| fallback_home.join(".codex"))
+}
+
+fn find_codex_rollout_files(root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+
+            if file_type.is_dir() {
+                stack.push(path);
+            } else if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"))
+            {
+                files.push(path);
+            }
+        }
+    }
+
+    files
+}
+
+fn codex_rollout_has_parent_task_complete(path: &Path) -> bool {
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return false;
+    };
+
+    let mut parent_rollout = false;
+    for line in contents.lines().filter(|line| !line.trim().is_empty()) {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+
+        match value.get("type").and_then(|value| value.as_str()) {
+            Some("session_meta") => {
+                let Some(payload) = value.get("payload") else {
+                    parent_rollout = false;
+                    continue;
+                };
+                let has_parent = payload.get("forked_from_id").is_some();
+                let source_is_subagent =
+                    payload.get("source").and_then(|source| source.get("subagent")).is_some();
+                parent_rollout = !has_parent && !source_is_subagent;
+            }
+            Some("event_msg") if parent_rollout => {
+                if value
+                    .get("payload")
+                    .and_then(|payload| payload.get("type"))
+                    .and_then(|value| value.as_str())
+                    == Some("task_complete")
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    false
+}
+
+fn codex_parent_task_complete_seen(codex_home: &Path) -> bool {
+    let sessions_root = codex_home.join("sessions");
+    find_codex_rollout_files(&sessions_root)
+        .iter()
+        .any(|path| codex_rollout_has_parent_task_complete(path))
+}
+
+async fn wait_for_codex_parent_task_complete(codex_home: PathBuf, poll_interval: Duration) {
+    loop {
+        if codex_parent_task_complete_seen(&codex_home) {
+            return;
+        }
+        tokio::time::sleep(poll_interval).await;
+    }
+}
+
+#[cfg(unix)]
+fn signal_child_process_group(child: &Child, signal: libc::c_int) {
+    if let Some(pid) = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok()) {
+        // SAFETY: kill(2) with a negative pid signals the process group whose id
+        // equals pid. The supervised child is launched as that process-group
+        // leader, and no memory safety invariant is involved.
+        unsafe {
+            libc::kill(-pid, signal);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn signal_child_process_group(_child: &Child, _signal: i32) {}
+
+async fn terminate_completed_codex_child(
+    child: &mut Child,
+    supervision: CodexTaskCompleteSupervision,
+) {
+    #[cfg(unix)]
+    signal_child_process_group(child, libc::SIGTERM);
+    #[cfg(not(unix))]
+    {
+        let _ = child.start_kill();
+    }
+
+    if tokio::time::timeout(supervision.kill_grace, child.wait()).await.is_ok() {
+        return;
+    }
+
+    #[cfg(unix)]
+    signal_child_process_group(child, libc::SIGKILL);
+    #[cfg(not(unix))]
+    {
+        let _ = child.start_kill();
+    }
+    let _ = child.wait().await;
+}
+
+async fn run_codex_exec_with_completion_supervision(
+    mut cmd: Command,
+    codex_home: PathBuf,
+    supervision: CodexTaskCompleteSupervision,
+) -> AgentResult<i32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.as_std_mut().process_group(0);
+    }
+
+    let mut child = cmd.spawn().map_err(AgentError::ProcessSpawnFailed)?;
+
+    tokio::select! {
+        status = child.wait() => {
+            let status = status.map_err(AgentError::ProcessSpawnFailed)?;
+            Ok(status.code().unwrap_or(1))
+        }
+        _ = wait_for_codex_parent_task_complete(codex_home, supervision.poll_interval) => {
+            match tokio::time::timeout(supervision.exit_grace, child.wait()).await {
+                Ok(status) => {
+                    let status = status.map_err(AgentError::ProcessSpawnFailed)?;
+                    Ok(status.code().unwrap_or(1))
+                }
+                Err(_) => {
+                    warn!(
+                        exit_grace_ms = supervision.exit_grace.as_millis(),
+                        "Codex emitted parent task_complete but did not exit; terminating completed exec process"
+                    );
+                    terminate_completed_codex_child(&mut child, supervision).await;
+                    Ok(0)
+                }
+            }
+        }
     }
 }
 
@@ -1331,6 +1529,66 @@ impl AgentExecutor for CodexAgent {
         Ok(cmd)
     }
 
+    async fn exec(&self, config: AgentLaunchConfig) -> AgentResult<()> {
+        let supervise_completion = should_supervise_codex_exec_completion(&config);
+        let fallback_home = config.home_dir.clone();
+        let mut cmd = self.prepare_launch(config).await?;
+
+        info!(
+            "Executing agent command: {} {}",
+            cmd.as_std().get_program().to_string_lossy(),
+            cmd.as_std()
+                .get_args()
+                .map(|arg| arg.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+
+        if let Some(log_path) = ah_logging::get_current_log_file_path() {
+            cmd.as_std_mut().env(ah_logging::AH_LOG_FILE_ENV, &log_path);
+            debug!(
+                log_path = %log_path.display(),
+                "Setting {} for Codex child process",
+                ah_logging::AH_LOG_FILE_ENV
+            );
+        }
+
+        if supervise_completion {
+            cmd.stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
+            let codex_home = codex_home_for_prepared_command(&cmd, &fallback_home);
+            let code = run_codex_exec_with_completion_supervision(
+                cmd,
+                codex_home,
+                CodexTaskCompleteSupervision::default(),
+            )
+            .await?;
+            std::process::exit(code);
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            let err = cmd
+                .as_std_mut()
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .exec();
+            Err(AgentError::ProcessSpawnFailed(err))
+        }
+
+        #[cfg(windows)]
+        {
+            let status = cmd
+                .as_std_mut()
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .status()
+                .map_err(AgentError::ProcessSpawnFailed)?;
+            std::process::exit(status.code().unwrap_or(1));
+        }
+    }
+
     async fn launch(&self, config: AgentLaunchConfig) -> AgentResult<Child> {
         let mut cmd = self.prepare_launch(config).await?;
         let child = cmd.spawn().map_err(|e| {
@@ -2257,6 +2515,123 @@ mod tests {
         assert!(
             !prompt_file.exists(),
             "prompt file should be removed after the wrapped command exits"
+        );
+    }
+
+    #[test]
+    fn codex_parent_task_complete_detection_ignores_subagent_rollouts() {
+        use std::io::Write as _;
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let codex_home = temp_dir.path().join(".codex");
+        let sessions = codex_home.join("sessions/2026/07/11");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let log_path = temp_dir.path().join("codex-parent-task-complete-detection.log");
+        std::fs::write(&log_path, "starting parent task_complete detection test\n").unwrap();
+
+        std::fs::write(
+            sessions.join("rollout-subagent.jsonl"),
+            r#"{"timestamp":"2026-07-11T00:00:00.000Z","type":"session_meta","payload":{"id":"child","forked_from_id":"parent","source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent","depth":1}}}}}
+{"timestamp":"2026-07-11T00:00:01.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"child-turn","last_agent_message":"done"}}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            sessions.join("rollout-parent.jsonl"),
+            r#"{"timestamp":"2026-07-11T00:00:00.000Z","type":"session_meta","payload":{"id":"parent","source":"exec","cwd":"/workspace","originator":"codex_exec","cli_version":"test"}}
+"#,
+        )
+        .unwrap();
+
+        assert!(
+            !codex_parent_task_complete_seen(&codex_home),
+            "sub-agent completion must not complete the parent; log: {}",
+            log_path.display()
+        );
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(sessions.join("rollout-parent.jsonl"))
+            .unwrap()
+            .write_all(
+                br#"{"timestamp":"2026-07-11T00:00:02.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"parent-turn","last_agent_message":"done"}}
+"#,
+            )
+            .unwrap();
+
+        assert!(
+            codex_parent_task_complete_seen(&codex_home),
+            "parent task_complete should be detected; log: {}",
+            log_path.display()
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn supervised_codex_exec_exits_after_parent_task_complete_when_child_hangs() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let codex_home = temp_dir.path().join(".codex");
+        let log_path = temp_dir.path().join("supervised-codex-exec-hanging-child.log");
+        std::fs::write(&log_path, "starting supervised Codex exec test\n").unwrap();
+        let fake_codex = temp_dir.path().join("fake-codex.sh");
+        std::fs::write(
+            &fake_codex,
+            r#"#!/bin/sh
+set -eu
+sessions="$CODEX_HOME/sessions/2026/07/11"
+mkdir -p "$sessions"
+printf 'fake codex started\n' >> "$TEST_LOG"
+cat > "$sessions/rollout-parent.jsonl" <<'JSON'
+{"timestamp":"2026-07-11T00:00:00.000Z","type":"session_meta","payload":{"id":"parent","source":"exec","cwd":"/workspace","originator":"codex_exec","cli_version":"test"}}
+{"timestamp":"2026-07-11T00:00:01.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"parent-turn","last_agent_message":"done"}}
+JSON
+printf 'parent task_complete written\n' >> "$TEST_LOG"
+sleep 60
+"#,
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&fake_codex).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_codex, permissions).unwrap();
+
+        let mut cmd = Command::new(&fake_codex);
+        cmd.env("CODEX_HOME", &codex_home)
+            .env("TEST_LOG", &log_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        let code = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_codex_exec_with_completion_supervision(
+                cmd,
+                codex_home,
+                CodexTaskCompleteSupervision {
+                    poll_interval: Duration::from_millis(20),
+                    exit_grace: Duration::from_millis(50),
+                    kill_grace: Duration::from_millis(500),
+                },
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("supervisor timed out; log: {}", log_path.display()))
+        .unwrap();
+
+        assert_eq!(
+            code,
+            0,
+            "supervisor should treat native parent task_complete as success; log: {}",
+            log_path.display()
+        );
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            log.contains("parent task_complete written"),
+            "fake Codex did not write completion evidence; log: {}",
+            log_path.display()
         );
     }
 
