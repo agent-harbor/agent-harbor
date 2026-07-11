@@ -30,6 +30,107 @@
     let
       inherit (pkgs.stdenv.hostPlatform) isDarwin isLinux;
 
+      # Rolling multi-version compatibility. The version lists and vendor
+      # checksums live together so changing a declared version cannot silently
+      # select a different nixpkgs binary.
+      agentVersions = import ../agent-versions.nix;
+      agentPlatformKey = "${pkgs.stdenv.hostPlatform.node.platform}-${pkgs.stdenv.hostPlatform.node.arch}";
+
+      mkClaudeCodeVersionEntry =
+        version:
+        if version == pkgs.claude-code.version then
+          pkgs.claude-code
+        else
+          let
+            checksum =
+              agentVersions.claude-code-sha256.${version}.${agentPlatformKey} or (throw ''
+                claude-code ${version} has no ${agentPlatformKey} checksum in
+                nix/agent-versions.nix
+              '');
+          in
+          pkgs.claude-code.overrideAttrs (previous: {
+            inherit version;
+            src = pkgs.fetchurl {
+              url = "https://downloads.claude.ai/claude-code-releases/${version}/${agentPlatformKey}/claude";
+              sha256 = checksum;
+            };
+            passthru = (previous.passthru or { }) // {
+              agentHarborVersionOverride = true;
+            };
+          });
+
+      mkCodexVersionEntry =
+        version:
+        if version == pkgs.codex.version then
+          pkgs.codex
+        else
+          let
+            source =
+              agentVersions.codex-sources.${version}.${agentPlatformKey} or (throw ''
+                codex ${version} has no ${agentPlatformKey} source in
+                nix/agent-versions.nix
+              '');
+          in
+          pkgs.stdenvNoCC.mkDerivation {
+            pname = "codex";
+            inherit version;
+            src = pkgs.fetchurl {
+              url = "https://github.com/openai/codex/releases/download/rust-v${version}/codex-${source.target}.tar.gz";
+              sha256 = source.sha256;
+            };
+            sourceRoot = ".";
+            dontBuild = true;
+            dontStrip = true;
+            strictDeps = true;
+            nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
+            installPhase = ''
+              runHook preInstall
+              install -Dm755 codex-${source.target} "$out/bin/codex"
+              wrapProgram "$out/bin/codex" --prefix PATH : ${
+                lib.makeBinPath ([ pkgs.ripgrep ] ++ lib.optionals isLinux [ pkgs.bubblewrap ])
+              }
+              runHook postInstall
+            '';
+            doInstallCheck = true;
+            installCheckPhase = ''
+              export HOME="$TMPDIR/home"
+              mkdir -p "$HOME"
+              actual="$($out/bin/codex --version)"
+              case "$actual" in
+                *"${version}"*) ;;
+                *)
+                  echo "expected Codex ${version}, got: $actual" >&2
+                  exit 1
+                  ;;
+              esac
+            '';
+            passthru = (pkgs.codex.passthru or { }) // {
+              agentHarborVersionOverride = true;
+            };
+            meta = pkgs.codex.meta;
+          };
+
+      claude-code-versions = builtins.listToAttrs (
+        map (version: {
+          name = version;
+          value = mkClaudeCodeVersionEntry version;
+        }) agentVersions.claude-code
+      );
+
+      codex-versions = builtins.listToAttrs (
+        map (version: {
+          name = version;
+          value = mkCodexVersionEntry version;
+        }) agentVersions.codex
+      );
+
+      claude-code-default-package =
+        assert builtins.elem agentVersions.claude-code-default agentVersions.claude-code;
+        claude-code-versions.${agentVersions.claude-code-default};
+      codex-default-package =
+        assert builtins.elem agentVersions.codex-default agentVersions.codex;
+        codex-versions.${agentVersions.codex-default};
+
       # nixpkgs renamed this package from `claude-code-acp` to
       # `claude-agent-acp`. Keep accepting the old name so older nixpkgs
       # revisions remain evaluable while newer revisions pick up the renamed
@@ -48,7 +149,7 @@
       # ProcessTransport.write crash with EPIPE during session/new.
       #
       # Re-wrap explicitly with `--set` so the SDK always finds the patched
-      # `claude` from `pkgs.claude-code` (whose `.interp` points into the
+      # `claude` from the declared default package (whose `.interp` points into the
       # Nix store).
       # Keep the upstream version in the package name so callers that parse
       # the binary path for a version string (e.g. the matrix harness's
@@ -71,7 +172,7 @@
               real=$(readlink -f "$out/bin/$prog")
               rm "$out/bin/$prog"
               makeWrapper "$real" "$out/bin/$prog" \
-                --set CLAUDE_CODE_EXECUTABLE ${pkgs.claude-code}/bin/claude
+                --set CLAUDE_CODE_EXECUTABLE ${claude-code-default-package}/bin/claude
             fi
           done
         '';
@@ -211,7 +312,7 @@
         trap "rm -f $CONFIG_FILE" EXIT
 
         # Run Claude Code with the MCP configuration
-        exec ${pkgs.claude-code}/bin/claude --mcp-config "$CONFIG_FILE" "$@"
+        exec ${claude-code-default-package}/bin/claude --mcp-config "$CONFIG_FILE" "$@"
       '';
 
       # Patched wf-recorder for headless Wayland recording
@@ -303,58 +404,16 @@
       #     input provides (pkgs.<tool>.version), reuse the upstream pkg
       #     directly. This is the common case and keeps the binary-cache
       #     path fast.
-      #   - Otherwise, throw a build-time error asking the caller to either
-      #     bump nixpkgs to match, or extend this file with a per-version
-      #     fetchurl/buildRustPackage derivation carrying the new hash.
-      #     Silently building the wrong version would defeat the whole
-      #     matrix, so this is deliberately loud.
+      #   - Claude versions that differ from nixpkgs reuse nixpkgs's package
+      #     logic with a vendor URL and checksum from agent-versions.nix.
+      #   - Other unmatched tools fail evaluation until an equivalent verified
+      #     override is implemented. Silently building the wrong version would
+      #     defeat the whole matrix, so this is deliberately loud.
       #
       # This mirrors the Windows DIY side (M2): every version listed there
       # is installed under <InstallRoot>/{tool}/<version>/ and surfaced
       # through AH_INSTALLED_*_VERSIONS.
       # ─────────────────────────────────────────────────────────────────────
-      agentVersions = import ../agent-versions.nix;
-
-      mkAgentVersionEntry =
-        {
-          tool,
-          upstream,
-          version,
-        }:
-        if version == upstream.version then
-          upstream
-        else
-          throw ''
-            ${tool} ${version} is listed in nix/agent-versions.nix but the pinned
-            nixpkgs input provides ${tool} ${upstream.version}. Either bump the
-            nixpkgs input so pkgs.${tool}.version matches, or extend
-            nix/package-sets/tools.nix with a per-version fetchurl derivation
-            (and record its hash in nix/agent-versions.nix). See
-            specs/Public/Multi-Version-Agent-Compatibility.milestones.org M3.
-          '';
-
-      claude-code-versions = builtins.listToAttrs (
-        map (version: {
-          name = version;
-          value = mkAgentVersionEntry {
-            tool = "claude-code";
-            upstream = pkgs.claude-code;
-            inherit version;
-          };
-        }) agentVersions.claude-code
-      );
-
-      codex-versions = builtins.listToAttrs (
-        map (version: {
-          name = version;
-          value = mkAgentVersionEntry {
-            tool = "codex";
-            upstream = pkgs.codex;
-            inherit version;
-          };
-        }) agentVersions.codex
-      );
-
       # Per-version binary symlinks: `bin/claude-<ver>` and `bin/codex-<ver>`
       # in a single derivation that the dev shell adds to $PATH alongside
       # the pinned-default `claude` / `codex`. The M4 test matrix consumes
@@ -381,6 +440,40 @@
             '') agentVersions.codex}
           '';
 
+      # Build-time regression check for the exact failure mode that otherwise
+      # makes every dev shell unevaluable: the declared default must resolve to
+      # a real package, its versioned shim must target that package, and the
+      # packaged executable must report the declared version.
+      agentVersionPackagingCheck = pkgs.runCommand "agent-version-packaging-check" { } ''
+        export HOME="$TMPDIR/home"
+        mkdir -p "$HOME"
+        claude_actual="$(${claude-code-default-package}/bin/claude --version)"
+        case "$claude_actual" in
+          "${agentVersions.claude-code-default} "*) ;;
+          *)
+            echo "expected Claude ${agentVersions.claude-code-default}, got: $claude_actual" >&2
+            exit 1
+            ;;
+        esac
+
+        codex_actual="$(${codex-default-package}/bin/codex --version)"
+        case "$codex_actual" in
+          *"${agentVersions.codex-default}"*) ;;
+          *)
+            echo "expected Codex ${agentVersions.codex-default}, got: $codex_actual" >&2
+            exit 1
+            ;;
+        esac
+
+        test "$(readlink ${agentVersionSymlinks}/bin/claude-${agentVersions.claude-code-default})" = \
+          "${claude-code-default-package}/bin/claude"
+        test "$(readlink ${agentVersionSymlinks}/bin/codex-${agentVersions.codex-default})" = \
+          "${codex-default-package}/bin/codex"
+        mkdir -p "$out"
+        printf '%s\n' "$claude_actual" > "$out/claude-version"
+        printf '%s\n' "$codex_actual" > "$out/codex-version"
+      '';
+
     in
     {
       legacyPackages = rec {
@@ -406,13 +499,13 @@
           lib.optional (pkgs ? goose-cli) pkgs.goose-cli
           ++ lib.optional (pkgs ? goose-cli) goose-local
           ++ [
-            pkgs.claude-code
+            claude-code-default-package
             pkgs.gemini-cli
             opencode-baseline
             opencode-local
             pkgs.qwen-code
             pkgs.cursor-cli
-            pkgs.codex
+            codex-default-package
             claude-with-playwright
             pkgs.github-copilot-cli
             # The REAL Sourcegraph coding agent (`bin/amp`), NOT `pkgs.amp` — that
@@ -615,5 +708,7 @@
           pkgs.zlib.dev
         ];
       };
+
+      checks.agent-version-packaging = agentVersionPackagingCheck;
     };
 }
