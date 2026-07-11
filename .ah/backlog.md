@@ -1852,6 +1852,13 @@ STATUS: Preserve unrelated user or generated working-tree changes.
      - `AH_DEV_MODE=1 just test-rust-package ah-cli remote_marker_probe` passed: 2 runs, 2 passed, 2498 skipped.
      - `AH_DEV_MODE=1 just test-rust-package ah-cli remote_agent_matrix_cursor_native_tui_lands_on_real_remote_fs` still failed after 73.349s with a contextual remote marker probe timeout.
    - New issues uncovered: none.
+1.130 partial - Spec refinement ledger follow-up:
+   - Commit SHA(s): `771d21d`.
+   - Closed: the implementation layer for a parallel M4 spec-writing request in `crates/ah-cli/src/spec.rs`; no items in this Rust-baseline campaign were closed.
+   - Root cause: the in-flight spec-refinement ledger/status diff still treated a single clean re-review as convergence in some test expectations and `ah spec status` hard-coded `.spec-refinement` instead of resolving from its CLI path arguments.
+   - Fix: `771d21d` records subsystem milestones in the durable ledger, requires `rounds_since_new_must_fix >= 2` for convergence, and routes `SpecStatusArgs` through CLI-visible ledger path resolution derived from `--output-dir` / `--project-name`.
+   - Before/after counts: not applicable to the Rust-baseline counts above. Attempted focused verification with `just test-rust-single test_status_renders_ledger_signals`, `just test-rust-single test_convergence_requires_all_four_signals`, and `AH_TEST_RESOURCE_GUARD=1 cargo test -p ah-cli test_convergence_requires_all_four_signals -- --exact`, but those runs were interrupted by broad harness/bootstrap rebuilds before the target test bodies completed.
+   - New issues uncovered: open item 4 tracks the next-layer verification pass needed to confirm the spec ledger/status changes with the lightest available test path.
 
 # Active Passes
 
@@ -1923,6 +1930,11 @@ STATUS: Preserve unrelated user or generated working-tree changes.
      at nextest's 240s budget even though their local validation budget is
      longer; the REST Grok write-isolation matrix reports a PASS summary but
      nextest still times out, indicating teardown or lingering background work.
+4. medium - Spec refinement ledger/status verification follow-up:
+   - `ah-cli::spec::tests::test_convergence_requires_all_four_signals`
+   - `ah-cli::spec::tests::test_status_renders_ledger_signals`
+   - `ah-cli::spec::tests::test_refine_resumes_from_ledger`
+   - Follow-up symptom: `771d21d` landed the M4 spec-refinement ledger/status changes, but focused verification was blocked by broad `ah-cli` / harness bootstrap work before the targeted test bodies completed. The next pass should use the lightest repo-approved command path that can run these spec tests in isolation and then mirror the verified state into the M4 milestone/backlog artifacts.
 
 # Campaign Conventions
 
