@@ -2090,39 +2090,43 @@
    :status: partially_completed
    :depends_on: M13 M15 M16 M17
    :complexity: large
-   :external_prereqs: Cloud-VM-Incus-Test-Harness.md
    :END:
 
 *** Goal
     A scripted, adversarial end-to-end gate that proves ~ah branch~ delivers real
-    isolation AND real cleanup — the scenario the user specified: create multiple
-    branches, run an RPC-equipped program (tmux) inside a branch, drive it, prove
-    the side effects are visible through branch-state inspection tooling yet
-    INVISIBLE on the host and across sibling branches, interleave in-branch RPC
-    side effects with ~ah branch exec~ side effects, then clean up and verify the
-    M13 obligation was in place before cleanup and fully discharged after. Runs in
-    a single Tart Linux guest on macOS (Incus *containers* only, no nested-KVM) so
-    it gates on this workstation, and in the Linux/Incus CI lane.
+    isolation AND real cleanup, run HOST-NATIVE on macOS, Linux, and Windows — with
+    NO containers/Incus (that substrate belongs to the HA-cell milestones M11/M12;
+    ~ah branch~ isolation is a host-level concern). The scenario the user
+    specified: create multiple branches; run an RPC-capable process (tmux) inside a
+    branch and drive it over its control socket to produce filesystem side effects;
+    prove those effects are visible through branch-state inspection yet INVISIBLE on
+    the host filesystem and across sibling branches — the invisibility comes from
+    ~ah branch~'s AgentFS copy-on-write isolation observed ON THE HOST (a real
+    host-path check finds the branch-made file absent), NOT from any container /
+    namespace; interleave in-branch tmux side effects with ~ah branch exec~ side
+    effects; then clean up and verify the M13 obligation was in place before
+    cleanup and fully discharged after. The SAME suite runs on macOS
+    (AgentFS-FSKit), Linux (AgentFS-FUSE), and Windows.
 
 *** Deliverables
     - [x] Multi-branch fixture: create N branches from one workspace; assert each
       gets its own isolated view (own snapshot/mount, own intent row). Local lane:
       N git-worktree branches via ~ah branch create --json~ (distinct exec_path +
       branch_id each); ledger lane: N ~AgentfsBranch~ intent rows, one per branch.
-    - [-] In-branch RPC program: launch tmux (RPC-equipped) inside branch A, send
-      commands over its control socket, and capture the resulting filesystem/
-      process side effects. Implemented in the env-gated live lane
-      (~e2e_branch_tmux_in_container_isolation_live~, ~AH_M14_RUN_LIVE=1~ over the
-      M15 Tart+Incus substrate); the default local lane uses an in-branch-process
-      stand-in (a subprocess whose cwd IS the branch view). The real
-      tmux-over-control-socket rung was NOT run live on this workstation (see note
-      on the first verification entry).
-    - [x] Visibility asymmetry: side effects are observable via branch-state
-      inspection (~git status~ in the branch view) but NOT visible from the host
-      (source workspace) and NOT from sibling branch B — asserted with absolute-
-      path existence checks against the other two views (not assumed). NOTE: the
-      local git-worktree lane proves *workspace-view* isolation; the stronger host
-      *process-table / mount-namespace* invisibility is the live-container lane.
+    - [ ] In-branch RPC program: launch REAL tmux inside branch A on the HOST, send
+      commands over its control socket, and capture the resulting filesystem side
+      effects. (tmux is simply a convenient RPC-capable driver — no container is
+      involved.) The current lane uses a cwd-in-branch subprocess stand-in; the
+      real tmux-over-control-socket driver against an AgentFS branch is the
+      completion target for this milestone (host-native, on this workstation).
+    - [ ] Visibility asymmetry (the core isolation claim): side effects made inside
+      the branch are observable via branch-state inspection but ABSENT from the HOST
+      FILESYSTEM and from sibling branch B — via a real host-path existence check,
+      proving ~ah branch~'s AgentFS CoW isolation on the host. The current lane uses
+      git-worktree branches, which prove only *workspace-view* isolation (a worktree
+      IS present on the host filesystem); the completion target is to run this
+      against the REAL AgentFS provider (FSKit on macOS / FUSE on Linux), where a
+      write inside the branch is genuinely absent from the host path.
     - [x] Interleaving: alternate RPC-style (cwd-in-branch subprocess) side effects
       with ~ah branch create --exec~-driven side effects; assert both converge in
       the same branch view and stay out of the host/sibling views.
@@ -2137,10 +2141,10 @@
 
 *** Verification
     - test_name: e2e_branch_side_effects_visible_in_branch_invisible_on_host
-      description: tmux/RPC and ah branch exec side effects inside a branch are observable via branch-state inspection but absent from the host and from sibling branches (cross-branch + host isolation)
-      status: passing
+      description: real tmux (driven over its control socket) inside an AgentFS branch, plus ah branch exec side effects, are observable via branch-state inspection but ABSENT from the host filesystem and from sibling branches — host-native (macOS/Linux/Windows), no container
+      status: pending
       file: crates/ah-cli/tests/branch_m14_e2e.rs
-      notes: Ran + passed locally (AH_TEST_RESOURCE_GUARD=1). N=2 git-worktree branches from one workspace; a cwd-in-branch (RPC-style) write AND an exec-style write both land in branch A's view (seen by `git status`) and are absent from BOTH the source workspace and sibling branch B (absolute-path checks — real cross-branch/host isolation, not a tautology). The STRONGER host process-table / mount-namespace invisibility via real tmux-in-Incus is the env-gated `e2e_branch_tmux_in_container_isolation_live` rung, which is PENDING here (not run live on this macOS workstation; detect-and-skips by default). Run recipe: `AH_M14_RUN_LIVE=1 AH_TEST_RESOURCE_GUARD=1 cargo test -p ah-cli --test branch_m14_e2e e2e_branch_tmux_in_container_isolation_live -- --nocapture`.
+      notes: A git-worktree stand-in currently passes (a cwd-in-branch subprocess write + an exec-style write land in branch A's view and are absent from the source workspace and sibling branch B by absolute-path check) — but that proves only WORKSPACE-VIEW isolation, since a git worktree is itself present on the host filesystem. COMPLETION TARGET (host-native, this workstation): drive REAL tmux over its control socket inside a branch created with the AgentFS provider (FSKit on macOS), and assert the branch-made file is genuinely ABSENT from the host path — the real AgentFS CoW invisibility, not workspace-view. The same suite must run on Linux (FUSE) + Windows.
     - test_name: e2e_branch_cleanup_discharges_obligation_no_residue
       description: After deleting all branches every M13 intent reaches confirmed_gone, the substrate shows no leftover snapshots/mounts/containers, and the leak-scan reports zero residue
       status: passing
