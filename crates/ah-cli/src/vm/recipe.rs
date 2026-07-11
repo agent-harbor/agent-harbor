@@ -2440,7 +2440,10 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
         layer4_parent = None;
     }
 
-    let reusable_layer3_parent = if args.rebuild || !layer4_artifact_store_enabled() {
+    let reusable_layer3_parent = if layer4_parent.is_some()
+        || args.rebuild
+        || !layer4_artifact_store_enabled()
+    {
         None
     } else {
         let layer3_cache_key = match layer3_project_cache_key(
