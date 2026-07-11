@@ -212,18 +212,22 @@ pub async fn prepare_session_codex_home(
     // credentials TO the session directory, not the other way around.
     if copy_credentials {
         if let Some(source_codex_home) = explicit_codex_home() {
-            if source_codex_home != codex_home
-                && copy_from_explicit_codex_home(&source_codex_home, &codex_home).await?
-            {
-                return Ok(codex_home);
+            if source_codex_home != codex_home {
+                if explicit_codex_home_should_be_used_directly(&source_codex_home).await {
+                    return Ok(source_codex_home);
+                }
+
+                if copy_from_explicit_codex_home(&source_codex_home, &codex_home).await? {
+                    return Ok(codex_home);
+                }
             }
         }
 
         if let Some(system_home) = ah_core::resolve_real_user_home() {
             if system_home != session_home {
-                let paths = credential_paths();
+                let source_codex_home = system_home.join(".codex");
                 if let Err(e) =
-                    crate::credentials::copy_files(&paths, &system_home, session_home).await
+                    copy_from_codex_home(&source_codex_home, &codex_home, "system CODEX_HOME").await
                 {
                     debug!(
                         "Failed to copy Codex credentials (may not exist in system home): {}",
@@ -247,8 +251,27 @@ async fn copy_from_explicit_codex_home(
     source_codex_home: &Path,
     destination_codex_home: &Path,
 ) -> AgentResult<bool> {
+    copy_from_codex_home(
+        source_codex_home,
+        destination_codex_home,
+        "explicit CODEX_HOME",
+    )
+    .await
+}
+
+async fn explicit_codex_home_should_be_used_directly(source_codex_home: &Path) -> bool {
+    let auth_path = source_codex_home.join("auth.json");
+    auth_json_contains_oauth_tokens(&auth_path).await
+}
+
+async fn copy_from_codex_home(
+    source_codex_home: &Path,
+    destination_codex_home: &Path,
+    source_label: &str,
+) -> AgentResult<bool> {
     let files = ["auth.json", "config.toml"];
     let mut copied_any = false;
+    remove_destination_placeholder_auth(destination_codex_home).await;
 
     for file in files {
         let src_path = source_codex_home.join(file);
@@ -256,6 +279,14 @@ async fn copy_from_explicit_codex_home(
             debug!(
                 source = %src_path.display(),
                 "Explicit CODEX_HOME file does not exist, skipping"
+            );
+            continue;
+        }
+
+        if file == "auth.json" && auth_json_contains_only_placeholder_api_key(&src_path).await {
+            debug!(
+                source = %src_path.display(),
+                "Skipping Codex auth.json from {source_label} because it only contains placeholder API-key material"
             );
             continue;
         }
@@ -279,11 +310,110 @@ async fn copy_from_explicit_codex_home(
         debug!(
             source = %src_path.display(),
             destination = %dst_path.display(),
-            "Copied explicit CODEX_HOME file into session home"
+            "Copied Codex file into session home"
         );
     }
 
     Ok(copied_any)
+}
+
+async fn remove_destination_placeholder_auth(destination_codex_home: &Path) {
+    let destination_auth = destination_codex_home.join("auth.json");
+    if auth_json_contains_only_placeholder_api_key(&destination_auth).await {
+        match fs::remove_file(&destination_auth).await {
+            Ok(()) => {
+                debug!(
+                    destination = %destination_auth.display(),
+                    "Removed stale placeholder-only Codex auth.json from session home"
+                );
+            }
+            Err(error) => {
+                debug!(
+                    destination = %destination_auth.display(),
+                    error = %error,
+                    "Failed to remove stale placeholder-only Codex auth.json from session home"
+                );
+            }
+        }
+    }
+}
+
+async fn auth_json_contains_only_placeholder_api_key(auth_path: &Path) -> bool {
+    let Ok(contents) = fs::read_to_string(auth_path).await else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&contents) else {
+        return false;
+    };
+
+    if auth_value_contains_oauth_tokens(&parsed) {
+        return false;
+    }
+
+    let mut saw_placeholder = false;
+    let mut saw_usable = false;
+    collect_codex_auth_api_key_material(&parsed, &mut saw_placeholder, &mut saw_usable);
+    saw_placeholder && !saw_usable
+}
+
+async fn auth_json_contains_oauth_tokens(auth_path: &Path) -> bool {
+    let Ok(contents) = fs::read_to_string(auth_path).await else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&contents) else {
+        return false;
+    };
+
+    auth_value_contains_oauth_tokens(&parsed)
+}
+
+fn auth_value_contains_oauth_tokens(parsed: &serde_json::Value) -> bool {
+    CodexAgent::auth_json_extract_access_token_and_account(parsed).is_some()
+        || CodexAgent::auth_json_extract_tokens(parsed).is_some()
+}
+
+fn collect_codex_auth_api_key_material(
+    value: &serde_json::Value,
+    saw_placeholder: &mut bool,
+    saw_usable: &mut bool,
+) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, nested) in map {
+                if matches!(key.as_str(), "OPENAI_API_KEY" | "CODEX_API_KEY") {
+                    if let Some(value) = nested.as_str() {
+                        let trimmed = value.trim();
+                        if !trimmed.is_empty() {
+                            if codex_api_key_is_known_placeholder(trimmed) {
+                                *saw_placeholder = true;
+                            } else {
+                                *saw_usable = true;
+                            }
+                        }
+                    }
+                }
+                if !*saw_usable {
+                    collect_codex_auth_api_key_material(nested, saw_placeholder, saw_usable);
+                }
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for nested in values {
+                if *saw_usable {
+                    return;
+                }
+                collect_codex_auth_api_key_material(nested, saw_placeholder, saw_usable);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn codex_api_key_is_known_placeholder(api_key: &str) -> bool {
+    matches!(
+        api_key.trim(),
+        "test-api-key" | "ah-mock-api-key" | "mock-key" | "agent-harbor-custom-llm-api-key"
+    )
 }
 
 /// Codex CLI agent executor
@@ -1511,7 +1641,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(env)]
-    async fn prepare_session_codex_home_prefers_explicit_codex_home_profile() {
+    async fn prepare_session_codex_home_uses_explicit_oauth_profile_directly() {
         use tempfile::TempDir;
 
         let host_home = TempDir::new().unwrap();
@@ -1550,11 +1680,125 @@ mod tests {
 
         let codex_home = prepare_session_codex_home(session_home.path(), true).await.unwrap();
 
+        assert_eq!(
+            codex_home,
+            profile_home.path(),
+            "explicit OAuth CODEX_HOME must be used directly so token refreshes persist"
+        );
+        let source_auth = fs::read_to_string(codex_home.join("auth.json")).await.unwrap();
+        let source_config = fs::read_to_string(codex_home.join("config.toml")).await.unwrap();
+        assert!(source_auth.contains("profile-token"));
+        assert!(!source_auth.contains("bad-default"));
+        assert_eq!(source_config, "model = \"profile-model\"\n");
+        assert!(
+            !session_home.path().join(".codex/auth.json").exists(),
+            "explicit OAuth profiles should not be copied into throwaway session homes"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn prepare_session_codex_home_copies_explicit_api_key_profile() {
+        use tempfile::TempDir;
+
+        let host_home = TempDir::new().unwrap();
+        let profile_home = TempDir::new().unwrap();
+        let session_home = TempDir::new().unwrap();
+        let _test_home = EnvVarGuard::set("_AH_TEST_HOME", host_home.path().as_os_str());
+        let _codex_home = EnvVarGuard::set("CODEX_HOME", profile_home.path().as_os_str());
+
+        fs::write(
+            profile_home.path().join("auth.json"),
+            r#"{"auth_mode":"apikey","OPENAI_API_KEY":"sk-live-testable-profile-key"}"#,
+        )
+        .await
+        .unwrap();
+        fs::write(
+            profile_home.path().join("config.toml"),
+            "model = \"profile-model\"\n",
+        )
+        .await
+        .unwrap();
+
+        let codex_home = prepare_session_codex_home(session_home.path(), true).await.unwrap();
+
+        assert_eq!(codex_home, session_home.path().join(".codex"));
         let copied_auth = fs::read_to_string(codex_home.join("auth.json")).await.unwrap();
         let copied_config = fs::read_to_string(codex_home.join("config.toml")).await.unwrap();
-        assert!(copied_auth.contains("profile-token"));
-        assert!(!copied_auth.contains("bad-default"));
+        assert!(copied_auth.contains("sk-live-testable-profile-key"));
         assert_eq!(copied_config, "model = \"profile-model\"\n");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn prepare_session_codex_home_skips_placeholder_only_default_auth() {
+        use tempfile::TempDir;
+
+        let host_home = TempDir::new().unwrap();
+        let session_home = TempDir::new().unwrap();
+        let _test_home = EnvVarGuard::set("_AH_TEST_HOME", host_home.path().as_os_str());
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+
+        let default_codex_home = host_home.path().join(".codex");
+        fs::create_dir_all(&default_codex_home).await.unwrap();
+        fs::write(
+            default_codex_home.join("auth.json"),
+            r#"{"auth_mode":"apikey","OPENAI_API_KEY":"test-api-key"}"#,
+        )
+        .await
+        .unwrap();
+        fs::write(
+            default_codex_home.join("config.toml"),
+            "model = \"profile-model\"\n",
+        )
+        .await
+        .unwrap();
+        let stale_session_codex_home = session_home.path().join(".codex");
+        fs::create_dir_all(&stale_session_codex_home).await.unwrap();
+        fs::write(
+            stale_session_codex_home.join("auth.json"),
+            r#"{"auth_mode":"apikey","OPENAI_API_KEY":"test-api-key"}"#,
+        )
+        .await
+        .unwrap();
+
+        let codex_home = prepare_session_codex_home(session_home.path(), true).await.unwrap();
+
+        assert!(
+            !codex_home.join("auth.json").exists(),
+            "placeholder-only Codex auth.json must not be copied or left stale in real task sessions"
+        );
+        let copied_config = fs::read_to_string(codex_home.join("config.toml")).await.unwrap();
+        assert_eq!(copied_config, "model = \"profile-model\"\n");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn prepare_session_codex_home_keeps_oauth_auth_with_placeholder_api_key() {
+        use tempfile::TempDir;
+
+        let host_home = TempDir::new().unwrap();
+        let session_home = TempDir::new().unwrap();
+        let _test_home = EnvVarGuard::set("_AH_TEST_HOME", host_home.path().as_os_str());
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+
+        let default_codex_home = host_home.path().join(".codex");
+        fs::create_dir_all(&default_codex_home).await.unwrap();
+        fs::write(
+            default_codex_home.join("auth.json"),
+            r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":"test-api-key","tokens":{"access_token":"oauth-access-token","id_token":"oauth-id-token"}}"#,
+        )
+        .await
+        .unwrap();
+
+        let codex_home = prepare_session_codex_home(session_home.path(), true).await.unwrap();
+
+        let copied_auth = fs::read_to_string(codex_home.join("auth.json")).await.unwrap();
+        assert!(copied_auth.contains("oauth-access-token"));
+        assert!(
+            copied_auth.contains("test-api-key"),
+            "OAuth-bearing auth.json should be preserved even when it also contains a placeholder key"
+        );
     }
 
     /// Verifies effort-suffixed model ids are stripped when using ChatGPT OAuth auth.

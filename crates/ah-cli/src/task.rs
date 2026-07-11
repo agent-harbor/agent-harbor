@@ -978,7 +978,7 @@ impl TaskCreateArgs {
         &self,
         request: &CreateTaskRequest,
     ) -> Result<CreateTaskResponse> {
-        let base_url = Self::loop_driver_rest_base_url().await?;
+        let base_url = self.loop_driver_rest_base_url().await?;
         let client = RestClient::from_url(&base_url, AuthConfig::default())
             .with_context(|| format!("Failed to create REST client for {base_url}"))?;
         client
@@ -995,8 +995,18 @@ impl TaskCreateArgs {
             .find(|value| !value.is_empty())
     }
 
-    async fn loop_driver_rest_base_url() -> Result<String> {
-        if let Some(base_url) = Self::loop_driver_rest_base_url_from_env() {
+    fn loop_driver_rest_base_url_from_args_or_env(&self) -> Option<String> {
+        self.schedule_rest
+            .remote_server
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(Self::loop_driver_rest_base_url_from_env)
+    }
+
+    async fn loop_driver_rest_base_url(&self) -> Result<String> {
+        if let Some(base_url) = self.loop_driver_rest_base_url_from_args_or_env() {
             return Ok(base_url);
         }
 
@@ -4085,6 +4095,19 @@ kind = "fixture"
         assert_eq!(
             TaskCreateArgs::loop_driver_rest_base_url_from_env().as_deref(),
             Some("http://127.0.0.1:3125")
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn loop_driver_rest_base_url_prefers_cli_remote_server_over_env() {
+        let _remote = EnvVarGuard::set_str("AH_REMOTE_SERVER", "http://127.0.0.1:3001");
+        let mut args = base_task_args();
+        args.schedule_rest.remote_server = Some("http://127.0.0.1:3124".to_string());
+
+        assert_eq!(
+            args.loop_driver_rest_base_url_from_args_or_env().as_deref(),
+            Some("http://127.0.0.1:3124")
         );
     }
 
