@@ -5474,11 +5474,8 @@ mod tests {
         // path that failed with "session_id must not contain path separators
         // or NUL bytes".
         let raw = r"agentfs:fuse:branch-abc:D:\Users\zahary\AppData\Local\workdir";
-        let plan = build_interpose_safety_net(
-            Path::new(r"D:\ah\dev\agent-harbor"),
-            raw,
-        )
-        .expect("safety-net plan must be built for a drive-letter workspace");
+        let plan = build_interpose_safety_net(Path::new(r"D:\ah\dev\agent-harbor"), raw)
+            .expect("safety-net plan must be built for a drive-letter workspace");
         assert!(
             !plan.session_id.contains('\\')
                 && !plan.session_id.contains('/')
