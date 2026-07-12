@@ -83,6 +83,13 @@
         versionAttrset: versions:
         builtins.concatStringsSep ";" (map (version: "${versionAttrset.${version}}") versions);
 
+      # Interactive shell exports only the claude/codex install lists (as
+      # before). The additional rolling-window agents (goose/opencode/gemini/
+      # qwen) are NOT force-built at shell entry — realize them on demand via
+      # `nix build .#agentVersionMatrix` (or `.#<slug>-versions.<ver>`) and the
+      # M4x test-matrix harness will export their AH_INSTALLED_<AGENT>_VERSIONS
+      # from that build. Emitting them here would download gigabytes of agent
+      # binaries on every `nix develop`.
       agentVersionsEnv = ''
         export AH_INSTALLED_CLAUDE_CODE_VERSIONS="${mkAgentVersionsPathList claude-code-versions agentVersions.claude-code}"
         export AH_INSTALLED_CODEX_VERSIONS="${mkAgentVersionsPathList codex-versions agentVersions.codex}"
