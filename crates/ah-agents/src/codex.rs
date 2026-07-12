@@ -2130,7 +2130,7 @@ mod tests {
         let _openai_api_base = EnvVarGuard::remove("OPENAI_API_BASE");
         let _codex_api_base = EnvVarGuard::remove("CODEX_API_BASE");
 
-        let auth_path = host_home.path().join(".codex/auth.json");
+        let auth_path = host_home.path().join(".codex").join("auth.json");
         fs::create_dir_all(auth_path.parent().unwrap()).await.unwrap();
         fs::write(
             &auth_path,
