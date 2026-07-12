@@ -2713,6 +2713,20 @@ async fn e2e_native_tui_consent_real_agent_cursor() -> Result<()> {
     if let Ok(dest) = std::env::var("AH_DEBUG_AHR") {
         let _ = std::fs::copy(&ahr_path, &dest);
         info!("RA-Cursor: copied .ahr to {dest}");
+        // Also persist the request-capture ndjson dir next to the .ahr so the
+        // exact cursor->backend requests (incl. any unanswered trust-phase call)
+        // can be decoded first-hand before the work-dir guard deletes them.
+        if let Some(parent) = std::path::Path::new(&dest).parent() {
+            let cap_src = work_root.join("cursor-request-capture");
+            let cap_dst = parent.join("cursor-request-capture");
+            let _ = std::fs::create_dir_all(&cap_dst);
+            if let Ok(entries) = std::fs::read_dir(&cap_src) {
+                for e in entries.flatten() {
+                    let _ = std::fs::copy(e.path(), cap_dst.join(e.file_name()));
+                }
+            }
+            info!("RA-Cursor: copied request-capture ndjson to {}", cap_dst.display());
+        }
     }
 
     // Decode the recording FIRST-HAND: reconstruct the REAL cursor terminal from the

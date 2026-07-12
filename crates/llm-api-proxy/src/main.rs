@@ -2930,6 +2930,31 @@ fn add_cursor_routes(app: Router, state: CursorMockState) -> Router {
         "/aiserver.v1.DashboardService/GetCliDownloadUrl",
         post(handle_cursor_empty_proto),
     )
+    // Interactive native-TUI composer bootstrap: after the workspace-trust check
+    // clears, cursor-agent's TUI (NOT the ACP path) POSTs these three Connect-RPC
+    // Unary calls while mounting the composer. Without routes the mock 404s them
+    // (verified first-hand by decoding the request-capture `captures.ndjson`:
+    // GetManagedSkills/GetGlobalCommands/NameAgent returned 404 while GetMe/
+    // BootstrapStatsig/GetServerConfig etc. were 200). An empty 200 protobuf is a
+    // valid Connect Unary response for each (empty managed-skills list, empty
+    // global-commands list, empty agent name → cursor keeps its default name),
+    // mirroring the other empty-proto dashboard routes. The ACP path never calls
+    // these, which is why only the native-TUI path needs them. (Note: adding these
+    // eliminates the 404s but does NOT by itself complete the round-trip — the
+    // native-TUI RunSSE turn has a separate, deeper blocker; see the RA-Cursor
+    // native-TUI e2e for the tracked residual.)
+    .route(
+        "/aiserver.v1.DashboardService/GetManagedSkills",
+        post(handle_cursor_empty_proto),
+    )
+    .route(
+        "/aiserver.v1.DashboardService/GetGlobalCommands",
+        post(handle_cursor_empty_proto),
+    )
+    .route(
+        "/aiserver.v1.AiService/NameAgent",
+        post(handle_cursor_empty_proto),
+    )
     .route(
         "/aiserver.v1.AiService/GetUsableModels",
         post(handle_cursor_get_usable_models),
