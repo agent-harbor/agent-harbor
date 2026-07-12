@@ -847,17 +847,13 @@ impl AgentExecutor for CursorAgent {
             && !config.output_config.non_interactive
             && config.output_config.output_format != OutputFormat::BasicText;
         let typed_prompt_mode = interactive_tui && Self::env_flag("AH_CURSOR_TYPED_PROMPT");
-        if typed_prompt_mode {
-            // Typed-prompt native-TUI mode runs cursor in a fresh isolated
-            // workspace, where cursor's interactive TUI otherwise blocks on its
-            // "⚠ Workspace Trust Required — Do you trust the contents of this
-            // directory?" prompt before it exposes the composer (verified
-            // first-hand by decoding the recorder .ahr). `--trust` ("Trust the
-            // current workspace without prompting") skips that gate so the composer
-            // renders and the typed prompt reaches it. This is scoped to the
-            // typed-prompt gate, so the ACP / `--print` paths are unaffected.
-            cmd.arg("--trust");
-        }
+        // NOTE: cursor's `--trust` flag is REJECTED in interactive mode
+        // ("Error: --trust can only be used with --print/headless mode", verified
+        // first-hand by decoding the recorder .ahr), so the interactive typed-prompt
+        // path CANNOT use it to skip the "⚠ Workspace Trust Required" prompt. The
+        // native-TUI harness instead pre-seeds cursor's `.workspace-trusted` marker
+        // in the workspace's `.cursor/` dir (see the harness's
+        // `write_cursor_native_tui_config`), which cursor honors without a flag.
         if !typed_prompt_mode {
             if let Some(prompt) = &config.prompt {
                 if !prompt.is_empty() {
