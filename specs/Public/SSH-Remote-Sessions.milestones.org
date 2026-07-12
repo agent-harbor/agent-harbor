@@ -1273,6 +1273,16 @@
    command), and adds a HAPPENS-BEFORE handshake (proxy inserts + awaits ack BEFORE
    forwarding the model response, so the agent can never exec ahead of its entry).
 
+   NOTE (2026-07-12): grok-native's static-pie closure grew beyond the M20
+   allowlist into its own effort — the ptrace exec-supervisor + body-patch/seccomp
+   hybrid that lets ~ah~ intercept LD_PRELOAD-immune (static-pie / Go) agents. That
+   work (grok-native GREEN under both mechanisms, plus the remaining aarch64 port) is
+   tracked in
+   [[file:Static-Binary-Command-Interception.milestones.org]] (design:
+   [[file:Static-Binary-Command-Interception.md]]). M20's own deliverables below
+   (proxy-sourced allowlist; gemini/qwen/codex/cursor-native) are complete and were
+   the prerequisite that made the static-binary interception viable.
+
 *** Deliverables (see spec §"Milestone plan (M20)")
     - [ ] Extract shared ~cmdtrace-allowlist~ module (entry model + management +
       matching) from acp_session.rs + passthrough.rs; migrate ACP path onto it, no
