@@ -396,11 +396,32 @@ timeline:
       toolName: wait_agent
       toolCallId: codex-wait-tests
       args:
-        targets:
-          - '${spawn_agent_id:codex-task-tests}'
         timeout_ms: 30000
       result: |
         [{"id":"${spawn_agent_id:codex-task-tests}","status":"completed","result":"Created tests/test_validate.rs with focused unit tests covering all three validation functions. All tests pass."}]
+      status: ok
+
+  # Codex 0.144 advertises a target-free wait_agent schema while its current
+  # collaboration runtime can still reject an empty target set. Synchronize on
+  # a worker-owned marker as well so the parent cannot race ahead and cancel a
+  # sibling before all delegated tool boundaries have been persisted.
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 40
+            content: |
+              I'll confirm the worker's completion marker before starting the
+              disposable cancellation probe.
+
+  - role: main_agent
+    agentToolUse:
+      toolName: runCmd
+      toolCallId: codex-await-tests-complete
+      args:
+        cmd: >
+          i=0; while [ ! -f .codex-validation-tests-complete ] && [ "$i" -lt 300 ];
+          do sleep 0.1; i=$((i + 1)); done; test -f .codex-validation-tests-complete
+      result: 'Validation sub-agent completion marker observed.'
       status: ok
 
   # =============================================================
@@ -561,7 +582,7 @@ timeline:
       toolName: runCmd
       toolCallId: codex-sub-run-tests
       args:
-        cmd: "cat <<'EOF'\nrunning 3 tests\ntest email_accepts_valid_address ... ok\ntest range_accepts_boundaries ... ok\ntest required_rejects_blank_values ... ok\n\ntest result: ok. 3 passed; 0 failed; 0 ignored\nEOF"
+        cmd: "cat <<'EOF'\nrunning 3 tests\ntest email_accepts_valid_address ... ok\ntest range_accepts_boundaries ... ok\ntest required_rejects_blank_values ... ok\n\ntest result: ok. 3 passed; 0 failed; 0 ignored\nEOF\ntouch .codex-validation-tests-complete"
       toolExecution:
         startTimeMs: 100
         events:

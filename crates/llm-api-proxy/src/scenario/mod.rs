@@ -6261,8 +6261,6 @@ timeline:
       toolName: wait_agent
       toolCallId: codex-wait-tests
       args:
-        targets:
-          - '${spawn_agent_id:codex-task-tests}'
         timeout_ms: 30000
   - role: main_agent
     llmResponse:
@@ -6318,18 +6316,11 @@ timeline:
                 .expect("function_call arguments should be a JSON string"),
         )
         .expect("function_call arguments should parse");
-        assert_eq!(
-            arguments["targets"],
-            serde_json::json!(["/root/validation_tests"])
+        assert!(
+            arguments.get("targets").is_none(),
+            "current wait_agent schema waits for any mailbox update: {arguments}"
         );
         assert_eq!(arguments["timeout_ms"], serde_json::json!(30000));
-        assert!(
-            !wait_call["arguments"]
-                .as_str()
-                .expect("function_call arguments should be a JSON string")
-                .contains("${spawn_agent_id:"),
-            "dynamic placeholder must not leak to Codex: {wait_call:#?}"
-        );
 
         let request = ProxyRequest {
             client_format: crate::converters::ApiFormat::OpenAIResponses,

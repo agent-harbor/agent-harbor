@@ -750,10 +750,7 @@ fn redirect_openat_via_addfd(
     let res = if notif_id_is_valid(listener_fd, obs.id) {
         addfd_send(listener_fd, obs.id, fd)
     } else {
-        Err(io::Error::new(
-            io::ErrorKind::Other,
-            "notif id no longer valid",
-        ))
+        Err(io::Error::other("notif id no longer valid"))
     };
     unsafe { libc::close(fd) }; // the tracee holds its own dup after ADDFD
     res
@@ -1078,10 +1075,9 @@ fn wait_stop(pid: i32) -> io::Result<()> {
     if libc::WIFSTOPPED(status) {
         Ok(())
     } else {
-        Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!("waitpid({pid}): not stopped (status={status:#x})"),
-        ))
+        Err(io::Error::other(format!(
+            "waitpid({pid}): not stopped (status={status:#x})"
+        )))
     }
 }
 
@@ -1240,17 +1236,13 @@ fn rewrite_exec_via_ptrace(
         ));
     }
     let Some((text_start, text_end)) = shim_text.get() else {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
+        return Err(io::Error::other(
             "shim .text bounds not published — cannot find an allowlisted gadget",
         ));
     };
     // Re-validate the notif id: only SEIZE a thread still blocked on THIS notif.
     if !notif_id_is_valid(listener_fd, id) {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            "notif id no longer valid",
-        ));
+        return Err(io::Error::other("notif id no longer valid"));
     }
 
     let gadget = find_syscall_gadget(pid, text_start, text_end)?;
