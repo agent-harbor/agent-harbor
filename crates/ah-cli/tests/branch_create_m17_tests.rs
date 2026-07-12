@@ -97,6 +97,19 @@ fn parse_json(output: &Output) -> serde_json::Value {
         .unwrap_or_else(|e| panic!("expected JSON, got:\n{stdout}\nerror: {e}"))
 }
 
+/// Cross-platform equivalent of `touch <marker>` for use inside a `[branch]`
+/// lifecycle hook. On Unix the hook is executed via `sh -c`, on Windows via
+/// `cmd /C` — and `touch` isn't a Windows built-in, so Windows takes the
+/// `type nul > <marker>` idiom that creates a zero-byte file the same way
+/// `touch` does. The marker path is relative to the hook's cwd.
+fn touch_hook(marker: &str) -> String {
+    if cfg!(windows) {
+        format!("type nul > {marker}")
+    } else {
+        format!("touch {marker}")
+    }
+}
+
 // =============================================================================
 // e2e_branch_create_matches_removed_prepare_contract
 // =============================================================================
@@ -225,9 +238,9 @@ fn e2e_branch_hooks_run_and_consent_gate() {
         .env("HOME", home.path())
         .env("AH_HOME", home.path())
         // pre-create runs in the SOURCE workspace (host, before allocation)
-        .env("AH_BRANCH_PRE_CREATE", "touch pre_marker.txt")
+        .env("AH_BRANCH_PRE_CREATE", touch_hook("pre_marker.txt"))
         // post-create runs INSIDE the branch (cwd = exec_path, after allocation)
-        .env("AH_BRANCH_POST_CREATE", "touch post_marker.txt")
+        .env("AH_BRANCH_POST_CREATE", touch_hook("post_marker.txt"))
         .current_dir(&repo_path)
         .output()
         .expect("run branch create with hooks");
@@ -296,7 +309,10 @@ fn e2e_branch_hooks_run_and_consent_gate() {
     std::fs::create_dir_all(&agents_dir).expect("mk .agents");
     std::fs::write(
         agents_dir.join("config.toml"),
-        "[branch]\npost-create = \"touch repo_hook_marker.txt\"\n",
+        format!(
+            "[branch]\npost-create = \"{}\"\n",
+            touch_hook("repo_hook_marker.txt")
+        ),
     )
     .expect("write repo config");
 
@@ -505,7 +521,7 @@ fn e2e_branch_hook_persisted_consent_and_reprompt_on_change() {
     let repo_path = repo.path().to_path_buf();
     let home = TempDir::new().expect("home");
 
-    write_repo_post_create(&repo_path, "touch v1_marker.txt");
+    write_repo_post_create(&repo_path, &touch_hook("v1_marker.txt"));
 
     // (1) First run consents via the env override; the hook runs AND the consent
     // is persisted for this exact command text.
@@ -539,7 +555,7 @@ fn e2e_branch_hook_persisted_consent_and_reprompt_on_change() {
 
     // (3) CHANGE the command text: the new text hashes differently, so prior
     // consent no longer matches → fail closed on a non-TTY (re-prompt required).
-    write_repo_post_create(&repo_path, "touch v2_marker.txt");
+    write_repo_post_create(&repo_path, &touch_hook("v2_marker.txt"));
     let third = branch_create_with_repo_hook(&repo_path, home.path(), false);
     assert!(
         !third.status.success(),
@@ -564,7 +580,7 @@ fn e2e_branch_hook_third_party_grant_refused() {
     let repo_path = repo.path().to_path_buf();
     let home = TempDir::new().expect("home");
 
-    write_repo_post_create(&repo_path, "touch grant_marker.txt");
+    write_repo_post_create(&repo_path, &touch_hook("grant_marker.txt"));
 
     // Even WITH the consent env override, the third-party grant floor refuses.
     let out = ah()
@@ -612,7 +628,7 @@ fn e2e_config_explain_security_reports_branch_hooks() {
     let repo_path = repo.path().to_path_buf();
     let home = TempDir::new().expect("home");
 
-    write_repo_post_create(&repo_path, "touch explain_marker.txt");
+    write_repo_post_create(&repo_path, &touch_hook("explain_marker.txt"));
 
     let explain = |home: &Path| -> Output {
         ah().args(["--repo"])

@@ -75,8 +75,8 @@ from agent_versions_common import (  # noqa: E402  # type: ignore[import-not-fou
     TOOLS,
     WINDOW_DAYS,
     discover_recent_versions,
-    fetch_releases,
-    load_cached_releases,
+    ensure_env_key,
+    load_releases,
     parse_iso8601,
     parse_versions_list,
     read_env_file,
@@ -93,6 +93,7 @@ def build_diff(
     """Build a unified diff from the current env file to the proposed state."""
     proposed = list(env_lines)
     for key, versions in updates:
+        proposed = ensure_env_key(proposed, key)
         proposed = update_env_lines(proposed, key, versions)
 
     try:
@@ -157,12 +158,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     updates: list[Tuple[str, list[str]]] = []
     for tool in TOOLS:
         env_key = tool["env_key"]
-        cache_filename = tool["cache_filename"]
-        url = tool["releases_url"]
-        if args.cache is not None:
-            releases = load_cached_releases(args.cache, cache_filename)
-        else:
-            releases = fetch_releases(url)
+        releases = load_releases(tool, args.cache)
         discovered = discover_recent_versions(releases, now, args.window_days)
         existing = parse_versions_list(env_lines, env_key)
         proposed = union_sorted(existing, discovered)

@@ -69,6 +69,7 @@ _TAG_VERSION_RE = re.compile(r"(?:^|[-/])v?(\d+\.\d+\.\d+(?:\.\d+)?)$")
 #   For codex each entry additionally records the rust target triple.
 TOOLS: List[dict] = [
     {
+        "channel": "github-release",
         "env_key": "DIY_CLAUDE_CODE_VERSIONS",
         "singular_env_key": "DIY_CLAUDE_CODE_VERSION",
         "releases_url": "https://api.github.com/repos/anthropics/claude-code/releases?per_page=100",
@@ -90,6 +91,7 @@ TOOLS: List[dict] = [
         "unix_targets": ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"],
     },
     {
+        "channel": "github-release",
         "env_key": "DIY_CODEX_VERSIONS",
         "singular_env_key": "DIY_CODEX_VERSION",
         "releases_url": "https://api.github.com/repos/openai/codex/releases?per_page=100",
@@ -115,6 +117,138 @@ TOOLS: List[dict] = [
             "linux-x64": "x86_64-unknown-linux-musl",
         },
     },
+    # ── Goose (block/goose) — GitHub release with per-platform target-triple
+    # tarballs.  Unlike codex (whose unix_targets map to rust triples), the
+    # "sources-asset" shape stores the literal upstream asset filename per
+    # platform, so a nix `<slug>-sources` attrset carries {asset, sha256}.
+    {
+        "channel": "github-release",
+        "sha_shape": "sources-asset",
+        "env_key": "DIY_GOOSE_VERSIONS",
+        "singular_env_key": "DIY_GOOSE_VERSION",
+        "releases_url": "https://api.github.com/repos/block/goose/releases?per_page=100",
+        "cache_filename": "goose-releases.json",
+        "tool_slug": "goose",
+        "env_sha_prefix": "GOOSE_SHA256",
+        "nix_list_key": "goose",
+        "nix_default_key": "goose-default",
+        "nix_sha_key": "goose-sources",
+        "download_url_template": (
+            "https://github.com/block/goose/releases/download/v{version}/{asset}"
+        ),
+        # (env_key_suffix, literal asset filename)
+        "windows_targets": [
+            ("X86_64_PC_WINDOWS_MSVC", "goose-x86_64-pc-windows-msvc.zip"),
+        ],
+        # nix_platform -> literal upstream asset filename
+        "unix_targets": {
+            "darwin-arm64": "goose-aarch64-apple-darwin.tar.gz",
+            "darwin-x64": "goose-x86_64-apple-darwin.tar.gz",
+            "linux-arm64": "goose-aarch64-unknown-linux-gnu.tar.gz",
+            "linux-x64": "goose-x86_64-unknown-linux-gnu.tar.gz",
+        },
+    },
+    # ── OpenCode (anomalyco/opencode) — GitHub release.  SPECIAL: the linux-x64
+    # asset is the AVX2-free "-baseline" variant so it runs on older CPUs (see
+    # nix/package-sets/opencode-baseline.nix).  Asset names are stable across
+    # the rolling window (verified v1.14.31 → v1.17.18).
+    {
+        "channel": "github-release",
+        "sha_shape": "sources-asset",
+        "env_key": "DIY_OPENCODE_VERSIONS",
+        "singular_env_key": "DIY_OPENCODE_VERSION",
+        "releases_url": "https://api.github.com/repos/anomalyco/opencode/releases?per_page=100",
+        "cache_filename": "opencode-releases.json",
+        "tool_slug": "opencode",
+        "env_sha_prefix": "OPENCODE_SHA256",
+        "nix_list_key": "opencode",
+        "nix_default_key": "opencode-default",
+        "nix_sha_key": "opencode-sources",
+        "download_url_template": (
+            "https://github.com/anomalyco/opencode/releases/download/v{version}/{asset}"
+        ),
+        "windows_targets": [
+            ("WIN32_X64", "opencode-windows-x64.zip"),
+            ("WIN32_ARM64", "opencode-windows-arm64.zip"),
+        ],
+        "unix_targets": {
+            "darwin-arm64": "opencode-darwin-arm64.zip",
+            "darwin-x64": "opencode-darwin-x64.zip",
+            "linux-arm64": "opencode-linux-arm64.tar.gz",
+            # AVX2-free baseline — required on the older-generation high-mem server.
+            "linux-x64": "opencode-linux-x64-baseline.tar.gz",
+        },
+    },
+    # ── npm-distributed agents.  These ship a single platform-independent
+    # JS package; the "npm" channel discovers versions from the registry
+    # (`time` map) and stores the upstream SRI integrity (sha512-…) verbatim,
+    # which nix's fetchurl consumes directly as `hash`.  The tarball URL is
+    # derived deterministically from the (scoped) package name.
+    {
+        "channel": "npm",
+        "sha_shape": "npm-integrity",
+        "env_key": "DIY_GEMINI_VERSIONS",
+        "singular_env_key": "DIY_GEMINI_VERSION",
+        "npm_package": "@google/gemini-cli",
+        "npm_unscoped": "gemini-cli",
+        "releases_url": "https://registry.npmjs.org/@google/gemini-cli",
+        "cache_filename": "gemini-releases.json",
+        "tool_slug": "gemini",
+        "nix_list_key": "gemini",
+        "nix_default_key": "gemini-default",
+        "nix_sha_key": "gemini-npm",
+    },
+    {
+        "channel": "npm",
+        "sha_shape": "npm-integrity",
+        "env_key": "DIY_QWEN_VERSIONS",
+        "singular_env_key": "DIY_QWEN_VERSION",
+        "npm_package": "@qwen-code/qwen-code",
+        "npm_unscoped": "qwen-code",
+        "releases_url": "https://registry.npmjs.org/@qwen-code/qwen-code",
+        "cache_filename": "qwen-releases.json",
+        "tool_slug": "qwen",
+        "nix_list_key": "qwen",
+        "nix_default_key": "qwen-default",
+        "nix_sha_key": "qwen-npm",
+    },
+    # copilot (@github/copilot) is special: the top-level package is a tiny
+    # `npm-loader.js` that execs a per-platform native binary shipped in a
+    # separate optionalDependency package `@github/copilot-<platform>-<arch>`
+    # (a ~140 MB self-contained executable + vendored ripgrep/prebuilds).  So
+    # its version list comes from the main package, but each version's hash is
+    # the per-platform native package's SRI integrity — the "npm-platform"
+    # shape (nix `copilot-sources` = {ver:{plat:{package,integrity}}}).
+    {
+        "channel": "npm",
+        "sha_shape": "npm-platform",
+        "env_key": "DIY_COPILOT_VERSIONS",
+        "singular_env_key": "DIY_COPILOT_VERSION",
+        "npm_package": "@github/copilot",
+        "npm_unscoped": "copilot",
+        "releases_url": "https://registry.npmjs.org/@github/copilot",
+        "cache_filename": "copilot-releases.json",
+        "tool_slug": "copilot",
+        "nix_list_key": "copilot",
+        "nix_default_key": "copilot-default",
+        "nix_sha_key": "copilot-sources",
+        # nix_platform -> per-platform npm native package name.
+        "npm_platform_packages": {
+            "darwin-arm64": "@github/copilot-darwin-arm64",
+            "darwin-x64": "@github/copilot-darwin-x64",
+            "linux-arm64": "@github/copilot-linux-arm64",
+            "linux-x64": "@github/copilot-linux-x64",
+        },
+    },
+    # NOTE — agents intentionally NOT auto-enumerated here (tracked as a
+    # single "current" pin instead of a rolling window):
+    #   * amp (@sourcegraph/amp): continuous deployment — ~3766 published
+    #     versions, many per day, each tagged 0.0.<epoch>-g<sha>.  "Every
+    #     release in 2 months" would be thousands; a discrete test matrix is
+    #     meaningless.  Track dist-tags.latest.
+    #   * cursor-cli, grok: no public GitHub/npm/PyPI release feed at all
+    #     (vendor CDN / installer script).  Track the vendor "current" build.
+    # See specs Multi-Version-Agent-Compatibility (cursor/grok/amp follow-up).
 ]
 
 
@@ -158,11 +292,84 @@ def fetch_releases(url: str, timeout: int = 30) -> list[dict]:
         return json.load(response)
 
 
-def load_cached_releases(cache_dir: Path, filename: str) -> list[dict]:
-    """Load a cached Releases JSON snapshot from disk."""
+def load_cached_releases(cache_dir: Path, filename: str):
+    """Load a cached release snapshot from disk (a GitHub array or npm doc)."""
     path = cache_dir / filename
     with path.open("r", encoding="utf-8") as handle:
         return json.load(handle)
+
+
+def fetch_npm_registry(url: str, timeout: int = 30) -> dict:
+    """Fetch the npm registry packument (metadata document) for a package."""
+    req = urllib.request.Request(
+        url,
+        headers={
+            # The FULL packument is required: the abbreviated
+            # ("application/vnd.npm.install-v1+json") document omits the
+            # per-version ``time`` map that the rolling-window cut depends on.
+            "Accept": "application/json",
+            "User-Agent": "agent-harbor discover-agent-versions",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        return json.load(response)
+
+
+def normalize_npm_releases(doc: dict) -> list[dict]:
+    """
+    Convert an npm packument into the same shape ``discover_recent_versions``
+    /``classify_release_versions`` consume for GitHub releases.
+
+    Each published version becomes a pseudo-release dict:
+        {"tag_name": <version>, "published_at": <time[version]>,
+         "prerelease": <version has a '-' prerelease segment>, "draft": False}
+
+    npm has no draft/prerelease flags, so a version is treated as a prerelease
+    iff its semver carries a prerelease component (e.g. ``0.52.0-nightly.…``).
+    The registry's ``time`` map holds ISO8601 publish timestamps; the special
+    ``created``/``modified`` keys are ignored.
+    """
+    versions = doc.get("versions", {}) or {}
+    times = doc.get("time", {}) or {}
+    releases: list[dict] = []
+    for version in versions:
+        releases.append(
+            {
+                "tag_name": version,
+                "published_at": times.get(version),
+                "prerelease": "-" in version,
+                "draft": False,
+            }
+        )
+    return releases
+
+
+def load_releases(tool: dict, cache_dir: Path | None) -> list[dict]:
+    """
+    Channel-aware release loader returning a normalized list of release dicts
+    (GitHub shape) regardless of the tool's distribution channel.
+
+    - github-release: the GitHub Releases API array (or its cached snapshot).
+    - npm: the registry packument (or its cached snapshot), normalized via
+      ``normalize_npm_releases``.
+    """
+    channel = tool.get("channel", "github-release")
+    if cache_dir is not None:
+        # Offline/test mode operates on whatever subset of fixtures is present;
+        # a tool with no cached snapshot is simply treated as having no
+        # releases (no discovery, no update) rather than erroring the whole run.
+        if not (cache_dir / tool["cache_filename"]).is_file():
+            return []
+        raw = load_cached_releases(cache_dir, tool["cache_filename"])
+    elif channel == "npm":
+        raw = fetch_npm_registry(tool["releases_url"])
+    else:
+        raw = fetch_releases(tool["releases_url"])
+
+    if channel == "npm":
+        # Cached npm snapshots store the raw packument dict; live fetches too.
+        return normalize_npm_releases(raw)
+    return raw
 
 
 def discover_recent_versions(
@@ -293,6 +500,38 @@ def update_env_lines(
         f"{key} not found in env file; add the plural key manually first "
         f"(M1 pre-populates it with the singular value)."
     )
+
+
+def ensure_env_key(env_lines: Sequence[str], key: str) -> list[str]:
+    """
+    Return env_lines with a ``key=`` line appended if the key is absent.
+
+    Used by the discovery diff for agents whose ``DIY_<AGENT>_VERSIONS`` line
+    has not been seeded into the env file yet: appending an empty line lets
+    ``update_env_lines`` fill it and the unified diff shows the addition.
+    """
+    prefix = f"{key}="
+    for line in env_lines:
+        stripped = line.lstrip()
+        if stripped.startswith("#"):
+            continue
+        if stripped.rstrip("\r\n").strip().startswith(prefix):
+            return list(env_lines)
+    ending = _predominant_line_ending(env_lines)
+    lines = list(env_lines)
+    if lines and not lines[-1].endswith(("\n", "\r\n")):
+        lines[-1] = lines[-1] + ending
+    lines.append(f"{key}={ending}")
+    return lines
+
+
+def _predominant_line_ending(env_lines: Sequence[str]) -> str:
+    for line in env_lines:
+        if line.endswith("\r\n"):
+            return "\r\n"
+        if line.endswith("\n"):
+            return "\n"
+    return "\n"
 
 
 def union_sorted(existing: Iterable[str], discovered: Iterable[str]) -> list[str]:
