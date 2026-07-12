@@ -689,9 +689,7 @@ impl AgentType {
             // ah_core has no dedicated Amp variant yet; carry the name through.
             AgentType::Amp => ah_core::observed_events::AgentType::Unknown("Amp".to_string()),
             // ah_core has no dedicated Cursor variant yet; carry the name through.
-            AgentType::Cursor => {
-                ah_core::observed_events::AgentType::Unknown("Cursor".to_string())
-            }
+            AgentType::Cursor => ah_core::observed_events::AgentType::Unknown("Cursor".to_string()),
             AgentType::MockAgent => ah_core::observed_events::AgentType::MockAgent,
         }
     }

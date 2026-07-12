@@ -4686,6 +4686,12 @@ async fn handle_openai_responses_websocket(
 
     tracing::info!("WebSocket connection opened for /v1/responses");
 
+    // Codex 0.144 advertises some runtime tools inside named namespaces on its
+    // one-time warmup frame, then omits the catalog from generated turns. The
+    // Responses API requires the same namespace on returned function-call
+    // items so Codex can route the call to the matching local handler.
+    let mut declared_tool_namespaces = std::collections::HashMap::new();
+
     // Process multiple requests on the same WebSocket connection.
     // Codex sends a warmup request (`generate: false`) first, then the real
     // turn request on the same connection. Each request is a text message
@@ -4744,6 +4750,10 @@ async fn handle_openai_responses_websocket(
         let is_warmup = payload.get("generate").and_then(|v| v.as_bool()) == Some(false);
 
         if is_warmup {
+            if let Some(namespaces) = openai_responses_declared_tool_namespaces(&payload) {
+                declared_tool_namespaces = namespaces;
+            }
+
             // New Codex WebSocket clients send the tool catalog only on this
             // warmup frame. Observe it without advancing scenario playback so
             // tool validation and request-fixture capture see the same catalog
@@ -4881,15 +4891,29 @@ async fn handle_openai_responses_websocket(
                         if json_data.trim() == "[DONE]" {
                             continue;
                         }
-                        if let Err(e) =
-                            socket.send(Message::Text(json_data.to_string().into())).await
-                        {
+                        let mut event = serde_json::from_str(json_data).unwrap_or_else(|error| {
+                            tracing::warn!(%error, "Invalid scenario SSE event for WebSocket");
+                            serde_json::Value::String(json_data.to_string())
+                        });
+                        apply_openai_responses_tool_namespaces(
+                            &mut event,
+                            &declared_tool_namespaces,
+                        );
+                        let event = match event {
+                            serde_json::Value::String(original) => original,
+                            event => event.to_string(),
+                        };
+                        if let Err(e) = socket.send(Message::Text(event.into())).await {
                             tracing::warn!("Failed to send WebSocket message: {}", e);
                             return;
                         }
                     }
                 } else {
-                    for event in openai_responses_payload_to_ws_events(&response.payload) {
+                    for mut event in openai_responses_payload_to_ws_events(&response.payload) {
+                        apply_openai_responses_tool_namespaces(
+                            &mut event,
+                            &declared_tool_namespaces,
+                        );
                         let json = serde_json::to_string(&event).unwrap_or_default();
                         if let Err(e) = socket.send(Message::Text(json.into())).await {
                             tracing::warn!("Failed to send WebSocket message: {}", e);
@@ -4914,6 +4938,72 @@ async fn handle_openai_responses_websocket(
 
         // After sending the response, continue listening for more requests.
         // Codex may send multiple turns on the same WebSocket connection.
+    }
+}
+
+/// Extract function-name to namespace bindings from a Responses tool catalog.
+///
+/// Returning `Some(empty)` is intentional: a newly advertised flat catalog
+/// clears bindings retained from an earlier warmup on the same connection.
+fn openai_responses_declared_tool_namespaces(
+    payload: &serde_json::Value,
+) -> Option<std::collections::HashMap<String, String>> {
+    let tools = llm_api_proxy::scenario::declared_tool_definitions(payload)?;
+    let mut namespaces = std::collections::HashMap::new();
+
+    for namespace in tools {
+        if namespace.get("type").and_then(serde_json::Value::as_str) != Some("namespace") {
+            continue;
+        }
+        let Some(namespace_name) = namespace.get("name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(children) = namespace.get("tools").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        for child in children {
+            let Some(tool_name) = child.get("name").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            namespaces.insert(tool_name.to_string(), namespace_name.to_string());
+        }
+    }
+
+    Some(namespaces)
+}
+
+/// Add the advertised namespace to every function-call item in a Responses
+/// event, including the copy nested under `response.completed.response.output`.
+fn apply_openai_responses_tool_namespaces(
+    value: &mut serde_json::Value,
+    namespaces: &std::collections::HashMap<String, String>,
+) {
+    match value {
+        serde_json::Value::Object(object) => {
+            let namespace = (object.get("type").and_then(serde_json::Value::as_str)
+                == Some("function_call"))
+            .then(|| object.get("name").and_then(serde_json::Value::as_str))
+            .flatten()
+            .and_then(|name| namespaces.get(name))
+            .cloned();
+            if object.get("namespace").is_none() {
+                if let Some(namespace) = namespace {
+                    object.insert(
+                        "namespace".to_string(),
+                        serde_json::Value::String(namespace),
+                    );
+                }
+            }
+            for child in object.values_mut() {
+                apply_openai_responses_tool_namespaces(child, namespaces);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                apply_openai_responses_tool_namespaces(item, namespaces);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -6461,7 +6551,7 @@ mod tests {
     struct WsResponsesTurn {
         response_id: Option<String>,
         text_done: Vec<String>,
-        function_calls: Vec<(String, String)>,
+        function_calls: Vec<(String, String, Option<String>)>,
         completed_output_len: usize,
     }
 
@@ -6509,7 +6599,11 @@ mod tests {
                             .and_then(|value| value.as_str())
                             .expect("function call should include name")
                             .to_string();
-                        turn.function_calls.push((call_id, name));
+                        let namespace = item
+                            .get("namespace")
+                            .and_then(|value| value.as_str())
+                            .map(str::to_string);
+                        turn.function_calls.push((call_id, name, namespace));
                     }
                 }
                 Some("response.completed") => {
@@ -6984,7 +7078,8 @@ timeline:
         )
         .expect("write scenario");
 
-        let addr = start_responses_ws_test_server(&scenario_path, false, None).await;
+        let archive_dir = temp_dir.path().join("agent-requests");
+        let addr = start_responses_ws_test_server(&scenario_path, false, Some(&archive_dir)).await;
         let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/responses"))
             .await
             .expect("connect websocket");
@@ -6993,7 +7088,20 @@ timeline:
             &mut socket,
             serde_json::json!({
                 "type": "response.create",
-                "generate": false
+                "generate": false,
+                "input": [{
+                    "type": "additional_tools",
+                    "role": "developer",
+                    "tools": [{
+                        "type": "namespace",
+                        "name": "collaboration",
+                        "tools": [{
+                            "type": "function",
+                            "name": "exec_command",
+                            "parameters": {"type": "object"}
+                        }]
+                    }]
+                }]
             }),
         )
         .await;
@@ -7022,7 +7130,11 @@ timeline:
         assert_eq!(first.text_done, vec!["Run first command"]);
         assert_eq!(
             first.function_calls,
-            vec![("call_first".to_string(), "exec_command".to_string())]
+            vec![(
+                "call_first".to_string(),
+                "exec_command".to_string(),
+                Some("collaboration".to_string())
+            )]
         );
         assert_eq!(
             first.completed_output_len, 2,
@@ -7046,7 +7158,11 @@ timeline:
         assert_eq!(second.text_done, vec!["Run second command"]);
         assert_eq!(
             second.function_calls,
-            vec![("call_second".to_string(), "exec_command".to_string())]
+            vec![(
+                "call_second".to_string(),
+                "exec_command".to_string(),
+                Some("collaboration".to_string())
+            )]
         );
         assert_eq!(
             second.completed_output_len, 2,

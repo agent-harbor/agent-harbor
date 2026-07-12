@@ -365,7 +365,8 @@ timeline:
       toolName: task
       toolCallId: codex-task-tests
       args:
-        fork_context: true
+        task_name: validation_tests
+        fork_turns: all
         message: >
           You are a sub-agent. Create unit tests for src/validate.rs.
 
@@ -389,8 +390,6 @@ timeline:
       toolName: wait_agent
       toolCallId: codex-wait-tests
       args:
-        targets:
-          - '${spawn_agent_id:codex-task-tests}'
         timeout_ms: 30000
       result: |
         [{"id":"${spawn_agent_id:codex-task-tests}","status":"completed","result":"Created tests/test_validate.rs with focused unit tests covering all three validation functions. All tests pass."}]
@@ -594,13 +593,13 @@ timeline:
       - assistant:
           - relativeTime: 80
             content: |
-              The sub-agent completed successfully. I'll close that child
+              The sub-agent completed successfully. I'll interrupt that child
               session before writing the final summary.
 
   - role: main_agent
     agentToolUse:
-      toolName: close_agent
-      toolCallId: codex-close-tests
+      toolName: interrupt_agent
+      toolCallId: codex-interrupt-tests
       args:
         target: '${spawn_agent_id:codex-task-tests}'
       result: |

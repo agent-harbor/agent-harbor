@@ -2642,9 +2642,11 @@ async fn e2e_native_tui_consent_real_agent_cursor() -> Result<()> {
     // `skip_approval:false` and a LOCAL marker command (no remote-exec nonce). The
     // cursor_proto mock (mounted on the proxy test-server) translates it into a
     // gated `ShellArgs` frame so real cursor renders its "Run this command?" dialog.
-    let scenario_path =
-        scenarios_dir().join("e2e").join("native_tui_cursor_consent.yaml");
-    skip_if_path_missing!(&scenario_path, "RA-Cursor native-TUI consent scenario not found");
+    let scenario_path = scenarios_dir().join("e2e").join("native_tui_cursor_consent.yaml");
+    skip_if_path_missing!(
+        &scenario_path,
+        "RA-Cursor native-TUI consent scenario not found"
+    );
 
     let temp_dir = TempDir::new()?;
     let ahr_path = temp_dir.path().join("cursor_consent.ahr");
@@ -2683,9 +2685,8 @@ async fn e2e_native_tui_consent_real_agent_cursor() -> Result<()> {
     // Prompt cursor to run a shell command; the cursor_proto mock leases the gated
     // `runCmd` tool from the scenario, so real cursor renders its "Run this command?"
     // dialog. The harness types this into cursor's live composer (screen-gated).
-    let drive_result = harness
-        .send_prompt("Please create a marker by running a shell command.")
-        .await;
+    let drive_result =
+        harness.send_prompt("Please create a marker by running a shell command.").await;
     // Give the recorder pipe time to detect → auto-answer "Run (once)" → let cursor
     // self-exec the gated command and land the marker.
     tokio::time::sleep(Duration::from_secs(3)).await;

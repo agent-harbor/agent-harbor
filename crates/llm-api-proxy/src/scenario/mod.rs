@@ -239,7 +239,10 @@ fn extract_prompt_candidates_from_payload(payload: &JsonValue) -> Vec<String> {
     if let Some(input_items) = payload.get("input").and_then(|v| v.as_array()) {
         let mut candidates = Vec::new();
         for item in input_items.iter().rev() {
-            if openai_responses_message_role(item) == Some("user") {
+            let is_user_message = openai_responses_message_role(item) == Some("user");
+            let is_agent_message =
+                item.get("type").and_then(JsonValue::as_str) == Some("agent_message");
+            if is_user_message || is_agent_message {
                 if let Some(content) = item.get("content") {
                     for candidate in extract_prompt_candidates_from_content(content) {
                         push_unique_nonempty(&mut candidates, candidate);
@@ -333,6 +336,7 @@ fn spawn_agent_id_from_output(output: &JsonValue) -> Option<String> {
         JsonValue::Object(object) => object
             .get("agent_id")
             .or_else(|| object.get("id"))
+            .or_else(|| object.get("task_name"))
             .and_then(|value| value.as_str())
             .map(str::to_string),
         JsonValue::String(text) => serde_json::from_str::<JsonValue>(text)
@@ -351,6 +355,10 @@ fn extract_text_parts_from_content(content: &JsonValue) -> Vec<String> {
         let mut texts = Vec::new();
         for part in parts {
             if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
+                texts.push(text.to_string());
+                continue;
+            }
+            if let Some(text) = part.get("encrypted_content").and_then(|t| t.as_str()) {
                 texts.push(text.to_string());
                 continue;
             }
@@ -6233,7 +6241,7 @@ timeline:
                 "input": [{
                     "type": "function_call_output",
                     "call_id": "codex-task-tests",
-                    "output": "{\"agent_id\":\"agent-123\",\"nickname\":\"Tests\"}"
+                    "output": "{\"task_name\":\"/root/validation_tests\"}"
                 }]
             }),
             headers: std::collections::HashMap::new(),
@@ -6265,7 +6273,10 @@ timeline:
                 .expect("function_call arguments should be a JSON string"),
         )
         .expect("function_call arguments should parse");
-        assert_eq!(arguments["targets"], serde_json::json!(["agent-123"]));
+        assert_eq!(
+            arguments["targets"],
+            serde_json::json!(["/root/validation_tests"])
+        );
         assert_eq!(arguments["timeout_ms"], serde_json::json!(30000));
         assert!(
             !wait_call["arguments"]
@@ -6282,7 +6293,7 @@ timeline:
                 "input": [{
                     "type": "function_call_output",
                     "call_id": "codex-wait-tests",
-                    "output": "{\"status\":{\"agent-123\":{\"completed\":\"ok\"}},\"timed_out\":false}"
+                    "output": "{\"status\":{\"/root/validation_tests\":{\"completed\":\"ok\"}},\"timed_out\":false}"
                 }]
             }),
             headers: std::collections::HashMap::new(),
@@ -6314,7 +6325,10 @@ timeline:
                 .expect("function_call arguments should be a JSON string"),
         )
         .expect("function_call arguments should parse");
-        assert_eq!(arguments["target"], serde_json::json!("agent-123"));
+        assert_eq!(
+            arguments["target"],
+            serde_json::json!("/root/validation_tests")
+        );
         assert!(
             !close_call["arguments"]
                 .as_str()
@@ -9233,6 +9247,55 @@ timeline: []
         };
         let role = player.identify_role(&request, &scenario);
         assert_eq!(role, Some("helper".to_string()));
+    }
+
+    #[test]
+    fn identify_role_prompt_contains_checks_codex_agent_message_payload() {
+        let player = make_player();
+        let scenario = parse_scenario(
+            r#"
+name: codex_agent_message_role
+server:
+  mode: mock
+  llmApiStyle: openai
+  roles:
+    main_agent:
+      llmApiStyle: openai
+    sub_agent:
+      llmApiStyle: openai
+      promptContains: "You are a sub-agent. Create unit tests"
+timeline: []
+"#,
+        );
+        let request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAIResponses,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "input": [{
+                    "type": "agent_message",
+                    "author": "/root",
+                    "recipient": "/root/validation_tests",
+                    "content": [{
+                        "type": "input_text",
+                        "text": "Message Type: NEW_TASK\nTask name: /root/validation_tests\nPayload:\n"
+                    }, {
+                        "type": "encrypted_content",
+                        "encrypted_content": "You are a sub-agent. Create unit tests for src/validate.rs."
+                    }]
+                }]
+            }),
+            headers: std::collections::HashMap::from([(
+                "authorization".to_string(),
+                "Bearer test-key-main_agent".to_string(),
+            )]),
+            request_id: "codex-agent-message-role".to_string(),
+            streaming: true,
+        };
+
+        assert_eq!(
+            player.identify_role(&request, &scenario),
+            Some("sub_agent".to_string())
+        );
     }
 
     #[test]

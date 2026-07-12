@@ -2759,7 +2759,7 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
                     | "codex-sub-write-tests"
                     | "codex-sub-run-tests"
                     | "codex-wait-tests"
-                    | "codex-close-tests"
+                    | "codex-interrupt-tests"
             )
             .then_some((index, tagged.role.as_deref(), tool_call_id.to_string()))
         })
@@ -2771,11 +2771,18 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
         (agent_tool_use.tool_call_id.as_deref() == Some("codex-wait-tests"))
             .then_some(agent_tool_use)
     });
-    let close_tool = scenario.timeline.iter().find_map(|tagged| {
+    let spawn_tool = scenario.timeline.iter().find_map(|tagged| {
         let TimelineEvent::AgentToolUse { agent_tool_use, .. } = &tagged.event else {
             return None;
         };
-        (agent_tool_use.tool_call_id.as_deref() == Some("codex-close-tests"))
+        (agent_tool_use.tool_call_id.as_deref() == Some("codex-task-tests"))
+            .then_some(agent_tool_use)
+    });
+    let interrupt_tool = scenario.timeline.iter().find_map(|tagged| {
+        let TimelineEvent::AgentToolUse { agent_tool_use, .. } = &tagged.event else {
+            return None;
+        };
+        (agent_tool_use.tool_call_id.as_deref() == Some("codex-interrupt-tests"))
             .then_some(agent_tool_use)
     });
 
@@ -2785,8 +2792,9 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
             "codex_sub_agent_prompt_marker={codex_sub_agent_prompt_marker:?}\n\
              sub_agent_tool_steps={sub_agent_tool_steps:?}\n\
              scripted_tool_steps={scripted_tool_steps:?}\n\
+             spawn_tool={spawn_tool:?}\n\
              wait_tool={wait_tool:?}\n\
-             close_tool={close_tool:?}"
+             interrupt_tool={interrupt_tool:?}"
         ),
     );
 
@@ -2816,32 +2824,46 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
             (Some("sub_agent"), "codex-sub-read-validate"),
             (Some("sub_agent"), "codex-sub-write-tests"),
             (Some("sub_agent"), "codex-sub-run-tests"),
-            (Some("main_agent"), "codex-close-tests"),
+            (Some("main_agent"), "codex-interrupt-tests"),
         ],
-        "Parent Codex waits and closes the child while the sub-agent's scripted tool work runs"
+        "Parent Codex waits for and interrupts the child while the sub-agent's scripted tool work runs"
+    );
+    let spawn_tool = spawn_tool.expect("codex-task-tests tool use should exist");
+    assert_eq!(spawn_tool.tool_name, "task");
+    assert_eq!(
+        spawn_tool.args.get("task_name").and_then(|value| value.as_str()),
+        Some("validation_tests"),
+        "spawn_agent requires a stable task_name"
+    );
+    assert_eq!(
+        spawn_tool.args.get("fork_turns").and_then(|value| value.as_str()),
+        Some("all"),
+        "spawn_agent fork history must use the current string-valued argument"
+    );
+    assert!(
+        !spawn_tool.args.contains_key("fork_context"),
+        "the removed boolean fork_context argument must not be scripted"
     );
     let wait_tool = wait_tool.expect("codex-wait-tests tool use should exist");
     assert_eq!(wait_tool.tool_name, "wait_agent");
     assert_eq!(
-        wait_tool.args.get("targets"),
-        Some(&serde_yaml::Value::Sequence(vec![
-            serde_yaml::Value::String("${spawn_agent_id:codex-task-tests}".to_string())
-        ])),
-        "wait_agent must target the dynamic id returned by codex-task-tests"
+        wait_tool.args.len(),
+        1,
+        "wait_agent only accepts its timeout"
     );
     assert_eq!(
         wait_tool.args.get("timeout_ms").and_then(|value| value.as_i64()),
         Some(30000),
         "wait_agent should allow the child session enough time to finish"
     );
-    let close_tool = close_tool.expect("codex-close-tests tool use should exist");
-    assert_eq!(close_tool.tool_name, "close_agent");
+    let interrupt_tool = interrupt_tool.expect("codex-interrupt-tests tool use should exist");
+    assert_eq!(interrupt_tool.tool_name, "interrupt_agent");
     assert_eq!(
-        close_tool.args.get("target"),
+        interrupt_tool.args.get("target"),
         Some(&serde_yaml::Value::String(
             "${spawn_agent_id:codex-task-tests}".to_string()
         )),
-        "close_agent must target the dynamic id returned by codex-task-tests"
+        "interrupt_agent must target the dynamic id returned by codex-task-tests"
     );
 }
 

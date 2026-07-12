@@ -5298,7 +5298,7 @@ fn codex_transparent_config() -> AgentTestConfig {
     // accepts for codex_all_events.yaml: six main-session commands, the
     // deterministic pre-handoff checkpoint, four spawned-session tool-results
     // (one spawn_agent + three nested exec_command), and the parent
-    // wait_agent/close_agent manager-tool results that bound the child
+    // wait_agent/interrupt_agent manager-tool results that bound the child
     // session lifecycle.
     config.expected_min_snapshots = 13;
     config.shim_trace_validation = Some(ShimTraceValidation::CodexTransparentMainToolResults);
@@ -5646,7 +5646,7 @@ fn validate_shim_trace_log(
             // Sequence of ToolResult IDs the trace pipeline accepts for the
             // codex_all_events.yaml scenario. The deterministic pre-handoff
             // checkpoint, the spawned-session tool-results, and the parent
-            // wait/close manager-tool results all reach ACCEPTED in the
+            // wait/interrupt manager-tool results all reach ACCEPTED in the
             // current pipeline. The boundary check stays exact so scenario
             // drift is visible instead of silently lowering snapshot coverage.
             const EXPECTED_EVENT_IDS: &[&str] = &[
@@ -5662,7 +5662,7 @@ fn validate_shim_trace_log(
                 "codex-sub-read-validate",
                 "codex-sub-write-tests",
                 "codex-sub-run-tests",
-                "codex-close-tests",
+                "codex-interrupt-tests",
             ];
             const EXPECTED_ACCEPTED: &[&str] = &[
                 "codex-read-config",
@@ -5677,7 +5677,7 @@ fn validate_shim_trace_log(
                 "codex-sub-write-tests",
                 "codex-sub-run-tests",
                 "codex-wait-tests",
-                "codex-close-tests",
+                "codex-interrupt-tests",
             ];
             let expected_accepted =
                 EXPECTED_ACCEPTED.iter().map(|id| (*id).to_string()).collect::<Vec<_>>();
@@ -5906,8 +5906,8 @@ fn validates_codex_transparent_main_session_trace_boundary() -> anyhow::Result<(
 [expected #022] EXPECTED tool=exec_command id=codex-sub-run-tests may_modify_fs=true pending=2
 [expected #023] TOOL_RESULT tool=exec_command id=codex-sub-run-tests ACCEPTED(pending_remaining=1)
 [expected #024] TOOL_RESULT tool=wait_agent id=codex-wait-tests ACCEPTED(pending_remaining=0)
-[expected #025] EXPECTED tool=close_agent id=codex-close-tests may_modify_fs=true pending=1
-[expected #026] TOOL_RESULT tool=close_agent id=codex-close-tests ACCEPTED(pending_remaining=0)
+[expected #025] EXPECTED tool=interrupt_agent id=codex-interrupt-tests may_modify_fs=true pending=1
+[expected #026] TOOL_RESULT tool=interrupt_agent id=codex-interrupt-tests ACCEPTED(pending_remaining=0)
 ",
     )?;
 
