@@ -308,16 +308,29 @@ childProcess.execFileSync = function patchedExecFileSync(file, args, options) {
             .unwrap_or_default();
 
         config.entry("version".to_string()).or_insert_with(|| serde_json::json!(1));
+
+        // Native-TUI GATING mode: when the interactive typed-prompt native-TUI
+        // path is active (AH_CURSOR_TYPED_PROMPT=1), cursor must GATE shell
+        // execution behind its on-screen "Run this command?" approval dialog so
+        // AH's recorder pipe can answer it. That requires the config to NOT set
+        // approvalMode:unrestricted and NOT allowlist Shell(*) — otherwise
+        // cursor's shouldBlockShellCommand self-approves and no dialog renders.
+        // The default (ACP / --print marker) path keeps unrestricted + Shell(*)
+        // so those non-interactive flows auto-run as before.
+        let gating = Self::env_flag("AH_CURSOR_TYPED_PROMPT");
         config.insert(
             "approvalMode".to_string(),
-            serde_json::json!("unrestricted"),
+            serde_json::json!(if gating { "default" } else { "unrestricted" }),
         );
 
         let mut permissions = config
             .remove("permissions")
             .and_then(|value| value.as_object().cloned())
             .unwrap_or_default();
-        permissions.insert("allow".to_string(), serde_json::json!(["Shell(*)"]));
+        permissions.insert(
+            "allow".to_string(),
+            if gating { serde_json::json!([]) } else { serde_json::json!(["Shell(*)"]) },
+        );
         permissions.insert("deny".to_string(), serde_json::json!([]));
         config.insert(
             "permissions".to_string(),
@@ -834,6 +847,17 @@ impl AgentExecutor for CursorAgent {
             && !config.output_config.non_interactive
             && config.output_config.output_format != OutputFormat::BasicText;
         let typed_prompt_mode = interactive_tui && Self::env_flag("AH_CURSOR_TYPED_PROMPT");
+        if typed_prompt_mode {
+            // Typed-prompt native-TUI mode runs cursor in a fresh isolated
+            // workspace, where cursor's interactive TUI otherwise blocks on its
+            // "⚠ Workspace Trust Required — Do you trust the contents of this
+            // directory?" prompt before it exposes the composer (verified
+            // first-hand by decoding the recorder .ahr). `--trust` ("Trust the
+            // current workspace without prompting") skips that gate so the composer
+            // renders and the typed prompt reaches it. This is scoped to the
+            // typed-prompt gate, so the ACP / `--print` paths are unaffected.
+            cmd.arg("--trust");
+        }
         if !typed_prompt_mode {
             if let Some(prompt) = &config.prompt {
                 if !prompt.is_empty() {

@@ -585,11 +585,19 @@ childProcess.execFileSync = function patchedExecFileSync(file, args, options) {
     )?;
 
     // Workspace-trust marker: cursor's interactive TUI pre-trusts the working dir
-    // so it does not block on the folder-trust prompt before the composer. cursor
-    // keys the trust dir by the URL-encoded absolute working path (a per-project
-    // slug); write the marker under every plausible slug form so the trust is
-    // recognized regardless of cursor's exact slug derivation.
+    // so it does not block on the folder-trust prompt before the composer.
+    //
+    // Verified first-hand from the cursor-cli 2026.04.08 bundle: cursor's trust
+    // check is `existsSync(join(Xq(cwd), ".workspace-trusted"))` and its workspace
+    // glob is `**/.cursor/.workspace-trusted` — i.e. the marker lives at
+    // `<workspace_root>/.cursor/.workspace-trusted` (relative to the cwd cursor
+    // runs in). Write it THERE (the authoritative location). Also seed the
+    // per-project config-home slug forms as belt-and-suspenders.
     let canonical = working_dir.canonicalize().unwrap_or_else(|_| working_dir.to_path_buf());
+    let workspace_cursor_dir = canonical.join(".cursor");
+    if fs::create_dir_all(&workspace_cursor_dir).is_ok() {
+        let _ = fs::write(workspace_cursor_dir.join(".workspace-trusted"), "1");
+    }
     let projects_root = cursor_home_dir.join("projects");
     for slug in [
         url_encode_absolute_path(&canonical),
@@ -2126,6 +2134,14 @@ impl NativeTuiHarness {
                     // Keep cursor's composer interactive for a TYPED prompt (do NOT
                     // append the prompt as a positional CLI arg → no auto-run).
                     ("AH_CURSOR_TYPED_PROMPT".into(), "1".into()),
+                    // Silence the LD_PRELOADed command-trace/MITM shim's stderr
+                    // logging on the cursor process: cursor uniquely needs the
+                    // connect-redirect MITM (raw-tls-mitm-launch) to reach the mock,
+                    // and the shim's INFO logs otherwise flood cursor's PTY and
+                    // corrupt the Ink "Run this command?" dialog capture under the
+                    // recorder. AH_CMDTRACE_LOG=0 gates the shim's tracing subscriber.
+                    ("AH_CMDTRACE_LOG".into(), "0".into()),
+                    ("STACKABLE_HOOKS_LOG".into(), "0".into()),
                     // Force the XDG file-credential path (Linux) via the Node preload.
                     (
                         "NODE_OPTIONS".into(),
@@ -2138,11 +2154,17 @@ impl NativeTuiHarness {
                     .collect::<Vec<_>>()
                     .join(" ");
 
-                // `ah agent start --agent cursor` INTERACTIVE (no --non-interactive,
-                // NO --prompt), --model gpt-4o, in-place working copy. The prompt is
-                // TYPED into cursor's composer by the harness after this launches.
+                // `ah agent start --agent cursor-cli` INTERACTIVE (no
+                // --non-interactive, NO --prompt), --model gpt-4o, in-place working
+                // copy. The `--agent` clap token for Cursor is `cursor-cli` (NOT the
+                // bare `cursor`; verified first-hand from `ah agent start`'s
+                // "invalid value 'cursor'" error decoded from the recorder .ahr). The
+                // recorder's request-capture target detector accepts both spellings
+                // (`agent_start_args_have_request_capture_target`), so the MITM still
+                // engages. The prompt is TYPED into cursor's composer by the harness
+                // after this launches.
                 Ok(format!(
-                    "{env_prefix} {ah} agent start --agent cursor --model gpt-4o \
+                    "{env_prefix} {ah} agent start --agent cursor-cli --model gpt-4o \
                      --working-copy in-place --home-isolation isolated",
                     ah = esc(ah_bin.to_string_lossy().into_owned()),
                 ))

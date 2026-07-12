@@ -2646,11 +2646,28 @@ async fn e2e_native_tui_consent_real_agent_cursor() -> Result<()> {
         scenarios_dir().join("e2e").join("native_tui_cursor_consent.yaml");
     skip_if_path_missing!(&scenario_path, "RA-Cursor native-TUI consent scenario not found");
 
-    let temp_dir = TempDir::new()?;
-    let ahr_path = temp_dir.path().join("cursor_consent.ahr");
+    // Working dir MUST be under an Agent-Harbor isolation-pattern path
+    // (`/tmp/ah-zfs-clones/…`) so `ah agent start`'s `is_already_isolated_workspace`
+    // returns true and it SKIPS `ah branch create` workspace prep — otherwise it
+    // materializes a FRESH temp workspace and runs cursor THERE (not in our dir),
+    // so cursor's self-exec'd marker would land somewhere we don't assert on, and
+    // the pre-seeded workspace-trust marker would target the wrong directory.
+    // Verified first-hand by decoding an earlier run's .ahr (cursor ran in a
+    // different `/tmp/.tmpXXXX` and rendered a Workspace-Trust prompt for it).
+    let work_root = std::path::PathBuf::from("/tmp/ah-zfs-clones")
+        .join(format!("ra-cursor-{}", uuid::Uuid::new_v4().as_simple()));
+    std::fs::create_dir_all(&work_root)?;
+    struct DirGuard(std::path::PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _work_guard = DirGuard(work_root.clone());
+    let ahr_path = work_root.join("cursor_consent.ahr");
     // cursor self-execs the gated command LOCALLY in the recorder working dir
-    // (--working-copy in-place), so the marker lands directly here.
-    let marker_path = temp_dir.path().join("cursor-marker.txt");
+    // (workspace prep skipped), so the marker lands directly here.
+    let marker_path = work_root.join("cursor-marker.txt");
 
     // Drive the real cursor under the PRODUCTION recorder path with the native-TUI
     // question pipe auto-answering (`ah agent record --native-tui-auto-answer
@@ -2658,7 +2675,7 @@ async fn e2e_native_tui_consent_real_agent_cursor() -> Result<()> {
     // cursor_proto Connect/protobuf backend on the proxy).
     let build_result = NativeTuiHarnessBuilder::new(scenario_path)
         .agent_type(AgentType::Cursor)
-        .working_dir(temp_dir.path().to_path_buf())
+        .working_dir(work_root.clone())
         // Bounded: the completion-dwell exits as soon as cursor's marker lands, so
         // this cap only bites when the round-trip does NOT complete. Keep it modest
         // so the whole cell (startup + screen-gated type + dwell) stays well within
