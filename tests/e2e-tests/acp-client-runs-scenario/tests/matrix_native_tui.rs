@@ -35,6 +35,7 @@ use ah_agents::session_watchers::create_watcher_for_path;
 use ah_core::observed_events::AgentType as CoreAgentType;
 use anyhow::Result;
 use ci_skip_tracker::{skip, skip_if_binary_unavailable, skip_if_env_set, skip_if_path_missing};
+use futures::{StreamExt, stream};
 use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -95,6 +96,20 @@ const NATIVE_TUI_QUESTION_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 // matching `.config/nextest.toml` native-TUI PTY override must grow in lockstep.
 const NATIVE_TUI_QUESTION_SINGLE_PROFILE_TIMEOUT: Duration = Duration::from_secs(360);
 const NATIVE_TUI_QUESTION_TIMEOUT_HEADROOM: Duration = Duration::from_secs(30);
+const NATIVE_TUI_SMOKE_MAX_CONCURRENCY: usize = 4;
+const NATIVE_TUI_SMOKE_PER_AGENT_CAP: Duration = Duration::from_secs(100);
+const NATIVE_TUI_SMOKE_SINGLE_PROFILE_TIMEOUT: Duration = Duration::from_secs(240);
+const NATIVE_TUI_SMOKE_TIMEOUT_HEADROOM: Duration = Duration::from_secs(30);
+
+fn write_native_tui_test_log(name: &str, content: &str) {
+    let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("test-logs")
+        .join("matrix_native_tui");
+    std::fs::create_dir_all(&log_dir).expect("create native-TUI test log directory");
+    let log_path = log_dir.join(format!("{name}-{}.log", uuid::Uuid::new_v4()));
+    std::fs::write(log_path, content).expect("write native-TUI test log");
+}
 
 fn assert_text_event_contains(events: &[TestEvent], needle: &str, source: &str) {
     assert!(
@@ -1564,80 +1579,114 @@ async fn test_native_tui_multi_agent() -> Result<()> {
     // Test each available agent type (excluding MockAgent which doesn't support native TUI)
     let agent_types = native_tui_agents();
 
-    let mut tested_count = 0;
-    let mut skipped_count = 0;
+    let available_agents = agent_types
+        .iter()
+        .copied()
+        .filter(|agent_type| {
+            let available = is_agent_available(*agent_type);
+            if !available {
+                info!("SKIP: {:?} binary not available", agent_type);
+            }
+            available
+        })
+        .collect::<Vec<_>>();
+    let unavailable_count = agent_types.len() - available_agents.len();
 
-    for agent_type in agent_types {
-        if !is_agent_available(agent_type) {
-            info!("SKIP: {:?} binary not available", agent_type);
-            skipped_count += 1;
-            continue;
-        }
+    // Every agent gets an independent wall-clock budget that includes session
+    // discovery. Run a small number of isolated temp-dir/proxy/PTY pipelines at
+    // once so one release that never creates its session file cannot consume
+    // the aggregate nextest timeout before the remaining agents are attempted.
+    let outcomes = stream::iter(available_agents.into_iter().map(|agent_type| {
+        let scenario_path = scenario_path.clone();
+        async move {
+            let outcome = async {
+                info!("Testing agent: {:?}", agent_type);
+                let temp_dir = TempDir::new().map_err(|error| error.to_string())?;
+                let mut harness = NativeTuiHarnessBuilder::new(scenario_path)
+                    .agent_type(agent_type)
+                    .working_dir(temp_dir.path().to_path_buf())
+                    .timeout(Duration::from_secs(60))
+                    .idle_timeout(Duration::from_secs(10))
+                    .build()
+                    .await
+                    .map_err(|error| format!("harness creation failed: {error}"))?;
 
-        info!("Testing agent: {:?}", agent_type);
-
-        let temp_dir = TempDir::new()?;
-
-        // Build harness for this agent type
-        let harness_result = NativeTuiHarnessBuilder::new(scenario_path.clone())
-            .agent_type(agent_type)
-            .working_dir(temp_dir.path().to_path_buf())
-            .timeout(Duration::from_secs(60))
-            .idle_timeout(Duration::from_secs(10))
-            .build()
-            .await;
-
-        match harness_result {
-            Ok(mut harness) => {
                 info!("NativeTuiHarness created for {:?}", agent_type);
+                let prompt_result = tokio::time::timeout(
+                    NATIVE_TUI_SMOKE_PER_AGENT_CAP,
+                    harness.send_prompt("What is 2+2?"),
+                )
+                .await;
+                let cleanup_result = harness.cleanup().await;
 
-                // Try to send a prompt (may fail if agent has issues starting)
-                match harness.send_prompt("What is 2+2?").await {
-                    Ok(events) => {
-                        info!("Agent {:?}: collected {} events", agent_type, events.len());
-                        tested_count += 1;
+                let events = match prompt_result {
+                    Ok(Ok(events)) => events,
+                    Ok(Err(error)) => return Err(format!("prompt failed: {error:#}")),
+                    Err(_) => {
+                        return Err(format!(
+                            "prompt exceeded {:?}",
+                            NATIVE_TUI_SMOKE_PER_AGENT_CAP
+                        ));
                     }
-                    Err(e) => {
-                        info!(
-                            "Agent {:?}: prompt failed (expected for some agents): {}",
-                            agent_type, e
-                        );
-                        skipped_count += 1;
-                    }
+                };
+                cleanup_result.map_err(|error| format!("cleanup failed: {error:#}"))?;
+                if events.is_empty() {
+                    return Err("prompt completed without producing session events".to_string());
                 }
 
-                harness.cleanup().await?;
+                Ok(events.len())
             }
-            Err(e) => {
-                info!("Agent {:?}: harness creation failed: {}", agent_type, e);
-                skipped_count += 1;
+            .await;
+            (agent_type, outcome)
+        }
+    }))
+    .buffer_unordered(NATIVE_TUI_SMOKE_MAX_CONCURRENCY)
+    .collect::<Vec<(AgentType, std::result::Result<usize, String>)>>()
+    .await;
+
+    let mut tested_count = 0;
+    let mut failed_count = 0;
+    let mut outcome_log = Vec::new();
+    for (agent_type, outcome) in outcomes {
+        match outcome {
+            Ok(event_count) => {
+                info!("Agent {:?}: collected {} events", agent_type, event_count);
+                outcome_log.push(format!("{agent_type:?}: passed ({event_count} events)"));
+                tested_count += 1;
+            }
+            Err(error) => {
+                warn!("Agent {:?}: {}", agent_type, error);
+                outcome_log.push(format!("{agent_type:?}: failed ({error})"));
+                failed_count += 1;
             }
         }
     }
+    write_native_tui_test_log("test_native_tui_multi_agent", &outcome_log.join("\n"));
 
     info!(
-        "Multi-agent test summary: tested={}, skipped={}",
-        tested_count, skipped_count
+        "Multi-agent test summary: tested={}, failed={}, unavailable={}",
+        tested_count, failed_count, unavailable_count
     );
 
     // Test requires at least one agent to be successfully tested.
     // If all agents are skipped, the test FAILS with an explanatory message
     // because we cannot verify the pipeline works without actual testing.
     if tested_count == 0 {
-        if skipped_count == agent_types.len() {
+        if unavailable_count == agent_types.len() {
             // All agents were skipped - fail with clear message about what's needed
             anyhow::bail!(
                 "All {} agents were skipped. No actual testing occurred. \
                 At least one of these agent binaries must be available: {:?}. \
                 The test cannot pass without verifying the pipeline works.",
-                skipped_count,
+                unavailable_count,
                 agent_types.iter().map(|a| a.binary_name()).collect::<Vec<_>>()
             );
         } else {
             anyhow::bail!(
-                "No agents were successfully tested (tested={}, skipped={})",
+                "No agents were successfully tested (tested={}, failed={}, unavailable={})",
                 tested_count,
-                skipped_count
+                failed_count,
+                unavailable_count
             );
         }
     }
@@ -2335,6 +2384,28 @@ fn native_tui_question_per_agent_cap_fits_single_profile_timeout() {
         NATIVE_TUI_QUESTION_TIMEOUT_HEADROOM,
         worst_case,
         NATIVE_TUI_QUESTION_SINGLE_PROFILE_TIMEOUT
+    );
+}
+
+#[test]
+fn native_tui_smoke_concurrency_fits_single_profile_timeout() {
+    let agent_count = native_tui_agents().len();
+    let waves = agent_count.div_ceil(NATIVE_TUI_SMOKE_MAX_CONCURRENCY) as u32;
+    let worst_case = NATIVE_TUI_SMOKE_PER_AGENT_CAP * waves + NATIVE_TUI_SMOKE_TIMEOUT_HEADROOM;
+    let detail = format!(
+        "agents={agent_count}\nconcurrency={NATIVE_TUI_SMOKE_MAX_CONCURRENCY}\n\
+         waves={waves}\nper_agent_cap={NATIVE_TUI_SMOKE_PER_AGENT_CAP:?}\n\
+         headroom={NATIVE_TUI_SMOKE_TIMEOUT_HEADROOM:?}\nworst_case={worst_case:?}\n\
+         profile_timeout={NATIVE_TUI_SMOKE_SINGLE_PROFILE_TIMEOUT:?}\n"
+    );
+    write_native_tui_test_log(
+        "native_tui_smoke_concurrency_fits_single_profile_timeout",
+        &detail,
+    );
+
+    assert!(
+        worst_case <= NATIVE_TUI_SMOKE_SINGLE_PROFILE_TIMEOUT,
+        "native-TUI smoke matrix can outlive the focused nextest PTY timeout:\n{detail}"
     );
 }
 
