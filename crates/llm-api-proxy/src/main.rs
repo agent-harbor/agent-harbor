@@ -7151,7 +7151,11 @@ timeline:
                         "name": "collaboration",
                         "tools": [{
                             "type": "function",
-                            "name": "exec_command",
+                            // codex 0.131+ renamed exec_command -> shell_command;
+                            // simulate the current codex WebSocket catalog so the
+                            // mock's Codex profile default matches without needing
+                            // reconciliation to rewrite it.
+                            "name": "shell_command",
                             "parameters": {"type": "object"}
                         }]
                     }]
@@ -7186,7 +7190,7 @@ timeline:
             first.function_calls,
             vec![(
                 "call_first".to_string(),
-                "exec_command".to_string(),
+                "shell_command".to_string(),
                 Some("collaboration".to_string())
             )]
         );
@@ -7214,7 +7218,7 @@ timeline:
             second.function_calls,
             vec![(
                 "call_second".to_string(),
-                "exec_command".to_string(),
+                "shell_command".to_string(),
                 Some("collaboration".to_string())
             )]
         );

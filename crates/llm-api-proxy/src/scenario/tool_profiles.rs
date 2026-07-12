@@ -271,16 +271,31 @@ impl ToolProfiles {
     ) -> Option<super::ToolCall> {
         let id = Self::tool_call_id(scenario_call_id);
 
+        // Codex 0.131+ renamed `exec_command` -> `shell_command` (and its `cmd`
+        // argument to `command`). Codex 0.144.x no longer emits a `tools` array
+        // on the wire for reconciliation to observe — every /v1/responses
+        // request omits `tools` and relies on server-side tool profiles — so
+        // the mock proxy must default to the current native tool names.
+        //
+        // Older codex builds that DO declare `exec_command` in their `tools`
+        // array still work end-to-end: `reconcile_tool_call` sees the alias
+        // group `[exec_command, shell_command]`, rewrites `name` back to
+        // `exec_command`, and renames `command` -> `cmd` via
+        // `shell_command_arg_key`. The reconciliation coverage lives in
+        // `map_tool_call_for_declared_keeps_codex_exec_command_on_older_codex`.
+        const CODEX_SHELL_TOOL: &str = "shell_command";
+        const CODEX_SHELL_CMD_KEY: &str = "command";
+
         match scenario_event_type {
             "writeFile" | "write_file" => {
                 let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
                 let content = Self::first_string_arg(scenario_args, &["content", "text"])?;
                 Some(super::ToolCall {
                     id,
-                    name: "exec_command".to_string(),
+                    name: CODEX_SHELL_TOOL.to_string(),
                     args: HashMap::from([
                         (
-                            "cmd".to_string(),
+                            CODEX_SHELL_CMD_KEY.to_string(),
                             serde_yaml::Value::String(Self::python_write_file_command(
                                 path, content,
                             )),
@@ -299,10 +314,10 @@ impl ToolProfiles {
                     .unwrap_or(false);
                 Some(super::ToolCall {
                     id,
-                    name: "exec_command".to_string(),
+                    name: CODEX_SHELL_TOOL.to_string(),
                     args: HashMap::from([
                         (
-                            "cmd".to_string(),
+                            CODEX_SHELL_CMD_KEY.to_string(),
                             serde_yaml::Value::String(Self::python_replace_file_command(
                                 path,
                                 old_string,
@@ -325,9 +340,9 @@ impl ToolProfiles {
                 };
                 Some(super::ToolCall {
                     id,
-                    name: "exec_command".to_string(),
+                    name: CODEX_SHELL_TOOL.to_string(),
                     args: HashMap::from([
-                        ("cmd".to_string(), serde_yaml::Value::String(command)),
+                        (CODEX_SHELL_CMD_KEY.to_string(), serde_yaml::Value::String(command)),
                         ("login".to_string(), serde_yaml::Value::Bool(false)),
                     ]),
                 })
@@ -335,10 +350,14 @@ impl ToolProfiles {
             "runCmd" => {
                 let command = Self::first_string_arg(scenario_args, &["command", "cmd"])?;
                 let mut args = HashMap::from([(
-                    "cmd".to_string(),
+                    CODEX_SHELL_CMD_KEY.to_string(),
                     serde_yaml::Value::String(command.to_string()),
                 )]);
                 if let Some(workdir) = Self::first_string_arg(scenario_args, &["workdir", "cwd"]) {
+                    // Keep the historical `workdir` key: `reconcile_tool_call`
+                    // does not currently know how to rename it to `cwd` on
+                    // codex 0.131+, and the current codex shell handler still
+                    // accepts `workdir` alongside `cwd`.
                     args.insert(
                         "workdir".to_string(),
                         serde_yaml::Value::String(workdir.to_string()),
@@ -353,7 +372,7 @@ impl ToolProfiles {
 
                 Some(super::ToolCall {
                     id,
-                    name: "exec_command".to_string(),
+                    name: CODEX_SHELL_TOOL.to_string(),
                     args,
                 })
             }
@@ -2696,31 +2715,60 @@ impl DeclaredTools {
 
     /// Extract the declared tool names from a raw API request payload.
     ///
-    /// Handles the three tool-array shapes the proxy serves:
+    /// Handles the tool-array shapes the proxy serves:
     /// - Anthropic / OpenAI Responses: `tools: [{ "name": "Bash", ... }]`
     /// - OpenAI chat-completions:      `tools: [{ "type": "function",
     ///   "function": { "name": "Bash", ... } }]`
+    /// - Codex 0.144+ Responses WebSocket: tools nested under a developer
+    ///   `additional_tools` input item, and further nested inside `namespace`
+    ///   entries (e.g. `functions.exec.shell_command`).
     ///
-    /// Returns an empty set (a no-op for reconciliation) when no tools array is
+    /// Returns an empty set (a no-op for reconciliation) when no tools are
     /// present, so callers can always thread the result through unconditionally.
     pub fn from_request_payload(payload: &serde_json::Value) -> Self {
         let mut names = std::collections::HashSet::new();
         let mut argument_names = HashMap::new();
-        if let Some(tools) = payload.get("tools").and_then(|t| t.as_array()) {
-            for tool in tools {
-                if let Some(name) = Self::tool_entry_name(tool) {
-                    let name = name.to_string();
-                    let arguments = Self::tool_entry_argument_names(tool);
-                    if !arguments.is_empty() {
-                        argument_names.insert(name.clone(), arguments);
-                    }
-                    names.insert(name);
-                }
+        if let Some(tools) = super::declared_tool_definitions(payload) {
+            for entry in tools {
+                Self::collect_tool_entry(entry, &mut names, &mut argument_names);
             }
         }
         Self {
             names,
             argument_names,
+        }
+    }
+
+    /// Recurse into a tool entry, expanding `type: "namespace"` wrappers.
+    ///
+    /// Codex 0.144+ groups tools under namespaces (e.g. the
+    /// `functions.collaboration` and `functions.exec` groups the codex CLI
+    /// advertises). Each namespace entry has a `type: "namespace"` marker, its
+    /// own `name` (the namespace, not a callable tool), and a `tools` array
+    /// listing the actual functions. Flatten those child function names into
+    /// the declared-tool set so reconciliation can still see e.g. `exec_command`
+    /// when it lives inside `namespace: "collaboration"`.
+    fn collect_tool_entry(
+        entry: &serde_json::Value,
+        names: &mut std::collections::HashSet<String>,
+        argument_names: &mut HashMap<String, std::collections::HashSet<String>>,
+    ) {
+        if entry.get("type").and_then(|v| v.as_str()) == Some("namespace") {
+            if let Some(children) = entry.get("tools").and_then(|v| v.as_array()) {
+                for child in children {
+                    Self::collect_tool_entry(child, names, argument_names);
+                }
+            }
+            return;
+        }
+
+        if let Some(name) = Self::tool_entry_name(entry) {
+            let name = name.to_string();
+            let arguments = Self::tool_entry_argument_names(entry);
+            if !arguments.is_empty() {
+                argument_names.insert(name.clone(), arguments);
+            }
+            names.insert(name);
         }
     }
 
@@ -3051,7 +3099,7 @@ mod tests {
     }
 
     #[test]
-    fn test_tool_profiles_codex_run_cmd_uses_exec_command_schema() {
+    fn test_tool_profiles_codex_run_cmd_uses_shell_command_schema() {
         let profiles = ToolProfiles::new();
 
         let mut shell_args = HashMap::new();
@@ -3067,21 +3115,26 @@ mod tests {
             )
             .expect("runCmd should map for Codex");
 
+        // Codex 0.131+ renamed `exec_command` -> `shell_command` and its `cmd`
+        // argument to `command`. The static Codex profile now defaults to the
+        // current native names; older codex builds get reconciled back to
+        // `exec_command`/`cmd` when they declare the legacy tool in `tools[]`.
         assert_eq!(shell.id, "codex-terminal-test");
-        assert_eq!(shell.name, "exec_command");
-        assert_eq!(shell.args.get("cmd"), Some(&string_arg("ls -la")));
+        assert_eq!(shell.name, "shell_command");
+        assert_eq!(shell.args.get("command"), Some(&string_arg("ls -la")));
         assert_eq!(shell.args.get("workdir"), Some(&string_arg("/workspace")));
         assert!(
-            !shell.args.contains_key("command"),
-            "Codex exec_command rejects canonical scenario key `command`; it requires `cmd`"
+            !shell.args.contains_key("cmd"),
+            "Codex shell_command uses `command`, not the legacy `cmd`"
         );
         assert!(
             !shell.args.contains_key("cwd"),
-            "Codex exec_command expects `workdir` instead of `cwd`"
+            "runCmd historically emits the `workdir` argument; the codex shell \
+             handler accepts either spelling but reconciliation cannot rename it"
         );
         assert!(
             !shell.args.contains_key("description"),
-            "scenario descriptions are not part of Codex exec_command arguments"
+            "scenario descriptions are not part of Codex shell_command arguments"
         );
     }
 
@@ -3150,7 +3203,7 @@ mod tests {
     }
 
     #[test]
-    fn test_tool_profiles_codex_edit_file_uses_supported_exec_command() {
+    fn test_tool_profiles_codex_edit_file_uses_supported_shell_command() {
         let profiles = ToolProfiles::new();
 
         let mut edit_args = HashMap::new();
@@ -3167,13 +3220,17 @@ mod tests {
             )
             .expect("editFile should map for Codex");
 
+        // Codex 0.131+ renamed `exec_command` -> `shell_command`; the mock
+        // proxy now emits the current native name and lets reconciliation
+        // rewrite it back to `exec_command`/`cmd` for pre-0.131 codex builds
+        // that declare the legacy tool.
         assert_eq!(edit.id, "edit-hello-1");
-        assert_eq!(edit.name, "exec_command");
+        assert_eq!(edit.name, "shell_command");
         let cmd = edit
             .args
-            .get("cmd")
+            .get("command")
             .and_then(serde_yaml::Value::as_str)
-            .expect("Codex editFile should provide exec_command cmd");
+            .expect("Codex editFile should provide shell_command command");
         assert!(cmd.starts_with("python3 -c "));
         assert!(!cmd.contains("<<"), "Codex commands must not use heredocs");
         assert!(
@@ -3191,11 +3248,11 @@ mod tests {
         assert!(cmd.contains("text.replace(old, new, 1)"));
         assert!(
             !edit.args.contains_key("file_path"),
-            "Codex exec_command must not receive scenario-only edit arguments"
+            "Codex shell_command must not receive scenario-only edit arguments"
         );
         assert!(
             !edit.args.contains_key("old_string"),
-            "Codex exec_command must not receive unsupported edit_file arguments"
+            "Codex shell_command must not receive unsupported edit_file arguments"
         );
     }
 
@@ -3209,7 +3266,9 @@ mod tests {
         let codex = profiles
             .map_tool_call(AgentSoftware::Codex, "agentEdits", &edit_args)
             .expect("agentEdits should map for Codex");
-        assert_eq!(codex.name, "exec_command");
+        // Codex 0.131+ default (reconciled to `exec_command` when older codex
+        // builds declare the legacy alias in their tools array).
+        assert_eq!(codex.name, "shell_command");
         assert_ne!(codex.name, "edit_file");
 
         let opencode = profiles
@@ -4424,6 +4483,10 @@ mod tests {
             .expect("runCmd should map for Codex");
 
         assert_eq!(reconciled.name, static_call.name);
-        assert_eq!(reconciled.name, "exec_command");
+        // Codex 0.131+ default. Without a live request the reconciliation is
+        // a no-op, so the mock emits the current native name that codex
+        // 0.144.x (which no longer publishes a `tools` array on the wire)
+        // accepts server-side.
+        assert_eq!(reconciled.name, "shell_command");
     }
 }
