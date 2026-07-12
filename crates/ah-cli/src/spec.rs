@@ -1439,9 +1439,24 @@ fn sanitize_artifact_slug(value: &str) -> String {
 }
 
 fn bundle_topic(bundle_name: &str, bundle_content: &str) -> BundleTopic {
+    // Bundle content reaches us in two header formats: `synthesize_project_bundle`
+    // emits `# File: <name>`, while the native bundle packer (`pack_native`) emits
+    // ``## `<repo-relative-path>` ``. Accept both and reduce each to the bare file
+    // name so reviewer references — which cite the plain doc name (e.g. `API.md`),
+    // not the include path — match regardless of how the bundle was assembled.
     let files = bundle_content
         .lines()
-        .filter_map(|line| line.strip_prefix("# File: ").map(|value| value.trim().to_string()))
+        .filter_map(|line| {
+            let line = line.trim();
+            let path = line
+                .strip_prefix("# File: ")
+                .or_else(|| line.strip_prefix("## `").and_then(|rest| rest.strip_suffix('`')))?;
+            let name = std::path::Path::new(path.trim())
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or_else(|| path.trim());
+            name.ends_with(".md").then(|| name.to_string())
+        })
         .collect::<BTreeSet<_>>();
     BundleTopic {
         bundle_name: bundle_name.to_string(),
@@ -1733,6 +1748,7 @@ fn record_round_in_ledger(
     refresh_document_metadata(&mut ledger, &milestone_id);
     append_round_to_subsystem(&mut ledger, bundle_name, record)?;
     refresh_subsystem_progress(&mut ledger, bundle_name)?;
+    refresh_ledger_progress(&mut ledger)?;
     std::fs::write(ledger_path, ledger)?;
     Ok(())
 }
@@ -1795,6 +1811,13 @@ fn ensure_subsystem_milestone(
    :status: in_progress\n\
    :depends_on: M0\n\
    :subsystem: {bundle_name}\n\
+   :latest_round: 0\n\
+   :latest_reviewers: none\n\
+   :latest_new_must_fix_count: 0\n\
+   :latest_contradictions_introduced: 0\n\
+   :latest_rounds_since_new_must_fix: 0\n\
+   :latest_consolidation_passes: 0\n\
+   :latest_convergence_verdict: pending\n\
    :END:\n\
 \n\
 *** Deliverables\n\
@@ -1881,6 +1904,7 @@ fn refresh_subsystem_progress(ledger: &mut String, bundle_name: &str) -> Result<
     let mut section = ledger[section_start..section_end].to_string();
     let subsystem = parse_subsystem_from_section(&section)?
         .ok_or_else(|| anyhow::anyhow!("failed to re-parse subsystem section for {bundle_name}"))?;
+    let latest = subsystem.rounds.last();
     let converged = subsystem_has_converged(&subsystem);
     replace_last_property_value(
         &mut section,
@@ -1901,6 +1925,63 @@ fn refresh_subsystem_progress(ledger: &mut String, bundle_name: &str) -> Result<
             "in_progress"
         },
     );
+    replace_property_value(
+        &mut section,
+        ":latest_round:",
+        &latest
+            .map(|round| round.round_number.to_string())
+            .unwrap_or_else(|| "0".to_string()),
+    );
+    replace_property_value(
+        &mut section,
+        ":latest_reviewers:",
+        &latest
+            .map(|round| {
+                if round.reviewers.is_empty() {
+                    "none".to_string()
+                } else {
+                    round.reviewers.join(", ")
+                }
+            })
+            .unwrap_or_else(|| "none".to_string()),
+    );
+    replace_property_value(
+        &mut section,
+        ":latest_new_must_fix_count:",
+        &latest
+            .map(|round| round.new_must_fix_count.to_string())
+            .unwrap_or_else(|| "0".to_string()),
+    );
+    replace_property_value(
+        &mut section,
+        ":latest_contradictions_introduced:",
+        &latest
+            .map(|round| round.contradictions_introduced.to_string())
+            .unwrap_or_else(|| "0".to_string()),
+    );
+    replace_property_value(
+        &mut section,
+        ":latest_rounds_since_new_must_fix:",
+        &latest
+            .map(|round| round.rounds_since_new_must_fix.to_string())
+            .unwrap_or_else(|| "0".to_string()),
+    );
+    replace_property_value(
+        &mut section,
+        ":latest_consolidation_passes:",
+        &latest
+            .map(|round| round.consolidation_passes.to_string())
+            .unwrap_or_else(|| "0".to_string()),
+    );
+    replace_property_value(
+        &mut section,
+        ":latest_convergence_verdict:",
+        if converged {
+            "converged"
+        } else {
+            latest.map(|round| round.convergence_verdict.as_str()).unwrap_or("pending")
+        },
+    );
     replace_checkbox_line(
         &mut section,
         &format!("Reach convergence for subsystem `{bundle_name}`"),
@@ -1916,10 +1997,100 @@ fn refresh_subsystem_progress(ledger: &mut String, bundle_name: &str) -> Result<
     Ok(())
 }
 
+fn refresh_ledger_progress(ledger: &mut String) -> Result<()> {
+    let parsed = parse_refinement_ledger(ledger)?;
+    let tracked_subsystems = parsed.subsystems;
+    let has_round_history = tracked_subsystems.iter().any(|subsystem| !subsystem.rounds.is_empty());
+    let first_open =
+        tracked_subsystems.iter().find(|subsystem| !subsystem_has_converged(subsystem));
+
+    replace_property_value(
+        ledger,
+        ":status:",
+        if !tracked_subsystems.is_empty() && tracked_subsystems.iter().all(subsystem_has_converged)
+        {
+            "completed"
+        } else {
+            "in_progress"
+        },
+    );
+    replace_property_value(
+        ledger,
+        ":next_steps:",
+        &if tracked_subsystems.is_empty() {
+            "Run the first refinement round and create subsystem milestones in this ledger"
+                .to_string()
+        } else {
+            let remaining = tracked_subsystems
+                .iter()
+                .filter(|subsystem| !subsystem_has_converged(subsystem))
+                .map(|subsystem| subsystem.bundle_name.clone())
+                .collect::<Vec<_>>();
+            if remaining.is_empty() {
+                "All tracked subsystems converged; refinement ledger is complete.".to_string()
+            } else {
+                format!(
+                    "Continue refinement for subsystem(s): {}",
+                    remaining.join(", ")
+                )
+            }
+        },
+    );
+    if let Some(active) = first_open {
+        replace_property_value(ledger, ":current_milestone:", &active.milestone_id);
+    }
+
+    refresh_bootstrap_milestone(ledger, !tracked_subsystems.is_empty(), has_round_history);
+    Ok(())
+}
+
 fn refresh_document_metadata(ledger: &mut String, current_milestone: &str) {
     let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
     replace_property_value(ledger, ":last_updated:", &today);
     replace_property_value(ledger, ":current_milestone:", current_milestone);
+}
+
+fn refresh_bootstrap_milestone(ledger: &mut String, has_subsystems: bool, has_round_history: bool) {
+    let Some(section_start) = ledger.find("** M0: Initial refinement bootstrap") else {
+        return;
+    };
+    let section_end = ledger[section_start + 1..]
+        .find("\n** ")
+        .map(|offset| section_start + 1 + offset)
+        .unwrap_or_else(|| ledger.len());
+    let mut section = ledger[section_start..section_end].to_string();
+
+    replace_property_value(
+        &mut section,
+        ":status:",
+        if has_subsystems && has_round_history {
+            "completed"
+        } else {
+            "in_progress"
+        },
+    );
+    replace_checkbox_line(
+        &mut section,
+        "Run the first refinement round",
+        has_round_history,
+    );
+    replace_checkbox_line(
+        &mut section,
+        "Create tracked subsystem milestones in this ledger",
+        has_subsystems,
+    );
+    replace_checkbox_line(
+        &mut section,
+        "Start subsystem review rounds and persist them here",
+        has_subsystems && has_round_history,
+    );
+    replace_verification_status(
+        &mut section,
+        "refinement_ledger_bootstrap_created",
+        if has_subsystems { "passing" } else { "pending" },
+    );
+
+    ledger.replace_range(section_start..section_end, &section);
 }
 
 fn replace_property_value(ledger: &mut String, property: &str, value: &str) {
@@ -1963,6 +2134,23 @@ fn replace_checkbox_line(ledger: &mut String, line_suffix: &str, completed: bool
             .unwrap_or_else(|| ledger.len());
         ledger.replace_range(line_start..line_end, &replacement);
     }
+}
+
+fn replace_verification_status(section: &mut String, test_name: &str, status: &str) {
+    let needle = format!("test_name: {test_name}");
+    let Some(test_pos) = section.find(&needle) else {
+        return;
+    };
+    let tail = &section[test_pos..];
+    let Some(status_rel) = tail.find("\n      status: ") else {
+        return;
+    };
+    let line_start = test_pos + status_rel + 1;
+    let line_end = section[line_start..]
+        .find('\n')
+        .map(|offset| line_start + offset)
+        .unwrap_or_else(|| section.len());
+    section.replace_range(line_start..line_end, &format!("      status: {status}"));
 }
 
 fn find_subsystem_section(ledger: &str, bundle_name: &str) -> Option<(String, usize, usize)> {
@@ -2169,11 +2357,21 @@ fn convergence_signals(subsystem: &RefinementSubsystem) -> Option<ConvergenceSig
     } else {
         0
     };
+    let survived_re_reviews = if latest.new_must_fix_count == 0 {
+        subsystem
+            .rounds
+            .iter()
+            .rev()
+            .take_while(|round| round.new_must_fix_count == 0)
+            .count()
+    } else {
+        0
+    };
     Some(ConvergenceSignals {
         clean_independent_reviewers,
         contradictions_introduced: latest.contradictions_introduced,
         frame_challenge_open_count: latest.frame_challenge_open_count,
-        survived_re_reviews: latest.rounds_since_new_must_fix,
+        survived_re_reviews,
     })
 }
 
@@ -2386,7 +2584,16 @@ mod tests {
         assert!(ledger.contains(":new_must_fix_count: 2"));
         assert!(ledger.contains(":rounds_since_new_must_fix: 0"));
         assert!(ledger.contains(":convergence_verdict: needs_changes"));
+        assert!(ledger.contains(":latest_round: 1"));
+        assert!(ledger.contains(":latest_reviewers: mock:security, mock:sre"));
+        assert!(ledger.contains(":latest_new_must_fix_count: 2"));
+        assert!(ledger.contains(":latest_rounds_since_new_must_fix: 0"));
+        assert!(ledger.contains(":latest_convergence_verdict: needs_changes"));
         assert!(ledger.contains("Architecture.md - Included in the subsystem refinement bundle"));
+        assert!(ledger.contains("** M0: Initial refinement bootstrap"));
+        assert!(ledger.contains(":status: completed"));
+        assert!(ledger.contains("- [x] Run the first refinement round"));
+        assert!(ledger.contains("- [x] Create tracked subsystem milestones in this ledger"));
         assert_eq!(payments.status, "in_progress");
     }
 
@@ -2463,8 +2670,15 @@ mod tests {
         assert!(ledger.contains("**** Round 3"));
         assert!(ledger.contains(":rounds_since_new_must_fix: 2"));
         assert!(ledger.contains(":convergence_verdict: converged"));
+        assert!(ledger.contains(":latest_round: 3"));
+        assert!(ledger.contains(":latest_new_must_fix_count: 0"));
+        assert!(ledger.contains(":latest_rounds_since_new_must_fix: 2"));
+        assert!(ledger.contains(":latest_convergence_verdict: converged"));
         assert!(ledger.contains(":checkpoint_commit: none"));
         assert!(ledger.contains(":current_milestone: M1"));
+        assert!(ledger.contains(
+            ":next_steps: All tracked subsystems converged; refinement ledger is complete."
+        ));
         assert!(ledger.contains("- [x] Reach convergence for subsystem `core`"));
         assert_eq!(core.status, "completed");
     }
@@ -2583,60 +2797,138 @@ mod tests {
 
     #[test]
     fn test_convergence_requires_all_four_signals() {
+        let must_fix_round = RecordedLedgerRound {
+            round_number: 1,
+            reviewers: vec!["mock:security".to_string(), "mock:sre".to_string()],
+            new_must_fix_count: 1,
+            contradictions_introduced: 0,
+            frame_challenge_open_count: 0,
+            rounds_since_new_must_fix: 0,
+            consolidation_passes: 1,
+            convergence_verdict: "needs_changes".to_string(),
+            checkpoint_commit: Some("abc123".to_string()),
+            accepted_summaries: vec!["Add retry budgets.".to_string()],
+        };
+        let clean_round = RecordedLedgerRound {
+            round_number: 2,
+            reviewers: vec!["mock:security".to_string(), "mock:sre".to_string()],
+            new_must_fix_count: 0,
+            contradictions_introduced: 0,
+            frame_challenge_open_count: 0,
+            rounds_since_new_must_fix: 1,
+            consolidation_passes: 1,
+            convergence_verdict: "needs_changes".to_string(),
+            checkpoint_commit: None,
+            accepted_summaries: Vec::new(),
+        };
         let converged = RefinementSubsystem {
             milestone_id: "M1".to_string(),
             bundle_name: "core".to_string(),
             status: "completed".to_string(),
-            rounds: vec![RecordedLedgerRound {
-                round_number: 3,
-                reviewers: vec!["mock:security".to_string(), "mock:sre".to_string()],
-                new_must_fix_count: 0,
-                contradictions_introduced: 0,
-                frame_challenge_open_count: 0,
-                rounds_since_new_must_fix: 2,
-                consolidation_passes: 1,
-                convergence_verdict: "needs_changes".to_string(),
-                checkpoint_commit: None,
-                accepted_summaries: Vec::new(),
-            }],
+            rounds: vec![
+                must_fix_round.clone(),
+                clean_round.clone(),
+                RecordedLedgerRound {
+                    round_number: 3,
+                    rounds_since_new_must_fix: 2,
+                    ..clean_round.clone()
+                },
+            ],
         };
         assert!(subsystem_has_converged(&converged));
 
-        let single_clean_reviewer = RefinementSubsystem {
-            rounds: vec![RecordedLedgerRound {
-                reviewers: vec!["mock:security".to_string()],
-                ..converged.rounds[0].clone()
-            }],
-            ..converged.clone()
-        };
-        assert!(!subsystem_has_converged(&single_clean_reviewer));
+        let cases = [
+            (
+                "latest clean round must have at least two distinct reviewers",
+                RefinementSubsystem {
+                    rounds: vec![
+                        must_fix_round.clone(),
+                        clean_round.clone(),
+                        RecordedLedgerRound {
+                            round_number: 3,
+                            reviewers: vec!["mock:security".to_string()],
+                            rounds_since_new_must_fix: 2,
+                            ..clean_round.clone()
+                        },
+                    ],
+                    ..converged.clone()
+                },
+            ),
+            (
+                "latest round must not introduce contradictions",
+                RefinementSubsystem {
+                    rounds: vec![
+                        must_fix_round.clone(),
+                        clean_round.clone(),
+                        RecordedLedgerRound {
+                            round_number: 3,
+                            contradictions_introduced: 1,
+                            rounds_since_new_must_fix: 2,
+                            ..clean_round.clone()
+                        },
+                    ],
+                    ..converged.clone()
+                },
+            ),
+            (
+                "frame challenge lens must be empty on the latest round",
+                RefinementSubsystem {
+                    rounds: vec![
+                        must_fix_round.clone(),
+                        clean_round.clone(),
+                        RecordedLedgerRound {
+                            round_number: 3,
+                            frame_challenge_open_count: 1,
+                            rounds_since_new_must_fix: 2,
+                            ..clean_round.clone()
+                        },
+                    ],
+                    ..converged.clone()
+                },
+            ),
+            (
+                "at least two clean re-reviews must survive after the last must-fix round",
+                RefinementSubsystem {
+                    rounds: vec![must_fix_round.clone(), clean_round.clone()],
+                    ..converged.clone()
+                },
+            ),
+            (
+                "stored counters alone cannot manufacture convergence without the clean history",
+                RefinementSubsystem {
+                    rounds: vec![RecordedLedgerRound {
+                        round_number: 1,
+                        rounds_since_new_must_fix: 2,
+                        ..clean_round.clone()
+                    }],
+                    ..converged.clone()
+                },
+            ),
+            (
+                "a fresh must-fix round resets convergence immediately",
+                RefinementSubsystem {
+                    rounds: vec![
+                        must_fix_round.clone(),
+                        RecordedLedgerRound {
+                            round_number: 2,
+                            rounds_since_new_must_fix: 1,
+                            ..clean_round.clone()
+                        },
+                        RecordedLedgerRound {
+                            round_number: 3,
+                            new_must_fix_count: 1,
+                            rounds_since_new_must_fix: 0,
+                            ..must_fix_round.clone()
+                        },
+                    ],
+                    ..converged.clone()
+                },
+            ),
+        ];
 
-        let contradictions = RefinementSubsystem {
-            rounds: vec![RecordedLedgerRound {
-                contradictions_introduced: 1,
-                ..converged.rounds[0].clone()
-            }],
-            ..converged.clone()
-        };
-        assert!(!subsystem_has_converged(&contradictions));
-
-        let frame_challenge_open = RefinementSubsystem {
-            rounds: vec![RecordedLedgerRound {
-                frame_challenge_open_count: 1,
-                ..converged.rounds[0].clone()
-            }],
-            ..converged.clone()
-        };
-        assert!(!subsystem_has_converged(&frame_challenge_open));
-
-        let insufficient_re_reviews = RefinementSubsystem {
-            rounds: vec![RecordedLedgerRound {
-                rounds_since_new_must_fix: 1,
-                ..converged.rounds[0].clone()
-            }],
-            ..converged
-        };
-        assert!(!subsystem_has_converged(&insufficient_re_reviews));
+        for (message, subsystem) in cases {
+            assert!(!subsystem_has_converged(&subsystem), "{message}");
+        }
     }
 
     #[test]
@@ -2718,13 +3010,13 @@ mod tests {
         assert!(rendered.contains("M1       in_progress  core"));
         assert!(
             rendered.contains(
-                "1             0                  0                        needs_changes"
+                "1              0                  0                        needs_changes"
             )
         );
         assert!(rendered.contains("M2       completed    api"));
         assert!(
             rendered
-                .contains("0             0                  2                        converged")
+                .contains("0              0                  2                        converged")
         );
     }
 
@@ -2988,7 +3280,9 @@ mod tests {
 
         let project_dir = seed_refine_project(tmp.path());
         let ledger_root = tmp.path().join(".spec-refinement");
-        let args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        // Single rigid round: this test seeds exactly one round of mock responses.
+        args.until_converged = false;
         let ledger_path =
             args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
 
@@ -3050,7 +3344,9 @@ mod tests {
 
         let project_dir = seed_refine_project(tmp.path());
         let ledger_root = tmp.path().join(".spec-refinement");
-        let args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        // Single rigid round: this test seeds exactly one round of mock responses.
+        args.until_converged = false;
         let ledger_path =
             args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
 
@@ -3122,6 +3418,8 @@ mod tests {
         let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
         args.deep_research = false;
         args.deep_think = true;
+        // Single rigid round: this test seeds exactly one round of mock responses.
+        args.until_converged = false;
         let ledger_path =
             args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
 

@@ -157,27 +157,27 @@
 
 ** M4: Refinement ledger + `ah spec status` + convergence gate
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :depends_on: M3
    :END:
 
 *** Deliverables
-    - [ ] `.spec-refinement/<project>.milestones.org` durable ledger in the standard milestone-file format (each subsystem a tracked unit; `completed` == converged), recording per round: reviewers, new-must-fix count, contradictions-introduced, rounds-since-new-must-fix, consolidation passes, convergence verdict
-    - [ ] Normative convergence gate: converged iff ≥2 independent reviewers find no new must-fix AND last round introduced zero contradictions AND frame-challenge lens empty AND ≥2 re-reviews survived
-    - [ ] `ah spec status` renders the ledger dashboard across subsystems
-    - [ ] `--until-converged` (default, runs to the gate) and `--rounds N` (cap)
+    - [x] `.spec-refinement/<project>.milestones.org` durable ledger in the standard milestone-file format (each subsystem a tracked unit; `completed` == converged), recording per round: reviewers, new-must-fix count, contradictions-introduced, rounds-since-new-must-fix, consolidation passes, convergence verdict
+    - [x] Normative convergence gate: converged iff ≥2 independent reviewers find no new must-fix AND last round introduced zero contradictions AND frame-challenge lens empty AND ≥2 re-reviews survived
+    - [x] `ah spec status` renders the ledger dashboard across subsystems
+    - [x] `--until-converged` (default, runs to the gate) and `--rounds N` (cap)
 
 *** Verification
     - test_name: test_convergence_requires_all_four_signals
       description: "Unit (gate function), no LLM. Table-driven over ledger states: converged only when ≥2 independent reviewers found no new must-fix AND zero contradictions introduced AND frame-challenge empty AND ≥2 re-reviews survived; each single violated condition returns not-converged."
-      status: pending
+      status: passed
     - test_name: test_status_renders_ledger_signals
       description: "Unit + CLI, no LLM. Given a seeded .spec-refinement/<project>.milestones.org, `ah spec status` renders the standard milestone index/status table showing per-subsystem new-must-fix, contradictions-introduced, rounds-since-new-must-fix, and convergence state; assert on the rendered rows."
-      status: pending
+      status: passed
     - test_name: test_refine_resumes_from_ledger
       description: "Higher-layer, mock LLM only. Seed a ledger with subsystem A converged and B mid-flight; run refine and assert A is skipped (no review dispatched for A at the proxy) and only B's remaining rounds run — proving resumability off the durable ledger."
-      status: pending
+      status: passed
 
 ** M5: Agentic supervisor (`--loop agentic`)
    :PROPERTIES:
