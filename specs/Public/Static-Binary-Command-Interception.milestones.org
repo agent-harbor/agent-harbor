@@ -1,0 +1,110 @@
+#+TITLE: Static-Binary Command Interception — Implementation Plan
+
+* Document
+  :PROPERTIES:
+  :next_steps: The hybrid is COMPLETE and GREEN on x86_64-Linux — grok-native routes under the pure hybrid (inject shim → scan+patch syscall sites → arm seccomp backstop → DETACH → in-tracee route), with the ptrace exec-supervisor as the shipped default and the hybrid opt-in via ~--static-syscall-interception-method hybrid~. Real file bytes forward to the AgentFS daemon; the seccomp backstop handles missed exec (rewrite) + non-exec (openat redirect) via a USER_NOTIF notifier that ptrace-SEIZEs the missed thread. THREE items remain, all small and none blocking: (SBI-A) the aarch64 port — the ONLY item that needs ARM64 hardware; (SBI-FU1) notifier-side redirect for missed write/connect (today observe+continue; the in-.text body-patch is their full-fidelity path); (SBI-FU2) promote the raw-syscall layer into crates/stackable-hooks once a second no_std consumer exists.
+  :last_updated: 2026-07-12
+  :current_milestone: complete on x86_64-Linux; SBI-A (aarch64) + SBI-FU1/FU2 remain
+  :status: draft
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Intercept and route the tool commands (and, in agentfs mode, the file/connect syscalls) of LD_PRELOAD-immune agents — statically-linked / static-pie / Go binaries such as the grok CLI — that the LD_PRELOAD command-trace + AgentFS interpose shims cannot load into. Two mechanisms: an external ptrace exec-supervisor (shipped default, linkage-agnostic) and a body-patch + seccomp-backstop hybrid (inject → patch → arm → detach; near-zero steady-state overhead + in-process file/connect/sudo parity).
+  :related_specs: Static-Binary-Command-Interception.md, SSH-Remote-Sessions.md, Proxy-Driven-Command-Routing.md, Third-Party-Agents/Grok.md, Configuration.md
+  :END:
+
+  Design + rationale live in ~Static-Binary-Command-Interception.md~. This file
+  tracks the milestones (done + remaining). The reusable x86_64 hooking primitives
+  (instruction decoder, trampoline relocation, ~0f 05~ scanner) are vendored from
+  Metacraft Labs' ~nim-stackable-hooks~ (MIT); the aarch64 equivalents belong there
+  too (upstream first, then vendored). x86_64-Linux only unless noted.
+
+* Milestones
+
+** SBI-M1..M5 — ptrace exec-supervisor (shipped default)
+   :PROPERTIES:
+   :status: completed
+   :END:
+*** Deliverables
+    - [X] SBI-M1 zero-~DT_NEEDED~ static shim foundation (~ah-command-trace-shim-static~): raw syscalls, bump alloc, futex, ~/proc/self/maps~ walker, ~.init_array~ ctor; CI ~just check-static-shim~ (~5c1ecb726~).
+    - [X] SBI-M2 ptrace suspended-start driver (~ah-static-inject~ ~TraceeSession~): fork+TRACEME+execve, inject_syscall, ~/proc/pid/mem~, ~run_blob_with_trap~, loud ~PermissionDenied~ (~ae08d15f0~).
+    - [X] SBI-M3 static ELF loader — inject the real M1 shim + run its ~DT_INIT_ARRAY~ (~7897b5e72~).
+    - [X] SBI-M4a mechanism spike (ptrace-supervisor beat seccomp-SIGSYS) + productionized ~ExecSupervisor~ (~994bd8a52~).
+    - [X] SBI-M4b+M5 wire ~ah agent static-supervise~ into launch (gated on immune+remote+allowlist; dynamic agents byte-identical) → grok-native GREEN (~6e9bb43c8~).
+*** Verification
+    - [X] ~remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs~ green (marker + daemon nonce on real remote FS); dynamic native + ACP cells unregressed.
+
+** SBI-H1..H5 — hybrid: body-patch + seccomp backstop + detach
+   :PROPERTIES:
+   :status: completed
+   :END:
+*** Deliverables
+    - [X] SBI-H1 scanner + body-patcher + instruction-aware trampoline — vendored proven C from ~nim-stackable-hooks~ (MIT, ~csrc/stackable_linux_bodypatch.c~ + ~VENDORED.md~) (~a8d801fa8~).
+    - [X] SBI-H2 in-tracee route policy (allowlist ~AllowlistMatchConsume~ RPC + exec rewrite, post-detach, libc-free) (~2ae660bf8~).
+    - [X] SBI-H3 seccomp PC-range backstop (in-process SIGSYS for fixtures; USER_NOTIF listener) (~5929887d6~).
+    - [X] SBI-H4 wire ~ah agent static-hybrid~ selectable + detach (~70d25dd49~); SBI-H4b exec-chain injection through bwrap to the terminal static binary (~088f1af30~).
+    - [X] SBI-H4c green grok under the PURE hybrid: decoder relocates grok's musl ~call rel32~ stub; backstop SIGSEGV fixed (multithreaded runtime → non-exec misses RET_ALLOW/USER_NOTIF, no in-process SIGSYS) (~279e2af92~).
+    - [X] SBI-H5 in-process file/connect/sudo interposition parity (~8d7a456da~).
+*** Verification
+    - [X] grok-native GREEN under ~--static-syscall-interception-method hybrid~ via the INJECT path (patched=1, backstop armed, detached; no supervisor fallback); ~ah-static-inject~ suite green; ~0 DT_NEEDED~ invariant holds; cell skips cleanly when grok/proxy/daemon absent (~4050c3427~).
+
+** F1..F3 — real FS byte-forwarding + complete the backstop
+   :PROPERTIES:
+   :status: completed
+   :END:
+*** Deliverables
+    - [X] F1 freestanding raw-syscall SSZ ~FsRequest~ client (~csrc/agentfs_fs_client.c~): handshake (~remote~ feature), Create/Open/Write/Close/Read, fd→handle table via ~memfd~; grok's file BYTES land in the overlay via the real ~ah-remote-session-daemon~ FS server, absent from host (~e5fdde0b7~).
+    - [X] F2+F3 complete the seccomp backstop: missed exec AND non-exec → USER_NOTIF; notifier ptrace-SEIZEs + rewrites (F3 missed-exec → Route form; F2 missed-openat path redirect); multithread-safe (~752f7624c~).
+
+** Config, AgentFS static-binary guard, upstream, robustness
+   :PROPERTIES:
+   :status: completed
+   :END:
+*** Deliverables
+    - [X] ~--static-syscall-interception-method <supervisor|hybrid>~ flag + TOML + ~AH_STATIC_SYSCALL_INTERCEPTION_METHOD~ ENV per Configuration.md; default supervisor (~47beb20a5~).
+    - [X] Static-binary guard on the agentfs-interpose ~LD_PRELOAD~ path (~remote.rs~/~pty_running_agent.rs~/~start.rs~): immune agents route to hybrid or fail loud instead of silently leaking file I/O to the host; new static-agent-agentfs interposition test (~67d54cbd2~).
+    - [X] Upstream fix in ~metacraft-labs/nim-stackable-hooks~ ~dev~: decoder relocates rel32/rel8 call/jmp/jcc in instruction-aware trampolines (~5a4a8aa~; objective, no downstream mention).
+
+** SBI-A — aarch64 port (REQUIRES ARM64 hardware)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Everything is host-gated: on non-x86_64 the C compile is skipped
+   (~build.rs~ L45), tests skip, ~StaticInjectError::PlatformUnsupported~ is
+   returned. Add ~cfg(target_arch = "aarch64")~ paths ALONGSIDE the x86_64 ones;
+   keep the x86_64 build byte-identical and green. The x86_64 code is the reference
+   for each item. Do the reusable A64 primitives upstream in ~nim-stackable-hooks~
+   ~dev~ first (mirroring the x86_64 ones), then vendor into ~ah-static-inject/csrc/~.
+*** Deliverables (x86_64 reference → aarch64 equivalent)
+    - [ ] Syscall instruction: ~0f 05~ → ~svc #0~ (~d4 00 00 01~) in the ~.text~ scanner (~src/syscall_scan.rs~, ~csrc/h1_installer.c~). A64 is fixed 4-byte (no variable-length decode).
+    - [ ] Syscall reg ABI: nr ~rax~/args ~rdi rsi rdx r10 r8 r9~/ret ~rax~ → nr ~x8~/args ~x0..x5~/ret ~x0~ (all in-tracee policies: ~csrc/h1_installer.c~, ~agentfs_fs_client.c~).
+    - [ ] Decoder + branch relocation: ~decode_one_x86_64~ + ~relocate_window~ (rel32/rel8) → A64 fixed-width; relocate ~b~/~bl~ (imm26 ±128 MB), ~b.cond~/~cbz~/~tbz~ (~csrc/stackable_linux_bodypatch.c~).
+    - [ ] Absolute-jump body-patch: ~movabs r11,hook; jmp r11~ (13 B) → ~ldr x16,#8; br x16; .quad target~ (16 B).
+    - [ ] ptrace registers: ~PTRACE_GETREGS/SETREGS~ ~user_regs_struct~ → ~PTRACE_GETREGSET~ + ~NT_PRSTATUS~ iovec, aarch64 layout (pc/sp/regs[31]) (~src/driver.rs~, ~exec_follow.rs~, ~notifier.rs~).
+    - [ ] seccomp filter: ~AUDIT_ARCH_X86_64~ → ~AUDIT_ARCH_AARCH64~; same PC-range logic (~csrc/h3_backstop.c~ L104).
+    - [ ] Signal ucontext: fixed x86_64 ~mcontext.gregs[]~ offsets → aarch64 ~mcontext_t~ (pc/regs[]) (~csrc/h3_backstop.c~ ~L294).
+    - [ ] Breakpoint trap: ~0xCC~ (INT3) → ~brk #0~ (~d4 20 00 00~); ~SIGTRAP~ on both (~driver.rs~ ~run_blob_with_trap~, elf_loader ctor).
+    - [ ] ELF relocations: ~R_X86_64_RELATIVE/GLOB_DAT/JUMP_SLOT/64/TPOFF64~ → ~R_AARCH64_RELATIVE/GLOB_DAT/JUMP_SLOT/ABS64/TLS_TPREL64~ (~src/elf_loader.rs~).
+    - [ ] Shim ~raw_syscall~/opcodes: inline ~asm!("syscall")~ → ~asm!("svc #0")~ (~ah-command-trace-shim-static~).
+    - [ ] NOT arch-specific (already portable, no change): ~elf_sniff.rs~ (byte parse), the SSZ FsRequest/allowlist wire clients, the exec-chain/bwrap follow logic, all Rust orchestration.
+*** Verification
+    - [ ] Un-skip the ~ah-static-inject~ suite on aarch64 (fixtures built with an aarch64 musl toolchain); green a static-pie aarch64 hybrid fixture end-to-end (inject → scan ~svc~ sites → patch → arm → detach → in-tracee route); ~just check-static-shim~ stays ~0 DT_NEEDED~.
+    - [ ] Run the ~remote_agent_matrix~ static-hybrid cells on an ARM64 runner.
+*** Hand-off
+    - Point an agent on an ARM64 Linux host at THIS milestone; sequence mirrors x86_64 (H1→H2→H3→H4; F1/F2/F3 are mostly arch-agnostic once GETREGSET lands). ARM64 infra exists (an aarch64-linux portable daemon is bundled).
+
+** SBI-FU1 — notifier-side redirect for missed write/connect
+   :PROPERTIES:
+   :status: planned
+   :END:
+*** Deliverables
+    - [ ] Extend the USER_NOTIF notifier to REWRITE a missed ~write~/~connect~ (today observe+CONTINUE; the in-~.text~ body-patch remains their full-fidelity path). Pointers: ~src/notifier.rs~ (~L26/674/714), ~csrc/h1_installer.c~ (~L569/735). Not blocking: a missed non-exec site is rare (the scan patches the reachable sites).
+
+** SBI-FU2 — promote the raw-syscall layer into crates/stackable-hooks
+   :PROPERTIES:
+   :status: planned
+   :END:
+*** Deliverables
+    - [ ] Move the shim's ~raw_syscall~ layer into ~crates/stackable-hooks~ once a second ~no_std~ consumer exists (that crate currently pulls in ~libc~/~ctor~ and is not ~no_std~). Pointers: ~ah-command-trace-shim-static/src/raw_syscall.rs~ (~L24) + README.

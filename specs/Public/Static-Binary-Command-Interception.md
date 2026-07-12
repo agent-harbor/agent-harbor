@@ -1,7 +1,7 @@
 ---
 title: Static-Binary Command Interception (ptrace bootstrap for LD_PRELOAD-immune agents)
 status: Implemented (Linux x86_64) — grok-native GREEN
-last_updated: 2026-07-10
+last_updated: 2026-07-12
 ---
 
 <!-- cspell:ignore ptrace seccomp preload cdylib PT_INTERP DT_NEEDED execve posix_spawn statically vfork TPOFF arch_prctl procfs libc musl ctor initarray relro rt0 goroutine svc EndpointSecurity dyld interpose fishhook amfi entitlement notarize -->
@@ -282,47 +282,15 @@ Known Limitations); a future EndpointSecurity-based observer is a separate effor
   `0` undefined dynsyms, in CI (the single most error-prone constraint).
 - **ASLR:** `personality(ADDR_NO_RANDOMIZE)` for deterministic injection.
 
-## Milestone plan
+## Milestones
 
-> **Status (2026-07-10): SBI-M1..M5 implemented on x86_64-Linux; grok-native GREEN.**
-> The SBI-M4a comparison chose the **external ptrace execve-supervisor** over the
-> in-process seccomp `SIGSYS` handler (seccomp's filter-inherited/handler-reset
-> asymmetry kills or infinitely re-traps the rewritten `ah agent record` child). So
-> the shipped grok fix uses the supervisor (`ah agent static-supervise`), and the
-> injected static-shim substrate (SBI-M1..M3) is **retained as the general
-> in-process-hook capability** but is **not** on grok's path. Crates:
-> `ah-static-inject` (driver, ELF loader, `ExecSupervisor`, `elf_sniff`),
-> `ah-command-trace-shim-static` (the no-`DT_NEEDED` shim), and the
-> `ah agent static-supervise` subcommand.
-
-- **SBI-M1 — static shim variant.** Produce a `no_std`/no-`DT_NEEDED` build of the
-  command-trace shim's hook logic: own raw-syscall stubs, bump allocator, futex
-  sync, initial-exec TLS, `/proc/self/maps` walker. CI asserts `0 DT_NEEDED` / `0`
-  undefined dynsyms. Reuse `crates/stackable-hooks` primitives where possible.
-- **SBI-M2 — ptrace driver.** `fork`+`PTRACE_TRACEME`+`execve`, catch the
-  post-exec `SIGTRAP`, syscall-injection (`mmap`), `/proc/<pid>/mem` read/write,
-  register save/restore, `DT_INIT_ARRAY` INT3-trap ctor run, detach. Unit-tested
-  against a trivial static hello that records "ctor ran".
-- **SBI-M3 — static ELF loader.** Parse the shim `.so`'s `PT_LOAD`/`PT_TLS`/
-  `DT_*`, apply `R_X86_64_RELATIVE/GLOB_DAT/JUMP_SLOT/64/TPOFF64`, lay out TLS.
-- **SBI-M4a — syscall-interception layer (ON grok's critical path).** Catch a
-  static target's `execve`/`execveat` and rewrite it to
-  `ah agent record --passthrough -- <argv>`. Choose ONE mechanism (decision
-  pending): **(a) external ptrace execve-supervisor** — `ah` stays attached
-  (`PTRACE_O_TRACEEXEC`), rewrites tracee regs/argv at the exec stop; or **(b)
-  in-process seccomp `SIGSYS` handler** installed by the injected shim, solving
-  filter-inheritance-across-the-rewritten-exec. Proven by trapping+rewriting an
-  `execve` in a static test target so it runs the substituted program.
-- **SBI-M4b — wire into `ah` launch.** When the agent binary is detected
-  LD_PRELOAD-immune (no `PT_INTERP` / static-pie), route its launch through the
-  chosen mechanism instead of `LD_PRELOAD`; otherwise unchanged. Loud fallback to
-  ACP when ptrace permission is denied.
-- **SBI-M5 — green grok-native.** Un-`#[ignore]`
-  `remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs`; the marker +
-  daemon nonce land on the real remote FS; no regression to any other cell.
-- **SBI-M6 (optional) — raw file-syscall interposition.** Extend the trap to raw
-  file-mutating syscalls (`openat`/`unlinkat`/…) for a future agent that mutates the
-  FS without exec'ing a shell.
+Milestones (completed record + remaining work) are tracked in
+[Static-Binary-Command-Interception.milestones.org](Static-Binary-Command-Interception.milestones.org).
+Summary: the ptrace exec-supervisor (SBI-M1..M5) and the body-patch + seccomp-
+backstop hybrid (SBI-H1..H5, F1..F3) are implemented and green on x86_64-Linux —
+grok-native routes under both. The remaining items are the **aarch64 port** (SBI-A,
+the only item needing ARM64 hardware) and two small follow-ups (notifier
+write/`connect` rewrite; raw-syscall crate promotion).
 
 ## Acceptance
 
@@ -330,73 +298,6 @@ Known Limitations); a future EndpointSecurity-based observer is a separate effor
 (marker on the real remote FS, loopback-only sockets, no local leak), with no
 regression to the other native / ACP / mock-routing cells. The static shim variant
 is CI-verified `0 DT_NEEDED`. macOS behaviour is documented, not regressed.
-
-## Remaining work & aarch64 hand-off
-
-The hybrid is complete and green on **x86_64-Linux**. Three follow-ups are deferred;
-this section is the single authoritative record (superseding the scattered code
-comments) and the hand-off brief for an agent running on **ARM64 hardware**.
-
-### Deferred items (small, x86_64)
-
-1. **Notifier-side redirect for missed `write`/`connect`.** The USER_NOTIF backstop
-   fully rewrites a missed `execve` and redirects a missed `openat`; a missed
-   `write`/`connect` is *observe + CONTINUE* (they act on an already-open
-   handle/socket, so the in-`.text` body-patch remains their full-fidelity path).
-   Pointers: `crates/ah-static-inject/src/notifier.rs` (~L26, L674, L714),
-   `csrc/h1_installer.c` (~L569, L735). Full notifier rewrite for these classes is
-   the remaining backstop work.
-2. **Promote the raw-syscall layer into `crates/stackable-hooks`.** The shim's
-   `raw_syscall` layer is duplicated because `crates/stackable-hooks` currently
-   pulls in `libc`/`ctor` and is not `no_std`; promote once a second `no_std`
-   consumer exists. Pointers: `crates/ah-command-trace-shim-static/src/raw_syscall.rs`
-   (~L24), its `README.md` (~L42).
-3. **aarch64 port** — see the checklist below (this is the item that requires ARM64
-   hardware).
-
-### aarch64 port — file-by-file hand-off checklist
-
-Everything is **host-gated**: on a non-`x86_64` target the C compile is skipped
-(`crates/ah-static-inject/build.rs` L45 gates on `target_arch == "x86_64"`), the
-tests skip cleanly, and `StaticInjectError::PlatformUnsupported` is returned — so an
-ARM64 agent adds A64 code paths **alongside** the x86_64 ones (cfg-gated) and must
-keep the x86_64 build byte-identical and green. The x86_64 code is the reference
-implementation for each piece:
-
-| Concern | x86_64 today | aarch64 equivalent needed |
-|---|---|---|
-| Syscall instruction | `0f 05` (`syscall`) scanned/rejected | `d4 00 00 01` (`svc #0`); the `.text` scanner in `src/syscall_scan.rs` / `csrc/h1_installer.c` must match the A64 opcode (fixed 4-byte, so much simpler than x86 — no variable-length decode) |
-| Syscall reg ABI | nr in `rax`; args `rdi rsi rdx r10 r8 r9`; ret `rax` | nr in `x8`; args `x0 x1 x2 x3 x4 x5`; ret `x0` — every in-tracee policy in `csrc/h1_installer.c` + `agentfs_fs_client.c` reads args from these |
-| Instruction-length decoder + branch relocation | `csrc/stackable_linux_bodypatch.c` `decode_one_x86_64` + `relocate_window` (rel32/rel8) | A64 is fixed-width 4-byte; relocate `b`/`bl` (imm26 ±128 MB), `b.cond`/`cbz`/`tbz` (smaller ranges). (Reuse the upstream nim-stackable-hooks A64 primitives if/when they exist.) |
-| Absolute-jump body-patch | `movabs r11, hook; jmp r11` (13 B) | `ldr x16, #8; br x16; .quad target` (16 B), or an ADRP/ADD+BR sequence |
-| ptrace register access | `PTRACE_GETREGS`/`SETREGS` `user_regs_struct` (`src/driver.rs`, `exec_follow.rs`, notifier) | `PTRACE_GETREGSET` + `NT_PRSTATUS` iovec with the aarch64 `user_regs_struct` (pc/sp/regs[31]) |
-| seccomp filter arch | `AUDIT_ARCH_X86_64` (`csrc/h3_backstop.c` L104) + `seccomp_data.instruction_pointer` PC-range | `AUDIT_ARCH_AARCH64`; same PC-range logic |
-| `SIGSYS`/signal ucontext | fixed x86_64 `mcontext.gregs[]` byte offsets (`csrc/h3_backstop.c` ~L294) | aarch64 `mcontext_t` (`pc`, `regs[]`) offsets |
-| INT3 / breakpoint trap | `0xCC` (`INT3`) landing trap (`driver.rs` `run_blob_with_trap`, elf_loader ctor) | `brk #0` (`d4 20 00 00`); trap delivery is `SIGTRAP` on both |
-| ELF loader relocations | `R_X86_64_RELATIVE/GLOB_DAT/JUMP_SLOT/64/TPOFF64` (`src/elf_loader.rs`) | `R_AARCH64_RELATIVE/GLOB_DAT/JUMP_SLOT/ABS64/TLS_TPREL64` |
-| Shim `raw_syscall`/`bodypatch` | inline `asm!("syscall")` / x86 opcodes | inline `asm!("svc #0")` / A64 opcodes (`ah-command-trace-shim-static`) |
-
-Not arch-specific (already portable): the ELF sniffing (`elf_sniff.rs` — pure byte
-parse), the SSZ `FsRequest`/allowlist wire clients, the exec-chain / bwrap follow
-logic, and all the Rust orchestration.
-
-### How to hand this off to an ARM64 agent
-
-- **Where the work lives:** these repos on their branches (agent-harbor:
-  `dev`/`ssh-commands`; the reusable A64 hooking primitives belong upstream in
-  `metacraft-labs/nim-stackable-hooks` `dev`, mirroring the x86_64 ones this session
-  landed). ARM64 infra already exists (an aarch64-linux portable daemon is bundled).
-- **The brief:** point the agent at *this section* + the x86_64 reference file for
-  each row above. Rule: add cfg(`target_arch = "aarch64"`) paths beside the x86_64
-  ones; never regress the x86_64 build.
-- **Acceptance on ARM64:** un-skip the `ah-static-inject` suite on aarch64 (the
-  fixtures build with an aarch64 musl toolchain), prove the hybrid greens on a
-  static-pie aarch64 fixture (inject → scan `svc` sites → patch → arm → detach →
-  in-tracee route), and `just check-static-shim` stays `0 DT_NEEDED`. Then the
-  `remote_agent_matrix` static-hybrid cells run on an ARM64 runner.
-- **Sequence mirrors x86_64:** H1 (scanner+patch+trampoline) → H2 (route policy) →
-  H3 (seccomp backstop) → H4 (wire+detach) on aarch64; F1/F2/F3 are wire-format and
-  ptrace-register work, mostly arch-agnostic once GETREGSET lands.
 
 ## Related
 
