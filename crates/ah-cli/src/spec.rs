@@ -324,40 +324,17 @@ impl SpecNewArgs {
             String::new()
         };
 
-        // Emit the Tier-1 Authoritative-Requirements.md at the project spec
-        // root, populated from the developer's description and (when a feature
-        // catalog is provided) the developer-origin features. Agent proposals
-        // are listed separately as unconfirmed. This is the file the Manager
-        // Agent reads (deliverables 1, 3, 4).
-        let (developer_features, proposals) = if let Some(ref features_dir) = self.from_features {
-            crate::spec_authoritative::read_catalog_provenance(features_dir).with_context(|| {
-                format!(
-                    "Failed to read feature provenance from {}",
-                    features_dir.display()
-                )
-            })?
-        } else {
-            (Vec::new(), Vec::new())
-        };
         std::fs::create_dir_all(&project_dir).with_context(|| {
             format!(
                 "Failed to create output directory: {}",
                 project_dir.display()
             )
         })?;
-        let ar_path = crate::spec_authoritative::write_authoritative_requirements(
-            &project_dir,
-            description,
-            &developer_features,
-            &proposals,
-        )
-        .with_context(|| "Failed to write Authoritative-Requirements.md")?;
-        eprintln!(
-            "Wrote {} ({} developer-authoritative feature(s), {} agent proposal(s))",
-            ar_path.display(),
-            developer_features.len(),
-            proposals.len()
-        );
+        // The Tier-1 Authoritative-Requirements.md is emitted by the selected
+        // mode itself (see `emit_authoritative_requirements`, called from
+        // `run_quick_with_query` / `run_deep_with_query`) so that each mode's
+        // "core suite" is self-contained. Emitting it here as well would write
+        // the file twice.
 
         // Determine selection mode
         let mode = if self.only_agents {
@@ -462,6 +439,45 @@ impl SpecNewArgs {
         }
     }
 
+    /// Emit the Tier-1 `Authoritative-Requirements.md` at the project spec
+    /// root, populated from the developer's description and (when a feature
+    /// catalog is provided) the developer-origin features. Agent proposals are
+    /// listed separately as unconfirmed. This is the file the Manager Agent
+    /// reads (deliverables 1, 3, 4). Both quick and deep modes call this so
+    /// their "core suite" is self-contained; it is emitted exactly once.
+    fn emit_authoritative_requirements(&self, description: &str, project_dir: &Path) -> Result<()> {
+        let (developer_features, proposals) = if let Some(ref features_dir) = self.from_features {
+            crate::spec_authoritative::read_catalog_provenance(features_dir).with_context(|| {
+                format!(
+                    "Failed to read feature provenance from {}",
+                    features_dir.display()
+                )
+            })?
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        std::fs::create_dir_all(project_dir).with_context(|| {
+            format!(
+                "Failed to create output directory: {}",
+                project_dir.display()
+            )
+        })?;
+        let ar_path = crate::spec_authoritative::write_authoritative_requirements(
+            project_dir,
+            description,
+            &developer_features,
+            &proposals,
+        )
+        .with_context(|| "Failed to write Authoritative-Requirements.md")?;
+        eprintln!(
+            "Wrote {} ({} developer-authoritative feature(s), {} agent proposal(s))",
+            ar_path.display(),
+            developer_features.len(),
+            proposals.len()
+        );
+        Ok(())
+    }
+
     /// Quick mode: generate a single combined spec document.
     #[allow(clippy::disallowed_methods)]
     async fn run_quick(
@@ -509,6 +525,10 @@ impl SpecNewArgs {
             "Using provider(s): {}",
             providers.iter().map(|p| p.name()).collect::<Vec<_>>().join(", ")
         );
+
+        // The Tier-1 authoritative-requirements document is part of quick
+        // mode's core suite.
+        self.emit_authoritative_requirements(description, project_dir)?;
 
         let template = ah_lib
             .workflow("spec-generation.md")
@@ -591,6 +611,10 @@ impl SpecNewArgs {
             "Using provider(s): {}",
             providers.iter().map(|p| p.name()).collect::<Vec<_>>().join(", ")
         );
+
+        // The Tier-1 authoritative-requirements document is part of deep
+        // mode's core suite.
+        self.emit_authoritative_requirements(description, project_dir)?;
 
         // Phase 1: Generate individual spec documents
         let spec_templates = [
