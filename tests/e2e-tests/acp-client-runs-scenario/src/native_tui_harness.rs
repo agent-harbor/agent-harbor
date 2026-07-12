@@ -735,6 +735,18 @@ pub struct NativeTuiHarness {
     /// Path to the generated OpenCode config file (for `opencode run` mode)
     opencode_config_path: Mutex<Option<PathBuf>>,
 
+    /// The first prompt the test will send, captured BEFORE the agent is spawned.
+    ///
+    /// Some agents can only accept their initial turn as a LAUNCH argument rather
+    /// than a keystroke typed into an interactive composer. RA-Goose is one: real
+    /// goose's interactive consent dialog (`prompt_tool_confirmation`) only renders
+    /// under `goose run --interactive --text "<prompt>"` — the `-s/-t` path runs the
+    /// initial prompt as a real turn AND stays interactive so the cliclack
+    /// confirmation is drawn (goose ERRORS on a gated tool in the non-interactive
+    /// `goose run` path). `send_prompt` stores the prompt here before `initialize()`
+    /// so `build_agent_command_string` can bake it into the launch command line.
+    initial_prompt: Mutex<Option<String>>,
+
     /// Session ID from seeded historical events (for session continuation testing)
     ///
     /// When a scenario contains a `sessionStart` boundary marker, events before
@@ -833,6 +845,7 @@ impl NativeTuiHarness {
             output_matcher,
             agent_spawned_at: Mutex::new(None),
             opencode_config_path: Mutex::new(None),
+            initial_prompt: Mutex::new(None),
             seeded_session_id,
             use_recorder,
             ahr_output_file,
@@ -1275,6 +1288,21 @@ impl NativeTuiHarness {
         // independent of monitoring, so both stay fully wired.
         if matches!(self.agent_type, AgentType::Cursor) {
             no_monitoring = true;
+            env_vars.push(("AH_CMDTRACE_DISABLE_SHIM".into(), "1".into()));
+            env_vars.push(("STACKABLE_HOOKS_LOG".into(), "0".into()));
+            env_vars.push(("AH_CMDTRACE_LOG".into(), "0".into()));
+        }
+        // RA-Goose: silence the recorder's LD_PRELOAD command-trace shim logging so
+        // it does not flood goose's PTY paint with `Socket path configured` /
+        // `Shim Ready` / `self-reported` INFO lines. (`--no-monitoring` is NOT used
+        // for goose: verified first-hand that suppressing the shim injection entirely
+        // also suppresses goose's PTY capture — the recorder then writes a 64-byte
+        // header-only .ahr with no goose output. Keeping monitoring on but silencing
+        // the shim logging preserves capture while cleaning the paint.)
+        if matches!(self.agent_type, AgentType::Goose)
+            && self.use_recorder
+            && self.native_tui_auto_answer
+        {
             env_vars.push(("AH_CMDTRACE_DISABLE_SHIM".into(), "1".into()));
             env_vars.push(("STACKABLE_HOOKS_LOG".into(), "0".into()));
             env_vars.push(("AH_CMDTRACE_LOG".into(), "0".into()));
@@ -1833,17 +1861,74 @@ impl NativeTuiHarness {
                 // native path (no recorder) goose keeps its default mode so the
                 // session completes without a dialog.
                 let host = format!("http://localhost:{}", self.proxy_port);
-                let mode_prefix = if self.use_recorder && self.native_tui_auto_answer {
-                    "GOOSE_MODE=approve "
+                if self.use_recorder && self.native_tui_auto_answer {
+                    // RA-Goose consent round-trip. First-hand from goose 1.28.0
+                    // (goose-cli/src/session/mod.rs): the on-screen cliclack
+                    // tool-confirmation ("Goose would like to call the above tool, do
+                    // you allow?") is rendered ONLY on the INTERACTIVE code path
+                    // (`if interactive { prompt_tool_confirmation(...) }`). In the
+                    // non-interactive `goose run` path with GOOSE_MODE=approve goose
+                    // ERRORS ("Tool approval required in non-interactive mode … invalid
+                    // configuration") and never draws a dialog. And `goose session`
+                    // exposes no initial-prompt flag (its input is a rustyline
+                    // `readline("> ")`), so a blind PTY inject races the composer.
+                    //
+                    // The reliable surface is `goose run --interactive --text
+                    // "<prompt>"` (cli.rs `handle_run_command`: when `interactive` is
+                    // set it calls `session.interactive(Some(prompt))`, which
+                    // `run_interactive` runs as a REAL first turn — the mock LLM's
+                    // scripted `runCmd` tool call fires — and THEN stays in the
+                    // interactive readline loop). Under GOOSE_MODE=approve goose GATES
+                    // that shell tool and draws its cliclack confirmation, which the
+                    // recorder's `--native-tui-auto-answer` pipe recognizes
+                    // (`recognize_goose_tool_confirmation`) and answers "Allow" (a bare
+                    // Enter on the default-focused item). goose then runs the shell
+                    // tool → notes.md gains the marker.
+                    //
+                    // The prompt was captured at the top of `send_prompt` (before the
+                    // agent spawned) so it can be baked into the launch command line;
+                    // fall back to a benign prompt if somehow unset. HOME is pinned to
+                    // the per-test working dir so goose's session/config state stays
+                    // isolated across runs. AH_CMDTRACE_LOG=0 keeps the recorder's
+                    // command-trace shim from flooding goose's PTY paint (same lesson
+                    // as the amp/cursor arms).
+                    let prompt = self
+                        .initial_prompt
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_else(|| "Proceed with the task.".to_string());
+                    let home_str = self.working_dir.to_string_lossy().to_string();
+                    // GOOSE_TELEMETRY_OFF=1 is LOAD-BEARING. Verified first-hand under
+                    // a PTY: on a FRESH HOME (every test uses a fresh working dir),
+                    // `goose run --interactive` FIRST renders an opt-in telemetry
+                    // consent dialog ("Share anonymous usage data to help improve
+                    // goose?" — cli.rs `configure_telemetry_consent_dialog`, gated on
+                    // `interactive && get_telemetry_choice().is_none()`) that BLOCKS
+                    // before the session starts, so the scripted turn never runs and
+                    // no tool-confirmation is ever drawn. `GOOSE_TELEMETRY_OFF=1` makes
+                    // `get_telemetry_choice()` return `Some(false)` (goose posthog.rs),
+                    // so the consent dialog is skipped and goose goes straight to the
+                    // session — where the mock's scripted `runCmd` fires and the
+                    // "Goose would like to call the above tool, do you allow?" cliclack
+                    // select renders for the recorder pipe to answer "Allow".
+                    Ok(format!(
+                        "GOOSE_MODE=approve GOOSE_TELEMETRY_OFF=1 AH_CMDTRACE_LOG=0 \
+                         GOOSE_PROVIDER=openai GOOSE_MODEL=gpt-4o OPENAI_HOST={host} \
+                         OPENAI_API_KEY=test-session HOME={home} \
+                         {bin} run --interactive --text {prompt}",
+                        host = shell_escape::escape(host.into()),
+                        home = shell_escape::escape(home_str.into()),
+                        bin = self.agent_type.binary_name(),
+                        prompt = shell_escape::escape(prompt.into()),
+                    ))
                 } else {
-                    ""
-                };
-                Ok(format!(
-                    "{}GOOSE_PROVIDER=openai GOOSE_MODEL=gpt-4o OPENAI_HOST={} OPENAI_API_KEY=test-session {}",
-                    mode_prefix,
-                    shell_escape::escape(host.into()),
-                    self.agent_type.binary_name()
-                ))
+                    Ok(format!(
+                        "GOOSE_PROVIDER=openai GOOSE_MODEL=gpt-4o OPENAI_HOST={} OPENAI_API_KEY=test-session {}",
+                        shell_escape::escape(host.into()),
+                        self.agent_type.binary_name()
+                    ))
+                }
             }
             AgentType::Grok => {
                 let proxy_base_url = format!("http://localhost:{}/v1", self.proxy_port);
@@ -2270,6 +2355,24 @@ impl NativeTuiHarness {
             anyhow::bail!(
                 "Cursor's native chat cache is not written within the RA-Cursor drive window; \
                  proceeding without an event stream (asserts on .ahr / marker)"
+            );
+        }
+        // RA-Goose consent round-trip: assert on the recorder `.ahr` (approval
+        // rendered + answered) + the notes.md marker, NOT session-file events. Skip
+        // the up-to-90s session-file wait entirely — under the recorder goose runs
+        // `goose run --interactive` and its `.jsonl` session (under
+        // `$HOME/.local/share/goose/sessions`) is not reliably flushed within the
+        // drive window; blocking 90s on it burns the harness timeout before the
+        // .ahr-based dwell (where the pipe answers the confirmation) even starts.
+        // The `send_prompt` caller treats this bail as non-fatal under native-TUI
+        // auto-answer and proceeds straight to the .ahr/marker dwell.
+        if matches!(self.agent_type, AgentType::Goose)
+            && self.use_recorder
+            && self.native_tui_auto_answer
+        {
+            anyhow::bail!(
+                "Goose native-TUI consent round-trip asserts on the .ahr + notes.md marker, not \
+                 session-file events; proceeding without an event stream (skip the 90s session-file wait)"
             );
         }
 
@@ -3603,13 +3706,25 @@ impl NativeTuiHarness {
                 // marker file lands LOCALLY in the recorder working dir. Exit the
                 // dwell as soon as it appears so the test stays bounded.
                 let cursor_marker_path = self.working_dir.join("cursor-marker.txt");
+                // RA-Goose completion evidence: after the recorder pipe answers
+                // "Allow", the SAME real goose runs the gated `developer__shell` tool,
+                // which appends the marker line to notes.md (the scenario seeds
+                // notes.md in the working dir). As soon as that marker lands the
+                // round-trip is done — exit the dwell early so the test stays bounded
+                // (goose otherwise stays in its post-turn interactive readline loop
+                // and never exits on its own).
+                let goose_notes_path = self.working_dir.join("notes.md");
                 loop {
                     let amp_done = matches!(self.agent_type, AgentType::Amp)
                         && marker_path.exists()
                         && self.amp_framelog_contains("executor_tool_result");
                     let cursor_done =
                         matches!(self.agent_type, AgentType::Cursor) && cursor_marker_path.exists();
-                    if amp_done || cursor_done {
+                    let goose_done = matches!(self.agent_type, AgentType::Goose)
+                        && std::fs::read_to_string(&goose_notes_path)
+                            .map(|s| s.contains("Implementing JWT authentication"))
+                            .unwrap_or(false);
+                    if amp_done || cursor_done || goose_done {
                         info!(
                             "native-TUI auto-answer: round-trip completion evidence present \
                              (marker landed); ending dwell early"
@@ -3833,6 +3948,17 @@ impl TestHarness for NativeTuiHarness {
     async fn send_prompt(&mut self, prompt: &str) -> Result<Vec<TestEvent>> {
         info!("NativeTuiHarness: send_prompt({})", prompt);
 
+        // Capture the initial prompt BEFORE spawning the agent so command builders
+        // that bake the prompt into the launch command line (RA-Goose:
+        // `goose run --interactive --text "<prompt>"`) can read it. Only the first
+        // prompt is relevant for these single-turn native-TUI round-trips.
+        {
+            let mut slot = self.initial_prompt.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(prompt.to_string());
+            }
+        }
+
         // Ensure harness is initialized
         self.initialize().await?;
 
@@ -3862,6 +3988,22 @@ impl TestHarness for NativeTuiHarness {
             // so TYPE the prompt into it, GATED on the composer actually rendering on
             // the recorder screen (like the amp arm), instead of a blind inject.
             self.send_cursor_prompt_screen_gated(prompt).await?;
+        } else if matches!(self.agent_type, AgentType::Goose)
+            && self.use_recorder
+            && self.native_tui_auto_answer
+        {
+            // RA-Goose: the prompt was already delivered to real goose as the
+            // `goose run --interactive --text "<prompt>"` LAUNCH argument (see the
+            // Goose arm of `build_agent_command_string`), so goose runs its first turn
+            // (mock LLM → gated shell tool → cliclack confirmation) on its own. Do NOT
+            // re-inject it into goose's post-turn readline loop — that would type the
+            // whole task text as a SECOND user message after the round-trip. The
+            // recorder's auto-answer pipe handles the confirmation; nothing to send
+            // here. (The `.ahr` + notes.md marker are the authoritative verdict.)
+            info!(
+                "RA-Goose: initial prompt delivered via `goose run --interactive --text`; \
+                 skipping the redundant PTY inject"
+            );
         } else {
             // Send the prompt to the agent via PTY
             self.send_pty_input(prompt)?;
