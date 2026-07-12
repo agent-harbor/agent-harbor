@@ -74,5 +74,11 @@ pub const VALIDATED: &[Entry] = &[
         max_ttfb_seconds: 300,
         validated_at: "2026-06-09",
     },
+    Entry {
+        agent: "claude",
+        version: "2.1.207",
+        max_ttfb_seconds: 300,
+        validated_at: "2026-07-11",
+    },
 ];
 // AGENT-TTFB-CACHE:END
