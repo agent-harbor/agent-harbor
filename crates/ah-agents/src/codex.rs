@@ -1610,7 +1610,20 @@ impl AgentExecutor for CodexAgent {
         }
 
         if supervise_completion {
-            cmd.stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
+            // On Unix the outer command is an `sh -c` wrapper that redirects
+            // codex's stdin from the prompt file internally (`< "$prompt_file"`),
+            // so inheriting the parent's stdin on `sh` is harmless — codex still
+            // gets the prompt.
+            //
+            // On Windows there is no wrapper: `wrap_command_with_prompt_stdin`
+            // sets codex's stdin directly to the prompt file via
+            // `Stdio::from(File)`. Calling `cmd.stdin(Stdio::inherit())` here
+            // would clobber that redirect and leave codex reading an empty
+            // stdin — producing the fatal `No prompt provided via stdin.` from
+            // `codex exec`. Preserve the existing stdin on Windows.
+            #[cfg(unix)]
+            cmd.stdin(Stdio::inherit());
+            cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
             let codex_home = codex_home_for_prepared_command(&cmd, &fallback_home);
             let code = run_codex_exec_with_completion_supervision(
                 cmd,
