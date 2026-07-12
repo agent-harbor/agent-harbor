@@ -127,9 +127,6 @@ unified-e2e-orchestrator = { max-threads = 1 }
 # of these scenarios together makes Codex/OpenCode scenarios contend on nested
 # Cargo work and can truncate expected tool-result snapshot sequences.
 snapshot-indicator-heavy = { max-threads = 1 }
-# Manual remote smoke tests launch real REST/mock servers and set their own
-# 90-second orchestration timeout; nextest must not terminate them first.
-manual-remote-smoke = { max-threads = 1 }
 # ah-tui fuzz + soak tests render the full terminal UI under proptest, each
 # allocating a ~3.76 GB RSS working set (observed during the M33 measurement
 # pass against the ah-test-runner Tart Ubuntu guest). Two concurrent fuzz/soak
@@ -292,11 +289,6 @@ slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 filter = 'package(ah-cli) & binary(complete_rest_m18_cli)'
 test-group = 'unified-e2e-orchestrator'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
-
-[[profile.default.overrides]]
-filter = 'package(ah-tui) & binary(remote_smoke_tests)'
-test-group = 'manual-remote-smoke'
-slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 
 [[profile.default.overrides]]
 filter = '''
