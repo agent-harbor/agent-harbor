@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: ALL MILESTONES COMPLETED (M0–M17). M11 + M12 were closed on the Linux x86_64 + Incus CI host, which also raised M8 and M9 to COMPLETED. M11's three STONITH rungs all RUN + PASS: the mock-cloud sim + multiprocess fence, the Moto rung against a REAL Moto EC2 mock (fixing a latent blocking-reqwest runtime-drop panic that had kept it from ever executing), and the real-boot Incus rung with a GENUINE native `ah server` process in a real Incus container (the binary is made runnable in a plain Ubuntu container by bind-mounting the NixOS host /nix/store read-only — the sanctioned incus-file-push alternative). M12's two gates RUN + PASS: the takeover/dual-fence backbone over REAL ephemeral HA-Postgres (open_db() gates on DATABASE_URL; scripts/with-ephemeral-postgres.sh; per-gate id namespacing) via the exact production crash_recovery_pass, plus a live two-container Incus cell of two REAL `ah server` replicas with a genuine shard-owner kill -9. Zero-residue leak scans on every path. ONE honest, documented product limitation remains (not a test gap): the daemon's crash-recovery loop is sqlite-per-replica by design (runtime.rs opens sqlite:{lease_db_path}), so the peer takeover is driven by crash_recovery_pass over the shared Postgres HOST-side rather than by an in-container replica's own loop — binding that loop to shared Postgres is an out-of-scope product change. No further milestone work outstanding.
   :last_updated: 2026-07-12
-  :current_milestone: DONE
+  :current_milestone: M17
   :executive_summary: Planning campaign to generalize crash-tight resource lifecycle (R1–R3 + reaper) to all local providers; FSKit prevention + reboot-free reset already landed as code/scripts.
   :END:
 
