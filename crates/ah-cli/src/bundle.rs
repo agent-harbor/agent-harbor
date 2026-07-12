@@ -432,14 +432,24 @@ fn pack_with_repomix(
         .arg(header)
         .arg("--include")
         .arg(&include_arg)
-        // Suppress repomix's own progress output
-        .arg("--no-progress-bar")
+        // Suppress repomix's own progress/promo output. repomix uses `--quiet`;
+        // the older `--no-progress-bar` was removed in repomix 1.x and made
+        // every invocation exit non-zero ("unknown option") — which silently
+        // broke the whole bundle/refine path here.
+        .arg("--quiet")
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        // Capture stderr so a repomix failure (e.g. an unknown flag after a
+        // repomix upgrade) is diagnosable instead of a bare exit code.
+        .stderr(std::process::Stdio::piped());
 
-    let status = cmd.status().context("failed to run repomix")?;
-    if !status.success() {
-        anyhow::bail!("repomix exited with status {status}");
+    let output = cmd.output().context("failed to run repomix")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!(
+            "repomix exited with status {}: {}",
+            output.status,
+            stderr.trim()
+        );
     }
 
     std::fs::read_to_string(&tmp_path).context("failed to read repomix output")

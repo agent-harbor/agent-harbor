@@ -708,7 +708,7 @@ impl SpecRefineArgs {
         let ledger_root = ledger_path.parent().ok_or_else(|| {
             anyhow::anyhow!("invalid refinement ledger path: {}", ledger_path.display())
         })?;
-        std::fs::create_dir_all(&ledger_root).with_context(|| {
+        std::fs::create_dir_all(ledger_root).with_context(|| {
             format!(
                 "Failed to create refinement ledger directory: {}",
                 ledger_root.display()
@@ -2159,7 +2159,7 @@ fn last_rounds_since_new_must_fix(section: &str) -> Option<usize> {
                 .strip_prefix(":rounds_since_new_must_fix: ")
                 .and_then(|value| value.parse::<usize>().ok())
         })
-        .last()
+        .next_back()
 }
 
 fn convergence_signals(subsystem: &RefinementSubsystem) -> Option<ConvergenceSignals> {
