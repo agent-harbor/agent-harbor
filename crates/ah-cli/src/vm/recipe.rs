@@ -3628,6 +3628,46 @@ tags = ["latest"]
         format!("log={} ({bytes} bytes)", log_path.display())
     }
 
+    struct DockerTestImageGuard {
+        runtime_bin: String,
+        repository_marker: String,
+        log_path: PathBuf,
+    }
+
+    impl Drop for DockerTestImageGuard {
+        fn drop(&mut self) {
+            let output = std::process::Command::new(&self.runtime_bin)
+                .args(["image", "ls", "--format", "{{.Repository}}:{{.Tag}}"])
+                .output();
+            let Ok(output) = output else {
+                append_m66_log(
+                    &self.log_path,
+                    format!("image_cleanup=failed-to-run-{}", self.runtime_bin),
+                );
+                return;
+            };
+            let refs = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter(|image| image.contains(&self.repository_marker))
+                .map(ToOwned::to_owned)
+                .collect::<Vec<_>>();
+            if refs.is_empty() {
+                append_m66_log(&self.log_path, "image_cleanup=no-matching-images");
+                return;
+            }
+            let status = std::process::Command::new(&self.runtime_bin)
+                .args(["image", "rm", "--force"])
+                .args(&refs)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            append_m66_log(
+                &self.log_path,
+                format!("image_cleanup_refs={refs:?} status={status:?}"),
+            );
+        }
+    }
+
     const LIVE_QEMU_IMAGE_SKIP_REASON: &str = "live Linux QEMU starting-point validation requires \
          AH_TEST_LOCAL_VM_IMAGE or AH_TEST_QEMU_IMAGE to point at a cloud-init-capable QCOW2 image";
 
@@ -5656,19 +5696,42 @@ tags = ["latest"]
             EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER4_ARTIFACT_RECORDING", "1");
         let _layer3_recording_enabled = EnvVarGuard::remove("AH_LAYER3_ARTIFACT_RECORDING");
         let _layer4_recording_enabled = EnvVarGuard::remove("AH_LAYER4_ARTIFACT_RECORDING");
+        let unique_recipe_name = format!(
+            "demo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system time before epoch")
+                .as_nanos()
+        );
+        let recipe = LINUX_DEVCONTAINER_RECIPE.replacen(
+            "name = \"demo\"",
+            &format!("name = \"{unique_recipe_name}\""),
+            1,
+        );
         let commit = prepare_image_backed_starting_point_project(
             root,
             ".ah/devcontainer-recipe.toml",
-            LINUX_DEVCONTAINER_RECIPE,
+            &recipe,
         );
         let log_path = write_m66_log(
             "e2e_image_backed_starting_points_devcontainer",
             format!(
-                "root={}\nah_home={}\ncommit={commit}\n",
+                "root={}\nah_home={}\ncommit={commit}\nrecipe_name={unique_recipe_name}\n",
                 root.display(),
                 ah_home.path().display()
             ),
         );
+        // OCI image labels are a deliberate cross-process cache. Give this
+        // first-build assertion a unique cache identity and remove every tag
+        // produced by the test so repeated suite runs remain independent.
+        let _image_guard = DockerTestImageGuard {
+            runtime_bin: ah_vm::backends::docker::DockerOrchestrator::detect()
+                .map(|orchestrator| orchestrator.runtime_bin().to_string())
+                .unwrap_or_else(|| "docker".to_string()),
+            repository_marker: unique_recipe_name,
+            log_path: log_path.clone(),
+        };
 
         let args = VmStartingPointArgs {
             from_recipe: Some(root.join(".ah").join("devcontainer-recipe.toml")),

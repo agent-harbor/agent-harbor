@@ -1871,12 +1871,15 @@ impl AgreementTestConfig {
             // the AHR/session-file agreement must wait for that terminal
             // evidence rather than accepting a prefix of the run.
             AgentSoftware::Grok => Duration::from_secs(360),
-            // Codex and OpenCode can require one extra
+            // Claude, Codex, and OpenCode can require one extra
             // completion/terminal-status turn after the scripted tool
-            // sequence. Under the workspace-wide suite that pushed the
-            // real-agent process beyond the generic 120s agreement budget even
-            // though the proxy had already served the end of the scenario.
-            AgentSoftware::Codex | AgentSoftware::Opencode => Duration::from_secs(240),
+            // sequence. Under the workspace-wide suite valid Claude agreement
+            // cells have taken 215-236s even though all tool evidence arrived
+            // near the start, so the generic 120s budget rejected a healthy
+            // completion drain.
+            AgentSoftware::Claude | AgentSoftware::Codex | AgentSoftware::Opencode => {
+                Duration::from_secs(240)
+            }
             _ => Duration::from_secs(120),
         }
     }
@@ -3636,6 +3639,13 @@ fn multi_role_agreement_scenarios_use_main_agent_api_key() {
 
 #[test]
 fn slow_agreement_agents_use_extended_terminal_timeout() {
+    let claude = AgreementTestConfig::new_unversioned(
+        "claude_code",
+        "claude_code_all_events.yaml",
+        AgentSoftware::Claude,
+        LlmApiStyle::Anthropic,
+        AgentType::ClaudeCode,
+    );
     let grok = AgreementTestConfig::new_unversioned(
         "grok",
         "grok_all_events.yaml",
@@ -3658,6 +3668,7 @@ fn slow_agreement_agents_use_extended_terminal_timeout() {
         AgentType::OpenCode,
     );
 
+    assert_eq!(claude.sse_terminal_timeout(), Duration::from_secs(240));
     assert_eq!(grok.sse_terminal_timeout(), Duration::from_secs(360));
     assert_eq!(codex.sse_terminal_timeout(), Duration::from_secs(240));
     assert_eq!(opencode.sse_terminal_timeout(), Duration::from_secs(240));

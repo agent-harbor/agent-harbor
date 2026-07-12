@@ -299,6 +299,22 @@ fn session_poll_signature(
     format!("{ids:?}:{counts:?}:{statuses:?}")
 }
 
+const EXTENDED_PIPELINE_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const EXTENDED_PIPELINE_ABSOLUTE_TIMEOUT: Duration = Duration::from_secs(480);
+
+fn refresh_extended_pipeline_progress_deadline(
+    previous_signature: Option<&str>,
+    current_signature: &str,
+    current_deadline: Instant,
+    observed_at: Instant,
+) -> Instant {
+    if previous_signature == Some(current_signature) {
+        current_deadline
+    } else {
+        observed_at + EXTENDED_PIPELINE_IDLE_TIMEOUT
+    }
+}
+
 #[test]
 fn completion_detection_accepts_decision_evidence_and_rejects_prompt_options() {
     use ah_rest_api_contract::{SessionLogLevel, SessionToolStatus};
@@ -401,7 +417,7 @@ fn completion_detection_accepts_decision_evidence_and_rejects_prompt_options() {
 }
 
 #[test]
-fn session_poll_signature_is_order_stable_and_status_aware() {
+fn extended_pipeline_signature_is_order_stable_and_refreshes_progress() {
     let session_ids = vec!["b".to_string(), "a".to_string()];
     let reversed_session_ids = vec!["a".to_string(), "b".to_string()];
     let event_counts = HashMap::from([("b".to_string(), 2), ("a".to_string(), 1)]);
@@ -417,9 +433,35 @@ fn session_poll_signature_is_order_stable_and_status_aware() {
         pending_signature,
         session_poll_signature(&reversed_session_ids, &event_counts, &pending_statuses)
     );
-    assert_ne!(
-        pending_signature,
-        session_poll_signature(&session_ids, &event_counts, &completed_statuses)
+    let completed_signature =
+        session_poll_signature(&session_ids, &event_counts, &completed_statuses);
+    assert_ne!(pending_signature, completed_signature);
+
+    let observed_at = Instant::now();
+    let existing_deadline = observed_at + Duration::from_secs(1);
+    assert_eq!(
+        refresh_extended_pipeline_progress_deadline(
+            Some(&pending_signature),
+            &pending_signature,
+            existing_deadline,
+            observed_at,
+        ),
+        existing_deadline,
+        "an unchanged poll must not extend a stalled pipeline"
+    );
+    assert_eq!(
+        refresh_extended_pipeline_progress_deadline(
+            Some(&pending_signature),
+            &completed_signature,
+            existing_deadline,
+            observed_at,
+        ),
+        observed_at + EXTENDED_PIPELINE_IDLE_TIMEOUT,
+        "a status transition must refresh the no-progress deadline"
+    );
+    assert!(
+        EXTENDED_PIPELINE_ABSOLUTE_TIMEOUT >= EXTENDED_PIPELINE_IDLE_TIMEOUT * 4,
+        "the absolute ceiling must allow several independently progressing phases"
     );
 }
 
@@ -1528,15 +1570,15 @@ async fn test_extended_pipeline_recording() {
     let mut session_statuses: HashMap<String, String> = HashMap::new();
     let mut found_development_complete = false;
     let start_time = Instant::now();
-    const EXTENDED_PIPELINE_TIMEOUT: Duration = Duration::from_secs(240);
-    let deadline = start_time + EXTENDED_PIPELINE_TIMEOUT;
+    let absolute_deadline = start_time + EXTENDED_PIPELINE_ABSOLUTE_TIMEOUT;
+    let mut progress_deadline = start_time + EXTENDED_PIPELINE_IDLE_TIMEOUT;
     let mut last_poll_signature: Option<String> = None;
     let mut stable_since: Option<Instant> = None;
     let mut task_completed = false;
     const MIN_EXPECTED_SESSIONS: usize = 19;
     const SESSION_QUIET_PERIOD: Duration = Duration::from_millis(1500);
 
-    while Instant::now() < deadline {
+    while Instant::now() < absolute_deadline && Instant::now() < progress_deadline {
         tokio::time::sleep(Duration::from_secs(1)).await;
 
         // Check sessions list for new sessions
@@ -1580,6 +1622,12 @@ async fn test_extended_pipeline_recording() {
         );
         let signature =
             session_poll_signature(&session_ids, &session_event_counts, &session_statuses);
+        progress_deadline = refresh_extended_pipeline_progress_deadline(
+            last_poll_signature.as_deref(),
+            &signature,
+            progress_deadline,
+            Instant::now(),
+        );
         if found_development_complete
             && task_completed
             && enough_sessions
@@ -1605,7 +1653,9 @@ async fn test_extended_pipeline_recording() {
             task_completed,
             startup_session_completed,
             stable_since.map(|since| since.elapsed().as_millis()).unwrap_or(0),
-            (deadline - Instant::now()).as_secs_f64()
+            std::cmp::min(absolute_deadline, progress_deadline)
+                .saturating_duration_since(Instant::now())
+                .as_secs_f64()
         );
     }
 
@@ -1637,7 +1687,7 @@ async fn test_extended_pipeline_recording() {
     assert!(
         found_development_complete,
         "DEVELOPMENT_COMPLETE not found after {:?}. Sessions: {:?}, events: {:?}, statuses: {:?}",
-        EXTENDED_PIPELINE_TIMEOUT, session_ids, session_event_counts, session_statuses
+        EXTENDED_PIPELINE_ABSOLUTE_TIMEOUT, session_ids, session_event_counts, session_statuses
     );
     assert!(
         task_completed,
