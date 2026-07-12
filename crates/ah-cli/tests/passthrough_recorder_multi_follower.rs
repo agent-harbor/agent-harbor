@@ -138,7 +138,7 @@ use std::{
 use tokio::{process::Command, time::sleep};
 
 static LOG_INIT: std::sync::Once = std::sync::Once::new();
-const BASIC_MULTI_FOLLOWER_PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
+const MULTI_FOLLOWER_PROCESS_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Helper to create unique log files for each test
 fn create_log_file(base: &Path, name: &str) -> (File, PathBuf) {
@@ -330,19 +330,19 @@ async fn basic_multi_follower() -> Result<()> {
     //
     let (recorder_result, follower1_result, follower2_result) = tokio::try_join!(
         async {
-            tokio::time::timeout(BASIC_MULTI_FOLLOWER_PROCESS_TIMEOUT, recorder.wait())
+            tokio::time::timeout(MULTI_FOLLOWER_PROCESS_TIMEOUT, recorder.wait())
                 .await
                 .context("recorder timeout")?
                 .context("recorder wait")
         },
         async {
-            tokio::time::timeout(BASIC_MULTI_FOLLOWER_PROCESS_TIMEOUT, follower1.wait())
+            tokio::time::timeout(MULTI_FOLLOWER_PROCESS_TIMEOUT, follower1.wait())
                 .await
                 .context("follower 1 timeout")?
                 .context("follower 1 wait")
         },
         async {
-            tokio::time::timeout(BASIC_MULTI_FOLLOWER_PROCESS_TIMEOUT, follower2.wait())
+            tokio::time::timeout(MULTI_FOLLOWER_PROCESS_TIMEOUT, follower2.wait())
                 .await
                 .context("follower 2 timeout")?
                 .context("follower 2 wait")
@@ -403,11 +403,12 @@ async fn basic_multi_follower() -> Result<()> {
 }
 
 #[test]
-fn basic_multi_follower_timeout_allows_full_suite_process_startup() {
+fn multi_follower_timeout_allows_full_suite_process_drain() {
     assert!(
-        BASIC_MULTI_FOLLOWER_PROCESS_TIMEOUT >= Duration::from_secs(30),
-        "basic multi-follower starts one recorder and two follower processes; \
-         full-suite PTY/process pressure can consume the historical 10s wait"
+        MULTI_FOLLOWER_PROCESS_TIMEOUT >= Duration::from_secs(60),
+        "multi-follower tests start a recorder and up to two follower processes; \
+         the full Rust suite has exhausted both historical 15s and 30s drain waits \
+         while the same protocol paths complete in under 8s on an idle host"
     );
 }
 
@@ -507,19 +508,19 @@ async fn late_follower_while_running() -> Result<()> {
     // recorder first can deadlock that shutdown ordering under full-suite load.
     let (recorder_status, follower1_status, follower2_status) = tokio::try_join!(
         async {
-            tokio::time::timeout(Duration::from_secs(30), recorder.wait())
+            tokio::time::timeout(MULTI_FOLLOWER_PROCESS_TIMEOUT, recorder.wait())
                 .await
                 .context("recorder timeout")?
                 .context("recorder wait")
         },
         async {
-            tokio::time::timeout(Duration::from_secs(30), follower1.wait())
+            tokio::time::timeout(MULTI_FOLLOWER_PROCESS_TIMEOUT, follower1.wait())
                 .await
                 .context("follower 1 timeout")?
                 .context("follower 1 wait")
         },
         async {
-            tokio::time::timeout(Duration::from_secs(30), follower2.wait())
+            tokio::time::timeout(MULTI_FOLLOWER_PROCESS_TIMEOUT, follower2.wait())
                 .await
                 .context("follower 2 timeout")?
                 .context("follower 2 wait")
@@ -640,13 +641,13 @@ async fn late_follower_after_completion() -> Result<()> {
     // produce a false timeout.
     let (recorder_status, follower_status) = tokio::try_join!(
         async {
-            tokio::time::timeout(Duration::from_secs(15), recorder.wait())
+            tokio::time::timeout(MULTI_FOLLOWER_PROCESS_TIMEOUT, recorder.wait())
                 .await
                 .context("recorder timeout")?
                 .context("recorder wait")
         },
         async {
-            tokio::time::timeout(Duration::from_secs(15), follower.wait())
+            tokio::time::timeout(MULTI_FOLLOWER_PROCESS_TIMEOUT, follower.wait())
                 .await
                 .context("follower timeout")?
                 .context("follower wait")
