@@ -2725,7 +2725,10 @@ async fn e2e_native_tui_consent_real_agent_cursor() -> Result<()> {
                     let _ = std::fs::copy(e.path(), cap_dst.join(e.file_name()));
                 }
             }
-            info!("RA-Cursor: copied request-capture ndjson to {}", cap_dst.display());
+            info!(
+                "RA-Cursor: copied request-capture ndjson to {}",
+                cap_dst.display()
+            );
         }
     }
 

@@ -264,7 +264,13 @@ fn detect_agent_version(native_bin: &str) -> Option<String> {
     None
 }
 
-fn write_claude_onboarding_skip(
+/// Seed Claude Code's isolated home with non-interactive onboarding, trust,
+/// theme, API-key approval, and bypass-permissions acceptance state.
+///
+/// `home_dir` may be either a conventional HOME (where Claude reads
+/// `<home>/.claude.json`) or the directory named by `CLAUDE_CONFIG_DIR` (where
+/// newer Claude Code releases read `<config-dir>/.claude.json`).
+pub fn write_claude_onboarding_skip(
     home_dir: &Path,
     repo_dir: &Path,
     api_key: &str,
