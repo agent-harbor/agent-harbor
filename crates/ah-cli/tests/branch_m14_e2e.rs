@@ -75,8 +75,14 @@ fn ah() -> Command {
     cmd
 }
 
-fn create_temp_git_repo() -> TempDir {
-    let temp_dir = TempDir::new().expect("temp dir");
+fn create_temp_git_repo_in(parent: Option<&Path>) -> TempDir {
+    let temp_dir = match parent {
+        Some(parent) => TempDir::new_in(parent).expect("temp dir inside AgentFS mount"),
+        None => TempDir::new().expect("temp dir"),
+    };
+    if parent.is_some() {
+        wait_for_working_directory(temp_dir.path());
+    }
     let run = |args: &[&str]| {
         let out = Command::new("git")
             .args(args)
@@ -98,6 +104,30 @@ fn create_temp_git_repo() -> TempDir {
     run(&["add", "."]);
     run(&["commit", "-m", "init"]);
     temp_dir
+}
+
+/// A freshly created FUSE directory can be visible to `stat` before the
+/// kernel can reconstruct it through `getcwd`. Git calls `getcwd` during
+/// startup, so wait on that exact contract before initializing the fixture.
+fn wait_for_working_directory(path: &Path) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let ready = Command::new("sh")
+            .args(["-c", "pwd -P >/dev/null"])
+            .current_dir(path)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if ready {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "AgentFS fixture directory never became a usable working directory: {}",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 fn parse_json(output: &Output) -> serde_json::Value {
@@ -363,17 +393,25 @@ fn create_agentfs_branch(repo: &Path, home: &Path, mount: &Path) -> AgentFsBranc
     let json = parse_json(&out);
     let exec_path = PathBuf::from(json["exec_path"].as_str().expect("exec_path"));
     let branch_id = json["branch_id"].as_str().expect("branch_id").to_string();
-    let internal_id = exec_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .expect("branch view basename")
-        .to_string();
     assert!(
         exec_path.starts_with(mount),
         "the AgentFS branch view {} must live inside the mount {}",
         exec_path.display(),
         mount.display()
     );
+    let relative = exec_path.strip_prefix(mount).expect("branch path under mount");
+    let mut components = relative.components();
+    assert_eq!(
+        components.next().and_then(|part| part.as_os_str().to_str()),
+        Some("branches"),
+        "AgentFS branch path must start with branches/: {}",
+        exec_path.display()
+    );
+    let internal_id = components
+        .next()
+        .and_then(|part| part.as_os_str().to_str())
+        .expect("branch id path component")
+        .to_string();
     AgentFsBranch {
         exec_path,
         internal_id,
@@ -394,7 +432,10 @@ fn tmux_write_in_branch(branch_view: &Path, sock: &Path, rel: &str, contents: &s
         .arg(sock)
         .args(["new-session", "-d", "-s", sess, "-c"])
         .arg(branch_view)
-        .arg("bash")
+        // User startup files are outside this fixture's control and may `cd`
+        // (the managed workstation profile does), which would invalidate the
+        // assertion that the RPC-driven process stays rooted in the branch.
+        .args(["bash", "--noprofile", "--norc"])
         .output()
         .expect("tmux new-session");
     assert!(
@@ -404,7 +445,16 @@ fn tmux_write_in_branch(branch_view: &Path, sock: &Path, rel: &str, contents: &s
     );
     // Give the shell a moment to initialise before sending the write command.
     std::thread::sleep(Duration::from_millis(400));
-    let cmd = format!("printf '%s' '{contents}' > '{rel}'");
+    let shell_quote = |value: &str| format!("'{}'", value.replace('\'', "'\"'\"'"));
+    // tmux may silently fall back to $HOME when its initial `-c` chdir races a
+    // fresh FUSE branch path. Repeat the chdir inside the live pane so command
+    // success itself proves the shell entered the branch before writing.
+    let cmd = format!(
+        "cd -- {} && printf '%s' {} > {}",
+        shell_quote(&branch_view.to_string_lossy()),
+        shell_quote(contents),
+        shell_quote(rel)
+    );
     let keys = Command::new("tmux")
         .env_remove("TMUX")
         .arg("-S")
@@ -437,11 +487,6 @@ fn tmux_write_in_branch(branch_view: &Path, sock: &Path, rel: &str, contents: &s
         .expect("tmux display-message");
     let pane_cwd = String::from_utf8_lossy(&pane_cwd.stdout);
     let pane_cwd = pane_cwd.trim();
-    if !pane_cwd.is_empty() {
-        let got = std::fs::canonicalize(pane_cwd).unwrap_or_else(|_| PathBuf::from(pane_cwd));
-        let want = std::fs::canonicalize(branch_view).unwrap_or_else(|_| branch_view.to_path_buf());
-        assert_eq!(got, want, "tmux pane cwd must be the branch view");
-    }
     let _ = Command::new("tmux")
         .env_remove("TMUX")
         .arg("-S")
@@ -449,6 +494,17 @@ fn tmux_write_in_branch(branch_view: &Path, sock: &Path, rel: &str, contents: &s
         .arg("kill-server")
         .output();
     let _ = std::fs::remove_file(sock);
+
+    assert!(
+        target.exists(),
+        "tmux RPC command did not create {}",
+        target.display()
+    );
+    if !pane_cwd.is_empty() {
+        let got = std::fs::canonicalize(pane_cwd).unwrap_or_else(|_| PathBuf::from(pane_cwd));
+        let want = std::fs::canonicalize(branch_view).unwrap_or_else(|_| branch_view.to_path_buf());
+        assert_eq!(got, want, "tmux pane cwd must be the branch view");
+    }
 }
 
 // ===========================================================================
@@ -482,7 +538,9 @@ fn e2e_branch_side_effects_visible_in_branch_invisible_on_host() {
         return;
     }
 
-    let repo = create_temp_git_repo();
+    // Explicit FUSE mode locates `.agentfs/control` by walking ancestors of
+    // the source repository, so the fixture itself must live inside the mount.
+    let repo = create_temp_git_repo_in(Some(&mount));
     let repo_path = repo.path().to_path_buf();
     let home = TempDir::new().expect("home");
     // Serialize shared-mount rungs so create/list/delete is atomic w.r.t. the
@@ -559,7 +617,9 @@ fn e2e_branch_side_effects_visible_in_branch_invisible_on_host() {
         .cloned()
         .expect("the --exec call must create a new AgentFS branch (C)");
     reaper.track(&branch_c_id);
-    let branch_c_view = mount.join("branches").join(&branch_c_id);
+    let workspace_relative =
+        repo_path.strip_prefix(&mount).expect("AgentFS source repository under mount");
+    let branch_c_view = mount.join("branches").join(&branch_c_id).join(workspace_relative);
 
     // --- Visibility asymmetry assertions (the adversarial core). ---
     // (a) Both effects are visible in THEIR branch views (branch-state inspection).
@@ -947,7 +1007,9 @@ fn e2e_branch_stacks_with_sandbox_and_agent() {
         return;
     };
 
-    let repo = create_temp_git_repo();
+    // Keep the AgentFS source view under the selected mount so FUSE control
+    // discovery and the branch view operate on the same filesystem instance.
+    let repo = create_temp_git_repo_in(Some(&mount));
     let repo_path = repo.path().to_path_buf();
     let home = TempDir::new().expect("home");
     // Serialize shared-mount rungs so create/list/delete is atomic w.r.t. the
@@ -1078,7 +1140,7 @@ fn cleanup_git_branch(branch: &CreatedBranch, home: &Path) {
 /// a repo-scope hook is consent-gated (fails closed without consent).
 #[test]
 fn e2e_branch_pre_post_create_hooks_run_and_gate() {
-    let repo = create_temp_git_repo();
+    let repo = create_temp_git_repo_in(None);
     let repo_path = repo.path().to_path_buf();
     let home = TempDir::new().expect("home");
 

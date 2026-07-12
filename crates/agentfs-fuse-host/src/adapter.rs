@@ -2222,6 +2222,25 @@ impl AgentFsFuse {
                     }
                 }
             }
+            Request::BranchList(_) => {
+                let branch_infos = self
+                    .core
+                    .branch_list()
+                    .into_iter()
+                    .map(|branch| BranchInfo {
+                        id: branch.id.to_string().into_bytes(),
+                        name: branch.name.map(String::into_bytes),
+                        parent: branch
+                            .parent
+                            .map(|parent| parent.to_string())
+                            .unwrap_or_default()
+                            .into_bytes(),
+                    })
+                    .collect();
+
+                let response = Response::branch_list(branch_infos);
+                Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
+            }
             // M4: BranchBind is removed - path-based branching via _in_branch() APIs
             // Branch binding no longer exists in FUSE mode
             Request::BranchBind((_, _req)) => {
@@ -2743,7 +2762,7 @@ impl fuser::Filesystem for AgentFsFuse {
 
         let path = self.path_from_bytes(path_bytes);
         let client_pid = self.get_client_pid(req);
-        match self.core.check_path_access(&client_pid, path, want_read, want_write, want_exec) {
+        match self.branch_check_path_access(&client_pid, path, want_read, want_write, want_exec) {
             Ok(()) => reply.ok(),
             Err(FsError::NotFound) => reply.error(ENOENT),
             Err(err) => reply.error(errno_from_fs_error(&err)),
@@ -5091,6 +5110,30 @@ mod tests {
         assert_eq!(errno_from_fs_error(&FsError::InvalidArgument), EINVAL);
     }
 
+    #[test]
+    fn branch_access_resolves_the_branch_relative_path() {
+        let mut config = FsConfig::default();
+        config.security.enforce_posix_permissions = true;
+        let fuse = AgentFsFuse::new(config).expect("fuse init");
+        let pid = fuse.internal_pid;
+        fuse.core.mkdir(&pid, Path::new("/workspace"), 0o755).expect("mkdir");
+        let snapshot = fuse.core.snapshot_create(Some("access-base")).expect("snapshot");
+        let branch = fuse
+            .core
+            .branch_create_from_snapshot(snapshot, Some("access-branch"))
+            .expect("branch");
+        let fuse_path = PathBuf::from(format!("/branches/{branch}/workspace"));
+
+        assert!(
+            fuse.core.check_path_access(&pid, &fuse_path, false, false, true).is_err(),
+            "the virtual FUSE path is not a default-branch core path"
+        );
+        assert!(
+            fuse.branch_check_path_access(&pid, &fuse_path, false, false, true).is_ok(),
+            "branch-aware access must resolve /branches/<id> relative to that branch"
+        );
+    }
+
     /// Helper to frame SSZ bytes with 4-byte length prefix for control ioctl.
     fn frame_request(ssz_bytes: Vec<u8>) -> Vec<u8> {
         let mut framed = Vec::with_capacity(ssz_bytes.len() + 4);
@@ -5132,6 +5175,37 @@ mod tests {
         match ControlResponse::from_ssz_bytes(list_resp).expect("decode list") {
             ControlResponse::SnapshotList(entries) => {
                 assert_eq!(entries.snapshots.len(), 1);
+            }
+            other => panic!("unexpected response: {:?}", other),
+        }
+    }
+
+    /// Branch discovery is part of the mounted control-file contract used by
+    /// `ah agent branch list`, not only an internal core operation.
+    #[test]
+    fn control_ioctl_branch_list_roundtrip() {
+        let fuse = AgentFsFuse::new(FsConfig::default()).expect("fuse init");
+        let snapshot_id = fuse.core.snapshot_create(Some("branch-base")).expect("snapshot");
+        let branch_id = fuse
+            .core
+            .branch_create_from_snapshot(snapshot_id, Some("worktree"))
+            .expect("branch");
+
+        let request = ControlRequest::branch_list();
+        let framed_request = frame_request(request.as_ssz_bytes());
+        let framed_response =
+            fuse.handle_control_ioctl(&framed_request).expect("branch list response");
+        let response = unframe_response(&framed_response);
+
+        match ControlResponse::from_ssz_bytes(response).expect("decode branch list") {
+            ControlResponse::BranchList(list) => {
+                let branch = list
+                    .branches
+                    .iter()
+                    .find(|branch| branch.id == branch_id.to_string().into_bytes())
+                    .expect("created branch in response");
+                assert_eq!(branch.name.as_deref(), Some(b"worktree".as_slice()));
+                assert_eq!(branch.parent, snapshot_id.to_string().into_bytes());
             }
             other => panic!("unexpected response: {:?}", other),
         }
