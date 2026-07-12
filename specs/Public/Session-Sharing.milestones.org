@@ -1,0 +1,501 @@
+#+TITLE: Session Sharing Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Land M0 (participant model + attributed delivery) as the foundation of the messaging track; M4 (read-only viewer) can start in parallel as the head of the sharing track.
+  :last_updated: 2026-07-13
+  :current_milestone: M0
+  :executive_summary: Deliver attributed multi-participant messages into a single session, then build read-only, moderated, and collaborative session sharing on top via permalinks.
+  :status: planned
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make a single agent session legible as a multi-party conversation (owner, invited humans, Manager, channel users, other agents) via attributed delivery and light prompt engineering — including letting an agent message agents or people that own resources it lacks (another OS, hardware, a deployment, a subsystem, a decision) under policy; then expose Session Sharing — read-only viewing of live or completed sessions, moderated (suggest-and-approve) driving, and collaborative driving — through a top-bar Share control and a revocable, scoped permalink, with participant authority governed by organizational context. The mechanism ships in the open-source server; the commercial platform adds the managed domain, cross-org reach, and enterprise policy.
+  :related_specs: [[file:Multi-Participant-Sessions.md][Multi-Participant Sessions]], [[file:Session-Sharing.md][Session Sharing]], [[file:Session-Lifecycle.md][Session Lifecycle]], [[file:External-Conversation-Routing.md][External Conversation Routing]], [[file:Manager-Agent-Invocations.md][Manager Agent Invocations]], [[file:Delegated-Agent-Layer.md][Delegated Agent Layer]], [[file:Cross-Agent-Messaging.md][Cross-Agent and Human Messaging]], [[file:Organizational-Context.md][Organizational Context]], [[file:Agent-Question-Automation.md][Agent Question Automation]], [[file:Notification-Routing.md][Notification Routing]], [[file:Prompt-Engineering.md][Prompt Engineering]], [[file:WebUI-PRD.md][WebUI PRD]], [[file:Handling-AH-URL-Scheme.md][Handling AH URL Scheme]], [[file:Configuration.md][Configuration]], [[file:Scenario-Format.md][Scenario Format]], [[file:../../platform/specs/Platform-Commercial.md][Platform Commercial]], [[file:../../platform/specs/Platform-Hosted-Front-Door-and-Identity.md][Platform Hosted Front Door and Identity]]
+  :END:
+
+  The work is **two independent tracks that join at shared driving**.
+
+  *Track 1 — multi-participant messaging (M0-M3).* Make a session accept attributed
+  input from several senders, teach third-party agents — which have no native
+  multi-participant notion — to read a labelled, multi-party conversation, and let a
+  session reach out to other agents or people that own resources it lacks, under
+  org-context policy.
+
+  *Track 2 — read-only sharing (M4-M7).* Build the non-interactive viewer; the
+  base-URL / custom-domain configuration a self-hosted server needs to mint correct
+  permalinks under its own domain; the capability-token grant model together with the
+  access-control baseline the open-source server enforces; and the top-bar Share
+  control. Track 2 needs nothing from Track 1 until they join.
+
+  *Join and finish (M8-M11).* Collaborative driving (M8) and moderated driving (M9)
+  turn an invited human — or an approved suggestion, or an advisor agent — into an
+  attributed participant from Track 1, so both need the Share control (Track 2) and
+  the attribution model (Track 1). M10 reconciles the existing AgentFS branch/snapshot
+  share. M11 adds the commercial hosted layer — managed domain, cross-org reach,
+  tenant policy, metering — on top of the open-source core, per the open-core boundary.
+
+  Two ordering facts drive the sequence: the **base-URL / custom-domain config (M5)
+  precedes permalink minting (M6)** because a link cannot be minted without a correct,
+  validated origin; and the **access-control baseline is part of M6**, before the Share
+  control (M7) can hand out externally-reachable links — only the *hosted* policy and
+  metering wait for M11. Throughout, drive-vs-suggest authority and approval routing
+  are the intersection of the share grant with [[file:Organizational-Context.md][org
+  context]] role grants (=task.steer= gates drive); the suggest-and-approve pipeline
+  reuses the Delegated-Agent draft-approval machinery and the Agent-Question-Automation
+  answering policy rather than adding a parallel one.
+
+  *Validation.* Each milestone is validated by scenario-based E2E tests per
+  [[file:../../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests]],
+  extending the [[file:Scenario-Format.md][Scenario Format]] with multi-participant
+  events — a =participants= roster, an =as:= actor on user actions, and
+  =shareCreate= / =participantJoin= / =suggestPropose= / =suggestResolve= /
+  =agentMessageSend= / =humanReply= events — so a single timeline drives several
+  humans (and agents) contributing to one session, including propose-edit-submit
+  moderation. Per the harness rule, only the LLM (and any external platform) is mocked;
+  the real =Session::deliver=, roster, approval queue, attribution rendering, and audit
+  run under test. The scenario-format extension itself is delivered incrementally with
+  the milestones that need it (M0 the roster + =as:=; M3, M8, M9 their action events).
+
+** Dependency Graph
+
+   #+begin_example
+   TRACK 1 — messaging                 TRACK 2 — read-only sharing
+   ───────────────────────             ────────────────────────────
+   M0 participant model + delivery     M4 read-only viewer runtime
+    └ M1 prompt-engineering conv.      M5 base-URL / custom-domain config
+       ├ M2 manager + channel attr.        (both feed ↓)
+       └ M3 cross-agent + human msg    M6 permalinks + capability tokens
+          (M3 needs M2)                   + access-control baseline   (needs M4, M5)
+                                        └ M7 Share control (top-bar UI)  (needs M6, M0)
+
+   JOIN + FINISH
+   ─────────────
+   M8  collaborative driving              (needs M7, M1)
+   M9  moderated driving (suggest/approve)(needs M7, M1, M3)
+   M10 branch/snapshot share reconcile    (needs M7)
+   M11 hosted-platform layer + OSS boundary (needs M8, M9)
+
+   Critical path: M0→M1→M2→M3→M9→M11.  M4/M5→M6→M7 runs in parallel and rejoins at M8/M9.
+   #+end_example
+
+* Milestones
+
+** M0: Participant Model and Attributed Delivery
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :related_spec: [[file:Multi-Participant-Sessions.md][Multi-Participant Sessions §"The Participant Model"]]
+   :END:
+
+*** Goal
+    Extend the unified delivery path so every message carries a =Participant=
+    sender, and the session keeps a durable, reconstructable roster.
+
+*** Deliverables
+    - [ ] =Participant=, =ParticipantKind=, =ParticipantTrust=, =ParticipantOrigin= domain types.
+    - [ ] =Session::deliver(message, from: Participant)= — sender rides along the existing push/resume path; no new delivery path.
+    - [ ] Durable session roster: join on first delivery (or drive-grant open), active/idle/left transitions; reconstructable from the recorded event stream.
+    - [ ] =SessionResumed= records =participant_id=; the legacy =human|Manager|system= deliverer tag is derived as the =kind= projection.
+    - [ ] Roster survives resume and OS migration (same roster after continuation).
+    - [ ] REST delivery surface: additive optional =from= object on =POST /api/v1/sessions/{id}/prompt= (and the unified =/input=) — =kind= + =on_behalf_of=, server-authorized against the caller's credential/grant; omitting =from= attributes to the caller (back-compatible).
+    - [ ] CLI: =ah session prompt --as/--on-behalf-of= attributes a delivery to a participant; =ah session participants= lists the live roster via =GET /api/v1/sessions/{id}/participants=.
+    - [ ] Scenario-format extension (Scenario-Format.md): top-level =participants= roster + optional =as:= actor on =userInputs=/=userEdits=/=userCommand=; the ah-scenario-format library parses and drives them through =Session::deliver(from:)=.
+
+*** Verification
+    - test_name: e2e_scenario_two_participants_attributed_delivery
+      description: A scenario declaring two participants and delivering `userInputs` as each drives real Session::deliver so the mock-agent receives both under distinct attribution (asserted via `assert.delivered`).
+      status: pending
+    - test_name: test_deliver_carries_participant_identity
+      description: A message delivered with a Participant records that participant_id on SessionResumed; the coarse deliverer tag matches the kind projection.
+      status: pending
+    - test_name: test_prompt_from_field_authorized_and_back_compatible
+      description: POST /sessions/{id}/prompt without `from` attributes to the caller unchanged; a `from` identity the caller is not authorized for is rejected; an authorized one is recorded as that participant.
+      status: pending
+    - test_name: test_roster_join_active_idle_leave_transitions
+      description: A participant joins on first delivery, goes idle after the window, and leaves on grant revocation; the roster reflects each transition.
+      status: pending
+    - test_name: e2e_roster_reconstructed_after_resume_and_migration
+      description: A dormant-then-resumed session and an OS-migrated session both restore the same roster from the recorded stream.
+      status: pending
+
+** M1: Prompt-Engineering Conventions
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :related_spec: [[file:Multi-Participant-Sessions.md][Multi-Participant-Sessions.md §"Prompt-Engineering Conventions"]]
+   :END:
+
+*** Goal
+    Teach any third-party agent to read a multi-party conversation: preamble,
+    join/leave announcements, and per-message attribution envelopes.
+
+*** Deliverables
+    - [ ] Multi-participant preamble injected lazily (only when a second participant can appear); cache-stable static-first layout per Prompt-Engineering.md.
+    - [ ] System-authored join and leave announcements delivered into the session.
+    - [ ] Per-message attribution: =[from: Name (role)]= header for trusted senders; =<participant_message trust="untrusted">= wrapper (generalizing =<untrusted_input>=) for untrusted senders.
+    - [ ] Host generates all headers/envelopes; sender-supplied envelope-lookalike text in a body is escaped (anti-spoofing).
+    - [ ] Every injection tagged in the session timeline and recorded (auditability).
+
+*** Verification
+    - test_name: test_attribution_header_rendered_per_trust
+      description: A trusted participant message renders a [from: ...] header; an untrusted one renders a <participant_message trust="untrusted"> envelope.
+      status: pending
+    - test_name: test_participant_join_leave_announced_before_first_message
+      description: A joining participant's announcement is injected before their first delivered message; a leaving participant emits a departure note.
+      status: pending
+    - test_name: test_sender_cannot_spoof_attribution_header
+      description: A message body containing a fake [from: owner] line or a </participant_message> delimiter is escaped so it cannot forge or break framing.
+      status: pending
+    - test_name: e2e_agent_distinguishes_two_human_participants
+      description: With a mock agent, two participants' messages are received under distinct attribution and the agent's context reflects both senders.
+      status: pending
+
+** M2: Manager-Marked and Channel-Participant Attribution
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :related_spec: [[file:Manager-Agent-Invocations.md][Manager-Agent-Invocations.md §"Workspace-pinned channel message"]]
+   :END:
+
+*** Goal
+    Deliver Manager continuations marked as such, and render bound-channel senders
+    as attributed participants (including relay-through of an upstream human). This
+    channel-participant attribution is also what a human's reply arrives as in M3.
+
+*** Deliverables
+    - [ ] Manager continuations delivered as =ParticipantKind::Manager= → =[from: Manager]= header.
+    - [ ] Optional Manager relay-through: forward an upstream channel sender's words with nested attribution ("Manager, relaying Alice from Slack:").
+    - [ ] External-Conversation-Routing =InboundMessage= (platform_user_id, sender_display, RBAC scope) maps to a =ChannelParticipant=; trust follows =chat_rbac_mappings= (bound→trusted, unbound→untrusted).
+    - [ ] The group ambient buffer is rendered to the agent as a run of attributed lines rather than an anonymous block.
+
+*** Verification
+    - test_name: test_manager_message_marked_from_manager
+      description: A Manager Session::deliver reaches the agent with a [from: Manager] header distinct from a human's.
+      status: pending
+    - test_name: test_channel_sender_trust_follows_rbac
+      description: A bound admin-role channel sender is framed trusted; an unbound sender is wrapped untrusted.
+      status: pending
+    - test_name: e2e_group_buffer_rendered_with_per_sender_attribution
+      description: Buffered un-addressed group messages are delivered to the agent as attributed lines so "what did the team just decide?" reads correctly.
+      status: pending
+
+** M3: Cross-Agent and Human Messaging
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :related_spec: [[file:Cross-Agent-Messaging.md][Cross-Agent and Human Messaging]]
+   :END:
+
+*** Goal
+    Let an agent reach an agent — or, subject to policy, a person — that owns a
+    resource it lacks (another OS, specific hardware, a live deployment, a subsystem,
+    or a decision), addressed by responsibility/capability, delivered attributed and
+    governed by org-context policy; same-task peers are the narrow special case. Depends
+    on M2 because a human recipient's reply returns as a =ChannelParticipant=.
+
+*** Deliverables
+    - [ ] =ah agent command message <recipient> --message <TEXT> [--await] [--category <cat>]= CLI command (agents are prompted to run it, per the CLI-first convention; program-writing/Manager modes use the Task-Orchestration-SDK equivalent — no bespoke function-call tool). =<recipient>= is a directory descriptor (capability / responsibility / role / id).
+    - [ ] Recipient directory resolving descriptors through existing sources: task session DAG, executor capability advertisement (Executor-Enrollment §6.8), org-context roles/responsibilities, and registered standing/service agents — no parallel registry of truth.
+    - [ ] Agent-recipient delivery via =Session::deliver(from: kind:"agent")= (resume dormant, or start a standing service); human-recipient delivery via Notification Routing with the reply routed back as an attributed participant.
+    - [ ] Request/response: =--await= parks the sender on the outstanding request (Session-Lifecycle Dormant-awaiting-input) with a correlation id and timeout/autonomy fallback.
+    - [ ] Policy: messaging scoped to org-context request categories; under-granted sends recorded + routed to an approver/Manager; human / production-owning recipients default to the approval (advisory) gate; per-session budget + depth/fan-out cap; cross-boundary senders framed untrusted; full audit on both sides.
+    - [ ] Scenario-format events: =agentMessageSend= (agent → recipient, with =to=/=await=/=category=/=advisory=) and =humanReply= (recipient reply returns attributed); drive real delivery + Notification Routing under test.
+
+*** Verification
+    - test_name: e2e_scenario_agent_messages_resource_agent_and_gets_reply
+      description: A scenario where the agent runs `agentMessageSend to: os=windows --await` and a peer agent replies; the reply returns to the requester attributed, exercised end-to-end via the scenario harness.
+      status: pending
+    - test_name: test_message_delivered_attributed_to_agent_recipient
+      description: A message to a resource agent reaches it with a [from: <sender> (agent)] header (resuming/starting it) and is recorded on both sessions.
+      status: pending
+    - test_name: test_recipient_resolved_by_capability_and_responsibility
+      description: `os=windows` resolves to an agent on an executor advertising that feature; a responsibility label resolves to the owning agent; unreachable or unauthorized recipients are absent from the resolved list.
+      status: pending
+    - test_name: test_message_to_human_routes_via_notification_and_reply_returns
+      description: A policy-permitted message to a person is delivered via Notification Routing and their reply returns to the sender as an attributed participant.
+      status: pending
+    - test_name: test_message_policy_and_approval_gate_enforced
+      description: An under-granted category send is held and routed to an approver/Manager; a human/production recipient's message enters the approval queue; budget/loop caps reject runaway chains.
+      status: pending
+    - test_name: test_await_parks_sender_until_reply_or_timeout
+      description: With --await the sender parks and resumes on the correlated reply; a timeout triggers the autonomy fallback rather than hanging.
+      status: pending
+
+** M4: Read-Only Viewer Runtime
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"Read-Only Viewer"]]
+   :END:
+
+*** Goal
+    A non-interactive viewer that streams a live session or replays a completed one,
+    reusing existing timeline components and the durable event cursor. Head of Track 2;
+    independent of the messaging track.
+
+*** Deliverables
+    - [ ] Viewer shell: reuses the owner's timeline/diff components with all interactive affordances hidden and a "viewing a shared session" banner.
+    - [ ] Live view over =GET /api/v1/sessions/{id}/events?after== with start-of-history replay for late joiners.
+    - [ ] Completed view over AHR replay + =/conversation=, =/diff=, =/snapshots=.
+    - [ ] Content-redaction filter (secrets/credentials, optional tool-output/path redaction) applied for grantee callers without affecting the owner's view.
+    - [ ] Scenario-format events: =viewerAttach= / =viewerDetach= (mode live|completed) drive real viewer connections; =assert.redacted= asserts a grantee stream omits secrets.
+
+*** Verification
+    - test_name: test_viewer_hides_interactive_affordances
+      description: The shared viewer renders no InstructionsCard, fork/branch, or Manager popup controls.
+      status: pending
+    - test_name: e2e_late_joiner_replays_then_tails_live
+      description: A viewer joining mid-run replays the full history from the durable cursor then follows live updates.
+      status: pending
+    - test_name: test_shared_view_redacts_secrets
+      description: Secret/credential values are scrubbed from a grantee's view while remaining visible to the owner.
+      status: pending
+
+** M5: Base-URL and Custom-Domain Configuration
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"Custom Domains and Permalink Base URL"]]
+   :END:
+
+*** Goal
+    Give a server the validated external origin permalinks are minted against, so a
+    self-hosted server shares under its own domain. A prerequisite of minting (M6):
+    a link cannot be minted without a correct origin.
+
+*** Deliverables
+    - [ ] Permalink origin derived from =service-base-url=; optional =sharing.share-base-url= dedicated share origin (defaults to =service-base-url=).
+    - [ ] =sharing.default-scope= / =sharing.max-scope= operator config for a link's audience scope; "Anyone with the link" stays an explicit opt-in.
+    - [ ] Boot validation: =service-base-url= / =sharing.share-base-url= are well-formed absolute origins; refuse to mint a non-loopback share link over plaintext http; warn when minting an externally-scoped link against a loopback origin. Fail closed on misconfiguration.
+
+*** Verification
+    - test_name: test_permalink_origin_from_service_base_url
+      description: A minted permalink uses the configured service-base-url (or sharing.share-base-url override) as its origin, not a hard-coded host.
+      status: pending
+    - test_name: test_share_base_url_override_distinct_from_app_origin
+      description: With sharing.share-base-url set, links are minted against the dedicated share origin while the app origin is unchanged.
+      status: pending
+    - test_name: test_boot_rejects_plaintext_or_malformed_share_origin
+      description: The server fails closed at boot on a malformed origin and refuses to mint a non-loopback externally-scoped link over http; a loopback origin warns.
+      status: pending
+
+** M6: Permalinks, Capability Tokens, and Access-Control Baseline
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4 M5
+   :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"Permalink and Token Model" / §"Access Control"]]
+   :END:
+
+*** Goal
+    Mint, resolve, and revoke session-scoped capability grants behind a stable
+    permalink, with the access-control baseline the open-source server enforces. The
+    baseline lands here — before the Share control hands links out — so no externally
+    reachable link ever exists without authorization, redaction, and audit.
+
+*** Deliverables
+    - [ ] =share_grant= record (mode, scope, expires_at, revoked_at, max_drivers, approval_policy).
+    - [ ] =POST/GET/DELETE /api/v1/sessions/{id}/shares= mint/list/revoke; =GET /api/v1/shared/{session_id}= resolves a permalink (=st= token authorizes; returns the scoped view descriptor).
+    - [ ] Stable =/s/<session_id>?st=<token>= route (origin from M5) resolves live then replay after end; revocation invalidates a token without touching the session or other grants.
+    - [ ] Baseline authorization: minting requires >= operator on the workspace (a viewer cannot re-share); an authorization framework where a grant's effective capability is the intersection of its mode and the grantee's org-context grants (per-mode enforcement lands with M8/M9); drive/suggest scopes always require authentication (anonymous applies to view only).
+    - [ ] Forced redaction for scopes broader than org_members, with a pre-mint visibility preview.
+    - [ ] Audit of mint / open / view / revoke (extended by later modes), naming actor, grant, time, origin.
+
+*** Verification
+    - test_name: test_permalink_stable_across_live_to_completed
+      description: The same /s/<id> link streams while live and serves the recording after the session ends.
+      status: pending
+    - test_name: test_share_token_scope_enforced
+      description: A view token cannot reach drive/suggest endpoints; an expired or revoked token is rejected while the session is unaffected.
+      status: pending
+    - test_name: test_viewer_role_cannot_mint_share
+      description: A workspace viewer is denied share minting; operator+ is allowed.
+      status: pending
+    - test_name: test_external_scope_forces_redaction_with_preview
+      description: Minting a scope broader than org_members forces secret/credential redaction and shows the pre-mint visibility preview.
+      status: pending
+    - test_name: e2e_permalink_survives_resume_and_migration
+      description: A link minted before a resume/OS-migration still resolves to the same session afterward.
+      status: pending
+
+** M7: Share Control (Top-Bar UI)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M6 M0
+   :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"The Share Control"]]
+   :END:
+
+*** Goal
+    A Share button + menu in the Task Details header to pick mode/scope/expiry, copy
+    the link, and manage active shares and live participants. Ships in the open-source
+    core app. Needs M0 for the participant/roster surface the Manage panel reads.
+
+*** Deliverables
+    - [ ] Share button on the breadcrumb top-bar row; task title stays the sole flex-shrinking element.
+    - [ ] Menu: mode (View only / Can suggest / Can drive), scope (gated by policy), expiry (TTL), Copy link.
+    - [ ] Manage panel: active links with mode/scope/expiry + Revoke; live participant list (=GET /participants=) with Remove and Downgrade.
+    - [ ] Active-share badge (viewer count) and a first-time confirmation before minting an "Anyone with the link" share.
+    - [ ] Scenario-format events: =shareCreate= / =shareRevoke= / =participantJoin= / =participantControl= (remove/downgrade) drive real grants and roster changes; =assert.roster= / =assert.audit= validate the Manage panel and audit trail.
+
+*** Verification
+    - test_name: e2e_share_menu_mints_and_copies_link
+      description: Choosing a mode/scope/TTL and clicking Copy mints the grant and places the permalink on the clipboard.
+      status: pending
+    - test_name: test_completed_session_offers_view_only
+      description: The Share menu on a completed session offers only View, with the run-ended note.
+      status: pending
+    - test_name: e2e_manage_panel_revoke_and_downgrade
+      description: Revoking a link and downgrading a participant both take effect and are reflected in the participant list.
+      status: pending
+
+** M8: Collaborative Driving
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M7 M1
+   :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"Collaborative Driving"]]
+   :END:
+
+*** Goal
+    Turn a drive-link grantee into an attributed co-driving participant, with ordered
+    delivery, presence, and owner authority. First join of the two tracks: the Share
+    control (M7) grants drive; the attribution model (M1) delivers the messages.
+
+*** Deliverables
+    - [ ] Opening a drive link (authenticated) adds the grantee to the roster as a =Collaborator= and emits a join announcement; drive requires the grantee's org-context =task.steer= grant (else capped at suggest, per M9).
+    - [ ] Co-driver InstructionsCard; submissions go through =Session::deliver(_, from: Collaborator)= with attribution.
+    - [ ] Shared presence strip (who is here / typing / driving) from the roster.
+    - [ ] Ordered delivery via the durable inbox; optional =max_drivers= cap; soft coordination hint on concurrent composing.
+    - [ ] Owner authority: pause driving, remove a driver, revoke; a grant never exceeds the owner's access and ends with it.
+    - [ ] Scenario coverage: a =participantJoin= (grant drive) + interleaved =userInputs { as: owner }= / =userInputs { as: bob }= scenario asserts ordered, attributed delivery and owner downgrade (reuses M0/M7 events; no new event types).
+
+*** Verification
+    - test_name: e2e_co_driver_message_reaches_agent_attributed
+      description: A collaborator's message is delivered to the live agent with a [from: Bob (guest)] header and recorded in the session.
+      status: pending
+    - test_name: test_co_driver_messages_delivered_in_order
+      description: Concurrent owner and collaborator messages are queued and delivered in order, each attributed.
+      status: pending
+    - test_name: test_drive_requires_task_steer_grant
+      description: A drive-link grantee lacking org-context task.steer cannot steer directly; a grantee holding it can.
+      status: pending
+    - test_name: test_owner_downgrade_removes_drive_capability
+      description: After the owner downgrades a driver, that participant's further messages are rejected as drive input.
+      status: pending
+
+** M9: Moderated Driving (Suggest-and-Approve)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M7 M1 M3
+   :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"Moderated Driving (Suggest-and-Approve)"]]
+   :END:
+
+*** Goal
+    A middle rung between view and drive: suggesters (human or agent) propose messages
+    that an authorized approver (human or automated policy) approves, edits, or
+    dismisses before delivery — reusing the draft-approval and answering-policy
+    machinery, with authority and approver routing derived from org context. Needs M3
+    for the agent-collaborator (advisor) suggester path.
+
+*** Deliverables
+    - [ ] =suggest= share mode + =approval_policy= grant field; Share menu "Can suggest"; a Suggest grantee joins the roster suggest-only.
+    - [ ] Proposal queue reusing the Delegated-Agent draft-approval pipeline and Notification Routing (inline card + inbox); approve / edit-and-approve / dismiss (+ batch); =POST /api/v1/sessions/{id}/suggestions[...]= endpoints.
+    - [ ] On approval, delivery via =Session::deliver= with nested attribution =[from: X (suggested), approved by Y]=; un-approved proposals never enter agent context (trust-elevation gate).
+    - [ ] Agent-collaborator advisor mode: a peer agent's =ah agent command message= routes into the approval queue per a per-edge policy instead of delivering directly.
+    - [ ] Effective authority = intersection of share mode and org-context grants (=task.steer= gates drive; under-granted/unbound → suggest-only); approver routing follows the role grant + escalation chain; auto-approval governed by the answering policy / autonomy curve.
+    - [ ] Attribution carries the resolved org role; approver, editor, and originator recorded in the audit log.
+    - [ ] Scenario-format events: =suggestPropose= (as a suggester) and =suggestResolve= (=approve= / =edit_and_approve= / =dismiss=, plus =expectAutoApprove=); =assert.suggestions= for queue state; drive the real approval pipeline under test.
+
+*** Verification
+    - test_name: e2e_scenario_propose_edit_submit_moderated_driving
+      description: A scenario runs suggestPropose (Carol) → suggestResolve edit_and_approve (Alice); the edited message reaches the agent with [from: Carol (suggested), approved by Alice] and a dismissed proposal never reaches it — all through the real queue and delivery path.
+      status: pending
+    - test_name: test_suggestion_not_delivered_until_approved
+      description: A submitted proposal does not reach the agent until an approver approves it; a dismissed proposal never enters agent context.
+      status: pending
+    - test_name: test_approved_suggestion_delivered_with_nested_attribution
+      description: An approved (or edited-and-approved) proposal is delivered with [from: X (suggested), approved by Y] attribution and recorded on both the originator and approver.
+      status: pending
+    - test_name: test_drive_capped_to_suggest_without_task_steer
+      description: A grantee lacking the org-context task.steer grant is capped at suggest even on a drive link; their input is recorded as a suggestion.
+      status: pending
+    - test_name: test_auto_approval_follows_answering_policy_and_role
+      description: A proposal from a role holding the grant auto-approves within the consent boundary; an under-granted or unbound suggester's proposal is always held for human approval.
+      status: pending
+    - test_name: e2e_agent_collaborator_advisor_routes_to_approval_queue
+      description: A peer agent attached as advisor has its `ah agent command message` proposals enter the approval queue rather than reaching the target agent directly.
+      status: pending
+
+** M10: Branch/Snapshot Share Reconciliation and Deep-Link Scheme
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M7
+   :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"Relationship to Branch/Snapshot Sharing"]]
+   :END:
+
+*** Goal
+    Present session sharing and the existing AgentFS branch/snapshot share as distinct,
+    clearly-labelled entries under one Share menu, and route shared links through the
+    deep-link scheme. Independent of the driving milestones; needs only the Share menu.
+
+*** Deliverables
+    - [ ] Top-bar Share menu surfaces "Share the session" (this initiative) and "Share the code / branch" (=POST /api/v1/agentfs/share=) as separate entries with separate links.
+    - [ ] =agent-harbor://= deep-link form for a shared session resolves to the same view in desktop/IDE contexts.
+    - [ ] Docs/help copy distinguishes the two so users hand out the right link.
+
+*** Verification
+    - test_name: test_share_menu_lists_session_and_branch_entries
+      description: The menu offers session-share and branch-share as distinct actions producing distinct links.
+      status: pending
+    - test_name: e2e_shared_session_deep_link_opens_view
+      description: An agent-harbor:// shared-session link opens the scoped viewer in a desktop/IDE context.
+      status: pending
+
+** M11: Hosted-Platform Layer and OSS/Platform Boundary
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M8 M9
+   :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"Deployment: OSS Server and the Hosted Platform" / §"Access Control"]]
+   :END:
+
+*** Goal
+    Draw the open-core line and add the commercial hosted layer on top of the
+    OSS-enforced baseline: managed domain, cross-org non-member reach, tenant policy,
+    enforced SSO, entitlement, and metering across all sharing modes. Depends on M8 and
+    M9 so metering/policy cover drive and suggest, not only view.
+
+*** Deliverables
+    - [ ] Sharing mechanism (modes, permalink resolution, tokens, viewer / co-driving / moderated runtimes, access-control baseline) lives in the open-source server; no platform package required to share within one server.
+    - [ ] WebUI Share control + Manage panel ship in the core app; commercial-only chrome (viewer metering, tenant =share_policy= editor) is thin-shell/upgrade-gated per the Feature-Slots pattern.
+    - [ ] Tenant =share_policy= scope ceiling; "Anyone with the link" is an explicit tenant opt-in (enterprise may forbid or force a TTL); cross-org reach is a deliberate, scoped grant, preserving tenant isolation.
+    - [ ] Enforced SSO / hosted identity applies to =signed_in= / =org_members= grantee logins; entitlement gating + concurrent-viewer/driver metering per commercial tier.
+
+*** Verification
+    - test_name: e2e_oss_server_shares_without_platform_package
+      description: An open-source server with no platform package mints, resolves, and revokes a share link and serves the viewer.
+      status: pending
+    - test_name: test_tenant_policy_caps_share_scope
+      description: A member cannot mint a scope broader than the tenant share_policy allows; enterprise can forbid anyone-with-link.
+      status: pending
+    - test_name: test_hosted_meters_concurrent_viewers_and_drivers
+      description: Concurrent external viewers and drivers are metered per tier; the OSS-only build applies no metering.
+      status: pending
+    - test_name: e2e_share_actions_audited_across_modes
+      description: Mint, open, view, suggest, drive, approve, downgrade, and revoke each produce an audit record naming actor, grant, time, and origin.
+      status: pending
+
+* References
+  - [[file:Multi-Participant-Sessions.md][Multi-Participant Sessions]]
+  - [[file:Session-Sharing.md][Session Sharing]]
+  - [[file:Session-Lifecycle.md][Session Lifecycle]]
+  - [[file:Prompt-Engineering.md][Prompt Engineering]]
+  - [[file:External-Conversation-Routing.md][External Conversation Routing]]
+  - [[file:Cross-Agent-Messaging.md][Cross-Agent and Human Messaging]]
+  - [[file:Organizational-Context.md][Organizational Context]]
+  - [[file:Agent-Question-Automation.md][Agent Question Automation]]
+  - [[file:Notification-Routing.md][Notification Routing]]
+  - [[file:Delegated-Agent-Layer.md][Delegated Agent Layer]]
+  - [[file:Scenario-Format.md][Scenario Format]]
+  - [[file:../../docs/contributors/Designing-Automated-Tests.md][Designing Automated Tests]]
+  - [[file:WebUI-PRD.md][WebUI PRD]]
+  - [[file:../../platform/specs/Platform-Commercial.md][Platform Commercial]]

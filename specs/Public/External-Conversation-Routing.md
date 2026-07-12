@@ -1188,3 +1188,7 @@ variant uniformly.
 - [CLI.md](CLI.md) — the `ah manager` command surface.
 - [WebUI-PRD.md](WebUI-PRD.md) — the AccountMenu chat-channels presence
   surface + the workspace-settings chat-room connect surface.
+- [Multi-Participant-Sessions.md](Multi-Participant-Sessions.md) — how a resolved
+  channel sender becomes an attributed `ChannelParticipant` when its message is
+  delivered into an agent session (buffered ambient messages render as attributed
+  lines; trust follows the RBAC mapping).
