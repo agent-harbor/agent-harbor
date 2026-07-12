@@ -8226,7 +8226,15 @@ fn vm_session_daemon_options_for(
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    let acp_sock_path = control_sock_path.with_file_name("acp.sock");
+    let acp_sock_path = {
+        let dir = socket_dir.to_string_lossy();
+        let dir = dir.trim_end_matches(|c| c == '/' || c == '\\');
+        if dir.is_empty() {
+            PathBuf::from("acp.sock")
+        } else {
+            PathBuf::from(format!("{dir}/acp.sock"))
+        }
+    };
     set_vm_session_daemon_spawn_env_override(
         &mut spawn_env,
         "AH_DAEMON_PAYLOAD_VERSION",
