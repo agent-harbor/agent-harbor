@@ -4744,6 +4744,36 @@ async fn handle_openai_responses_websocket(
         let is_warmup = payload.get("generate").and_then(|v| v.as_bool()) == Some(false);
 
         if is_warmup {
+            // New Codex WebSocket clients send the tool catalog only on this
+            // warmup frame. Observe it without advancing scenario playback so
+            // tool validation and request-fixture capture see the same catalog
+            // that an HTTP request would carry at the top level.
+            let observation = {
+                let proxy_guard = proxy.read().await;
+                if proxy_guard.is_scenario_mode() {
+                    let request = llm_api_proxy::proxy::ProxyRequest {
+                        client_format: llm_api_proxy::converters::ApiFormat::OpenAIResponses,
+                        mode: llm_api_proxy::proxy::ProxyMode::Scenario,
+                        payload: payload.clone(),
+                        headers: upgrade_headers.clone(),
+                        request_id: format!("req-{}", uuid::Uuid::new_v4()),
+                        streaming: true,
+                    };
+                    proxy_guard.observe_scenario_request(&request).await
+                } else {
+                    Ok(())
+                }
+            };
+            if let Err(error) = observation {
+                tracing::error!(%error, "WebSocket warmup observation failed");
+                let error_msg = serde_json::json!({
+                    "type": "error",
+                    "error": { "message": format!("Proxy error: {error}") }
+                });
+                let _ = socket.send(Message::Text(error_msg.to_string().into())).await;
+                continue;
+            }
+
             let response_id = format!("resp-{}", uuid::Uuid::new_v4());
             let created = serde_json::json!({
                 "type": "response.created",
@@ -6502,11 +6532,17 @@ mod tests {
         }
     }
 
-    async fn start_responses_ws_test_server(scenario_path: &std::path::Path) -> SocketAddr {
+    async fn start_responses_ws_test_server(
+        scenario_path: &std::path::Path,
+        strict_tools_validation: bool,
+        agent_requests_dir: Option<&std::path::Path>,
+    ) -> SocketAddr {
         let mut config = ProxyConfig::default();
         config.scenario.enabled = true;
         config.scenario.scenario_file = Some(scenario_path.to_string_lossy().to_string());
         config.scenario.agent_type = Some("codex".to_string());
+        config.scenario.strict_tools_validation = strict_tools_validation;
+        config.scenario.agent_requests_dir = agent_requests_dir.map(std::path::Path::to_path_buf);
 
         let proxy = Arc::new(tokio::sync::RwLock::new(
             LlmApiProxy::new(config).await.expect("create proxy"),
@@ -6948,7 +6984,7 @@ timeline:
         )
         .expect("write scenario");
 
-        let addr = start_responses_ws_test_server(&scenario_path).await;
+        let addr = start_responses_ws_test_server(&scenario_path, false, None).await;
         let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/responses"))
             .await
             .expect("connect websocket");
@@ -7037,6 +7073,80 @@ timeline:
             "final response should not request another tool"
         );
         assert_eq!(third.completed_output_len, 1);
+    }
+
+    #[tokio::test]
+    async fn openai_responses_websocket_validates_nested_warmup_tools() {
+        let temp_dir = tempfile::TempDir::new().expect("temp dir");
+        let scenario_path = temp_dir.path().join("codex_ws_warmup.yaml");
+        std::fs::write(
+            &scenario_path,
+            r#"
+name: codex_ws_warmup
+server:
+  mode: mock
+  llmApiStyle: openai
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "unused"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: "unused"
+"#,
+        )
+        .expect("write scenario");
+
+        let archive_dir = temp_dir.path().join("agent-requests");
+        let addr = start_responses_ws_test_server(&scenario_path, true, Some(&archive_dir)).await;
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/responses"))
+            .await
+            .expect("connect websocket");
+        socket
+            .send(WsMessage::Text(
+                serde_json::json!({
+                    "type": "response.create",
+                    "generate": false,
+                    "input": [{
+                        "role": "developer",
+                        "tools": [{
+                            "name": "future_codex_tool",
+                            "description": "A tool unknown to this proxy",
+                            "parameters": {"type": "object"}
+                        }]
+                    }]
+                })
+                .to_string(),
+            ))
+            .await
+            .expect("send warmup");
+
+        let message = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+            .await
+            .expect("warmup response")
+            .expect("websocket should remain open")
+            .expect("websocket frame should be valid");
+        let WsMessage::Text(text) = message else {
+            panic!("expected a text error frame, got {message:?}");
+        };
+        let payload: serde_json::Value =
+            serde_json::from_str(&text).expect("error frame should be JSON");
+        assert_eq!(
+            payload.get("type").and_then(|value| value.as_str()),
+            Some("error")
+        );
+        assert!(
+            payload
+                .pointer("/error/message")
+                .and_then(|value| value.as_str())
+                .is_some_and(|message| message.contains("future_codex_tool")),
+            "strict validation should observe the nested warmup catalog: {payload}"
+        );
+        assert!(
+            archive_dir.join("codex/unknown/tools.json").exists(),
+            "warmup observation should capture nested tools in the isolated archive"
+        );
     }
 
     #[test]

@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 /// Main configuration structure for the LLM API proxy
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -485,6 +486,14 @@ pub struct ScenarioConfig {
 
     /// Enable strict tools validation mode
     pub strict_tools_validation: bool,
+
+    /// Explicit destination for captured agent-request fixtures.
+    ///
+    /// This is primarily useful for embedding the proxy in tests without
+    /// changing process-global environment variables. When unset, the proxy
+    /// falls back to `LLM_API_PROXY_AGENT_REQUESTS_DIR` and then the canonical
+    /// repository archive.
+    pub agent_requests_dir: Option<PathBuf>,
 
     /// Minimize JSON logs (default: false, pretty-print by default)
     pub minimize_logs: bool,

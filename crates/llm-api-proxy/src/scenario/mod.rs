@@ -146,6 +146,7 @@ use uuid::Uuid;
 /// Scenario player for deterministic playback
 pub struct ScenarioPlayer {
     config: Arc<RwLock<ProxyConfig>>,
+    agent_requests_dir: Option<PathBuf>,
     pub scenarios: Vec<ScenarioRecord>,
     active_sessions: HashMap<String, ScenarioSession>,
     prompt_cache_roles: HashMap<String, String>,
@@ -421,12 +422,27 @@ fn canonicalize_json_value(value: &JsonValue) -> JsonValue {
     }
 }
 
+/// Return the tool catalog declared by an agent request.
+///
+/// Most HTTP clients put `tools` at the request root. Codex WebSocket clients
+/// starting with 0.144 send the catalog once in their `generate: false` warmup,
+/// nested on a developer input item, and omit it from subsequent turns on the
+/// same connection. Treat both representations as the same declaration so
+/// validation and fixture capture do not depend on the transport optimization.
+pub fn declared_tool_definitions(request_body: &JsonValue) -> Option<&Vec<JsonValue>> {
+    request_body.get("tools").and_then(JsonValue::as_array).or_else(|| {
+        request_body.get("input").and_then(JsonValue::as_array).and_then(|input| {
+            input.iter().find_map(|item| item.get("tools").and_then(JsonValue::as_array))
+        })
+    })
+}
+
 /// Extract and canonicalize the *tool definitions* from a captured request
 /// body — the sole material content of an agent-request fixture.
 ///
 /// The request envelope (`system` prompt, `messages`, sampling params,
 /// `anthropic_beta`, `metadata`, `stream`, …) is discarded entirely; only the
-/// `tools`/`functions` array survives, keeping each tool's name + description +
+/// declared tool array survives, keeping each tool's name + description +
 /// schema (`input_schema`/`parameters`). Each tool is canonicalized
 /// ([`canonicalize_json_value`]: keys sorted, `cache_control` stripped) and the
 /// tools are sorted by [`ToolProfiles::canonical_capability_name`] so alias
@@ -437,7 +453,7 @@ fn canonicalize_json_value(value: &JsonValue) -> JsonValue {
 pub fn canonical_tool_definitions(request_body: &JsonValue) -> Option<JsonValue> {
     use crate::scenario::tool_profiles::{DeclaredTools, ToolProfiles};
 
-    let tools = request_body.get("tools").and_then(|t| t.as_array())?;
+    let tools = declared_tool_definitions(request_body)?;
     if tools.is_empty() {
         return None;
     }
@@ -598,7 +614,7 @@ pub fn capture_agent_request(
 impl ScenarioPlayer {
     /// Create a new scenario player
     pub async fn new(config: Arc<RwLock<ProxyConfig>>) -> Result<Self> {
-        let (scenario_records, workspace_root) = {
+        let (scenario_records, workspace_root, agent_requests_dir) = {
             let config_guard = config.read().await;
             let mut sources = Vec::new();
             if let Some(scenario_dir) = &config_guard.scenario.scenario_dir {
@@ -608,11 +624,12 @@ impl ScenarioPlayer {
                 sources.push(ScenarioSource::File(PathBuf::from(scenario_file)));
             }
             let scenario_defines = config_guard.scenario.scenario_defines.clone();
+            let agent_requests_dir = config_guard.scenario.agent_requests_dir.clone();
             drop(config_guard);
             let workspace_root =
                 Self::workspace_root_from_scenario_defines(scenario_defines.as_deref());
             if sources.is_empty() {
-                (Vec::new(), workspace_root)
+                (Vec::new(), workspace_root, agent_requests_dir)
             } else {
                 let symbols = scenario_defines
                     .as_ref()
@@ -623,7 +640,7 @@ impl ScenarioPlayer {
                         message: format!("Failed to load scenarios: {}", e),
                     })?
                     .into_records();
-                (records, workspace_root)
+                (records, workspace_root, agent_requests_dir)
             }
         };
         for record in &scenario_records {
@@ -636,6 +653,7 @@ impl ScenarioPlayer {
 
         Ok(Self {
             config,
+            agent_requests_dir,
             scenarios: scenario_records,
             active_sessions: HashMap::new(),
             prompt_cache_roles: HashMap::new(),
@@ -835,7 +853,7 @@ impl ScenarioPlayer {
 
         let valid_tools = self.tool_profiles.valid_tools_for_agent_type(agent_type_enum);
 
-        if Self::agent_request_archive_override_set() {
+        if self.agent_request_archive_override_set() {
             self.save_agent_request(
                 request_body,
                 "observed_tools",
@@ -887,8 +905,14 @@ impl ScenarioPlayer {
         Ok(())
     }
 
-    fn agent_request_archive_override_set() -> bool {
-        std::env::var_os("LLM_API_PROXY_AGENT_REQUESTS_DIR").is_some_and(|dir| !dir.is_empty())
+    fn configured_agent_requests_dir(&self) -> Option<PathBuf> {
+        self.agent_requests_dir.clone()
+    }
+
+    fn agent_request_archive_override_set(&self) -> bool {
+        self.configured_agent_requests_dir().is_some()
+            || std::env::var_os("LLM_API_PROXY_AGENT_REQUESTS_DIR")
+                .is_some_and(|dir| !dir.is_empty())
     }
 
     /// Handle FORCE_TOOLS_VALIDATION_FAILURE environment variable for tool changes tracking
@@ -1222,10 +1246,13 @@ impl ScenarioPlayer {
                 .unwrap_or_else(|| config_agent_version.to_string())
         };
 
-        // Resolve the single canonical fixture root (env override for scratch
-        // captures, else the repo's `agent-requests/`); see
-        // [`agent_requests_base_dir`].
-        let base_dir = agent_requests_base_dir()?;
+        // An explicit per-proxy destination keeps embedded tests isolated from
+        // one another. CLI processes continue to use the environment override
+        // and canonical repository fallback from `agent_requests_base_dir`.
+        let base_dir = match self.configured_agent_requests_dir() {
+            Some(path) => path,
+            None => agent_requests_base_dir()?,
+        };
 
         // Get agent type from config for directory structure
         let agent_type = {
@@ -6463,6 +6490,7 @@ timeline:
         let config = Arc::new(RwLock::new(crate::config::ProxyConfig::default()));
         ScenarioPlayer {
             config,
+            agent_requests_dir: None,
             scenarios: Vec::new(),
             active_sessions: HashMap::new(),
             prompt_cache_roles: HashMap::new(),
@@ -6519,6 +6547,36 @@ timeline:
                 "required": ["path"]
             }
         })
+    }
+
+    /// Codex 0.144 moved its WebSocket tool catalog from the request root to a
+    /// developer input on the one-time warmup frame. The captured fixture must
+    /// remain identical across the HTTP and WebSocket representations.
+    #[test]
+    fn test_fixture_extracts_codex_websocket_warmup_tools() {
+        let top_level =
+            request_with_tools(serde_json::json!([bash_tool(), read_tool()]), "system", 0.0);
+        let warmup = serde_json::json!({
+            "generate": false,
+            "input": [{
+                "role": "developer",
+                "tools": [bash_tool(), read_tool()]
+            }]
+        });
+
+        assert_eq!(
+            canonical_tool_definitions(&warmup),
+            canonical_tool_definitions(&top_level),
+            "nested WebSocket warmup tools should produce the canonical fixture"
+        );
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let fixture = dir.path().join("tools.json");
+        assert!(
+            write_tool_definitions_fixture(&fixture, &warmup).expect("capture warmup tools"),
+            "a warmup tool catalog should create a fixture"
+        );
+        assert!(fixture.exists());
     }
 
     /// Verifies a captured request whose system prompt, sampling params, and
