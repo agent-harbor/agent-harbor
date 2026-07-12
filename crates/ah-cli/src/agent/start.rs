@@ -8228,7 +8228,7 @@ fn vm_session_daemon_options_for(
         .unwrap_or_else(|| PathBuf::from("."));
     let acp_sock_path = {
         let dir = socket_dir.to_string_lossy();
-        let dir = dir.trim_end_matches(|c| c == '/' || c == '\\');
+        let dir = dir.trim_end_matches(['/', '\\']);
         if dir.is_empty() {
             PathBuf::from("acp.sock")
         } else {
