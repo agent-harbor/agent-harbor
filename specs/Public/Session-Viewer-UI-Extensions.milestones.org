@@ -1,0 +1,556 @@
+#+TITLE: Session Viewer UI Extensions Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M1 — hydrate the Agent Activity UI from recorded session events (AHR / daemon catch-up) so it can be opened for an already-running or recorded session and reach parity with a live-consumed timeline.
+  :last_updated: 2026-07-12
+  :current_milestone: M1
+  :executive_summary: Planned: extend the session viewer into a switchable multi-view surface — runtime native-TUI/Activity switch with AHR catch-up, one consolidated AH-multiplexer compositor for splits/popups/panes, click-to-open-file (TUI + WebUI) with executor-side path resolution, and a WebUI xterm.js live terminal.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Extend the session viewer UI from a single fixed view into a switchable, multiplexer-powered surface: (1) flip between the native third-party TUI and the Agent Activity UI at run time, feeding the Activity UI from recorded session events the way the WebUI catches up; (2) compose all additional views (split panes, popups, follower panes) through one consolidated Agent Harbor multiplexer engine rather than duplicated overlay code; (3) click a file path in the native TUI to open it in $EDITOR via the multiplexer, or as an in-viewer split when no multiplexer is present, with the same file-open behavior mirrored in the WebUI diff sidebar; (4) attach to the raw session terminal from the WebUI via an xterm.js panel that switches with the Activity timeline; and (5) add a golden-snapshot test type that captures both UIs at the same scenario moments for parity review.
+  :related_specs: [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]], [[file:ah-agent-record.md][ah-agent-record.md]], [[file:Click-To-Open-File.md][Click-To-Open-File.md]], [[file:AHR-Event-Fusion.md][AHR-Event-Fusion.md]], [[file:Auto-Daemonization.md][Auto-Daemonization.md]], [[file:WebUI-PRD.md][WebUI-PRD.md]], [[file:Command-Execution-Tracing.md][Command-Execution-Tracing.md]], [[file:ACP.md][ACP.md]], [[file:Terminal-Multiplexers/TUI-Multiplexers-Overview.md][TUI-Multiplexers-Overview.md]], [[file:Configuration.md][Configuration.md]], [[file:Session-Events.md][Session-Events.md]], [[file:../../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]], [[file:TUI-Testing-Architecture.md][TUI-Testing-Architecture.md]], [[file:Testing-External-TUI-Programs.md][Testing-External-TUI-Programs.md]], [[file:Scenario-Format.md][Scenario-Format.md]], [[file:Milestones-Files.md][Milestones-Files.md]]
+  :END:
+
+  Each milestone below is a state whose functionality is verifiable end-to-end by
+  automated tests, not merely an internal refactor step.
+
+  **Testing approach (per [[file:../../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]]).**
+  Two tiers, both owed by each milestone. (1) *Lowest layer* — unit tests for the
+  self-contained algorithms: the eager path resolver (filename-first + prefix
+  filter), source-map emission, the hit-test logic (Rust + TypeScript, with the
+  cross-language conformance suite), the =SplitMode= layout mapping, and the
+  catch-up hydration equality. (2) *Highest layer* — E2E tests that drive **real
+  agents** (the LLM mocked via the LLM API Proxy) through **scenario files**
+  (=tests/scenarios/=, [[file:Scenario-Format.md][Scenario-Format.md]]) in the
+  =tests/e2e-tests/acp-client-runs-scenario/= harness, and exercise the **real
+  session-viewer TUI** with the =tui-testing= framework
+  (=crates/tui-testing/=, [[file:Testing-External-TUI-Programs.md][Testing-External-TUI-Programs.md]])
+  — spawning the viewer in a real PTY to click file paths, toggle the
+  Native ⇄ Activity switch, open editors, and drive the status-bar view switcher —
+  plus TestBackend golden snapshots ([[file:TUI-Testing-Architecture.md][TUI-Testing-Architecture.md]])
+  for deterministic rendering. This requires **new =tui-testing= primitives**
+  (built in M5): mouse move/hover/drag and **content-addressed clicking**
+  (=find_text=/=click_text=), since the framework today has only
+  coordinate-based =send_mouse_click= and scroll. The **same scenario files** also
+  drive the **WebUI E2E** (Playwright), so one scenario is asserted on **every
+  surface** it can appear on — native-TUI SessionViewer, Agent Activity view, WebUI
+  activity timeline, WebUI xterm.js terminal, and the resulting sidebar/editor open.
+  Where a behavior spans agents, the E2E test is a **matrix** across the supported
+  agents (=matrix_*.rs=). The =e2e_*= verification entries below name this coverage.
+
+  Today the agent-session UI is fixed when =AgentSessionDependencies= is built:
+  =AgentSessionUiMode::{SessionViewer, AgentActivity}=
+  (=crates/ah-tui/src/session_viewer_deps.rs=) is dispatched once by the
+  =match deps.ui_mode= in =run_session_viewer= (=agent_session_loop.rs=). The
+  SessionViewer renders a vt100 =TerminalState= from PTY bytes; the Agent Activity
+  UI renders structured =AgentActivityRow= cards from =SessionEvent=s.
+
+  The recorded-event infrastructure already exists end-to-end: =EventFusionBuffer=
+  writes =RecAgentEvent= records into =events.ahr=;
+  =ah_rest_server::ahr_events::reconstruct_session_events= reads them back into
+  contract =SessionEvent=s; and the REST =stream_task_events= endpoint replays
+  history then follows live SSE — the WebUI catch-up mechanism. Agent Harbor also
+  ships its own multiplexer (=ah-mux-ah=: tabs, H/V splits, zoom, vt100 panes
+  rendered to ratatui) and an editor-in-multiplexer dispatcher
+  (=crates/ah-cli/src/editor_mux.rs=). What is missing is (a) feeding recorded
+  events into the Activity view model at runtime, (b) a switch, (c) popup/floating
+  panes and an in-viewer editor split, (d) eager executor-side path resolution +
+  the sidecar source map, and (e) the click-to-open wiring in the TUI and WebUI.
+  The behavior is specified in the related specs above (authored alongside this
+  plan).
+
+* Milestones
+
+** M1: Agent Activity UI hydrated from recorded session events (catch-up)
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] Behavior specified: catch-up path documented in Agent-Activity-TUI-PRD
+      (SessionViewer Relationship) and ah-agent-record (§6.0.2).
+    - [ ] Maintain the structured =SessionEvent= / =AgentActivityRow= stream for
+      every recorded session regardless of the active UI, decoupled from
+      =RecordArgs.agent_activity_ui= (today rows are captured only when the flag
+      is set — =record.rs:6693-6708=), with a bounded retain-tail.
+    - [ ] Add a hydration path that rebuilds the Agent Activity timeline from a
+      session's recorded events (=events.ahr= via
+      =ahr_events::reconstruct_session_events=, or the daemon paginated events API
+      per Auto-Daemonization) up to the viewed point, then follows live —
+      mirroring the WebUI =stream_task_events= catch-up.
+    - [ ] Confirm/implement the contract =SessionEvent= (=ah-rest-api-contract=)
+      to core =SessionEvent= (=ah_core=) conversion that drives
+      =AgentSessionViewModel::handle_session_event=.
+    - [ ] Make hydration idempotent and ordering-correct so a hydrated timeline
+      equals the timeline produced by consuming the same events live.
+
+*** Verification
+    - test_name: test_hydrate_agent_activity_from_events_ahr
+      description: Reconstructing SessionEvents from events.ahr and feeding them to AgentSessionViewModel produces the expected activity rows.
+      status: pending
+    - test_name: test_hydrated_timeline_matches_live_timeline
+      description: The activity timeline built from AHR catch-up is row-for-row identical to the timeline built by consuming the same events live.
+      status: pending
+    - test_name: test_contract_session_event_to_core_conversion_roundtrip
+      description: Contract SessionEvent variants convert to core SessionEvent variants consumed by handle_session_event without loss for thought/tool_use/tool_result/file_edit.
+      status: pending
+    - test_name: e2e_open_agent_activity_ui_for_recorded_session
+      description: tui-testing drives the real viewer against a scenario-recorded .ahr from a real agent (LLM mocked); opening the Agent Activity UI renders the correct catch-up timeline. Matrix across agents in acp-client-runs-scenario.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-rest-server/src/ahr_events.rs - reconstruct_session_events read-back
+    - crates/ah-tui/src/view_model/agent_session_model.rs - handle_session_event hydration target
+    - crates/ah-tui/src/msg.rs - Msg::Sse contract/core SessionEvent boundary
+    - crates/ah-tui/src/record.rs - always-on activity capture and buffer bound
+    - crates/ah-rest-server/src/handlers/tasks.rs - stream_task_events catch-up reference
+
+** M2: Runtime switch between native TUI and Agent Activity UI
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [x] Behavior specified: runtime switch (not a start-up choice) in
+      Agent-Activity-TUI-PRD and ah-agent-record §6.0.2, with the initial view
+      chosen by =--agent-ui-style= / =--output=.
+    - [ ] Restructure the one-shot =match deps.ui_mode= in =run_session_viewer=
+      into an outer loop that co-owns both view models and renders the active
+      one, switching without tearing down the session; the hidden model keeps
+      ingesting its source (PTY bytes / SessionEvents).
+    - [ ] Reconfigure the crossterm terminal on switch where the two UIs need
+      different =TerminalConfig= (alternate screen, mouse capture, bracketed
+      paste) and restore cleanly across repeated toggles.
+    - [ ] Preserve per-UI view state across switches (scroll, selection, search,
+      task-entry draft).
+    - [ ] Add a =KeyboardOperation::ToggleAgentActivityUi= variant + default
+      keymap binding (resolved through both models' minor-mode tables) and a
+      footer switch affordance in both UIs with a =HitTestRegistry= click zone.
+    - [ ] Re-scope =AgentUiStyle=/=--agent-activity-ui= to select only the
+      initial active view (both remain reachable at runtime); de-branch the
+      =record.rs= loop construction.
+
+*** Verification
+    - test_name: test_runtime_switch_preserves_both_models_hydrated
+      description: Toggling native<->activity and back leaves both models reflecting all events observed during the hidden interval with no loss.
+      status: pending
+    - test_name: test_runtime_switch_is_idempotent_and_terminal_safe
+      description: Repeated toggles reconfigure the terminal correctly and leave no leaked alternate-screen/mouse-capture mode.
+      status: pending
+    - test_name: test_toggle_keyboard_and_footer_click_switch_active_ui
+      description: Both the bound KeyboardOperation and a footer hit-zone click flip the active UI.
+      status: pending
+    - test_name: test_initial_view_resolves_from_ui_style_flag_and_config
+      description: Initial active UI resolves from AgentUiStyle/flag then config with correct precedence, and the other UI is still reachable at runtime.
+      status: pending
+    - test_name: e2e_runtime_switch_mid_session_keeps_views_correct
+      description: tui-testing spawns the real viewer running a real agent (scenario-driven, LLM mocked); toggling the UI mid-session via keyboard and footer click keeps both native and activity views consistent. Matrix across agents.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-tui/src/agent_session_loop.rs - run_session_viewer dispatch to convert into a switchable loop
+    - crates/ah-tui/src/session_viewer_deps.rs - AgentSessionUiMode / dependencies
+    - crates/ah-tui/src/settings.rs - KeyboardOperation and keymap resolution
+    - crates/ah-tui/src/view/session_viewer.rs - footer switch affordance + hit zone
+    - crates/ah-tui/src/record.rs - de-branch loop construction; initial-view selection
+    - crates/tui-testing/src/runner.rs - tui-testing harness for real-PTY E2E switch tests
+    - tests/e2e-tests/acp-client-runs-scenario/README.md - real-agent scenario harness (LLM mocked)
+
+** M3: Consolidated view-composition layer (splits + popups + panes)
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] Behavior specified: single-compositor rule (ah-agent-record §6.0.4),
+      popup/floating pane + in-viewer editor split in TUI-Multiplexers-Overview
+      and Click-To-Open-File (§Multiplexer view substrate).
+    - [ ] Add a **floating-overlay building block to =ah-mux-ah=** (a floating pane
+      type + render helper) for the session viewer's own overlays (disambiguation,
+      status-bar sub-menu, quick preview), drawn on top within the viewer's own
+      Ratatui surface. This is a building block the viewer composes directly — not a
+      new method on the AH-agnostic =Multiplexer= trait, and not dispatched to an
+      outer multiplexer.
+    - [ ] Host additional =ah-mux-ah= views inside the session viewer — a split
+      pane beside the active UI or a full-screen window — **reusing the existing
+      =SplitMode= layout algorithm** (=none= = full-screen, else split;
+      =crates/ah-tui-multiplexer/src/session_launcher.rs=) rather than a parallel
+      scheme; with focus/close controls.
+    - [ ] Add a **status-bar view switcher**: shows the current view and
+      cycles/selects among the session's primary views and opened files (a
+      keyboard shortcut + a click-opened sub-menu popup listing views); it
+      generalizes the M2 Native ⇄ Activity toggle and also governs the
+      tool-execution follower panes. Config =session-viewer.view-switcher=.
+    - [ ] **Layered / z-ordered rendering pass** (internal to the session viewer;
+      extra effort): the session viewer is a **self-contained Ratatui surface** that
+      composes =ah-mux-ah='s building blocks internally to split its own screen and
+      render overlays. Compose each frame in ordered passes — pane content (bottom), viewer chrome
+      (status bar/footer), then an **overlay pass** that draws popups, tooltips, and
+      the **status-bar sub-menu expanding upward** *on top of* the pane content, with
+      correct clipping, z-order, focus, and dismissal. This is **always available**
+      regardless of any outer multiplexer: when Agent Harbor runs under an external
+      mux, the entire session viewer is a single sub-window (pane) of it and retains
+      full internal layered rendering. There is **no** case of compositing over an
+      external mux and **no** overlay fallback — all viewer overlays go through this
+      one internal pass.
+    - [ ] **Consolidate**: build one view-composition layer from =ah-mux-ah='s
+      building blocks (pane/terminal-state types, layout tree, render helpers) and
+      compose every session-viewer surface from it — the two switchable primary
+      views (M2), the editor split (M5), the disambiguation popup (M5), and the
+      tool-execution follower panes (=show-sandbox-execution= / =Ctrl+Shift+T=);
+      migrate existing bespoke overlay/split/modal code onto these shared blocks so
+      splits/popups/focus/z-order are implemented once, not per feature.
+    - [ ] Make =ah-mux-ah= selectable and rebalance/zoom correctly when a view is
+      added or removed; honor the =terminal-multiplexer= config for backend
+      selection, and always defer to an external multiplexer when Agent Harbor is
+      already running under one.
+    - [ ] Scope the outer/external multiplexer correctly: it is only a **destination
+      for new top-level panes/windows** (=editor.placement= = new-pane/new-window,
+      opening a sibling of the session-viewer pane). It never hosts the viewer's
+      internal splits or overlays — those are always rendered inside the viewer's own
+      pane via =ah-mux-ah=.
+
+*** Verification
+    - test_name: test_ah_mux_floating_overlay_building_block_renders_and_dismisses
+      description: The new ah-mux-ah floating-overlay building block renders content on top within the viewer surface and dismisses on keys:dismiss-overlay.
+      status: pending
+    - test_name: test_view_composition_uses_ah_mux_building_blocks_not_trait
+      description: The session viewer builds its split/overlay directly from ah-mux-ah building-block types (AhPane / TerminalState / layout tree / render helpers), not by driving the AH-agnostic Multiplexer trait.
+      status: pending
+    - test_name: test_session_viewer_hosts_ah_mux_split_view
+      description: Adding an in-viewer split pane renders an additional view alongside the active UI and restores layout on close.
+      status: pending
+    - test_name: test_file_open_reuses_splitmode_none_full_screen_and_splits
+      description: file-open layout reuses SplitMode (none = full-screen window, horizontal/vertical/auto = split) via the shared session-launcher algorithm.
+      status: pending
+    - test_name: test_status_bar_view_switcher_cycles_and_selects_views
+      description: The status-bar view switcher shows the current view and cycles/selects among session views and opened files, including full-screen views.
+      status: pending
+    - test_name: test_overlay_pass_renders_popup_over_mux_pane_content
+      description: With the built-in mux, the overlay pass draws the status-bar sub-menu / disambiguation popup on top of pane content (TestBackend golden shows the popup cells overwriting the pane, correct z-order and clipping).
+      status: pending
+    - test_name: test_follower_and_disambiguation_use_shared_compositor
+      description: The tool-execution follower pane and the disambiguation popup are hosted by the shared ah-mux-ah compositor (one code path), not bespoke overlays.
+      status: pending
+    - test_name: test_backend_selection_prefers_external_mux_then_config
+      description: Multiplexer backend selection prefers an already-active external mux, else the terminal-multiplexer config value.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-mux-ah/src/pane.rs - AhPane / pane state building block composed by the viewer
+    - crates/ah-mux-ah/src/terminal_state.rs - TerminalState building block (vt100 wrapper)
+    - crates/ah-mux-ah/src/layout.rs - split/layout tree building block (SplitDirection / FocusDirection)
+    - crates/ah-mux-ah/src/render.rs - render helpers (render_terminal_state / render_pane_with_border / render_tab_bar); add floating-overlay render helper
+    - crates/ah-mux/src/lib.rs - backend selection for the outer/launch path (multiplexer_by_name / default_multiplexer)
+    - crates/ah-tui-multiplexer/src/session_launcher.rs - existing SplitMode layout algorithm to reuse
+    - crates/ah-cli/src/show_execution.rs - follower pane to compose from the shared building blocks
+
+** M4: Eager executor-side file-link resolution + sidecar source map
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] Behavior specified: eager **executor-side** resolution (the recorder /
+      enrolled executor that owns the workspace, not the =ah serve= broker),
+      sidecar source-map format and transport, shared client hit-testing, and the
+      on-demand fallback endpoint in Click-To-Open-File.md (Architecture section).
+    - [ ] Executor eager filter (in the recorder / executor, co-located with the
+      workspace): scan produced content (activity text and, via the recorder's
+      vt100 =TerminalState=, terminal lines) for path tokens and resolve each
+      against a workspace filename index (=basename -> paths=) built at the viewed
+      snapshot honoring ignore rules — the filename-first + prefix-filter algorithm
+      with ranking and 0/1/many targets; index cached per =(session, snapshot)=,
+      covering the whole workspace (not only modified files). The =ah serve=
+      broker/daemon does **not** resolve; it only relays.
+    - [ ] Source-map emission by **reusing existing mechanisms** — no new frame
+      protocol or sidecar file: link spans are ordinary =SessionEvent=s persisted
+      as existing AHR **=RecAgentEvent=** records (a new event-kind tag) and
+      streamed over the existing =GET /sessions/{id}/events= API +
+      =reconstruct_session_events= read-back. Activity-text spans are character
+      ranges; terminal spans carry =anchor_byte= + (line index, col range) and are
+      overlaid on the vt100 grid **by =anchor_byte=** (the same correlation
+      =RecSnapshot= uses), re-emitting a line's spans on overwrite (=\r=). Because
+      the spans live in the AHR alongside =RecData=, replay linkifies for free.
+    - [ ] Client hit-test logic implemented **twice** — Rust (TUI overlay) and
+      TypeScript (WebUI DOM + xterm.js link provider) — against the shared
+      source-map contract: given a map and a cursor position, decide "is there a
+      link here" and return the target(s).
+    - [ ] A **cross-language conformance test suite** runs shared fixture
+      maps + cursor positions through both implementations and asserts identical
+      results, so they cannot drift.
+    - [ ] Measurement task (documented, not blocking): evaluate compiling the Rust
+      hit-test to WebAssembly for the browser — bundle size + integration cost vs.
+      the two-implementation + conformance-suite approach; record the decision.
+    - [ ] On-demand fallback endpoint =POST /api/v1/sessions/{id}/resolve-path=
+      for manually selected text; the broker **forwards it to the executor** that
+      owns the workspace (same resolver, off the hot path); scoped by =at_snapshot=.
+
+*** Verification
+    - test_name: test_eager_resolve_relative_prefix_filter
+      description: The eager filter resolves a cited partial-relative path (e.g. src/foo.rs) by basename lookup then prefix filtering, excluding non-matching candidates.
+      status: pending
+    - test_name: test_eager_resolve_bare_filename_multi_target_span
+      description: A bare filename with multiple workspace matches emits a span carrying all candidates ranked (cwd-first, session-modified, shortest path).
+      status: pending
+    - test_name: test_source_map_span_reemitted_on_line_overwrite
+      description: When a terminal line is overwritten (\r), its link spans are re-emitted against the new content anchored to the live line/anchor_byte.
+      status: pending
+    - test_name: test_link_spans_persist_as_recagentevent_and_replay
+      description: Link spans persist as AHR RecAgentEvent records and stream via the existing events API; replaying the AHR reproduces the native TUI and its links with no new frame kind or sidecar file.
+      status: pending
+    - test_name: test_source_map_strips_line_col_and_rejects_non_paths
+      description: :line:col is parsed onto the span; URLs and flags produce no span.
+      status: pending
+    - test_name: test_shared_hit_test_span_under_cursor_across_scroll
+      description: Each hit-test implementation returns the correct span (and all candidates) for a cursor position across scroll offsets.
+      status: pending
+    - test_name: test_hit_test_rust_and_ts_conformance_agree
+      description: The cross-language conformance suite feeds shared fixtures to the Rust and TypeScript hit-test implementations and asserts identical results.
+      status: pending
+    - test_name: e2e_resolve_path_fallback_endpoint_returns_expected_outcomes
+      description: POST /sessions/{id}/resolve-path returns none/unique/ambiguous for representative manually-selected tokens.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-recorder/src/passthrough_recorder.rs - executor-side producer: eager scan + workspace index + link-span emission
+    - crates/ah-recorder/src/format.rs - existing RecAgentEvent record reused for link spans (new event-kind tag)
+    - crates/ah-recorder/src/terminal_state.rs - vt100 line model to anchor terminal link spans by anchor_byte
+    - crates/ah-rest-server/src/ahr_events.rs - reconstruct_session_events read-back reused for link spans
+    - crates/ah-agents/src/output_matchers/text_utils.rs - ANSI/OSC-8 stripping utilities for the eager scanner
+    - crates/ah-rest-server/src/handlers/sessions.rs - broker: relay via existing events/pty endpoints; forward resolve-path to the executor
+    - crates/ah-rest-api-contract/src/types.rs - link-span SessionEvent + resolve-path types
+
+** M5: Click-to-open-file in the terminal SessionViewer
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on: M3 M4
+   :END:
+
+*** Deliverables
+    - [x] Behavior specified: editor launching + placement, in-viewer split
+      fallback, and disambiguation in Click-To-Open-File.md; config keys in
+      Configuration.md ([editor].open-command/placement, session-viewer.*).
+    - [ ] Consume the M4 source map to draw the clickable overlay (hover underline
+      + footer hint) and register hit zones in the SessionViewer (=HitTestRegistry=
+      in =viewer.rs=) via the shared hit-test module; keyboard parity via
+      =keys:activate-current-item=. No per-click server round-trip.
+    - [ ] On click: take the target(s) from the map span and open per
+      =editor.placement= using =editor.open-command= — through the active external
+      multiplexer (new pane / new window / existing editor) via the extended
+      =editor_mux.rs= (add =ah= backend + split placement).
+    - [ ] When under =ah-mux-ah= or no multiplexer, open the file as an in-viewer
+      view (M3) laid out by =session-viewer.file-open-split-mode= (the reused
+      =SplitMode=: =none= = full-screen, else split), reachable via the status-bar
+      view switcher; pass =line=/=col= to the editor command.
+    - [ ] Ambiguous resolution opens a disambiguation popup (M3); zero matches
+      show a brief toast; =session-viewer.click-to-open = off= disables the
+      feature.
+    - [ ] Build the new =tui-testing= primitives needed to E2E this on the real
+      viewer: **mouse move / hover** (and button-held **drag**) and
+      **content-addressed clicking** (=find_text(substr)= -> cell coords,
+      =click_text(substr[, occurrence])=) on top of the existing vt100
+      =screen()=/=send_mouse_click=. These are reused by M2, M7, and M8 parity
+      tests.
+
+*** Verification
+    - test_name: test_click_to_open_builds_editor_command_per_placement
+      description: The editor-launch command is assembled correctly for existing/new-pane/new-window/split placements with file/line/col substitution.
+      status: pending
+    - test_name: test_click_to_open_uses_external_mux_when_present
+      description: Under tmux/zellij the file opens via the external multiplexer backend, not the in-viewer split.
+      status: pending
+    - test_name: test_click_to_open_in_viewer_respects_file_open_split_mode
+      description: With no external multiplexer, the file opens per file-open-split-mode — a split (auto/horizontal/vertical) or a full-screen view (none) reachable via the status-bar switcher.
+      status: pending
+    - test_name: test_click_to_open_ambiguous_opens_disambiguation_popup
+      description: An ambiguous resolution opens the candidate popup and selecting one opens that file.
+      status: pending
+    - test_name: test_tui_testing_mouse_move_and_click_text_primitives
+      description: tui-testing gains mouse move/hover/drag and content-addressed click_text/find_text; unit tests drive a known TUI and assert hover and click-by-content land on the right cells.
+      status: pending
+    - test_name: e2e_click_file_path_opens_editor_in_session_viewer
+      description: tui-testing spawns the real viewer running a real agent (scenario-driven, LLM mocked) that prints a file path; clicking it opens the resolved file in the editor via the active placement (split and full-screen), asserted against the PTY render. Matrix across agents.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-tui/src/viewer.rs - HitTestRegistry click zones for file paths
+    - crates/ah-cli/src/editor_mux.rs - editor-in-mux dispatch to extend (ah backend + split placement)
+    - crates/ah-cli/src/editor.rs - SupportedEditor launch plans
+    - crates/ah-config-types/src/ui.rs - config keys (file-open-split-mode / view-switcher / click-to-open; default_split_mode)
+    - crates/ah-domain-types/src/task.rs - SplitMode enum reused for file-open layout
+    - crates/tui-testing/src/runner.rs - tui-testing harness for real-PTY click-to-open E2E
+    - tests/scenarios - scenario files driving real-agent click-to-open E2E
+
+** M6: Click-to-open-file in the WebUI diff sidebar
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :depends_on: M4
+   :END:
+
+*** Deliverables
+    - [x] Behavior specified: detected-path links in activity text open in the
+      files/diff sidebar in WebUI-PRD (EDITED card / detected-path links).
+    - [ ] Render file-path links in activity-timeline text (thought, tool output,
+      native-output blocks) from the M4 source map that arrives with the content —
+      no client-side detection or per-click round-trip.
+    - [ ] On click, take the target from the map span and open in the right
+      files/diff sidebar: the diff for a modified file (existing =handleFileClick=
+      / =requestSessionFileDiff= path) or read-only content via
+      =GET /sessions/{id}/files/content/*path= for an unmodified file.
+    - [ ] Multi-target spans render a candidate popover; text with no target is not
+      a link.
+    - [ ] **Cross-surface parity**: run the same scenario files that drive the TUI
+      click-to-open E2E (M5) through the WebUI Playwright harness, asserting a
+      file-path click opens the file on every WebUI surface it appears on (activity
+      timeline and, with M8, the xterm.js terminal). Reuse the existing scenario
+      loader (=webui/e2e-tests/=).
+
+*** Verification
+    - test_name: test_webui_linkifies_detected_paths_in_activity_text
+      description: File paths in activity-card text render as links; URLs/flags do not.
+      status: pending
+    - test_name: e2e_click_to_open_parity_same_scenario_tui_and_webui
+      description: One scenario file drives both the TUI (tui-testing) and WebUI (Playwright) click-to-open; the resolved file opens on every surface, asserting cross-surface parity.
+      status: pending
+    - test_name: test_webui_file_link_opens_modified_file_diff_in_sidebar
+      description: Clicking a link for a session-modified file opens its diff in the sidebar via handleFileClick.
+      status: pending
+    - test_name: test_webui_file_link_opens_unmodified_file_readonly
+      description: Clicking a link for an unmodified file fetches content and shows it read-only in the sidebar.
+      status: pending
+    - test_name: e2e_webui_click_path_opens_file_in_sidebar
+      description: Playwright — clicking a detected path in the timeline opens the corresponding file in the diff sidebar.
+      status: pending
+
+*** Key Source Files
+    - webui/app/src/routes/(app)/tasks/[id].tsx - handleFileClick / requestSessionFileDiff sidebar open path
+    - webui/shared/src/components/task-details/ModifiedFiles.tsx - files sidebar onFileSelect
+    - webui/shared/src/components/task-details/DiffViewer.tsx - diff rendering target
+    - webui/e2e-tests/test-helpers/scenario-timing.ts - existing scenario-file loader for WebUI Playwright parity E2E
+
+** M7: Dual-UI golden snapshot parity test type
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :depends_on: M1 M2
+   :END:
+
+*** Deliverables
+    - [ ] Extend the scenario runner (=tests/scenario_runner.rs=) and =golden.rs=
+      so a single scenario-driven session renders BOTH UIs from the same shared
+      state at each labeled snapshot moment and captures two goldens per moment
+      (native TerminalState view and Agent Activity view).
+    - [ ] Lay out goldens so the two captures for a moment are reviewable side by
+      side (e.g. =<step>.native.golden= and =<step>.activity.golden=).
+    - [ ] Drive the dual capture from the standard scenario-driven sessions
+      (Designing-Automated-Tests), so the native TUI and the richer Agent
+      Activity UI are snapshotted from identical moments in time for parity
+      review — verifying the Activity UI does not omit information shown natively.
+    - [ ] Provide at least one cross-agent scenario exercising both captures.
+
+*** Verification
+    - test_name: test_dual_ui_golden_capture_emits_both_snapshots
+      description: A scenario snapshot step produces both a native-view golden and an activity-view golden from the same session moment.
+      status: pending
+    - test_name: e2e_dual_ui_parity_scenario_captures_match_moment
+      description: A scenario-driven session with a real agent (LLM mocked) records paired native/activity goldens at each labeled moment across the agent matrix, for parity review.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-tui/tests/scenario_runner.rs - scenario runner to extend for dual capture
+    - crates/ah-tui/src/golden.rs - GoldenManager save/compare
+    - crates/ah-tui/tests/scenario_render.rs - scenario render harness
+
+** M8: WebUI live terminal (xterm.js) with Activity/Terminal switch
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] Behavior specified: live Terminal panel + Activity/Terminal switch in
+      WebUI-PRD (Center Column), attach/interaction/security documented.
+    - [ ] Add an =xterm.js= terminal panel to the Task Details center column that
+      renders the session's raw PTY stream (backlog then live) by **reusing existing
+      mechanisms**: output is the existing =GET /api/v1/sessions/{id}/pty= SSE
+      (base64 =PtyData=/=PtyResize= frames). Finished/recorded sessions need nothing
+      new — the **AHR file already precisely recreates the native TUI**
+      (=RecData=/=RecResize= replayed through the vt100 model), so the panel replays
+      via the same path as =ah agent replay=.
+    - [ ] The **only genuinely new endpoint** is the input direction: a
+      bidirectional =WS /api/v1/sessions/{id}/terminal= (modeled on
+      =novnc_proxy.rs='s =WebSocketUpgrade= relay) that streams =PtyData=/=PtyResize=
+      outbound from the existing =TaskSocketHub= and forwards keystrokes/resize
+      inbound via the existing =TaskExecutor::inject_bytes= (=InjectInput=) — no
+      daemon changes, no new fan-out or persistence.
+    - [ ] A header tab/toggle switches the center panel between the Activity
+      timeline and the Terminal, mirroring the TUI native-TUI ⇄ Activity switch
+      (M2); support multiple concurrent viewers and read-only (observer) mode.
+    - [ ] **Terminal-size-aware layout**: the agent terminal is a fixed grid
+      (cols×rows from recorded =meta=/=RecResize= or live =PtyResize=), so switching
+      to Terminal view resizes the center column to accommodate it at a legible font
+      (widen the column / collapse the files sidebar; fit-scale or horizontal-scroll
+      when still too wide; letterbox when larger), restoring the prior width on
+      switch-back. Adapt the layout to the terminal — **do not** auto-resize the
+      agent PTY (shared across viewers, impossible for a recording). Mirrors the TUI
+      viewport preservation (ah-agent-record §6, Terminal viewport preservation). An explicit opt-in "resize
+      agent to fit" (sends =PtyResize=) is allowed but never automatic.
+    - [ ] Gate interactive input by session ownership/authorization; observers get
+      output-only.
+    - [ ] File paths in the xterm.js buffer are clickable and open in the diff
+      sidebar: link spans arrive as =RecAgentEvent= session events on the existing
+      =/events= stream (M4) and are overlaid on the terminal by =anchor_byte=; open
+      via the M6 path. No new terminal frame kind.
+
+*** Verification
+    - test_name: test_webui_terminal_ws_streams_backlog_then_live
+      description: The terminal WS delivers backlog frames then live PtyData/PtyResize for a session.
+      status: pending
+    - test_name: test_webui_terminal_ws_forwards_input_and_resize
+      description: Keystrokes and resize sent over the terminal WS reach the running agent's TTY via InjectInput.
+      status: pending
+    - test_name: test_webui_terminal_readonly_observer_cannot_inject
+      description: An unauthorized/observer terminal connection receives output but cannot inject input.
+      status: pending
+    - test_name: test_webui_center_panel_switches_activity_and_terminal
+      description: The center-panel tab toggles between the Activity timeline and the Terminal panel.
+      status: pending
+    - test_name: test_webui_terminal_view_resizes_column_to_fixed_grid
+      description: Switching to Terminal view sizes the center column to the terminal's fixed cols×rows (widen/collapse sidebar, fit-scale/scroll, or letterbox) without resizing the agent PTY, and restores the prior width on switch-back.
+      status: pending
+    - test_name: e2e_webui_terminal_attaches_and_interacts_with_session
+      description: Playwright — the xterm.js panel attaches to a live session, renders output, and typed input reaches the agent.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-rest-server/src/handlers/sessions.rs - stream_session_pty (existing pty SSE, reused); host the new terminal WS
+    - crates/ah-recorder/src/replay.rs - existing AHR replay that recreates the native TUI for recorded sessions
+    - crates/ah-rest-server/src/handlers/novnc_proxy.rs - WebSocketUpgrade relay precedent
+    - crates/ah-rest-server/src/task_socket.rs - existing TaskSocketHub PTY fan-out (reused)
+    - crates/ah-rest-server/src/executor.rs - existing inject_bytes / subscribe_pty (reused)
+    - webui/app/src/routes/(app)/tasks/[id].tsx - center panel; add Terminal tab/panel
+    - webui/app/src/components/task-details/TaskDetailsShell.tsx - three-column shell (center slot)
+
+* References
+  - [[file:Click-To-Open-File.md][Click-To-Open-File.md]] — detection, resolution, editor launching, mux views, WebUI sidebar
+  - [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]] — Agent Activity UI; runtime switch and catch-up
+  - [[file:ah-agent-record.md][ah-agent-record.md]] — SessionViewer UI; runtime switch (§6.0.2) and click-to-open (§6.0.3)
+  - [[file:AHR-Event-Fusion.md][AHR-Event-Fusion.md]] — recorded event stream feeding the Activity UI
+  - [[file:Auto-Daemonization.md][Auto-Daemonization.md]] — daemon session-event source used for catch-up
+  - [[file:Terminal-Multiplexers/TUI-Multiplexers-Overview.md][TUI-Multiplexers-Overview.md]] — ah-mux-ah building blocks + internal layered rendering vs. the AH-agnostic trait
+  - [[file:../../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]] — scenario-driven sessions and testing policy
