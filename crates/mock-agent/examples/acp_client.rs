@@ -177,6 +177,12 @@ impl acp::Client for LoggingClient {
             acp::SessionUpdate::UsageUpdate(update) => {
                 format!("usage: used={:?}, size={}", update.used, update.size)
             }
+            acp::SessionUpdate::SessionInfoUpdate(update) => {
+                format!(
+                    "session info: title={:?}, updated_at={:?}",
+                    update.title, update.updated_at
+                )
+            }
         };
         println!("[session/update] {}", rendered);
         Ok(())

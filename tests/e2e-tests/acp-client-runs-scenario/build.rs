@@ -32,6 +32,9 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[path = "src/install_version.rs"]
+mod install_version;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=AH_INSTALLED_CLAUDE_CODE_VERSIONS");
@@ -41,8 +44,8 @@ fn main() {
 
     // Resolve the version list ONCE per tool — both matrices reuse it so a
     // discrepancy between arms is impossible.
-    let claude_code_installs = parse_installs("AH_INSTALLED_CLAUDE_CODE_VERSIONS");
-    let codex_installs = parse_installs("AH_INSTALLED_CODEX_VERSIONS");
+    let claude_code_installs = parse_installs("AH_INSTALLED_CLAUDE_CODE_VERSIONS", "claude-code");
+    let codex_installs = parse_installs("AH_INSTALLED_CODEX_VERSIONS", "codex");
 
     // M4 record arm.
     write_matrix(
@@ -101,7 +104,8 @@ fn main() {
 
 /// A single installed agent version discovered via the corresponding
 /// `AH_INSTALLED_*_VERSIONS` env var. Each entry is a semicolon-separated
-/// absolute path whose final segment is treated as the semver.
+/// absolute path. Nix store prefixes are stripped before deriving the archive
+/// version key; non-Nix layouts use the final path component directly.
 struct Install {
     version: String,
     install_dir: String,
@@ -132,14 +136,14 @@ fn write_matrix(out_dir: &Path, file_name: &str, matrix: Matrix<'_>) {
         .unwrap_or_else(|err| panic!("write {file_name}: {err}"));
 }
 
-fn parse_installs(env_var: &str) -> Vec<Install> {
+fn parse_installs(env_var: &str, tool_slug: &str) -> Vec<Install> {
     let raw = env::var(env_var).unwrap_or_default();
     raw.split(';')
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .filter_map(|dir| {
             let path = Path::new(dir);
-            let version = path.file_name()?.to_string_lossy().to_string();
+            let version = install_version::version_from_install_dir(path, tool_slug)?;
             Some(Install {
                 version,
                 install_dir: dir.to_string(),

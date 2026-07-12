@@ -7294,6 +7294,71 @@ timeline:
         );
     }
 
+    /// Raw fixture capture must retain Codex's metadata-only WebSocket warmup:
+    /// it is the only frame that contains the 0.144+ static tool catalog.
+    #[tokio::test]
+    async fn openai_responses_websocket_logs_warmup_request() {
+        let temp_dir = tempfile::TempDir::new().expect("temp dir");
+        let scenario_path = temp_dir.path().join("codex_ws_warmup_log.yaml");
+        std::fs::write(
+            &scenario_path,
+            r#"
+name: codex_ws_warmup_log
+server:
+  mode: mock
+  llmApiStyle: openai
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "unused"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: "unused"
+"#,
+        )
+        .expect("write scenario");
+
+        let request_log = temp_dir.path().join("requests.ndjson");
+        let previous_log = std::env::var_os("REQUEST_LOG_TEMPLATE");
+        std::env::set_var("REQUEST_LOG_TEMPLATE", &request_log);
+
+        let addr = start_responses_ws_test_server(&scenario_path, false, None).await;
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/responses"))
+            .await
+            .expect("connect websocket");
+        let warmup = send_ws_response_create(
+            &mut socket,
+            serde_json::json!({
+                "type": "response.create",
+                "generate": false,
+                "input": [{
+                    "role": "developer",
+                    "tools": [{
+                        "name": "exec_command",
+                        "parameters": {"type": "object"}
+                    }]
+                }]
+            }),
+        )
+        .await;
+        assert!(warmup.response_id.is_some(), "warmup should complete");
+
+        match previous_log {
+            Some(value) => std::env::set_var("REQUEST_LOG_TEMPLATE", value),
+            None => std::env::remove_var("REQUEST_LOG_TEMPLATE"),
+        }
+
+        let entry = std::fs::read_to_string(&request_log).expect("read request log");
+        let warmup_entry: serde_json::Value =
+            serde_json::from_str(&entry).expect("parse request log entry");
+        assert_eq!(warmup_entry["body"]["generate"], false);
+        assert_eq!(
+            warmup_entry["body"]["input"][0]["tools"][0]["name"],
+            "exec_command"
+        );
+    }
+
     #[test]
     fn openai_responses_websocket_converts_non_streaming_payload_to_typed_events() {
         let payload = serde_json::json!({

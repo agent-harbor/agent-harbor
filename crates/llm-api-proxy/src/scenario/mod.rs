@@ -721,6 +721,16 @@ impl ScenarioPlayer {
         None
     }
 
+    /// Log a transport-level request that does not advance scenario playback.
+    ///
+    /// Some transports send metadata-only requests before the conversational
+    /// turn. In particular, Codex WebSocket clients declare their tool catalog
+    /// in a `generate: false` warmup. Those requests still belong in raw
+    /// request captures even though they must not consume a scenario step.
+    pub async fn log_observed_request(&self, request: &ProxyRequest) -> Result<()> {
+        self.log_request(request).await
+    }
+
     /// Play a request using scenario playback (implements the full mock server algorithm)
     pub async fn play_request(&mut self, request: &ProxyRequest) -> Result<ProxyResponse> {
         // Log complete request with headers and body for debugging and tool changes tracking
