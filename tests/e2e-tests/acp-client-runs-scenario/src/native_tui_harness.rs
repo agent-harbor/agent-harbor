@@ -264,7 +264,13 @@ fn detect_agent_version(native_bin: &str) -> Option<String> {
     None
 }
 
-fn write_claude_onboarding_skip(
+/// Seed Claude Code's isolated home with non-interactive onboarding, trust,
+/// theme, API-key approval, and bypass-permissions acceptance state.
+///
+/// `home_dir` may be either a conventional HOME (where Claude reads
+/// `<home>/.claude.json`) or the directory named by `CLAUDE_CONFIG_DIR` (where
+/// newer Claude Code releases read `<config-dir>/.claude.json`).
+pub fn write_claude_onboarding_skip(
     home_dir: &Path,
     repo_dir: &Path,
     api_key: &str,
@@ -504,6 +510,118 @@ fn write_amp_settings(home_dir: &Path, amp_url: &str) -> std::io::Result<PathBuf
     Ok(settings_path)
 }
 
+/// Pre-seed the isolated HOME `ah agent start --agent cursor` runs cursor-agent
+/// under so real cursor authenticates against the connect-redirected loopback
+/// MITM cursor_proto backend AND renders its on-screen "Run this command?"
+/// approval dialog. Mirrors the pieces the ACP consent cell writes
+/// (`crates/ah-cli/tests/remote_agent_matrix.rs`, `AgentType::CursorCli` arm),
+/// plus the WORKSPACE-TRUST marker cursor's interactive TUI checks before it will
+/// run in a directory:
+///
+///   * `~/.config/cursor/auth.json` + `~/.cursor/cli-config.json` — file
+///     credentials (PASSES cursor's auth gate, no browser OAuth) and a cli-config
+///     that DROPS `approvalMode: unrestricted` / the `Shell(*)` allowlist so
+///     cursor's `shouldBlockShellCommand` GATES the shell tool → the on-screen
+///     dialog renders. Keeps `network.useHttp1ForAgent` (the mock serves
+///     HTTP/1.1) and disables the sandbox.
+///   * `agent-harbor-file-credentials-preload.cjs` — the production Node preload
+///     (verbatim from cursor.rs) forcing the Linux/XDG file-credential path so the
+///     pre-written creds are used instead of the macOS Keychain.
+///   * `~/.cursor/projects/<slug>/.workspace-trusted` — cursor's interactive TUI
+///     otherwise blocks on a "Do you trust the files in this folder?" prompt
+///     before it reaches the composer; the marker pre-trusts the working dir.
+///
+/// Returns the NODE_OPTIONS preload path so the caller can thread it onto the
+/// cursor-agent process env.
+fn write_cursor_native_tui_config(
+    agent_home: &Path,
+    working_dir: &Path,
+    api_key: &str,
+) -> std::io::Result<PathBuf> {
+    let cursor_xdg = agent_home.join(".config").join("cursor");
+    fs::create_dir_all(&cursor_xdg)?;
+    fs::write(
+        cursor_xdg.join("auth.json"),
+        serde_json::json!({
+            "accessToken": api_key,
+            "refreshToken": api_key,
+            "apiKey": api_key,
+        })
+        .to_string(),
+    )?;
+
+    // cli-config WITHOUT unrestricted/Shell(*) → genuine gate. Written to both the
+    // XDG and `~/.cursor` locations cursor reads.
+    let cli_config = serde_json::json!({
+        "version": 1,
+        "network": { "useHttp1ForAgent": true },
+        "sandbox": { "mode": "disabled", "networkAccess": "allow_all" },
+    })
+    .to_string();
+    fs::write(cursor_xdg.join("cli-config.json"), &cli_config)?;
+    let cursor_home_dir = agent_home.join(".cursor");
+    fs::create_dir_all(&cursor_home_dir)?;
+    fs::write(cursor_home_dir.join("cli-config.json"), &cli_config)?;
+
+    // File-credentials Node preload (verbatim from cursor.rs / the ACP cell) so
+    // cursor's credential helper uses the XDG file path instead of the Keychain.
+    let preload_path = cursor_home_dir.join("agent-harbor-file-credentials-preload.cjs");
+    fs::write(
+        &preload_path,
+        r#"const os = require("node:os");
+os.platform = () => "linux";
+
+const childProcess = require("node:child_process");
+const originalExecFileSync = childProcess.execFileSync;
+childProcess.execFileSync = function patchedExecFileSync(file, args, options) {
+  if (
+    file === "/usr/bin/security" &&
+    Array.isArray(args) &&
+    (args[0] === "add-generic-password" || args[0] === "delete-generic-password") &&
+    args.includes("-a") &&
+    args.includes("cursor-keychain-probe") &&
+    args.includes("-s") &&
+    args.includes("cursor-keychain-probe")
+  ) {
+    return Buffer.alloc(0);
+  }
+  return originalExecFileSync.apply(this, arguments);
+};
+"#,
+    )?;
+
+    // Workspace-trust marker: cursor's interactive TUI pre-trusts the working dir
+    // so it does not block on the folder-trust prompt before the composer.
+    //
+    // Verified first-hand from the cursor-cli 2026.04.08 bundle: cursor's trust
+    // check is `existsSync(join(Xq(cwd), ".workspace-trusted"))` and its workspace
+    // glob is `**/.cursor/.workspace-trusted` — i.e. the marker lives at
+    // `<workspace_root>/.cursor/.workspace-trusted` (relative to the cwd cursor
+    // runs in). Write it THERE (the authoritative location). Also seed the
+    // per-project config-home slug forms as belt-and-suspenders.
+    let canonical = working_dir.canonicalize().unwrap_or_else(|_| working_dir.to_path_buf());
+    let workspace_cursor_dir = canonical.join(".cursor");
+    if fs::create_dir_all(&workspace_cursor_dir).is_ok() {
+        let _ = fs::write(workspace_cursor_dir.join(".workspace-trusted"), "1");
+    }
+    let projects_root = cursor_home_dir.join("projects");
+    for slug in [
+        url_encode_absolute_path(&canonical),
+        canonical.to_string_lossy().replace('/', "%2F"),
+        canonical
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "workspace".to_string()),
+    ] {
+        let project_dir = projects_root.join(&slug);
+        if fs::create_dir_all(&project_dir).is_ok() {
+            let _ = fs::write(project_dir.join(".workspace-trusted"), "1");
+        }
+    }
+
+    Ok(preload_path)
+}
+
 fn collect_session_search_dirs(root: &Path, dirs: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
@@ -617,6 +735,18 @@ pub struct NativeTuiHarness {
     /// Path to the generated OpenCode config file (for `opencode run` mode)
     opencode_config_path: Mutex<Option<PathBuf>>,
 
+    /// The first prompt the test will send, captured BEFORE the agent is spawned.
+    ///
+    /// Some agents can only accept their initial turn as a LAUNCH argument rather
+    /// than a keystroke typed into an interactive composer. RA-Goose is one: real
+    /// goose's interactive consent dialog (`prompt_tool_confirmation`) only renders
+    /// under `goose run --interactive --text "<prompt>"` — the `-s/-t` path runs the
+    /// initial prompt as a real turn AND stays interactive so the cliclack
+    /// confirmation is drawn (goose ERRORS on a gated tool in the non-interactive
+    /// `goose run` path). `send_prompt` stores the prompt here before `initialize()`
+    /// so `build_agent_command_string` can bake it into the launch command line.
+    initial_prompt: Mutex<Option<String>>,
+
     /// Session ID from seeded historical events (for session continuation testing)
     ///
     /// When a scenario contains a `sessionStart` boundary marker, events before
@@ -715,6 +845,7 @@ impl NativeTuiHarness {
             output_matcher,
             agent_spawned_at: Mutex::new(None),
             opencode_config_path: Mutex::new(None),
+            initial_prompt: Mutex::new(None),
             seeded_session_id,
             use_recorder,
             ahr_output_file,
@@ -1146,6 +1277,36 @@ impl NativeTuiHarness {
             env_vars.push(("STACKABLE_HOOKS_LOG".into(), "0".into()));
             env_vars.push(("AH_CMDTRACE_LOG".into(), "0".into()));
         }
+        // RA-Cursor: disable the recorder's LD_PRELOAD command-trace shim for the
+        // same reason as amp — cursor is a Node/Ink TUI whose terminal render (the
+        // "Run this command?" dialog the pipe must recognize) is corrupted by the
+        // shim's INFO logging flood. The request-capture MITM cursor needs is
+        // engaged INDEPENDENTLY by the inline `AH_REQUEST_CAPTURE=1` on the
+        // `ah agent start --agent cursor` command (its own raw-tls-mitm-launch
+        // wrapper), NOT by the recorder's monitoring; and the native-TUI question
+        // pipe (`--agent-software cursor --native-tui-auto-answer`) is likewise
+        // independent of monitoring, so both stay fully wired.
+        if matches!(self.agent_type, AgentType::Cursor) {
+            no_monitoring = true;
+            env_vars.push(("AH_CMDTRACE_DISABLE_SHIM".into(), "1".into()));
+            env_vars.push(("STACKABLE_HOOKS_LOG".into(), "0".into()));
+            env_vars.push(("AH_CMDTRACE_LOG".into(), "0".into()));
+        }
+        // RA-Goose: silence the recorder's LD_PRELOAD command-trace shim logging so
+        // it does not flood goose's PTY paint with `Socket path configured` /
+        // `Shim Ready` / `self-reported` INFO lines. (`--no-monitoring` is NOT used
+        // for goose: verified first-hand that suppressing the shim injection entirely
+        // also suppresses goose's PTY capture — the recorder then writes a 64-byte
+        // header-only .ahr with no goose output. Keeping monitoring on but silencing
+        // the shim logging preserves capture while cleaning the paint.)
+        if matches!(self.agent_type, AgentType::Goose)
+            && self.use_recorder
+            && self.native_tui_auto_answer
+        {
+            env_vars.push(("AH_CMDTRACE_DISABLE_SHIM".into(), "1".into()));
+            env_vars.push(("STACKABLE_HOOKS_LOG".into(), "0".into()));
+            env_vars.push(("AH_CMDTRACE_LOG".into(), "0".into()));
+        }
 
         let options = RecorderOptions {
             out_file: self.ahr_output_file.clone(),
@@ -1220,6 +1381,14 @@ impl NativeTuiHarness {
             // first-hand: at a 12s settle grok processes the typed prompt and renders
             // its on-screen picker.
             AgentType::Grok if self.use_recorder => Duration::from_millis(12000),
+            // RA-Cursor: cursor-agent is launched through the `ah agent start` two-hop
+            // (workspace prep + isolated-home projection + raw-tls-mitm-launch spin-up,
+            // then cursor's Node/Ink TUI loads config/skills and connects the
+            // connect-redirected RunSSE before its composer accepts input). This is a
+            // heavier startup than a bare agent; give it a generous settle before the
+            // screen-gated typed prompt (the real readiness wait is the screen gate in
+            // `send_cursor_prompt_screen_gated`).
+            AgentType::Cursor => Duration::from_millis(8000),
             AgentType::Codex | AgentType::ClaudeCode => Duration::from_millis(5000),
             _ => Duration::from_millis(2000),
         };
@@ -1475,6 +1644,18 @@ impl NativeTuiHarness {
                     self.working_dir.join(".amp").to_string_lossy().as_ref(),
                 );
             }
+            AgentType::Cursor => {
+                // Cursor native TUI is launched ONLY through the recorder path
+                // (`build_agent_command_string`), which wraps it in the production
+                // `ah agent start --agent cursor` two-hop so the transparent
+                // request-capture MITM connect-redirect engages (cursor reaches the
+                // cursor_proto mock via connect-redirect, NOT a base-URL override).
+                // The bare structured builder is not used for cursor.
+                anyhow::bail!(
+                    "Cursor native TUI must be launched via the recorder two-hop \
+                     (build_agent_command_string), not the bare structured builder"
+                );
+            }
             AgentType::MockAgent => {
                 // MockAgent doesn't have a native TUI mode
                 anyhow::bail!("MockAgent does not support native TUI mode");
@@ -1680,17 +1861,74 @@ impl NativeTuiHarness {
                 // native path (no recorder) goose keeps its default mode so the
                 // session completes without a dialog.
                 let host = format!("http://localhost:{}", self.proxy_port);
-                let mode_prefix = if self.use_recorder && self.native_tui_auto_answer {
-                    "GOOSE_MODE=approve "
+                if self.use_recorder && self.native_tui_auto_answer {
+                    // RA-Goose consent round-trip. First-hand from goose 1.28.0
+                    // (goose-cli/src/session/mod.rs): the on-screen cliclack
+                    // tool-confirmation ("Goose would like to call the above tool, do
+                    // you allow?") is rendered ONLY on the INTERACTIVE code path
+                    // (`if interactive { prompt_tool_confirmation(...) }`). In the
+                    // non-interactive `goose run` path with GOOSE_MODE=approve goose
+                    // ERRORS ("Tool approval required in non-interactive mode … invalid
+                    // configuration") and never draws a dialog. And `goose session`
+                    // exposes no initial-prompt flag (its input is a rustyline
+                    // `readline("> ")`), so a blind PTY inject races the composer.
+                    //
+                    // The reliable surface is `goose run --interactive --text
+                    // "<prompt>"` (cli.rs `handle_run_command`: when `interactive` is
+                    // set it calls `session.interactive(Some(prompt))`, which
+                    // `run_interactive` runs as a REAL first turn — the mock LLM's
+                    // scripted `runCmd` tool call fires — and THEN stays in the
+                    // interactive readline loop). Under GOOSE_MODE=approve goose GATES
+                    // that shell tool and draws its cliclack confirmation, which the
+                    // recorder's `--native-tui-auto-answer` pipe recognizes
+                    // (`recognize_goose_tool_confirmation`) and answers "Allow" (a bare
+                    // Enter on the default-focused item). goose then runs the shell
+                    // tool → notes.md gains the marker.
+                    //
+                    // The prompt was captured at the top of `send_prompt` (before the
+                    // agent spawned) so it can be baked into the launch command line;
+                    // fall back to a benign prompt if somehow unset. HOME is pinned to
+                    // the per-test working dir so goose's session/config state stays
+                    // isolated across runs. AH_CMDTRACE_LOG=0 keeps the recorder's
+                    // command-trace shim from flooding goose's PTY paint (same lesson
+                    // as the amp/cursor arms).
+                    let prompt = self
+                        .initial_prompt
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_else(|| "Proceed with the task.".to_string());
+                    let home_str = self.working_dir.to_string_lossy().to_string();
+                    // GOOSE_TELEMETRY_OFF=1 is LOAD-BEARING. Verified first-hand under
+                    // a PTY: on a FRESH HOME (every test uses a fresh working dir),
+                    // `goose run --interactive` FIRST renders an opt-in telemetry
+                    // consent dialog ("Share anonymous usage data to help improve
+                    // goose?" — cli.rs `configure_telemetry_consent_dialog`, gated on
+                    // `interactive && get_telemetry_choice().is_none()`) that BLOCKS
+                    // before the session starts, so the scripted turn never runs and
+                    // no tool-confirmation is ever drawn. `GOOSE_TELEMETRY_OFF=1` makes
+                    // `get_telemetry_choice()` return `Some(false)` (goose posthog.rs),
+                    // so the consent dialog is skipped and goose goes straight to the
+                    // session — where the mock's scripted `runCmd` fires and the
+                    // "Goose would like to call the above tool, do you allow?" cliclack
+                    // select renders for the recorder pipe to answer "Allow".
+                    Ok(format!(
+                        "GOOSE_MODE=approve GOOSE_TELEMETRY_OFF=1 AH_CMDTRACE_LOG=0 \
+                         GOOSE_PROVIDER=openai GOOSE_MODEL=gpt-4o OPENAI_HOST={host} \
+                         OPENAI_API_KEY=test-session HOME={home} \
+                         {bin} run --interactive --text {prompt}",
+                        host = shell_escape::escape(host.into()),
+                        home = shell_escape::escape(home_str.into()),
+                        bin = self.agent_type.binary_name(),
+                        prompt = shell_escape::escape(prompt.into()),
+                    ))
                 } else {
-                    ""
-                };
-                Ok(format!(
-                    "{}GOOSE_PROVIDER=openai GOOSE_MODEL=gpt-4o OPENAI_HOST={} OPENAI_API_KEY=test-session {}",
-                    mode_prefix,
-                    shell_escape::escape(host.into()),
-                    self.agent_type.binary_name()
-                ))
+                    Ok(format!(
+                        "GOOSE_PROVIDER=openai GOOSE_MODEL=gpt-4o OPENAI_HOST={} OPENAI_API_KEY=test-session {}",
+                        shell_escape::escape(host.into()),
+                        self.agent_type.binary_name()
+                    ))
+                }
             }
             AgentType::Grok => {
                 let proxy_base_url = format!("http://localhost:{}/v1", self.proxy_port);
@@ -1880,6 +2118,148 @@ impl NativeTuiHarness {
                     shell_escape::escape(settings_str.into()),
                 ))
             }
+            AgentType::Cursor => {
+                // RA-Cursor native-TUI launch. Cursor renders its on-screen Ink
+                // "Run this command?" approval dialog ONLY when (a) it reaches the
+                // cursor_proto mock via the CONNECT-REDIRECT MITM (raw-tls-mitm-launch
+                // + Node connect shim + per-session CA + file-creds + CURSOR_AUTH_TOKEN)
+                // and (b) the prompt is TYPED into its interactive composer (a CLI-arg
+                // prompt auto-runs and skips the dialog).
+                //
+                // Both halves are now wired here:
+                //   * The MITM connect-redirect is assembled by the production
+                //     `ah agent start --agent cursor` launcher (which engages
+                //     `raw-tls-mitm-launch` when `AH_REQUEST_CAPTURE=1` is on its
+                //     process env) — the recorder wraps this two-hop, keeping the
+                //     production request-capture path.
+                //   * `AH_CURSOR_TYPED_PROMPT=1` (read by
+                //     `crates/ah-agents/src/cursor.rs::prepare_launch`) tells cursor's
+                //     INTERACTIVE launch NOT to append the prompt as a positional CLI
+                //     arg, so the composer stays interactive; the harness then TYPES
+                //     the prompt via the recorder (screen-gated, like the amp arm).
+                //
+                // We launch cursor INTERACTIVELY (no `--non-interactive`, NO `--prompt`
+                // → cursor's composer stays live) with `--model gpt-4o`, in-place
+                // working copy (so cursor's self-exec'd marker lands in the harness
+                // working dir the test asserts on), and pre-seed file-creds +
+                // cli-config (gate ON) + workspace-trust marker into the isolated home
+                // `ah agent start` runs cursor under (`$AH_HOME/agents/cursor-cli`).
+                use ah_domain_types::agent::AgentSoftware;
+
+                let ah_bin = crate::workspace_binaries::resolve_or_build_binary("ah")
+                    .context("resolve workspace ah binary for cursor native-TUI launch")?;
+                let proxy_bin = crate::workspace_binaries::resolve_or_build_binary("llm-api-proxy")
+                    .context("resolve workspace llm-api-proxy binary for cursor native-TUI")?;
+
+                // Per-test AH_HOME so `ah agent start`'s isolated cursor home is
+                // predictable + seedable. The cursor CONFIG home is
+                // `$AH_HOME/agents/cursor-cli` (see AhAgentStart::build_home_dir).
+                let ah_home = self.working_dir.join(".ah-home");
+                let agent_home = ah_home.join("agents").join("cursor-cli");
+                fs::create_dir_all(&agent_home).context("create cursor isolated home")?;
+
+                let api_key = format!("test-session-{}", uuid::Uuid::new_v4().as_simple());
+                let preload_path =
+                    write_cursor_native_tui_config(&agent_home, &self.working_dir, &api_key)
+                        .context("seed cursor native-TUI file-creds/trust config")?;
+
+                // Request-capture out-dir for the raw-tls-mitm-launch CA material.
+                let capture_out_dir = self.working_dir.join("cursor-request-capture");
+                fs::create_dir_all(&capture_out_dir).ok();
+
+                // Connect-redirect routes: cursor's REAL provider host (api2.cursor.sh)
+                // → the loopback MITM upstream + the scripted scenario backend (BOTH
+                // the same loopback test-server that mounts the cursor_proto routes),
+                // so nothing escapes to the real provider. Derived from the single
+                // source of truth (AgentSoftware::provider_model), mirroring the ACP
+                // matrix's `capture_routes`.
+                let backend = format!("http://127.0.0.1:{}", self.proxy_port);
+                let routes = AgentSoftware::CursorCli
+                    .provider_model()
+                    .connect_redirect_hosts()
+                    .iter()
+                    .map(|h| {
+                        if h.host.starts_with("auth.") {
+                            format!("{}={backend}", h.host)
+                        } else {
+                            format!("{}={backend},backend={backend}", h.host)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(";");
+
+                // The Node connect-redirect shim (cursor redirects connect(2) in JS).
+                let node_shim = crate::workspace_binaries::workspace_root()
+                    .join("scripts")
+                    .join("ah_node_connect_redirect.cjs");
+
+                let esc = |s: String| shell_escape::escape(s.into()).into_owned();
+                // Inline env assignments on the `ah agent start` PROCESS: these are
+                // read by `ah_cli::agent_launchers::wrap_command_with_transparent_request_capture`
+                // (engages raw-tls-mitm-launch) and by `cursor.rs::prepare_launch`
+                // (CURSOR_AUTH_TOKEN → --auth-token, FILE_CREDENTIALS/HTTP1 → file
+                // creds + mock cli-config, TYPED_PROMPT → keep composer interactive).
+                let env_pairs: Vec<(String, String)> = vec![
+                    ("AH_HOME".into(), ah_home.to_string_lossy().into_owned()),
+                    ("AH_REQUEST_CAPTURE".into(), "1".into()),
+                    ("AH_REQUEST_CAPTURE_BACKEND".into(), backend.clone()),
+                    ("AH_REQUEST_CAPTURE_ROUTES".into(), routes),
+                    (
+                        "AH_REQUEST_CAPTURE_OUT_DIR".into(),
+                        capture_out_dir.to_string_lossy().into_owned(),
+                    ),
+                    (
+                        "AH_LLM_API_PROXY_BIN".into(),
+                        proxy_bin.to_string_lossy().into_owned(),
+                    ),
+                    (
+                        "AH_NODE_CONNECT_SHIM_PATH".into(),
+                        node_shim.to_string_lossy().into_owned(),
+                    ),
+                    // cursor auth + file-credential path selection (mirrors the ACP
+                    // cell's request_capture_process_env cursor arm).
+                    ("CURSOR_AUTH_TOKEN".into(), api_key.clone()),
+                    ("CURSOR_API_KEY".into(), api_key),
+                    ("AH_CURSOR_FORCE_FILE_CREDENTIALS".into(), "1".into()),
+                    ("AH_CURSOR_FORCE_HTTP1_AGENT".into(), "1".into()),
+                    // Keep cursor's composer interactive for a TYPED prompt (do NOT
+                    // append the prompt as a positional CLI arg → no auto-run).
+                    ("AH_CURSOR_TYPED_PROMPT".into(), "1".into()),
+                    // Silence the LD_PRELOADed command-trace/MITM shim's stderr
+                    // logging on the cursor process: cursor uniquely needs the
+                    // connect-redirect MITM (raw-tls-mitm-launch) to reach the mock,
+                    // and the shim's INFO logs otherwise flood cursor's PTY and
+                    // corrupt the Ink "Run this command?" dialog capture under the
+                    // recorder. AH_CMDTRACE_LOG=0 gates the shim's tracing subscriber.
+                    ("AH_CMDTRACE_LOG".into(), "0".into()),
+                    ("STACKABLE_HOOKS_LOG".into(), "0".into()),
+                    // Force the XDG file-credential path (Linux) via the Node preload.
+                    (
+                        "NODE_OPTIONS".into(),
+                        format!("--require={}", preload_path.display()),
+                    ),
+                ];
+                let env_prefix = env_pairs
+                    .into_iter()
+                    .map(|(k, v)| format!("{k}={}", esc(v)))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+
+                // `ah agent start --agent cursor-cli` INTERACTIVE (no
+                // --non-interactive, NO --prompt), --model gpt-4o, in-place working
+                // copy. The `--agent` clap token for Cursor is `cursor-cli` (NOT the
+                // bare `cursor`; verified first-hand from `ah agent start`'s
+                // "invalid value 'cursor'" error decoded from the recorder .ahr). The
+                // recorder's request-capture target detector accepts both spellings
+                // (`agent_start_args_have_request_capture_target`), so the MITM still
+                // engages. The prompt is TYPED into cursor's composer by the harness
+                // after this launches.
+                Ok(format!(
+                    "{env_prefix} {ah} agent start --agent cursor-cli --model gpt-4o \
+                     --working-copy in-place --home-isolation isolated",
+                    ah = esc(ah_bin.to_string_lossy().into_owned()),
+                ))
+            }
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not support native TUI mode")
             }
@@ -1969,6 +2349,30 @@ impl NativeTuiHarness {
             anyhow::bail!(
                 "Amp has no watchable session-transcript file for the RA-Amp round-trip; \
                  proceeding without an event stream (asserts on .ahr / marker / framelog)"
+            );
+        }
+        if matches!(self.agent_type, AgentType::Cursor) {
+            anyhow::bail!(
+                "Cursor's native chat cache is not written within the RA-Cursor drive window; \
+                 proceeding without an event stream (asserts on .ahr / marker)"
+            );
+        }
+        // RA-Goose consent round-trip: assert on the recorder `.ahr` (approval
+        // rendered + answered) + the notes.md marker, NOT session-file events. Skip
+        // the up-to-90s session-file wait entirely — under the recorder goose runs
+        // `goose run --interactive` and its `.jsonl` session (under
+        // `$HOME/.local/share/goose/sessions`) is not reliably flushed within the
+        // drive window; blocking 90s on it burns the harness timeout before the
+        // .ahr-based dwell (where the pipe answers the confirmation) even starts.
+        // The `send_prompt` caller treats this bail as non-fatal under native-TUI
+        // auto-answer and proceeds straight to the .ahr/marker dwell.
+        if matches!(self.agent_type, AgentType::Goose)
+            && self.use_recorder
+            && self.native_tui_auto_answer
+        {
+            anyhow::bail!(
+                "Goose native-TUI consent round-trip asserts on the .ahr + notes.md marker, not \
+                 session-file events; proceeding without an event stream (skip the 90s session-file wait)"
             );
         }
 
@@ -2305,6 +2709,14 @@ impl NativeTuiHarness {
                 // non-fatal).
                 file_name.starts_with("T-") && file_name.ends_with(".json")
             }
+            AgentType::Cursor => {
+                // Cursor caches chats under ~/.cursor. The RA-Cursor round-trip
+                // proves the flow via the recorder's .ahr (approval rendered +
+                // answered) + the leased shell tool's marker, not via session-file
+                // watching, so this pattern is best-effort (a missing watcher is
+                // non-fatal under native-TUI auto-answer).
+                file_name.ends_with(".jsonl") || file_name.ends_with(".json")
+            }
             AgentType::MockAgent => false,
         }
     }
@@ -2413,6 +2825,14 @@ impl NativeTuiHarness {
                 // .ahr, not the thread cache, so this is a best-effort location and a
                 // missing watcher is non-fatal under native-TUI auto-answer.
                 self.working_dir.join(".local/share/amp/threads")
+            }
+            AgentType::Cursor => {
+                // Cursor stores its chat state under ~/.cursor (HOME = per-test
+                // working_dir). The RA-Cursor continuation proof is the leased shell
+                // tool's marker + the recorder's .ahr, not the chat cache, so this is
+                // a best-effort location and a missing watcher is non-fatal under
+                // native-TUI auto-answer.
+                self.working_dir.join(".cursor")
             }
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not have a session directory");
@@ -2867,6 +3287,18 @@ impl NativeTuiHarness {
             .unwrap_or(false)
     }
 
+    /// RA-Cursor: true when cursor's interactive composer/prompt area appears to be
+    /// rendered — used after answering the workspace-trust dialog to confirm the
+    /// composer is ready before typing the prompt. The trust dialog is a full-screen
+    /// prompt; once it clears, cursor's main UI shows its bordered composer chrome
+    /// (box-drawing) and/or the shortcut hint. Takes the already-lowercased screen.
+    fn composer_or_prompt_area(screen_lower: &str) -> bool {
+        screen_lower.contains('│')
+            || screen_lower.contains('╭')
+            || screen_lower.contains('▌')
+            || screen_lower.contains("for shortcuts")
+    }
+
     /// RA-Amp: inject the prompt into amp's Ink composer GATED on amp's actual
     /// composer readiness, using the harness's STANDARD input path
     /// (`send_pty_input` → `send_recorder_input`), NOT a custom injector.
@@ -2984,6 +3416,155 @@ impl NativeTuiHarness {
                     "RA-Amp: amp did not submit a turn (no client_append_user_msg) after \
                      {attempt} injection attempt(s) in {:?}; proceeding — the .ahr/framelog \
                      verdict will report the true residual",
+                    submit_started.elapsed()
+                );
+                return Ok(());
+            }
+        }
+    }
+
+    /// True when the recorder's live screen shows cursor's MOUNTED interactive
+    /// composer (the point at which typed keystrokes reach the input box). cursor's
+    /// Ink TUI paints a bordered composer with a `>`/`›` prompt glyph and a
+    /// footer/hint line once ready; treat any of those markers as "composer ready".
+    fn cursor_composer_visible(&self) -> bool {
+        self.recorder_screen_text()
+            .map(|s| {
+                let l = s.to_lowercase();
+                s.contains('›')
+                    || s.contains('▌')
+                    || l.contains("for shortcuts")
+                    || l.contains("cursor agent")
+                    || l.contains("send a message")
+                    || l.contains("ctrl+")
+            })
+            .unwrap_or(false)
+    }
+
+    /// RA-Cursor: type the prompt into cursor's live Ink composer, GATED on the
+    /// composer actually rendering on the recorder's live screen (WHAT CURSOR
+    /// RENDERED, not a blind sleep), then confirm cursor started its turn by
+    /// watching the recorder screen for narration / the approval dialog. Retries
+    /// the injection a bounded number of times to cover composer-not-ready-yet
+    /// timing. Mirrors the amp readiness-gated injector but uses cursor's own
+    /// screen markers.
+    ///
+    /// cursor's composer stays interactive (rather than auto-running the prompt)
+    /// because `ah agent start --agent cursor` is launched with
+    /// `AH_CURSOR_TYPED_PROMPT=1` (see the `build_agent_command_string` Cursor arm
+    /// and `crates/ah-agents/src/cursor.rs::prepare_launch`), so the prompt is NOT
+    /// appended as a positional CLI arg — the composer awaits typed input.
+    async fn send_cursor_prompt_screen_gated(&self, prompt: &str) -> Result<()> {
+        // (0) TRUST gate: cursor's interactive TUI renders a "⚠ Workspace Trust
+        // Required — Do you trust the contents of this directory? [a] Trust this
+        // workspace / [q] Quit" prompt in a fresh workspace BEFORE it exposes the
+        // composer (verified first-hand by decoding the recorder .ahr). It cannot be
+        // skipped by a flag (cursor's `--trust` is `--print`-only) and its config
+        // marker path is a hashed per-project slug we don't replicate, so ANSWER the
+        // dialog directly: when the screen shows the trust prompt, inject `a` to
+        // trust the workspace, then wait for the dialog to clear. Bounded retries
+        // cover render/settle timing.
+        // Cursor renders the workspace-trust dialog first; answer it with 'a'
+        // ([a] Trust this workspace), then wait for its "⏳ Trusting workspace…"
+        // spinner to resolve into the composer. Two subtleties, both verified
+        // first-hand by decoding the recorder .ahr: (1) inject 'a' ONLY while the
+        // trust GATE is up and NOT already "trusting" — over-injecting (the .ahr
+        // screen lags, so a blind loop fires many times) leaks stray 'a's into the
+        // composer (seen as "aaaa…Please create a marker"); (2) the trust spinner
+        // takes several seconds. Finally clear any stray input with Ctrl-U before
+        // the prompt is typed.
+        for attempt in 0..5 {
+            let lower = self.recorder_screen_text().unwrap_or_default().to_lowercase();
+            let gate = lower.contains("workspace trust required")
+                || lower.contains("do you trust the contents");
+            let trusting = lower.contains("trusting workspace");
+            if !gate && !trusting && Self::composer_or_prompt_area(&lower) {
+                break;
+            }
+            if gate && !trusting {
+                info!("RA-Cursor: injecting 'a' to trust the workspace (attempt {attempt})");
+                let _ = self.send_recorder_input_raw("a");
+            }
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+        // Wait for "⏳ Trusting workspace…" to resolve into the composer.
+        for _ in 0..12 {
+            let lower = self.recorder_screen_text().unwrap_or_default().to_lowercase();
+            if !lower.contains("trusting workspace")
+                && !lower.contains("workspace trust required")
+                && Self::composer_or_prompt_area(&lower)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+        }
+        // Clear any stray keystrokes that leaked into the composer during trust.
+        let _ = self.send_recorder_input_raw("\u{15}"); // Ctrl-U (clear line)
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        // (1) SCREEN gate: wait until cursor's composer is visible on the live
+        // (buffered, slightly lagging) .ahr screen before typing. The recorder's
+        // AhrWriter buffers PTY output, so this screen lags cursor's real screen by
+        // a few seconds; treat it as a best-effort settle and inject anyway on
+        // timeout (step 2 retries against the turn-started gate).
+        let composer_cap = Duration::from_secs(25);
+        let composer_started = std::time::Instant::now();
+        while !self.cursor_composer_visible() && composer_started.elapsed() < composer_cap {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        if self.cursor_composer_visible() {
+            info!(
+                "RA-Cursor: cursor composer VISIBLE on the recorder screen after {:?}; typing prompt",
+                composer_started.elapsed()
+            );
+        } else {
+            warn!(
+                "RA-Cursor: cursor composer not yet visible on the (buffered, lagging) live .ahr \
+                 within {composer_cap:?}; typing anyway — the turn-started gate below retries"
+            );
+        }
+
+        // (2) Type the prompt, then watch the recorder screen for cursor's turn to
+        // start: it narrates ("I will run the command…") and then renders its
+        // "Run this command?" approval dialog. Retry the injection (clearing any
+        // partially-typed composer content with Ctrl-U first) until the turn starts
+        // or the cap.
+        let submit_cap = Duration::from_secs(35);
+        let submit_started = std::time::Instant::now();
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            info!("RA-Cursor: typing prompt into cursor composer (attempt {attempt})");
+            if attempt > 1 {
+                // Ctrl-U kills the composer line so retries never accumulate text.
+                let _ = self.send_recorder_input_raw("\u{15}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            self.send_pty_input(prompt)?;
+
+            let wait_deadline = std::time::Instant::now() + Duration::from_secs(8);
+            while std::time::Instant::now() < wait_deadline {
+                if let Some(screen) = self.recorder_screen_text() {
+                    let l = screen.to_lowercase();
+                    if l.contains("run this command")
+                        || l.contains("not in allowlist")
+                        || l.contains("run (once)")
+                        || l.contains("i will run the command")
+                    {
+                        info!(
+                            "RA-Cursor: cursor started its turn (narration/approval dialog visible) \
+                             after {attempt} attempt(s), {:?}",
+                            submit_started.elapsed()
+                        );
+                        return Ok(());
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+            if submit_started.elapsed() >= submit_cap {
+                warn!(
+                    "RA-Cursor: cursor did not visibly start a turn after {attempt} typed-prompt \
+                     attempt(s) in {:?}; proceeding — the .ahr verdict will report the true residual",
                     submit_started.elapsed()
                 );
                 return Ok(());
@@ -3120,14 +3701,33 @@ impl NativeTuiHarness {
                 // verdict reports the true residual.
                 let deadline = std::time::Instant::now() + self.timeout;
                 let marker_path = self.working_dir.join("amp-marker");
+                // RA-Cursor completion evidence: the SAME real cursor ran the gated
+                // shell tool after the pipe answered "Run (once)" — its self-exec'd
+                // marker file lands LOCALLY in the recorder working dir. Exit the
+                // dwell as soon as it appears so the test stays bounded.
+                let cursor_marker_path = self.working_dir.join("cursor-marker.txt");
+                // RA-Goose completion evidence: after the recorder pipe answers
+                // "Allow", the SAME real goose runs the gated `developer__shell` tool,
+                // which appends the marker line to notes.md (the scenario seeds
+                // notes.md in the working dir). As soon as that marker lands the
+                // round-trip is done — exit the dwell early so the test stays bounded
+                // (goose otherwise stays in its post-turn interactive readline loop
+                // and never exits on its own).
+                let goose_notes_path = self.working_dir.join("notes.md");
                 loop {
-                    let done = matches!(self.agent_type, AgentType::Amp)
+                    let amp_done = matches!(self.agent_type, AgentType::Amp)
                         && marker_path.exists()
                         && self.amp_framelog_contains("executor_tool_result");
-                    if done {
+                    let cursor_done =
+                        matches!(self.agent_type, AgentType::Cursor) && cursor_marker_path.exists();
+                    let goose_done = matches!(self.agent_type, AgentType::Goose)
+                        && std::fs::read_to_string(&goose_notes_path)
+                            .map(|s| s.contains("Implementing JWT authentication"))
+                            .unwrap_or(false);
+                    if amp_done || cursor_done || goose_done {
                         info!(
                             "native-TUI auto-answer: round-trip completion evidence present \
-                             (marker + executor_tool_result); ending dwell early"
+                             (marker landed); ending dwell early"
                         );
                         break;
                     }
@@ -3348,6 +3948,17 @@ impl TestHarness for NativeTuiHarness {
     async fn send_prompt(&mut self, prompt: &str) -> Result<Vec<TestEvent>> {
         info!("NativeTuiHarness: send_prompt({})", prompt);
 
+        // Capture the initial prompt BEFORE spawning the agent so command builders
+        // that bake the prompt into the launch command line (RA-Goose:
+        // `goose run --interactive --text "<prompt>"`) can read it. Only the first
+        // prompt is relevant for these single-turn native-TUI round-trips.
+        {
+            let mut slot = self.initial_prompt.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(prompt.to_string());
+            }
+        }
+
         // Ensure harness is initialized
         self.initialize().await?;
 
@@ -3372,6 +3983,27 @@ impl TestHarness for NativeTuiHarness {
         // `client_append_user_msg`). See `send_amp_prompt_readiness_gated`.
         if matches!(self.agent_type, AgentType::Amp) {
             self.send_amp_prompt_readiness_gated(prompt).await?;
+        } else if matches!(self.agent_type, AgentType::Cursor) {
+            // RA-Cursor: cursor's composer stays interactive (AH_CURSOR_TYPED_PROMPT),
+            // so TYPE the prompt into it, GATED on the composer actually rendering on
+            // the recorder screen (like the amp arm), instead of a blind inject.
+            self.send_cursor_prompt_screen_gated(prompt).await?;
+        } else if matches!(self.agent_type, AgentType::Goose)
+            && self.use_recorder
+            && self.native_tui_auto_answer
+        {
+            // RA-Goose: the prompt was already delivered to real goose as the
+            // `goose run --interactive --text "<prompt>"` LAUNCH argument (see the
+            // Goose arm of `build_agent_command_string`), so goose runs its first turn
+            // (mock LLM → gated shell tool → cliclack confirmation) on its own. Do NOT
+            // re-inject it into goose's post-turn readline loop — that would type the
+            // whole task text as a SECOND user message after the round-trip. The
+            // recorder's auto-answer pipe handles the confirmation; nothing to send
+            // here. (The `.ahr` + notes.md marker are the authoritative verdict.)
+            info!(
+                "RA-Goose: initial prompt delivered via `goose run --interactive --text`; \
+                 skipping the redundant PTY inject"
+            );
         } else {
             // Send the prompt to the agent via PTY
             self.send_pty_input(prompt)?;

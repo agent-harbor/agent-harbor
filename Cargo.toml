@@ -659,6 +659,11 @@ vt100 = { git = "https://github.com/blocksense-network/vt100-rust", branch = "ag
 [patch.crates-io]
 agent-client-protocol-schema = { path = "./vendor/agent-client-protocol-schema" }
 detours-rs = { git = "https://github.com/blocksense-network/detours-rs.git", rev = "d2551ceb4dc734f3f4fb36e3e6a0a533cdabd014" }
+# sqlx-core 0.8.0 + backport of launchbadge/sqlx#4289 (unmerged): fixes a num_idle
+# underflow race that wedges the pool maintenance task in a 100%-CPU non-yielding spin
+# (launchbadge/sqlx#3645). Patching sqlx-core covers all sqlx/sqlx-sqlite/sqlx-postgres
+# crates without a version bump. Drop this once #4289 lands upstream.
+sqlx-core = { git = "https://github.com/agent-harbor/sqlx", branch = "v0.8.0-numidle-fix-3645" }
 
 # Optimize cryptographic dependencies even in dev/test builds. Argon2id is a
 # deliberately memory-hard, CPU-heavy KDF; compiled unoptimized it runs ~10-50x

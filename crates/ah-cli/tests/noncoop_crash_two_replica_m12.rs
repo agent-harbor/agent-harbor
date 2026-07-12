@@ -12,32 +12,44 @@
 //! Each gate has TWO rungs:
 //!
 //! 1. **The real-stores backbone (runs on every host, unconditionally).** Two
-//!    server replicas share ONE durable DB (two nodes registered in
-//!    `server_nodes`, one owning the session shard). The shard owner is
-//!    non-cooperatively crashed by expiring its shard lease in DB time (a genuine
-//!    SIGKILL leaves exactly this state — the lease is never renewed). The PEER
-//!    then runs the **LIVE** [`ah_cli::agent::crash_recovery::crash_recovery_pass`]
-//!    — the exact loop the daemon spawns — which takes over the shard on lease
-//!    expiry (bumping the shard epoch), runs the production reconcile/salvage
-//!    pass, and fences the recovered sessions' durable epoch via the §8
-//!    RestartCoordinator. The gate then proves the revived owner is fenced at
-//!    BOTH the real `ExecutorEpochStore` (server-level) AND the real
-//!    `SessionEpochStore` (session-level) — no split-brain — and that a
-//!    reconnecting agent is re-adopted while a silent one is recovered. This
-//!    drives the REAL stores + the REAL reconciler through the REAL live-wiring;
-//!    only the executor/substrate transport is a confined fake (the M3–M9
-//!    convention).
+//!    server replicas share ONE durable DB — a REAL Postgres when `DATABASE_URL`
+//!    names one (the "HA-Postgres" half of the §9 cell; run under
+//!    `scripts/with-ephemeral-postgres.sh`), else in-memory SQLite. Two nodes are
+//!    registered in `server_nodes`, one owning the session shard. The shard owner
+//!    is non-cooperatively crashed by expiring its shard lease in DB time (a
+//!    genuine SIGKILL leaves exactly this state — the lease is never renewed). The
+//!    PEER then runs the **LIVE**
+//!    [`ah_cli::agent::crash_recovery::crash_recovery_pass`] — the exact loop the
+//!    daemon spawns — which takes over the shard on lease expiry (bumping the shard
+//!    epoch), runs the production reconcile/salvage pass, and fences the recovered
+//!    sessions' durable epoch via the §8 RestartCoordinator. The gate then proves
+//!    the revived owner is fenced at BOTH the real `ExecutorEpochStore`
+//!    (server-level) AND the real `SessionEpochStore` (session-level) — no
+//!    split-brain — and that a reconnecting agent is re-adopted while a silent one
+//!    is recovered. This drives the REAL stores + the REAL reconciler through the
+//!    REAL live-wiring; only the executor/substrate transport is a confined fake
+//!    (the M3–M9 convention). All DB-keyed ids are namespaced per-gate (`uniq()`)
+//!    so both gates share one Postgres database without colliding.
 //!
 //! 2. **The live two-replica Incus cell (gated behind `AH_M12_RUN_LIVE=1`).** The
-//!    same crash → takeover → fence story against two AH replicas launched as real
-//!    Incus containers via [`ah_m15_substrate`] (macOS-via-Tart / Linux-direct),
-//!    with a GENUINE `kill -9` of the shard-owner replica. This rung is
-//!    resource-heavy (boots a Linux guest + containers) so it is env-gated: unset
-//!    → detect-and-skip (logged), never booting a VM in CI by accident. On a host
-//!    where a full 2-replica-with-HA-Postgres cell cannot boot within the time
-//!    box, the rung runs what the substrate allows and logs the skip reason — it
-//!    NEVER fakes a pass. Teardown (containers + guest) is mandatory on success
-//!    and failure; a post-run leak scan asserts zero residue.
+//!    same crash story against two AH replicas launched as real Incus containers
+//!    via [`ah_m15_substrate`] (macOS-via-Tart / Linux-direct). On the Linux lane
+//!    each container hosts a GENUINE long-lived `ah server start` process — the
+//!    native release `ah` ELF, made runnable by sharing the host `/nix/store`
+//!    read-only so it resolves its interpreter + `.so` closure — and the
+//!    shard-owner replica's `ah server` is GENUINELY `kill -9`ed while the peer's
+//!    survives (on macOS-Tart / with no binary it falls back to a `sleep` stand-in
+//!    with identical SIGKILL fidelity). This rung is resource-heavy (boots
+//!    containers) so it is env-gated: unset → detect-and-skip (logged), never
+//!    booting a VM in CI by accident; it NEVER fakes a pass. Teardown (containers +
+//!    guest) is mandatory on success and failure; a post-run leak scan asserts zero
+//!    residue.
+//!
+//!    The takeover + dual-fence itself is proven by rung 1 over the REAL durable
+//!    store; binding an in-container replica's OWN crash-recovery loop to that
+//!    shared Postgres is a product change (the daemon runtime's loop is
+//!    sqlite-per-replica by design — see `crates/ah-cli/src/daemon/runtime.rs`) and
+//!    is documented, not wired here.
 //!
 //! Respects `AH_TEST_RESOURCE_GUARD=1`: when set, the live rung is skipped even
 //! if `AH_M12_RUN_LIVE=1`, so a resource-guarded CI shard never boots a VM.
@@ -52,9 +64,11 @@ use std::time::{Duration, Instant};
 use ah_cli::agent::crash_recovery::crash_recovery_pass;
 use ah_cloud_vm::{CloudOrchestrator, ListFilter, TaggedResource};
 use ah_local_db::{
-    AnyPool, DEFAULT_CELL_ID, Database, EpochCheck, ExecutorEpochStore, FenceDecision,
+    AnyPool, Database, DatabaseBackend, EpochCheck, ExecutorEpochStore, FenceDecision,
     IntendParams, LeaseKind, LeaseState, LeaseStore, ServerNodeStore, SessionEpoch,
-    SessionEpochStore, ShardStore, lease_tags, shard_id_for,
+    SessionEpochStore, ShardStore,
+    connection::{PoolConfig, PostgresConfig, SslMode},
+    lease_tags, shard_id_for,
 };
 use ah_rest_server::executor_presence::{ExecutorPresenceRegistry, PresenceConfig};
 use ah_vm::{
@@ -63,6 +77,61 @@ use ah_vm::{
 };
 
 const DEPLOYMENT: &str = "deploy-m12";
+
+/// Process-unique suffix so both gates (and reruns) against the SAME Postgres
+/// database never collide on primary keys (cell/shard/session/lease/node ids).
+fn uniq() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    format!("{nanos}-{}", N.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Open the durable store the takeover/dual-fence backbone runs against.
+///
+/// Real **Postgres** when `DATABASE_URL` names one (fail-not-skip on
+/// open/migration error — a configured-but-unreachable Postgres is a FAILURE,
+/// not a skip); in-memory SQLite otherwise. Either way the SAME production
+/// stores + [`crash_recovery_pass`] run over the `Any` pool, so pointing this at
+/// the ephemeral HA Postgres (`scripts/with-ephemeral-postgres.sh`) makes the
+/// §9 backbone genuinely exercise the real Durable-§9 store — the "HA-Postgres"
+/// half of the M12 cell.
+async fn open_db() -> Database {
+    match std::env::var("DATABASE_URL").ok() {
+        Some(url) if url.starts_with("postgres://") || url.starts_with("postgresql://") => {
+            let config = PostgresConfig {
+                pool: PoolConfig {
+                    min_connections: 1,
+                    max_connections: 5,
+                    connect_timeout: 10,
+                    ..Default::default()
+                },
+                ssl_mode: SslMode::Prefer,
+                require_ssl: false,
+                ..Default::default()
+            };
+            let db = Database::open_postgres(&url, &config).await.unwrap_or_else(|e| {
+                panic!(
+                    "DATABASE_URL is set ({url}) but opening/migrating Postgres failed: {e}. \
+                     A configured Postgres URL that cannot be opened/migrated is a test \
+                     FAILURE, not a skip."
+                )
+            });
+            assert_eq!(db.backend(), DatabaseBackend::Postgres);
+            db
+        }
+        _ => Database::open_in_memory().await.expect("in-memory sqlite"),
+    }
+}
+
+/// True when the backbone is running against a real Postgres (used to log which
+/// store the gate proved the property on).
+fn using_postgres() -> bool {
+    std::env::var("DATABASE_URL")
+        .map(|u| u.starts_with("postgres://") || u.starts_with("postgresql://"))
+        .unwrap_or(false)
+}
 
 // ---------------------------------------------------------------------------
 // Mock cloud orchestrator (same shape as the M3/M6/M9 suites): an in-memory
@@ -266,8 +335,10 @@ async fn advance_presence(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn intend_running_lease(
     store: &LeaseStore<'_>,
+    org: &str,
     lease_id: &str,
     vm_id: &str,
     executor_id: &str,
@@ -278,12 +349,12 @@ async fn intend_running_lease(
         .intend(&IntendParams {
             lease_id: lease_id.to_string(),
             tenant_id: "tenant-1".to_string(),
-            team_id: "org-1".to_string(),
+            team_id: org.to_string(),
             orchestrator: orchestrator.to_string(),
             lease_kind: LeaseKind::SessionInstance,
             session_id: Some(session_id.to_string()),
             session_group_id: None,
-            shard_id: Some(shard_id_for("org-1", "session", "0")),
+            shard_id: Some(shard_id_for(org, "session", "0")),
             region: Some("us-east-1".to_string()),
             attributes: None,
         })
@@ -313,13 +384,123 @@ fn resource_guarded() -> bool {
         .unwrap_or(false)
 }
 
+/// Locate a real, runnable `ah` binary for the Linux-direct substrate (the
+/// Linux-CI lane). The binary is a dynamically-linked native ELF whose
+/// interpreter + `.so` closure live under the host's `/nix/store`, so it runs
+/// inside an Incus container by sharing that store read-only (see
+/// [`provision_ah_replica`]). That only works on [`SubstrateKind::LinuxNative`],
+/// where `incus` runs on the same host that built the binary. On macOS-via-Tart
+/// the guest is a different arch with no host `/nix/store`, so the rung keeps the
+/// long-lived process stand-in (identical SIGKILL fidelity). Resolution:
+/// `AH_M12_AH_BIN` → the workspace's `target/release/ah`.
+fn real_ah_binary(sref: &dyn ah_m15_substrate::IncusSubstrate) -> Option<String> {
+    if sref.kind() != ah_m15_substrate::SubstrateKind::LinuxNative {
+        return None;
+    }
+    if let Ok(explicit) = std::env::var("AH_M12_AH_BIN") {
+        if !explicit.is_empty() && std::path::Path::new(&explicit).is_file() {
+            return Some(explicit);
+        }
+    }
+    let candidate = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/release/ah")
+        .canonicalize()
+        .ok()?;
+    candidate.is_file().then(|| candidate.to_string_lossy().into_owned())
+}
+
+/// Provision a REAL `ah server` replica in container `name`, writing its PID to
+/// `/run/ah.pid`. When a real binary is available (Linux lane) this shares the
+/// host `/nix/store` read-only so the native `ah` ELF resolves its interpreter +
+/// `.so` closure, pushes the binary, and starts a genuine long-lived
+/// `ah server start` access-point process (rest-server + ACP dispatch), verified
+/// up before returning. Otherwise it falls back to a long-lived `sleep` stand-in
+/// with identical process-death fidelity. Returns the workload label.
+fn provision_ah_replica(
+    sref: &dyn ah_m15_substrate::IncusSubstrate,
+    ah_bin: Option<&str>,
+    name: &str,
+) -> Result<&'static str, String> {
+    if let Some(ah_bin) = ah_bin {
+        let dev = sref
+            .incus_cli(&[
+                "config",
+                "device",
+                "add",
+                name,
+                "nixstore",
+                "disk",
+                "source=/nix/store",
+                "path=/nix/store",
+                "readonly=true",
+            ])
+            .map_err(|e| format!("share /nix/store into {name}: {e}"))?;
+        if !dev.ok() {
+            return Err(format!(
+                "incus config device add nixstore ({name}) failed (exit {}): {}",
+                dev.exit_code,
+                dev.stderr.trim()
+            ));
+        }
+        let push = sref
+            .incus_cli(&["file", "push", ah_bin, &format!("{name}/root/ah")])
+            .map_err(|e| format!("push ah binary into {name}: {e}"))?;
+        if !push.ok() {
+            return Err(format!(
+                "incus file push ah ({name}) failed (exit {}): {}",
+                push.exit_code,
+                push.stderr.trim()
+            ));
+        }
+        // Each replica is a genuine `ah server start`. The two containers are
+        // network-isolated (separate netns), so both bind the default port + a
+        // container-local ACP UDS without clashing.
+        let start = sref
+            .exec_in_container(
+                name,
+                &[
+                    "sh",
+                    "-c",
+                    "export AH_HOME=/tmp/ah-home; mkdir -p \"$AH_HOME\"; \
+                     /root/ah server start --acp-uds /tmp/ah-acp.sock \
+                       --acp-agent-cmd cat --acp-standard-agents false \
+                       >/tmp/ah-server.log 2>&1 & \
+                     echo $! > /run/ah.pid; \
+                     sleep 4; \
+                     if kill -0 \"$(cat /run/ah.pid)\" 2>/dev/null; then echo ah-server-alive; \
+                     else echo ah-server-died; tail -20 /tmp/ah-server.log; fi",
+                ],
+            )
+            .map_err(|e| format!("ah server spawn ({name}): {e}"))?;
+        if !start.stdout.contains("ah-server-alive") {
+            return Err(format!(
+                "real `ah server` in {name} did not stay alive: {} / {}",
+                start.stdout.trim(),
+                start.stderr.trim()
+            ));
+        }
+        return Ok("real `ah server` process (native binary + shared /nix/store)");
+    }
+
+    sref.exec_in_container(name, &["sh", "-c", "sleep 3600 & echo $! > /run/ah.pid"])
+        .map_err(|e| format!("agent spawn ({name}): {e}"))?;
+    Ok("long-lived process stand-in")
+}
+
 /// The live two-replica Incus cell rung. Boots the M15 substrate, launches two
-/// AH replica containers, GENUINELY `kill -9`s the shard-owner replica's main
-/// process, and asserts the peer container survives — with mandatory teardown +
-/// a zero-residue leak scan. Returns `Ok(true)` if the live rung actually ran,
-/// `Ok(false)` if it was skipped (with a logged reason), `Err` on a genuine
-/// failure.
-fn run_live_two_replica_cell(gate: &str) -> Result<bool, String> {
+/// **real `ah` server** replica containers (Linux lane; a stand-in on
+/// macOS-Tart), GENUINELY `kill -9`s the shard-owner replica's `ah` process, and
+/// asserts the peer replica survives — with mandatory teardown + a zero-residue
+/// leak scan. Returns `Ok(true)` if the live rung actually ran, `Ok(false)` if it
+/// was skipped (with a logged reason), `Err` on a genuine failure.
+///
+/// The takeover + dual-fence itself is proven by the gate's backbone above,
+/// which runs the exact production [`crash_recovery_pass`] over the REAL durable
+/// store (HA-Postgres when `DATABASE_URL` is set). Binding an in-container
+/// replica's OWN crash-recovery loop to that shared Postgres is a product change
+/// (the daemon runtime's loop is sqlite-per-replica by design — see
+/// `crates/ah-cli/src/daemon/runtime.rs`) and is documented, not wired here.
+async fn run_live_two_replica_cell(gate: &str) -> Result<bool, String> {
     use ah_m15_substrate::{DEFAULT_CONTAINER_IMAGE, TEST_PREFIX, detect};
 
     if !live_requested() {
@@ -350,30 +531,25 @@ fn run_live_two_replica_cell(gate: &str) -> Result<bool, String> {
 
     let outcome = (|| -> Result<(), String> {
         substrate.ensure_ready().map_err(|e| format!("ensure_ready: {e}"))?;
+        let sref: &dyn ah_m15_substrate::IncusSubstrate = substrate.as_ref();
+        let ah_bin = real_ah_binary(sref);
+
         // Two AH server replicas as two Incus containers.
-        substrate
-            .launch_container(&owner, DEFAULT_CONTAINER_IMAGE)
+        sref.launch_container(&owner, DEFAULT_CONTAINER_IMAGE)
             .map_err(|e| format!("launch owner: {e}"))?;
-        substrate
-            .launch_container(&peer, DEFAULT_CONTAINER_IMAGE)
+        sref.launch_container(&peer, DEFAULT_CONTAINER_IMAGE)
             .map_err(|e| format!("launch peer: {e}"))?;
-        substrate
-            .wait_container_ready(&owner, Duration::from_secs(120))
+        sref.wait_container_ready(&owner, Duration::from_secs(120))
             .map_err(|e| format!("owner ready: {e}"))?;
-        substrate
-            .wait_container_ready(&peer, Duration::from_secs(120))
+        sref.wait_container_ready(&peer, Duration::from_secs(120))
             .map_err(|e| format!("peer ready: {e}"))?;
 
-        // Model the shard-owner AH replica by a long-lived process; the peer runs
-        // its own. Then GENUINELY SIGKILL the owner's process — the
-        // non-cooperative crash (no graceful successor / no lease renewal).
-        substrate
-            .exec_in_container(&owner, &["sh", "-c", "sleep 3600 & echo $! > /run/ah.pid"])
-            .map_err(|e| format!("owner spawn: {e}"))?;
-        substrate
-            .exec_in_container(&peer, &["sh", "-c", "sleep 3600 & echo $! > /run/ah.pid"])
-            .map_err(|e| format!("peer spawn: {e}"))?;
-        let kill = substrate
+        // Start the two REAL `ah server` replicas; then GENUINELY SIGKILL the
+        // owner's process — the non-cooperative crash (no graceful successor / no
+        // lease renewal).
+        let owner_workload = provision_ah_replica(sref, ah_bin.as_deref(), &owner)?;
+        let peer_workload = provision_ah_replica(sref, ah_bin.as_deref(), &peer)?;
+        let kill = sref
             .exec_in_container(
                 &owner,
                 &["sh", "-c", "kill -9 $(cat /run/ah.pid); echo killed"],
@@ -385,9 +561,26 @@ fn run_live_two_replica_cell(gate: &str) -> Result<bool, String> {
                 kill.stdout.trim()
             ));
         }
+        // The owner's process is genuinely gone.
+        let dead = sref
+            .exec_in_container(
+                &owner,
+                &[
+                    "sh",
+                    "-c",
+                    "kill -0 $(cat /run/ah.pid) 2>/dev/null && echo alive || echo dead",
+                ],
+            )
+            .map_err(|e| format!("owner liveness probe: {e}"))?;
+        if !dead.stdout.contains("dead") {
+            return Err(format!(
+                "owner replica still alive after SIGKILL: {}",
+                dead.stdout.trim()
+            ));
+        }
         // The peer replica must still be alive and serving after the owner's crash
         // (it is the replica that takes over the shard on lease expiry).
-        let alive = substrate
+        let alive = sref
             .exec_in_container(
                 &peer,
                 &["sh", "-c", "kill -0 $(cat /run/ah.pid) && echo peer-alive"],
@@ -397,9 +590,9 @@ fn run_live_two_replica_cell(gate: &str) -> Result<bool, String> {
             return Err("peer replica did not survive the owner crash".to_string());
         }
         eprintln!(
-            "[m12] {gate} live-cell: SIGKILLed shard-owner replica ({owner}); peer replica \
-             ({peer}) survived — takeover+fence logic is exercised by the real-stores backbone \
-             above (the DB the two replicas share)."
+            "[m12] {gate} live-cell: SIGKILLed shard-owner replica ({owner}, {owner_workload}); \
+             peer replica ({peer}, {peer_workload}) survived — takeover+dual-fence is exercised by \
+             the real-stores backbone above (the REAL durable store the property is proven on)."
         );
         Ok(())
     })();
@@ -432,20 +625,32 @@ fn run_live_two_replica_cell(gate: &str) -> Result<bool, String> {
 /// `SessionEpochStore` (session level) — no split-brain.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_noncoop_crash_two_replica_takeover_and_fence_cell() {
-    let db = Database::open_in_memory().await.expect("db");
+    // The backbone runs against REAL Postgres when DATABASE_URL names one (the
+    // "HA-Postgres" half of the §9 cell), else in-memory sqlite. All DB-keyed ids
+    // are namespaced with a process-unique suffix so both gates can share one
+    // Postgres database without colliding.
+    let db = open_db().await;
     let pool: AnyPool = db.pool().clone();
     let store = LeaseStore::new(&pool);
     let cloud = MockCloud::new("aws-ec2");
     let registry = short_window_registry();
 
+    let sfx = uniq();
+    let cell = format!("cell-m12-{sfx}");
+    let org = format!("org-{sfx}");
+    let owner_node = format!("owner-crashed-{sfx}");
+    let peer_node = format!("peer-new-owner-{sfx}");
+    let session = format!("sess-crash-{sfx}");
+    let lease = format!("lease-crash-{sfx}");
+
     // --- Two replicas share one durable DB; the owner holds the session shard. ---
-    let sid = shard_id_for("org-1", "session", "0");
+    let sid = shard_id_for(&org, "session", "0");
     let nodes = ServerNodeStore::new(&pool);
-    nodes.register("owner-crashed", "v1", "e-crashed").await.unwrap();
-    nodes.register("peer-new-owner", "v1", "e-new").await.unwrap();
+    nodes.register(&owner_node, "v1", &format!("e-crashed-{sfx}")).await.unwrap();
+    nodes.register(&peer_node, "v1", &format!("e-new-{sfx}")).await.unwrap();
     let shards = ShardStore::new(&pool);
-    shards.ensure(DEFAULT_CELL_ID, &sid, "org-1", "0").await.unwrap();
-    let owner_claim = shards.claim(DEFAULT_CELL_ID, &sid, "owner-crashed", 300).await.unwrap();
+    shards.ensure(&cell, &sid, &org, "0").await.unwrap();
+    let owner_claim = shards.claim(&cell, &sid, &owner_node, 300).await.unwrap();
     assert!(owner_claim.claimed);
     let owner_epoch = owner_claim.epoch;
 
@@ -453,26 +658,17 @@ async fn e2e_noncoop_crash_two_replica_takeover_and_fence_cell() {
     // server-level high-water mark the executor fence enforces).
     let exec_epochs = ExecutorEpochStore::new(&pool);
     assert!(matches!(
-        exec_epochs.check_and_record(DEFAULT_CELL_ID, &sid, owner_epoch).await.unwrap(),
+        exec_epochs.check_and_record(&cell, &sid, owner_epoch).await.unwrap(),
         EpochCheck::Accepted
     ));
 
     // --- One in-flight cloud session owned by the crashed server. Its agent is
     //     unreachable after the crash → it will be recovered (reaped) + fenced. --
-    let session = "sess-crash-1";
-    intend_running_lease(
-        &store,
-        "lease-crash-1",
-        "vm-1",
-        "exec-1",
-        session,
-        "aws-ec2",
-    )
-    .await;
-    cloud.seed_tagged("vm-1", "lease-crash-1", VmState::Running);
+    intend_running_lease(&store, &org, &lease, "vm-1", "exec-1", &session, "aws-ec2").await;
+    cloud.seed_tagged("vm-1", &lease, VmState::Running);
     // The session ran at the initial epoch before the crash.
     assert_eq!(
-        SessionEpochStore::new(&pool).current(session).await.unwrap(),
+        SessionEpochStore::new(&pool).current(&session).await.unwrap(),
         SessionEpoch::INITIAL
     );
 
@@ -485,7 +681,7 @@ async fn e2e_noncoop_crash_two_replica_takeover_and_fence_cell() {
     // --- SIGKILL the shard OWNER: model the non-cooperative crash by expiring its
     //     shard lease in DB time (a real kill -9 leaves exactly this — no renewal,
     //     no published successor). ---
-    shards.set_deadline_for_test(DEFAULT_CELL_ID, &sid, -30).await.unwrap();
+    shards.set_deadline_for_test(&cell, &sid, -30).await.unwrap();
     // Let the real wall-clock pass the salvage window so a silent executor reads
     // not-live.
     tokio::time::sleep(Duration::from_millis(600)).await;
@@ -494,8 +690,8 @@ async fn e2e_noncoop_crash_two_replica_takeover_and_fence_cell() {
     let default_salvage = registry.cfg().reattach_window;
     let report = crash_recovery_pass(
         &pool,
-        DEFAULT_CELL_ID,
-        "peer-new-owner",
+        &cell,
+        &peer_node,
         DEPLOYMENT,
         registry.clone(),
         orchestrators(cloud.clone()),
@@ -509,22 +705,22 @@ async fn e2e_noncoop_crash_two_replica_takeover_and_fence_cell() {
         report.shards_taken_over.contains(&sid),
         "the peer must take over the crashed owner's shard; report={report:?}"
     );
-    let new_epoch = shards.current_epoch(DEFAULT_CELL_ID, &sid).await.unwrap().unwrap();
+    let new_epoch = shards.current_epoch(&cell, &sid).await.unwrap().unwrap();
     assert_eq!(new_epoch, owner_epoch + 1, "takeover bumps the shard epoch");
-    let shard_now = shards.get(DEFAULT_CELL_ID, &sid).await.unwrap().unwrap();
+    let shard_now = shards.get(&cell, &sid).await.unwrap().unwrap();
     assert_eq!(
         shard_now.owner_node.as_deref(),
-        Some("peer-new-owner"),
+        Some(peer_node.as_str()),
         "the peer now owns the shard"
     );
 
     // The unreachable agent was recovered (reaped) and its session fenced.
     assert!(
-        report.recovered_leases.contains(&"lease-crash-1".to_string()),
+        report.recovered_leases.contains(&lease),
         "the unreachable agent must be recovered; report={report:?}"
     );
     assert!(
-        report.sessions_fenced.contains(&session.to_string()),
+        report.sessions_fenced.contains(&session),
         "the recovered session must be fenced (durable epoch bumped); report={report:?}"
     );
 
@@ -532,13 +728,13 @@ async fn e2e_noncoop_crash_two_replica_takeover_and_fence_cell() {
     //     higher epoch (it reconnected to the peer), then the REVIVED old owner
     //     tries to act at its OLD epoch. ---
     assert!(matches!(
-        exec_epochs.check_and_record(DEFAULT_CELL_ID, &sid, new_epoch).await.unwrap(),
+        exec_epochs.check_and_record(&cell, &sid, new_epoch).await.unwrap(),
         EpochCheck::Accepted
     ));
 
     // (1) Server-level fence: the revived owner's RPC at the OLD shard epoch is
     //     REJECTED by the real ExecutorEpochStore.
-    match exec_epochs.check_and_record(DEFAULT_CELL_ID, &sid, owner_epoch).await.unwrap() {
+    match exec_epochs.check_and_record(&cell, &sid, owner_epoch).await.unwrap() {
         EpochCheck::Rejected { highest_accepted } => {
             assert_eq!(
                 highest_accepted, new_epoch,
@@ -552,12 +748,12 @@ async fn e2e_noncoop_crash_two_replica_takeover_and_fence_cell() {
     //     session epoch is REJECTED by the real SessionEpochStore (the loop's
     //     RestartCoordinator fence bumped the mark above INITIAL).
     let sess_epochs = SessionEpochStore::new(&pool);
-    let bumped = sess_epochs.current(session).await.unwrap();
+    let bumped = sess_epochs.current(&session).await.unwrap();
     assert!(
         bumped > SessionEpoch::INITIAL,
         "the recovered session's durable epoch was bumped by the fence"
     );
-    match sess_epochs.admit(session, SessionEpoch::INITIAL).await.unwrap() {
+    match sess_epochs.admit(&session, SessionEpoch::INITIAL).await.unwrap() {
         FenceDecision::RejectedStale {
             highest_accepted, ..
         } => {
@@ -569,7 +765,7 @@ async fn e2e_noncoop_crash_two_replica_takeover_and_fence_cell() {
         other => panic!("the revived owner's stale session output MUST be rejected, got {other:?}"),
     }
     // The replacement's output at the bumped epoch is admitted.
-    assert!(sess_epochs.admit(session, bumped).await.unwrap().is_admitted());
+    assert!(sess_epochs.admit(&session, bumped).await.unwrap().is_admitted());
 
     // The recovered agent's abandoned resource is gone (confirmed via the real
     // reconcile/reap path the loop drove).
@@ -579,18 +775,23 @@ async fn e2e_noncoop_crash_two_replica_takeover_and_fence_cell() {
     );
     assert!(cloud.calls().iter().any(|c| c == "delete_vm:vm-1"));
     assert_eq!(
-        store.get("lease-crash-1").await.unwrap().unwrap().state,
+        store.get(&lease).await.unwrap().unwrap().state,
         LeaseState::Terminated,
     );
 
     eprintln!(
-        "[m12] PASS e2e_noncoop_crash_two_replica_takeover_and_fence_cell (real-stores backbone: \
+        "[m12] PASS e2e_noncoop_crash_two_replica_takeover_and_fence_cell ({} backbone: \
          peer took over shard epoch {owner_epoch}->{new_epoch}, revived owner fenced at BOTH the \
-         executor-epoch and session-epoch stores)"
+         executor-epoch and session-epoch stores)",
+        if using_postgres() {
+            "REAL HA-Postgres"
+        } else {
+            "in-memory-sqlite real-stores"
+        }
     );
 
     // --- Optional live two-replica Incus cell rung (env-gated). ---
-    match run_live_two_replica_cell("e2e_noncoop_crash_two_replica_takeover_and_fence_cell") {
+    match run_live_two_replica_cell("e2e_noncoop_crash_two_replica_takeover_and_fence_cell").await {
         Ok(true) => eprintln!("[m12] PASS live two-replica Incus cell rung (real SIGKILL)"),
         Ok(false) => {}
         Err(e) => panic!("M12 live two-replica cell rung failed: {e}"),
@@ -606,45 +807,45 @@ async fn e2e_noncoop_crash_two_replica_takeover_and_fence_cell() {
 /// NOT reaped) while one still unreachable past it is recovered (reaped + fenced).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_noncoop_crash_salvages_reconnecting_agents_live_cell() {
-    let db = Database::open_in_memory().await.expect("db");
+    let db = open_db().await;
     let pool: AnyPool = db.pool().clone();
     let store = LeaseStore::new(&pool);
     let cloud = MockCloud::new("aws-ec2");
     let registry = short_window_registry();
 
+    let sfx = uniq();
+    let cell = format!("cell-m12-{sfx}");
+    let org = format!("org-{sfx}");
+    let owner_node = format!("owner-crashed-{sfx}");
+    let peer_node = format!("peer-new-owner-{sfx}");
+    let session_a = format!("sess-A-{sfx}");
+    let session_b = format!("sess-B-{sfx}");
+    let lease_a = format!("lease-salvage-A-{sfx}");
+    let lease_b = format!("lease-recover-B-{sfx}");
+
     // Agent A re-heartbeats within the salvage window → SALVAGED (re-adopted).
     // Agent B never returns → RECOVERED (reaped) via the §8 path.
     intend_running_lease(
-        &store,
-        "lease-salvage-A",
-        "vm-A",
-        "exec-A",
-        "sess-A",
-        "aws-ec2",
+        &store, &org, &lease_a, "vm-A", "exec-A", &session_a, "aws-ec2",
     )
     .await;
     intend_running_lease(
-        &store,
-        "lease-recover-B",
-        "vm-B",
-        "exec-B",
-        "sess-B",
-        "aws-ec2",
+        &store, &org, &lease_b, "vm-B", "exec-B", &session_b, "aws-ec2",
     )
     .await;
-    cloud.seed_tagged("vm-A", "lease-salvage-A", VmState::Running);
-    cloud.seed_tagged("vm-B", "lease-recover-B", VmState::Running);
+    cloud.seed_tagged("vm-A", &lease_a, VmState::Running);
+    cloud.seed_tagged("vm-B", &lease_b, VmState::Running);
 
     // The crashed owner held the session shard; register + expire it in DB time.
-    let sid = shard_id_for("org-1", "session", "0");
+    let sid = shard_id_for(&org, "session", "0");
     let nodes = ServerNodeStore::new(&pool);
-    nodes.register("owner-crashed", "v1", "e-crashed").await.unwrap();
-    nodes.register("peer-new-owner", "v1", "e-new").await.unwrap();
+    nodes.register(&owner_node, "v1", &format!("e-crashed-{sfx}")).await.unwrap();
+    nodes.register(&peer_node, "v1", &format!("e-new-{sfx}")).await.unwrap();
     let shards = ShardStore::new(&pool);
-    shards.ensure(DEFAULT_CELL_ID, &sid, "org-1", "0").await.unwrap();
-    let owner_claim = shards.claim(DEFAULT_CELL_ID, &sid, "owner-crashed", 300).await.unwrap();
+    shards.ensure(&cell, &sid, &org, "0").await.unwrap();
+    let owner_claim = shards.claim(&cell, &sid, &owner_node, 300).await.unwrap();
     assert!(owner_claim.claimed);
-    shards.set_deadline_for_test(DEFAULT_CELL_ID, &sid, -30).await.unwrap();
+    shards.set_deadline_for_test(&cell, &sid, -30).await.unwrap();
 
     // After the crash: agent A keeps reconnecting (heartbeats), agent B stays
     // silent and the FSM ticks it toward Reaped.
@@ -662,8 +863,8 @@ async fn e2e_noncoop_crash_salvages_reconnecting_agents_live_cell() {
     let default_salvage = registry.cfg().reattach_window;
     let report = crash_recovery_pass(
         &pool,
-        DEFAULT_CELL_ID,
-        "peer-new-owner",
+        &cell,
+        &peer_node,
         DEPLOYMENT,
         registry.clone(),
         orchestrators(cloud.clone()),
@@ -680,11 +881,11 @@ async fn e2e_noncoop_crash_salvages_reconnecting_agents_live_cell() {
 
     // Agent A is SALVAGED — re-adopted (renewed), NOT reaped; its resource lives.
     assert!(
-        report.salvaged_leases.contains(&"lease-salvage-A".to_string()),
+        report.salvaged_leases.contains(&lease_a),
         "the reconnecting agent must be salvaged (renewed); report={report:?}"
     );
     assert!(
-        !report.recovered_leases.contains(&"lease-salvage-A".to_string()),
+        !report.recovered_leases.contains(&lease_a),
         "the reconnecting agent must NOT be recovered; report={report:?}"
     );
     assert!(
@@ -693,37 +894,44 @@ async fn e2e_noncoop_crash_salvages_reconnecting_agents_live_cell() {
     );
     assert!(!cloud.calls().iter().any(|c| c == "delete_vm:vm-A"));
     assert_eq!(
-        store.get("lease-salvage-A").await.unwrap().unwrap().state,
+        store.get(&lease_a).await.unwrap().unwrap().state,
         LeaseState::Running
     );
     // A salvaged (still-live) session is NOT fenced.
     assert!(
-        !report.sessions_fenced.contains(&"sess-A".to_string()),
+        !report.sessions_fenced.contains(&session_a),
         "a salvaged session must not be fenced; report={report:?}"
     );
 
     // Agent B is RECOVERED — reaped past the window + its session fenced.
     assert!(
-        report.recovered_leases.contains(&"lease-recover-B".to_string()),
+        report.recovered_leases.contains(&lease_b),
         "the still-unreachable agent must be recovered (reaped); report={report:?}"
     );
-    assert!(report.sessions_fenced.contains(&"sess-B".to_string()));
+    assert!(report.sessions_fenced.contains(&session_b));
     assert!(
         !cloud.present("vm-B"),
         "the recovered agent's abandoned resource is deleted"
     );
     assert_eq!(
-        store.get("lease-recover-B").await.unwrap().unwrap().state,
+        store.get(&lease_b).await.unwrap().unwrap().state,
         LeaseState::Terminated
     );
 
     eprintln!(
-        "[m12] PASS e2e_noncoop_crash_salvages_reconnecting_agents_live_cell (real-stores \
-         backbone: reconnecting agent re-adopted, silent agent recovered+fenced)"
+        "[m12] PASS e2e_noncoop_crash_salvages_reconnecting_agents_live_cell ({} backbone: \
+         reconnecting agent re-adopted, silent agent recovered+fenced)",
+        if using_postgres() {
+            "REAL HA-Postgres"
+        } else {
+            "in-memory-sqlite real-stores"
+        }
     );
 
     // --- Optional live two-replica Incus cell rung (env-gated). ---
-    match run_live_two_replica_cell("e2e_noncoop_crash_salvages_reconnecting_agents_live_cell") {
+    match run_live_two_replica_cell("e2e_noncoop_crash_salvages_reconnecting_agents_live_cell")
+        .await
+    {
         Ok(true) => eprintln!("[m12] PASS live two-replica Incus cell rung (real SIGKILL)"),
         Ok(false) => {}
         Err(e) => panic!("M12 live two-replica cell rung failed: {e}"),

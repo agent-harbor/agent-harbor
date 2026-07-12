@@ -12,8 +12,10 @@
 //! After recording a session with a real agent binary:
 //!
 //! 1. The agent's native session file exists and is non-empty
-//! 2. Tool call names parsed from the native session file appear in the AHR
-//!    events in the same order (the session file tools exactly match AHR tools)
+//! 2. Tool calls parsed from the native session file exactly match the AHR
+//!    events. Sequential sessions preserve order; concurrent Codex rollouts
+//!    compare stable tool identities because cross-session arrival order is not
+//!    causally defined.
 //! 3. User messages from the native session file are present in the AHR events
 //! 4. Agent/assistant messages from the native session file are present in the AHR events
 //!
@@ -1435,6 +1437,20 @@ fn extract_ahr_tool_use_names(ahr_events: &[ApiSessionEvent]) -> Vec<String> {
         .collect()
 }
 
+fn extract_ahr_tool_use_identities(ahr_events: &[ApiSessionEvent]) -> Vec<(String, String)> {
+    ahr_events
+        .iter()
+        .filter_map(|event| {
+            let ApiSessionEvent::ToolUse(tool_use) = event else {
+                return None;
+            };
+            let tool_name = String::from_utf8(tool_use.tool_name.clone()).ok()?;
+            let tool_id = String::from_utf8(tool_use.tool_execution_id.clone()).ok()?;
+            Some((normalize_tool_name(&tool_name), tool_id))
+        })
+        .collect()
+}
+
 fn extract_ahr_user_message_evidence(ahr_events: &[ApiSessionEvent]) -> Vec<String> {
     let user_input_messages = ahr_events
         .iter()
@@ -1491,6 +1507,20 @@ fn extract_session_file_tool_names(events: &[SessionFileEvent]) -> Vec<String> {
         .collect()
 }
 
+fn extract_session_file_tool_identities(events: &[SessionFileEvent]) -> Vec<(String, String)> {
+    events
+        .iter()
+        .filter_map(|event| match &event.entry_type {
+            SessionEntryType::ToolUse {
+                tool_name,
+                tool_id: Some(tool_id),
+                ..
+            } => Some((normalize_tool_name(tool_name), tool_id.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Extract user message content from parsed SessionFileEvents.
 fn extract_session_file_user_messages(events: &[SessionFileEvent]) -> Vec<String> {
     events
@@ -1510,21 +1540,46 @@ fn extract_session_file_user_messages(events: &[SessionFileEvent]) -> Vec<String
 
 /// Normalize user message content before comparing native session files to AHR.
 ///
-/// Some Grok Build execution paths persist agent-injected metadata as user-role
-/// messages. Grok Build currently writes a synthetic `<user_info>` preamble with
-/// OS, shell, and workspace details before the actual prompt. Depending on
-/// where the recorder observes the prompt stream, the same synthetic preamble
-/// may appear in the native session file, in AHR, or in both. The raw native
-/// parser remains observable; only the agreement comparison normalizes this
-/// agent-injected metadata.
+/// Some agents persist internal control messages using the user role. Grok
+/// writes a synthetic `<user_info>` preamble, while Codex writes a
+/// `<turn_aborted>` marker when a parent cancels a child. The Codex native-file
+/// merger already excludes that marker because it is transport state rather
+/// than user input; apply the same rule to AHR evidence before comparison.
+/// Codex also delivers `<subagent_notification>` asynchronously, so its native
+/// timestamp can race with the next child prompt even though both recordings
+/// contain identical causal evidence. Stably place those notifications after
+/// real prompts while preserving every message and each subgroup's order. The
+/// raw parsers remain observable and only this agreement view is normalized.
 fn normalize_user_messages_for_ahr_agreement(
     software: AgentSoftware,
     messages: Vec<String>,
 ) -> Vec<String> {
-    messages
+    let filtered = messages
         .into_iter()
-        .filter(|content| !(software == AgentSoftware::Grok && is_grok_user_info_preamble(content)))
-        .collect()
+        .filter(|content| {
+            !(software == AgentSoftware::Grok && is_grok_user_info_preamble(content)
+                || software == AgentSoftware::Codex && is_codex_turn_aborted_marker(content))
+        })
+        .collect::<Vec<_>>();
+    if software != AgentSoftware::Codex {
+        return filtered;
+    }
+
+    let (mut prompts, notifications): (Vec<_>, Vec<_>) = filtered
+        .into_iter()
+        .partition(|content| !is_codex_subagent_notification(content));
+    prompts.extend(notifications);
+    prompts
+}
+
+fn is_codex_turn_aborted_marker(content: &str) -> bool {
+    let trimmed = content.trim();
+    trimmed.starts_with("<turn_aborted>") && trimmed.ends_with("</turn_aborted>")
+}
+
+fn is_codex_subagent_notification(content: &str) -> bool {
+    let trimmed = content.trim();
+    trimmed.starts_with("<subagent_notification>") && trimmed.ends_with("</subagent_notification>")
 }
 
 fn is_grok_user_info_preamble(content: &str) -> bool {
@@ -1585,6 +1640,26 @@ fn is_tool_sequence_exact(expected: &[String], observed: &[String]) -> bool {
     normalized_expected == normalized_observed
 }
 
+fn tool_name_multiset(tools: &[String]) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for tool in tools {
+        *counts.entry(normalize_tool_name(tool)).or_insert(0) += 1;
+    }
+    counts
+}
+
+fn tool_identity_multiset(tools: &[(String, String)]) -> BTreeMap<(String, String), usize> {
+    let mut counts = BTreeMap::new();
+    for tool in tools {
+        *counts.entry(tool.clone()).or_insert(0) += 1;
+    }
+    counts
+}
+
+fn is_codex_concurrent_scenario(agent_name: &str, scenario_name: &str) -> bool {
+    agent_name == "codex" && scenario_name == "codex_all_events.yaml"
+}
+
 fn assert_expected_tool_evidence(
     agent_name: &str,
     scenario_name: &str,
@@ -1605,7 +1680,22 @@ fn assert_expected_tool_evidence(
         observed.len(),
         observed,
     );
-    if agent_name == "opencode" && scenario_name == "opencode_all_events.yaml" {
+    if is_codex_concurrent_scenario(agent_name, scenario_name) {
+        let expected_counts = tool_name_multiset(expected);
+        let observed_counts = tool_name_multiset(observed);
+        assert!(
+            expected_counts.iter().all(|(tool, expected_count)| {
+                observed_counts.get(tool).copied().unwrap_or_default() >= *expected_count
+            }),
+            "[{}] {} tool evidence does not cover the concurrent scenario tool multiset.\n\
+             Expected native multiset: {:?}\n\
+             Observed multiset:        {:?}",
+            agent_name,
+            evidence_source,
+            expected_counts,
+            observed_counts,
+        );
+    } else if agent_name == "opencode" && scenario_name == "opencode_all_events.yaml" {
         assert!(
             is_tool_sequence_exact(expected, observed),
             "[{}] {} tool evidence must exactly match expected scenario tool sequence.\n\
@@ -1639,7 +1729,13 @@ fn tool_evidence_satisfied(
     if observed.len() < expected.len() {
         return false;
     }
-    if agent_name == "opencode" && scenario_name == "opencode_all_events.yaml" {
+    if is_codex_concurrent_scenario(agent_name, scenario_name) {
+        let expected_counts = tool_name_multiset(expected);
+        let observed_counts = tool_name_multiset(observed);
+        expected_counts.iter().all(|(tool, expected_count)| {
+            observed_counts.get(tool).copied().unwrap_or_default() >= *expected_count
+        })
+    } else if agent_name == "opencode" && scenario_name == "opencode_all_events.yaml" {
         is_tool_sequence_exact(expected, observed)
     } else {
         is_tool_sequence_covered(expected, observed)
@@ -2354,21 +2450,43 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
             );
         }
 
-        // 7a. Session file tool names must exactly match AHR tool names. This
-        // agreement test is intended to catch dropped, duplicated, or reordered
-        // conversation events, so subsequence checks are too weak here.
-        assert_eq!(
-            session_tools, ahr_tool_names,
-            "[{}] Session file tools do not exactly match AHR tools.\n\
-             Session file tools: {:?}\n\
-             AHR tools:          {:?}",
-            config.name, session_tools, ahr_tool_names,
-        );
-        tracing::info!(
-            "[{}] Verified: session file tools exactly match AHR tools ({})",
-            config.name,
-            session_tools.len(),
-        );
+        // 7a. Sequential session files must exactly match AHR tool order.
+        // Codex's all-events scenario merges independently written parent and
+        // child rollouts; their arrival order can differ under snapshot load,
+        // so compare exact IDs (including duplicate counts) without inventing
+        // a total order across concurrent sessions.
+        if is_codex_concurrent_scenario(config.name, config.scenario) {
+            let session_identities = extract_session_file_tool_identities(&session_file_events);
+            let ahr_identities = extract_ahr_tool_use_identities(&ahr_events);
+            assert_eq!(
+                tool_identity_multiset(&session_identities),
+                tool_identity_multiset(&ahr_identities),
+                "[{}] Session file tool identities do not exactly match AHR tool identities.\n\
+                 Session file identities: {:?}\n\
+                 AHR identities:          {:?}",
+                config.name,
+                session_identities,
+                ahr_identities,
+            );
+            tracing::info!(
+                "[{}] Verified: concurrent session file tool identities exactly match AHR ({})",
+                config.name,
+                session_identities.len(),
+            );
+        } else {
+            assert_eq!(
+                session_tools, ahr_tool_names,
+                "[{}] Session file tools do not exactly match AHR tools.\n\
+                 Session file tools: {:?}\n\
+                 AHR tools:          {:?}",
+                config.name, session_tools, ahr_tool_names,
+            );
+            tracing::info!(
+                "[{}] Verified: session file tools exactly match AHR tools ({})",
+                config.name,
+                session_tools.len(),
+            );
+        }
 
         // 7b. Verify user messages from the session file are present in AHR events.
         let session_user_msgs = normalize_user_messages_for_ahr_agreement(
@@ -2730,6 +2848,12 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
         .and_then(|server| server.roles.as_ref())
         .and_then(|roles| roles.get("sub_agent"))
         .and_then(|role| role.prompt_contains.as_deref());
+    let codex_cleanup_agent_prompt_marker = scenario
+        .server
+        .as_ref()
+        .and_then(|server| server.roles.as_ref())
+        .and_then(|roles| roles.get("cleanup_agent"))
+        .and_then(|role| role.prompt_contains.as_deref());
     let sub_agent_tool_steps = scenario
         .timeline
         .iter()
@@ -2759,7 +2883,9 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
                     | "codex-sub-write-tests"
                     | "codex-sub-run-tests"
                     | "codex-wait-tests"
-                    | "codex-close-tests"
+                    | "codex-await-tests-complete"
+                    | "codex-task-cleanup"
+                    | "codex-interrupt-tests"
             )
             .then_some((index, tagged.role.as_deref(), tool_call_id.to_string()))
         })
@@ -2771,11 +2897,39 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
         (agent_tool_use.tool_call_id.as_deref() == Some("codex-wait-tests"))
             .then_some(agent_tool_use)
     });
-    let close_tool = scenario.timeline.iter().find_map(|tagged| {
+    let completion_tool = scenario.timeline.iter().find_map(|tagged| {
         let TimelineEvent::AgentToolUse { agent_tool_use, .. } = &tagged.event else {
             return None;
         };
-        (agent_tool_use.tool_call_id.as_deref() == Some("codex-close-tests"))
+        (agent_tool_use.tool_call_id.as_deref() == Some("codex-await-tests-complete"))
+            .then_some(agent_tool_use)
+    });
+    let sub_run_tool = scenario.timeline.iter().find_map(|tagged| {
+        let TimelineEvent::AgentToolUse { agent_tool_use, .. } = &tagged.event else {
+            return None;
+        };
+        (agent_tool_use.tool_call_id.as_deref() == Some("codex-sub-run-tests"))
+            .then_some(agent_tool_use)
+    });
+    let spawn_tool = scenario.timeline.iter().find_map(|tagged| {
+        let TimelineEvent::AgentToolUse { agent_tool_use, .. } = &tagged.event else {
+            return None;
+        };
+        (agent_tool_use.tool_call_id.as_deref() == Some("codex-task-tests"))
+            .then_some(agent_tool_use)
+    });
+    let cleanup_spawn_tool = scenario.timeline.iter().find_map(|tagged| {
+        let TimelineEvent::AgentToolUse { agent_tool_use, .. } = &tagged.event else {
+            return None;
+        };
+        (agent_tool_use.tool_call_id.as_deref() == Some("codex-task-cleanup"))
+            .then_some(agent_tool_use)
+    });
+    let interrupt_tool = scenario.timeline.iter().find_map(|tagged| {
+        let TimelineEvent::AgentToolUse { agent_tool_use, .. } = &tagged.event else {
+            return None;
+        };
+        (agent_tool_use.tool_call_id.as_deref() == Some("codex-interrupt-tests"))
             .then_some(agent_tool_use)
     });
 
@@ -2783,10 +2937,15 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
         "codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits",
         &format!(
             "codex_sub_agent_prompt_marker={codex_sub_agent_prompt_marker:?}\n\
+             codex_cleanup_agent_prompt_marker={codex_cleanup_agent_prompt_marker:?}\n\
              sub_agent_tool_steps={sub_agent_tool_steps:?}\n\
              scripted_tool_steps={scripted_tool_steps:?}\n\
+             spawn_tool={spawn_tool:?}\n\
+             cleanup_spawn_tool={cleanup_spawn_tool:?}\n\
              wait_tool={wait_tool:?}\n\
-             close_tool={close_tool:?}"
+             completion_tool={completion_tool:?}\n\
+             sub_run_tool={sub_run_tool:?}\n\
+             interrupt_tool={interrupt_tool:?}"
         ),
     );
 
@@ -2794,6 +2953,11 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
         codex_sub_agent_prompt_marker,
         Some("You are a sub-agent. Create unit tests"),
         "Codex task sub-agent prompts must route to the sub-agent scenario cursor"
+    );
+    assert_eq!(
+        codex_cleanup_agent_prompt_marker,
+        Some("You are a disposable sub-agent. Wait for cancellation."),
+        "Codex cancellation probes must route to a disposable child cursor"
     );
     assert_eq!(
         sub_agent_tool_steps,
@@ -2813,35 +2977,85 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
         vec![
             (Some("main_agent"), "codex-task-tests"),
             (Some("main_agent"), "codex-wait-tests"),
+            (Some("main_agent"), "codex-await-tests-complete"),
             (Some("sub_agent"), "codex-sub-read-validate"),
             (Some("sub_agent"), "codex-sub-write-tests"),
             (Some("sub_agent"), "codex-sub-run-tests"),
-            (Some("main_agent"), "codex-close-tests"),
+            (Some("main_agent"), "codex-task-cleanup"),
+            (Some("main_agent"), "codex-interrupt-tests"),
         ],
-        "Parent Codex waits and closes the child while the sub-agent's scripted tool work runs"
+        "Parent Codex must synchronize with the worker, then interrupt only disposable live work"
+    );
+    let spawn_tool = spawn_tool.expect("codex-task-tests tool use should exist");
+    assert_eq!(spawn_tool.tool_name, "task");
+    assert_eq!(
+        spawn_tool.args.get("task_name").and_then(|value| value.as_str()),
+        Some("validation_tests"),
+        "spawn_agent requires a stable task_name"
+    );
+    assert_eq!(
+        spawn_tool.args.get("fork_turns").and_then(|value| value.as_str()),
+        Some("all"),
+        "spawn_agent fork history must use the current string-valued argument"
+    );
+    assert!(
+        !spawn_tool.args.contains_key("fork_context"),
+        "the removed boolean fork_context argument must not be scripted"
+    );
+    let cleanup_spawn_tool = cleanup_spawn_tool.expect("codex-task-cleanup tool use should exist");
+    assert_eq!(cleanup_spawn_tool.tool_name, "task");
+    assert_eq!(
+        cleanup_spawn_tool.args.get("task_name").and_then(|value| value.as_str()),
+        Some("cleanup_probe"),
+        "the cancellation probe requires a stable task name"
+    );
+    assert_eq!(
+        cleanup_spawn_tool.args.get("fork_turns").and_then(|value| value.as_str()),
+        Some("none"),
+        "the disposable cancellation probe must not inherit worker context"
     );
     let wait_tool = wait_tool.expect("codex-wait-tests tool use should exist");
     assert_eq!(wait_tool.tool_name, "wait_agent");
     assert_eq!(
-        wait_tool.args.get("targets"),
-        Some(&serde_yaml::Value::Sequence(vec![
-            serde_yaml::Value::String("${spawn_agent_id:codex-task-tests}".to_string())
-        ])),
-        "wait_agent must target the dynamic id returned by codex-task-tests"
+        wait_tool.args.len(),
+        1,
+        "current Codex wait_agent schema accepts only a timeout"
     );
+    assert!(!wait_tool.args.contains_key("targets"));
     assert_eq!(
         wait_tool.args.get("timeout_ms").and_then(|value| value.as_i64()),
         Some(30000),
         "wait_agent should allow the child session enough time to finish"
     );
-    let close_tool = close_tool.expect("codex-close-tests tool use should exist");
-    assert_eq!(close_tool.tool_name, "close_agent");
+    let completion_command = completion_tool
+        .expect("codex-await-tests-complete tool use should exist")
+        .args
+        .get("cmd")
+        .and_then(|value| value.as_str())
+        .expect("completion synchronization requires a shell command");
+    assert!(
+        completion_command.contains(".codex-validation-tests-complete")
+            && completion_command.contains("-lt 300"),
+        "parent synchronization must wait for the bounded worker completion marker"
+    );
+    let sub_run_command = sub_run_tool
+        .expect("codex-sub-run-tests tool use should exist")
+        .args
+        .get("cmd")
+        .and_then(|value| value.as_str())
+        .expect("sub-agent test step requires a shell command");
+    assert!(
+        sub_run_command.contains("touch .codex-validation-tests-complete"),
+        "the worker must publish its completion marker after its final tool step"
+    );
+    let interrupt_tool = interrupt_tool.expect("codex-interrupt-tests tool use should exist");
+    assert_eq!(interrupt_tool.tool_name, "interrupt_agent");
     assert_eq!(
-        close_tool.args.get("target"),
+        interrupt_tool.args.get("target"),
         Some(&serde_yaml::Value::String(
-            "${spawn_agent_id:codex-task-tests}".to_string()
+            "${spawn_agent_id:codex-task-cleanup}".to_string()
         )),
-        "close_agent must target the dynamic id returned by codex-task-tests"
+        "interrupt_agent must target the disposable live child"
     );
 }
 
@@ -3118,6 +3332,108 @@ Note: Prefer using relative paths over absolute paths as tool call args when pos
     assert_eq!(ahr_raw_messages, vec![user_info, prompt]);
     assert_eq!(native_agreement_messages, vec![prompt]);
     assert_eq!(ahr_agreement_messages, vec![prompt]);
+}
+
+#[test]
+fn codex_ahr_agreement_ignores_synthetic_turn_aborted_marker() {
+    let prompt = "You are a disposable sub-agent. Wait for cancellation.";
+    let turn_aborted = "<turn_aborted>\nThe parent cancelled this turn.\n</turn_aborted>";
+    let raw_messages = vec![prompt.to_string(), turn_aborted.to_string()];
+
+    let agreement_messages =
+        normalize_user_messages_for_ahr_agreement(AgentSoftware::Codex, raw_messages.clone());
+
+    write_test_log(
+        "codex_ahr_agreement_ignores_synthetic_turn_aborted_marker",
+        &format!("raw={raw_messages:?}\nagreement={agreement_messages:?}"),
+    );
+
+    assert_eq!(agreement_messages, vec![prompt]);
+}
+
+#[test]
+fn codex_ahr_agreement_canonicalizes_async_subagent_notifications() {
+    let worker_prompt = "Create focused tests.";
+    let worker_notification =
+        "<subagent_notification>\n{\"status\":\"completed\"}\n</subagent_notification>";
+    let cleanup_prompt = "Wait for cancellation.";
+    let native_messages = vec![
+        worker_prompt.to_string(),
+        cleanup_prompt.to_string(),
+        worker_notification.to_string(),
+    ];
+    let ahr_messages = vec![
+        worker_prompt.to_string(),
+        worker_notification.to_string(),
+        cleanup_prompt.to_string(),
+    ];
+
+    let native_agreement =
+        normalize_user_messages_for_ahr_agreement(AgentSoftware::Codex, native_messages);
+    let ahr_agreement =
+        normalize_user_messages_for_ahr_agreement(AgentSoftware::Codex, ahr_messages);
+
+    write_test_log(
+        "codex_ahr_agreement_canonicalizes_async_subagent_notifications",
+        &format!("native={native_agreement:?}\nahr={ahr_agreement:?}"),
+    );
+
+    assert_eq!(native_agreement, ahr_agreement);
+    assert_eq!(
+        native_agreement,
+        vec![worker_prompt, cleanup_prompt, worker_notification],
+        "canonicalization must retain every prompt and notification"
+    );
+}
+
+#[test]
+fn codex_concurrent_tool_agreement_uses_exact_identity_multisets() {
+    let native = vec![
+        ("spawnagent".to_string(), "codex-task-tests".to_string()),
+        ("waitagent".to_string(), "codex-wait-tests".to_string()),
+        ("execcommand".to_string(), "codex-sub-run-tests".to_string()),
+    ];
+    let reordered_ahr = vec![
+        ("execcommand".to_string(), "codex-sub-run-tests".to_string()),
+        ("spawnagent".to_string(), "codex-task-tests".to_string()),
+        ("waitagent".to_string(), "codex-wait-tests".to_string()),
+    ];
+    let mut missing_ahr = reordered_ahr.clone();
+    missing_ahr.remove(0);
+
+    write_test_log(
+        "codex_concurrent_tool_agreement_uses_exact_identity_multisets",
+        &format!("native={native:?}\nreordered_ahr={reordered_ahr:?}\nmissing_ahr={missing_ahr:?}"),
+    );
+
+    assert_ne!(
+        native, reordered_ahr,
+        "fixture must exercise cross-session reordering"
+    );
+    assert_eq!(
+        tool_identity_multiset(&native),
+        tool_identity_multiset(&reordered_ahr),
+        "cross-session arrival order must not change exact identity agreement"
+    );
+    assert_ne!(
+        tool_identity_multiset(&native),
+        tool_identity_multiset(&missing_ahr),
+        "dropping a concurrent tool boundary must still fail agreement"
+    );
+    assert!(tool_evidence_satisfied(
+        "codex",
+        "codex_all_events.yaml",
+        &[
+            "spawn_agent".into(),
+            "wait_agent".into(),
+            "exec_command".into()
+        ],
+        &[
+            "exec_command".into(),
+            "spawn_agent".into(),
+            "wait_agent".into()
+        ],
+    ));
 }
 
 #[test]

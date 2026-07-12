@@ -71,6 +71,7 @@ pub mod filesystem;
 pub mod fs_verification;
 pub mod full_stack_orchestrator;
 pub mod harness_matrix;
+pub mod install_version;
 pub mod local_task_harness;
 pub mod matcher;
 pub mod matrix_runner;

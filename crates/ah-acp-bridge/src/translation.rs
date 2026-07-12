@@ -511,6 +511,10 @@ fn translate_session_update(update: &SessionUpdate) -> Vec<SessionEvent> {
         }
         SessionUpdate::AvailableCommandsUpdate { .. } => vec![],
         SessionUpdate::ConfigOptionUpdate(_) => vec![],
+        // Session title/timestamp metadata has no AHR SessionEvent equivalent.
+        // Decoding it is still required so a newer agent's notification does
+        // not abort the surrounding ACP stream.
+        SessionUpdate::SessionInfoUpdate(_) => vec![],
         SessionUpdate::CurrentModeUpdate { .. } => vec![],
         SessionUpdate::UsageUpdate(_) => vec![],
     }
@@ -551,10 +555,30 @@ fn classify_session_update_for_timing(update: &SessionUpdate) -> (&'static str, 
 mod tests {
     use super::*;
     use agent_client_protocol::{
-        PromptResponse, SessionId, SessionNotification, StopReason, TextContent, ToolCall,
-        ToolCallId, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+        PromptResponse, SessionId, SessionInfoUpdate, SessionNotification, StopReason, TextContent,
+        ToolCall, ToolCallId, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
     };
     use serde_json::json;
+
+    #[test]
+    fn test_translate_session_info_update_preserves_stream_without_ahr_event() {
+        let notification = SessionNotification {
+            session_id: SessionId("sess-123".into()),
+            update: SessionUpdate::SessionInfoUpdate(SessionInfoUpdate {
+                title: Some("Generated title".to_string()),
+                updated_at: Some("2026-07-12T04:00:00Z".to_string()),
+                meta: None,
+            }),
+            meta: None,
+        };
+
+        let events = acp_message_to_session_events(&AcpMessage::SessionUpdate(notification));
+
+        assert!(
+            events.is_empty(),
+            "session metadata has no AHR event equivalent"
+        );
+    }
 
     /// Verifies that AgentThoughtChunk translates to Thought SessionEvent.
     #[test]

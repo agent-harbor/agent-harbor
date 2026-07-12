@@ -336,6 +336,12 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         ],
     },
     CoveredPtySource {
+        // Branch M14 drives a real tmux session to prove the composed branch,
+        // sandbox, and agent command enters the expected working tree.
+        path: "crates/ah-cli/tests/branch_m14_e2e.rs",
+        filter_fragments: &["package(ah-cli)", "binary(branch_m14_e2e)"],
+    },
+    CoveredPtySource {
         path: "crates/ah-cli/tests/show_execution_remote_via_daemon.rs",
         filter_fragments: &[
             "package(ah-cli)",

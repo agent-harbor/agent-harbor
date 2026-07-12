@@ -47,6 +47,12 @@ server:
       # delegated prompt in its request body. Route that request to the
       # sub-agent cursor so the parent does not consume the sub-agent script.
       promptContains: 'You are a sub-agent. Create unit tests'
+    cleanup_agent:
+      llmApiStyle: openai
+      # Keep a disposable child running long enough for the parent to exercise
+      # interrupt_agent. Some Codex releases hang when asked to interrupt an
+      # already-completed child, so cancellation must target live work.
+      promptContains: 'You are a disposable sub-agent. Wait for cancellation.'
 
 timeline:
   # =============================================================
@@ -365,7 +371,8 @@ timeline:
       toolName: task
       toolCallId: codex-task-tests
       args:
-        fork_context: true
+        task_name: validation_tests
+        fork_turns: all
         message: >
           You are a sub-agent. Create unit tests for src/validate.rs.
 
@@ -389,11 +396,32 @@ timeline:
       toolName: wait_agent
       toolCallId: codex-wait-tests
       args:
-        targets:
-          - '${spawn_agent_id:codex-task-tests}'
         timeout_ms: 30000
       result: |
         [{"id":"${spawn_agent_id:codex-task-tests}","status":"completed","result":"Created tests/test_validate.rs with focused unit tests covering all three validation functions. All tests pass."}]
+      status: ok
+
+  # Codex 0.144 advertises a target-free wait_agent schema while its current
+  # collaboration runtime can still reject an empty target set. Synchronize on
+  # a worker-owned marker as well so the parent cannot race ahead and cancel a
+  # sibling before all delegated tool boundaries have been persisted.
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 40
+            content: |
+              I'll confirm the worker's completion marker before starting the
+              disposable cancellation probe.
+
+  - role: main_agent
+    agentToolUse:
+      toolName: runCmd
+      toolCallId: codex-await-tests-complete
+      args:
+        cmd: >
+          i=0; while [ ! -f .codex-validation-tests-complete ] && [ "$i" -lt 300 ];
+          do sleep 0.1; i=$((i + 1)); done; test -f .codex-validation-tests-complete
+      result: 'Validation sub-agent completion marker observed.'
       status: ok
 
   # =============================================================
@@ -554,7 +582,7 @@ timeline:
       toolName: runCmd
       toolCallId: codex-sub-run-tests
       args:
-        cmd: "cat <<'EOF'\nrunning 3 tests\ntest email_accepts_valid_address ... ok\ntest range_accepts_boundaries ... ok\ntest required_rejects_blank_values ... ok\n\ntest result: ok. 3 passed; 0 failed; 0 ignored\nEOF"
+        cmd: "cat <<'EOF'\nrunning 3 tests\ntest email_accepts_valid_address ... ok\ntest range_accepts_boundaries ... ok\ntest required_rejects_blank_values ... ok\n\ntest result: ok. 3 passed; 0 failed; 0 ignored\nEOF\ntouch .codex-validation-tests-complete"
       toolExecution:
         startTimeMs: 100
         events:
@@ -586,7 +614,7 @@ timeline:
     complete: true
 
   # =============================================================
-  # Step 10: Parent waits for sub-agent result and completes
+  # Step 10: Parent preserves the completed worker and interrupts live work
   # =============================================================
 
   - role: main_agent
@@ -594,17 +622,49 @@ timeline:
       - assistant:
           - relativeTime: 80
             content: |
-              The sub-agent completed successfully. I'll close that child
-              session before writing the final summary.
+              The test-writing sub-agent completed successfully. I'll preserve
+              that completed session and start a disposable child to exercise
+              cancellation safely before writing the final summary.
 
   - role: main_agent
     agentToolUse:
-      toolName: close_agent
-      toolCallId: codex-close-tests
+      toolName: task
+      toolCallId: codex-task-cleanup
       args:
-        target: '${spawn_agent_id:codex-task-tests}'
+        task_name: cleanup_probe
+        fork_turns: none
+        message: 'You are a disposable sub-agent. Wait for cancellation.'
+
+  - role: cleanup_agent
+    userInputs:
+      - relativeTime: 0
+        input: 'You are a disposable sub-agent. Wait for cancellation.'
+
+  - role: cleanup_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 30000
+            content: |
+              I am still running and waiting for the parent to cancel me.
+
+  - role: cleanup_agent
+    complete: true
+
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 40
+            content: |
+              The disposable child is running. I'll interrupt it now.
+
+  - role: main_agent
+    agentToolUse:
+      toolName: interrupt_agent
+      toolCallId: codex-interrupt-tests
+      args:
+        target: '${spawn_agent_id:codex-task-cleanup}'
       result: |
-        {"status":{"${spawn_agent_id:codex-task-tests}":{"completed":"Created tests/test_validate.rs with focused unit tests covering all three validation functions. All tests pass."}}}
+        {"status":{"${spawn_agent_id:codex-task-cleanup}":{"interrupted":"cancelled by parent"}}}
       status: ok
 
   - role: main_agent

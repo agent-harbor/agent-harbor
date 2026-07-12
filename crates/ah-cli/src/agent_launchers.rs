@@ -511,6 +511,28 @@ fn inherited_notification_socket() -> Option<String> {
         .filter(|socket| !socket.is_empty())
 }
 
+/// Route a child that cannot be network-interposed through the raw MITM's
+/// explicit HTTP proxy interface. Both cases are needed in practice: Grok is a
+/// static PIE, while current Nix Codex packages use a dynamic launcher that
+/// execs a statically linked Rust agent. The latter can still load the command
+/// trace shim in its launcher and tool subprocesses, but not around its own
+/// provider connections.
+fn append_raw_mitm_proxy_child_env(wrapper_args: &mut Vec<String>) {
+    for assignment in [
+        "HTTPS_PROXY=http://{mitm_addr}",
+        "HTTP_PROXY=http://{mitm_addr}",
+        "ALL_PROXY=http://{mitm_addr}",
+        "https_proxy=http://{mitm_addr}",
+        "http_proxy=http://{mitm_addr}",
+        "all_proxy=http://{mitm_addr}",
+        "NO_PROXY=localhost,127.0.0.1,::1",
+        "no_proxy=localhost,127.0.0.1,::1",
+    ] {
+        wrapper_args.push("--child-env-template".to_string());
+        wrapper_args.push(assignment.to_string());
+    }
+}
+
 fn recording_notification_socket(session_id: &str) -> String {
     inherited_notification_socket().unwrap_or_else(|| {
         let socket_path = request_capture_notification_socket(session_id);
@@ -999,21 +1021,15 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
         // Its CONNECT+HTTP/2 streaming path currently wedges the raw MITM before
         // the /v1/responses capture is published, so keep only Grok on HTTP/1.1.
         wrapper_args.push("--disable-http2".to_string());
-        for assignment in [
-            "HTTPS_PROXY=http://{mitm_addr}",
-            "HTTP_PROXY=http://{mitm_addr}",
-            "ALL_PROXY=http://{mitm_addr}",
-            "https_proxy=http://{mitm_addr}",
-            "http_proxy=http://{mitm_addr}",
-            "all_proxy=http://{mitm_addr}",
-            "NO_PROXY=localhost,127.0.0.1,::1",
-            "no_proxy=localhost,127.0.0.1,::1",
-        ] {
-            wrapper_args.push("--child-env-template".to_string());
-            wrapper_args.push(assignment.to_string());
-        }
+        append_raw_mitm_proxy_child_env(&mut wrapper_args);
     }
     if matches!(agent, AgentSoftware::Codex | AgentSoftware::CloudCodex) {
+        // Codex 0.144's Nix package launches a statically linked agent binary.
+        // Keep the native shim for its dynamic wrapper and tool subprocesses,
+        // but route the agent's own HTTPS/WebSocket transport through the MITM
+        // proxy because LD_PRELOAD cannot interpose a static executable.
+        append_raw_mitm_proxy_child_env(&mut wrapper_args);
+
         // Use the OpenAI-compatible provider origin so transparent capture has
         // a deterministic route and can intercept either HTTPS or WebSocket
         // Responses traffic. The key is intentionally non-secret: if redirect
@@ -2174,6 +2190,17 @@ mod tests {
             }),
             "Codex transparent capture must exercise the WebSocket-capable MITM path instead of forcing HTTP-only transport: {args:?}"
         );
+        for expected in [
+            "HTTPS_PROXY=http://{mitm_addr}",
+            "HTTP_PROXY=http://{mitm_addr}",
+            "NO_PROXY=localhost,127.0.0.1,::1",
+        ] {
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair[0] == "--child-env-template" && pair[1] == expected),
+                "static Codex must route provider traffic through the raw MITM proxy: {args:?}"
+            );
+        }
         assert!(
             args.windows(2)
                 .any(|pair| { pair[0] == "--native-hide-preload-skip-count" && pair[1] == "2" }),

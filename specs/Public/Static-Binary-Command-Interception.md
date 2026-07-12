@@ -1,7 +1,7 @@
 ---
 title: Static-Binary Command Interception (ptrace bootstrap for LD_PRELOAD-immune agents)
 status: Implemented (Linux x86_64) — grok-native GREEN
-last_updated: 2026-07-10
+last_updated: 2026-07-12
 ---
 
 <!-- cspell:ignore ptrace seccomp preload cdylib PT_INTERP DT_NEEDED execve posix_spawn statically vfork TPOFF arch_prctl procfs libc musl ctor initarray relro rt0 goroutine svc EndpointSecurity dyld interpose fishhook amfi entitlement notarize -->
@@ -282,47 +282,15 @@ Known Limitations); a future EndpointSecurity-based observer is a separate effor
   `0` undefined dynsyms, in CI (the single most error-prone constraint).
 - **ASLR:** `personality(ADDR_NO_RANDOMIZE)` for deterministic injection.
 
-## Milestone plan
+## Milestones
 
-> **Status (2026-07-10): SBI-M1..M5 implemented on x86_64-Linux; grok-native GREEN.**
-> The SBI-M4a comparison chose the **external ptrace execve-supervisor** over the
-> in-process seccomp `SIGSYS` handler (seccomp's filter-inherited/handler-reset
-> asymmetry kills or infinitely re-traps the rewritten `ah agent record` child). So
-> the shipped grok fix uses the supervisor (`ah agent static-supervise`), and the
-> injected static-shim substrate (SBI-M1..M3) is **retained as the general
-> in-process-hook capability** but is **not** on grok's path. Crates:
-> `ah-static-inject` (driver, ELF loader, `ExecSupervisor`, `elf_sniff`),
-> `ah-command-trace-shim-static` (the no-`DT_NEEDED` shim), and the
-> `ah agent static-supervise` subcommand.
-
-- **SBI-M1 — static shim variant.** Produce a `no_std`/no-`DT_NEEDED` build of the
-  command-trace shim's hook logic: own raw-syscall stubs, bump allocator, futex
-  sync, initial-exec TLS, `/proc/self/maps` walker. CI asserts `0 DT_NEEDED` / `0`
-  undefined dynsyms. Reuse `crates/stackable-hooks` primitives where possible.
-- **SBI-M2 — ptrace driver.** `fork`+`PTRACE_TRACEME`+`execve`, catch the
-  post-exec `SIGTRAP`, syscall-injection (`mmap`), `/proc/<pid>/mem` read/write,
-  register save/restore, `DT_INIT_ARRAY` INT3-trap ctor run, detach. Unit-tested
-  against a trivial static hello that records "ctor ran".
-- **SBI-M3 — static ELF loader.** Parse the shim `.so`'s `PT_LOAD`/`PT_TLS`/
-  `DT_*`, apply `R_X86_64_RELATIVE/GLOB_DAT/JUMP_SLOT/64/TPOFF64`, lay out TLS.
-- **SBI-M4a — syscall-interception layer (ON grok's critical path).** Catch a
-  static target's `execve`/`execveat` and rewrite it to
-  `ah agent record --passthrough -- <argv>`. Choose ONE mechanism (decision
-  pending): **(a) external ptrace execve-supervisor** — `ah` stays attached
-  (`PTRACE_O_TRACEEXEC`), rewrites tracee regs/argv at the exec stop; or **(b)
-  in-process seccomp `SIGSYS` handler** installed by the injected shim, solving
-  filter-inheritance-across-the-rewritten-exec. Proven by trapping+rewriting an
-  `execve` in a static test target so it runs the substituted program.
-- **SBI-M4b — wire into `ah` launch.** When the agent binary is detected
-  LD_PRELOAD-immune (no `PT_INTERP` / static-pie), route its launch through the
-  chosen mechanism instead of `LD_PRELOAD`; otherwise unchanged. Loud fallback to
-  ACP when ptrace permission is denied.
-- **SBI-M5 — green grok-native.** Un-`#[ignore]`
-  `remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs`; the marker +
-  daemon nonce land on the real remote FS; no regression to any other cell.
-- **SBI-M6 (optional) — raw file-syscall interposition.** Extend the trap to raw
-  file-mutating syscalls (`openat`/`unlinkat`/…) for a future agent that mutates the
-  FS without exec'ing a shell.
+Milestones (completed record + remaining work) are tracked in
+[Static-Binary-Command-Interception.milestones.org](Static-Binary-Command-Interception.milestones.org).
+Summary: the ptrace exec-supervisor (SBI-M1..M5) and the body-patch + seccomp-
+backstop hybrid (SBI-H1..H5, F1..F3) are implemented and green on x86_64-Linux —
+grok-native routes under both. The remaining items are the **aarch64 port** (SBI-A,
+the only item needing ARM64 hardware) and two small follow-ups (notifier
+write/`connect` rewrite; raw-syscall crate promotion).
 
 ## Acceptance
 

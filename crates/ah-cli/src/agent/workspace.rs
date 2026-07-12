@@ -345,6 +345,10 @@ impl WorkspacePrepareArgs {
                     None
                 };
 
+                provider
+                    .release_cleanup_ownership(&workspace.cleanup_token)
+                    .context("Failed to transfer restored workspace cleanup ownership")?;
+
                 return Ok(WorkspacePrepareOutput {
                     exec_path: workspace.exec_path.clone(),
                     working_copy: branch_mode.as_str().to_string(),
@@ -601,6 +605,16 @@ impl WorkspacePrepareArgs {
         } else {
             None
         };
+
+        // `WorkspacePrepareArgs::prepare` is the script-first handoff used by
+        // `ah branch create`: the provider is dropped as this function
+        // returns, while the reported workspace must remain usable by a later
+        // process. Explicitly transfer cleanup ownership to the returned token
+        // after every fallible setup step has succeeded. Providers without a
+        // drop-time cleanup safety net implement this as a no-op.
+        provider
+            .release_cleanup_ownership(&workspace.cleanup_token)
+            .context("Failed to transfer prepared workspace cleanup ownership")?;
 
         Ok(WorkspacePrepareOutput {
             exec_path: workspace.exec_path.clone(),

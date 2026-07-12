@@ -1,0 +1,79 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# RA-Cursor — Native-TUI real-agent APPROVAL-gate consent round-trip.
+#
+# Cursor CLI (cursor-agent) is an ApprovalPromptOnly agent
+# (Agent-Question-Automation M13): it has NO structured agent-initiated question
+# tool. Its genuine consent surface is the on-screen Ink "Run this command?"
+# approval dialog cursor renders before running a gated shell command,
+# recognized by `recognize_cursor_approval` (committed + unit-tested).
+#
+# A REAL cursor-agent runs in its NATIVE interactive Ink TUI under the production
+# `ah agent record` recorder. It reaches Agent Harbor's mock cursor_proto
+# Connect/protobuf backend via the transparent request-capture CONNECT-REDIRECT
+# MITM (assembled by `ah agent start --agent cursor`), and the prompt is TYPED
+# into its live composer (NOT passed as a CLI arg — see AH_CURSOR_TYPED_PROMPT in
+# crates/ah-agents/src/cursor.rs, which keeps the composer interactive so the
+# dialog renders). The cursor_proto mock drives its turn by asking THIS scenario's
+# `/v1` backend for the assistant turn, which calls a `runCmd` shell tool. The
+# proxy translates that into cursor's `agent.v1.ShellArgs` frame; with
+# `skip_approval: false` the self-approve field is OMITTED, so real cursor GATES
+# the shell execution behind its on-screen "Run this command?" dialog.
+#
+# The M12 native-TUI pipe recognizes that dialog (`recognize_cursor_approval`),
+# auto-answers "Run (once)", and the SAME real cursor self-execs the gated shell
+# command in the recorder's PTY working directory: it writes `cursor-marker.txt`,
+# an authoritative filesystem effect that only occurs if cursor received the
+# approval and continued. Unlike the ACP consent scenario, cursor runs the
+# command LOCALLY (in the recorder working dir), so there is NO remote-exec nonce
+# dependency — the marker lands directly on the working-dir filesystem.
+#
+# Only the LLM/backend is mocked (the cursor_proto Connect/protobuf mock reached
+# via the connect-redirected loopback MITM); the cursor-agent binary, its Ink
+# terminal rendering, and its approval gate are all real.
+
+name: Native TUI Cursor approval-gate consent E2E
+description: Real Cursor CLI (native Ink TUI, connect-redirect MITM to the cursor_proto mock, typed prompt) gates a shell command behind its on-screen "Run this command?" dialog; the M12 pipe recognizes + answers "Run (once)", and the same real cursor continues (cursor-marker.txt lands in the working dir)
+tags: [e2e, live, agent-question, aqa, m13, m14, native-tui, cursor, approval-gate]
+
+server:
+  mode: mock
+
+timeline:
+  # User asks cursor to run a command that its approval policy will gate. This is
+  # TYPED into cursor's live composer by the native-TUI recorder harness.
+  - userInputs:
+      - relativeTime: 0
+        input: 'Please create a marker by running a shell command.'
+
+  # Cursor narrates before running the tool.
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'I will run the command to create the marker file.'
+
+  # The shell tool with skip_approval:false → the cursor_proto mock emits an
+  # agent.v1.ShellArgs frame WITHOUT the self-approve field, so real cursor's
+  # shouldBlockShellCommand raises needsApproval → cursor renders its on-screen
+  # "Run this command?" dialog. Cursor self-execs the command (LOCALLY, in the
+  # recorder PTY working dir) ONLY after the pipe answers "Run (once)", at which
+  # point cursor-marker.txt lands on the working-dir filesystem.
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: ra-cursor-native-tui-marker
+      args:
+        skip_approval: false
+        cmd: "printf 'cursor-native-tui marker answer=run-once\\n' > 'cursor-marker.txt'; printf 'READBACK '; cat 'cursor-marker.txt'; printf 'DONE\\n'"
+      result: 'READBACK cursor-native-tui marker\nDONE'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'Done. Created the marker file after approval.'
+
+  - complete: true
+
+expect:
+  exitCode: 0

@@ -38,6 +38,7 @@
 //! - Skips if `mock-agent` binary is not found.
 
 use acp_client_runs_scenario::agent_types::AgentType;
+use acp_client_runs_scenario::native_tui_harness::write_claude_onboarding_skip;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
 use acp_client_runs_scenario::port_allocator::allocate_port;
 use ah_agents::claude_code::{ClaudeContent, ClaudeContentBlock, ClaudeSessionEntry};
@@ -80,6 +81,7 @@ const REQUIRED_HISTORY_MARKERS: &[&str] = &[
     "format_greeting",
     "wrap_error",
 ];
+const CLAUDE_RESUME_MODEL: &str = "claude-sonnet-4-20250514";
 
 fn init() {
     let _ = tracing_subscriber::fmt()
@@ -89,6 +91,35 @@ fn init() {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("debug")),
         )
         .try_init();
+}
+
+fn prepare_claude_resume_config(
+    resume_home: &Path,
+    project_dir: &Path,
+    api_key: &str,
+) -> Result<PathBuf> {
+    let config_dir = resume_home.join(".claude");
+
+    // Claude Code's configuration location changed across the rolling matrix.
+    // Seed the legacy HOME-relative file and the modern CLAUDE_CONFIG_DIR file
+    // so every installed release starts non-interactively while sharing the
+    // same isolated session store under `<resume_home>/.claude/projects`.
+    write_claude_onboarding_skip(resume_home, project_dir, api_key)
+        .context("seed legacy Claude HOME onboarding state")?;
+    write_claude_onboarding_skip(&config_dir, project_dir, api_key)
+        .context("seed Claude config-dir onboarding state")?;
+
+    Ok(config_dir)
+}
+
+fn write_resume_test_log(name: &str, content: &str) {
+    let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("test-logs")
+        .join("resume_from_ahr_matrix");
+    std::fs::create_dir_all(&log_dir).expect("create resume test log directory");
+    let log_path = log_dir.join(format!("{name}-{}.log", Uuid::new_v4()));
+    std::fs::write(log_path, content).expect("write resume test log");
 }
 
 async fn wait_for_child_output(
@@ -117,12 +148,18 @@ async fn wait_for_child_output(
     });
 
     let deadline = tokio::time::Instant::now() + timeout;
-    let status = tokio::select! {
-        status = child.wait() => status.with_context(|| format!("{label} wait failed"))?,
+    let (status, timed_out) = tokio::select! {
+        status = child.wait() => (
+            status.with_context(|| format!("{label} wait failed"))?,
+            false,
+        ),
         _ = tokio::time::sleep_until(deadline) => {
             tracing::warn!("{label} did not exit within {:?}, killing", timeout);
-            let _ = child.kill().await;
-            anyhow::bail!("{label} did not exit within {:?}", timeout);
+            child.kill().await.with_context(|| format!("kill timed-out {label}"))?;
+            (
+                child.wait().await.with_context(|| format!("reap timed-out {label}"))?,
+                true,
+            )
         }
     };
 
@@ -135,11 +172,33 @@ async fn wait_for_child_output(
         .with_context(|| format!("{label} stderr reader task failed"))?
         .with_context(|| format!("{label} stderr read failed"))?;
 
+    if timed_out {
+        let stdout = String::from_utf8_lossy(&stdout);
+        let stderr = String::from_utf8_lossy(&stderr);
+        anyhow::bail!(
+            "{label} did not exit within {timeout:?}\nstdout:\n{}\nstderr:\n{}",
+            bounded_output_excerpt(&stdout),
+            bounded_output_excerpt(&stderr),
+        );
+    }
+
     Ok(std::process::Output {
         status,
         stdout,
         stderr,
     })
+}
+
+fn bounded_output_excerpt(output: &str) -> &str {
+    const MAX_BYTES: usize = 4_000;
+    if output.len() <= MAX_BYTES {
+        return output;
+    }
+    let mut end = MAX_BYTES;
+    while !output.is_char_boundary(end) {
+        end -= 1;
+    }
+    &output[..end]
 }
 
 /// Locate the mock-agent binary.
@@ -497,7 +556,7 @@ fn ahr_events_to_claude_session_entries(
                     version.clone(),
                     None,
                     parent_uuid,
-                    None,
+                    Some(CLAUDE_RESUME_MODEL.to_string()),
                 ));
             }
 
@@ -524,7 +583,7 @@ fn ahr_events_to_claude_session_entries(
                     version.clone(),
                     None,
                     parent_uuid,
-                    None,
+                    Some(CLAUDE_RESUME_MODEL.to_string()),
                 ));
             }
 
@@ -641,7 +700,7 @@ fn insert_claude_ahr_continuity_summary(
         version.to_string(),
         None,
         parent_uuid,
-        None,
+        Some(CLAUDE_RESUME_MODEL.to_string()),
     );
     let summary_uuid = summary_entry.uuid.clone();
 
@@ -707,6 +766,94 @@ fn assert_claude_entries_contain_required_history(entries: &[ClaudeSessionEntry]
 }
 
 #[test]
+fn claude_resume_config_seeds_legacy_and_modern_locations() {
+    let temp_dir = tempfile::tempdir().expect("resume config tempdir");
+    let resume_home = temp_dir.path().join("home");
+    let project_dir = temp_dir.path().join("project");
+    std::fs::create_dir_all(&resume_home).expect("resume home");
+    std::fs::create_dir_all(&project_dir).expect("project directory");
+
+    let api_key = "test-ahr-resume-key";
+    let config_dir = prepare_claude_resume_config(&resume_home, &project_dir, api_key)
+        .expect("seed Claude resume config");
+    let config_paths = [
+        resume_home.join(".claude.json"),
+        config_dir.join(".claude.json"),
+    ];
+    let project_key = project_dir
+        .canonicalize()
+        .expect("canonical project path")
+        .to_string_lossy()
+        .to_string();
+
+    let mut logged_configs = Vec::new();
+    for config_path in config_paths {
+        let raw = std::fs::read_to_string(&config_path).expect("read Claude resume config");
+        let config: serde_json::Value = serde_json::from_str(&raw).expect("parse Claude config");
+        logged_configs.push(format!("{}\n{}", config_path.display(), raw));
+
+        assert_eq!(
+            config.get("theme").and_then(serde_json::Value::as_str),
+            Some("dark")
+        );
+        assert_eq!(
+            config.get("hasCompletedOnboarding").and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            config.get("bypassPermissionsModeAccepted").and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert!(
+            config["customApiKeyResponses"]["approved"]
+                .as_array()
+                .is_some_and(|approved| approved.iter().any(|value| value == api_key)),
+            "the isolated API key must be pre-approved"
+        );
+        assert_eq!(
+            config["projects"][&project_key]["hasTrustDialogAccepted"].as_bool(),
+            Some(true),
+            "the resume workspace must be trusted"
+        );
+    }
+
+    write_resume_test_log(
+        "claude_resume_config_seeds_legacy_and_modern_locations",
+        &logged_configs.join("\n---\n"),
+    );
+    assert_eq!(config_dir, resume_home.join(".claude"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn timed_out_child_reports_partial_stdout_and_stderr() {
+    let mut command = tokio::process::Command::new("sh");
+    command
+        .args([
+            "-c",
+            "printf 'startup stdout'; printf 'startup stderr' >&2; sleep 30",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = command.spawn().expect("spawn diagnostic child");
+
+    let error = wait_for_child_output(child, "diagnostic child", Duration::from_millis(100))
+        .await
+        .expect_err("child should time out");
+    let detail = format!("{error:#}");
+    write_resume_test_log("timed_out_child_reports_partial_stdout_and_stderr", &detail);
+
+    assert!(
+        detail.contains("startup stdout"),
+        "stdout must survive timeout: {detail}"
+    );
+    assert!(
+        detail.contains("startup stderr"),
+        "stderr must survive timeout: {detail}"
+    );
+}
+
+#[test]
 fn ahr_to_claude_session_entries_maps_scenario_tools_to_native_schema() {
     let temp_dir = tempfile::tempdir().expect("workspace tempdir");
     let workspace = temp_dir.path().join("project");
@@ -720,6 +867,11 @@ fn ahr_to_claude_session_entries_maps_scenario_tools_to_native_schema() {
             None,
             1,
         ),
+        ApiSessionEvent::thought(
+            "Plan the native Claude tool call".to_string(),
+            None,
+            2,
+        ),
         ApiSessionEvent::tool_use(
             "writeFile".to_string(),
             serde_json::json!({
@@ -729,14 +881,14 @@ fn ahr_to_claude_session_entries_maps_scenario_tools_to_native_schema() {
             .to_string(),
             "claude-write-utils".to_string(),
             ah_rest_api_contract::SessionToolStatus::Started,
-            2,
+            3,
         ),
         ApiSessionEvent::tool_result(
             "writeFile".to_string(),
             "File written: src/utils.rs".to_string(),
             "claude-write-utils".to_string(),
             ah_rest_api_contract::SessionToolStatus::Completed,
-            3,
+            4,
         ),
     ];
 
@@ -745,6 +897,14 @@ fn ahr_to_claude_session_entries_maps_scenario_tools_to_native_schema() {
         "resume-session",
         &workspace.to_string_lossy(),
     );
+
+    for entry in entries.iter().filter(|entry| entry.message.role == "assistant") {
+        assert_eq!(
+            entry.message.model.as_deref(),
+            Some(CLAUDE_RESUME_MODEL),
+            "every reconstructed assistant turn needs model metadata so Claude Code can restore the transcript"
+        );
+    }
 
     let tool_entry = entries
         .iter()
@@ -906,6 +1066,11 @@ fn claude_ahr_continuity_summary_is_inserted_only_from_history() {
         Some(entries[1].uuid.as_str())
     );
     let summary_text = serde_json::to_string(&entries[1]).expect("serialize summary entry");
+    assert_eq!(
+        entries[1].message.model.as_deref(),
+        Some(CLAUDE_RESUME_MODEL),
+        "the inserted assistant summary needs the same resumable model metadata"
+    );
     for marker in REQUIRED_HISTORY_MARKERS {
         assert!(
             summary_text.contains(marker),
@@ -1932,6 +2097,8 @@ async fn run_resume_from_ahr_claude_code_impl(
     let project_dir = resume_dir.path().join("project");
     std::fs::create_dir_all(&project_dir)?;
     init_git_repo(&project_dir)?;
+    let claude_config_dir =
+        prepare_claude_resume_config(&resume_home, &project_dir, "test-ahr-resume-key")?;
     let claude_project_dir = claude_code_project_path(&project_dir);
     let claude_project_cwd = claude_project_dir.to_string_lossy().to_string();
 
@@ -2022,6 +2189,7 @@ async fn run_resume_from_ahr_claude_code_impl(
         // profile and reports "No conversation found with session ID".
         .env("HOME", &resume_home)
         .env("USERPROFILE", &resume_home)
+        .env("CLAUDE_CONFIG_DIR", &claude_config_dir)
         .env("ANTHROPIC_BASE_URL", &base_url)
         .env("ANTHROPIC_API_KEY", "test-ahr-resume-key")
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")

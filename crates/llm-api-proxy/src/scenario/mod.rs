@@ -146,6 +146,7 @@ use uuid::Uuid;
 /// Scenario player for deterministic playback
 pub struct ScenarioPlayer {
     config: Arc<RwLock<ProxyConfig>>,
+    agent_requests_dir: Option<PathBuf>,
     pub scenarios: Vec<ScenarioRecord>,
     active_sessions: HashMap<String, ScenarioSession>,
     prompt_cache_roles: HashMap<String, String>,
@@ -238,7 +239,10 @@ fn extract_prompt_candidates_from_payload(payload: &JsonValue) -> Vec<String> {
     if let Some(input_items) = payload.get("input").and_then(|v| v.as_array()) {
         let mut candidates = Vec::new();
         for item in input_items.iter().rev() {
-            if openai_responses_message_role(item) == Some("user") {
+            let is_user_message = openai_responses_message_role(item) == Some("user");
+            let is_agent_message =
+                item.get("type").and_then(JsonValue::as_str) == Some("agent_message");
+            if is_user_message || is_agent_message {
                 if let Some(content) = item.get("content") {
                     for candidate in extract_prompt_candidates_from_content(content) {
                         push_unique_nonempty(&mut candidates, candidate);
@@ -259,6 +263,21 @@ fn openai_responses_message_role(item: &JsonValue) -> Option<&str> {
         None | Some("message") => Some(role),
         _ => None,
     }
+}
+
+/// Return the last conversational message, ignoring metadata-only system
+/// messages appended after it.
+///
+/// Claude Code 2.1.207 started appending a `role: "system"` item containing
+/// agent/skill metadata after the user message (and after later tool-result
+/// messages). That item does not change which participant must speak next. The
+/// scenario player therefore has to classify and extract from the last
+/// non-system message instead of assuming `messages.last()` is conversational.
+fn last_non_system_message(messages: &[JsonValue]) -> Option<&JsonValue> {
+    messages
+        .iter()
+        .rev()
+        .find(|message| message.get("role").and_then(JsonValue::as_str) != Some("system"))
 }
 
 fn extract_text_from_content(content: &JsonValue) -> Option<String> {
@@ -332,6 +351,7 @@ fn spawn_agent_id_from_output(output: &JsonValue) -> Option<String> {
         JsonValue::Object(object) => object
             .get("agent_id")
             .or_else(|| object.get("id"))
+            .or_else(|| object.get("task_name"))
             .and_then(|value| value.as_str())
             .map(str::to_string),
         JsonValue::String(text) => serde_json::from_str::<JsonValue>(text)
@@ -350,6 +370,10 @@ fn extract_text_parts_from_content(content: &JsonValue) -> Vec<String> {
         let mut texts = Vec::new();
         for part in parts {
             if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
+                texts.push(text.to_string());
+                continue;
+            }
+            if let Some(text) = part.get("encrypted_content").and_then(|t| t.as_str()) {
                 texts.push(text.to_string());
                 continue;
             }
@@ -421,12 +445,27 @@ fn canonicalize_json_value(value: &JsonValue) -> JsonValue {
     }
 }
 
+/// Return the tool catalog declared by an agent request.
+///
+/// Most HTTP clients put `tools` at the request root. Codex WebSocket clients
+/// starting with 0.144 send the catalog once in their `generate: false` warmup,
+/// nested on a developer input item, and omit it from subsequent turns on the
+/// same connection. Treat both representations as the same declaration so
+/// validation and fixture capture do not depend on the transport optimization.
+pub fn declared_tool_definitions(request_body: &JsonValue) -> Option<&Vec<JsonValue>> {
+    request_body.get("tools").and_then(JsonValue::as_array).or_else(|| {
+        request_body.get("input").and_then(JsonValue::as_array).and_then(|input| {
+            input.iter().find_map(|item| item.get("tools").and_then(JsonValue::as_array))
+        })
+    })
+}
+
 /// Extract and canonicalize the *tool definitions* from a captured request
 /// body — the sole material content of an agent-request fixture.
 ///
 /// The request envelope (`system` prompt, `messages`, sampling params,
 /// `anthropic_beta`, `metadata`, `stream`, …) is discarded entirely; only the
-/// `tools`/`functions` array survives, keeping each tool's name + description +
+/// declared tool array survives, keeping each tool's name + description +
 /// schema (`input_schema`/`parameters`). Each tool is canonicalized
 /// ([`canonicalize_json_value`]: keys sorted, `cache_control` stripped) and the
 /// tools are sorted by [`ToolProfiles::canonical_capability_name`] so alias
@@ -437,7 +476,7 @@ fn canonicalize_json_value(value: &JsonValue) -> JsonValue {
 pub fn canonical_tool_definitions(request_body: &JsonValue) -> Option<JsonValue> {
     use crate::scenario::tool_profiles::{DeclaredTools, ToolProfiles};
 
-    let tools = request_body.get("tools").and_then(|t| t.as_array())?;
+    let tools = declared_tool_definitions(request_body)?;
     if tools.is_empty() {
         return None;
     }
@@ -598,7 +637,7 @@ pub fn capture_agent_request(
 impl ScenarioPlayer {
     /// Create a new scenario player
     pub async fn new(config: Arc<RwLock<ProxyConfig>>) -> Result<Self> {
-        let (scenario_records, workspace_root) = {
+        let (scenario_records, workspace_root, agent_requests_dir) = {
             let config_guard = config.read().await;
             let mut sources = Vec::new();
             if let Some(scenario_dir) = &config_guard.scenario.scenario_dir {
@@ -608,11 +647,12 @@ impl ScenarioPlayer {
                 sources.push(ScenarioSource::File(PathBuf::from(scenario_file)));
             }
             let scenario_defines = config_guard.scenario.scenario_defines.clone();
+            let agent_requests_dir = config_guard.scenario.agent_requests_dir.clone();
             drop(config_guard);
             let workspace_root =
                 Self::workspace_root_from_scenario_defines(scenario_defines.as_deref());
             if sources.is_empty() {
-                (Vec::new(), workspace_root)
+                (Vec::new(), workspace_root, agent_requests_dir)
             } else {
                 let symbols = scenario_defines
                     .as_ref()
@@ -623,7 +663,7 @@ impl ScenarioPlayer {
                         message: format!("Failed to load scenarios: {}", e),
                     })?
                     .into_records();
-                (records, workspace_root)
+                (records, workspace_root, agent_requests_dir)
             }
         };
         for record in &scenario_records {
@@ -636,6 +676,7 @@ impl ScenarioPlayer {
 
         Ok(Self {
             config,
+            agent_requests_dir,
             scenarios: scenario_records,
             active_sessions: HashMap::new(),
             prompt_cache_roles: HashMap::new(),
@@ -678,6 +719,16 @@ impl ScenarioPlayer {
         }
 
         None
+    }
+
+    /// Log a transport-level request that does not advance scenario playback.
+    ///
+    /// Some transports send metadata-only requests before the conversational
+    /// turn. In particular, Codex WebSocket clients declare their tool catalog
+    /// in a `generate: false` warmup. Those requests still belong in raw
+    /// request captures even though they must not consume a scenario step.
+    pub async fn log_observed_request(&self, request: &ProxyRequest) -> Result<()> {
+        self.log_request(request).await
     }
 
     /// Play a request using scenario playback (implements the full mock server algorithm)
@@ -835,7 +886,7 @@ impl ScenarioPlayer {
 
         let valid_tools = self.tool_profiles.valid_tools_for_agent_type(agent_type_enum);
 
-        if Self::agent_request_archive_override_set() {
+        if self.agent_request_archive_override_set() {
             self.save_agent_request(
                 request_body,
                 "observed_tools",
@@ -887,8 +938,14 @@ impl ScenarioPlayer {
         Ok(())
     }
 
-    fn agent_request_archive_override_set() -> bool {
-        std::env::var_os("LLM_API_PROXY_AGENT_REQUESTS_DIR").is_some_and(|dir| !dir.is_empty())
+    fn configured_agent_requests_dir(&self) -> Option<PathBuf> {
+        self.agent_requests_dir.clone()
+    }
+
+    fn agent_request_archive_override_set(&self) -> bool {
+        self.configured_agent_requests_dir().is_some()
+            || std::env::var_os("LLM_API_PROXY_AGENT_REQUESTS_DIR")
+                .is_some_and(|dir| !dir.is_empty())
     }
 
     /// Handle FORCE_TOOLS_VALIDATION_FAILURE environment variable for tool changes tracking
@@ -1222,10 +1279,13 @@ impl ScenarioPlayer {
                 .unwrap_or_else(|| config_agent_version.to_string())
         };
 
-        // Resolve the single canonical fixture root (env override for scratch
-        // captures, else the repo's `agent-requests/`); see
-        // [`agent_requests_base_dir`].
-        let base_dir = agent_requests_base_dir()?;
+        // An explicit per-proxy destination keeps embedded tests isolated from
+        // one another. CLI processes continue to use the environment override
+        // and canonical repository fallback from `agent_requests_base_dir`.
+        let base_dir = match self.configured_agent_requests_dir() {
+            Some(path) => path,
+            None => agent_requests_base_dir()?,
+        };
 
         // Get agent type from config for directory structure
         let agent_type = {
@@ -2477,8 +2537,8 @@ impl ScenarioSession {
                 message: "No messages found in request payload".to_string(),
             })?;
 
-        let last_message = messages.last().ok_or_else(|| Error::Scenario {
-            message: "Empty messages array".to_string(),
+        let last_message = last_non_system_message(messages).ok_or_else(|| Error::Scenario {
+            message: "No non-system messages found".to_string(),
         })?;
 
         if request.client_format == crate::converters::ApiFormat::OpenAIResponses {
@@ -2548,8 +2608,8 @@ impl ScenarioSession {
                 message: "No messages found in request payload".to_string(),
             })?;
 
-        let last_message = messages.last().ok_or_else(|| Error::Scenario {
-            message: "Empty messages array".to_string(),
+        let last_message = last_non_system_message(messages).ok_or_else(|| Error::Scenario {
+            message: "No non-system messages found".to_string(),
         })?;
 
         // Responses API items have "type" field for item type (message, function_call_output, etc.)
@@ -2607,8 +2667,8 @@ impl ScenarioSession {
                 message: "No messages found in request payload".to_string(),
             })?;
 
-        let last_message = messages.last().ok_or_else(|| Error::Scenario {
-            message: "Empty messages array".to_string(),
+        let last_message = last_non_system_message(messages).ok_or_else(|| Error::Scenario {
+            message: "No non-system messages found".to_string(),
         })?;
 
         // Handle Responses API format where tool results come as
@@ -3069,8 +3129,11 @@ impl ScenarioSession {
             });
         }
 
-        // Get the last message
-        let last_message = messages.last().unwrap();
+        // A provider may append metadata-only system messages after the real
+        // conversational item. Those must not mask a user prompt or tool result.
+        let last_message = last_non_system_message(messages).ok_or_else(|| Error::Scenario {
+            message: "No non-system messages found in request".to_string(),
+        })?;
 
         // Handle Responses API format where items have "type" field
         if request.client_format == crate::converters::ApiFormat::OpenAIResponses {
@@ -5101,6 +5164,10 @@ timeline:
                                 {"type": "text", "text": "agentId: child"}
                             ]
                         }]
+                    },
+                    {
+                        "role": "system",
+                        "content": "Available agent types and skills for this turn"
                     }
                 ]
             }),
@@ -5136,24 +5203,30 @@ timeline:
             client_format: crate::converters::ApiFormat::Anthropic,
             mode: crate::proxy::ProxyMode::Scenario,
             payload: serde_json::json!({
-                "messages": [{
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": "<system-reminder>\nUse the available skills when appropriate.\n</system-reminder>"
-                        },
-                        {
-                            "type": "text",
-                            "text": "<system-reminder>\ncurrentDate: 2026-05-05\n</system-reminder>"
-                        },
-                        {
-                            "type": "text",
-                            "text": CLAUDE_MULTI_BLOCK_PROMPT,
-                            "cache_control": {"type": "ephemeral"}
-                        }
-                    ]
-                }],
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": "<system-reminder>\nUse the available skills when appropriate.\n</system-reminder>"
+                            },
+                            {
+                                "type": "text",
+                                "text": "<system-reminder>\ncurrentDate: 2026-05-05\n</system-reminder>"
+                            },
+                            {
+                                "type": "text",
+                                "text": CLAUDE_MULTI_BLOCK_PROMPT,
+                                "cache_control": {"type": "ephemeral"}
+                            }
+                        ]
+                    },
+                    {
+                        "role": "system",
+                        "content": "Available agent types and skills for this turn"
+                    }
+                ],
                 "stream": streaming
             }),
             headers: std::collections::HashMap::new(),
@@ -5563,6 +5636,13 @@ timeline:
         );
         let mut session = make_session(None);
         let request = claude_multi_block_user_request(true);
+
+        assert_eq!(
+            session
+                .analyze_agent_expectation(&request)
+                .expect("trailing system metadata must not mask the user prompt"),
+            AgentExpectation::AssistantResponse
+        );
 
         let response = session
             .find_response_for_user_input(
@@ -6181,8 +6261,6 @@ timeline:
       toolName: wait_agent
       toolCallId: codex-wait-tests
       args:
-        targets:
-          - '${spawn_agent_id:codex-task-tests}'
         timeout_ms: 30000
   - role: main_agent
     llmResponse:
@@ -6206,7 +6284,7 @@ timeline:
                 "input": [{
                     "type": "function_call_output",
                     "call_id": "codex-task-tests",
-                    "output": "{\"agent_id\":\"agent-123\",\"nickname\":\"Tests\"}"
+                    "output": "{\"task_name\":\"/root/validation_tests\"}"
                 }]
             }),
             headers: std::collections::HashMap::new(),
@@ -6238,15 +6316,11 @@ timeline:
                 .expect("function_call arguments should be a JSON string"),
         )
         .expect("function_call arguments should parse");
-        assert_eq!(arguments["targets"], serde_json::json!(["agent-123"]));
-        assert_eq!(arguments["timeout_ms"], serde_json::json!(30000));
         assert!(
-            !wait_call["arguments"]
-                .as_str()
-                .expect("function_call arguments should be a JSON string")
-                .contains("${spawn_agent_id:"),
-            "dynamic placeholder must not leak to Codex: {wait_call:#?}"
+            arguments.get("targets").is_none(),
+            "current wait_agent schema waits for any mailbox update: {arguments}"
         );
+        assert_eq!(arguments["timeout_ms"], serde_json::json!(30000));
 
         let request = ProxyRequest {
             client_format: crate::converters::ApiFormat::OpenAIResponses,
@@ -6255,7 +6329,7 @@ timeline:
                 "input": [{
                     "type": "function_call_output",
                     "call_id": "codex-wait-tests",
-                    "output": "{\"status\":{\"agent-123\":{\"completed\":\"ok\"}},\"timed_out\":false}"
+                    "output": "{\"status\":{\"/root/validation_tests\":{\"completed\":\"ok\"}},\"timed_out\":false}"
                 }]
             }),
             headers: std::collections::HashMap::new(),
@@ -6287,7 +6361,10 @@ timeline:
                 .expect("function_call arguments should be a JSON string"),
         )
         .expect("function_call arguments should parse");
-        assert_eq!(arguments["target"], serde_json::json!("agent-123"));
+        assert_eq!(
+            arguments["target"],
+            serde_json::json!("/root/validation_tests")
+        );
         assert!(
             !close_call["arguments"]
                 .as_str()
@@ -6463,6 +6540,7 @@ timeline:
         let config = Arc::new(RwLock::new(crate::config::ProxyConfig::default()));
         ScenarioPlayer {
             config,
+            agent_requests_dir: None,
             scenarios: Vec::new(),
             active_sessions: HashMap::new(),
             prompt_cache_roles: HashMap::new(),
@@ -6519,6 +6597,36 @@ timeline:
                 "required": ["path"]
             }
         })
+    }
+
+    /// Codex 0.144 moved its WebSocket tool catalog from the request root to a
+    /// developer input on the one-time warmup frame. The captured fixture must
+    /// remain identical across the HTTP and WebSocket representations.
+    #[test]
+    fn test_fixture_extracts_codex_websocket_warmup_tools() {
+        let top_level =
+            request_with_tools(serde_json::json!([bash_tool(), read_tool()]), "system", 0.0);
+        let warmup = serde_json::json!({
+            "generate": false,
+            "input": [{
+                "role": "developer",
+                "tools": [bash_tool(), read_tool()]
+            }]
+        });
+
+        assert_eq!(
+            canonical_tool_definitions(&warmup),
+            canonical_tool_definitions(&top_level),
+            "nested WebSocket warmup tools should produce the canonical fixture"
+        );
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let fixture = dir.path().join("tools.json");
+        assert!(
+            write_tool_definitions_fixture(&fixture, &warmup).expect("capture warmup tools"),
+            "a warmup tool catalog should create a fixture"
+        );
+        assert!(fixture.exists());
     }
 
     /// Verifies a captured request whose system prompt, sampling params, and
@@ -9175,6 +9283,55 @@ timeline: []
         };
         let role = player.identify_role(&request, &scenario);
         assert_eq!(role, Some("helper".to_string()));
+    }
+
+    #[test]
+    fn identify_role_prompt_contains_checks_codex_agent_message_payload() {
+        let player = make_player();
+        let scenario = parse_scenario(
+            r#"
+name: codex_agent_message_role
+server:
+  mode: mock
+  llmApiStyle: openai
+  roles:
+    main_agent:
+      llmApiStyle: openai
+    sub_agent:
+      llmApiStyle: openai
+      promptContains: "You are a sub-agent. Create unit tests"
+timeline: []
+"#,
+        );
+        let request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAIResponses,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "input": [{
+                    "type": "agent_message",
+                    "author": "/root",
+                    "recipient": "/root/validation_tests",
+                    "content": [{
+                        "type": "input_text",
+                        "text": "Message Type: NEW_TASK\nTask name: /root/validation_tests\nPayload:\n"
+                    }, {
+                        "type": "encrypted_content",
+                        "encrypted_content": "You are a sub-agent. Create unit tests for src/validate.rs."
+                    }]
+                }]
+            }),
+            headers: std::collections::HashMap::from([(
+                "authorization".to_string(),
+                "Bearer test-key-main_agent".to_string(),
+            )]),
+            request_id: "codex-agent-message-role".to_string(),
+            streaming: true,
+        };
+
+        assert_eq!(
+            player.identify_role(&request, &scenario),
+            Some("sub_agent".to_string())
+        );
     }
 
     #[test]

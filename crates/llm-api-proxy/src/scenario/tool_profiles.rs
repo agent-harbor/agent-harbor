@@ -373,6 +373,11 @@ impl ToolProfiles {
                 name: "wait_agent".to_string(),
                 args: scenario_args.clone(),
             }),
+            "interrupt_agent" => Some(super::ToolCall {
+                id,
+                name: "interrupt_agent".to_string(),
+                args: scenario_args.clone(),
+            }),
             "close_agent" => Some(super::ToolCall {
                 id,
                 name: "close_agent".to_string(),
@@ -1338,6 +1343,7 @@ if not path.exists():
         codex_tools.insert("send_input".to_string());
         codex_tools.insert("spawn_agent".to_string());
         codex_tools.insert("wait_agent".to_string());
+        codex_tools.insert("interrupt_agent".to_string());
         codex_tools.insert("close_agent".to_string());
         // Keep legacy names for backward compat with older codex versions
         codex_tools.insert("write_file".to_string());
@@ -1425,6 +1431,8 @@ if not path.exists():
                     ("subagent_type".to_string(), "agent_type".to_string()),
                     ("agent_type".to_string(), "agent_type".to_string()),
                     ("fork_context".to_string(), "fork_context".to_string()),
+                    ("task_name".to_string(), "task_name".to_string()),
+                    ("fork_turns".to_string(), "fork_turns".to_string()),
                 ]
                 .into_iter()
                 .collect(),
@@ -3080,16 +3088,28 @@ mod tests {
     #[test]
     fn codex_manager_tools_map_as_passthrough_and_are_valid() {
         let profiles = ToolProfiles::new();
-        let wait_args = HashMap::from([
-            (
-                "targets".to_string(),
-                serde_yaml::Value::Sequence(vec![string_arg("agent-123")]),
-            ),
-            (
-                "timeout_ms".to_string(),
-                serde_yaml::Value::Number(serde_yaml::Number::from(30_000)),
-            ),
+        let spawn_args = HashMap::from([
+            ("task_name".to_string(), string_arg("validation_tests")),
+            ("message".to_string(), string_arg("Create validation tests")),
+            ("fork_turns".to_string(), string_arg("all")),
         ]);
+        let call = profiles
+            .map_tool_call_with_id(
+                AgentSoftware::Codex,
+                "task",
+                &spawn_args,
+                Some("codex-task-tests"),
+            )
+            .expect("task should map to spawn_agent for Codex");
+
+        assert_eq!(call.id, "codex-task-tests");
+        assert_eq!(call.name, "spawn_agent");
+        assert_eq!(call.args, spawn_args);
+
+        let wait_args = HashMap::from([(
+            "timeout_ms".to_string(),
+            serde_yaml::Value::Number(serde_yaml::Number::from(30_000)),
+        )]);
 
         let call = profiles
             .map_tool_call_with_id(
@@ -3108,24 +3128,24 @@ mod tests {
             "Codex valid-tools profile must include wait_agent"
         );
 
-        let close_args = HashMap::from([("target".to_string(), string_arg("agent-123"))]);
+        let interrupt_args = HashMap::from([("target".to_string(), string_arg("agent-123"))]);
         let call = profiles
             .map_tool_call_with_id(
                 AgentSoftware::Codex,
-                "close_agent",
-                &close_args,
-                Some("codex-close-tests"),
+                "interrupt_agent",
+                &interrupt_args,
+                Some("codex-interrupt-tests"),
             )
-            .expect("close_agent should map for Codex");
+            .expect("interrupt_agent should map for Codex");
 
-        assert_eq!(call.id, "codex-close-tests");
-        assert_eq!(call.name, "close_agent");
-        assert_eq!(call.args, close_args);
+        assert_eq!(call.id, "codex-interrupt-tests");
+        assert_eq!(call.name, "interrupt_agent");
+        assert_eq!(call.args, interrupt_args);
         assert!(
             profiles
                 .valid_tools_for_agent_type(AgentSoftware::Codex)
-                .contains("close_agent"),
-            "Codex valid-tools profile must include close_agent"
+                .contains("interrupt_agent"),
+            "Codex valid-tools profile must include interrupt_agent"
         );
     }
 

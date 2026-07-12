@@ -52,6 +52,7 @@ use uuid::Uuid;
 use super::{
     DEFAULT_POLL_INTERVAL, IncrementalJsonlParser, SessionEntryType, SessionFileEvent,
     SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
+    reopen_session_file_if_size_changed,
 };
 
 // Re-export Claude session entry types for parsing
@@ -364,7 +365,29 @@ impl ClaudeCodeSessionWatcher {
 
             match file.read(&mut buffer).await {
                 Ok(0) => {
-                    // No new data, wait and try again
+                    // The path may now name a replacement inode even though the
+                    // descriptor we opened remains at EOF on the old file.
+                    // Resynchronize before sleeping so an initial prompt written
+                    // by atomic replacement is not lost permanently.
+                    match reopen_session_file_if_size_changed(&session_path, current_offset).await {
+                        Ok(Some((reopened, resume_offset))) => {
+                            file = reopened;
+                            offset.store(resume_offset, Ordering::Relaxed);
+                            parser.reset(resume_offset);
+                            debug!(
+                                "ClaudeCodeSessionWatcher: Reopened changed session file at offset {}",
+                                resume_offset
+                            );
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => warn!(
+                            "ClaudeCodeSessionWatcher: Error checking session file at EOF: {} - {}",
+                            session_path.display(),
+                            error
+                        ),
+                    }
                     tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
                 }
                 Ok(bytes_read) => {
@@ -804,6 +827,76 @@ mod tests {
 
         assert_eq!(received, 5);
         watcher.stop().await.expect("Failed to stop");
+    }
+
+    #[tokio::test]
+    async fn watcher_reopens_atomically_replaced_placeholder() {
+        let temp_dir = TempDir::new().expect("create temp dir");
+        let session_path = temp_dir.path().join("session.jsonl");
+        let replacement_path = temp_dir.path().join("session.replacement.jsonl");
+        fs::write(&session_path, "").await.expect("create placeholder");
+
+        let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-logs")
+            .join("claude-session-watcher");
+        std::fs::create_dir_all(&log_dir).expect("create test log directory");
+        let log_path = log_dir.join(format!(
+            "watcher-reopens-atomic-replacement-{}.log",
+            Uuid::new_v4()
+        ));
+
+        let mut watcher = ClaudeCodeSessionWatcher::new(session_path.clone());
+        let mut rx = watcher.start(false).await.expect("start watcher");
+
+        // Let the watcher open the empty inode before replacing its pathname.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let expected = "Prompt written through replacement";
+        let entry = make_user_message(expected, None);
+        fs::write(&replacement_path, format!("{entry}\n"))
+            .await
+            .expect("write replacement");
+        fs::remove_file(&session_path).await.expect("remove placeholder");
+        fs::rename(&replacement_path, &session_path).await.expect("install replacement");
+
+        let received = timeout(Duration::from_secs(2), rx.recv()).await;
+        watcher.stop().await.expect("stop watcher");
+
+        let log_content = format!(
+            "session_path={}\nexpected={expected:?}\nreceived={received:?}\n",
+            session_path.display()
+        );
+        std::fs::write(&log_path, log_content).expect("write test log");
+        let log_size = std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+
+        let event = received.unwrap_or_else(|_| {
+            panic!(
+                "watcher timed out after atomic replacement; log={} ({} bytes)",
+                log_path.display(),
+                log_size
+            )
+        });
+        let event = event.unwrap_or_else(|| {
+            panic!(
+                "watcher channel closed after atomic replacement; log={} ({} bytes)",
+                log_path.display(),
+                log_size
+            )
+        });
+        match event.entry_type {
+            SessionEntryType::UserMessage { content } => assert_eq!(
+                content,
+                expected,
+                "unexpected replacement event; log={} ({} bytes)",
+                log_path.display(),
+                log_size
+            ),
+            other => panic!(
+                "expected replacement user message, got {other:?}; log={} ({} bytes)",
+                log_path.display(),
+                log_size
+            ),
+        }
     }
 
     #[tokio::test]

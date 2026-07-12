@@ -307,7 +307,6 @@ fn respond_cancel(listener_fd: RawFd, id: u64) -> io::Result<()> {
     Ok(())
 }
 
-
 // ===========================================================================
 // SBI-F3 — missed-exec notifier (the rare kernel-boundary backstop for exec).
 //
@@ -709,7 +708,9 @@ fn service_missed_nonexec(listener_fd: RawFd, agent_pid: i32, obs: &ObservedExec
     // Everything else (non-prefix openat, write/close/connect): OBSERVE + record
     // and CONTINUE unchanged.
     tracing::warn!(
-        agent_pid, pid, nr = obs.nr,
+        agent_pid,
+        pid,
+        nr = obs.nr,
         "static-hybrid notifier: F2 observed MISSED non-exec ({}) — running unchanged (CONTINUE); \
          notifier-side redirect for this class is a documented deferral, the patched site is the \
          full interpose route",
@@ -749,7 +750,7 @@ fn redirect_openat_via_addfd(
     let res = if notif_id_is_valid(listener_fd, obs.id) {
         addfd_send(listener_fd, obs.id, fd)
     } else {
-        Err(io::Error::new(io::ErrorKind::Other, "notif id no longer valid"))
+        Err(io::Error::other("notif id no longer valid"))
     };
     unsafe { libc::close(fd) }; // the tracee holds its own dup after ADDFD
     res
@@ -1074,10 +1075,9 @@ fn wait_stop(pid: i32) -> io::Result<()> {
     if libc::WIFSTOPPED(status) {
         Ok(())
     } else {
-        Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!("waitpid({pid}): not stopped (status={status:#x})"),
-        ))
+        Err(io::Error::other(format!(
+            "waitpid({pid}): not stopped (status={status:#x})"
+        )))
     }
 }
 
@@ -1161,9 +1161,7 @@ fn ptrace_detach(pid: i32) -> io::Result<()> {
 /// Write `bytes` into the tracee at `addr` via `/proc/<pid>/mem`.
 fn write_tracee_mem(pid: i32, addr: u64, bytes: &[u8]) -> io::Result<()> {
     use std::os::unix::fs::FileExt as _;
-    let mem = std::fs::OpenOptions::new()
-        .write(true)
-        .open(format!("/proc/{pid}/mem"))?;
+    let mem = std::fs::OpenOptions::new().write(true).open(format!("/proc/{pid}/mem"))?;
     mem.write_all_at(bytes, addr)?;
     Ok(())
 }
@@ -1190,7 +1188,10 @@ fn find_syscall_gadget(pid: i32, start: u64, end: u64) -> io::Result<u64> {
     use std::os::unix::fs::FileExt as _;
     let len = (end - start) as usize;
     if len == 0 || len > 8 * 1024 * 1024 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad shim text range"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "bad shim text range",
+        ));
     }
     let mem = std::fs::File::open(format!("/proc/{pid}/mem"))?;
     let mut buf = vec![0u8; len];
@@ -1229,17 +1230,19 @@ fn rewrite_exec_via_ptrace(
     envp_ptr: u64,
 ) -> io::Result<()> {
     if route_argv.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty route argv"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty route argv",
+        ));
     }
     let Some((text_start, text_end)) = shim_text.get() else {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
+        return Err(io::Error::other(
             "shim .text bounds not published — cannot find an allowlisted gadget",
         ));
     };
     // Re-validate the notif id: only SEIZE a thread still blocked on THIS notif.
     if !notif_id_is_valid(listener_fd, id) {
-        return Err(io::Error::new(io::ErrorKind::Other, "notif id no longer valid"));
+        return Err(io::Error::other("notif id no longer valid"));
     }
 
     let gadget = find_syscall_gadget(pid, text_start, text_end)?;
