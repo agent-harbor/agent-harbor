@@ -338,6 +338,15 @@ test-group = 'acp-spawn-heavy'
 slow-timeout = { period = "60s", terminate-after = 8, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# Grok filesystem isolation also drives a real REST server, agent recorder,
+# proxy, git worktree, and post-run cleanup. The scenario can finish all strict
+# isolation assertions after nextest's generic 240s ceiling on a saturated host,
+# so retain diagnostic headroom under the same capped spawn group.
+filter = 'package(acp-client-runs-scenario) & binary(sandboxed_matrix_fs_isolation) & test(test_grok_write_isolation_via_rest_api)'
+test-group = 'acp-spawn-heavy'
+slow-timeout = { period = "60s", terminate-after = 8, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # Match sandboxed matrix tests that run across multiple working copy modes and sandbox profiles.
 # These tests exercise filesystem isolation (git_worktree, overlay, snapshot) and sandbox
 # configurations (NetworkIsolated, WithNetwork, WithContainers) across multiple matrix cells.
