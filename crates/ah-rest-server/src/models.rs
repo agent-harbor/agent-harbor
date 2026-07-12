@@ -1088,6 +1088,16 @@ fn map_log_level(level: LogLevel) -> SessionLogLevel {
 pub struct DatabaseSessionStore {
     db: Arc<Database>,
     events: tokio::sync::RwLock<HashMap<String, Vec<SessionEvent>>>,
+    /// Serializes the complete append path for each session.
+    ///
+    /// Event producers include the executor, native-session watchers, and
+    /// parent-session fan-out. Reserving an in-memory index separately from the
+    /// durable SQLite sequence lets those producers reorder and repeatedly race
+    /// the `(session_id, seq)` uniqueness constraint. Keeping cache, durable log,
+    /// AHR, and broadcast writes under the same per-session lock gives every
+    /// representation one authoritative order without blocking unrelated
+    /// sessions.
+    event_append_locks: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     broadcasters: tokio::sync::RwLock<HashMap<String, broadcast::Sender<SessionEvent>>>,
     /// In-memory storage for observed event timelines (for session forking support).
     ///
@@ -1112,6 +1122,7 @@ impl DatabaseSessionStore {
         Self {
             db,
             events: tokio::sync::RwLock::new(HashMap::new()),
+            event_append_locks: tokio::sync::Mutex::new(HashMap::new()),
             broadcasters: tokio::sync::RwLock::new(HashMap::new()),
             observed_timelines: tokio::sync::RwLock::new(HashMap::new()),
             sessions: tokio::sync::RwLock::new(HashMap::new()),
@@ -1130,6 +1141,7 @@ impl DatabaseSessionStore {
         Self {
             db,
             events: tokio::sync::RwLock::new(HashMap::new()),
+            event_append_locks: tokio::sync::Mutex::new(HashMap::new()),
             broadcasters: tokio::sync::RwLock::new(HashMap::new()),
             observed_timelines: tokio::sync::RwLock::new(HashMap::new()),
             sessions: tokio::sync::RwLock::new(HashMap::new()),
@@ -1602,7 +1614,22 @@ impl DatabaseSessionStore {
         }
     }
 
-    async fn push_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
+    async fn event_append_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.event_append_locks.lock().await;
+        Arc::clone(
+            locks
+                .entry(session_id.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    /// Append one event to every session representation before allowing the
+    /// next producer for that session to proceed.
+    async fn append_and_broadcast_event(
+        &self,
+        session_id: &str,
+        event: SessionEvent,
+    ) -> anyhow::Result<()> {
         let (event_kind, tool_id) = classify_event_for_timing(&event);
         tracing::debug!(
             target: "ah_timing",
@@ -1617,6 +1644,9 @@ impl DatabaseSessionStore {
             event = ?event,
             "DatabaseSessionStore: storing and broadcasting event"
         );
+
+        let append_lock = self.event_append_lock(session_id).await;
+        let _append_guard = append_lock.lock().await;
 
         let event_idx;
         {
@@ -1660,6 +1690,12 @@ impl DatabaseSessionStore {
             );
         }
 
+        Ok(())
+    }
+
+    async fn push_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
+        self.append_and_broadcast_event(session_id, event.clone()).await?;
+
         // Fan-out to parent session (if registered). SubAgent events are not
         // fanned out again to avoid recursive wrapping.
         if !matches!(event, SessionEvent::SubAgent(_)) {
@@ -1672,29 +1708,7 @@ impl DatabaseSessionStore {
                         serde_json::to_string(&event).unwrap_or_default(),
                         event.timestamp(),
                     );
-
-                    let parent_event_idx;
-                    {
-                        let mut events = self.events.write().await;
-                        let entry = events.entry(parent_id.clone()).or_default();
-                        parent_event_idx = entry.len() as u32;
-                        entry.push(wrapped.clone());
-                    }
-                    {
-                        let mut sessions = self.sessions.write().await;
-                        if let Some(parent) = sessions.get_mut(&parent_id) {
-                            parent.events.push(wrapped.clone());
-                            parent.updated_at = Utc::now();
-                        }
-                    }
-
-                    self.persist_event_to_sqlite(&parent_id, &wrapped).await?;
-
-                    self.write_event_to_ahr_and_index(&parent_id, &wrapped, parent_event_idx).await;
-
-                    if let Some(sender) = self.broadcasters.read().await.get(&parent_id) {
-                        let _ = sender.send(wrapped);
-                    }
+                    self.append_and_broadcast_event(&parent_id, wrapped).await?;
                 }
             }
         }
@@ -3355,6 +3369,95 @@ mod tests {
             "a newer Running transition must remain writable after a terminal status"
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn database_store_serializes_concurrent_session_event_producers() -> anyhow::Result<()> {
+        const PRODUCER_COUNT: usize = 48;
+
+        let mut log = TestLog::new("serializes-concurrent-session-event-producers")?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let tmp = tempfile::tempdir()?;
+        let store = Arc::new(
+            recording_store_with_policy(Arc::clone(&db), tmp.path(), EventStoragePolicy::default())
+                .await,
+        );
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        log.record(format!("created session {session_id}"))?;
+
+        // Release every producer together. This reproduces the native main-file
+        // and sub-agent watchers racing executor events for the same session.
+        let barrier = Arc::new(tokio::sync::Barrier::new(PRODUCER_COUNT + 1));
+        let mut producers = tokio::task::JoinSet::new();
+        for producer in 0..PRODUCER_COUNT {
+            let store = Arc::clone(&store);
+            let session_id = session_id.clone();
+            let barrier = Arc::clone(&barrier);
+            producers.spawn(async move {
+                barrier.wait().await;
+                store
+                    .add_session_event(
+                        &session_id,
+                        SessionEvent::log(
+                            SessionLogLevel::Info,
+                            format!("concurrent-producer-{producer}"),
+                            None,
+                            1_000 + producer as u64,
+                        ),
+                    )
+                    .await
+            });
+        }
+        barrier.wait().await;
+
+        while let Some(result) = producers.join_next().await {
+            result??;
+        }
+
+        // A terminal event flushes buffered AHR frames before reconstruction.
+        store
+            .add_session_event(
+                &session_id,
+                SessionEvent::status(SessionStatus::Completed, 2_000),
+            )
+            .await?;
+
+        let rows = SessionEventStore::new(db.pool()).read_after(&session_id, 0).await?;
+        let durable_events = rows
+            .iter()
+            .map(|row| {
+                serde_json::from_str::<SessionEvent>(
+                    row.payload.as_deref().expect("durable event payload"),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let ahr_events = crate::ahr_events::reconstruct_session_events(
+            &crate::ahr_events::events_ahr_path(tmp.path(), &session_id),
+        )?;
+        let cached_events = store.cached_session_events(&session_id).await;
+
+        assert_eq!(durable_events.len(), PRODUCER_COUNT + 2);
+        assert_eq!(
+            durable_events, cached_events,
+            "the cache and durable sequence must share one producer order"
+        );
+        assert_eq!(
+            durable_events, ahr_events,
+            "the durable sequence and AHR indexes must share one producer order"
+        );
+        for (index, row) in rows.iter().enumerate() {
+            assert_eq!(
+                row.seq,
+                index as i64 + 1,
+                "durable sequence must be gap-free"
+            );
+        }
+
+        log.record(format!(
+            "persisted all {PRODUCER_COUNT} concurrent events in cache, SQLite, and AHR"
+        ))?;
         Ok(())
     }
 
