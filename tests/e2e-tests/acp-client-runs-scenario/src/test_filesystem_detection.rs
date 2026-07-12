@@ -1105,6 +1105,8 @@ impl TestFilesystemCapabilities {
             AgentType::Copilot => self.llm_proxy_available && which::which("copilot").is_ok(),
             // No cached probe field for Amp; check the binary directly.
             AgentType::Amp => self.llm_proxy_available && which::which("amp").is_ok(),
+            // No cached probe field for Cursor; check the binary directly.
+            AgentType::Cursor => self.llm_proxy_available && which::which("cursor-agent").is_ok(),
         }
     }
 

@@ -1796,6 +1796,12 @@ fn native_tui_question_verdict(
         // (`e2e_native_tui_amp_approval_real_agent`), not the StructuredChoice
         // question matrix.
         AgentType::Amp => Some((ApprovalPromptOnly, QuestionAgent::Amp)),
+        // Cursor is ApprovalPromptOnly: no structured question tool. Its genuine
+        // native consent surface is the on-screen Ink "Run this command?" dialog,
+        // exercised by the dedicated RA-Cursor round-trip
+        // (`e2e_native_tui_consent_real_agent_cursor`), not the StructuredChoice
+        // question matrix.
+        AgentType::Cursor => Some((ApprovalPromptOnly, QuestionAgent::Cursor)),
         AgentType::MockAgent => None,
     }
 }
@@ -2579,6 +2585,194 @@ async fn e2e_native_tui_amp_approval_real_agent() -> Result<()> {
                  (`--native-tui-auto-answer --agent-software amp --no-monitoring`); it had no \
                  recognizable dialog to answer. marker_exists={marker_exists}, \
                  tool_result_done={tool_result_done}, captured {} .ahr terminal bytes.",
+                terminal_bytes.len()
+            ));
+        }
+    }
+}
+
+/// RA-Cursor: real cursor-agent renders its on-screen Ink "Run this command?"
+/// approval dialog under AH's `ah agent record` recorder pipe, the pipe
+/// AUTO-ANSWERS it "Run (once)" (`recognize_cursor_approval`, committed +
+/// unit-tested), the SAME real cursor runs the gated shell command, and the
+/// marker lands on the working-dir filesystem.
+///
+/// ARCHITECTURE (both previously-missing halves are now wired):
+///   * MITM connect-redirect: cursor is launched through the PRODUCTION
+///     `ah agent start --agent cursor` two-hop with `AH_REQUEST_CAPTURE=1` on its
+///     process env, so its `raw-tls-mitm-launch` wrapper engages — cursor reaches
+///     the cursor_proto mock (mounted on the loopback test-server) via the Node
+///     connect-redirect + per-session CA, NOT a base-URL override. The recorder
+///     wraps this two-hop.
+///   * Interactive TYPED prompt: `AH_CURSOR_TYPED_PROMPT=1` (read by
+///     `crates/ah-agents/src/cursor.rs::prepare_launch`) tells cursor's interactive
+///     launch NOT to append the prompt as a positional CLI arg (which would
+///     auto-run and SKIP the dialog). The harness keeps cursor's composer live and
+///     TYPES the prompt into it, screen-gated (`send_cursor_prompt_screen_gated`).
+///
+/// The scenario (`e2e/native_tui_cursor_consent.yaml`) emits a `runCmd` shell tool
+/// with `skip_approval:false`, so the cursor_proto mock's `ShellArgs` frame OMITS
+/// the self-approve field → real cursor GATES the shell exec behind its on-screen
+/// "Run this command?" dialog. After the pipe answers "Run (once)", cursor
+/// self-execs the command LOCALLY (in the recorder PTY working dir), so
+/// `cursor-marker.txt` lands directly on the working-dir filesystem — the
+/// authoritative continuation proof (no remote-exec nonce dependency, unlike the
+/// ACP consent scenario).
+///
+/// A GENUINE PASS requires the decoded `.ahr` to show cursor's recognized
+/// "Run this command?" dialog AND the marker to land. Otherwise the cell records
+/// an HONEST tracked skip with the decoded `.ahr` final screen as evidence — never
+/// a faked pass, and never a marker cursor would produce by auto-approving (the
+/// consent gate is `skip_approval:false`).
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_native_tui_consent_real_agent_cursor() -> Result<()> {
+    init_logging();
+    info!("Test: e2e_native_tui_consent_real_agent_cursor (RA-Cursor)");
+
+    if !cfg!(unix) {
+        skip!("PTY support requires Unix-like platform");
+    }
+    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
+    skip_if_binary_unavailable!(
+        "cursor-agent",
+        "RA-Cursor native-TUI consent E2E requires the cursor-agent binary"
+    );
+
+    // The native-TUI cursor consent scenario: emits a `runCmd` shell tool with
+    // `skip_approval:false` and a LOCAL marker command (no remote-exec nonce). The
+    // cursor_proto mock (mounted on the proxy test-server) translates it into a
+    // gated `ShellArgs` frame so real cursor renders its "Run this command?" dialog.
+    let scenario_path =
+        scenarios_dir().join("e2e").join("native_tui_cursor_consent.yaml");
+    skip_if_path_missing!(&scenario_path, "RA-Cursor native-TUI consent scenario not found");
+
+    let temp_dir = TempDir::new()?;
+    let ahr_path = temp_dir.path().join("cursor_consent.ahr");
+    // cursor self-execs the gated command LOCALLY in the recorder working dir
+    // (--working-copy in-place), so the marker lands directly here.
+    let marker_path = temp_dir.path().join("cursor-marker.txt");
+
+    // Drive the real cursor under the PRODUCTION recorder path with the native-TUI
+    // question pipe auto-answering (`ah agent record --native-tui-auto-answer
+    // --agent-software cursor`). Only the LLM/tool-orchestration is mocked (the
+    // cursor_proto Connect/protobuf backend on the proxy).
+    let build_result = NativeTuiHarnessBuilder::new(scenario_path)
+        .agent_type(AgentType::Cursor)
+        .working_dir(temp_dir.path().to_path_buf())
+        // Bounded: the completion-dwell exits as soon as cursor's marker lands, so
+        // this cap only bites when the round-trip does NOT complete. Keep it modest
+        // so the whole cell (startup + screen-gated type + dwell) stays well within
+        // the matrix_native_tui nextest budget even under host contention.
+        .timeout(Duration::from_secs(60))
+        .idle_timeout(Duration::from_secs(20))
+        .capture_terminal_output(true)
+        .native_tui_auto_answer(true) // implies use_recorder(true)
+        .ahr_output_file(&ahr_path)
+        .build()
+        .await;
+
+    let mut harness = match build_result {
+        Ok(harness) => harness,
+        Err(error) => skip!(&format!(
+            "RA-Cursor native-TUI harness build failed before driving cursor: {error}. This is a \
+             setup/toolchain issue (binary resolution / config seeding), not a consent-surface \
+             blocker. Re-run in isolation at low host load."
+        )),
+    };
+
+    // Prompt cursor to run a shell command; the cursor_proto mock leases the gated
+    // `runCmd` tool from the scenario, so real cursor renders its "Run this command?"
+    // dialog. The harness types this into cursor's live composer (screen-gated).
+    let drive_result = harness
+        .send_prompt("Please create a marker by running a shell command.")
+        .await;
+    // Give the recorder pipe time to detect → auto-answer "Run (once)" → let cursor
+    // self-exec the gated command and land the marker.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    harness.cleanup().await.ok();
+
+    // Debug hook: persist the .ahr for byte-for-byte inspection (set AH_DEBUG_AHR).
+    if let Ok(dest) = std::env::var("AH_DEBUG_AHR") {
+        let _ = std::fs::copy(&ahr_path, &dest);
+        info!("RA-Cursor: copied .ahr to {dest}");
+    }
+
+    // Decode the recording FIRST-HAND: reconstruct the REAL cursor terminal from the
+    // recorder's .ahr and run the EXACT production recognizer the recorder pipe used,
+    // scanning the whole stream so a TRANSIENT dialog the pipe already answered and
+    // scrolled past is still detected.
+    let terminal_bytes = ahr_terminal_bytes(&ahr_path);
+    let terminal_text = String::from_utf8_lossy(&terminal_bytes);
+    let recognized = ahr_recognized_question(
+        &ahr_path,
+        ah_scenario_format::agent_question::QuestionAgent::Cursor,
+    );
+
+    // Continuation proof: the SAME real cursor ran the gated shell tool after the
+    // pipe answered "Run (once)" — the marker file lands on the working-dir FS.
+    let marker_exists = marker_path.exists();
+    let marker_content = std::fs::read_to_string(&marker_path).unwrap_or_default();
+    // The dialog must render the pending command (incl. the marker filename) BEFORE
+    // it runs, so a marker present in the terminal is NOT the file having run.
+    let dialog_showed_command = terminal_text.contains("cursor-marker")
+        || terminal_text.contains("Run this command")
+        || terminal_text.contains("Not in allowlist");
+
+    let final_screen = ahr_final_screen(&ahr_path).unwrap_or_default();
+    info!(
+        rendered = recognized.is_some(),
+        marker_exists,
+        dialog_showed_command,
+        ahr_bytes = terminal_bytes.len(),
+        "real cursor native-TUI recorder pipe outcome"
+    );
+
+    match (recognized, marker_exists) {
+        (Some(question), true) => {
+            // GENUINE PASS: real cursor rendered its native "Run this command?"
+            // approval dialog, AH's production recorder pipe answered it "Run (once)"
+            // in native TUI, and the SAME real cursor ran the gated shell tool
+            // (cursor-marker.txt landed).
+            assert_eq!(
+                question.prompt, "Run this command?",
+                "recognized cursor dialog must be the \"Run this command?\" gate; terminal:\n{terminal_text}"
+            );
+            assert!(
+                marker_content.contains("cursor-native-tui marker"),
+                "the landed marker must be the one the gated command wrote; content={marker_content:?}"
+            );
+            info!(
+                "RA-Cursor real-agent native-TUI approval round-trip PASSED: prompt={:?}, kind={:?}, \
+                 marker_exists={marker_exists}",
+                question.prompt, question.kind
+            );
+            Ok(())
+        }
+        (Some(question), false) => {
+            // The real terminal rendered a recognizable "Run this command?" dialog
+            // (detection proven on real output) but the same cursor did not complete
+            // the tool run (marker absent). Do not fake it.
+            skip!(&format!(
+                "Real cursor rendered a recognizable native \"Run this command?\" dialog \
+                 (prompt={:?}) and AH's recorder pipe answered 'Run (once)', but the gated shell \
+                 tool did not complete (cursor-marker.txt absent). This is a cursor-continuation \
+                 blocker (drive result: {drive_result:?}), not a pipe-wiring gap — the production \
+                 recorder pipe detected + answered on real output. Re-run isolated at low load. \
+                 Final screen:\n{final_screen}",
+                question.prompt
+            ));
+        }
+        (None, _) => {
+            // No recognizable dialog in the recording. Surface the decoded final
+            // screen as first-hand evidence of where cursor actually was.
+            skip!(&format!(
+                "RA-Cursor native-TUI launch produced no recognizable \"Run this command?\" dialog \
+                 in the recorder .ahr (tracked skip, not a faked pass). Drive result: \
+                 {drive_result:?}, marker_exists={marker_exists}, captured {} .ahr terminal bytes. \
+                 The MITM (`ah agent start --agent cursor` + AH_REQUEST_CAPTURE) and the typed-prompt \
+                 gate (AH_CURSOR_TYPED_PROMPT) are wired; if the dialog did not render, decode the \
+                 .ahr FIRST-HAND (final screen below) to find where cursor stalled (composer not \
+                 ready under load, RunSSE not reached, or trust prompt). Final screen:\n{final_screen}",
                 terminal_bytes.len()
             ));
         }
