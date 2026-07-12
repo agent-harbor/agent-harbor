@@ -19,7 +19,6 @@
 use crate::cloud_coding::ChatService;
 use crate::cloud_coding::ProviderResult;
 use crate::config::Config;
-use crate::implement::LoopMode;
 use crate::parallel_query::{self, QueryConfig};
 use crate::provider_discovery::{self, SelectionMode};
 use ah_config_types::ask::ThinkingLevel;
@@ -198,9 +197,35 @@ pub struct SpecRefineArgs {
     #[arg(value_name = "BUNDLE_GLOB")]
     pub bundle_glob: Option<String>,
 
-    /// Refinement loop mode.
-    #[arg(long = "loop", value_enum, default_value_t = SpecRefineLoopMode::Rigid)]
+    /// Refinement loop mode (default `agentic`: a supervising agent drives the
+    /// campaign, calling rigid sub-tools for mechanical steps).
+    #[arg(long = "loop", value_enum, default_value_t = SpecRefineLoopMode::Agentic)]
     pub loop_mode: SpecRefineLoopMode,
+
+    /// Campaign agent for the agentic supervisor (and inner review sub-rounds).
+    #[arg(long, env = "AH_AGENT", default_value = "claude")]
+    pub agent: String,
+
+    /// Pin the campaign agent as a HARD restriction (exports `AH_FORCE_AGENT`).
+    #[arg(long)]
+    pub pin_agent: bool,
+
+    /// Optional model override for the agentic supervisor.
+    #[arg(long)]
+    pub model: Option<String>,
+
+    /// Working-copy isolation mode for the agentic supervisor campaign.
+    /// Accepted values: `auto|cow-overlay|worktree|in-place`.
+    #[arg(long, value_enum, default_value = "in-place")]
+    pub working_copy: ah_fs_snapshots::WorkingCopyMode,
+
+    /// Remote/campaign REST server URL (skips auto-start of a local one).
+    #[arg(long)]
+    pub remote_server: Option<String>,
+
+    /// Render the agentic driver prompt and exit without launching a supervisor.
+    #[arg(long)]
+    pub dry_run: bool,
 
     /// Output directory where spec suites live.
     #[arg(long, default_value = "specs")]
@@ -265,16 +290,6 @@ pub enum SpecRefineLoopMode {
     Rigid,
     Agentic,
     Smart,
-}
-
-impl SpecRefineLoopMode {
-    fn as_loop_mode(self) -> LoopMode {
-        match self {
-            Self::Rigid => LoopMode::Rigid,
-            Self::Agentic => LoopMode::Agentic,
-            Self::Smart => LoopMode::Smart,
-        }
-    }
 }
 
 impl SpecNewArgs {
@@ -668,6 +683,12 @@ impl SpecNewArgs {
         let refine_args = SpecRefineArgs {
             bundle_glob: None,
             loop_mode: SpecRefineLoopMode::Rigid,
+            agent: "claude".to_string(),
+            pin_agent: false,
+            model: None,
+            working_copy: ah_fs_snapshots::WorkingCopyMode::InPlace,
+            remote_server: None,
+            dry_run: false,
             output_dir: self.output_dir.clone(),
             project_name: Some(project_name.to_string()),
             reviewers: None,
@@ -701,18 +722,89 @@ impl SpecRefineArgs {
         })?;
         let project_dir = self.output_dir.join(&project_name);
         let ledger_path = self.bootstrap_refinement(&project_dir, None).await?;
-        match self.loop_mode.as_loop_mode() {
-            LoopMode::Rigid => self.run_rigid_round(config, &project_dir, &ledger_path).await,
-            other => anyhow::bail!(
-                "`ah spec refine --loop {}` is not implemented yet; use `--loop rigid`.",
-                match other {
-                    LoopMode::Rigid => "rigid",
-                    LoopMode::Smart => "smart",
-                    LoopMode::Agentic => "agentic",
-                    LoopMode::Program => "program",
-                }
+        match self.loop_mode {
+            SpecRefineLoopMode::Rigid => {
+                self.run_rigid_round(config, &project_dir, &ledger_path).await
+            }
+            SpecRefineLoopMode::Agentic => self.run_agentic(&project_dir, &ledger_path).await,
+            SpecRefineLoopMode::Smart => anyhow::bail!(
+                "`ah spec refine --loop smart` is reserved and not implemented yet; \
+                 use `--loop agentic` (default) or `--loop rigid`."
             ),
         }
+    }
+
+    /// `--loop agentic` (default): reuse the `ah implement` agentic runtime to
+    /// launch a supervising agent that drives the refinement campaign live via
+    /// `ah spec` sub-tools, calling the rigid round machinery for mechanical
+    /// steps. The runtime supplies a shared campaign REST server, per-round
+    /// checkpoint discipline (each rigid round commits before the next), and an
+    /// external relaunch watchdog that resumes from the ledger after a crash.
+    async fn run_agentic(&self, project_dir: &Path, ledger_path: &Path) -> Result<()> {
+        let project_name = self
+            .project_name
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("missing project name for agentic refinement"))?;
+        let repo_root = infer_refinement_repo_root(project_dir)?;
+        let workspace = repo_root.canonicalize().unwrap_or_else(|_| repo_root.clone());
+        let ledger_abs = ledger_path.canonicalize().unwrap_or_else(|_| ledger_path.to_path_buf());
+
+        let prompt = render_spec_refinement_driver_prompt(
+            &repo_root,
+            &project_name,
+            &ledger_abs,
+            &workspace,
+            &self.agent,
+            self.pin_agent,
+        )?;
+
+        if self.dry_run {
+            println!("=== Dry Run: agentic spec-refinement campaign ===\n");
+            println!("Loop mode: agentic");
+            println!("Project: {project_name}");
+            println!("Ledger: {}", ledger_abs.display());
+            println!("Workspace: {}", workspace.display());
+            println!("Supervising agent: {}", self.agent);
+            println!("Working copy mode: {}", self.working_copy.as_str());
+            println!("\n--- BEGIN SPEC-REFINEMENT DRIVER PROMPT ---\n");
+            println!("{prompt}");
+            println!("\n--- END SPEC-REFINEMENT DRIVER PROMPT ---");
+            println!("\n=== End of dry run (no supervisor was launched) ===");
+            return Ok(());
+        }
+
+        // Ensure a shared campaign REST server (reused from the implement runtime)
+        // and drive the supervisor under the relaunch watchdog + per-round
+        // checkpoint discipline. The watchdog consults the ledger for terminal
+        // state, so a crashed supervisor is only relaunched while the campaign has
+        // not yet converged.
+        let (campaign_api_url, campaign_server) =
+            crate::implement::ensure_campaign_server(self.remote_server.as_deref())?;
+
+        let ledger_for_probe = ledger_abs.clone();
+        let is_complete = move || refinement_ledger_fully_converged(&ledger_for_probe);
+
+        let result = crate::implement::launch_agentic_supervisor(
+            &crate::implement::AgenticSupervisorLaunch {
+                agent: &self.agent,
+                model: self.model.as_deref(),
+                working_copy: self.working_copy,
+                pin_agent: self.pin_agent,
+                workspace: &workspace,
+                campaign_label: &format!("project={project_name}"),
+                campaign_api_url: &campaign_api_url,
+                prompt: &prompt,
+                is_campaign_complete: Some(&is_complete),
+                max_relaunches: SPEC_REFINE_MAX_RELAUNCHES,
+            },
+        );
+
+        if let Some(mut child) = campaign_server {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        result
     }
 
     async fn bootstrap_refinement(
@@ -950,6 +1042,103 @@ impl SpecRefineArgs {
         Ok(())
     }
 
+    /// The agentic supervisor's mechanical loop core: drive the campaign one
+    /// checkpointed round at a time until the normative convergence gate is met,
+    /// resuming from the durable ledger each iteration.
+    ///
+    /// This models what the launched supervisor does — decide open-ended choices,
+    /// then call the rigid round tool (`ah spec refine --loop rigid --rounds 1`)
+    /// for each mechanical step — but with the LLM mocked, so higher-layer tests
+    /// can exercise the real bundle→review→triage→apply→consolidate rounds,
+    /// per-round checkpoint discipline, ledger-based resume, and the four-signal
+    /// convergence stop without launching a real agent subprocess.
+    ///
+    /// Each iteration runs exactly ONE mechanical round (via
+    /// `run_rigid_round_with_query` with `rounds = Some(1)`), which commits its own
+    /// checkpoint before returning. Between rounds the loop consults the ledger
+    /// convergence gate: it STOPS only when every selected subsystem satisfies all
+    /// four gate signals — not merely because a reviewer returned fewer items.
+    ///
+    /// `kill_after` simulates an external supervisor crash: when the number of
+    /// COMPLETED mechanical rounds reaches it, the function returns early with the
+    /// ledger checkpointed at that point. Re-invoking the function resumes from the
+    /// ledger (converged subsystems are skipped, prior commits intact), which is
+    /// exactly what the external relaunch watchdog does in production.
+    ///
+    /// Test-gated: production drives these same mechanical rounds through the
+    /// launched supervisor subprocess (which shells out to `ah spec refine --loop
+    /// rigid --rounds 1`); this in-process core lets higher-layer tests exercise
+    /// the identical round machinery, checkpoint discipline, and ledger resume
+    /// with only the LLM mocked (no agent subprocess).
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    async fn run_agentic_campaign_with_query<F, Fut, C>(
+        &self,
+        project_dir: &Path,
+        ledger_path: &Path,
+        bundles: BundlesConfig,
+        providers: &[ResolvedReviewer],
+        query_config: &QueryConfig,
+        query: &F,
+        commit: &C,
+        max_rounds: usize,
+        kill_after: Option<usize>,
+    ) -> Result<AgenticCampaignOutcome>
+    where
+        F: Fn(&str, &[provider_discovery::Provider], &QueryConfig) -> Fut,
+        Fut: Future<Output = Vec<ProviderResult>>,
+        C: Fn(&Path, &str, &[&Path]) -> Result<String>,
+    {
+        // Precompute the selected bundle set once so the terminal-state check and
+        // the "no actionable subsystem" break match the round machinery's view.
+        let selected_bundles =
+            resolve_refinement_bundles(self.bundle_glob.as_deref(), &bundles, project_dir)?;
+
+        // One mechanical round per iteration. Cloning `self` with `rounds =
+        // Some(1)` and `until_converged = false` makes `run_rigid_round_with_query`
+        // execute exactly one round and commit its checkpoint before returning.
+        let mut single_round = self.clone();
+        single_round.rounds = Some(1);
+        single_round.until_converged = false;
+
+        let mut rounds_completed = 0usize;
+        loop {
+            if all_selected_bundles_converged(ledger_path, &selected_bundles)? {
+                return Ok(AgenticCampaignOutcome {
+                    rounds_completed,
+                    converged: true,
+                });
+            }
+            if rounds_completed >= max_rounds {
+                return Ok(AgenticCampaignOutcome {
+                    rounds_completed,
+                    converged: false,
+                });
+            }
+            if kill_after == Some(rounds_completed) {
+                // Simulated external crash: the ledger is checkpointed; a later
+                // relaunch resumes from here.
+                return Ok(AgenticCampaignOutcome {
+                    rounds_completed,
+                    converged: false,
+                });
+            }
+
+            single_round
+                .run_rigid_round_with_query(
+                    project_dir,
+                    ledger_path,
+                    bundles.clone(),
+                    providers,
+                    query_config,
+                    query,
+                    commit,
+                )
+                .await?;
+            rounds_completed += 1;
+        }
+    }
+
     fn resolve_review_modality(&self) -> RefineReviewModality {
         if self.deep_think {
             RefineReviewModality::DeepThink
@@ -1089,6 +1278,16 @@ struct ResolvedReviewer {
 #[derive(Debug, Clone)]
 struct AcceptedReview {
     content: String,
+}
+
+/// Outcome of an agentic mechanical campaign core run (a slice of the campaign
+/// between supervisor launches). `rounds_completed` counts mechanical rounds this
+/// invocation actually ran; `converged` is the ledger's terminal-state verdict.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AgenticCampaignOutcome {
+    rounds_completed: usize,
+    converged: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1788,6 +1987,65 @@ fn subsystem_is_converged(ledger_path: &Path, bundle_name: &str) -> Result<bool>
         .iter()
         .find(|subsystem| subsystem.bundle_name == bundle_name)
         .is_some_and(subsystem_has_converged))
+}
+
+/// Maximum number of external relaunches the watchdog performs after an
+/// unclean supervisor exit before giving up on the spec-refinement campaign.
+const SPEC_REFINE_MAX_RELAUNCHES: u32 = 8;
+
+/// Whether EVERY subsystem tracked in the ledger has met the convergence gate.
+///
+/// Used by the agentic relaunch watchdog as the campaign's terminal-state probe:
+/// once the ledger reports full convergence, a crashed supervisor is treated as
+/// complete rather than relaunched. Returns `false` if the ledger is missing,
+/// unparseable, or empty (an empty ledger has not converged anything yet).
+fn refinement_ledger_fully_converged(ledger_path: &Path) -> bool {
+    let Ok(ledger) = read_refinement_ledger(ledger_path) else {
+        return false;
+    };
+    !ledger.subsystems.is_empty() && ledger.subsystems.iter().all(subsystem_has_converged)
+}
+
+/// Render the `subagent-spec-refinement.md` driver prompt with campaign vars
+/// substituted. Reuses the shared workflow-file extraction + substitution helpers
+/// from the `ah implement` agentic runtime so both driver prompts stay canonical.
+fn render_spec_refinement_driver_prompt(
+    repo_root: &Path,
+    project_name: &str,
+    ledger_path: &Path,
+    workspace: &Path,
+    agent: &str,
+    pin_agent: bool,
+) -> Result<String> {
+    let workflow_path = crate::implement::resolve_workflow_path(
+        repo_root,
+        "ah-lib/workflows/subagent-spec-refinement.md",
+    )?;
+    let raw = std::fs::read_to_string(&workflow_path).with_context(|| {
+        format!(
+            "failed to read spec-refinement driver workflow at {}",
+            workflow_path.display()
+        )
+    })?;
+    let body = crate::implement::extract_workflow_prompt(&raw).ok_or_else(|| {
+        anyhow::anyhow!(
+            "spec-refinement driver workflow {} has no fenced ``` prompt block under `## Prompt`",
+            workflow_path.display()
+        )
+    })?;
+
+    let agent_policy = crate::implement::agent_policy_line(agent, pin_agent);
+    // The shared substitution helper maps `${milestone_file_path}` → the ledger
+    // path and `${workspace}` → the repo. Spec refinement additionally uses
+    // `${project_name}`, which we substitute here before delegating.
+    let body = body.replace("${project_name}", project_name);
+    Ok(crate::implement::substitute_driver_vars(
+        &body,
+        &ledger_path.display().to_string(),
+        &workspace.display().to_string(),
+        agent,
+        &agent_policy,
+    ))
 }
 
 fn all_selected_bundles_converged(
@@ -3297,6 +3555,323 @@ mod tests {
         assert!(subsystem_has_converged(beta));
     }
 
+    /// A content-aware mock LLM for the agentic-refinement campaign tests.
+    ///
+    /// It inspects each dispatched prompt (review vs triage vs apply — the three
+    /// prompts carry distinct `#` headers) and returns a self-consistent response:
+    /// - the `security` reviewer raises a real HIGH finding on `Architecture.md`
+    ///   for the first `security_findings_rounds` rounds, then goes clean;
+    /// - the `sre` reviewer is always clean (the independent second reviewer);
+    /// - triage ACCEPTs a HIGH review and marks a clean review ALREADY_PRESENT;
+    /// - apply returns the base document plus a round-numbered bounded-retry line
+    ///   so every applied round produces a real diff (and thus a real commit).
+    ///
+    /// This lets the higher-layer campaign run REAL bundle→review→triage→apply→
+    /// consolidate rounds with only the model text mocked.
+    #[allow(clippy::type_complexity)]
+    fn agentic_campaign_mock(
+        security_findings_rounds: usize,
+    ) -> impl Fn(
+        &str,
+        &[provider_discovery::Provider],
+        &QueryConfig,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Vec<ProviderResult>> + Send>>
+    + Clone {
+        let security_reviews = Arc::new(Mutex::new(0usize));
+        let apply_calls = Arc::new(Mutex::new(0usize));
+        move |prompt: &str, _providers: &[provider_discovery::Provider], _config: &QueryConfig| {
+            let prompt = prompt.to_string();
+            let security_reviews = Arc::clone(&security_reviews);
+            let apply_calls = Arc::clone(&apply_calls);
+            Box::pin(async move {
+                let response = if prompt.contains("# External Design Review") {
+                    // A review dispatch. The persona was substituted into the
+                    // prompt, so we can tell the two reviewers apart.
+                    let is_security = prompt.contains("security");
+                    if is_security {
+                        let mut n = security_reviews.lock().unwrap();
+                        *n += 1;
+                        if *n <= security_findings_rounds {
+                            "SEVERITY: HIGH\nLocation: Architecture.md / Reliability\n\
+                             Problem: Architecture.md omits bounded retries.\n\
+                             External dependencies I could not verify: none.\n"
+                                .to_string()
+                        } else {
+                            "SEVERITY: LOW\nLocation: Architecture.md / Reliability\n\
+                             Problem: No additional issues found in Architecture.md.\n\
+                             External dependencies I could not verify: none.\n"
+                                .to_string()
+                        }
+                    } else {
+                        "SEVERITY: LOW\nLocation: Architecture.md / Reliability\n\
+                         Problem: No additional issues found in Architecture.md.\n\
+                         External dependencies I could not verify: none.\n"
+                            .to_string()
+                    }
+                } else if prompt.contains("# Un-primed Triage") {
+                    // Triage: ACCEPT a HIGH review, else ALREADY_PRESENT. The review
+                    // output is embedded in the triage prompt, so this stays
+                    // consistent with whatever review it is judging.
+                    if prompt.contains("SEVERITY: HIGH") {
+                        "- STATUS: ACCEPT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n  \
+                         SUMMARY: Define retry budgets.\n  \
+                         INSTRUCTION: Specify bounded retries with exponential backoff.\n"
+                            .to_string()
+                    } else {
+                        "- STATUS: ALREADY_PRESENT\n  LOCATION: Architecture.md\n  \
+                         SECTION: Reliability\n  SUMMARY: No new findings.\n  INSTRUCTION: None.\n"
+                            .to_string()
+                    }
+                } else {
+                    // Apply: return the base doc plus a round-numbered line so the
+                    // applied document always differs from the prior round (a real
+                    // diff → a real per-round checkpoint commit).
+                    let mut n = apply_calls.lock().unwrap();
+                    *n += 1;
+                    let mut doc = String::from("# Architecture\n\n## Reliability\n\n");
+                    doc.push_str("- Keep the first release simple.\n");
+                    for i in 1..=*n {
+                        doc.push_str(&format!(
+                            "- Bound retries with exponential backoff (budget {i}).\n"
+                        ));
+                    }
+                    doc
+                };
+                vec![mock_result(response)]
+            })
+        }
+    }
+
+    /// M5 e2e: the agentic supervisor drives real bundle→review→triage→apply→
+    /// consolidate rounds via the shared runtime's mechanical round tool and STOPS
+    /// exactly when the ledger's four convergence-gate signals are all satisfied —
+    /// not merely when a reviewer returns fewer items.
+    #[tokio::test]
+    async fn e2e_agentic_refine_drives_rounds_to_convergence() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        // Commit the seeded spec so per-round apply commits have a clean base.
+        assert!(
+            std::process::Command::new("git")
+                .args(["add", "specs/demo/Architecture.md"])
+                .current_dir(tmp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["commit", "-m", "chore: seed demo spec"])
+                .current_dir(tmp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let ledger_root = tmp.path().join(".spec-refinement");
+        let args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        // security raises a finding for 2 rounds, then goes clean; sre is always
+        // clean. Convergence therefore needs 4 rounds: 2 dirty + 2 clean re-reviews.
+        let mock = agentic_campaign_mock(2);
+        let outcome = args
+            .run_agentic_campaign_with_query(
+                &project_dir,
+                &ledger_path,
+                BundlesConfig::new(),
+                &test_reviewers(&["mock:security", "mock:sre"]),
+                &test_query_config(),
+                &mock,
+                &default_git_commit,
+                20,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            outcome.converged,
+            "campaign must stop at the convergence gate"
+        );
+        assert_eq!(
+            outcome.rounds_completed, 4,
+            "should take 2 dirty rounds + 2 clean re-reviews to satisfy the gate"
+        );
+
+        // The STOP must coincide with ALL FOUR gate signals in the ledger — assert
+        // each signal directly, not merely that the reviewer returned fewer items.
+        let ledger = read_refinement_ledger(&ledger_path).unwrap();
+        let subsystem = ledger
+            .subsystems
+            .iter()
+            .find(|s| s.bundle_name == "full-spec")
+            .expect("full-spec subsystem recorded");
+        assert_eq!(subsystem.rounds.len(), 4);
+        let signals = convergence_signals(subsystem).unwrap();
+        assert!(
+            signals.clean_independent_reviewers >= 2,
+            "gate signal 1: ≥2 independent reviewers found no new must-fix"
+        );
+        assert_eq!(
+            signals.contradictions_introduced, 0,
+            "gate signal 2: last round introduced zero contradictions"
+        );
+        assert_eq!(
+            signals.frame_challenge_open_count, 0,
+            "gate signal 3: frame-challenge lens empty"
+        );
+        assert!(
+            signals.survived_re_reviews >= 2,
+            "gate signal 4: ≥2 re-reviews survived"
+        );
+        assert!(subsystem_has_converged(subsystem));
+
+        // The first two rounds recorded real must-fix work with a checkpoint commit;
+        // the last two are clean re-reviews. This proves the stop is gate-driven,
+        // not item-count-driven.
+        assert_eq!(subsystem.rounds[0].new_must_fix_count, 1);
+        assert_eq!(subsystem.rounds[1].new_must_fix_count, 1);
+        assert_eq!(subsystem.rounds[2].new_must_fix_count, 0);
+        assert_eq!(subsystem.rounds[3].new_must_fix_count, 0);
+        assert!(subsystem.rounds[0].checkpoint_commit.is_some());
+        assert!(subsystem.rounds[1].checkpoint_commit.is_some());
+    }
+
+    /// M5: kill the supervising campaign mid-flight after N committed rounds; the
+    /// external relaunch watchdog restarts it and it resumes from the durable
+    /// ledger with all N rounds' commits intact — no lost or duplicated rounds.
+    #[tokio::test]
+    async fn test_agentic_refine_checkpoints_and_relaunches() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        assert!(
+            std::process::Command::new("git")
+                .args(["add", "specs/demo/Architecture.md"])
+                .current_dir(tmp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["commit", "-m", "chore: seed demo spec"])
+                .current_dir(tmp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let ledger_root = tmp.path().join(".spec-refinement");
+        let args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        // Share ONE content-aware mock across the kill and the relaunch so the
+        // security reviewer's round counter (and apply counter) persist exactly as
+        // a durable campaign would — the relaunch must NOT reset campaign state.
+        let mock = agentic_campaign_mock(2);
+
+        // FIRST launch: run the campaign but simulate an external kill after 2
+        // committed rounds (the watchdog's crash point).
+        let first = args
+            .run_agentic_campaign_with_query(
+                &project_dir,
+                &ledger_path,
+                BundlesConfig::new(),
+                &test_reviewers(&["mock:security", "mock:sre"]),
+                &test_query_config(),
+                &mock,
+                &default_git_commit,
+                20,
+                Some(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.rounds_completed, 2, "killed after 2 committed rounds");
+        assert!(!first.converged);
+
+        // The two rounds' checkpoint commits must be intact in the ledger AND in
+        // git history — nothing lost by the kill.
+        let after_kill = read_refinement_ledger(&ledger_path).unwrap();
+        let subsystem = after_kill
+            .subsystems
+            .iter()
+            .find(|s| s.bundle_name == "full-spec")
+            .expect("subsystem recorded before kill");
+        assert_eq!(
+            subsystem.rounds.len(),
+            2,
+            "exactly 2 rounds committed pre-kill"
+        );
+        let commits_before: Vec<String> =
+            subsystem.rounds.iter().filter_map(|r| r.checkpoint_commit.clone()).collect();
+        assert_eq!(
+            commits_before.len(),
+            2,
+            "both pre-kill rounds carry a commit"
+        );
+        let head_log = git_output(tmp.path(), &["log", "--oneline"]);
+        for sha in &commits_before {
+            let short = &sha[..sha.len().min(7)];
+            assert!(
+                head_log.contains(short),
+                "pre-kill checkpoint commit {short} must survive in git history"
+            );
+        }
+
+        // RELAUNCH (the external watchdog restarting the supervisor): resume from
+        // the ledger and drive to convergence. Converged subsystems/rounds are
+        // read from the ledger; no round is re-run or duplicated.
+        let resumed = args
+            .run_agentic_campaign_with_query(
+                &project_dir,
+                &ledger_path,
+                BundlesConfig::new(),
+                &test_reviewers(&["mock:security", "mock:sre"]),
+                &test_query_config(),
+                &mock,
+                &default_git_commit,
+                20,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(resumed.converged, "relaunched campaign reaches the gate");
+        // Only the remaining rounds run on relaunch (2 dirty already done → 2 clean
+        // re-reviews remain), proving resume-from-ledger, not a restart.
+        assert_eq!(
+            resumed.rounds_completed, 2,
+            "relaunch runs only the remaining rounds, resuming off the ledger"
+        );
+
+        let final_ledger = read_refinement_ledger(&ledger_path).unwrap();
+        let subsystem =
+            final_ledger.subsystems.iter().find(|s| s.bundle_name == "full-spec").unwrap();
+        // 2 pre-kill + 2 post-relaunch = 4 rounds total, no duplication.
+        assert_eq!(
+            subsystem.rounds.len(),
+            4,
+            "no lost or duplicated rounds across the relaunch"
+        );
+        // The two pre-kill checkpoint commits are still present and unchanged.
+        let commits_after: Vec<String> = subsystem
+            .rounds
+            .iter()
+            .take(2)
+            .filter_map(|r| r.checkpoint_commit.clone())
+            .collect();
+        assert_eq!(
+            commits_after, commits_before,
+            "pre-kill rounds' commits are intact and unchanged after relaunch"
+        );
+        assert!(subsystem_has_converged(subsystem));
+        assert!(refinement_ledger_fully_converged(&ledger_path));
+    }
+
     #[tokio::test]
     async fn test_refine_rejects_off_topic_review() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3512,6 +4087,12 @@ mod tests {
         let args = SpecRefineArgs {
             bundle_glob: None,
             loop_mode: SpecRefineLoopMode::Rigid,
+            agent: "claude".to_string(),
+            pin_agent: false,
+            model: None,
+            working_copy: ah_fs_snapshots::WorkingCopyMode::InPlace,
+            remote_server: None,
+            dry_run: false,
             output_dir: tmp.path().join("specs"),
             project_name: Some("demo".to_string()),
             reviewers: Some(vec!["mock:security".to_string(), "mock:sre".to_string()]),
@@ -3771,6 +4352,12 @@ mod tests {
         SpecRefineArgs {
             bundle_glob: None,
             loop_mode: SpecRefineLoopMode::Rigid,
+            agent: "claude".to_string(),
+            pin_agent: false,
+            model: None,
+            working_copy: ah_fs_snapshots::WorkingCopyMode::InPlace,
+            remote_server: None,
+            dry_run: false,
             output_dir: root.join("specs"),
             project_name: Some("demo".to_string()),
             reviewers: Some(reviewers.into_iter().map(str::to_string).collect()),

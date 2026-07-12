@@ -432,37 +432,6 @@ impl ImplementArgs {
             return Ok(());
         }
 
-        // Launch the supervising agent through the direct `ah <agent>` launcher,
-        // in-place and no-sandbox, feeding it the rendered driver prompt.
-        println!(
-            "Launching agentic supervisor: agent={}, milestones={}",
-            self.agent,
-            milestone_abs.display()
-        );
-
-        let ah_bin = std::env::current_exe()
-            .context("cannot resolve the ah binary path for the agentic supervisor")?;
-
-        // The driver prompt is large; pass it via --prompt-file rather than as a
-        // command-line positional (which risks argv length limits / quoting).
-        //
-        // Use a PROCESS-SCOPED filename, not a fixed `.ah/agentic-driver.prompt.md`.
-        // Agentic loops nest: an agentic supervisor spawns per-milestone loops that
-        // may themselves be agentic (curated-backlog), and each writes its own
-        // driver prompt in the same in-place workspace. A shared path would let
-        // them clobber each other and would let a supervisor mistake a stray
-        // fixed-name file for an inner spawn's prompt (misreading it as recursion).
-        let prompt_path = workspace.join(format!(
-            ".ah/agentic-driver.{}.prompt.md",
-            std::process::id()
-        ));
-        if let Some(parent) = prompt_path.parent() {
-            std::fs::create_dir_all(parent).ok();
-        }
-        std::fs::write(&prompt_path, &prompt).with_context(|| {
-            format!("failed to write driver prompt to {}", prompt_path.display())
-        })?;
-
         // Ensure a dedicated campaign REST server exists and export its URL to
         // the supervisor as `AH_REMOTE_SERVER`. Without this, the supervisor's
         // monitoring commands (`ah session list/show/logs/prompt/stop`,
@@ -476,59 +445,23 @@ impl ImplementArgs {
         // first, so an operator-supplied server is respected; otherwise we
         // auto-start one and own its lifetime for the campaign's duration.
         let (campaign_api_url, campaign_server) = self.ensure_server()?;
-        println!("Agentic campaign REST server: {campaign_api_url}");
 
-        let launch_args = build_agentic_launch_args(
-            &self.agent,
-            self.model.as_deref(),
-            self.working_copy,
-            &prompt_path.display().to_string(),
-        );
-        let mut cmd = std::process::Command::new(&ah_bin);
-        cmd.args(&launch_args);
-        cmd.current_dir(&workspace);
-
-        // Share the campaign server with the supervisor and, transitively, with
-        // every inner `ah implement`/`ah session`/`ah task` it runs. Both env
-        // vars are honored by `rest_cli::configured_base_url` and by
-        // `ensure_server` (`inherited_campaign_server_url`).
-        cmd.env(CAMPAIGN_SERVER_ENV, &campaign_api_url);
-        cmd.env(CAMPAIGN_SERVER_ENV_ALT, &campaign_api_url);
-
-        // Propagate the operator's campaign agent to every inner `ah` command the
-        // supervisor spawns. `AH_AGENT` is the hidden default-agent env honored by
-        // `ah implement` / `ah review` (clap `env = "AH_AGENT"`), so an implementer
-        // or reviewer launched without an explicit `--agent` still uses the
-        // campaign agent rather than falling back to the built-in default (which
-        // may be unauthenticated/unavailable). The driver prompt ALSO passes
-        // `--agent ${agent}` explicitly; this is the belt-and-suspenders default.
-        cmd.env(AGENT_ENV, &self.agent);
-        // A pinned campaign is a HARD restriction: `AH_FORCE_AGENT` overrides even
-        // an explicit `--agent` on inner commands, so no sub-session can use a
-        // different agent. Absent `--pin-agent` we leave it unset, so the
-        // supervisor stays free to honor per-role agent instructions in the brief.
-        if self.pin_agent {
-            cmd.env(FORCE_AGENT_ENV, &self.agent);
-        }
-
-        // The supervising agent drives the campaign by invoking bare `ah …`
-        // subcommands (implement, review, milestone, session). Those must
-        // resolve to THIS binary — the one running the agentic loop — not a
-        // stale system-installed `ah` on PATH that predates `--loop`,
-        // `ah review milestone`, or `ah milestone complete`. Prepend the
-        // directory of the current executable to PATH for the spawned agent so
-        // its `ah` subcommands match the driver.
-        if let Some(bin_dir) = ah_bin.parent() {
-            let prev = std::env::var_os("PATH").unwrap_or_default();
-            let mut entries = vec![bin_dir.to_path_buf()];
-            entries.extend(std::env::split_paths(&prev));
-            if let Ok(joined) = std::env::join_paths(entries) {
-                cmd.env("PATH", joined);
-            }
-        }
-
-        let status = cmd.status().map_err(|e| {
-            anyhow::anyhow!("Failed to launch agentic supervisor ({}): {e}", self.agent)
+        // Delegate the prompt-file write, server env wiring, PATH prepend, and
+        // relaunch-watchdog loop to the shared supervisor launcher, which is also
+        // reused by `ah spec refine --loop agentic`.
+        let result = launch_agentic_supervisor(&AgenticSupervisorLaunch {
+            agent: &self.agent,
+            model: self.model.as_deref(),
+            working_copy: self.working_copy,
+            pin_agent: self.pin_agent,
+            workspace: &workspace,
+            campaign_label: &format!("milestones={}", milestone_abs.display()),
+            campaign_api_url: &campaign_api_url,
+            prompt: &prompt,
+            // The milestone campaign has no external ledger-based completion
+            // probe here, so a single supervisor run is authoritative.
+            is_campaign_complete: None,
+            max_relaunches: 0,
         });
 
         // Tear down the campaign server we own (if any) regardless of outcome.
@@ -537,14 +470,7 @@ impl ImplementArgs {
             let _ = child.wait();
         }
 
-        let status = status?;
-        if !status.success() {
-            anyhow::bail!(
-                "Agentic supervisor exited with status: {}",
-                status.code().unwrap_or(-1)
-            );
-        }
-        Ok(())
+        result
     }
 
     /// Invoke the loop driver from its installed / repo-relative location (opaque mode).
@@ -803,6 +729,190 @@ fn inherited_campaign_server_url() -> Option<String> {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .or_else(|| std::env::var(CAMPAIGN_SERVER_ENV_ALT).ok().filter(|s| !s.trim().is_empty()))
+}
+
+/// Configuration for launching an agentic supervisor process against a shared
+/// campaign REST server. Reused by `ah implement --loop agentic` and
+/// `ah spec refine --loop agentic` so both campaigns share one launch path,
+/// server-env wiring, and external relaunch watchdog.
+pub struct AgenticSupervisorLaunch<'a> {
+    /// The campaign agent (`ah <agent> …`) to launch as the supervisor.
+    pub agent: &'a str,
+    /// Optional model override; falls back to `default_model_for_agent`.
+    pub model: Option<&'a str>,
+    /// Working-copy isolation mode for the supervisor session.
+    pub working_copy: ah_fs_snapshots::WorkingCopyMode,
+    /// When true, export `AH_FORCE_AGENT` so no inner session escapes the pin.
+    pub pin_agent: bool,
+    /// The in-place workspace the supervisor runs in.
+    pub workspace: &'a Path,
+    /// A short human label for logs (e.g. `milestones=…` or `project=…`).
+    pub campaign_label: &'a str,
+    /// The shared campaign REST server URL exported to the supervisor (and,
+    /// transitively, to every inner `ah` command it runs).
+    pub campaign_api_url: &'a str,
+    /// The rendered driver prompt handed to the supervisor via `--prompt-file`.
+    pub prompt: &'a str,
+    /// Optional external completion probe consulted by the relaunch watchdog:
+    /// returns `true` once the campaign has reached its terminal state (e.g.
+    /// every subsystem converged in the ledger). When present and it reports
+    /// complete, the watchdog stops relaunching even after a crash.
+    pub is_campaign_complete: Option<&'a (dyn Fn() -> bool + 'a)>,
+    /// Maximum number of external relaunches after an unclean supervisor exit.
+    /// `0` disables the watchdog (a single supervisor run is authoritative).
+    pub max_relaunches: u32,
+}
+
+/// Launch the agentic supervisor and, if configured, supervise it with an
+/// external relaunch watchdog.
+///
+/// The supervisor is a plain `ah <agent> --non-interactive --prompt-file …`
+/// process. This function performs the campaign-standard wiring:
+/// - writes the driver prompt to a process-scoped file under `.ah/`,
+/// - exports the shared campaign REST server (`AH_REMOTE_SERVER` /
+///   `AH_REST_BASE_URL`) plus the campaign agent (`AH_AGENT` / `AH_FORCE_AGENT`),
+/// - prepends the current executable's directory to `PATH` so inner bare `ah`
+///   commands resolve to THIS binary, and
+/// - if `max_relaunches > 0`, relaunches the supervisor after an unclean exit
+///   until either the external `is_campaign_complete` probe reports done or the
+///   relaunch budget is exhausted. Because each round checkpoints to the durable
+///   ledger, a relaunched supervisor resumes from the ledger with prior rounds'
+///   commits intact — this is the external relaunch watchdog + per-round
+///   checkpoint discipline the campaign requires.
+#[allow(clippy::disallowed_methods)]
+pub fn launch_agentic_supervisor(cfg: &AgenticSupervisorLaunch<'_>) -> anyhow::Result<()> {
+    println!(
+        "Launching agentic supervisor: agent={}, {}",
+        cfg.agent, cfg.campaign_label
+    );
+    println!("Agentic campaign REST server: {}", cfg.campaign_api_url);
+
+    let ah_bin = std::env::current_exe()
+        .context("cannot resolve the ah binary path for the agentic supervisor")?;
+
+    // The driver prompt is large; pass it via --prompt-file rather than as a
+    // command-line positional (which risks argv length limits / quoting). Use a
+    // PROCESS-SCOPED filename so nested agentic loops never clobber each other.
+    let prompt_path = cfg.workspace.join(format!(
+        ".ah/agentic-driver.{}.prompt.md",
+        std::process::id()
+    ));
+    if let Some(parent) = prompt_path.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    std::fs::write(&prompt_path, cfg.prompt)
+        .with_context(|| format!("failed to write driver prompt to {}", prompt_path.display()))?;
+
+    let launch_args = build_agentic_launch_args(
+        cfg.agent,
+        cfg.model,
+        cfg.working_copy,
+        &prompt_path.display().to_string(),
+    );
+
+    // Precompute the PATH we hand every supervisor launch so inner bare `ah`
+    // subcommands resolve to THIS binary (which knows the current CLI surface).
+    let launch_path = ah_bin.parent().and_then(|bin_dir| {
+        let prev = std::env::var_os("PATH").unwrap_or_default();
+        let mut entries = vec![bin_dir.to_path_buf()];
+        entries.extend(std::env::split_paths(&prev));
+        std::env::join_paths(entries).ok()
+    });
+
+    let mut attempt: u32 = 0;
+    loop {
+        let mut cmd = std::process::Command::new(&ah_bin);
+        cmd.args(&launch_args);
+        cmd.current_dir(cfg.workspace);
+        cmd.env(CAMPAIGN_SERVER_ENV, cfg.campaign_api_url);
+        cmd.env(CAMPAIGN_SERVER_ENV_ALT, cfg.campaign_api_url);
+        cmd.env(AGENT_ENV, cfg.agent);
+        if cfg.pin_agent {
+            cmd.env(FORCE_AGENT_ENV, cfg.agent);
+        }
+        if let Some(ref joined) = launch_path {
+            cmd.env("PATH", joined);
+        }
+
+        let status = cmd.status().map_err(|e| {
+            anyhow::anyhow!("Failed to launch agentic supervisor ({}): {e}", cfg.agent)
+        })?;
+
+        if status.success() {
+            return Ok(());
+        }
+
+        // The supervisor exited uncleanly (crashed or was killed). If an external
+        // completion probe reports the campaign already reached its terminal
+        // state, treat the crash as benign and stop.
+        if let Some(probe) = cfg.is_campaign_complete {
+            if probe() {
+                println!(
+                    "Agentic supervisor exited uncleanly but the campaign ledger reports \
+                     convergence; treating as complete."
+                );
+                return Ok(());
+            }
+        }
+
+        if attempt >= cfg.max_relaunches {
+            anyhow::bail!(
+                "Agentic supervisor exited with status: {} (after {} relaunch(es))",
+                status.code().unwrap_or(-1),
+                attempt
+            );
+        }
+        attempt += 1;
+        println!(
+            "Agentic supervisor exited uncleanly; relaunch watchdog restarting it \
+             (attempt {attempt}/{}). It resumes from the durable ledger.",
+            cfg.max_relaunches
+        );
+    }
+}
+
+/// Ensure a shared campaign REST server is available for an agentic campaign.
+///
+/// Honors an explicit `remote_server`, then an inherited campaign-server env,
+/// otherwise auto-starts a local `ah-rest-server`. Standalone twin of
+/// [`ImplementArgs::ensure_server`] so other agentic campaigns (spec
+/// refinement) share one server-provisioning path. Returns the base URL plus an
+/// optional owned child the caller must tear down.
+pub fn ensure_campaign_server(
+    remote_server: Option<&str>,
+) -> anyhow::Result<(String, Option<std::process::Child>)> {
+    if let Some(url) = remote_server {
+        return Ok((url.to_string(), None));
+    }
+    if let Some(url) = inherited_campaign_server_url() {
+        return Ok((url, None));
+    }
+
+    let port = find_available_port()?;
+    let bind_addr = format!("127.0.0.1:{}", port);
+    let mut child = std::process::Command::new("ah-rest-server")
+        .arg("--bind")
+        .arg(&bind_addr)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("Failed to start local REST API server (ah-rest-server)")?;
+
+    let stdout = child.stdout.take().context("failed to capture server stdout")?;
+    let reader = std::io::BufReader::new(stdout);
+    let mut actual_port: Option<u16> = None;
+    for line in reader.lines() {
+        let line = line.context("reading server stdout")?;
+        if let Some(rest) = line.strip_prefix("[ah-rest-server] Server listening on port ") {
+            if let Ok(p) = rest.trim().parse::<u16>() {
+                actual_port = Some(p);
+                break;
+            }
+        }
+    }
+    let port = actual_port.unwrap_or(port);
+    let url = format!("http://127.0.0.1:{}", port);
+    Ok((url, Some(child)))
 }
 
 /// Find an available TCP port by binding to port 0 and reading back the
@@ -1161,16 +1271,7 @@ fn render_agentic_driver_prompt(
         )
     })?;
 
-    let agent_policy = if pin_agent {
-        format!(
-            "It is **pinned** (`--pin-agent`): use `{agent}` for every role — any `--agent` \
-override is ignored (`AH_FORCE_AGENT` enforces this)."
-        )
-    } else {
-        "Only pass `--agent <name>` for a different agent, and only if the user's \
-instructions explicitly ask for one in a given role."
-            .to_string()
-    };
+    let agent_policy = agent_policy_line(agent, pin_agent);
 
     Ok(substitute_driver_vars(
         &body,
@@ -1183,8 +1284,19 @@ instructions explicitly ask for one in a given role."
 
 /// Resolve the path to the agentic driver workflow markdown.
 fn resolve_agentic_workflow_path(repo_root: &Path) -> anyhow::Result<PathBuf> {
-    const REL: &str = "ah-lib/workflows/subagent-milestone-execution.md";
-    let candidates = [repo_root.join(REL), PathBuf::from(REL)];
+    resolve_workflow_path(
+        repo_root,
+        "ah-lib/workflows/subagent-milestone-execution.md",
+    )
+}
+
+/// Resolve a workflow markdown file under the repo root (or CWD-relative).
+///
+/// Reused by other agentic campaigns (e.g. `ah spec refine --loop agentic`)
+/// that render their own driver prompt from a workflow file in the same
+/// `ah-lib/workflows/` directory.
+pub fn resolve_workflow_path(repo_root: &Path, rel: &str) -> anyhow::Result<PathBuf> {
+    let candidates = [repo_root.join(rel), PathBuf::from(rel)];
     for c in &candidates {
         if c.exists() {
             return Ok(c.clone());
@@ -1192,9 +1304,16 @@ fn resolve_agentic_workflow_path(repo_root: &Path) -> anyhow::Result<PathBuf> {
     }
     anyhow::bail!(
         "agentic driver workflow not found (looked for {} under repo root {} and CWD)",
-        REL,
+        rel,
         repo_root.display()
     )
+}
+
+/// Extract the fenced `## Prompt` block from a workflow markdown file. Public so
+/// other agentic campaigns (spec refinement) can render their own driver prompt
+/// from the shared workflow-file convention.
+pub fn extract_workflow_prompt(markdown: &str) -> Option<String> {
+    extract_fenced_prompt(markdown)
 }
 
 /// Extract the first fenced code block that follows a `## Prompt` heading.
@@ -1235,7 +1354,23 @@ fn extract_fenced_prompt(markdown: &str) -> Option<String> {
 /// prompt instructs the supervisor to pass `--agent ${agent}` to every spawned
 /// implementer and reviewer so sub-sessions never fall back to a different
 /// (possibly unavailable) default agent.
-fn substitute_driver_vars(
+/// The one-line agent-policy sentence substituted into `${agent_policy}`,
+/// describing whether the campaign agent is a soft default or a hard pin.
+/// Shared by every agentic driver prompt renderer.
+pub fn agent_policy_line(agent: &str, pin_agent: bool) -> String {
+    if pin_agent {
+        format!(
+            "It is **pinned** (`--pin-agent`): use `{agent}` for every role — any `--agent` \
+override is ignored (`AH_FORCE_AGENT` enforces this)."
+        )
+    } else {
+        "Only pass `--agent <name>` for a different agent, and only if the user's \
+instructions explicitly ask for one in a given role."
+            .to_string()
+    }
+}
+
+pub fn substitute_driver_vars(
     template: &str,
     milestone_file_path: &str,
     workspace: &str,

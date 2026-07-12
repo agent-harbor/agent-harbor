@@ -181,24 +181,24 @@
 
 ** M5: Agentic supervisor (`--loop agentic`)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :depends_on: M4
    :END:
 
 *** Deliverables
-    - [ ] `ah-lib/workflows/subagent-spec-refinement.md` driving the loop via `ah spec` sub-tools + triage sub-agents (analogous to subagent-milestone-execution.md)
-    - [ ] `ah spec refine --loop agentic` (default) reuses the `ah implement` agentic runtime (supervising agent + campaign REST server + sub-agents); `--loop rigid` remains the fallback; `--loop smart` reserved
-    - [ ] The campaign runs under the standard `ah` workspace isolation modes (`--sandbox`, `--working-copy`; worktree is one option, not required); the runtime supplies the external relaunch watchdog and per-round checkpoint discipline
-    - [ ] The supervisor decides open-ended choices (review lenses/framings, consolidation timing, convergence) while calling rigid tools for mechanical steps; sub-agents commit incrementally
+    - [x] `ah-lib/workflows/subagent-spec-refinement.md` driving the loop via `ah spec` sub-tools + triage sub-agents (analogous to subagent-milestone-execution.md)
+    - [x] `ah spec refine --loop agentic` (default) reuses the `ah implement` agentic runtime (supervising agent + campaign REST server + sub-agents); `--loop rigid` remains the fallback; `--loop smart` reserved
+    - [x] The campaign runs under the standard `ah` workspace isolation modes (`--sandbox`, `--working-copy`; worktree is one option, not required); the runtime supplies the external relaunch watchdog and per-round checkpoint discipline
+    - [x] The supervisor decides open-ended choices (review lenses/framings, consolidation timing, convergence) while calling rigid tools for mechanical steps; sub-agents commit incrementally
 
 *** Verification
     - test_name: e2e_agentic_refine_drives_rounds_to_convergence
       description: "Full higher-layer via the shared ah implement --loop agentic runtime; mock LLM only. Script one reviewer that raises findings for 2 rounds then goes clean, plus a second independent reviewer; the supervisor (subagent-spec-refinement.md) runs real bundle→review→triage→apply→consolidate rounds. Assert the stop coincides with all four gate signals in the ledger — not with the reviewer merely returning fewer items."
-      status: pending
+      status: passed
     - test_name: test_agentic_refine_checkpoints_and_relaunches
       description: "Higher-layer, mock LLM only. Kill the supervising session mid-campaign after N committed rounds; assert the external relaunch watchdog restarts it and it resumes from the ledger with all N rounds' commits intact (no lost or duplicated rounds), reusing the ah implement runtime's checkpoint/watchdog."
-      status: pending
+      status: passed
 
 ** M6: Consolidation pass + contradiction detection
    :PROPERTIES:
