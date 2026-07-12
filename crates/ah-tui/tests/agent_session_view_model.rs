@@ -776,6 +776,10 @@ fn test_overscroll_after_move_selection_down_with_shrunk_activity() {
         None,
         Theme::default(),
     );
+    // The Agent Activity retain-tail (not the dashboard mini-preview
+    // `activity_rows`) bounds `handle_session_event` eviction; set it small so
+    // trimming kicks in fast (Session-Viewer-UI-Extensions M1).
+    vm.set_activity_retain_max(6);
 
     // Push 6 events (fills to max_rows).
     for i in 0..6 {
@@ -844,6 +848,9 @@ fn test_overscroll_after_search_with_shrunk_activity() {
         None,
         Theme::default(),
     );
+    // The Agent Activity retain-tail bounds `handle_session_event` eviction; set
+    // it small so trimming kicks in (Session-Viewer-UI-Extensions M1).
+    vm.set_activity_retain_max(8);
 
     // Push 8 events with a keyword in the last one.
     for i in 0..7 {

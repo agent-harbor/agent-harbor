@@ -329,6 +329,8 @@ ah-local-db = { workspace = true }
 ah-manager-agent = { workspace = true }
 ah-mux-core = { workspace = true }
 ah-running-agent = { workspace = true }
+# Agent Activity UI view model + catch-up hydration (Session-Viewer-UI-Extensions M1).
+ah-tui = { workspace = true }
 ah-tui-multiplexer = { workspace = true }
 
 # REST API support (for RestTaskManager)

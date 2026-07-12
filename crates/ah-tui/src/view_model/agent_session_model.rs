@@ -17,6 +17,18 @@ use crate::view_model::task_execution::{AgentActivityRow, process_activity_event
 use ah_core::SessionEvent;
 use std::sync::Arc;
 
+/// Default bound on the Agent Activity timeline's retain-tail
+/// (Session-Viewer-UI-Extensions M1).
+///
+/// The full-screen Agent Activity UI keeps a scrollable history, so — unlike the
+/// dashboard's per-session mini activity preview (`Settings::activity_rows`,
+/// default 3) — it must retain far more than a handful of rows. Both the live
+/// ingestion via [`AgentSessionViewModel::handle_session_event`] and the M1
+/// catch-up hydration path bound the timeline to this many most-recent rows,
+/// evicting the oldest first so long sessions stay memory-bounded while the
+/// visible catch-up window is complete.
+pub const AGENT_ACTIVITY_RETAIN_MAX: usize = 2000;
+
 /// Information about a single file in the agent's context.
 #[derive(Debug, Clone)]
 pub struct ContextFileInfo {
@@ -177,6 +189,13 @@ pub struct AgentSessionViewModel {
     /// In production this is [`SystemClock`]; scenario tests install
     /// [`crate::clock::ManualClock`] so snapshots are deterministic.
     clock: Arc<dyn Clock>,
+    /// Bound on the retained activity timeline (Session-Viewer-UI-Extensions M1).
+    /// Applied by [`AgentSessionViewModel::handle_session_event`] and the catch-up
+    /// hydration path when folding events into rows. Defaults to
+    /// [`AGENT_ACTIVITY_RETAIN_MAX`]; the dashboard mini-preview's
+    /// `Settings::activity_rows` is intentionally *not* used here because the
+    /// full Agent Activity UI keeps a scrollable history.
+    activity_retain_max: usize,
 }
 
 /// Mouse actions produced by hit testing in the Agent Activity view.
@@ -260,7 +279,19 @@ impl AgentSessionViewModel {
             snapshot_footprint: ah_rest_api_contract::types::SessionSnapshotFootprint::default(),
             render_now: None,
             clock: Arc::new(SystemClock),
+            activity_retain_max: AGENT_ACTIVITY_RETAIN_MAX,
         }
+    }
+
+    /// Override the retained-timeline bound (Session-Viewer-UI-Extensions M1).
+    /// Defaults to [`AGENT_ACTIVITY_RETAIN_MAX`].
+    pub fn set_activity_retain_max(&mut self, max: usize) {
+        self.activity_retain_max = max.max(1);
+    }
+
+    /// The current retained-timeline bound.
+    pub fn activity_retain_max(&self) -> usize {
+        self.activity_retain_max
     }
 
     /// Set the prevented-halts count surfaced by the footer indicator
@@ -385,7 +416,7 @@ impl AgentSessionViewModel {
         if process_activity_event_with_clock(
             &mut self.activity,
             event,
-            self.settings.activity_rows(),
+            self.activity_retain_max,
             &*self.clock,
         ) {
             // Activity entries may have been trimmed from the front (eviction of

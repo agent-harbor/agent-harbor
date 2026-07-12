@@ -71,6 +71,15 @@ static SNAPSHOT_TRACE_LOG_LOCK: Mutex<()> = Mutex::new(());
 const NOTIFICATION_SOCKET_CONNECT_RETRIES: usize = 120;
 const NOTIFICATION_SOCKET_CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Bound on the in-memory Agent Activity retain-tail maintained during a
+/// recording (Session-Viewer-UI-Extensions M1). The recorder keeps the most
+/// recent `ACTIVITY_RETAIN_TAIL_MAX` activity rows for *every* recorded session
+/// regardless of the active UI, so the Agent Activity UI can be opened for an
+/// already-running session and catch up from this tail (in addition to the
+/// durable `events.ahr` catch-up path). Older rows are evicted from the front so
+/// the buffer stays bounded on long sessions.
+const ACTIVITY_RETAIN_TAIL_MAX: usize = 500;
+
 fn with_snapshot_trace_log_lock<R>(f: impl FnOnce() -> R) -> R {
     let _guard = SNAPSHOT_TRACE_LOG_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     f()
@@ -6690,23 +6699,28 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             }
                         }
 
-                        // Capture lightweight activity rows for the Agent Activity UI mode
-                        if args.agent_activity_ui {
-                            if let PtyEvent::Data(data) = &pty_event {
-                                if let Ok(text) = std::str::from_utf8(data) {
-                                    let snippet = text.trim();
-                                    if !snippet.is_empty() {
-                                        let elapsed = activity_started_at.elapsed().as_millis() as u64;
-                                        activity_entries.push((
-                                            elapsed,
-                                            AgentActivityRow::AgentThought {
-                                                thought: snippet.to_string(),
-                                            },
-                                        ));
-                                        if activity_entries.len() > 500 {
-                                            let drop = activity_entries.len().saturating_sub(500);
-                                            activity_entries.drain(0..drop);
-                                        }
+                        // Maintain the Agent Activity retain-tail for EVERY recorded
+                        // session, regardless of the active UI (Session-Viewer-UI-
+                        // Extensions M1). Decoupled from `args.agent_activity_ui` so the
+                        // Activity UI can be opened for an already-running session and
+                        // catch up from this bounded tail. The buffer is bounded to
+                        // `ACTIVITY_RETAIN_TAIL_MAX`, evicting oldest rows from the front.
+                        if let PtyEvent::Data(data) = &pty_event {
+                            if let Ok(text) = std::str::from_utf8(data) {
+                                let snippet = text.trim();
+                                if !snippet.is_empty() {
+                                    let elapsed = activity_started_at.elapsed().as_millis() as u64;
+                                    activity_entries.push((
+                                        elapsed,
+                                        AgentActivityRow::AgentThought {
+                                            thought: snippet.to_string(),
+                                        },
+                                    ));
+                                    if activity_entries.len() > ACTIVITY_RETAIN_TAIL_MAX {
+                                        let drop = activity_entries
+                                            .len()
+                                            .saturating_sub(ACTIVITY_RETAIN_TAIL_MAX);
+                                        activity_entries.drain(0..drop);
                                     }
                                 }
                             }

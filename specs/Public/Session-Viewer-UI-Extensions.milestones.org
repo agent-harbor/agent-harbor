@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M1 — hydrate the Agent Activity UI from recorded session events (AHR / daemon catch-up) so it can be opened for an already-running or recorded session and reach parity with a live-consumed timeline.
+  :next_steps: M1 complete — the Agent Activity UI hydrates from recorded session events (AHR catch-up) with a hydrated timeline that matches a live-consumed one. Next: M2 — turn the one-shot run_session_viewer dispatch into a runtime switch between the native TUI and the Agent Activity UI, co-owning both view models and following live from the M1 catch-up point.
   :last_updated: 2026-07-12
-  :current_milestone: M1
+  :current_milestone: M2
   :executive_summary: Planned: extend the session viewer into a switchable multi-view surface — runtime native-TUI/Activity switch with AHR catch-up, one consolidated AH-multiplexer compositor for splits/popups/panes, click-to-open-file (TUI + WebUI) with executor-side path resolution, and a WebUI xterm.js live terminal.
   :END:
 
@@ -66,7 +66,7 @@
 
 ** M1: Agent Activity UI hydrated from recorded session events (catch-up)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: medium
    :depends_on:
    :END:
@@ -74,34 +74,41 @@
 *** Deliverables
     - [x] Behavior specified: catch-up path documented in Agent-Activity-TUI-PRD
       (SessionViewer Relationship) and ah-agent-record (§6.0.2).
-    - [ ] Maintain the structured =SessionEvent= / =AgentActivityRow= stream for
+    - [x] Maintain the structured =SessionEvent= / =AgentActivityRow= stream for
       every recorded session regardless of the active UI, decoupled from
-      =RecordArgs.agent_activity_ui= (today rows are captured only when the flag
-      is set — =record.rs:6693-6708=), with a bounded retain-tail.
-    - [ ] Add a hydration path that rebuilds the Agent Activity timeline from a
+      =RecordArgs.agent_activity_ui= (the =record.rs= capture now always runs,
+      bounded by the =ACTIVITY_RETAIN_TAIL_MAX= retain-tail constant rather than
+      the old flag gate).
+    - [x] Add a hydration path that rebuilds the Agent Activity timeline from a
       session's recorded events (=events.ahr= via
       =ahr_events::reconstruct_session_events=, or the daemon paginated events API
       per Auto-Daemonization) up to the viewed point, then follows live —
-      mirroring the WebUI =stream_task_events= catch-up.
-    - [ ] Confirm/implement the contract =SessionEvent= (=ah-rest-api-contract=)
+      mirroring the WebUI =stream_task_events= catch-up
+      (=crates/ah-tui/src/view_model/hydration.rs=).
+    - [x] Confirm/implement the contract =SessionEvent= (=ah-rest-api-contract=)
       to core =SessionEvent= (=ah_core=) conversion that drives
-      =AgentSessionViewModel::handle_session_event=.
-    - [ ] Make hydration idempotent and ordering-correct so a hydrated timeline
+      =AgentSessionViewModel::handle_session_event= (extracted as the reusable
+      public =ah_core::session_event_from_contract=).
+    - [x] Make hydration idempotent and ordering-correct so a hydrated timeline
       equals the timeline produced by consuming the same events live.
 
 *** Verification
     - test_name: test_hydrate_agent_activity_from_events_ahr
       description: Reconstructing SessionEvents from events.ahr and feeding them to AgentSessionViewModel produces the expected activity rows.
-      status: pending
+      status: passing
+      file: crates/ah-tui/tests/hydration_catchup.rs
     - test_name: test_hydrated_timeline_matches_live_timeline
       description: The activity timeline built from AHR catch-up is row-for-row identical to the timeline built by consuming the same events live.
-      status: pending
+      status: passing
+      file: crates/ah-tui/tests/hydration_catchup.rs
     - test_name: test_contract_session_event_to_core_conversion_roundtrip
       description: Contract SessionEvent variants convert to core SessionEvent variants consumed by handle_session_event without loss for thought/tool_use/tool_result/file_edit.
-      status: pending
+      status: passing
+      file: crates/ah-core/src/rest_task_manager.rs
     - test_name: e2e_open_agent_activity_ui_for_recorded_session
       description: tui-testing drives the real viewer against a scenario-recorded .ahr from a real agent (LLM mocked); opening the Agent Activity UI renders the correct catch-up timeline. Matrix across agents in acp-client-runs-scenario.
-      status: pending
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/agent_session_capture_matrix.rs
 
 *** Key Source Files
     - crates/ah-rest-server/src/ahr_events.rs - reconstruct_session_events read-back
