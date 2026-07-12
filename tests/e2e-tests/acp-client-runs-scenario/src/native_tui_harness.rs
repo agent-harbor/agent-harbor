@@ -3178,6 +3178,18 @@ impl NativeTuiHarness {
             .unwrap_or(false)
     }
 
+    /// RA-Cursor: true when cursor's interactive composer/prompt area appears to be
+    /// rendered — used after answering the workspace-trust dialog to confirm the
+    /// composer is ready before typing the prompt. The trust dialog is a full-screen
+    /// prompt; once it clears, cursor's main UI shows its bordered composer chrome
+    /// (box-drawing) and/or the shortcut hint. Takes the already-lowercased screen.
+    fn composer_or_prompt_area(screen_lower: &str) -> bool {
+        screen_lower.contains('│')
+            || screen_lower.contains('╭')
+            || screen_lower.contains('▌')
+            || screen_lower.contains("for shortcuts")
+    }
+
     /// RA-Amp: inject the prompt into amp's Ink composer GATED on amp's actual
     /// composer readiness, using the harness's STANDARD input path
     /// (`send_pty_input` → `send_recorder_input`), NOT a custom injector.
@@ -3334,6 +3346,53 @@ impl NativeTuiHarness {
     /// and `crates/ah-agents/src/cursor.rs::prepare_launch`), so the prompt is NOT
     /// appended as a positional CLI arg — the composer awaits typed input.
     async fn send_cursor_prompt_screen_gated(&self, prompt: &str) -> Result<()> {
+        // (0) TRUST gate: cursor's interactive TUI renders a "⚠ Workspace Trust
+        // Required — Do you trust the contents of this directory? [a] Trust this
+        // workspace / [q] Quit" prompt in a fresh workspace BEFORE it exposes the
+        // composer (verified first-hand by decoding the recorder .ahr). It cannot be
+        // skipped by a flag (cursor's `--trust` is `--print`-only) and its config
+        // marker path is a hashed per-project slug we don't replicate, so ANSWER the
+        // dialog directly: when the screen shows the trust prompt, inject `a` to
+        // trust the workspace, then wait for the dialog to clear. Bounded retries
+        // cover render/settle timing.
+        // Cursor renders the workspace-trust dialog first; answer it with 'a'
+        // ([a] Trust this workspace), then wait for its "⏳ Trusting workspace…"
+        // spinner to resolve into the composer. Two subtleties, both verified
+        // first-hand by decoding the recorder .ahr: (1) inject 'a' ONLY while the
+        // trust GATE is up and NOT already "trusting" — over-injecting (the .ahr
+        // screen lags, so a blind loop fires many times) leaks stray 'a's into the
+        // composer (seen as "aaaa…Please create a marker"); (2) the trust spinner
+        // takes several seconds. Finally clear any stray input with Ctrl-U before
+        // the prompt is typed.
+        for attempt in 0..5 {
+            let lower = self.recorder_screen_text().unwrap_or_default().to_lowercase();
+            let gate = lower.contains("workspace trust required")
+                || lower.contains("do you trust the contents");
+            let trusting = lower.contains("trusting workspace");
+            if !gate && !trusting && Self::composer_or_prompt_area(&lower) {
+                break;
+            }
+            if gate && !trusting {
+                info!("RA-Cursor: injecting 'a' to trust the workspace (attempt {attempt})");
+                let _ = self.send_recorder_input_raw("a");
+            }
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+        // Wait for "⏳ Trusting workspace…" to resolve into the composer.
+        for _ in 0..12 {
+            let lower = self.recorder_screen_text().unwrap_or_default().to_lowercase();
+            if !lower.contains("trusting workspace")
+                && !lower.contains("workspace trust required")
+                && Self::composer_or_prompt_area(&lower)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+        }
+        // Clear any stray keystrokes that leaked into the composer during trust.
+        let _ = self.send_recorder_input_raw("\u{15}"); // Ctrl-U (clear line)
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
         // (1) SCREEN gate: wait until cursor's composer is visible on the live
         // (buffered, slightly lagging) .ahr screen before typing. The recorder's
         // AhrWriter buffers PTY output, so this screen lags cursor's real screen by
