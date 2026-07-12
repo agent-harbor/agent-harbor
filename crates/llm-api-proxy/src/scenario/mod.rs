@@ -265,6 +265,21 @@ fn openai_responses_message_role(item: &JsonValue) -> Option<&str> {
     }
 }
 
+/// Return the last conversational message, ignoring metadata-only system
+/// messages appended after it.
+///
+/// Claude Code 2.1.207 started appending a `role: "system"` item containing
+/// agent/skill metadata after the user message (and after later tool-result
+/// messages). That item does not change which participant must speak next. The
+/// scenario player therefore has to classify and extract from the last
+/// non-system message instead of assuming `messages.last()` is conversational.
+fn last_non_system_message(messages: &[JsonValue]) -> Option<&JsonValue> {
+    messages
+        .iter()
+        .rev()
+        .find(|message| message.get("role").and_then(JsonValue::as_str) != Some("system"))
+}
+
 fn extract_text_from_content(content: &JsonValue) -> Option<String> {
     join_nonempty_text_parts(extract_text_parts_from_content(content))
 }
@@ -2512,8 +2527,8 @@ impl ScenarioSession {
                 message: "No messages found in request payload".to_string(),
             })?;
 
-        let last_message = messages.last().ok_or_else(|| Error::Scenario {
-            message: "Empty messages array".to_string(),
+        let last_message = last_non_system_message(messages).ok_or_else(|| Error::Scenario {
+            message: "No non-system messages found".to_string(),
         })?;
 
         if request.client_format == crate::converters::ApiFormat::OpenAIResponses {
@@ -2583,8 +2598,8 @@ impl ScenarioSession {
                 message: "No messages found in request payload".to_string(),
             })?;
 
-        let last_message = messages.last().ok_or_else(|| Error::Scenario {
-            message: "Empty messages array".to_string(),
+        let last_message = last_non_system_message(messages).ok_or_else(|| Error::Scenario {
+            message: "No non-system messages found".to_string(),
         })?;
 
         // Responses API items have "type" field for item type (message, function_call_output, etc.)
@@ -2642,8 +2657,8 @@ impl ScenarioSession {
                 message: "No messages found in request payload".to_string(),
             })?;
 
-        let last_message = messages.last().ok_or_else(|| Error::Scenario {
-            message: "Empty messages array".to_string(),
+        let last_message = last_non_system_message(messages).ok_or_else(|| Error::Scenario {
+            message: "No non-system messages found".to_string(),
         })?;
 
         // Handle Responses API format where tool results come as
@@ -3104,8 +3119,11 @@ impl ScenarioSession {
             });
         }
 
-        // Get the last message
-        let last_message = messages.last().unwrap();
+        // A provider may append metadata-only system messages after the real
+        // conversational item. Those must not mask a user prompt or tool result.
+        let last_message = last_non_system_message(messages).ok_or_else(|| Error::Scenario {
+            message: "No non-system messages found in request".to_string(),
+        })?;
 
         // Handle Responses API format where items have "type" field
         if request.client_format == crate::converters::ApiFormat::OpenAIResponses {
@@ -5136,6 +5154,10 @@ timeline:
                                 {"type": "text", "text": "agentId: child"}
                             ]
                         }]
+                    },
+                    {
+                        "role": "system",
+                        "content": "Available agent types and skills for this turn"
                     }
                 ]
             }),
@@ -5171,24 +5193,30 @@ timeline:
             client_format: crate::converters::ApiFormat::Anthropic,
             mode: crate::proxy::ProxyMode::Scenario,
             payload: serde_json::json!({
-                "messages": [{
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": "<system-reminder>\nUse the available skills when appropriate.\n</system-reminder>"
-                        },
-                        {
-                            "type": "text",
-                            "text": "<system-reminder>\ncurrentDate: 2026-05-05\n</system-reminder>"
-                        },
-                        {
-                            "type": "text",
-                            "text": CLAUDE_MULTI_BLOCK_PROMPT,
-                            "cache_control": {"type": "ephemeral"}
-                        }
-                    ]
-                }],
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": "<system-reminder>\nUse the available skills when appropriate.\n</system-reminder>"
+                            },
+                            {
+                                "type": "text",
+                                "text": "<system-reminder>\ncurrentDate: 2026-05-05\n</system-reminder>"
+                            },
+                            {
+                                "type": "text",
+                                "text": CLAUDE_MULTI_BLOCK_PROMPT,
+                                "cache_control": {"type": "ephemeral"}
+                            }
+                        ]
+                    },
+                    {
+                        "role": "system",
+                        "content": "Available agent types and skills for this turn"
+                    }
+                ],
                 "stream": streaming
             }),
             headers: std::collections::HashMap::new(),
@@ -5598,6 +5626,13 @@ timeline:
         );
         let mut session = make_session(None);
         let request = claude_multi_block_user_request(true);
+
+        assert_eq!(
+            session
+                .analyze_agent_expectation(&request)
+                .expect("trailing system metadata must not mask the user prompt"),
+            AgentExpectation::AssistantResponse
+        );
 
         let response = session
             .find_response_for_user_input(
