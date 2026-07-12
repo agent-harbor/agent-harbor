@@ -6,7 +6,9 @@
 //! A named bundle is declared under `[bundles.<name>]` in configuration
 //! (include globs, optional primer, header, format, max-tokens) and packs
 //! into a single review/context artifact: primer files in declared order,
-//! then the include set. The packer backend is `repomix`.
+//! then the include set. Packing is implemented natively in Rust (glob-expand
+//! the patterns, then concatenate the files with per-file headers) — there is
+//! no external `repomix` dependency.
 //!
 //! `ah bundle --list` enumerates all configured bundles.
 
@@ -256,9 +258,9 @@ fn glob_match_impl(pattern: &[u8], name: &[u8]) -> bool {
 
 /// Pack a bundle (primer then includes).
 ///
-/// Tries repomix first; falls back to the native packer when repomix is not
-/// installed. `format_override` and `max_tokens_override` let callers override
-/// config-declared values (e.g. from CLI flags).
+/// Packs natively in Rust (glob-expand → concatenate with per-file headers) —
+/// no external `repomix` dependency. `format_override` and `max_tokens_override`
+/// let callers override config-declared values (e.g. from CLI flags).
 ///
 /// Returns the packed content as a string.
 pub fn pack_bundle(
@@ -270,32 +272,21 @@ pub fn pack_bundle(
 ) -> Result<String> {
     let format = format_override.or(config.format).unwrap_or_default();
     let header = config.header.as_deref().unwrap_or(name);
-    let use_repomix = which::which("repomix").is_ok();
 
     let mut parts: Vec<String> = Vec::new();
 
     // Pack primer files first, in declared order.
     if !config.primer.is_empty() {
         let primer_label = format!("{header} — primer");
-        let primer_content = if use_repomix {
-            pack_with_repomix(repo_root, &config.primer, &primer_label, format)
-                .context("failed to pack primer with repomix")?
-        } else {
-            pack_native(repo_root, &config.primer, &primer_label, format)
-                .context("failed to pack primer")?
-        };
+        let primer_content = pack_native(repo_root, &config.primer, &primer_label, format)
+            .context("failed to pack primer")?;
         parts.push(primer_content);
     }
 
     // Pack the include set.
     if !config.include.is_empty() {
-        let body_content = if use_repomix {
-            pack_with_repomix(repo_root, &config.include, header, format)
-                .context("failed to pack include set with repomix")?
-        } else {
-            pack_native(repo_root, &config.include, header, format)
-                .context("failed to pack include set")?
-        };
+        let body_content = pack_native(repo_root, &config.include, header, format)
+            .context("failed to pack include set")?;
         parts.push(body_content);
     }
 
@@ -322,7 +313,8 @@ pub fn pack_bundle(
 ///
 /// Primer and include sets are each passed through this function separately so
 /// the caller (pack_bundle) can join them in the correct order (primer first).
-/// Used when repomix is not installed and in tests.
+/// This is the sole packer: it glob-expands the patterns and concatenates the
+/// matched files with per-file headers.
 pub fn pack_native(
     repo_root: &Path,
     globs: &[String],
@@ -396,63 +388,6 @@ fn render_files(
         }
     }
     Ok(output)
-}
-
-/// Invoke `repomix` to pack a set of glob patterns from the repo root.
-fn pack_with_repomix(
-    repo_root: &Path,
-    globs: &[String],
-    header: &str,
-    format: BundleFormat,
-) -> Result<String> {
-    use std::process::Command;
-
-    let repomix_bin = which::which("repomix")
-        .context("repomix not found; install it with `npm install -g repomix`")?;
-
-    let style = match format {
-        BundleFormat::Markdown => "markdown",
-        BundleFormat::Xml => "xml",
-    };
-
-    // Write output to a temp file so we can capture it.
-    let tmp = tempfile::NamedTempFile::new().context("failed to create temp file")?;
-    let tmp_path = tmp.path().to_path_buf();
-
-    let include_arg = globs.join(",");
-
-    let mut cmd = Command::new(repomix_bin);
-    cmd.current_dir(repo_root)
-        .arg(".")
-        .arg("--output")
-        .arg(&tmp_path)
-        .arg("--style")
-        .arg(style)
-        .arg("--header-text")
-        .arg(header)
-        .arg("--include")
-        .arg(&include_arg)
-        // Suppress repomix's own progress/promo output. repomix uses `--quiet`;
-        // the older `--no-progress-bar` was removed in repomix 1.x and made
-        // every invocation exit non-zero ("unknown option") — which silently
-        // broke the whole bundle/refine path here.
-        .arg("--quiet")
-        .stdout(std::process::Stdio::null())
-        // Capture stderr so a repomix failure (e.g. an unknown flag after a
-        // repomix upgrade) is diagnosable instead of a bare exit code.
-        .stderr(std::process::Stdio::piped());
-
-    let output = cmd.output().context("failed to run repomix")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!(
-            "repomix exited with status {}: {}",
-            output.status,
-            stderr.trim()
-        );
-    }
-
-    std::fs::read_to_string(&tmp_path).context("failed to read repomix output")
 }
 
 /// Rough token estimate: 1 token ≈ 4 chars (OpenAI heuristic).
