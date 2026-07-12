@@ -1510,21 +1510,46 @@ fn extract_session_file_user_messages(events: &[SessionFileEvent]) -> Vec<String
 
 /// Normalize user message content before comparing native session files to AHR.
 ///
-/// Some Grok Build execution paths persist agent-injected metadata as user-role
-/// messages. Grok Build currently writes a synthetic `<user_info>` preamble with
-/// OS, shell, and workspace details before the actual prompt. Depending on
-/// where the recorder observes the prompt stream, the same synthetic preamble
-/// may appear in the native session file, in AHR, or in both. The raw native
-/// parser remains observable; only the agreement comparison normalizes this
-/// agent-injected metadata.
+/// Some agents persist internal control messages using the user role. Grok
+/// writes a synthetic `<user_info>` preamble, while Codex writes a
+/// `<turn_aborted>` marker when a parent cancels a child. The Codex native-file
+/// merger already excludes that marker because it is transport state rather
+/// than user input; apply the same rule to AHR evidence before comparison.
+/// Codex also delivers `<subagent_notification>` asynchronously, so its native
+/// timestamp can race with the next child prompt even though both recordings
+/// contain identical causal evidence. Stably place those notifications after
+/// real prompts while preserving every message and each subgroup's order. The
+/// raw parsers remain observable and only this agreement view is normalized.
 fn normalize_user_messages_for_ahr_agreement(
     software: AgentSoftware,
     messages: Vec<String>,
 ) -> Vec<String> {
-    messages
+    let filtered = messages
         .into_iter()
-        .filter(|content| !(software == AgentSoftware::Grok && is_grok_user_info_preamble(content)))
-        .collect()
+        .filter(|content| {
+            !(software == AgentSoftware::Grok && is_grok_user_info_preamble(content))
+                && !(software == AgentSoftware::Codex && is_codex_turn_aborted_marker(content))
+        })
+        .collect::<Vec<_>>();
+    if software != AgentSoftware::Codex {
+        return filtered;
+    }
+
+    let (mut prompts, notifications): (Vec<_>, Vec<_>) = filtered
+        .into_iter()
+        .partition(|content| !is_codex_subagent_notification(content));
+    prompts.extend(notifications);
+    prompts
+}
+
+fn is_codex_turn_aborted_marker(content: &str) -> bool {
+    let trimmed = content.trim();
+    trimmed.starts_with("<turn_aborted>") && trimmed.ends_with("</turn_aborted>")
+}
+
+fn is_codex_subagent_notification(content: &str) -> bool {
+    let trimmed = content.trim();
+    trimmed.starts_with("<subagent_notification>") && trimmed.ends_with("</subagent_notification>")
 }
 
 fn is_grok_user_info_preamble(content: &str) -> bool {
@@ -2730,6 +2755,12 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
         .and_then(|server| server.roles.as_ref())
         .and_then(|roles| roles.get("sub_agent"))
         .and_then(|role| role.prompt_contains.as_deref());
+    let codex_cleanup_agent_prompt_marker = scenario
+        .server
+        .as_ref()
+        .and_then(|server| server.roles.as_ref())
+        .and_then(|roles| roles.get("cleanup_agent"))
+        .and_then(|role| role.prompt_contains.as_deref());
     let sub_agent_tool_steps = scenario
         .timeline
         .iter()
@@ -2759,6 +2790,7 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
                     | "codex-sub-write-tests"
                     | "codex-sub-run-tests"
                     | "codex-wait-tests"
+                    | "codex-task-cleanup"
                     | "codex-interrupt-tests"
             )
             .then_some((index, tagged.role.as_deref(), tool_call_id.to_string()))
@@ -2778,6 +2810,13 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
         (agent_tool_use.tool_call_id.as_deref() == Some("codex-task-tests"))
             .then_some(agent_tool_use)
     });
+    let cleanup_spawn_tool = scenario.timeline.iter().find_map(|tagged| {
+        let TimelineEvent::AgentToolUse { agent_tool_use, .. } = &tagged.event else {
+            return None;
+        };
+        (agent_tool_use.tool_call_id.as_deref() == Some("codex-task-cleanup"))
+            .then_some(agent_tool_use)
+    });
     let interrupt_tool = scenario.timeline.iter().find_map(|tagged| {
         let TimelineEvent::AgentToolUse { agent_tool_use, .. } = &tagged.event else {
             return None;
@@ -2790,9 +2829,11 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
         "codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits",
         &format!(
             "codex_sub_agent_prompt_marker={codex_sub_agent_prompt_marker:?}\n\
+             codex_cleanup_agent_prompt_marker={codex_cleanup_agent_prompt_marker:?}\n\
              sub_agent_tool_steps={sub_agent_tool_steps:?}\n\
              scripted_tool_steps={scripted_tool_steps:?}\n\
              spawn_tool={spawn_tool:?}\n\
+             cleanup_spawn_tool={cleanup_spawn_tool:?}\n\
              wait_tool={wait_tool:?}\n\
              interrupt_tool={interrupt_tool:?}"
         ),
@@ -2802,6 +2843,11 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
         codex_sub_agent_prompt_marker,
         Some("You are a sub-agent. Create unit tests"),
         "Codex task sub-agent prompts must route to the sub-agent scenario cursor"
+    );
+    assert_eq!(
+        codex_cleanup_agent_prompt_marker,
+        Some("You are a disposable sub-agent. Wait for cancellation."),
+        "Codex cancellation probes must route to a disposable child cursor"
     );
     assert_eq!(
         sub_agent_tool_steps,
@@ -2824,9 +2870,10 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
             (Some("sub_agent"), "codex-sub-read-validate"),
             (Some("sub_agent"), "codex-sub-write-tests"),
             (Some("sub_agent"), "codex-sub-run-tests"),
+            (Some("main_agent"), "codex-task-cleanup"),
             (Some("main_agent"), "codex-interrupt-tests"),
         ],
-        "Parent Codex waits for and interrupts the child while the sub-agent's scripted tool work runs"
+        "Parent Codex must wait for the worker, then interrupt only disposable live work"
     );
     let spawn_tool = spawn_tool.expect("codex-task-tests tool use should exist");
     assert_eq!(spawn_tool.tool_name, "task");
@@ -2844,12 +2891,31 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
         !spawn_tool.args.contains_key("fork_context"),
         "the removed boolean fork_context argument must not be scripted"
     );
+    let cleanup_spawn_tool = cleanup_spawn_tool.expect("codex-task-cleanup tool use should exist");
+    assert_eq!(cleanup_spawn_tool.tool_name, "task");
+    assert_eq!(
+        cleanup_spawn_tool.args.get("task_name").and_then(|value| value.as_str()),
+        Some("cleanup_probe"),
+        "the cancellation probe requires a stable task name"
+    );
+    assert_eq!(
+        cleanup_spawn_tool.args.get("fork_turns").and_then(|value| value.as_str()),
+        Some("none"),
+        "the disposable cancellation probe must not inherit worker context"
+    );
     let wait_tool = wait_tool.expect("codex-wait-tests tool use should exist");
     assert_eq!(wait_tool.tool_name, "wait_agent");
     assert_eq!(
         wait_tool.args.len(),
-        1,
-        "wait_agent only accepts its timeout"
+        2,
+        "wait_agent requires the child target and timeout"
+    );
+    assert_eq!(
+        wait_tool.args.get("targets"),
+        Some(&serde_yaml::Value::Sequence(vec![
+            serde_yaml::Value::String("${spawn_agent_id:codex-task-tests}".to_string())
+        ])),
+        "wait_agent must target the dynamic id returned by codex-task-tests"
     );
     assert_eq!(
         wait_tool.args.get("timeout_ms").and_then(|value| value.as_i64()),
@@ -2861,9 +2927,9 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
     assert_eq!(
         interrupt_tool.args.get("target"),
         Some(&serde_yaml::Value::String(
-            "${spawn_agent_id:codex-task-tests}".to_string()
+            "${spawn_agent_id:codex-task-cleanup}".to_string()
         )),
-        "interrupt_agent must target the dynamic id returned by codex-task-tests"
+        "interrupt_agent must target the disposable live child"
     );
 }
 
@@ -3140,6 +3206,58 @@ Note: Prefer using relative paths over absolute paths as tool call args when pos
     assert_eq!(ahr_raw_messages, vec![user_info, prompt]);
     assert_eq!(native_agreement_messages, vec![prompt]);
     assert_eq!(ahr_agreement_messages, vec![prompt]);
+}
+
+#[test]
+fn codex_ahr_agreement_ignores_synthetic_turn_aborted_marker() {
+    let prompt = "You are a disposable sub-agent. Wait for cancellation.";
+    let turn_aborted = "<turn_aborted>\nThe parent cancelled this turn.\n</turn_aborted>";
+    let raw_messages = vec![prompt.to_string(), turn_aborted.to_string()];
+
+    let agreement_messages =
+        normalize_user_messages_for_ahr_agreement(AgentSoftware::Codex, raw_messages.clone());
+
+    write_test_log(
+        "codex_ahr_agreement_ignores_synthetic_turn_aborted_marker",
+        &format!("raw={raw_messages:?}\nagreement={agreement_messages:?}"),
+    );
+
+    assert_eq!(agreement_messages, vec![prompt]);
+}
+
+#[test]
+fn codex_ahr_agreement_canonicalizes_async_subagent_notifications() {
+    let worker_prompt = "Create focused tests.";
+    let worker_notification =
+        "<subagent_notification>\n{\"status\":\"completed\"}\n</subagent_notification>";
+    let cleanup_prompt = "Wait for cancellation.";
+    let native_messages = vec![
+        worker_prompt.to_string(),
+        cleanup_prompt.to_string(),
+        worker_notification.to_string(),
+    ];
+    let ahr_messages = vec![
+        worker_prompt.to_string(),
+        worker_notification.to_string(),
+        cleanup_prompt.to_string(),
+    ];
+
+    let native_agreement =
+        normalize_user_messages_for_ahr_agreement(AgentSoftware::Codex, native_messages);
+    let ahr_agreement =
+        normalize_user_messages_for_ahr_agreement(AgentSoftware::Codex, ahr_messages);
+
+    write_test_log(
+        "codex_ahr_agreement_canonicalizes_async_subagent_notifications",
+        &format!("native={native_agreement:?}\nahr={ahr_agreement:?}"),
+    );
+
+    assert_eq!(native_agreement, ahr_agreement);
+    assert_eq!(
+        native_agreement,
+        vec![worker_prompt, cleanup_prompt, worker_notification],
+        "canonicalization must retain every prompt and notification"
+    );
 }
 
 #[test]
