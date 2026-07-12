@@ -594,8 +594,18 @@ async fn e2e_stonith_terminates_vm_before_replacement_launch_mockcloud() {
 /// mock-cloud lane (which starts Moto and seeds the AH base AMI, see
 /// `tests/mock-cloud/run.sh`) and cleanly skips on a host without Moto. NOT
 /// `#[ignore]` — the body is a complete, real scenario.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_stonith_terminates_vm_before_replacement_launch_moto() {
+///
+/// This is a plain `#[test]` (not `#[tokio::test]`) on purpose: the real
+/// `AwsEc2Orchestrator` drives EC2 over a **blocking** `reqwest` client (and its
+/// credential-chain resolver builds a short-lived runtime), so the orchestrator
+/// must be constructed, used, and — critically — DROPPED outside any ambient
+/// async runtime. Dropping the blocking client's runtime from within a
+/// `#[tokio::test]` worker panics ("Cannot drop a runtime in a context where
+/// blocking is not allowed"). We therefore build the orchestrator in this sync
+/// context, run the async scenario body on an explicit runtime via `block_on`,
+/// then drop the runtime + orchestrator back in sync context.
+#[test]
+fn e2e_stonith_terminates_vm_before_replacement_launch_moto() {
     let Ok(endpoint) = std::env::var("AH_M11_MOTO_ENDPOINT") else {
         eprintln!(
             "SKIP e2e_stonith_terminates_vm_before_replacement_launch_moto: \
@@ -614,19 +624,33 @@ async fn e2e_stonith_terminates_vm_before_replacement_launch_moto() {
         std::env::set_var("AWS_DEFAULT_REGION", "us-east-1");
     }
 
+    // Construct the blocking-client orchestrator in SYNC context.
     let aws = ah_cloud_vm::aws::AwsEc2Orchestrator::from_default_chain_with_endpoint(endpoint)
         .expect("construct AwsEc2Orchestrator against Moto");
-    let orch: Arc<dyn CloudOrchestrator> = Arc::new(aws);
+    let aws = Arc::new(aws);
+    // Keep a reference in this sync scope so the LAST drop of the orchestrator
+    // (which shuts down the blocking client's background runtime) happens here,
+    // not on an async worker thread.
+    let keep_alive = aws.clone();
+    let orch: Arc<dyn CloudOrchestrator> = aws;
 
-    let db = Database::open_in_memory().await.expect("db");
-    let pool = db.pool().clone();
-
-    // The §8.1 verdict: in the CI lane a real presence loop feeds this; the
-    // property under test here is the STONITH-before-launch substrate behaviour,
-    // so we assert against the real cloud with a Suspect verdict.
-    run_stonith_before_launch(&pool, orch, "aws-ec2", LivenessVerdict::Suspect)
-        .await
-        .expect("Moto STONITH-before-launch scenario");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("build moto test runtime");
+    let result = rt.block_on(async move {
+        let db = Database::open_in_memory().await.expect("db");
+        let pool = db.pool().clone();
+        // The §8.1 verdict: in the CI lane a real presence loop feeds this; the
+        // property under test here is the STONITH-before-launch substrate
+        // behaviour, so we assert against the real cloud with a Suspect verdict.
+        run_stonith_before_launch(&pool, orch, "aws-ec2", LivenessVerdict::Suspect).await
+    });
+    // Tear the runtime down first, then the orchestrator — both in SYNC context.
+    drop(rt);
+    drop(keep_alive);
+    result.expect("Moto STONITH-before-launch scenario");
 }
 
 // ===========================================================================
@@ -696,6 +720,128 @@ impl ah_local_db::SubstrateController for M15StonithArbiter<'_> {
             Err(_) => false,
         }
     }
+}
+
+/// Locate a real, runnable `ah` binary for the Linux-direct substrate.
+///
+/// The real-`ah`-in-container upgrade is a Linux-CI-lane property: the binary is
+/// a dynamically-linked native ELF whose interpreter + `.so` closure live under
+/// the host's `/nix/store`, so it runs inside an Incus container by sharing that
+/// store read-only (see [`spawn_container_workload`]). That only works on the
+/// [`SubstrateKind::LinuxNative`] substrate, where `incus` runs on the same host
+/// that built the binary and holds the closure. On macOS-via-Tart the guest is a
+/// different arch with no host `/nix/store`, so the rung keeps the long-lived
+/// process stand-in (the death fidelity is identical — a real process is
+/// genuinely SIGKILLed either way).
+///
+/// Resolution order: `AH_M11_AH_BIN` (explicit override) → the workspace's
+/// `target/release/ah` relative to this crate. Returns `None` when the substrate
+/// is not Linux-native or no binary is found (→ stand-in fallback).
+fn real_ah_binary(sref: &dyn ah_m15_substrate::IncusSubstrate) -> Option<String> {
+    if sref.kind() != ah_m15_substrate::SubstrateKind::LinuxNative {
+        return None;
+    }
+    if let Ok(explicit) = std::env::var("AH_M11_AH_BIN") {
+        if !explicit.is_empty() && std::path::Path::new(&explicit).is_file() {
+            return Some(explicit);
+        }
+    }
+    // crates/ah-cli/tests/.. → workspace root → target/release/ah
+    let candidate = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/release/ah")
+        .canonicalize()
+        .ok()?;
+    candidate.is_file().then(|| candidate.to_string_lossy().into_owned())
+}
+
+/// Provision the container-hosted workload that the rung will GENUINELY
+/// `kill -9`, writing its PID to `/run/agent.pid`. Returns a human label naming
+/// which workload was used (for the pass log).
+///
+/// On the Linux substrate with a real `ah` binary available, this launches a
+/// REAL long-lived `ah server` process: the host's `/nix/store` is shared into
+/// the container read-only so the dynamically-linked binary finds its
+/// interpreter + `.so` closure, the binary is pushed in, and `ah server start`
+/// is started as a genuine access-point server (rest-server + ACP dispatch).
+/// This is the M11 real-`ah`-binary-in-container upgrade over the earlier
+/// process stand-in. Otherwise (macOS-Tart, or no binary) it falls back to a
+/// long-lived `sleep` stand-in with identical process-death fidelity.
+fn spawn_container_workload(
+    sref: &dyn ah_m15_substrate::IncusSubstrate,
+    container: &str,
+) -> Result<&'static str, String> {
+    if let Some(ah_bin) = real_ah_binary(sref) {
+        // Share the host nix store (read-only) so the native `ah` ELF resolves
+        // its `/nix/store/**` interpreter + shared-object closure in-container.
+        let dev = sref
+            .incus_cli(&[
+                "config",
+                "device",
+                "add",
+                container,
+                "nixstore",
+                "disk",
+                "source=/nix/store",
+                "path=/nix/store",
+                "readonly=true",
+            ])
+            .map_err(|e| format!("share /nix/store: {e}"))?;
+        if !dev.ok() {
+            return Err(format!(
+                "incus config device add nixstore failed (exit {}): {}",
+                dev.exit_code,
+                dev.stderr.trim()
+            ));
+        }
+        // Push the real binary into the container.
+        let push = sref
+            .incus_cli(&["file", "push", &ah_bin, &format!("{container}/root/ah")])
+            .map_err(|e| format!("push ah binary: {e}"))?;
+        if !push.ok() {
+            return Err(format!(
+                "incus file push ah failed (exit {}): {}",
+                push.exit_code,
+                push.stderr.trim()
+            ));
+        }
+        // Start a REAL long-lived `ah server` process; record its PID; verify it
+        // is genuinely up before we proceed (so the later SIGKILL kills a live
+        // ah server, not an already-exited process).
+        let start = sref
+            .exec_in_container(
+                container,
+                &[
+                    "sh",
+                    "-c",
+                    "export AH_HOME=/tmp/ah-home; mkdir -p \"$AH_HOME\"; \
+                     /root/ah server start --acp-uds /tmp/ah-acp.sock \
+                       --acp-agent-cmd cat --acp-standard-agents false \
+                       >/tmp/ah-server.log 2>&1 & \
+                     echo $! > /run/agent.pid; \
+                     sleep 4; \
+                     if kill -0 \"$(cat /run/agent.pid)\" 2>/dev/null; then echo ah-server-alive; \
+                     else echo ah-server-died; tail -20 /tmp/ah-server.log; fi",
+                ],
+            )
+            .map_err(|e| format!("ah server spawn: {e}"))?;
+        if !start.stdout.contains("ah-server-alive") {
+            return Err(format!(
+                "real `ah server` did not stay alive: {} / {}",
+                start.stdout.trim(),
+                start.stderr.trim()
+            ));
+        }
+        return Ok("real `ah server` process (native binary + shared /nix/store)");
+    }
+
+    // Stand-in fallback (macOS-Tart / no binary): a real long-lived process whose
+    // genuine SIGKILL exercises the same recovery path.
+    sref.exec_in_container(
+        container,
+        &["sh", "-c", "sleep 3600 & echo $! > /run/agent.pid"],
+    )
+    .map_err(|e| format!("agent spawn: {e}"))?;
+    Ok("long-lived process stand-in")
 }
 
 /// The complete real-boot scenario body. Returns `Ok(true)` if the live rung
@@ -770,14 +916,12 @@ async fn run_real_boot_restart_incus() -> Result<bool, String> {
         sref.wait_container_ready(&container, Duration::from_secs(120))
             .map_err(|e| format!("wait ready: {e}"))?;
 
-        // Model the container-hosted agent by a real long-lived process, then
+        // Provision the container-hosted agent workload (a REAL `ah server`
+        // process on the Linux lane; a long-lived stand-in on macOS-Tart), then
         // GENUINELY `kill -9` it — the non-cooperative death (§8.1). Confirm the
         // process is actually gone.
-        sref.exec_in_container(
-            &container,
-            &["sh", "-c", "sleep 3600 & echo $! > /run/agent.pid"],
-        )
-        .map_err(|e| format!("agent spawn: {e}"))?;
+        let workload = spawn_container_workload(sref, &container)?;
+        eprintln!("[m11] live-boot: container workload = {workload}");
         let kill = sref
             .exec_in_container(
                 &container,
