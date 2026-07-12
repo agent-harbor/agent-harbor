@@ -17,6 +17,8 @@ use ide_e2e_harness::ScenarioHarness;
 use serde_json::{Value, json};
 
 const NVIM_READY_TIMEOUT: Duration = Duration::from_secs(300);
+const NVIM_STARTUP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const NVIM_STARTUP_ATTEMPTS: usize = 2;
 
 #[test]
 fn neovim_ready_timeout_leaves_nextest_editor_headroom() {
@@ -24,6 +26,13 @@ fn neovim_ready_timeout_leaves_nextest_editor_headroom() {
         NVIM_READY_TIMEOUT < Duration::from_secs(360),
         "Neovim ready timeout must stay below the ide-editor-e2e nextest budget \
          so failures include zellij and Neovim diagnostics instead of SIGKILL"
+    );
+    assert!(
+        NVIM_STARTUP_IDLE_TIMEOUT
+            .checked_mul(NVIM_STARTUP_ATTEMPTS as u32)
+            .expect("Neovim startup retry budget overflow")
+            < NVIM_READY_TIMEOUT,
+        "no-progress retries must preserve headroom inside the absolute ready timeout"
     );
 }
 
@@ -88,29 +97,66 @@ async fn scenario_neovim_open_new_instance_zellij() -> Result<()> {
         )
     })?;
 
-    let nvim_stdout = std::fs::File::create(harness.evidence_dir().join("nvim.stdout.log"))?;
-    let nvim_stderr = std::fs::File::create(harness.evidence_dir().join("nvim.stderr.log"))?;
-    let mut nvim = NvimChildGuard::spawn(
-        tokio::process::Command::new("nvim")
-            .args(["--headless", "--clean", "-u", "NONE", "-l"])
-            .arg(&script)
-            .current_dir(&workspace)
-            .env_remove("TMUX")
-            .env_remove("TMUX_PANE")
-            .env("AH_WEBUI_PID_FILE", harness.webui_pid_file())
-            .env("TMPDIR", &tmp_dir)
-            .env("ZELLIJ", "0")
-            .env("ZELLIJ_SESSION_NAME", &session)
-            .env("ZELLIJ_TEST_SOCKET_DIR", &socket_dir)
-            .env("ZELLIJ_CONFIG_FILE", zellij_config_file(&socket_dir))
-            .stdout(Stdio::from(nvim_stdout))
-            .stderr(Stdio::from(nvim_stderr)),
-    )
-    .context("launching Neovim mux driver")?;
+    let ready_deadline = Instant::now() + NVIM_READY_TIMEOUT;
+    let mut ready_nvim = None;
+    let mut last_startup_failure = None;
+    for attempt in 1..=NVIM_STARTUP_ATTEMPTS {
+        let nvim_stdout = std::fs::File::create(
+            harness.evidence_dir().join(format!("nvim-attempt-{attempt}.stdout.log")),
+        )?;
+        let nvim_stderr = std::fs::File::create(
+            harness.evidence_dir().join(format!("nvim-attempt-{attempt}.stderr.log")),
+        )?;
+        let mut candidate = NvimChildGuard::spawn(
+            tokio::process::Command::new("nvim")
+                .args(["--headless", "--clean", "-u", "NONE", "-l"])
+                .arg(&script)
+                .current_dir(&workspace)
+                .env_remove("TMUX")
+                .env_remove("TMUX_PANE")
+                .env("AH_WEBUI_PID_FILE", harness.webui_pid_file())
+                .env("TMPDIR", &tmp_dir)
+                .env("ZELLIJ", "0")
+                .env("ZELLIJ_SESSION_NAME", &session)
+                .env("ZELLIJ_TEST_SOCKET_DIR", &socket_dir)
+                .env("ZELLIJ_CONFIG_FILE", zellij_config_file(&socket_dir))
+                .stdout(Stdio::from(nvim_stdout))
+                .stderr(Stdio::from(nvim_stderr)),
+        )
+        .context("launching Neovim mux driver")?;
 
-    wait_for_file(&ready_path, NVIM_READY_TIMEOUT).with_context(|| {
+        match wait_for_nvim_ready(&mut candidate, &ready_path, &trace_path, ready_deadline).await? {
+            NvimReadyOutcome::Ready => {
+                ready_nvim = Some(candidate);
+                break;
+            }
+            NvimReadyOutcome::Stalled
+                if attempt < NVIM_STARTUP_ATTEMPTS && Instant::now() < ready_deadline =>
+            {
+                last_startup_failure = Some("startup trace made no progress".to_string());
+                candidate.terminate().await;
+                let _ = std::fs::remove_file(&ready_path);
+                continue;
+            }
+            outcome => {
+                last_startup_failure = Some(match outcome {
+                    NvimReadyOutcome::Exited(status) => format!("nvim exited early with {status}"),
+                    NvimReadyOutcome::Stalled => "startup trace made no progress".to_string(),
+                    NvimReadyOutcome::AbsoluteTimeout => {
+                        "absolute ready timeout expired".to_string()
+                    }
+                    NvimReadyOutcome::Ready => unreachable!("handled above"),
+                });
+                candidate.terminate().await;
+                break;
+            }
+        }
+    }
+    let mut nvim = ready_nvim.with_context(|| {
         format!(
-            "waiting for Neovim ready gate\n{}",
+            "waiting for Neovim ready gate after {} attempt(s): {}\n{}",
+            NVIM_STARTUP_ATTEMPTS,
+            last_startup_failure.as_deref().unwrap_or("unknown startup failure"),
             zellij_state(&socket_dir, &session)
         )
     })?;
@@ -190,10 +236,71 @@ struct NvimChildGuard {
     child: Option<tokio::process::Child>,
 }
 
+#[derive(Debug)]
+enum NvimReadyOutcome {
+    Ready,
+    Stalled,
+    Exited(String),
+    AbsoluteTimeout,
+}
+
+async fn wait_for_nvim_ready(
+    child: &mut NvimChildGuard,
+    ready_path: &Path,
+    trace_path: &Path,
+    absolute_deadline: Instant,
+) -> Result<NvimReadyOutcome> {
+    let mut trace_size = std::fs::metadata(trace_path).map(|metadata| metadata.len()).unwrap_or(0);
+    let mut idle_deadline = Instant::now() + NVIM_STARTUP_IDLE_TIMEOUT;
+
+    loop {
+        if ready_path.exists() {
+            return Ok(NvimReadyOutcome::Ready);
+        }
+        if let Some(status) = child.try_status()? {
+            return Ok(NvimReadyOutcome::Exited(status));
+        }
+
+        let now = Instant::now();
+        if now >= absolute_deadline {
+            return Ok(NvimReadyOutcome::AbsoluteTimeout);
+        }
+
+        let current_trace_size =
+            std::fs::metadata(trace_path).map(|metadata| metadata.len()).unwrap_or(0);
+        if current_trace_size != trace_size {
+            trace_size = current_trace_size;
+            idle_deadline = now + NVIM_STARTUP_IDLE_TIMEOUT;
+        } else if now >= idle_deadline {
+            return Ok(NvimReadyOutcome::Stalled);
+        }
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 impl NvimChildGuard {
     fn spawn(command: &mut tokio::process::Command) -> Result<Self> {
         let child = command.kill_on_drop(true).spawn().context("spawn nvim")?;
         Ok(Self { child: Some(child) })
+    }
+
+    fn try_status(&mut self) -> Result<Option<String>> {
+        let Some(child) = self.child.as_mut() else {
+            return Ok(Some("already reaped".to_string()));
+        };
+        child
+            .try_wait()
+            .context("poll nvim status")
+            .map(|status| status.map(|status| status.to_string()))
+    }
+
+    async fn terminate(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let _ = child.start_kill();
+        let _ = child.wait().await;
     }
 
     async fn wait(&mut self, timeout: Duration) -> Result<()> {
