@@ -2774,7 +2774,6 @@ impl DeclaredTools {
             names.insert(name);
         }
     }
-
     /// Extract the declared name of a single tool entry.
     ///
     /// Handles both tool-array shapes the proxy serves:
@@ -3003,6 +3002,18 @@ impl ToolProfiles {
             call.name = reconciled;
         }
         Self::reconcile_declared_argument_alias(call, declared, &["file_path", "filePath"]);
+
+        if call.name == "wait_agent" {
+            let Some(declared_arguments) = declared.declared_argument_names(&call.name) else {
+                return;
+            };
+            if !declared_arguments.contains("targets") && call.args.remove("targets").is_some() {
+                tracing::info!(
+                    "tool reconciliation: declared wait_agent schema is mailbox-wide; \
+                     removing the legacy targets argument"
+                );
+            }
+        }
     }
 
     fn reconcile_declared_argument_alias(
@@ -3202,6 +3213,123 @@ mod tests {
                 .valid_tools_for_agent_type(AgentSoftware::Codex)
                 .contains("interrupt_agent"),
             "Codex valid-tools profile must include interrupt_agent"
+        );
+    }
+
+    #[test]
+    fn codex_wait_agent_reconciles_current_and_legacy_declared_schemas() {
+        let profiles = ToolProfiles::new();
+        let args = HashMap::from([
+            (
+                "targets".to_string(),
+                serde_yaml::Value::Sequence(vec![string_arg("/root/validation_tests")]),
+            ),
+            (
+                "timeout_ms".to_string(),
+                serde_yaml::Value::Number(serde_yaml::Number::from(30_000)),
+            ),
+        ]);
+        let current = DeclaredTools::from_request_payload(&serde_json::json!({
+            "type": "response.create",
+            "generate": false,
+            "input": [{
+                "type": "additional_tools",
+                "tools": [{
+                    "type": "namespace",
+                    "name": "collaboration",
+                    "tools": [{
+                        "type": "function",
+                        "name": "wait_agent",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "timeout_ms": { "type": "number" }
+                            },
+                            "additionalProperties": false
+                        }
+                    }]
+                }]
+            }]
+        }));
+        let legacy = DeclaredTools::from_request_payload(&serde_json::json!({
+            "tools": [{
+                "type": "function",
+                "name": "wait_agent",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "targets": {
+                            "type": "array",
+                            "items": { "type": "string" }
+                        },
+                        "timeout_ms": { "type": "number" }
+                    },
+                    "additionalProperties": false
+                }
+            }]
+        }));
+
+        let current_call = profiles
+            .map_tool_call_for_declared(
+                AgentSoftware::Codex,
+                "wait_agent",
+                &args,
+                Some("codex-wait-current"),
+                &current,
+            )
+            .expect("current Codex wait_agent should map");
+        let legacy_call = profiles
+            .map_tool_call_for_declared(
+                AgentSoftware::Codex,
+                "wait_agent",
+                &args,
+                Some("codex-wait-legacy"),
+                &legacy,
+            )
+            .expect("legacy Codex wait_agent should map");
+
+        let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root");
+        let log_dir = workspace.join("target/test-logs/llm-api-proxy");
+        std::fs::create_dir_all(&log_dir).expect("create wait_agent regression log directory");
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after UNIX epoch")
+            .as_nanos();
+        let log_path = log_dir.join(format!(
+            "codex-wait-agent-schema-{}-{unique}.log",
+            std::process::id()
+        ));
+        std::fs::write(
+            &log_path,
+            format!("current={current_call:#?}\nlegacy={legacy_call:#?}\n"),
+        )
+        .expect("write wait_agent regression log");
+
+        assert_eq!(
+            current_call.name,
+            "wait_agent",
+            "current schema result logged at {}",
+            log_path.display()
+        );
+        assert_eq!(
+            current_call.args.get("timeout_ms"),
+            args.get("timeout_ms"),
+            "current mailbox-wide wait keeps its timeout; log={}",
+            log_path.display()
+        );
+        assert!(
+            !current_call.args.contains_key("targets"),
+            "current mailbox-wide wait_agent rejects legacy targets; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            legacy_call.args,
+            args,
+            "legacy targeted wait_agent keeps both target and timeout; log={}",
+            log_path.display()
         );
     }
 
