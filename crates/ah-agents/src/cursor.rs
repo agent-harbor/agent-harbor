@@ -810,10 +810,35 @@ impl AgentExecutor for CursorAgent {
         // NOTE: Don't set up piped stdio for cursor-agent - let it inherit stdio from parent
         // This works better with exec() and doesn't seem to be needed for cursor-agent
 
-        // Add the prompt as argument
-        if let Some(prompt) = &config.prompt {
-            if !prompt.is_empty() {
-                cmd.arg(prompt);
+        // Add the prompt as a positional CLI argument.
+        //
+        // EXCEPTION — interactive native-TUI "typed prompt" mode: when cursor is
+        // launched in its fully-interactive TUI (NOT `--print`/non-interactive)
+        // AND the caller has opted into typed-prompt mode via
+        // `AH_CURSOR_TYPED_PROMPT=1`, DON'T append the prompt as a positional
+        // arg. A positional prompt makes cursor AUTO-RUN the turn and skip its
+        // interactive "Run this command?" approval dialog; the caller (the
+        // native-TUI recorder harness) instead TYPES the prompt into cursor's
+        // live composer so the composer stays interactive and the on-screen
+        // approval dialog renders under the recorder's request-capture MITM.
+        //
+        // The gate is deliberately narrow so it cannot affect:
+        //   * the cursor ACP path (`cursor-agent acp` is launched directly by
+        //     `ah tui acp-client`, never through `prepare_launch`);
+        //   * the `--print`/BasicText/non-interactive marker path (this branch is
+        //     inside the interactive-TUI condition, mirroring the `--print` gate
+        //     above, so `--print` launches always keep the positional prompt);
+        //   * normal interactive use without the flag (prompt still appended, so
+        //     `ah agent start --agent cursor --prompt X` auto-submits as before).
+        let interactive_tui = config.interactive
+            && !config.output_config.non_interactive
+            && config.output_config.output_format != OutputFormat::BasicText;
+        let typed_prompt_mode = interactive_tui && Self::env_flag("AH_CURSOR_TYPED_PROMPT");
+        if !typed_prompt_mode {
+            if let Some(prompt) = &config.prompt {
+                if !prompt.is_empty() {
+                    cmd.arg(prompt);
+                }
             }
         }
 
@@ -1485,6 +1510,86 @@ mod tests {
         assert!(args.windows(2).any(|pair| pair[0] == "--agent-endpoint" && pair[1] == endpoint));
         assert!(args.windows(2).any(|pair| pair[0] == "--repo-endpoint" && pair[1] == endpoint));
         assert!(args.windows(2).any(|pair| pair[0] == "--http-version" && pair[1] == "1.1"));
+        // Without the typed-prompt opt-in, interactive cursor still appends the
+        // prompt as a positional CLI arg (auto-submit, current behavior).
+        assert!(
+            args.contains(&"Create a file".to_string()),
+            "interactive cursor without AH_CURSOR_TYPED_PROMPT must keep the positional prompt; args={args:?}"
+        );
+    }
+
+    /// In interactive TUI mode with `AH_CURSOR_TYPED_PROMPT=1`, cursor's prompt is
+    /// NOT appended as a positional CLI arg: the native-TUI recorder harness TYPES
+    /// the prompt into cursor's live composer so the composer stays interactive and
+    /// the on-screen "Run this command?" approval dialog renders. `--print` is also
+    /// omitted (interactive TUI), and the mock-endpoint/auth flags are unaffected.
+    #[tokio::test]
+    async fn test_prepare_launch_cursor_interactive_tui_typed_prompt_omits_positional() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().expect("temp dir");
+        let endpoint = "http://127.0.0.1:18082";
+        let _endpoint_guard = EnvVarGuard::set("CURSOR_API_ENDPOINT", endpoint);
+        let _auth_guard = EnvVarGuard::set("CURSOR_AUTH_TOKEN", "test-token");
+        let _api_guard = EnvVarGuard::remove("CURSOR_API_KEY");
+        let _node_options_guard = EnvVarGuard::remove("NODE_OPTIONS");
+        let _file_creds_guard = EnvVarGuard::set("AH_CURSOR_FORCE_FILE_CREDENTIALS", "1");
+        let _http1_guard = EnvVarGuard::set("AH_CURSOR_FORCE_HTTP1_AGENT", "1");
+        let _typed_prompt_guard = EnvVarGuard::set("AH_CURSOR_TYPED_PROMPT", "1");
+
+        let agent = CursorAgent {
+            binary_path: "cursor-agent".to_string(),
+        };
+        let config = AgentLaunchConfig::new(temp_dir.path())
+            .interactive(true)
+            .prompt("Create a file");
+        let cmd = agent.prepare_launch(config).await.expect("prepare launch");
+        let args: Vec<_> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
+
+        // Interactive TUI → no --print, and the prompt is NOT a positional arg.
+        assert!(!args.contains(&"--print".to_string()));
+        assert!(
+            !args.contains(&"Create a file".to_string()),
+            "typed-prompt interactive cursor must NOT append the positional prompt; args={args:?}"
+        );
+        // Mock-endpoint/auth wiring stays intact.
+        assert!(args.windows(2).any(|pair| pair[0] == "--auth-token" && pair[1] == "test-token"));
+        assert!(args.windows(2).any(|pair| pair[0] == "--endpoint" && pair[1] == endpoint));
+    }
+
+    /// The typed-prompt gate must NOT affect the `--print` (non-interactive /
+    /// BasicText marker) path: even with `AH_CURSOR_TYPED_PROMPT=1` set, a
+    /// non-interactive launch keeps `--print` AND the positional prompt, so the
+    /// cursor `--print` marker cell is unaffected.
+    #[tokio::test]
+    async fn test_prepare_launch_cursor_print_marker_keeps_positional_with_typed_flag() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().expect("temp dir");
+        let _typed_prompt_guard = EnvVarGuard::set("AH_CURSOR_TYPED_PROMPT", "1");
+
+        let agent = CursorAgent {
+            binary_path: "cursor-agent".to_string(),
+        };
+        // Non-interactive → --print path (the marker cell shape).
+        let config = AgentLaunchConfig::new(temp_dir.path())
+            .interactive(false)
+            .prompt("Create a file");
+        let cmd = agent.prepare_launch(config).await.expect("prepare launch");
+        let args: Vec<_> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
+
+        assert!(
+            args.contains(&"--print".to_string()),
+            "non-interactive cursor must use --print; args={args:?}"
+        );
+        assert!(
+            args.contains(&"Create a file".to_string()),
+            "the --print marker path must keep the positional prompt even with the typed-prompt flag; args={args:?}"
+        );
     }
 
     /// Verifies config directory is ~/.cursor under home.
