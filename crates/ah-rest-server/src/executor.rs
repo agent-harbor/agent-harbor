@@ -4324,9 +4324,17 @@ impl TaskExecutor {
                                 if let Some(api_event) =
                                     session_file_event_to_api_event(&session_event)
                                 {
-                                    let _ = session_store_for_events
+                                    if let Err(error) = session_store_for_events
                                         .add_session_event(&session_id_for_events, api_event)
-                                        .await;
+                                        .await
+                                    {
+                                        warn!(
+                                            session_id = %session_id_for_events,
+                                            agent = ?agent_sw,
+                                            error = %error,
+                                            "Session file watcher: failed to persist native session event"
+                                        );
+                                    }
                                 }
                             }
                         });
