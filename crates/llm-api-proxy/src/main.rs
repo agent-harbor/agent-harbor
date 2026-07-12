@@ -2942,6 +2942,21 @@ fn add_cursor_routes(app: Router, state: CursorMockState) -> Router {
     // POSTs `BootstrapStatsig` (twice) before GetMe. Serve empty 200 protobuf so
     // the session-services init does not abort (verified first-hand: without this
     // it routed upstream and 401'd, failing `session/new`).
+    // Interactive cursor-agent (native TUI) POSTs `/auth/exchange_user_api_key`
+    // with `Authorization: Bearer <token>` to exchange its API key for a session
+    // token BEFORE it opens the RunSSE turn stream. Without a route the mock 404s,
+    // cursor's auth exchange returns null, and cursor drops into a "Connection
+    // lost. Retry attempted." loop and never reaches RunSSE (verified first-hand by
+    // decoding the request-capture MITM's captures.ndjson: GetMe/BootstrapStatsig
+    // 200 but exchange_user_api_key 404). The ACP path never calls this (it uses
+    // file-credentials directly), which is why only the native-TUI path needs it.
+    // cursor accepts any 200 JSON carrying BOTH `accessToken` and `refreshToken`
+    // (verified from the cursor-cli 2026.04.08 bundle:
+    // `"accessToken" in n && "refreshToken" in n ? n : null`).
+    .route(
+        "/auth/exchange_user_api_key",
+        post(handle_cursor_exchange_user_api_key),
+    )
     .route(
         "/aiserver.v1.AnalyticsService/BootstrapStatsig",
         post(handle_cursor_analytics_json),
@@ -2994,6 +3009,20 @@ async fn handle_cursor_get_default_model() -> Response {
 
 async fn handle_cursor_analytics_json() -> Response {
     axum::response::Json(serde_json::json!({})).into_response()
+}
+
+/// Mock `/auth/exchange_user_api_key`: exchange the presented API key/bearer token
+/// for a session token pair. cursor's interactive native-TUI launch calls this
+/// before RunSSE and only accepts a 200 JSON body carrying BOTH `accessToken` and
+/// `refreshToken` (else it treats auth as failed and never opens the turn stream).
+/// The token values are opaque to the mock — the RunSSE/BidiAppend backend is what
+/// serves the scripted turn — so echo a deterministic session token pair.
+async fn handle_cursor_exchange_user_api_key() -> Response {
+    axum::response::Json(serde_json::json!({
+        "accessToken": "ah-mock-cursor-access-token",
+        "refreshToken": "ah-mock-cursor-refresh-token",
+    }))
+    .into_response()
 }
 
 async fn handle_cursor_bidi_append(state: CursorMockState, body: Bytes) -> Response {
