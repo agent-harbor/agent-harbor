@@ -4931,7 +4931,17 @@ fn build_interpose_safety_net(
     let drive_letter = bytes[0].to_ascii_uppercase() as char;
     let drive = format!("{drive_letter}:");
 
-    let session_id = format!("safety-net-{cleanup_token}-{}", std::process::id());
+    let sanitized_token: String = cleanup_token
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let session_id = format!("safety-net-{sanitized_token}-{}", std::process::id());
     let unreachable_target = ah_sandbox_windows::safety_net_unreachable_target(&session_id);
 
     Some(ah_sandbox_windows::InterposeSafetyNet {
@@ -5451,6 +5461,37 @@ mod tests {
             PathBuf::from("/tmp").join("ah-sandbox-chroot"),
             "the CLI and root LaunchDaemon must agree even when the user's TMPDIR differs"
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn interpose_safety_net_sanitizes_cleanup_token_with_path_separators() {
+        // `cleanup_token` from ah-fs-snapshots agentfs paths on Windows commonly
+        // contains `:` and `\` (e.g. `agentfs:fuse:branch-xyz:D:\Users\...`).
+        // The safety-net session_id must reject those characters — see
+        // ah_sandbox_windows::device_map_per_process::sandbox_device_map_directory.
+        // Regression coverage for the bench-nim-bootstrap sandbox-agentfs-interpose
+        // path that failed with "session_id must not contain path separators
+        // or NUL bytes".
+        let raw = r"agentfs:fuse:branch-abc:D:\Users\zahary\AppData\Local\workdir";
+        let plan = build_interpose_safety_net(
+            Path::new(r"D:\ah\dev\agent-harbor"),
+            raw,
+        )
+        .expect("safety-net plan must be built for a drive-letter workspace");
+        assert!(
+            !plan.session_id.contains('\\')
+                && !plan.session_id.contains('/')
+                && !plan.session_id.contains('\0'),
+            "session_id must not contain path separators or NUL bytes, got {:?}",
+            plan.session_id
+        );
+        // Sanitized token round-trips through the device-map validator that
+        // gates the actual Windows syscall.
+        let _ = ah_sandbox_windows::device_map_per_process::sandbox_device_map_directory(
+            &plan.session_id,
+        )
+        .expect("session_id must satisfy sandbox_device_map_directory");
     }
 
     #[test]
