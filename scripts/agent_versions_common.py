@@ -212,9 +212,16 @@ TOOLS: List[dict] = [
         "nix_default_key": "qwen-default",
         "nix_sha_key": "qwen-npm",
     },
+    # copilot (@github/copilot) is special: the top-level package is a tiny
+    # `npm-loader.js` that execs a per-platform native binary shipped in a
+    # separate optionalDependency package `@github/copilot-<platform>-<arch>`
+    # (a ~140 MB self-contained executable + vendored ripgrep/prebuilds).  So
+    # its version list comes from the main package, but each version's hash is
+    # the per-platform native package's SRI integrity — the "npm-platform"
+    # shape (nix `copilot-sources` = {ver:{plat:{package,integrity}}}).
     {
         "channel": "npm",
-        "sha_shape": "npm-integrity",
+        "sha_shape": "npm-platform",
         "env_key": "DIY_COPILOT_VERSIONS",
         "singular_env_key": "DIY_COPILOT_VERSION",
         "npm_package": "@github/copilot",
@@ -224,7 +231,14 @@ TOOLS: List[dict] = [
         "tool_slug": "copilot",
         "nix_list_key": "copilot",
         "nix_default_key": "copilot-default",
-        "nix_sha_key": "copilot-npm",
+        "nix_sha_key": "copilot-sources",
+        # nix_platform -> per-platform npm native package name.
+        "npm_platform_packages": {
+            "darwin-arm64": "@github/copilot-darwin-arm64",
+            "darwin-x64": "@github/copilot-darwin-x64",
+            "linux-arm64": "@github/copilot-linux-arm64",
+            "linux-x64": "@github/copilot-linux-x64",
+        },
     },
     # NOTE — agents intentionally NOT auto-enumerated here (tracked as a
     # single "current" pin instead of a rolling window):

@@ -804,7 +804,6 @@
 
   copilot-default = "1.0.70";
   copilot = [
-    "1.0.47"
     "1.0.48"
     "1.0.49"
     "1.0.50"
@@ -829,56 +828,6 @@
     "1.0.69"
     "1.0.70"
   ];
-  copilot-npm = {
-    "1.0.47" =
-      "sha512-U4WrajOOjjMVleqIRvRt+kDsjYQPLHxtJMMtdzW2N18dbRddlxqN+qo6ZOxOTy3tks2+YI+G89zyO1qpxpuWSg==";
-    "1.0.48" =
-      "sha512-U5SzyTEq376UU9A4Sd3TEKz+Y2nRUd90cLO4Hc1otaB8yFSy9Ur2UVGcI2/wCoodL3a39k6WbdgNzFxr0gWFRQ==";
-    "1.0.49" =
-      "sha512-40Udj9uCNXaVT2XYbB93CaA7P/rWdy7DP1r088t11s0chWfm5smm9RDMNRj2KqMywwYw3xgf3ZcTFoTLy7kleA==";
-    "1.0.50" =
-      "sha512-HJFM+LYt5i6shAiTYHolCSQLV9ZzfX/06m7yWht4PiKBE+hO/zxXhqnJFMshqMkFm0Ab3ea0FZDx8CVjdXn5bQ==";
-    "1.0.51" =
-      "sha512-yKXbMeApxO8P68/BeSS/lmIRsCprcMdY8MRRp+Vp/QymCv59o4lxDcAIVq2h/CD8vJHoiG4OijdWydd76yoqLw==";
-    "1.0.52" =
-      "sha512-n6NAIVhosend+3UGYXW3Ltigeum2toUsV24RDgxjkdkLV1DVgp6+2OWCXdk3HTXZ0t/eWMvgBezRFbRr8N4Z6g==";
-    "1.0.53" =
-      "sha512-dXCdD4ORKgcuabwDWdfN7nd+Y1Vsu1UorINmQFDZ/cNAh9QMuhijYS9UG6haidlbLVKARqfReyIcA3ydp6CwRQ==";
-    "1.0.54" =
-      "sha512-gxiWEQFWxJ3J2Rh67CxKEfER/zayB1z2qaSBUz3RZ0u1iDNJdGPry/1vOQ72X/yHmpGNm+9egucN5VMzyedsIg==";
-    "1.0.55" =
-      "sha512-wqzI0L7krORW6jDAQPx7VnInka5BYN5yVgu+dpUK4w8xP5RgnOBa6kRoXpydj/9O1ufs0k6RKRtQjsVLp52TRw==";
-    "1.0.56" =
-      "sha512-epJ9yRqK1QjU73FDAlxPqZKh+CxkA1TIYbhTvXblturw5wWUhCSRhI2XoamNERohPznY10Wg3tbZC3jUAmQdJw==";
-    "1.0.57" =
-      "sha512-7dpOu9/qiodmFohZVpTxYmTcjbcXfstWeHof0Ka5RkhguKMkbS3c+sW23a7TTjtlViTV73z+IZFfFW1ru621kw==";
-    "1.0.58" =
-      "sha512-B5s05UYjRD/MCUraK3MFc8WAKuVZTuCrhOsVxtaT0b/BjWHkrZiSXStfYTjuFAkT5y8a/NUCMOMZuAzViYl4aQ==";
-    "1.0.59" =
-      "sha512-D8ctn5cwDwYW0drjFhjLeKpEO4cB8G2tQCMfql2BuFsq5n26liLHymw+4JAhmbDxWgD/gEjr6c3u2zVwD0xxzA==";
-    "1.0.60" =
-      "sha512-+GjW+GJNo55nwJwt48o9szWcyhuY0u682cBKQI1ay9jVBX8DCCXC6HB6Tyv5/MaM4N7CxTiEgp48aVMkye8K+g==";
-    "1.0.61" =
-      "sha512-E4f7YXTL2uUZY/ypnfsUruAeSgrHx3AGYEbm5N0DrpzPqoNAZqV6kHEWM4vu+W/nGvydIfPxmOTqaMEhM8r0Uw==";
-    "1.0.62" =
-      "sha512-jR2msL2xmLPHvcfnQnIJuaM9oEoL8qcjmsVOkyUrsqBVRGw2HaaFx9yAB4NLR+ub/XrhaIdnV91/4URR59Utbw==";
-    "1.0.63" =
-      "sha512-e8DRYiWJQc4kepVXsXjC8vpDU2FXS/TfR+Z6p/KAojfcwIUZzKMAfCV5D1lD25hV4CryVH1Z9t7mHqChickj0Q==";
-    "1.0.64" =
-      "sha512-Dch34NNBWjWlkEUxrC4CkDFunQs5cRmkEEO/PR6Lqj23zzwDwzJUxWA/6K28EokfoPhc9hLyPsCbS9rQ9v2TFA==";
-    "1.0.65" =
-      "sha512-J1XvLuOiVpiAi/E1MBICBymszCgdGLnZxokosXzGcmcjEVZd+QSDoW/kPRHq6oEyBT9SDASPcjCEZ9Q0rLJllg==";
-    "1.0.66" =
-      "sha512-m3+3FLSgum90xN4+eiwnLvdrDvM+oZzur5DfhOH88duNDKBcLQvKQY9fG/I1l1t8a1iBwjpgtRpsBwykE8k3Zw==";
-    "1.0.67" =
-      "sha512-5YEY9LNXBT9Q8uShjCdYcornJJJhGtdIzSYla2+pjfXYpHsDVibqYubzYjfgffOUKFChyzOpH7n/868+t56iIg==";
-    "1.0.68" =
-      "sha512-2VPcTlW0RAEsfeS0Ma2ICCkfXgpxy3NL7+SReR8gzvEEPiokSRf0k5JBPlgMbBEFvocSRcJ01S8KvBm84Dw+Fw==";
-    "1.0.69" =
-      "sha512-sri6PKtRQu7mfok3eV505fmYo6M6PGZpB1vd+QbMEm2rEZaKE2+wJGCAtkpQNKfAWBvvoW/C94IaeFyyulUvqQ==";
-    "1.0.70" =
-      "sha512-onEwx5tod9t31Lc2rT5ns6s/fY6jtdwVWS3Fzs8hKUjCv7LFIMGf71MLcikl4GBXn6cq44+HVdNzCMWnLjYl3g==";
-  };
 
   goose-default = "1.41.0";
   goose = [
@@ -1743,6 +1692,423 @@
       "linux-x64" = {
         asset = "opencode-linux-x64-baseline.tar.gz";
         sha256 = "c81d5c469220604f6506b09dc46568bcdd55d2d4e63f6b4ac23e62ccd8c19479";
+      };
+    };
+  };
+
+  copilot-sources = {
+    "1.0.48" = {
+      "darwin-arm64" = {
+        package = "@github/copilot-darwin-arm64";
+        integrity = "sha512-82MLoMQwPVVFM8EYssihFxSEPUYtZADE8rMzQ3jG9HgRg2qjQSfnHQS1mKe64dlXswZUK/onw6/8kjnW5I4pPg==";
+      };
+      "darwin-x64" = {
+        package = "@github/copilot-darwin-x64";
+        integrity = "sha512-1VQ5r5F0h8GwboXmZTcutqcJT+iCpPXAF27QqodmpKEvW9aYfG8g9X2kFJOzDZoX+SA3Uaka9qXdYKF2xT6Uog==";
+      };
+      "linux-arm64" = {
+        package = "@github/copilot-linux-arm64";
+        integrity = "sha512-PmsGnb0DZlI+Bf53l9HM1PAHHkUcMyB4y8v/7tnC/jDOV5dGF124n0HnDNfJLOLiJGiQGodthIif6QtPaAxpeA==";
+      };
+      "linux-x64" = {
+        package = "@github/copilot-linux-x64";
+        integrity = "sha512-b2cc4euSlke9fYHXXsS2EL9UYbctN0h4lZvtAcKUDY+RCnpYAQOVBZK+c1R9dQrtsT6Z/yUv7PuFPSs8qdtc2Q==";
+      };
+    };
+    "1.0.49" = {
+      "darwin-arm64" = {
+        package = "@github/copilot-darwin-arm64";
+        integrity = "sha512-b/qtH1ttG7dnoEC3gLDdrI9n7f5+3LEXD2rOvpdeoxoe8lDlSpUeF4AUpfh7kUivhCKlCIRV+H3+NcRX2rexuQ==";
+      };
+      "darwin-x64" = {
+        package = "@github/copilot-darwin-x64";
+        integrity = "sha512-hHqoeCKqHttqtX3ZHj2TkAIX6jUg159tHDm7qVLccGotgz5bp6ywFxHyGYs7uwD0D90if/m+s87lXu2xAIkN9A==";
+      };
+      "linux-arm64" = {
+        package = "@github/copilot-linux-arm64";
+        integrity = "sha512-faNys7OcjoG6g2vlmOVLgzd4pZPmi0LpZJ0pnOLW6lJ2d9Lk5KsY3aX2g/Uqdoz9oqAPg64t8NH2WPSdHPmBTg==";
+      };
+      "linux-x64" = {
+        package = "@github/copilot-linux-x64";
+        integrity = "sha512-bMqMoJ2r304yCmzZ+iv9Nf4xS4KdiqNZo+Ld7Iq9y5Rc5T+DVsrgISb9j2rBqtlOe0rdtKhwOuzSc4XP7BDcvw==";
+      };
+    };
+    "1.0.50" = {
+      "darwin-arm64" = {
+        package = "@github/copilot-darwin-arm64";
+        integrity = "sha512-PSqw/QrJelPGa9jHooe9QaTzhLt2DquCj2shyVNgC7bfFKkCFPbY0vBXNAK6TD+REOKaj1vPsGrEt3dYODnzaw==";
+      };
+      "darwin-x64" = {
+        package = "@github/copilot-darwin-x64";
+        integrity = "sha512-Z/8DEWmkPpPz0H5oT5m1MAnudFxHkykEmCNWPvQYXMBcUuJ2OdYIt9bWr57nGU+KjY2TcnkoN766rnBm2MwKWQ==";
+      };
+      "linux-arm64" = {
+        package = "@github/copilot-linux-arm64";
+        integrity = "sha512-Hp5Bhmur7N63ngiZTECr1oyLg4kz6GSM4LGinRdI7PcDu9qB/6GYZO41MtwP17PyzNgfP8Gs4Lej2vgVqO3/Dw==";
+      };
+      "linux-x64" = {
+        package = "@github/copilot-linux-x64";
+        integrity = "sha512-acjlW1g0sgAfnsBj/JQCdTODKCHRcadVJiJUT3xv7HKTYLVilIU1iwmQAzQ7r3QwmNCOI48FL7usbNiKouop8A==";
+      };
+    };
+    "1.0.51" = {
+      "darwin-arm64" = {
+        package = "@github/copilot-darwin-arm64";
+        integrity = "sha512-i713sW3GzbeLKowGVY6/A97lGkUMJNVdUD0oaUWTWmXX08u+hWsnVKbqL4EQlw7x8xU511X5vkgFMi31DWyCuQ==";
+      };
+      "darwin-x64" = {
+        package = "@github/copilot-darwin-x64";
+        integrity = "sha512-c67SbMznclcHqlJINXBCwudhqRgE5HNaY9fqMQqu954+ezVa6Q/2hwhCU51PNbYLWtZTGgXsgWnrxOg77hh0ug==";
+      };
+      "linux-arm64" = {
+        package = "@github/copilot-linux-arm64";
+        integrity = "sha512-MlQeTB4CSPnG2BZTxsPSV5a7rjsqFOzhTCVCNjLeht3ODObWjrIYhtzVF7h/nue9ii96u9RBB0gIAfoBReryTw==";
+      };
+      "linux-x64" = {
+        package = "@github/copilot-linux-x64";
+        integrity = "sha512-fniGTwR5KLFfNDjSFbWvZ3Bno+2bXsMdNM0l3dFHwVTHyBqQSXZ3xvEEDadGimCxgKfRDRt1M1FYnUpqhLYf/Q==";
+      };
+    };
+    "1.0.52" = {
+      "darwin-arm64" = {
+        package = "@github/copilot-darwin-arm64";
+        integrity = "sha512-Jj0skAY5a9IQEaNHd1KdjkVhRSpmsSU4325BQ6XCgpo22pmg1Rk9Xc7cI29T6lCrn+KjksVvtPJq/lSNF2mHPw==";
+      };
+      "darwin-x64" = {
+        package = "@github/copilot-darwin-x64";
+        integrity = "sha512-vWzjLOKmwUTzyd3X8iR+I4c88EOH2r83Q6WN+0NgelqrzbhMHgMLJIbwTeKjN7egvribciYg6xeLFNo+0ClCkg==";
+      };
+      "linux-arm64" = {
+        package = "@github/copilot-linux-arm64";
+        integrity = "sha512-x6Pew1dMeKxNZMkaTC7VLxmD/X4zQiWQFTzMRYaqD2o5s0rqYYwy9ROP1+n3X6eaYWUp0FMKibdsiqjmZft+vw==";
+      };
+      "linux-x64" = {
+        package = "@github/copilot-linux-x64";
+        integrity = "sha512-dwZj/MeXNsLTYIp7A53xYTULvl+xspqZqqeiqhsW7KyGe8VT6QQ3bJj7qmOSEwOkmALuA4sPwBlTT3X0Ozbocw==";
+      };
+    };
+    "1.0.53" = {
+      "darwin-arm64" = {
+        package = "@github/copilot-darwin-arm64";
+        integrity = "sha512-o0IJ55Nz0J+phZS6Re9GyRg8u+xDgPtwryhmiDgJsXnvXDM63s+Vyyz812EUP0A+MzFCN0GHl9oEuSBijCLDqw==";
+      };
+      "darwin-x64" = {
+        package = "@github/copilot-darwin-x64";
+        integrity = "sha512-hyrPyBJCUTJ0Wo8wHRJsNQR5zwJg61XHG78MBr03gHjWHkNROnQM29rJUqt8ZvWGjct5RNj6xRjx9gTq+o8XRA==";
+      };
+      "linux-arm64" = {
+        package = "@github/copilot-linux-arm64";
+        integrity = "sha512-mUVK9+4HZDL0wRnMS16gNwcwJL8jTQAux75eAgbUfaxjU43ZKKI2R7fedCl9m+uqupu6UOV0RCZk9hFJnfSzGQ==";
+      };
+      "linux-x64" = {
+        package = "@github/copilot-linux-x64";
+        integrity = "sha512-ZUZSFT0GG5YYVpEwFeoWMbRj9vC8UOSOGWwMAkiYt6Ib+cFbjMwywEaQsVRVl/QukNUEzPd7LaN8aSsk5ju3Ow==";
+      };
+    };
+    "1.0.54" = {
+      "darwin-arm64" = {
+        package = "@github/copilot-darwin-arm64";
+        integrity = "sha512-ZRiKkxCvDccdGSNB/gmge4UkqMsWWZNIOr0pcim4/x2YUdHbh9cex9RZRjEMXijtUkBTzW5DP/cACuoAqTCyEg==";
+      };
+      "darwin-x64" = {
+        package = "@github/copilot-darwin-x64";
+        integrity = "sha512-DGqs8x5r4y+SebMco890lNsPrqe6L4v2hCmV1IQ1pvYPvD1o1NMVSZPAQhkdvUeR5bqusOg8+0ugIZOQGTFpFQ==";
+      };
+      "linux-arm64" = {
+        package = "@github/copilot-linux-arm64";
+        integrity = "sha512-waVKu6RuG8YBvCoGrOgtsOxmnfLaUywvbqZXRgvMya1m4akRkMi5r9B2UDr3+egjChp+FIUJVbGIoXN6ZST0rQ==";
+      };
+      "linux-x64" = {
+        package = "@github/copilot-linux-x64";
+        integrity = "sha512-u/ltZa+HDIuhMivkIwkkuylRdEMk5Lp0XjE9w/OityW+BPKjZ+VKAmJ1/1Xm/uUx1IUlZaE3TJnka52wVNOD0A==";
+      };
+    };
+    "1.0.55" = {
+      "darwin-arm64" = {
+        package = "@github/copilot-darwin-arm64";
+        integrity = "sha512-v59pOpA7YO8j/lpDU/1E8l1Ag0hd26hIiEzTNbzqKd7tJpvhN0XTDWDCink50wXL656XIXt8lD8i8sGeD6yPfA==";
+      };
+      "darwin-x64" = {
+        package = "@github/copilot-darwin-x64";
+        integrity = "sha512-XrJ9ent/9ogLk8yNp3TMsNVW0qTRDlkw/b34VnTgbAkJCaI3UVqaqpFn60Laa6J5mOPW0/JeKIkkva+7IJdqpQ==";
+      };
+      "linux-arm64" = {
+        package = "@github/copilot-linux-arm64";
+        integrity = "sha512-5Q46Q72/l/U8KQRcBwYjzFPNXBCPG177FTmjEVOAH0qk7w58fMUDBEpnf9n1IpxYJDWQJ5BFGtLdfYgVVtkevw==";
+      };
+      "linux-x64" = {
+        package = "@github/copilot-linux-x64";
+        integrity = "sha512-KWmMCDmKJivvOyDAAe5K8r7uSlVq8aZCh20VfrVXsc4bckO6KjXY/TOagrdBNqkk5rh8v63ghBbxFdWIOvEJRA==";
+      };
+    };
+    "1.0.56" = {
+      "darwin-arm64" = {
+        package = "@github/copilot-darwin-arm64";
+        integrity = "sha512-vCittEfa/Qys86TxhI5rgxy8L8WTQoooIjEj8kZe7mq62TOOrFGnWJjqaR6mgljmPTxKRFmT6achUxKRVZil9g==";
+      };
+      "darwin-x64" = {
+        package = "@github/copilot-darwin-x64";
+        integrity = "sha512-yO7OvFysG/98s9T8k5cEXzBz++mki7ufkH2S8/jqC7YIKhlj64rh+/vIBU5DQ9RLXbPKm6OjGjJn8iDWXzzuJQ==";
+      };
+      "linux-arm64" = {
+        package = "@github/copilot-linux-arm64";
+        integrity = "sha512-ukOwSwFOqgpQQs5Nw3GAFRGIn6LqA8KfI6hD+tUeqoWkB0OlXxwQER7sKEfSQZu1vcNnW1+YIM/qT5W5RWdmhA==";
+      };
+      "linux-x64" = {
+        package = "@github/copilot-linux-x64";
+        integrity = "sha512-C84nduDAeHCTEfjs+mYfIjbBjGRx2huy8XZBu0ETAD08uUBuQpUHn2PYhaaHb1yKoG6LMceKt10PTrqNdOE9IQ==";
+      };
+    };
+    "1.0.57" = {
+      "darwin-arm64" = {
+        package = "@github/copilot-darwin-arm64";
+        integrity = "sha512-ZmsojZbitPSRfgw3W9wBrHGLRDsBvMCjGsGnJ7xXOU6qxeF/IyWHADxEv1WKfDw8BdCM+LE5yITPXB8bcvCdqQ==";
+      };
+      "darwin-x64" = {
+        package = "@github/copilot-darwin-x64";
+        integrity = "sha512-F4TFDOdORy4oSHJS4DE+3sTk09uk1lohOloe0jfvoEVxJSU6jdQcJLNGoo+BQljcG7a1HEBrmB04iAWG1UXVfA==";
+      };
+      "linux-arm64" = {
+        package = "@github/copilot-linux-arm64";
+        integrity = "sha512-6apNY/v7CMxKk45CctUZLzQnddBpIG9keSendFKYN+kBIEBSdy//s/Cz/4YQX1iERnklpgZRP7FvcwaKs0/7YA==";
+      };
+      "linux-x64" = {
+        package = "@github/copilot-linux-x64";
+        integrity = "sha512-EOOnU4Y+vZHfxVl8eBAP7JtSTmu5d4ZDUC9wCGpAA5k703lEnpu8UOv04mTHRn8KTzb8gj+ijNhxDWe3Xljbaw==";
+      };
+    };
+    "1.0.58" = {
+      "darwin-arm64" = {
+        package = "@github/copilot-darwin-arm64";
+        integrity = "sha512-OdK1zIMca1rW9SjdDsjAQy2wJPYgXYfYY5Ia96RcUQH3nkrrQtaQ6zyQRWqueIg4rL0IZf8sqqYxNW+iKdSnyQ==";
+      };
+      "darwin-x64" = {
+        package = "@github/copilot-darwin-x64";
+        integrity = "sha512-OexNIomHyqCblLSs9JPu68WbmMX31rPU0GxpLrs9CuKEnEueGcFqGOlFHBoXMg/c0R80bGD/GtSALR2mv64NMQ==";
+      };
+      "linux-arm64" = {
+        package = "@github/copilot-linux-arm64";
+        integrity = "sha512-hP4ed+KQ45YrJfq8aLbTYGuYZJ2wzfycfj3ZDLd0rhSNcxog+OhAM3SWs/TNgrn/8xLK0xBWGk4yeasjJBSvKg==";
+      };
+      "linux-x64" = {
+        package = "@github/copilot-linux-x64";
+        integrity = "sha512-sc1gGwJbAYYZB+Tt/ZxbtZDMkIr8AvUmPsC9NAdVD0Sng5BB5Ujtku/5Xh7hj/psokEnzqFnZRa0V3wR/40Fng==";
+      };
+    };
+    "1.0.59" = {
+      "darwin-arm64" = {
+        package = "@github/copilot-darwin-arm64";
+        integrity = "sha512-zNbsKhCxzI7HhfUltEoCP43NzZacPQYd41ylixV3iZeO/Tximjkb4KnChH7UYdksDVtdKZGU3BIs+T3hGd9LEw==";
+      };
+      "darwin-x64" = {
+        package = "@github/copilot-darwin-x64";
+        integrity = "sha512-7LsC02bE5nPzPGNr11+ZospnpW7AeHSfzaFlJ9tipMxo9hAoKPJl4vSr7PtDzTsVMukKnT4Ro9ACPisnbkVS/Q==";
+      };
+      "linux-arm64" = {
+        package = "@github/copilot-linux-arm64";
+        integrity = "sha512-rsiH+qj8hga6a3vdc7LrJLzMXSJHI6a8b4M3zccXYJeAkWKLm7CLmc9Kybtn72qaDTLNLxv+kvQfZ3qLTzFBlA==";
+      };
+      "linux-x64" = {
+        package = "@github/copilot-linux-x64";
+        integrity = "sha512-yxthVdw5Fi4KwuduuJBxuSd7ofDVApaaU5KN97lLMQVklxBaP03/xssu2KEuiavIFD4koSTlUGuueIx0L/i8MQ==";
+      };
+    };
+    "1.0.60" = {
+      "darwin-arm64" = {
+        package = "@github/copilot-darwin-arm64";
+        integrity = "sha512-TErNaVxsv+uB3bdHwdoKorCd1rhiRh7HkX48vnS7jwqa8EtGgAkzNrHKC7mruL2rnYOOsNIdPfhzQk+2Y6PSxQ==";
+      };
+      "darwin-x64" = {
+        package = "@github/copilot-darwin-x64";
+        integrity = "sha512-PthhcR6PqbQlT04xQKTElpPSJOrJd65nK/l9Sjmpwtk21RrDKs13DCY/19ubP17updYUWBxp3VNfyfN3DAQKOA==";
+      };
+      "linux-arm64" = {
+        package = "@github/copilot-linux-arm64";
+        integrity = "sha512-AVahkDVQTiGmHvDjlb4CHO8CFEGqmCEipxi0qTA60oH3Y3W2C4aYBwEBtP/85pN3wUUKZJVrWTCcxdufUBuK2Q==";
+      };
+      "linux-x64" = {
+        package = "@github/copilot-linux-x64";
+        integrity = "sha512-NwQjV2ZyUdJVAO4t7wiT+eR3uNWYP57xaLUIhf6JTMGpsTyN+mAFXW63xpwM/K+Pug62uRDQDBjEeOQRB7qZrA==";
+      };
+    };
+    "1.0.61" = {
+      "darwin-arm64" = {
+        package = "@github/copilot-darwin-arm64";
+        integrity = "sha512-10prvjHRXB0SD28NsIpzdNDgLquQYUwaH5Ev9KVdIWdBPAvlQsHmQ4JSCyD/UILc/nrrr02CKUgum+mZRKUKIg==";
+      };
+      "darwin-x64" = {
+        package = "@github/copilot-darwin-x64";
+        integrity = "sha512-NXUjageJ3mxDfHtXGYu//XhJ+dhJFYObT4R3jeWgIHhd+4lX7FlC754nwlBP/ZuVhJ3ND22JK9sua9d2F3Cbwg==";
+      };
+      "linux-arm64" = {
+        package = "@github/copilot-linux-arm64";
+        integrity = "sha512-dwB2+QSMr622JkePeK56M7YWXsTT/DQzKfpDq8Lk2kmGU052RZAarRmt8gcNm4anofN7pMSrqc3YHj1TM84MFw==";
+      };
+      "linux-x64" = {
+        package = "@github/copilot-linux-x64";
+        integrity = "sha512-q6n8R8oybvuCmmkP+43w809Wpud/wwRi/fFSZEYJagiNGmYJ00SDkrfJxHbZsAFMpaJC+oTswqzJHjRoZbO74w==";
+      };
+    };
+    "1.0.62" = {
+      "darwin-arm64" = {
+        package = "@github/copilot-darwin-arm64";
+        integrity = "sha512-ShFS6+O/9SzXT7WelzRnbDo/RWieTnEsACcarfYunbYb5CWbc3VDgpWc6ispn6UbLXFxO5Nj26j6vMlRqYugfA==";
+      };
+      "darwin-x64" = {
+        package = "@github/copilot-darwin-x64";
+        integrity = "sha512-6Ne9q04o/bIJyGciFqv0zu+6VftEA9BZahvg9QrBt/tMHxJ1IhY8//0deQlPtFh2hu5gaWp64hBjTBY3ViJkKA==";
+      };
+      "linux-arm64" = {
+        package = "@github/copilot-linux-arm64";
+        integrity = "sha512-PAEU/VyJ/6AUc+p5BfpuKVXUEZhQSZT26hiEf6R2ZxSOAL1BZPXj1BuqniFdBghP7SS2JKh6M5FM7oT0PomKPg==";
+      };
+      "linux-x64" = {
+        package = "@github/copilot-linux-x64";
+        integrity = "sha512-XE+O7a1lyF6fhWrALPuyXARAwvVKSzbH+L1cbQU/BdVgx6TR68B0MMX3ByJTnwjGSzfxxVs2LI6nMrcbTyXhUQ==";
+      };
+    };
+    "1.0.63" = {
+      "darwin-arm64" = {
+        package = "@github/copilot-darwin-arm64";
+        integrity = "sha512-z6CMBxNDlKvT6bvOpqhu4M2bhb0daEbVwSe9SN9WfDUJbt7bpoL7OKKas428iyPSWHoL2WXwxSsy/FjIwSLV6w==";
+      };
+      "darwin-x64" = {
+        package = "@github/copilot-darwin-x64";
+        integrity = "sha512-YKd7cXZgAGxhudzrtWdWh2NS35p2G5bV22Gz3jhEyBTqmq45o4sD4OwO87+UpkvM+3nZpwsHaLd3a+ILYX6OXg==";
+      };
+      "linux-arm64" = {
+        package = "@github/copilot-linux-arm64";
+        integrity = "sha512-A3DOeEfmsJH9j1N+QLc7WXmESBskbezmhDyhyAJcHkw0ngRbKctuWQf/evUHFMh/kgwy1Lr/+9jXJm3NZqr0MA==";
+      };
+      "linux-x64" = {
+        package = "@github/copilot-linux-x64";
+        integrity = "sha512-OMKfZJRoDaJOV7vuWX/nFPNdLa9/H+nhajdE83v4YT9mKLXr86aWrkXE3pPoDYsKWvgQFHg4APA6oZPao0Fyow==";
+      };
+    };
+    "1.0.64" = {
+      "darwin-arm64" = {
+        package = "@github/copilot-darwin-arm64";
+        integrity = "sha512-2+ma5M0kwfSytB1Js8vl16ffZ4oCntgs0hFqeZ/zyV3ZQ4cNmDokxa/VLYGyOIQD0oeTZyZdcDJiGrlsYhoYgw==";
+      };
+      "darwin-x64" = {
+        package = "@github/copilot-darwin-x64";
+        integrity = "sha512-mwjZ0/HZ7loXnahkqhy7LXvNVzq12eghoawd+M2d7kiHMR5yAHK6XA++6kKFj3vZnDanjau+wyvTx0z++mQ3LA==";
+      };
+      "linux-arm64" = {
+        package = "@github/copilot-linux-arm64";
+        integrity = "sha512-Krg/3ZWxXB7Dw4VOLZEZrYmqc39Yvz9M1K9SPOfjpEy2SFnF/KVLaFt/6E1uYdjgvJ7BmocfVcFYp0hUmy5Axw==";
+      };
+      "linux-x64" = {
+        package = "@github/copilot-linux-x64";
+        integrity = "sha512-2k9FGppYnxHLwVH+TVCf13JfjSlvS15wsZM5xYxEFlqL/CIBvTK7yn5p7M+P1dWoTUpCmavKG3601BtHPenrRg==";
+      };
+    };
+    "1.0.65" = {
+      "darwin-arm64" = {
+        package = "@github/copilot-darwin-arm64";
+        integrity = "sha512-NFc4xIstZNiIuAYkurQT5DVtbZjBoZ/z6yt/Ffcom7Y5QGjfpN4BFuekv9k+OADRioxxR99NgmhjbuNPWtQhNQ==";
+      };
+      "darwin-x64" = {
+        package = "@github/copilot-darwin-x64";
+        integrity = "sha512-0wtV22KmTa12VbqWRRkgvJcBz/oIbszfcIpyDWGc4MzbCVksajQ3TWVQ6c7Sdzj5RifCaYdkHAX2zuIYXYlLoQ==";
+      };
+      "linux-arm64" = {
+        package = "@github/copilot-linux-arm64";
+        integrity = "sha512-dOwdy/YbTXQN/+x2v4ZgiDycdRtWElyHxPuA6ail3yJDt0nagwn8OYAA/diBLPMAJuuBXiOZGvvb9fGRuh7Xgg==";
+      };
+      "linux-x64" = {
+        package = "@github/copilot-linux-x64";
+        integrity = "sha512-al/1a/l/GrpHtygTxt7PZspmv0eHBPdAZ5B31J7Hv/GRdVZM4STCC9dCIOSUFsOX2fhaKD8yLfz4HureSYs23g==";
+      };
+    };
+    "1.0.66" = {
+      "darwin-arm64" = {
+        package = "@github/copilot-darwin-arm64";
+        integrity = "sha512-cJPXE2rWSjR+B8GRBUUd0k9PM4euWRUe3xgHoJqi9o/jJjtRYn6DZMrmFt9xgjoYWf0WZOyrlDgedqO1V+zDAg==";
+      };
+      "darwin-x64" = {
+        package = "@github/copilot-darwin-x64";
+        integrity = "sha512-44mpx2ZcRFHDx4B9xlrL5OQyTgaD/Hn+bAkeStXgcG8UkkfYSsRtLhnaxqUEQrtIEiVQrw++XWvUO0AscRrX+w==";
+      };
+      "linux-arm64" = {
+        package = "@github/copilot-linux-arm64";
+        integrity = "sha512-uXtTs/rYjk6kacNs/T0s/lxn0JBvAgu78pBoZeWpU5APhICkPy9kC+lNAzLYoZujVVDOHT05IoeifHppFpQ8+w==";
+      };
+      "linux-x64" = {
+        package = "@github/copilot-linux-x64";
+        integrity = "sha512-tXn3OuJCx/YEDNgYg8mdOGSFiIjmLJtTEyZ/VoEA86ffUIPxrunc0wnapEFk2zOW1unwdJeBuVIkzlB3RS1/eA==";
+      };
+    };
+    "1.0.67" = {
+      "darwin-arm64" = {
+        package = "@github/copilot-darwin-arm64";
+        integrity = "sha512-CO3mpgFXcN6e7ZsSmjMkt1AKxMfb1+mjdn3yrf2DRnnWIURSK9kGvw+E+E1+YE37D1MBiUn/VOBmhRad5+vl0A==";
+      };
+      "darwin-x64" = {
+        package = "@github/copilot-darwin-x64";
+        integrity = "sha512-M20Hpn3bOJRkVwAIVRK4ZlX66AqtmGfXZRxZBRFQC045QIwcfmVUP45sTSgXDb4uHWeK0cZgdTdniHwKGtMplw==";
+      };
+      "linux-arm64" = {
+        package = "@github/copilot-linux-arm64";
+        integrity = "sha512-b4ePtFBow+Ior+aVLKA1hHxhR5wF+ql5CD7TSg/NHGYgc1kwD+3a9uKSENy05J5Lit/G/DZ9C6JwowvvdMWSKg==";
+      };
+      "linux-x64" = {
+        package = "@github/copilot-linux-x64";
+        integrity = "sha512-4ynZyfKnWAdvEPAFDDBIz1wpFttcOTJu4Y8Mlz5oXCBA0NM/rwr8K4l7Adp8UzwbfmdrMJ9y+zivqRBMDbPInA==";
+      };
+    };
+    "1.0.68" = {
+      "darwin-arm64" = {
+        package = "@github/copilot-darwin-arm64";
+        integrity = "sha512-0G26AL9dlrwTa5IRTxPEnkX6Kz20CuetIwXzABmWwiXYcsR9rswM/NYICR3k53TOa0zL7aqFPnl98CW7J5XbZw==";
+      };
+      "darwin-x64" = {
+        package = "@github/copilot-darwin-x64";
+        integrity = "sha512-RoClWH4CPH19pv5jrR0E6pBU6ljgrzL7idb7tV2pPtMYGTuwqW//XrIEE4n/5NVZmhzEiVBeq04THzOBeV493A==";
+      };
+      "linux-arm64" = {
+        package = "@github/copilot-linux-arm64";
+        integrity = "sha512-SXSOz/2xPeUM/ndKypBiQv+QGYaEM7oGytl1i+Yx4tJnOoIwLkkTmIaWUbBNn0n5DTEjUcWyDqHzxxo/42FKRQ==";
+      };
+      "linux-x64" = {
+        package = "@github/copilot-linux-x64";
+        integrity = "sha512-YdG1chniWyps7XEJ2YHUOJkcOc6BpDQZby/zOKCVdswzRXx7d3WiZ2P9lfDimBBmXXJEJ81Fqhv2ZK5eOmGlUw==";
+      };
+    };
+    "1.0.69" = {
+      "darwin-arm64" = {
+        package = "@github/copilot-darwin-arm64";
+        integrity = "sha512-LpaVS2o21BbYTFUlkqdwUJXqE0l1Lp50Cb/EHru3z+5n5x7zNUU5IlPxdMg5gHMVw78clnMn2zSJbe5hYFyDDQ==";
+      };
+      "darwin-x64" = {
+        package = "@github/copilot-darwin-x64";
+        integrity = "sha512-QL5bsmnYqliBVIEE8RY91e6yAr39c2TNvJc/5IzoaKMlQ9MCrD9xakBJwd7LOS0SiOwRE4fqn8pUA4L1+UU5fg==";
+      };
+      "linux-arm64" = {
+        package = "@github/copilot-linux-arm64";
+        integrity = "sha512-SOibp0I6APLoY2KkccbNOISpbhE3lp41s9fM3eANqfdoHQLsgBopfk4ruBP8k/DzjQA6t4MrbV8v6dLixAqv3w==";
+      };
+      "linux-x64" = {
+        package = "@github/copilot-linux-x64";
+        integrity = "sha512-URT7UaR3l1VAAtEpbKjybup2vxHTMSfDTVlu0jinu1O2nWxFOeQ9N4BQgRdcCB7wDu3N8Yz47o3fV1Gob6Z1Yw==";
+      };
+    };
+    "1.0.70" = {
+      "darwin-arm64" = {
+        package = "@github/copilot-darwin-arm64";
+        integrity = "sha512-NewReqBmTxtAzApZNmUsY4Xqy8N086MiQm7k35i9i+WrGyRiHxdZ/n/lMLCkqWoelr7pZhcZ7gQ7fHbEq1KdoQ==";
+      };
+      "darwin-x64" = {
+        package = "@github/copilot-darwin-x64";
+        integrity = "sha512-ydUEYI3udNAjdMsLPFQLH/JG9YFKcxuAUxYIyOK+F/m/Of9nODKdYa2hw2mlLanP4cNyuxGLflu+rtIqIb+cPw==";
+      };
+      "linux-arm64" = {
+        package = "@github/copilot-linux-arm64";
+        integrity = "sha512-EpR3VEEqMy5M9t3cs+6FtjX/AhyfoefzmcMAjBls+RGv1fILjaAby+rhKHzX5YVSxOu9OyQDlQVHK3kxznTU5Q==";
+      };
+      "linux-x64" = {
+        package = "@github/copilot-linux-x64";
+        integrity = "sha512-4pyNKunm7GEzQZ+09Dwr4BwixJVNcQGBeqiZPKWBGxcSipwj90t8tidLYdNjgmXJoLerANhXZcY52wJW/HubEA==";
       };
     };
   };

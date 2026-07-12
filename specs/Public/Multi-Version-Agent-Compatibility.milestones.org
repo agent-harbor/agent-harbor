@@ -609,11 +609,12 @@
      asset — see ``nix/package-sets/opencode-baseline.nix``).
    - *npm, self-contained (added):* gemini (``@google/gemini-cli``,
      ``bundle/gemini.js``), qwen (``@qwen-code/qwen-code``, vendored).
-   - *npm, per-platform native (follow-up):* copilot (``@github/copilot``)
-     ships a ``npm-loader.js`` that execs an optionalDependency platform
-     package ``@github/copilot-<platform>-<arch>``.  Needs a THIRD packaging
-     variant (fetch the per-platform native package + its integrity); the
-     mechanism is understood, implementation deferred.
+   - *npm, per-platform native (added):* copilot (``@github/copilot``) — the
+     top-level package is a ``npm-loader.js`` that execs a per-platform native
+     package ``@github/copilot-<platform>-<arch>`` (a ~140 MB self-contained
+     binary + vendored ripgrep/prebuilds).  Packaged via the "npm-platform"
+     shape (version list from the main package; per-version, per-platform hash =
+     the native package's SRI integrity).
    - *NOT auto-enumerable (single "current" pin):* amp (``@sourcegraph/amp``
      — continuous deploy, ~3766 versions, many/day; a discrete rolling
      matrix is meaningless), cursor-cli and grok (no public GitHub/npm/PyPI
@@ -653,16 +654,24 @@
    - *M8x — update-script write-half (new channels).*
      ``scripts/update-agent-versions.py`` gained: a ``--agents`` slug filter
      (mirrors the M8 workflow input); ``ChecksumSource`` support for npm SRI
-     integrity and GitHub per-asset ``digest`` (``sha256:…`` from the
-     Releases API — avoids downloading multi-GB artifacts just to hash);
-     nix renderers/parsers for the two new shapes (``<slug>-sources`` =
-     ``{ver:{plat:{asset,sha256}}}`` and ``<slug>-npm`` = ``{ver:sri}``);
-     and a guard so agents without a ``DIY_*_VERSIONS`` env key are written
-     to ``nix/agent-versions.nix`` only (env file untouched).  Test:
+     integrity, GitHub per-asset ``digest`` (``sha256:…`` from the Releases API
+     — avoids downloading multi-GB artifacts just to hash), and per-platform npm
+     integrity; nix renderers/parsers for three new shapes (``<slug>-sources`` =
+     ``{ver:{plat:{asset,sha256}}}``; ``<slug>-npm`` = ``{ver:sri}``; and the
+     copilot ``{ver:{plat:{package,integrity}}}`` npm-platform shape); and a
+     guard so agents without a ``DIY_*_VERSIONS`` env key are written to
+     ``nix/agent-versions.nix`` only (env file untouched).  Test:
      ``scripts/test_update_agent_channels.py``.
-     Used to fully populate ``nix/agent-versions.nix``: gemini (11), qwen
-     (21) — full; goose (9), opencode (37) — full across all four unix
+     Used to fully populate ``nix/agent-versions.nix``: gemini (11), qwen (21),
+     copilot (23) — full; goose (9), opencode (37) — full across all four unix
      platforms via GitHub digests.
+
+   - *copilot (npm per-platform native).*  ``mkCopilotVersionAgent`` in
+     ``tools.nix`` fetches ``@github/copilot-<platform>-<arch>`` (integrity from
+     ``copilot-sources``), keeps its whole tree (the native binary spawns
+     sibling ripgrep/prebuilds by self-path), and symlinks ``bin/copilot`` to
+     the native binary; Linux gets ``autoPatchelfHook``.  Verified on macOS:
+     ``copilot --version`` → ``GitHub Copilot CLI 1.0.70``.
 
 ** OUTSTANDING — must run on another machine (MACHINE annotations)
 
@@ -679,6 +688,9 @@
     - ``goose-versions`` (gnu binaries → autoPatchelfHook rpath) all 9.
     - gemini/qwen are platform-independent JS; a Linux ``nix build`` is a
       cheap sanity check.
+    - ``copilot-versions`` all 23 on Linux — the native binary is ELF there and
+      relies on ``autoPatchelfHook`` (untested on macOS, which uses Mach-O);
+      confirm ``copilot --version`` after the patch.
     - Add the new agents to ``agentVersionPackagingCheck`` (currently
       claude/codex only) so CI proves every version's binary reports its
       declared version.
@@ -730,10 +742,6 @@
 
 ** FOLLOW-UPS (box-doable later; not blocking)
 
-   - *copilot packaging:* implement the per-platform-native npm variant
-     (fetch ``@github/copilot-<platform>-<arch>@<ver>`` + its integrity into a
-     new ``copilot-sources`` shape; the loader can be bypassed by execing the
-     platform binary directly).
    - *amp / cursor / grok:* keep as single "current" pins; document that they
      are intentionally excluded from the rolling matrix.
    - *M8x automation:* wire ``update-agent-versions.py --agents …`` into the

@@ -170,8 +170,110 @@ def test_new_channels_write_nix_only() -> None:
             raise TestFailure(f"prerelease leaked into diff:\n{out}")
 
 
+COPILOT_PLATS = ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64")
+
+
+def _mk_nix_copilot(path: Path) -> None:
+    path.write_text(
+        "\n".join(
+            [
+                "{",
+                '  copilot-default = "1.0.4";',
+                "  copilot = [",
+                '    "1.0.4"',
+                "  ];",
+                "  copilot-sources = {",
+                '    "1.0.4" = {',
+                *[
+                    line
+                    for plat in COPILOT_PLATS
+                    for line in (
+                        f'      "{plat}" = {{',
+                        f'        package = "@github/copilot-{plat}";',
+                        '        integrity = "sha512-SEED";',
+                        "      };",
+                    )
+                ],
+                "    };",
+                "  };",
+                "}",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+
+def _mk_cache_copilot(cache_dir: Path) -> None:
+    (cache_dir / "copilot-releases.json").write_text(
+        json.dumps(
+            {
+                "name": "@github/copilot",
+                "versions": {
+                    "1.0.4": {"dist": {"integrity": "sha512-LOADER4"}},
+                    "1.0.5": {"dist": {"integrity": "sha512-LOADER5"}},
+                    "1.0.6-0": {"dist": {"integrity": "sha512-RC"}},
+                },
+                "time": {
+                    "1.0.4": "2026-06-10T00:00:00Z",
+                    "1.0.5": "2026-07-05T00:00:00Z",
+                    "1.0.6-0": "2026-07-06T00:00:00Z",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    # npm-platform cache: per (version, platform) integrity, keyed by nix slug.
+    (cache_dir / "checksums.json").write_text(
+        json.dumps(
+            {"copilot": {"1.0.5": {plat: f"sha512-NEW-{plat}" for plat in COPILOT_PLATS}}}
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_npm_platform_copilot() -> None:
+    with tempfile.TemporaryDirectory(prefix="ah-update-copilot-") as tmp:
+        tmp = Path(tmp)
+        env_file = tmp / "toolchain-versions.env"
+        env_file.write_text("# scratch\n", encoding="utf-8")
+        nix_file = tmp / "agent-versions.nix"
+        cache = tmp / "cache"
+        cache.mkdir()
+        _mk_nix_copilot(nix_file)
+        _mk_cache_copilot(cache)
+
+        result = subprocess.run(
+            [
+                sys.executable, str(SCRIPT),
+                "--env-file", str(env_file),
+                "--nix-file", str(nix_file),
+                "--cache", str(cache),
+                "--now", NOW_ISO,
+                "--agents", "copilot",
+                "--dry-run",
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+        )
+        if result.returncode != 2:
+            raise TestFailure(
+                f"expected exit 2, got {result.returncode}\n{result.stdout}\n{result.stderr}"
+            )
+        out = result.stdout
+        for needle in (
+            '+    "1.0.5"',                                  # added to list
+            'package = "@github/copilot-linux-x64";',        # per-platform pkg
+            'integrity = "sha512-NEW-darwin-arm64";',        # per-platform sri
+        ):
+            if needle not in out:
+                raise TestFailure(f"missing {needle!r} in diff:\n{out}")
+        if "1.0.6-0" in out:
+            raise TestFailure(f"prerelease leaked:\n{out}")
+
+
 def main() -> int:
     test_new_channels_write_nix_only()
+    test_npm_platform_copilot()
     print("ok")
     return 0
 
