@@ -115,8 +115,19 @@ pub mod core {
     }
     /// Initialize the shim state from environment variables
     pub fn initialize_shim_state() -> ShimState {
-        // Initialize tracing subscriber once (stderr writer, env filter optional)
-        if !TRACING_INIT.load(Ordering::Relaxed)
+        // Only install the stderr tracing subscriber when logging is explicitly
+        // enabled (AH_CMDTRACE_LOG not "0"/"false"). The shim is LD_PRELOADed into
+        // agents — including cursor's connect-redirect MITM two-hop — so an
+        // unconditional stderr subscriber spams INFO logs onto the agent's PTY and
+        // corrupts native-TUI recorder captures (the root cause behind amp needing
+        // `--no-monitoring` and cursor's native-TUI approval dialog not rendering
+        // under the recorder). Default (env unset) stays enabled → unchanged; only
+        // an explicit AH_CMDTRACE_LOG=0 (set by the native-TUI harness) silences it.
+        let tracing_wanted = std::env::var(ENV_LOG)
+            .map(|v| v != "0" && v.to_lowercase() != "false")
+            .unwrap_or(true);
+        if tracing_wanted
+            && !TRACING_INIT.load(Ordering::Relaxed)
             && tracing_subscriber::fmt().with_writer(std::io::stderr).try_init().is_ok()
         {
             TRACING_INIT.store(true, Ordering::Relaxed);
