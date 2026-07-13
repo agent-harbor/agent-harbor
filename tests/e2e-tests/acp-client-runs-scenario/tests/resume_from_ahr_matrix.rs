@@ -66,7 +66,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 // ---------------------------------------------------------------------------
@@ -191,22 +191,49 @@ async fn wait_for_child_output(
 
 // Versioned resume clients can spend substantial wall time waiting for the
 // shared executor, starting, and draining while the proxy remains healthy and
-// the full workspace competes for CPU and I/O. Budget the capture and resume
-// phases explicitly while retaining setup and cleanup time below nextest's
-// 480-second outer limit.
+// the full workspace competes for CPU and I/O. Give capture, conversion, proxy
+// setup, and the resumed client one shared budget: a fast capture transfers its
+// unused allowance to a starved client, while nextest retains a fixed cleanup
+// and diagnostic reserve.
 const AHR_CAPTURE_EVENT_TIMEOUT: Duration = Duration::from_secs(180);
-const RESUME_AGENT_EXIT_TIMEOUT: Duration = Duration::from_secs(180);
+const RESUME_MATRIX_PHASE_BUDGET: Duration = Duration::from_secs(360);
 const RESUME_MATRIX_NEXTEST_TIMEOUT: Duration = Duration::from_secs(480);
 const RESUME_MATRIX_TIMEOUT_HEADROOM: Duration = Duration::from_secs(120);
 
 #[test]
 fn resume_phase_timeouts_preserve_nextest_headroom() {
     assert_eq!(AHR_CAPTURE_EVENT_TIMEOUT, Duration::from_secs(180));
-    assert_eq!(RESUME_AGENT_EXIT_TIMEOUT, Duration::from_secs(180));
+    assert_eq!(RESUME_MATRIX_PHASE_BUDGET, Duration::from_secs(360));
+    assert!(AHR_CAPTURE_EVENT_TIMEOUT < RESUME_MATRIX_PHASE_BUDGET);
     assert_eq!(
-        AHR_CAPTURE_EVENT_TIMEOUT + RESUME_AGENT_EXIT_TIMEOUT + RESUME_MATRIX_TIMEOUT_HEADROOM,
+        RESUME_MATRIX_PHASE_BUDGET + RESUME_MATRIX_TIMEOUT_HEADROOM,
         RESUME_MATRIX_NEXTEST_TIMEOUT
     );
+}
+
+fn remaining_resume_phase_budget(started_at: Instant, label: &str) -> Result<Duration> {
+    RESUME_MATRIX_PHASE_BUDGET
+        .checked_sub(started_at.elapsed())
+        .filter(|remaining| !remaining.is_zero())
+        .with_context(|| {
+            format!(
+                "{label} exhausted the shared {RESUME_MATRIX_PHASE_BUDGET:?} resume phase budget"
+            )
+        })
+}
+
+async fn record_ahr_session_within_phase_budget(
+    scenario_file: &str,
+    started_at: Instant,
+) -> Result<(Vec<ApiSessionEvent>, tempfile::TempDir)> {
+    let remaining = remaining_resume_phase_budget(started_at, "AHR capture")?;
+    tokio::time::timeout(remaining, record_ahr_session(scenario_file))
+        .await
+        .with_context(|| {
+            format!(
+                "AHR capture exceeded the shared {RESUME_MATRIX_PHASE_BUDGET:?} resume phase budget"
+            )
+        })?
 }
 
 fn bounded_output_excerpt(output: &str) -> &str {
@@ -2079,6 +2106,7 @@ async fn run_resume_from_ahr_claude_code_impl(
     archive_dir: Option<PathBuf>,
 ) -> Result<()> {
     init();
+    let resume_phase_started = Instant::now();
     match (&version, &archive_dir) {
         (Some(ver), Some(dir)) => {
             tracing::info!(
@@ -2102,7 +2130,9 @@ async fn run_resume_from_ahr_claude_code_impl(
     // Phase 1: Record session via REST server + mock-agent
     // ------------------------------------------------------------------ //
 
-    let (ahr_events, _capture_dir) = record_ahr_session("claude_code_all_events.yaml").await?;
+    let (ahr_events, _capture_dir) =
+        record_ahr_session_within_phase_budget("claude_code_all_events.yaml", resume_phase_started)
+            .await?;
 
     tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
 
@@ -2227,8 +2257,12 @@ async fn run_resume_from_ahr_claude_code_impl(
 
     match child {
         Ok(child) => {
-            let output =
-                wait_for_child_output(child, "Claude Code", RESUME_AGENT_EXIT_TIMEOUT).await?;
+            let exit_timeout = remaining_resume_phase_budget(resume_phase_started, "Claude Code")?;
+            tracing::info!(
+                ?exit_timeout,
+                "Waiting for Claude Code within the remaining shared resume phase budget"
+            );
+            let output = wait_for_child_output(child, "Claude Code", exit_timeout).await?;
             tracing::info!("Claude Code exited with status: {}", output.status);
 
             let stdout_text = String::from_utf8_lossy(&output.stdout);
@@ -2293,6 +2327,7 @@ async fn run_resume_from_ahr_codex_impl(
     archive_dir: Option<PathBuf>,
 ) -> Result<()> {
     init();
+    let resume_phase_started = Instant::now();
     match (&version, &archive_dir) {
         (Some(ver), Some(dir)) => {
             tracing::info!(
@@ -2316,7 +2351,9 @@ async fn run_resume_from_ahr_codex_impl(
     // Phase 1: Record session via REST server + mock-agent
     // ------------------------------------------------------------------ //
 
-    let (ahr_events, _capture_dir) = record_ahr_session("claude_code_all_events.yaml").await?;
+    let (ahr_events, _capture_dir) =
+        record_ahr_session_within_phase_budget("claude_code_all_events.yaml", resume_phase_started)
+            .await?;
 
     tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
 
@@ -2471,7 +2508,12 @@ async fn run_resume_from_ahr_codex_impl(
 
     match child {
         Ok(child) => {
-            let output = wait_for_child_output(child, "Codex", RESUME_AGENT_EXIT_TIMEOUT).await?;
+            let exit_timeout = remaining_resume_phase_budget(resume_phase_started, "Codex")?;
+            tracing::info!(
+                ?exit_timeout,
+                "Waiting for Codex within the remaining shared resume phase budget"
+            );
+            let output = wait_for_child_output(child, "Codex", exit_timeout).await?;
             tracing::info!("Codex exited with status: {}", output.status);
 
             let stdout_text = String::from_utf8_lossy(&output.stdout);
