@@ -66,6 +66,10 @@ use std::time::Duration;
 use tracing_subscriber::{EnvFilter, fmt::Subscriber as FmtSubscriber};
 use url::Url;
 
+const SLOW_AGREEMENT_TERMINAL_TIMEOUT: Duration = Duration::from_secs(360);
+const SESSION_FILE_AGREEMENT_NEXTEST_TIMEOUT: Duration = Duration::from_secs(480);
+const SESSION_FILE_AGREEMENT_TIMEOUT_HEADROOM: Duration = Duration::from_secs(120);
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -1866,20 +1870,16 @@ impl AgreementTestConfig {
 
     fn sse_terminal_timeout(&self) -> Duration {
         match self.software {
-            // Grok can spend several minutes draining the real-agent tool
-            // sequence and publishing terminal status under full-suite load;
-            // the AHR/session-file agreement must wait for that terminal
-            // evidence rather than accepting a prefix of the run.
-            AgentSoftware::Grok => Duration::from_secs(360),
-            // Claude, Codex, and OpenCode can require one extra
-            // completion/terminal-status turn after the scripted tool
-            // sequence. Under the workspace-wide suite valid Claude agreement
-            // cells have taken 215-236s even though all tool evidence arrived
-            // near the start, so the generic 120s budget rejected a healthy
-            // completion drain.
-            AgentSoftware::Claude | AgentSoftware::Codex | AgentSoftware::Opencode => {
-                Duration::from_secs(240)
-            }
+            // These real agents can spend several minutes draining their tool
+            // sequence and publishing terminal status under full-suite load.
+            // Codex 0.142.0 has crossed the old 240-second ceiling after all
+            // substantive events arrived, so preserve a 360-second evidence
+            // window while retaining 120 seconds for diagnostics and cleanup
+            // beneath nextest's 480-second agreement-test ceiling.
+            AgentSoftware::Claude
+            | AgentSoftware::Codex
+            | AgentSoftware::Opencode
+            | AgentSoftware::Grok => SLOW_AGREEMENT_TERMINAL_TIMEOUT,
             _ => Duration::from_secs(120),
         }
     }
@@ -3640,7 +3640,7 @@ fn multi_role_agreement_scenarios_use_main_agent_api_key() {
 }
 
 #[test]
-fn slow_agreement_agents_use_extended_terminal_timeout() {
+fn slow_agreement_agents_retain_nextest_timeout_headroom() {
     let claude = AgreementTestConfig::new_unversioned(
         "claude_code",
         "claude_code_all_events.yaml",
@@ -3670,10 +3670,17 @@ fn slow_agreement_agents_use_extended_terminal_timeout() {
         AgentType::OpenCode,
     );
 
-    assert_eq!(claude.sse_terminal_timeout(), Duration::from_secs(240));
-    assert_eq!(grok.sse_terminal_timeout(), Duration::from_secs(360));
-    assert_eq!(codex.sse_terminal_timeout(), Duration::from_secs(240));
-    assert_eq!(opencode.sse_terminal_timeout(), Duration::from_secs(240));
+    for config in [&claude, &grok, &codex, &opencode] {
+        assert_eq!(
+            config.sse_terminal_timeout(),
+            SLOW_AGREEMENT_TERMINAL_TIMEOUT
+        );
+    }
+    assert_eq!(
+        SLOW_AGREEMENT_TERMINAL_TIMEOUT + SESSION_FILE_AGREEMENT_TIMEOUT_HEADROOM,
+        SESSION_FILE_AGREEMENT_NEXTEST_TIMEOUT,
+        "terminal evidence collection must leave nextest time for diagnostics and cleanup"
+    );
 }
 
 #[test]
