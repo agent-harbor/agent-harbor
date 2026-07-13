@@ -2199,11 +2199,34 @@ fn run_real_agent_recorded(
     disable_shim: bool,
     prompt_override: Option<&str>,
     force_goose_gate: bool,
-) -> anyhow::Result<(String, String, bool, bool)> {
+) -> anyhow::Result<(String, String, bool, bool, bool)> {
     let ah = ah_bin();
     // Per-session request-capture out-dir where `raw-tls-mitm-launch` writes its
     // CA material; the agent's CA-injection env points at `<out_dir>/ca.pem`.
     let out_dir = capture_out_dir(session_id);
+    let log_dir = workspace_root().join("target/test-logs/ah-cli");
+    std::fs::create_dir_all(&log_dir)
+        .with_context(|| format!("create real-agent log directory {}", log_dir.display()))?;
+    let log_id = uuid::Uuid::new_v4();
+    let output_log_path = log_dir.join(format!(
+        "remote-agent-matrix-{}-{log_id}.log",
+        agent.proxy_agent_type()
+    ));
+    let runtime_log_path =
+        std::env::var_os("AH_M12_DEBUG_LOG_FILE").map(PathBuf::from).unwrap_or_else(|| {
+            log_dir.join(format!(
+                "remote-agent-runtime-{}-{log_id}.log",
+                agent.proxy_agent_type()
+            ))
+        });
+    if let Some(parent) = runtime_log_path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "create real-agent runtime log directory {}",
+                parent.display()
+            )
+        })?;
+    }
     let (acp_cmd, provider_env) = real_agent_acp_cmd(
         agent,
         bin,
@@ -2258,15 +2281,18 @@ fn run_real_agent_recorded(
         ("AH_CMDTRACE_PASSTHROUGH".into(), "1".into()),
         ("AH_CMDTRACE_AH_PATH".into(), ah.display().to_string()),
     ];
-    // Opt-in debug: route the inner launcher + agent logs to a file for
-    // diagnosing the forwarding chain (set `AH_M12_DEBUG_LOG_FILE`).
-    if let Ok(logf) = std::env::var("AH_M12_DEBUG_LOG_FILE") {
-        child_env.push(("AH_LOG_FILE".into(), logf));
-        child_env.push((
-            "RUST_LOG".into(),
-            std::env::var("AH_M12_RUST_LOG").unwrap_or_else(|_| "debug".into()),
-        ));
-    }
+    // Always retain the inner launcher's warnings in a unique file. In
+    // particular, the ACP client's test watchdog exits with status 0 by design,
+    // so its warning is the only exact evidence that a seemingly successful
+    // recorder exit was a saturated-host timeout rather than a completed turn.
+    child_env.push((
+        "AH_LOG_FILE".into(),
+        runtime_log_path.to_string_lossy().into_owned(),
+    ));
+    child_env.push((
+        "RUST_LOG".into(),
+        std::env::var("AH_M12_RUST_LOG").unwrap_or_else(|_| "warn".into()),
+    ));
     for key in [
         "AH_CMDTRACE_CONNECT_REDIRECT_DEBUG",
         "AH_CMDTRACE_CONNECT_REDIRECT_LOG",
@@ -2389,7 +2415,10 @@ fn run_real_agent_recorded(
         .arg("--agent-flags")
         .arg(agent_flags);
     // Bound the run so a misbehaving agent fails the cell rather than hanging.
-    cmd.env("AH_ACP_CLIENT_TEST_WATCHDOG_MS", "120000");
+    cmd.env(
+        "AH_ACP_CLIENT_TEST_WATCHDOG_MS",
+        ACP_CLIENT_WATCHDOG_MS.to_string(),
+    );
 
     let output_result = cmd.output();
     task_manager_drain_shutdown.store(true, Ordering::Release);
@@ -2400,34 +2429,32 @@ fn run_real_agent_recorded(
     let _ = std::fs::remove_file(&task_manager_socket);
     let output = output_result.map_err(|e| anyhow::anyhow!("run ah agent record: {e}"))?;
     drain_result?;
-    let log_dir = workspace_root().join("target/test-logs/ah-cli");
-    std::fs::create_dir_all(&log_dir)
-        .with_context(|| format!("create real-agent log directory {}", log_dir.display()))?;
-    let log_path = log_dir.join(format!(
-        "remote-agent-matrix-{}-{}.log",
-        agent.proxy_agent_type(),
-        uuid::Uuid::new_v4()
-    ));
+    let runtime_log = std::fs::read_to_string(&runtime_log_path).unwrap_or_default();
+    let watchdog_triggered = acp_client_watchdog_triggered(&runtime_log);
     std::fs::write(
-        &log_path,
+        &output_log_path,
         format!(
-            "agent={agent:?}\nsession_id={session_id}\nstatus={:?}\nstdout_bytes={}\nstderr_bytes={}\n\n--- stdout ---\n{}\n\n--- stderr ---\n{}\n",
+            "agent={agent:?}\nsession_id={session_id}\nstatus={:?}\nstdout_bytes={}\nstderr_bytes={}\nruntime_log={}\nruntime_log_bytes={}\nwatchdog_triggered={watchdog_triggered}\n\n--- stdout ---\n{}\n\n--- stderr ---\n{}\n",
             output.status,
             output.stdout.len(),
             output.stderr.len(),
+            runtime_log_path.display(),
+            runtime_log.len(),
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         ),
     )
-    .with_context(|| format!("write real-agent log {}", log_path.display()))?;
-    let log_size = std::fs::metadata(&log_path)
-        .with_context(|| format!("stat real-agent log {}", log_path.display()))?
+    .with_context(|| format!("write real-agent log {}", output_log_path.display()))?;
+    let log_size = std::fs::metadata(&output_log_path)
+        .with_context(|| format!("stat real-agent log {}", output_log_path.display()))?
         .len();
     if !output.status.success() {
         anyhow::bail!(
-            "ah agent record/start failed for {agent:?}; full log: {} ({} bytes)\nstatus: {:?}\nstdout:\n{}\nstderr:\n{}",
-            log_path.display(),
+            "ah agent record/start failed for {agent:?}; full log: {} ({} bytes); runtime log: {} ({} bytes)\nstatus: {:?}\nstdout:\n{}\nstderr:\n{}",
+            output_log_path.display(),
             log_size,
+            runtime_log_path.display(),
+            runtime_log.len(),
             output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
@@ -2442,6 +2469,7 @@ fn run_real_agent_recorded(
         command_signature(&bytes),
         recording_contains_allow_once_permission_request(&bytes),
         claude_remote_command_exec_refused(agent, &bytes),
+        watchdog_triggered,
     ))
 }
 
@@ -2544,6 +2572,14 @@ fn claude_remote_command_exec_refused(agent: AgentType, bytes: &[u8]) -> bool {
         && recording.contains("Connection refused")
 }
 
+const ACP_CLIENT_WATCHDOG_MS: u64 = 120_000;
+
+fn acp_client_watchdog_triggered(runtime_log: &str) -> bool {
+    runtime_log.contains(&format!(
+        "AH_ACP_CLIENT_TEST_WATCHDOG_MS triggered at {ACP_CLIENT_WATCHDOG_MS}ms; forcing exit"
+    ))
+}
+
 /// Outcome of one real-agent M12 cell.
 struct RealAgentOutcome {
     /// The recording signature (volatile-scrubbed) — substantive-content check.
@@ -2575,9 +2611,30 @@ impl std::fmt::Display for ClaudeRemoteCommandExecRefused {
 
 impl std::error::Error for ClaudeRemoteCommandExecRefused {}
 
-fn retryable_claude_evidence_error(agent: AgentType, error: &anyhow::Error) -> bool {
-    agent == AgentType::ClaudeCode
-        && error.downcast_ref::<ClaudeRemoteCommandExecRefused>().is_some()
+#[derive(Debug)]
+struct AcpClientWatchdogExpired {
+    agent: AgentType,
+}
+
+impl std::fmt::Display for AcpClientWatchdogExpired {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{:?} exceeded the ACP client test watchdog under host load",
+            self.agent
+        )
+    }
+}
+
+impl std::error::Error for AcpClientWatchdogExpired {}
+
+fn retryable_external_agent_evidence_error(agent: AgentType, error: &anyhow::Error) -> bool {
+    (agent == AgentType::ClaudeCode
+        && error.downcast_ref::<ClaudeRemoteCommandExecRefused>().is_some())
+        || (agent == AgentType::Goose
+            && error
+                .downcast_ref::<AcpClientWatchdogExpired>()
+                .is_some_and(|expired| expired.agent == AgentType::Goose))
 }
 
 fn retryable_native_sigsegv(
@@ -2593,13 +2650,31 @@ fn retryable_native_sigsegv(
 #[test]
 fn external_agent_retries_are_narrowly_scoped() {
     let refused_socket = anyhow::Error::new(ClaudeRemoteCommandExecRefused);
-    assert!(retryable_claude_evidence_error(
+    assert!(retryable_external_agent_evidence_error(
         AgentType::ClaudeCode,
         &refused_socket
     ));
-    assert!(!retryable_claude_evidence_error(
+    assert!(!retryable_external_agent_evidence_error(
         AgentType::Grok,
         &refused_socket
+    ));
+
+    let goose_watchdog = anyhow::Error::new(AcpClientWatchdogExpired {
+        agent: AgentType::Goose,
+    });
+    assert!(retryable_external_agent_evidence_error(
+        AgentType::Goose,
+        &goose_watchdog
+    ));
+    assert!(!retryable_external_agent_evidence_error(
+        AgentType::ClaudeCode,
+        &goose_watchdog
+    ));
+    assert!(acp_client_watchdog_triggered(
+        "AH_ACP_CLIENT_TEST_WATCHDOG_MS triggered at 120000ms; forcing exit"
+    ));
+    assert!(!acp_client_watchdog_triggered(
+        "agent exited without the watchdog warning"
     ));
 
     let refused_recording =
@@ -2800,7 +2875,7 @@ async fn run_real_agent_cell(agent: AgentType, bin: PathBuf) -> anyhow::Result<R
             Ok(outcome) => return Ok(outcome),
             Err(error)
                 if attempt < EXTERNAL_AGENT_CELL_MAX_ATTEMPTS
-                    && retryable_claude_evidence_error(agent, &error) =>
+                    && retryable_external_agent_evidence_error(agent, &error) =>
             {
                 continue;
             }
@@ -3043,24 +3118,35 @@ async fn run_real_agent_cell_inner(
     let sid_c = session_id.clone();
     let env_c = interpose_env.clone();
     let prompt_c = prompt_override.clone();
-    let (recording_sig, command_sig, permission_request_observed, command_exec_refused) =
-        tokio::task::spawn_blocking(move || {
-            run_real_agent_recorded(
-                agent,
-                &bin_c,
-                proxy_port,
-                &workdir_local,
-                &home_c,
-                &ahr_c,
-                &sid_c,
-                &env_c,
-                !expect_routing,
-                prompt_c.as_deref(),
-                force_goose_gate,
-            )
-        })
-        .await
-        .expect("join recorder thread")?;
+    let (
+        recording_sig,
+        command_sig,
+        permission_request_observed,
+        command_exec_refused,
+        watchdog_triggered,
+    ) = tokio::task::spawn_blocking(move || {
+        run_real_agent_recorded(
+            agent,
+            &bin_c,
+            proxy_port,
+            &workdir_local,
+            &home_c,
+            &ahr_c,
+            &sid_c,
+            &env_c,
+            !expect_routing,
+            prompt_c.as_deref(),
+            force_goose_gate,
+        )
+    })
+    .await
+    .expect("join recorder thread")?;
+
+    if watchdog_triggered {
+        drop(proxy);
+        session.close().await.context("close watchdog-expired remote session")?;
+        return Err(AcpClientWatchdogExpired { agent }.into());
+    }
 
     // Under full-workspace process pressure the forwarded listener has
     // occasionally disappeared before Claude's Bash command connected. The
