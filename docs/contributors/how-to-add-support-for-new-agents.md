@@ -759,11 +759,97 @@ See [Credentials-Management.md](../../specs/Public/Credentials-Management.md) an
 - `crates/ah-cli/src/health/agents/<agent>.rs`: version + auth probe; wire in `mod.rs`
 - `crates/ah-cli/src/agent/models.rs`: `ah agent models --agent <agent>`
 - `nix/package-sets/tools.nix`: agent binary on PATH in dev shell (package, overlay, or documented hook)
+- `nix/agent-versions.nix` + `scripts/{discover,update}-agent-versions.py`: rolling multi-version window (see [§14.2](#142-multi-version-compatibility-rolling-window)) so the pin auto-refreshes in CI and never rots
 - `crates/ah-core/src/agent_catalog.rs` + `agent_catalog_tests.rs`
 - `crates/ah-tui/src/view_model/agents_selector_model.rs`: PRIORITY list
 - `crates/ah-rest-server/src/models.rs`: OpenAPI `AgentSoftware` schema includes variant
 - [Configuration.md](../../specs/Public/Configuration.md): `agent-preference` examples
 - [CLI.md](../../specs/Public/CLI.md) and [AGENTS.md](../../AGENTS.md): command index entries
+
+### 14.2 Multi-version compatibility (rolling window)
+
+Agents ship fast and their behavior drifts between builds — a native-TUI dialog,
+a wire protocol, or an auth handshake can change from one release to the next. AH
+therefore keeps a **rolling window of recent versions** of each agent installed
+side-by-side (see
+[Multi-Version-Agent-Compatibility.milestones.org](../../specs/Public/Multi-Version-Agent-Compatibility.milestones.org)),
+so the E2E matrix runs against the versions users actually have and a stale pin
+can never silently rot. Skipping this is how an agent ends up pinned to a
+months-old broken build.
+
+The source of truth is **`nix/agent-versions.nix`** (version lists + per-version,
+per-platform checksums). Two scripts keep it current in CI:
+
+- **`scripts/discover-agent-versions.py`** (read half) — queries upstream, emits
+  an advisory unified diff when a new in-window build appears. Add-only.
+- **`scripts/update-agent-versions.py`** (write half) — applies the diff,
+  downloads + hashes each new archive, and prunes builds that aged out of the
+  60-day window. Run daily by `.github/workflows/update-agent-versions.yml`.
+
+Both share `scripts/agent_versions_common.py`.
+
+**Distribution channels.** The `TOOLS` list in `agent_versions_common.py` drives
+discovery; each entry declares a `channel` and the generic discover/update loop
+dispatches on it:
+
+1. **`channel: "github"`** — GitHub Releases + semver tags (claude-code, codex,
+   goose, opencode). Give a `releases_url` and per-platform targets.
+2. **`channel: "npm"`, `sha_shape: "npm-integrity"`** — a single JS package from
+   the npm registry (gemini, qwen). Give `npm_package` + the registry packument
+   URL; the version hash is the package's SRI integrity.
+3. **`channel: "npm"`, `sha_shape: "npm-platform"`** — a JS loader that execs a
+   per-platform native package (copilot). Give `npm_platform_packages`.
+
+Adding an agent in one of these channels is a `TOOLS` entry + a Nix builder
+(`mkGithubVersions "<slug>"` / `mkNpmVersions "<slug>"`, or a specific
+`mk<Agent>VersionEntry`).
+
+**Agents with no release feed (cursor — also grok, amp).** These have no
+GitHub/npm/PyPI feed: only a vendor CDN / install script exposing the _latest_
+build. They are handled OUTSIDE the `TOOLS` loop and live ONLY in
+`nix/agent-versions.nix` (never the Windows `toolchain-versions.env`). Cursor is
+the reference implementation: `fetch_cursor_latest_version` scrapes
+`cursor.com/install`; `discover_cursor_versions` (add-only) and
+`prune_cursor_versions` (calendar-date window) drive the list; `cursor_diff`
+(discover half) and `apply_cursor_nix_updates` (update half) read/write the nix
+file directly. Because only the latest build is discoverable, the window grows
+one build per daily CI run. Copy these for a similarly-fed agent.
+
+**Nix wiring (`nix/package-sets/tools.nix`):**
+
+- A version builder: the generic `mkGithubVersions`/`mkNpmVersions`, or a
+  specific `mk<Agent>VersionEntry` (e.g. cursor's `pkgs.cursor-cli.overrideAttrs`
+  swapping `src` for the per-version, per-platform `fetchurl` + checksum from
+  `agent-versions.nix`; add any extra `buildInputs` newer builds need — cursor's
+  newer bundles require `zlib` for a prebuilt native module).
+- `<agent>-versions` (attrset keyed by version) + `<agent>-default-package`; put
+  `<agent>-default-package` in `reviewCodingAgents` (replacing the plain
+  `pkgs.<agent>`) so the dev shell serves the pinned default on `$PATH`.
+- Add the agent to `agentVersionMatrix` (the on-demand all-agents realization +
+  its passthru) and expose `<agent>-versions` in the returned `inherit`. Do NOT
+  add it to the interactive `agentVersionSymlinks` (claude+codex only) or export
+  `AH_INSTALLED_<AGENT>_VERSIONS` from `devshell.nix` — only claude-code/codex are
+  force-built at `nix develop`; every other agent is realized on demand
+  (`nix build .#agentVersionMatrix`) so a shell entry doesn't download gigabytes.
+  `agentVersionPackagingCheck` asserts claude+codex build and self-report their
+  version; the rest are validated when `agentVersionMatrix` is built in CI.
+
+**`nix/agent-versions.nix`:** add `<agent>-default`, the `<agent>` version list,
+and the per-version × per-platform checksum attrset (`<agent>-sha256` for a plain
+hex-per-platform shape like claude-code/cursor, or `<agent>-sources` when each
+platform also needs a target triple like codex). Fetch checksums with
+`nix-prefetch-url <url> | nix-hash --to-base16` (or let the update script compute
+them).
+
+**Tests.** Add a case to `scripts/test_discover_agent_versions.py` (a cache
+fixture + a pinned `--now`) proving the new build is proposed and out-of-window
+builds are filtered. For the non-GitHub shape, the fixture is a
+`cursor-install.txt`-style latest-build file rather than a `*-releases.json`
+snapshot.
+
+The E2E matrix reads the version pin from
+`tests/e2e-tests/acp-client-runs-scenario/src/agent_types.rs`; keep it aligned
+with the default you set in `agent-versions.nix`.
 
 ---
 
