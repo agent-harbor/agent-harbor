@@ -1464,14 +1464,27 @@ function Install-ExeShim {
     }
   }
   if ($needsCopy) {
-    Copy-Item -LiteralPath $TargetExe -Destination $shimPath -Force
+    try {
+      Copy-Item -LiteralPath $TargetExe -Destination $shimPath -Force -ErrorAction Stop
+    } catch [System.IO.IOException] {
+      # The old shim is being held open by a running process — commonly the
+      # very Claude Code / codex session that invoked the sync. Emit a clear
+      # warning and continue so the rest of the sync can complete. The stale
+      # shim keeps working for the running session; a subsequent sync (with
+      # the process closed) will pick up the fresh version.
+      Write-Warning "$ShimName shim in $shimPath is currently in use and could not be replaced. Close the running $ShimName process and re-run windows-diy-sync.ps1 to update it."
+    }
   }
   # Remove any stale `.cmd` shim from a previous sync. PATHEXT would prefer
   # the `.exe` anyway, but stale `.cmd` files confuse `where.exe`/which
   # diagnostics and waste disk space.
   $staleCmd = Join-Path $customToolsBinDir ($ShimName + ".cmd")
   if (Test-Path $staleCmd) {
-    Remove-Item -LiteralPath $staleCmd -Force
+    try {
+      Remove-Item -LiteralPath $staleCmd -Force -ErrorAction Stop
+    } catch [System.IO.IOException] {
+      Write-Warning "$ShimName stale .cmd shim at $staleCmd could not be removed (in use)."
+    }
   }
 }
 
