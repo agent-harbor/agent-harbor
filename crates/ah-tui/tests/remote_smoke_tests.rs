@@ -75,7 +75,8 @@ impl Drop for TestLog {
         if std::thread::panicking() {
             let _ = self.file.flush();
             let size = std::fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
-            eprintln!("test log: {} ({size} bytes)", self.path.display());
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "test log: {} ({size} bytes)", self.path.display());
         }
     }
 }
