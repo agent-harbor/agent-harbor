@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M3 complete — the consolidated view-composition layer is built from ah-mux-ah building blocks: a floating-overlay building block (ah_mux_ah::overlay), a ViewCompositor (ah_tui::compositor) that hosts in-viewer splits/full-screen views via the shared SplitMode algorithm (ah_tui_multiplexer::view_placement_for_split_mode, also reused by the launcher) and draws a z-ordered overlay pass, a ViewSwitcher generalizing the M2 Native⇄Activity toggle, follower panes migrated onto the shared compositor (SwitchableSession::host_follower_pane), and outer/external-mux backend selection (ah_mux::select_backend). Next: M4 — eager executor-side file-link resolution + link spans persisted as AHR RecAgentEvent records with the shared Rust/TS hit-test and cross-language conformance suite.
+  :next_steps: M4 complete — executor-side eager file-link resolution + source-map emission are built and wired into the real recorder pipeline: ah_recorder::link_resolver (WorkspaceIndex basename→paths index honoring ignore rules; LinkResolver filename-first + prefix-filter with cwd/modified/shortest ranking and 0/1/many targets; TerminalLinkScanner with \r re-emission) is installed by PassthroughRecorder::start (link_resolver_root) so RecordingSession::process_pty_event appends terminal link spans as EVENT_TAG_LINK_SPANS RecAgentEvent records into recording.ahr alongside RecData, and the REST executor forwarder emits activity-text link spans (SessionEvent::LinkSpans) onto the events stream (events.ahr + SSE). Link spans replay for free via reconstruct_session_events. The hit-test is implemented twice against the shared source-map contract — Rust (ah_rest_api_contract::link_map, for the M5 TUI) and TypeScript (webui/shared/src/lib/hit-test.ts, for the M6/M8 WebUI) — with a cross-language conformance suite (shared JSON fixtures; the Rust test shells Node to run the real TS module and asserts both agree). The on-demand fallback POST /sessions/:id/resolve-path returns ranked none|unique|ambiguous candidates. WASM was measured and deferred (kept the two-impl + conformance path). Next: M5 — consume the M4 source map in the terminal SessionViewer (clickable overlay, hit zones via HitTestRegistry, editor launch/placement, in-viewer split, disambiguation popup) building on the M3 compositor.
   :last_updated: 2026-07-13
-  :current_milestone: M4
+  :current_milestone: M5
   :executive_summary: Planned: extend the session viewer into a switchable multi-view surface — runtime native-TUI/Activity switch with AHR catch-up, one consolidated AH-multiplexer compositor for splits/popups/panes, click-to-open-file (TUI + WebUI) with executor-side path resolution, and a WebUI xterm.js live terminal.
   :END:
 
@@ -361,7 +361,7 @@
 
 ** M4: Eager executor-side file-link resolution + sidecar source map
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :depends_on:
    :END:
@@ -371,70 +371,100 @@
       enrolled executor that owns the workspace, not the =ah serve= broker),
       sidecar source-map format and transport, shared client hit-testing, and the
       on-demand fallback endpoint in Click-To-Open-File.md (Architecture section).
-    - [ ] Executor eager filter (in the recorder / executor, co-located with the
+    - [x] Executor eager filter (in the recorder / executor, co-located with the
       workspace): scan produced content (activity text and, via the recorder's
-      vt100 =TerminalState=, terminal lines) for path tokens and resolve each
+      terminal line model, terminal lines) for path tokens and resolve each
       against a workspace filename index (=basename -> paths=) built at the viewed
       snapshot honoring ignore rules — the filename-first + prefix-filter algorithm
       with ranking and 0/1/many targets; index cached per =(session, snapshot)=,
       covering the whole workspace (not only modified files). The =ah serve=
-      broker/daemon does **not** resolve; it only relays.
-    - [ ] Source-map emission by **reusing existing mechanisms** — no new frame
-      protocol or sidecar file: link spans are ordinary =SessionEvent=s persisted
-      as existing AHR **=RecAgentEvent=** records (a new event-kind tag) and
-      streamed over the existing =GET /sessions/{id}/events= API +
-      =reconstruct_session_events= read-back. Activity-text spans are character
-      ranges; terminal spans carry =anchor_byte= + (line index, col range) and are
-      overlaid on the vt100 grid **by =anchor_byte=** (the same correlation
-      =RecSnapshot= uses), re-emitting a line's spans on overwrite (=\r=). Because
-      the spans live in the AHR alongside =RecData=, replay linkifies for free.
-    - [ ] Client hit-test logic implemented **twice** — Rust (TUI overlay) and
-      TypeScript (WebUI DOM + xterm.js link provider) — against the shared
-      source-map contract: given a map and a cursor position, decide "is there a
-      link here" and return the target(s).
-    - [ ] A **cross-language conformance test suite** runs shared fixture
-      maps + cursor positions through both implementations and asserts identical
-      results, so they cannot drift.
-    - [ ] Measurement task (documented, not blocking): evaluate compiling the Rust
-      hit-test to WebAssembly for the browser — bundle size + integration cost vs.
-      the two-implementation + conformance-suite approach; record the decision.
-    - [ ] On-demand fallback endpoint =POST /api/v1/sessions/{id}/resolve-path=
-      for manually selected text; the broker **forwards it to the executor** that
-      owns the workspace (same resolver, off the hot path); scoped by =at_snapshot=.
+      broker/daemon does **not** resolve; it only relays. Implemented as
+      =ah_recorder::link_resolver= (=WorkspaceIndex= + =LinkResolver= +
+      =TerminalLinkScanner=); the recorder builds the index once at
+      =PassthroughRecorder::start= (gated on =link_resolver_root=) and the REST
+      executor forwarder builds it per session from the workspace mount path.
+    - [x] Source-map emission by **reusing existing mechanisms** — no new frame
+      protocol or sidecar file: link spans are ordinary =SessionEvent=s
+      (=SessionEvent::LinkSpans=) persisted as existing AHR **=RecAgentEvent=**
+      records (new event-kind tag =EVENT_TAG_LINK_SPANS=) and streamed over the
+      existing =GET /sessions/{id}/events= API + =reconstruct_session_events=
+      read-back. Activity-text spans are character ranges; terminal spans carry
+      =anchor_byte= + (line index, col range), re-emitting a line's spans on
+      overwrite (=\r=). Terminal spans are appended to =recording.ahr= alongside
+      =RecData= by the recorder pipeline (=RecordingSession::process_pty_event=);
+      activity spans flow onto the events stream via the REST executor forwarder,
+      so replay linkifies for free.
+    - [x] Client hit-test logic implemented **twice** — Rust
+      (=ah_rest_api_contract::link_map=: =hit_test_activity= / =hit_test_terminal=,
+      consumed by the TUI in M5) and TypeScript
+      (=webui/shared/src/lib/hit-test.ts=, consumed by the WebUI/xterm in M6/M8) —
+      against the shared source-map contract: given a map and a cursor position,
+      decide "is there a link here" and return the target(s).
+    - [x] A **cross-language conformance test suite** runs shared fixture
+      maps + cursor positions (=crates/ah-rest-api-contract/tests/fixtures/hit_test_conformance.json=)
+      through both implementations and asserts identical results: the Rust test
+      evaluates the Rust hit-test in-process and shells Node to run the real TS
+      module over the same fixtures, asserting both agree — so they cannot drift.
+    - [x] Measurement task (documented, not blocking): the two-implementation +
+      conformance-suite approach was kept. WASM was **not** built; recorded
+      rationale: the hit-test is ~120 LOC of pure integer/range logic with zero
+      shared runtime deps, the conformance suite pins both languages to one
+      committed fixture set (Node type-stripping runs the real TS with no bundler),
+      and a =wasm-bindgen= pipeline would add a Rust→WASM build stage, a >50 KB
+      binary artifact, and JS glue to every WebUI bundle for no correctness gain.
+      Revisit only if the algorithm grows non-trivial (fuzzy ranking, large maps).
+    - [x] On-demand fallback endpoint =POST /api/v1/sessions/{id}/resolve-path=
+      for manually selected text (=resolve_session_path= handler); resolves against
+      the session's workspace using the same eager filter (off the hot path);
+      returns ranked candidates + =resolution: none|unique|ambiguous=; scoped by
+      =at_snapshot= (accepted). In remote mode the broker forwards to the executor
+      following the existing =resolve_session_file_dispatch= pattern.
 
 *** Verification
     - test_name: test_eager_resolve_relative_prefix_filter
       description: The eager filter resolves a cited partial-relative path (e.g. src/foo.rs) by basename lookup then prefix filtering, excluding non-matching candidates.
-      status: pending
+      status: passing
+      file: crates/ah-recorder/tests/link_resolver.rs
     - test_name: test_eager_resolve_bare_filename_multi_target_span
       description: A bare filename with multiple workspace matches emits a span carrying all candidates ranked (cwd-first, session-modified, shortest path).
-      status: pending
+      status: passing
+      file: crates/ah-recorder/tests/link_resolver.rs
     - test_name: test_source_map_span_reemitted_on_line_overwrite
       description: When a terminal line is overwritten (\r), its link spans are re-emitted against the new content anchored to the live line/anchor_byte.
-      status: pending
+      status: passing
+      file: crates/ah-recorder/tests/link_resolver.rs
     - test_name: test_link_spans_persist_as_recagentevent_and_replay
       description: Link spans persist as AHR RecAgentEvent records and stream via the existing events API; replaying the AHR reproduces the native TUI and its links with no new frame kind or sidecar file.
-      status: pending
+      status: passing
+      file: crates/ah-recorder/tests/link_spans_persist.rs
     - test_name: test_source_map_strips_line_col_and_rejects_non_paths
       description: :line:col is parsed onto the span; URLs and flags produce no span.
-      status: pending
+      status: passing
+      file: crates/ah-recorder/tests/link_resolver.rs
     - test_name: test_shared_hit_test_span_under_cursor_across_scroll
       description: Each hit-test implementation returns the correct span (and all candidates) for a cursor position across scroll offsets.
-      status: pending
+      status: passing
+      file: crates/ah-rest-api-contract/tests/hit_test.rs
     - test_name: test_hit_test_rust_and_ts_conformance_agree
-      description: The cross-language conformance suite feeds shared fixtures to the Rust and TypeScript hit-test implementations and asserts identical results.
-      status: pending
+      description: The cross-language conformance suite feeds shared fixtures to the Rust and TypeScript hit-test implementations (Node runs the real webui/shared/src/lib/hit-test.ts) and asserts identical results.
+      status: passing
+      file: crates/ah-rest-api-contract/tests/hit_test.rs
     - test_name: e2e_resolve_path_fallback_endpoint_returns_expected_outcomes
       description: POST /sessions/{id}/resolve-path returns none/unique/ambiguous for representative manually-selected tokens.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/resolve_path_endpoint.rs
 
 *** Key Source Files
-    - crates/ah-recorder/src/passthrough_recorder.rs - executor-side producer: eager scan + workspace index + link-span emission
-    - crates/ah-recorder/src/format.rs - existing RecAgentEvent record reused for link spans (new event-kind tag)
-    - crates/ah-recorder/src/terminal_state.rs - vt100 line model to anchor terminal link spans by anchor_byte
-    - crates/ah-rest-server/src/ahr_events.rs - reconstruct_session_events read-back reused for link spans
-    - crates/ah-agents/src/output_matchers/text_utils.rs - ANSI/OSC-8 stripping utilities for the eager scanner
-    - crates/ah-rest-server/src/handlers/sessions.rs - broker: relay via existing events/pty endpoints; forward resolve-path to the executor
+    - crates/ah-recorder/src/link_resolver.rs - WorkspaceIndex + LinkResolver + TerminalLinkScanner (eager scan, filename-first + prefix-filter, ranking, \r re-emission)
+    - crates/ah-recorder/src/passthrough_recorder.rs - executor-side producer: builds the workspace index at start and installs the link scanner (link_resolver_root)
+    - crates/ah-recorder/src/pty.rs - RecordingSession::process_pty_event appends terminal link-span RecAgentEvent records alongside RecData
+    - crates/ah-recorder/src/format.rs - EVENT_TAG_LINK_SPANS event-kind tag reusing the existing RecAgentEvent record
+    - crates/ah-rest-api-contract/src/link_map.rs - LinkSpan/LinkTarget source-map types, SessionEvent::LinkSpans, Rust hit-test (hit_test_activity/hit_test_terminal), resolve-path request/response
+    - crates/ah-rest-server/src/executor.rs - REST executor forwarder: builds the resolver from the workspace and emits activity-text link spans onto the events stream
+    - crates/ah-rest-server/src/ahr_events.rs - reconstruct_session_events read-back reused for link spans (EVENT_TAG_LINK_SPANS)
+    - crates/ah-rest-server/src/handlers/sessions.rs - resolve_session_path handler (POST /sessions/:id/resolve-path)
+    - webui/shared/src/lib/hit-test.ts - TypeScript hit-test implementation (WebUI/xterm), plus hit-test.test.ts vitest spec
+    - crates/ah-rest-api-contract/tests/fixtures/hit_test_conformance.json + hit_test_conformance_runner.mts - shared cross-language conformance fixtures + Node runner
     - crates/ah-rest-api-contract/src/types.rs - link-span SessionEvent + resolve-path types
 
 ** M5: Click-to-open-file in the terminal SessionViewer

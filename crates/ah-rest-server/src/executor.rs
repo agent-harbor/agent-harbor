@@ -536,6 +536,19 @@ fn is_grok_acp_launch_command(command: Option<&AcpLaunchCommand>) -> bool {
         && command.args.iter().any(|arg| arg == "stdio")
 }
 
+/// Extract the human-readable text of a core session event for the M4 eager
+/// link scanner (thoughts, log lines, and command output). Returns `None` for
+/// events with no free-text content worth scanning for path tokens.
+fn core_event_activity_text(event: &ah_core::task_manager::SessionEvent) -> Option<String> {
+    use ah_core::task_manager::SessionEvent as CoreEvent;
+    match event {
+        CoreEvent::Thought { thought, .. } => Some(thought.clone()),
+        CoreEvent::Log { message, .. } => Some(message.clone()),
+        CoreEvent::CommandChunk { data, .. } => Some(String::from_utf8_lossy(data).into_owned()),
+        _ => None,
+    }
+}
+
 fn session_event_kind(event: &SessionEvent) -> &'static str {
     match event {
         SessionEvent::Status(_) => "status",
@@ -568,6 +581,7 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::AntiHaltingResumeConfirmed(_) => "anti_halting_resume_confirmed",
         SessionEvent::SessionLeadershipMigrated(_) => "session_leadership_migrated",
         SessionEvent::AgentQuestion(_) => "agent_question",
+        SessionEvent::LinkSpans(_) => "link_spans",
     }
 }
 
@@ -2788,6 +2802,10 @@ impl TaskExecutor {
                 PathBuf::from("/tmp/workspace") // Fallback if session not found
             };
 
+        // Keep a copy of the workspace root for the M4 link resolver (the
+        // adapter consumes `workspace_path` below).
+        let workspace_root_for_links = workspace_path.clone();
+
         // Create a ShimEventAdapter for converting events to ObservedEventTimeline
         // The adapter accumulates events for session forking support
         let session_metadata = SessionMetadata::new(session_id.to_string(), workspace_path.clone());
@@ -2823,6 +2841,28 @@ impl TaskExecutor {
             }
         }
 
+        // M4: build the executor-side eager file-link resolver from the
+        // session's workspace. The index (basename -> paths, honoring ignore
+        // rules) is built once here (co-located with the workspace) and reused
+        // to linkify activity text as it is produced. The `ah serve` broker
+        // never resolves — this runs on the workspace-owning executor.
+        let link_resolver: Option<ah_recorder::link_resolver::LinkResolver> =
+            if workspace_root_for_links.is_dir() {
+                match ah_recorder::link_resolver::WorkspaceIndex::build(&workspace_root_for_links) {
+                    Ok(index) => Some(ah_recorder::link_resolver::LinkResolver::new(
+                        index,
+                        None,
+                        std::collections::HashSet::new(),
+                    )),
+                    Err(e) => {
+                        warn!(error = %e, "Failed to build workspace index for link resolver");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
         // Create a broadcast sender that forwards events to the session store.
         // We create a channel and spawn a task to forward received events.
         let (event_tx, mut event_rx) =
@@ -2850,6 +2890,34 @@ impl TaskExecutor {
                                     error = %e,
                                     "Failed to forward command trace event to session store"
                                 );
+                            }
+                        }
+
+                        // Path 1b (M4): eagerly scan the produced activity text
+                        // for path tokens and forward a link-span source-map
+                        // event on the same stream (persisted to events.ahr and
+                        // broadcast for SSE catch-up). Executor-side only.
+                        if let Some(resolver) = link_resolver.as_ref() {
+                            if let Some(text) = core_event_activity_text(&core_event) {
+                                let spans = resolver.resolve_activity_text(&text);
+                                if !spans.is_empty() {
+                                    let ts = ah_rest_api_contract::SessionEvent::LinkSpans(
+                                        ah_rest_api_contract::SessionLinkSpansEvent {
+                                            source: ah_rest_api_contract::SPAN_ACTIVITY,
+                                            spans,
+                                            timestamp: chrono::Utc::now().timestamp_millis() as u64,
+                                        },
+                                    );
+                                    if let Err(e) =
+                                        session_store.add_session_event(&session_id_clone, ts).await
+                                    {
+                                        debug!(
+                                            session_id = %session_id_clone,
+                                            error = %e,
+                                            "Failed to forward link-span event to session store"
+                                        );
+                                    }
+                                }
                             }
                         }
 

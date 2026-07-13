@@ -13,6 +13,7 @@ pub mod command_exec;
 pub mod event_fusion;
 pub mod format;
 pub mod ipc;
+pub mod link_resolver;
 pub mod non_interactive;
 pub mod passthrough_recorder;
 pub mod pty;
@@ -42,6 +43,10 @@ pub use format::{
 pub use ipc::{
     IpcClient, IpcCommand, IpcServer, IpcServerConfig, Request as IpcRequest,
     Response as IpcResponse,
+};
+pub use link_resolver::{
+    LineSpans, LinkResolver, PathToken, TerminalLinkScanner, WorkspaceIndex, resolve_token,
+    scan_path_tokens,
 };
 pub use pty::{
     PtyEvent, PtyRecorder, PtyRecorderConfig, RECORDED_CHILD_DEFAULT_RUST_BACKTRACE,

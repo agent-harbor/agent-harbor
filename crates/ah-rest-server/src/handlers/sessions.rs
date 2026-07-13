@@ -443,6 +443,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::AntiHaltingResumeConfirmed(_) => "anti_halting_resume_confirmed",
         SessionEvent::SessionLeadershipMigrated(_) => "session_leadership_migrated",
         SessionEvent::AgentQuestion(_) => "agent_question",
+        SessionEvent::LinkSpans(_) => "link_spans",
     }
 }
 
@@ -562,6 +563,9 @@ fn event_label(event: &SessionEvent) -> String {
                 "Agent question: {}",
                 prompt.trim().chars().take(80).collect::<String>()
             )
+        }
+        SessionEvent::LinkSpans(event) => {
+            format!("Link spans: {} span(s)", event.spans.len())
         }
     }
 }
@@ -3890,6 +3894,51 @@ struct SessionFileContext {
 }
 
 /// List files modified between a session's base and selected/head snapshot.
+/// On-demand fallback path resolution for manually selected text (M4).
+///
+/// `POST /api/v1/sessions/{id}/resolve-path`. The broker forwards to the
+/// executor that owns the workspace; here (local mode) we resolve against the
+/// session's workspace using the same eager filter the recorder uses, reusing
+/// the file-index machinery behind `list_session_files`. Returns ranked
+/// candidates + a `none | unique | ambiguous` resolution outcome. Off the hot
+/// path (see `specs/Public/Click-To-Open-File.md` §Transport).
+pub async fn resolve_session_path(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Json(request): Json<ah_rest_api_contract::ResolvePathRequest>,
+) -> ServerResult<Json<ah_rest_api_contract::ResolvePathResponse>> {
+    let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let workspace_root = PathBuf::from(&internal_session.session.workspace.mount_path);
+
+    // Build the workspace filename index at the viewed snapshot (whole
+    // workspace, honoring ignore rules) and resolve the token.
+    let index = ah_recorder::link_resolver::WorkspaceIndex::build(&workspace_root)
+        .map_err(|e| ServerError::Internal(format!("failed to index workspace: {e}")))?;
+    let resolver = ah_recorder::link_resolver::LinkResolver::new(
+        index,
+        request.cwd.clone(),
+        std::collections::HashSet::new(),
+    );
+    let mut candidates = resolver.resolve(&request.token);
+
+    // Explicit line/col hints from the request override any suffix on the token.
+    if request.line.is_some() || request.col.is_some() {
+        for target in candidates.iter_mut() {
+            if let Some(line) = request.line {
+                target.line = line;
+            }
+            if let Some(col) = request.col {
+                target.col = col;
+            }
+        }
+    }
+
+    Ok(Json(
+        ah_rest_api_contract::ResolvePathResponse::from_candidates(candidates),
+    ))
+}
+
 pub async fn list_session_files(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,

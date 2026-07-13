@@ -824,6 +824,11 @@ impl Server {
                 "/sessions/:id/files",
                 get(handlers::sessions::list_session_files),
             )
+            // POST /sessions/:id/resolve-path - M4 on-demand path resolution
+            .route(
+                "/sessions/:id/resolve-path",
+                post(handlers::sessions::resolve_session_path),
+            )
             .route(
                 "/sessions/:id/files/content/*path",
                 get(handlers::sessions::read_session_file_content),

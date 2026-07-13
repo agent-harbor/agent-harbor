@@ -579,6 +579,16 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
                 ts: datetime_ts,
             }
         }
+        // Click-to-open link spans are a client-side source map (M4); the core
+        // task-manager model has no visible card for them. Represent them as a
+        // trace-level log so hydration stays lossless without cluttering the
+        // Activity UI. M5/M6 consume the spans directly on the client.
+        ah_rest_api_contract::SessionEvent::LinkSpans(event) => SessionEvent::Log {
+            level: LogLevel::Trace,
+            message: format!("link-spans({} span(s))", event.spans.len()),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
     }
 }
 

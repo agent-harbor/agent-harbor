@@ -6,7 +6,8 @@
 // Uses portable-pty for cross-platform PTY support and vt100 for terminal state tracking
 
 use crate::event_fusion::{EventFusionBuffer, FusionConfig, FusionOutput, SnapshotTriggerSource};
-use crate::format::{RecData, RecResize, RecSnapshot, Record};
+use crate::format::{EVENT_TAG_LINK_SPANS, RecAgentEvent, RecData, RecResize, RecSnapshot, Record};
+use crate::link_resolver::TerminalLinkScanner;
 use crate::writer::{AhrWriter, now_ns};
 use anyhow::{Context, Result};
 use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
@@ -15,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tracing::{debug, error, trace};
+use tracing::{debug, error, trace, warn};
 
 /// Configuration for PTY session recording
 #[derive(Debug, Clone)]
@@ -824,6 +825,14 @@ pub struct RecordingSession {
     /// When present, snapshot notifications are routed through the buffer
     /// for correlation with session watcher events before being written.
     fusion_buffer: Option<EventFusionBuffer>,
+    /// Executor-side eager file-link scanner (M4). When present, PTY output is
+    /// scanned for path tokens and resolved link spans are appended to the AHR
+    /// alongside the `RecData` (as `RecAgentEvent` link-span records), so replay
+    /// linkifies the terminal for free. `None` disables the feature so ordinary
+    /// recordings stay byte-identical.
+    link_scanner: Option<TerminalLinkScanner>,
+    /// Monotonic event index for emitted link-span records.
+    link_event_idx: u32,
 }
 
 impl RecordingSession {
@@ -862,12 +871,55 @@ impl RecordingSession {
             writer: writer_arc,
             recording_terminal_state,
             fusion_buffer: None,
+            link_scanner: None,
+            link_event_idx: 0,
         };
         debug!(
             "RecordingSession created with PTY writer: {:?}",
             session.pty_writer.lock().unwrap().is_some()
         );
         session
+    }
+
+    /// Install the executor-side eager file-link scanner (M4).
+    ///
+    /// Once set, every PTY `Data` chunk is fed through the scanner and any
+    /// resolved link spans are appended to the AHR as `RecAgentEvent`
+    /// (`EVENT_TAG_LINK_SPANS`) records alongside the `RecData`.
+    pub fn set_link_scanner(&mut self, scanner: TerminalLinkScanner) {
+        self.link_scanner = Some(scanner);
+    }
+
+    /// Feed a PTY data chunk to the link scanner (if installed) and build the
+    /// resulting `RecAgentEvent` link-span records.
+    fn scan_link_spans(&mut self, data: &[u8], ts: u64) -> Vec<Record> {
+        let Some(scanner) = self.link_scanner.as_mut() else {
+            return Vec::new();
+        };
+        let emissions = scanner.push(data);
+        let mut records = Vec::new();
+        for line in emissions {
+            let event = ah_rest_api_contract::SessionEvent::link_spans(
+                ah_rest_api_contract::SPAN_TERMINAL,
+                line.spans,
+                ts,
+            );
+            let payload = match serde_json::to_vec(&event) {
+                Ok(p) => p,
+                Err(e) => {
+                    warn!(error = %e, "Failed to serialize link-span event");
+                    continue;
+                }
+            };
+            records.push(Record::AgentEvent(RecAgentEvent::new(
+                ts,
+                self.link_event_idx,
+                EVENT_TAG_LINK_SPANS,
+                payload,
+            )));
+            self.link_event_idx += 1;
+        }
+        records
     }
 
     /// Get the current global byte offset from the AHR writer
@@ -1040,9 +1092,19 @@ impl RecordingSession {
                     rts.borrow_mut().process_data(&data);
                 }
 
+                // Executor-side eager link scan (M4): feed the same bytes to the
+                // link scanner and append any resolved link spans as
+                // RecAgentEvent records alongside the RecData so replay
+                // linkifies the terminal for free.
+                let link_records = self.scan_link_spans(&data, ts);
+
                 // Write to .ahr file
                 let record = Record::Data(RecData::new(ts, start_byte_off, data));
                 self.append_record(record)?;
+
+                for record in link_records {
+                    self.append_record(record)?;
+                }
             }
             PtyEvent::Resize { cols, rows } => {
                 let ts = now_ns();
