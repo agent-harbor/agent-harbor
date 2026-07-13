@@ -25,6 +25,75 @@ use serde::{Deserialize, Serialize};
 /// operations.
 pub type VmId = String;
 
+/// Marker file proving that a host directory was created solely as a
+/// temporary VM mount context and may be removed with its owning VM.
+pub const VM_OWNED_CLEANUP_MARKER_FILE: &str = ".ah-vm-owned-context";
+
+/// Durable ownership decoded from a recipe VM share-context marker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VmOwnedCleanupRegistration {
+    /// Orchestrator responsible for determining whether the VM still exists.
+    pub orchestrator_id: String,
+    /// Provider-native VM identifier.
+    pub vm_id: VmId,
+    /// Provider-visible VM name, which must also be the context basename.
+    pub vm_name: String,
+    /// Unguessable token binding the marker to its watchdog registration.
+    pub ownership_token: String,
+}
+
+/// Render the exact marker content used to bind a temporary host directory to
+/// an orchestrator, VM id, provider-visible name, and unguessable build token.
+pub fn vm_owned_cleanup_marker(
+    orchestrator_id: &str,
+    vm_id: &str,
+    vm_name: &str,
+    ownership_token: &str,
+) -> String {
+    format!(
+        "agent-harbor-vm-owned-context/v2\norchestrator={orchestrator_id}\nvm_id={vm_id}\nvm_name={vm_name}\ntoken={ownership_token}\n"
+    )
+}
+
+/// Parse a marker only when every field is present and its canonical rendering
+/// exactly matches the input. This rejects injected newlines and trailing data.
+pub fn parse_vm_owned_cleanup_marker(contents: &str) -> Option<VmOwnedCleanupRegistration> {
+    let mut lines = contents.lines();
+    if lines.next()? != "agent-harbor-vm-owned-context/v2" {
+        return None;
+    }
+    let orchestrator_id = lines.next()?.strip_prefix("orchestrator=")?;
+    let vm_id = lines.next()?.strip_prefix("vm_id=")?;
+    let vm_name = lines.next()?.strip_prefix("vm_name=")?;
+    let ownership_token = lines.next()?.strip_prefix("token=")?;
+    if lines.next().is_some()
+        || orchestrator_id.is_empty()
+        || vm_id.is_empty()
+        || vm_name.is_empty()
+        || ownership_token.len() != 64
+        || !ownership_token
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return None;
+    }
+    if vm_owned_cleanup_marker(orchestrator_id, vm_id, vm_name, ownership_token) != contents {
+        return None;
+    }
+    Some(VmOwnedCleanupRegistration {
+        orchestrator_id: orchestrator_id.to_owned(),
+        vm_id: vm_id.to_owned(),
+        vm_name: vm_name.to_owned(),
+        ownership_token: ownership_token.to_owned(),
+    })
+}
+
+/// Render the one-shot sentinel written only after a failed build is
+/// intentionally retained for inspection.
+pub fn vm_cleanup_watchdog_retain_marker(vm_id: &str, ownership_token: &str) -> String {
+    format!("agent-harbor-vm-cleanup-retain/v1\nvm_id={vm_id}\ntoken={ownership_token}\n")
+}
+
 // ---------------------------------------------------------------------------
 // Data types
 // ---------------------------------------------------------------------------
@@ -494,6 +563,25 @@ pub trait VmOrchestrator: Send + Sync {
         Ok(VmImageStoreReconcileReport::default())
     }
 
+    /// Register a host directory that the provider must remove when `vm` is
+    /// deleted.
+    ///
+    /// Implementations must persist the registration before returning, bind
+    /// it to provider-owned VM metadata, and verify both the directory shape
+    /// and [`VM_OWNED_CLEANUP_MARKER_FILE`] before recursive deletion. This is
+    /// an optional capability because not every provider stores mutable local
+    /// VM metadata; callers must retain an in-process cleanup fallback when
+    /// [`VmError::NotAvailable`] is returned.
+    fn register_vm_owned_cleanup_path(
+        &self,
+        vm: &VmId,
+        path: &Path,
+        ownership_token: &str,
+    ) -> Result<(), VmError> {
+        let _ = (vm, path, ownership_token);
+        Err(VmError::NotAvailable(self.id()))
+    }
+
     /// Create a new VM from an image.
     ///
     /// Returns the [`VmId`] of the newly created (but not yet started) VM.
@@ -809,6 +897,24 @@ pub trait VmOrchestrator: Send + Sync {
         Err(VmError::NotAvailable(self.id()))
     }
 
+    /// Check whether a provider-owned image reference currently resolves.
+    ///
+    /// The default first uses [`image_digest`](Self::image_digest). Backends
+    /// without a digest implementation fall back to an exact match in
+    /// [`list_images`](Self::list_images), whose contract is to return usable
+    /// image references. File-backed backends should override this method so
+    /// availability probes do not hash multi-gigabyte disk images.
+    fn image_exists(&self, image: &str) -> Result<bool, VmError> {
+        match self.image_digest(image) {
+            Ok(_) => Ok(true),
+            Err(VmError::NotFound(_)) => Ok(false),
+            Err(VmError::NotAvailable(_)) => self
+                .list_images()
+                .map(|images| images.iter().any(|candidate| candidate == image)),
+            Err(error) => Err(error),
+        }
+    }
+
     /// SC22 C1a: repoint a rolling alias to an existing image.
     ///
     /// Tart: `tart clone <image> <tag>` (Tart aliases are just clones).
@@ -854,6 +960,18 @@ pub trait VmOrchestrator: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn orchestrator_test_log_path(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("target/test-logs/ah-vm-orchestrator");
+        std::fs::create_dir_all(&dir).expect("create orchestrator test log directory");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before epoch")
+            .as_nanos();
+        dir.join(format!("{name}-{}-{nanos}.log", std::process::id()))
+    }
 
     /// Verify that the `VmOrchestrator` trait compiles with the required bounds
     /// and that all supporting types can be constructed and used correctly.
@@ -994,5 +1112,31 @@ mod tests {
         let json = serde_json::to_string(&VmState::Paused).expect("VmState should serialize");
         let deser: VmState = serde_json::from_str(&json).expect("VmState should deserialize");
         assert_eq!(deser, VmState::Paused);
+    }
+
+    #[test]
+    fn default_image_exists_uses_provider_image_listing_without_a_digest() {
+        use crate::mock::MockVmOrchestrator;
+
+        let log_path = orchestrator_test_log_path(
+            "default_image_exists_uses_provider_image_listing_without_a_digest",
+        );
+        let orchestrator = MockVmOrchestrator::new().with_image("present-image");
+        let present = orchestrator.image_exists("present-image");
+        let missing = orchestrator.image_exists("missing-image");
+        std::fs::write(
+            &log_path,
+            format!("present={present:?}\nmissing={missing:?}\n"),
+        )
+        .expect("write orchestrator test log");
+
+        assert!(present.unwrap(), "log={}", log_path.display());
+        assert!(!missing.unwrap(), "log={}", log_path.display());
+        assert_eq!(
+            orchestrator.calls_for("list_images").len(),
+            2,
+            "digest-less existence checks must consult the provider listing; log={}",
+            log_path.display()
+        );
     }
 }

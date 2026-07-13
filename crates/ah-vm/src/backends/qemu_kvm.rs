@@ -74,7 +74,7 @@
 //! - cloud-init NoCloud: <https://cloudinit.readthedocs.io/en/latest/reference/datasources/nocloud.html>
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -88,9 +88,9 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 
 use crate::{
-    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmImageSize,
-    VmImageStoreReconcileFailure, VmImageStoreReconcileOptions, VmImageStoreReconcileReport,
-    VmInfo, VmOrchestrator, VmState,
+    ExecOptions, ExecResult, SshEndpoint, VM_OWNED_CLEANUP_MARKER_FILE, VmCreateOptions, VmError,
+    VmId, VmImageSize, VmImageStoreReconcileFailure, VmImageStoreReconcileOptions,
+    VmImageStoreReconcileReport, VmInfo, VmOrchestrator, VmState, vm_owned_cleanup_marker,
 };
 
 // ---------------------------------------------------------------------------
@@ -235,6 +235,11 @@ struct QemuVmConfig {
     /// Host directories exposed to the guest as virtio-9p shares.
     #[serde(default)]
     mounts: Vec<QemuVmMountConfig>,
+
+    /// Host scratch directories whose ownership was explicitly registered by
+    /// the VM creator. These survive process death but are removed with the VM.
+    #[serde(default)]
+    owned_cleanup_paths: Vec<QemuVmOwnedCleanupPath>,
 }
 
 /// Persisted representation of a QEMU shared directory.
@@ -251,6 +256,12 @@ struct QemuVmMountConfig {
 
     /// Whether the QEMU export and guest mount are read-only.
     read_only: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct QemuVmOwnedCleanupPath {
+    path: String,
+    ownership_token: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -400,8 +411,13 @@ impl QemuKvmOrchestrator {
             self.images_dir().join(format!("{image}.raw")),
         ];
         for candidate in candidates {
-            if candidate.exists() && is_disk_image(&candidate) {
-                return candidate.canonicalize().map_err(VmError::Io);
+            match fs::symlink_metadata(&candidate) {
+                Ok(metadata) if metadata.file_type().is_file() && is_disk_image(&candidate) => {
+                    return candidate.canonicalize().map_err(VmError::Io);
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(VmError::Io(error)),
             }
         }
 
@@ -452,6 +468,88 @@ impl QemuKvmOrchestrator {
             ))
         })?;
         fs::write(&config_path, data).map_err(VmError::Io)
+    }
+
+    fn validated_owned_cleanup_path(
+        &self,
+        config: &QemuVmConfig,
+        path: &Path,
+        ownership_token: &str,
+        allow_missing: bool,
+    ) -> Result<Option<PathBuf>, VmError> {
+        if ownership_token.len() != 64
+            || !ownership_token
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(VmError::OperationFailed(
+                "VM-owned cleanup token must be a 64-character hexadecimal digest".to_owned(),
+            ));
+        }
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if allow_missing && error.kind() == io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(error) => return Err(VmError::Io(error)),
+        };
+        if !metadata.file_type().is_dir() {
+            return Err(VmError::OperationFailed(format!(
+                "refusing VM-owned cleanup for non-directory path {}",
+                path.display()
+            )));
+        }
+        let canonical_path = path.canonicalize().map_err(VmError::Io)?;
+        if canonical_path.file_name().and_then(|name| name.to_str()) != Some(config.name.as_str())
+            || canonical_path.parent().and_then(Path::file_name).and_then(|name| name.to_str())
+                != Some("vm-share-contexts")
+        {
+            return Err(VmError::OperationFailed(format!(
+                "refusing VM-owned cleanup outside vm-share-contexts/{}: {}",
+                config.name,
+                canonical_path.display()
+            )));
+        }
+        let exports_context = config.mounts.iter().any(|mount| {
+            Path::new(&mount.host_path).strip_prefix(&canonical_path).is_ok_and(|relative| {
+                let mut components = relative.components();
+                components.next().is_some() && components.next().is_none()
+            })
+        });
+        if !exports_context {
+            return Err(VmError::OperationFailed(format!(
+                "refusing cleanup of {} because no VM mount is its direct child",
+                canonical_path.display()
+            )));
+        }
+
+        let marker_path = canonical_path.join(VM_OWNED_CLEANUP_MARKER_FILE);
+        let marker = read_regular_file_no_follow(&marker_path).map_err(VmError::Io)?;
+        if marker != vm_owned_cleanup_marker(self.id(), &config.id, &config.name, ownership_token) {
+            return Err(VmError::OperationFailed(format!(
+                "refusing VM-owned cleanup with mismatched marker {}",
+                marker_path.display()
+            )));
+        }
+        Ok(Some(canonical_path))
+    }
+
+    fn remove_owned_cleanup_paths(&self, config: &QemuVmConfig) -> Result<(), VmError> {
+        let mut paths = Vec::with_capacity(config.owned_cleanup_paths.len());
+        for registration in &config.owned_cleanup_paths {
+            if let Some(path) = self.validated_owned_cleanup_path(
+                config,
+                Path::new(&registration.path),
+                &registration.ownership_token,
+                true,
+            )? {
+                paths.push(path);
+            }
+        }
+        for path in paths {
+            fs::remove_dir_all(&path).map_err(VmError::Io)?;
+        }
+        Ok(())
     }
 
     /// Check whether the QEMU process for the given VM is still running.
@@ -1034,7 +1132,9 @@ impl VmOrchestrator for QemuKvmOrchestrator {
             if let Ok(entries) = fs::read_dir(&images_dir) {
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    if is_disk_image(&path) {
+                    if entry.file_type().is_ok_and(|file_type| file_type.is_file())
+                        && is_disk_image(&path)
+                    {
                         images.push(path.to_string_lossy().into_owned());
                     }
                 }
@@ -1216,6 +1316,36 @@ impl VmOrchestrator for QemuKvmOrchestrator {
         Ok(report)
     }
 
+    fn register_vm_owned_cleanup_path(
+        &self,
+        vm: &VmId,
+        path: &Path,
+        ownership_token: &str,
+    ) -> Result<(), VmError> {
+        let mut config = self.load_vm_config(vm)?;
+        let canonical_path = self
+            .validated_owned_cleanup_path(&config, path, ownership_token, false)?
+            .expect("allow_missing=false returns a validated path");
+        let canonical_path = canonical_path.to_string_lossy().into_owned();
+        if let Some(existing) = config
+            .owned_cleanup_paths
+            .iter()
+            .find(|registration| registration.path == canonical_path)
+        {
+            if existing.ownership_token == ownership_token {
+                return Ok(());
+            }
+            return Err(VmError::OperationFailed(format!(
+                "VM-owned cleanup path {canonical_path} is already registered with another token"
+            )));
+        }
+        config.owned_cleanup_paths.push(QemuVmOwnedCleanupPath {
+            path: canonical_path,
+            ownership_token: ownership_token.to_owned(),
+        });
+        self.save_vm_config(&config)
+    }
+
     fn create_vm(&self, opts: &VmCreateOptions) -> Result<VmId, VmError> {
         // Generate a unique VM ID based on the requested name.
         let vm_id = generate_vm_id(opts.name);
@@ -1349,6 +1479,7 @@ impl VmOrchestrator for QemuKvmOrchestrator {
             has_cloud_init: true,
             arch: self.host_arch.clone(),
             mounts,
+            owned_cleanup_paths: Vec::new(),
         };
 
         if let Err(e) = self.save_vm_config(&config) {
@@ -1543,7 +1674,7 @@ impl VmOrchestrator for QemuKvmOrchestrator {
 
     fn delete_vm(&self, vm: &VmId, force: bool) -> Result<(), VmError> {
         // Verify the VM exists.
-        let _config = self.load_vm_config(vm)?;
+        let config = self.load_vm_config(vm)?;
 
         // If the VM is running, either stop it (force) or refuse.
         if self.is_vm_process_alive(vm) {
@@ -1559,6 +1690,16 @@ impl VmOrchestrator for QemuKvmOrchestrator {
         // Remove the entire VM directory.
         let vm_dir = self.vm_dir(vm);
         fs::remove_dir_all(&vm_dir).map_err(VmError::Io)?;
+
+        // VM deletion has priority over scratch cleanup: a corrupt marker must
+        // never keep a running or stopped VM alive. The detached recipe
+        // watchdog retains the same registration and can report or retry the
+        // generic context cleanup after observing that the VM is absent.
+        if let Err(error) = self.remove_owned_cleanup_paths(&config) {
+            return Err(VmError::OperationFailed(format!(
+                "VM '{vm}' was deleted, but its registered host context cleanup failed: {error}"
+            )));
+        }
 
         info!(vm_id = %vm, "VM deleted");
 
@@ -1856,6 +1997,16 @@ impl VmOrchestrator for QemuKvmOrchestrator {
             .map_err(VmError::Io)
     }
 
+    fn image_exists(&self, image: &str) -> Result<bool, VmError> {
+        match self.resolve_image_path(image) {
+            Ok(path) => fs::symlink_metadata(path)
+                .map(|metadata| metadata.file_type().is_file())
+                .map_err(VmError::Io),
+            Err(VmError::NotFound(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     fn image_created_at(&self, image: &str) -> Result<chrono::DateTime<chrono::Utc>, VmError> {
         let image_path = self.resolve_image_path(image)?;
         let metadata = fs::metadata(&image_path).map_err(VmError::Io)?;
@@ -2063,6 +2214,33 @@ fn write_cloud_init_secret_file(path: &Path, contents: &[u8]) -> Result<(), VmEr
     {
         fs::write(path, contents).map_err(VmError::Io)
     }
+}
+
+fn read_regular_file_no_follow(path: &Path) -> io::Result<String> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file() {
+        return Err(io::Error::other("path is not a regular file"));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("opened path is not a regular file"));
+    }
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)?;
+    Ok(contents)
 }
 
 fn restrict_cloud_init_secret_file(path: &Path) -> Result<(), VmError> {
@@ -3153,6 +3331,7 @@ exit 0
             has_cloud_init: true,
             arch: "x86_64".to_owned(),
             mounts: Vec::new(),
+            owned_cleanup_paths: Vec::new(),
         };
 
         assert!(
@@ -3416,6 +3595,7 @@ exit 0
             has_cloud_init: true,
             arch: "x86_64".to_owned(),
             mounts: Vec::new(),
+            owned_cleanup_paths: Vec::new(),
         };
         orch.save_vm_config(&config).expect("write fake VM config");
         fs::write(orch.pid_file_path(&vm_id), pid.to_string()).expect("forge qemu pidfile");
@@ -3561,6 +3741,135 @@ exit 0
     }
 
     #[test]
+    fn qemu_delete_removes_registered_context_without_touching_siblings() {
+        let log_path = qemu_test_log_path("qemu-delete-owned-context");
+        let temp = tempfile::tempdir().expect("temp qemu base");
+        let orch = QemuKvmOrchestrator {
+            base_dir: temp.path().join("store"),
+            qemu_binary: "qemu-system-x86_64".to_owned(),
+            host_arch: "x86_64".to_owned(),
+        };
+        let vm_id = "owned-context-vm".to_owned();
+        let vm_name = "owned-context-build";
+        fs::create_dir_all(orch.vm_dir(&vm_id)).expect("create fake VM dir");
+        let contexts = temp.path().join("vm-share-contexts");
+        let context = contexts.join(vm_name);
+        let mount = context.join("workspaces");
+        let sibling = contexts.join("sibling-build");
+        fs::create_dir_all(&mount).expect("create context mount");
+        fs::create_dir_all(&sibling).expect("create sibling context");
+        let token = "a".repeat(64);
+        fs::write(
+            context.join(VM_OWNED_CLEANUP_MARKER_FILE),
+            vm_owned_cleanup_marker("qemu", &vm_id, vm_name, &token),
+        )
+        .expect("write context marker");
+        let config = QemuVmConfig {
+            id: vm_id.clone(),
+            name: vm_name.to_owned(),
+            base_image: "/images/base.qcow2".to_owned(),
+            cpus: 2,
+            memory_mb: 2048,
+            disk_gb: 20,
+            ssh_port: None,
+            ssh_user: "ah".to_owned(),
+            has_cloud_init: true,
+            arch: "x86_64".to_owned(),
+            mounts: vec![QemuVmMountConfig {
+                name: "workspaces".to_owned(),
+                host_path: mount.canonicalize().expect("canonical mount").display().to_string(),
+                guest_path: "/mnt/workspaces".to_owned(),
+                read_only: true,
+            }],
+            owned_cleanup_paths: Vec::new(),
+        };
+        orch.save_vm_config(&config).expect("save fake VM config");
+        orch.register_vm_owned_cleanup_path(&vm_id, &context, &token)
+            .expect("register context");
+
+        orch.delete_vm(&vm_id, true).expect("delete VM and context");
+        fs::write(
+            &log_path,
+            format!(
+                "vm_id={vm_id}\ncontext={}\nsibling={}\n",
+                context.display(),
+                sibling.display()
+            ),
+        )
+        .expect("write diagnostic log");
+        assert!(!orch.vm_dir(&vm_id).exists(), "VM metadata must be deleted");
+        assert!(!context.exists(), "registered context must be deleted");
+        assert!(sibling.is_dir(), "sibling context must remain untouched");
+    }
+
+    #[test]
+    fn qemu_context_validation_failure_still_deletes_vm_metadata() {
+        let log_path = qemu_test_log_path("qemu-delete-invalid-owned-context");
+        let temp = tempfile::tempdir().expect("temp qemu base");
+        let orch = QemuKvmOrchestrator {
+            base_dir: temp.path().join("store"),
+            qemu_binary: "qemu-system-x86_64".to_owned(),
+            host_arch: "x86_64".to_owned(),
+        };
+        let vm_id = "invalid-context-vm".to_owned();
+        let vm_name = "invalid-context-build";
+        fs::create_dir_all(orch.vm_dir(&vm_id)).expect("create fake VM dir");
+        let context = temp.path().join("vm-share-contexts").join(vm_name);
+        let mount = context.join("workspaces");
+        fs::create_dir_all(&mount).expect("create context mount");
+        let token = "b".repeat(64);
+        fs::write(
+            context.join(VM_OWNED_CLEANUP_MARKER_FILE),
+            vm_owned_cleanup_marker("qemu", &vm_id, vm_name, &"c".repeat(64)),
+        )
+        .expect("write forged context marker");
+        orch.save_vm_config(&QemuVmConfig {
+            id: vm_id.clone(),
+            name: vm_name.to_owned(),
+            base_image: "/images/base.qcow2".to_owned(),
+            cpus: 2,
+            memory_mb: 2048,
+            disk_gb: 20,
+            ssh_port: None,
+            ssh_user: "ah".to_owned(),
+            has_cloud_init: true,
+            arch: "x86_64".to_owned(),
+            mounts: vec![QemuVmMountConfig {
+                name: "workspaces".to_owned(),
+                host_path: mount.canonicalize().expect("canonical mount").display().to_string(),
+                guest_path: "/mnt/workspaces".to_owned(),
+                read_only: true,
+            }],
+            owned_cleanup_paths: vec![QemuVmOwnedCleanupPath {
+                path: context.canonicalize().expect("canonical context").display().to_string(),
+                ownership_token: token,
+            }],
+        })
+        .expect("save fake VM config");
+
+        let error = orch
+            .delete_vm(&vm_id, true)
+            .expect_err("forged marker must report context cleanup failure");
+        fs::write(
+            &log_path,
+            format!("error={error}\ncontext={}\n", context.display()),
+        )
+        .expect("write diagnostic log");
+        assert!(
+            error.to_string().contains("VM 'invalid-context-vm' was deleted"),
+            "VM deletion must remain primary: {error}"
+        );
+        assert!(
+            !orch.vm_dir(&vm_id).exists(),
+            "VM metadata must still be deleted"
+        );
+        assert!(
+            context.is_dir(),
+            "invalid context must not be recursively deleted"
+        );
+    }
+
+    #[test]
     fn test_qemu_image_import_registers_alias_for_recipe_lookup() {
         let temp = tempfile::tempdir().expect("temp qemu image store");
         let source = temp.path().join("source.qcow2");
@@ -3588,6 +3897,84 @@ exit 0
                 "sha256:{}",
                 sha256_file(&source).expect("fixture digest should compute")
             )
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_qemu_image_exists_does_not_read_image_content() {
+        let log_path = qemu_test_log_path("test_qemu_image_exists_does_not_read_image_content");
+        let temp = tempfile::tempdir().expect("temp qemu image store");
+        let source = temp.path().join("source.qcow2");
+        fs::write(&source, b"content must not be read").expect("write source image");
+        let orch = QemuKvmOrchestrator {
+            base_dir: temp.path().join("store"),
+            qemu_binary: "qemu-system-x86_64".to_owned(),
+            host_arch: "x86_64".to_owned(),
+        };
+        orch.import_image(&source, "ah-exact-hit").expect("import qcow2 fixture");
+        let image_path = orch.resolve_image_path("ah-exact-hit").expect("resolve imported image");
+        fs::set_permissions(&image_path, fs::Permissions::from_mode(0o000))
+            .expect("make image content unreadable");
+
+        assert!(
+            orch.image_exists("ah-exact-hit").expect("probe image existence"),
+            "existence probe must resolve provider ownership without opening image content; log={}",
+            log_path.display()
+        );
+        assert!(
+            !orch.image_exists("ah-missing").expect("probe missing image"),
+            "missing provider image must still be detected; log={}",
+            log_path.display()
+        );
+        let directory_alias = orch.images_dir().join("ah-directory.qcow2");
+        fs::create_dir(&directory_alias).expect("create non-file image alias fixture");
+        assert!(
+            !orch.image_exists("ah-directory").expect("probe non-file image alias"),
+            "a provider path with an image extension is not usable unless it is a regular file; log={}",
+            log_path.display()
+        );
+        let symlink_alias = orch.images_dir().join("ah-symlink.qcow2");
+        std::os::unix::fs::symlink(&image_path, &symlink_alias)
+            .expect("create symlink image alias fixture");
+        assert!(
+            !orch.image_exists("ah-symlink").expect("probe symlink image alias"),
+            "a provider image alias must not escape the image store through a symlink; log={}",
+            log_path.display()
+        );
+        let direct_symlink = temp.path().join("direct-image.qcow2");
+        std::os::unix::fs::symlink(&source, &direct_symlink)
+            .expect("create explicit direct-image symlink fixture");
+        assert!(
+            orch.image_exists(direct_symlink.to_str().unwrap())
+                .expect("probe explicit direct-image symlink"),
+            "explicit image paths must retain normal path canonicalization semantics; log={}",
+            log_path.display()
+        );
+        let listed_images = orch.list_images().expect("list provider images");
+        assert!(
+            listed_images.contains(&image_path.to_string_lossy().into_owned()),
+            "the real managed image must remain listed; images={listed_images:?}; log={}",
+            log_path.display()
+        );
+        assert!(
+            !listed_images.contains(&directory_alias.to_string_lossy().into_owned())
+                && !listed_images.contains(&symlink_alias.to_string_lossy().into_owned()),
+            "provider listing must omit non-file and symlink aliases; images={listed_images:?}; log={}",
+            log_path.display()
+        );
+        assert!(
+            orch.image_digest("ah-exact-hit").is_err(),
+            "regression fixture must prove full digesting would need content access; log={}",
+            log_path.display()
+        );
+        append_qemu_test_log(
+            &log_path,
+            format!(
+                "image={}\nexists=true\nmissing=false\nnon_file=false\nsymlink_alias=false\n\
+                 direct_symlink=true\nlisted_images={listed_images:?}",
+                image_path.display()
+            ),
         );
     }
 
@@ -3732,6 +4119,7 @@ esac
                 has_cloud_init: true,
                 arch: "x86_64".to_owned(),
                 mounts: vec![],
+                owned_cleanup_paths: Vec::new(),
             })
             .expect("write stopped VM config");
         }
@@ -4001,6 +4389,7 @@ esac
                 guest_path: "/mnt/workspaces".to_owned(),
                 read_only: true,
             }],
+            owned_cleanup_paths: Vec::new(),
         };
 
         let args = orch.build_qemu_args(&config, 2222);
@@ -4044,6 +4433,7 @@ esac
             has_cloud_init: true,
             arch: "x86_64".to_owned(),
             mounts: Vec::new(),
+            owned_cleanup_paths: Vec::new(),
         };
 
         let args = orch.build_qemu_args(&config, 2222);
@@ -4602,6 +4992,7 @@ ID        TAG               VM SIZE                DATE       VM CLOCK
                 guest_path: "/mnt/workspaces".to_owned(),
                 read_only: true,
             }],
+            owned_cleanup_paths: Vec::new(),
         };
 
         let json = serde_json::to_string_pretty(&config).expect("should serialize");

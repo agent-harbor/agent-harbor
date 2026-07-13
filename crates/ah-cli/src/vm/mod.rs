@@ -49,11 +49,15 @@
 #![allow(clippy::disallowed_methods)] // CLI commands intentionally print to stdout
 
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ah_vm::VmOrchestrator;
+use ah_vm::{
+    VM_OWNED_CLEANUP_MARKER_FILE, VmOrchestrator, vm_cleanup_watchdog_retain_marker,
+    vm_owned_cleanup_marker,
+};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use ratatui::style::{Color, Style};
@@ -198,6 +202,22 @@ pub struct VmCleanupWatchdogArgs {
     /// Sentinel file that cancels the watchdog during normal teardown.
     #[arg(long)]
     pub cancel_file: Option<PathBuf>,
+
+    /// Token binding this watchdog to its retain sentinel and owned context.
+    #[arg(long, hide = true)]
+    pub watchdog_token: Option<String>,
+
+    /// One-shot sentinel created only after a failed build is retained.
+    #[arg(long, hide = true)]
+    pub retain_file: Option<PathBuf>,
+
+    /// Recipe-owned VM share context to remove after deleting the VM.
+    #[arg(long, hide = true)]
+    pub owned_context: Option<PathBuf>,
+
+    /// Ownership token recorded in the context's no-follow marker.
+    #[arg(long, hide = true)]
+    pub owned_context_token: Option<String>,
 }
 
 /// Arguments for `ah vm snapshot` (M30).
@@ -468,7 +488,13 @@ impl VmArgs {
                     &args.vm,
                     args.parent_pid,
                     Duration::from_millis(args.poll_interval_ms),
-                    args.cancel_file.as_deref(),
+                    VmCleanupWatchdogOwnership {
+                        cancel_file: args.cancel_file.as_deref(),
+                        retain_file: args.retain_file.as_deref(),
+                        watchdog_token: args.watchdog_token.as_deref(),
+                        owned_context: args.owned_context.as_deref(),
+                        owned_context_token: args.owned_context_token.as_deref(),
+                    },
                     process_is_alive,
                 )?;
                 print!("{output}");
@@ -763,52 +789,353 @@ pub fn run_vm_delete(
 /// This is used as a crash/SIGTERM backstop for temporary VM-backed agent
 /// sessions. Normal session cleanup may delete the VM first; in that case the
 /// watchdog exits successfully after observing that the VM is already absent.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VmCleanupWatchdogOwnership<'a> {
+    /// Existing normal-teardown cancellation sentinel used by VM sessions.
+    pub cancel_file: Option<&'a Path>,
+    /// Recipe-build sentinel created only after an intentional retained failure.
+    pub retain_file: Option<&'a Path>,
+    /// Token binding the retain sentinel to this watchdog invocation.
+    pub watchdog_token: Option<&'a str>,
+    /// Recipe-owned share context removed only after VM deletion succeeds.
+    pub owned_context: Option<&'a Path>,
+    /// Token recorded in the owned context marker.
+    pub owned_context_token: Option<&'a str>,
+}
+
 pub fn run_vm_cleanup_watchdog<F>(
     orchestrators: &[&dyn VmOrchestrator],
     vm_name_or_id: &str,
     parent_pid: u32,
     poll_interval: Duration,
-    cancel_file: Option<&Path>,
+    ownership: VmCleanupWatchdogOwnership<'_>,
     mut parent_alive: F,
 ) -> Result<String>
 where
     F: FnMut(u32) -> bool,
 {
+    validate_cleanup_watchdog_option_pairs(ownership)?;
     while parent_alive(parent_pid) {
-        if cleanup_watchdog_cancelled_after_vm_absent(orchestrators, vm_name_or_id, cancel_file)? {
+        if cleanup_watchdog_cancelled_after_vm_absent(
+            orchestrators,
+            vm_name_or_id,
+            ownership.cancel_file,
+        )? {
             return Ok(format!(
                 "VM cleanup watchdog for '{vm_name_or_id}' cancelled before parent {parent_pid} exited\n"
             ));
         }
         std::thread::sleep(poll_interval);
     }
-    if cleanup_watchdog_cancelled_after_vm_absent(orchestrators, vm_name_or_id, cancel_file)? {
+    if cleanup_watchdog_cancelled_after_vm_absent(
+        orchestrators,
+        vm_name_or_id,
+        ownership.cancel_file,
+    )? {
         return Ok(format!(
             "VM cleanup watchdog for '{vm_name_or_id}' cancelled after parent {parent_pid} exited\n"
         ));
     }
 
-    let Some((orch, vm_id)) = find_vm_optional(orchestrators, vm_name_or_id)? else {
-        return Ok(format!(
-            "VM '{vm_name_or_id}' already absent after parent {parent_pid} exited\n"
-        ));
+    let found_vm = find_vm_optional(orchestrators, vm_name_or_id)?;
+    let vm_id = found_vm
+        .as_ref()
+        .map_or_else(|| vm_name_or_id.to_owned(), |(_, vm_id)| vm_id.clone());
+    let orchestrator_id = found_vm.as_ref().map_or_else(
+        || orchestrators.first().map(|orch| orch.id()),
+        |(orch, _)| Some(orch.id()),
+    );
+    let fallback_vm_name = || {
+        ownership
+            .owned_context
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .unwrap_or(vm_name_or_id)
+            .to_owned()
+    };
+    let (vm_name, vm_inspection_error) = match found_vm.as_ref() {
+        Some((orch, found_vm_id)) => match orch.get_vm(found_vm_id) {
+            Ok(info) => (info.name, None),
+            Err(error) => (
+                fallback_vm_name(),
+                Some(anyhow::Error::new(error).context(format!(
+                    "inspect temporary VM '{found_vm_id}' before owned-context cleanup"
+                ))),
+            ),
+        },
+        None => (fallback_vm_name(), None),
+    };
+    let context_validation = match vm_inspection_error {
+        Some(error) => Err(error),
+        None => validate_recipe_owned_vm_context(
+            orchestrator_id,
+            &vm_id,
+            &vm_name,
+            ownership.owned_context,
+            ownership.owned_context_token,
+        ),
     };
 
-    orch.delete_vm(&vm_id, true).with_context(|| {
-        format!(
-            "Failed to delete temporary VM '{}' on {} after parent {} exited",
-            vm_name_or_id,
-            orch.name(),
-            parent_pid
-        )
-    })?;
+    let retain_requested = cleanup_watchdog_retains_failed_vm(&vm_id, ownership)?;
+    let context_validation = if retain_requested {
+        match context_validation {
+            Ok(context) => {
+                while find_vm_optional(orchestrators, vm_name_or_id)?.is_some() {
+                    std::thread::sleep(poll_interval);
+                }
+                if let Some(context) = context {
+                    context.remove_after_vm_delete()?;
+                }
+                return Ok(format!(
+                    "VM '{vm_name_or_id}' retained after parent {parent_pid} exited; owned context removed after later VM deletion\n"
+                ));
+            }
+            Err(error) => {
+                tracing::warn!(
+                    vm = %vm_id,
+                    "ignoring retained-build sentinel because owned-context validation failed"
+                );
+                Err(error)
+            }
+        }
+    } else {
+        context_validation
+    };
 
-    Ok(format!(
-        "VM '{}' deleted after parent {} exited (orchestrator: {})\n",
-        vm_name_or_id,
-        parent_pid,
-        orch.name()
-    ))
+    let (orchestrator_name, delete_error, vm_absent) = if let Some((orch, vm_id)) = found_vm {
+        let result = orch.delete_vm(&vm_id, true).with_context(|| {
+            format!(
+                "Failed to delete temporary VM '{}' on {} after parent {} exited",
+                vm_name_or_id,
+                orch.name(),
+                parent_pid
+            )
+        });
+        let vm_absent = find_vm_optional(orchestrators, vm_name_or_id)?.is_none();
+        (Some(orch.name()), result.err(), vm_absent)
+    } else {
+        (None, None, true)
+    };
+    let context_error = match context_validation {
+        Ok(Some(context)) if vm_absent => context.remove_after_vm_delete().err(),
+        Ok(_) => None,
+        Err(error) => Some(error.context(format!(
+            "temporary VM '{vm_name_or_id}' cleanup rejected its owned context"
+        ))),
+    };
+    if let Some(delete_error) = delete_error {
+        return Err(match context_error {
+            Some(context_error) => delete_error.context(format!(
+                "owned-context cleanup also failed: {context_error:#}"
+            )),
+            None => delete_error,
+        });
+    }
+    if let Some(context_error) = context_error {
+        return Err(context_error);
+    }
+
+    match orchestrator_name {
+        Some(name) => Ok(format!(
+            "VM '{vm_name_or_id}' deleted after parent {parent_pid} exited (orchestrator: {name})\n"
+        )),
+        None => Ok(format!(
+            "VM '{vm_name_or_id}' already absent after parent {parent_pid} exited\n"
+        )),
+    }
+}
+
+fn validate_cleanup_watchdog_option_pairs(ownership: VmCleanupWatchdogOwnership<'_>) -> Result<()> {
+    if ownership.retain_file.is_some() && ownership.watchdog_token.is_none() {
+        bail!("cleanup watchdog --retain-file requires --watchdog-token");
+    }
+    if ownership.owned_context.is_some() != ownership.owned_context_token.is_some() {
+        bail!(
+            "cleanup watchdog --owned-context and --owned-context-token must be provided together"
+        );
+    }
+    if ownership.owned_context.is_some() && ownership.watchdog_token.is_none() {
+        bail!("cleanup watchdog --owned-context requires --watchdog-token");
+    }
+    if let (Some(watchdog_token), Some(context_token)) =
+        (ownership.watchdog_token, ownership.owned_context_token)
+    {
+        if watchdog_token != context_token {
+            bail!("cleanup watchdog context token does not match its watchdog token");
+        }
+    }
+    for token in [ownership.watchdog_token, ownership.owned_context_token].into_iter().flatten() {
+        if token.len() != 64
+            || !token.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            bail!("cleanup watchdog ownership tokens must be 64 lowercase hexadecimal bytes");
+        }
+    }
+    Ok(())
+}
+
+struct ValidatedRecipeOwnedContext {
+    path: PathBuf,
+    expected_marker: String,
+}
+
+impl ValidatedRecipeOwnedContext {
+    fn remove_after_vm_delete(self) -> Result<()> {
+        let metadata = match fs::symlink_metadata(&self.path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error).context("inspect recipe VM share context for cleanup"),
+        };
+        if !metadata.file_type().is_dir() {
+            bail!(
+                "refusing to remove non-directory recipe VM share context {}",
+                self.path.display()
+            );
+        }
+        validate_owned_context_marker(&self.path, &self.expected_marker)?;
+        fs::remove_dir_all(&self.path)
+            .with_context(|| format!("remove recipe VM share context {}", self.path.display()))
+    }
+}
+
+fn validate_recipe_owned_vm_context(
+    orchestrator_id: Option<&str>,
+    vm_id: &str,
+    vm_name: &str,
+    path: Option<&Path>,
+    ownership_token: Option<&str>,
+) -> Result<Option<ValidatedRecipeOwnedContext>> {
+    let (Some(path), Some(ownership_token)) = (path, ownership_token) else {
+        return Ok(None);
+    };
+    let orchestrator_id = orchestrator_id.context(
+        "cannot validate recipe VM share context without an owning orchestrator identity",
+    )?;
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("inspect recipe VM share context"),
+    };
+    if !metadata.file_type().is_dir() {
+        bail!(
+            "refusing owned-context cleanup for non-directory path {}",
+            path.display()
+        );
+    }
+    let canonical_path = path
+        .canonicalize()
+        .with_context(|| format!("canonicalize recipe VM share context {}", path.display()))?;
+    if canonical_path.file_name().and_then(|name| name.to_str()) != Some(vm_name) {
+        bail!(
+            "recipe VM share context basename must match VM name '{vm_name}': {}",
+            canonical_path.display()
+        );
+    }
+    let parent = canonical_path.parent().context("recipe VM share context has no parent")?;
+    let allowed = [
+        recipe::vm_recipe_work_dir("build").join("vm-share-contexts"),
+        recipe::vm_recipe_work_dir("starting-point").join("vm-share-contexts"),
+    ]
+    .into_iter()
+    .filter_map(|root| root.canonicalize().ok())
+    .any(|root| root == parent);
+    if !allowed {
+        bail!(
+            "recipe VM share context is not a direct child of an exact AH recipe context root: {}",
+            canonical_path.display()
+        );
+    }
+    let expected_marker = vm_owned_cleanup_marker(orchestrator_id, vm_id, vm_name, ownership_token);
+    validate_owned_context_marker(&canonical_path, &expected_marker)?;
+    Ok(Some(ValidatedRecipeOwnedContext {
+        path: canonical_path,
+        expected_marker,
+    }))
+}
+
+fn validate_owned_context_marker(root: &Path, expected_marker: &str) -> Result<()> {
+    let marker_path = root.join(VM_OWNED_CLEANUP_MARKER_FILE);
+    let marker = read_regular_file_no_follow(&marker_path)
+        .with_context(|| format!("read owned-context marker {}", marker_path.display()))?;
+    if marker != expected_marker {
+        bail!(
+            "owned-context marker does not match VM ownership: {}",
+            marker_path.display()
+        );
+    }
+    Ok(())
+}
+
+fn read_regular_file_no_follow(path: &Path) -> std::io::Result<String> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file() {
+        return Err(std::io::Error::other("path is not a regular file"));
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("opened path is not a regular file"));
+    }
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)?;
+    Ok(contents)
+}
+
+fn cleanup_watchdog_retains_failed_vm(
+    vm_id: &str,
+    ownership: VmCleanupWatchdogOwnership<'_>,
+) -> Result<bool> {
+    let (Some(retain_file), Some(watchdog_token)) =
+        (ownership.retain_file, ownership.watchdog_token)
+    else {
+        return Ok(false);
+    };
+    let metadata = match fs::symlink_metadata(retain_file) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context("inspect build VM retain sentinel"),
+    };
+    let valid_root = retain_file
+        .parent()
+        .and_then(|parent| parent.canonicalize().ok())
+        .is_some_and(|parent| {
+            [
+                recipe::vm_recipe_work_dir("build").join("cleanup-watchdogs"),
+                recipe::vm_recipe_work_dir("starting-point").join("cleanup-watchdogs"),
+            ]
+            .into_iter()
+            .filter_map(|root| root.canonicalize().ok())
+            .any(|root| root == parent)
+        });
+    let expected_name = format!("{}.retain", &watchdog_token[..32]);
+    let valid_name =
+        retain_file.file_name().and_then(|name| name.to_str()) == Some(expected_name.as_str());
+    let expected = vm_cleanup_watchdog_retain_marker(vm_id, watchdog_token);
+    let valid = metadata.file_type().is_file()
+        && valid_root
+        && valid_name
+        && read_regular_file_no_follow(retain_file).is_ok_and(|contents| contents == expected);
+    let _ = fs::remove_file(retain_file);
+    if !valid {
+        tracing::warn!(
+            vm = vm_id,
+            retain_file = %retain_file.display(),
+            "ignoring invalid build VM retain sentinel"
+        );
+    }
+    Ok(valid)
 }
 
 fn cleanup_watchdog_cancelled_after_vm_absent(
@@ -1115,6 +1442,40 @@ fn state_style(state: &str) -> Style {
 mod tests {
     use super::*;
 
+    struct EnvGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set_path(key: &'static str, value: &Path) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            if let Some(previous) = self.previous.take() {
+                std::env::set_var(self.key, previous);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+
+    fn create_owned_recipe_context(kind: &str, vm_id: &str, vm_name: &str, token: &str) -> PathBuf {
+        let path = recipe::vm_recipe_work_dir(kind).join("vm-share-contexts").join(vm_name);
+        fs::create_dir_all(path.join("workspaces")).expect("create owned recipe context");
+        fs::write(
+            path.join(VM_OWNED_CLEANUP_MARKER_FILE),
+            vm_owned_cleanup_marker("mock", vm_id, vm_name, token),
+        )
+        .expect("write owned recipe context marker");
+        path
+    }
+
     fn unique_vm_test_log(name: &str) -> PathBuf {
         let dir = PathBuf::from("target/test-logs/ah-cli-vm");
         fs::create_dir_all(&dir).expect("create VM test log dir");
@@ -1364,12 +1725,18 @@ mod tests {
         let orchs: Vec<&dyn VmOrchestrator> = vec![&mock];
         let mut polls = 0;
 
-        let output =
-            run_vm_cleanup_watchdog(&orchs, &vm_id, 42, Duration::from_millis(0), None, |_| {
+        let output = run_vm_cleanup_watchdog(
+            &orchs,
+            &vm_id,
+            42,
+            Duration::from_millis(0),
+            VmCleanupWatchdogOwnership::default(),
+            |_| {
                 polls += 1;
                 polls == 1
-            })
-            .expect("watchdog cleanup");
+            },
+        )
+        .expect("watchdog cleanup");
 
         assert!(
             output.contains("deleted after parent 42 exited"),
@@ -1401,7 +1768,7 @@ mod tests {
             "missing-temporary-vm",
             42,
             Duration::from_millis(0),
-            None,
+            VmCleanupWatchdogOwnership::default(),
             |_| false,
         )
         .expect("already-clean cleanup should be success");
@@ -1431,7 +1798,10 @@ mod tests {
             "temporary-review-vm",
             42,
             Duration::from_millis(0),
-            Some(&cancel_file),
+            VmCleanupWatchdogOwnership {
+                cancel_file: Some(&cancel_file),
+                ..VmCleanupWatchdogOwnership::default()
+            },
             |_| true,
         )
         .expect("cancelled watchdog should succeed");
@@ -1480,7 +1850,10 @@ mod tests {
             &vm_id,
             42,
             Duration::from_millis(0),
-            Some(&cancel_file),
+            VmCleanupWatchdogOwnership {
+                cancel_file: Some(&cancel_file),
+                ..VmCleanupWatchdogOwnership::default()
+            },
             |_| {
                 polls += 1;
                 polls == 1
@@ -1509,6 +1882,241 @@ mod tests {
             fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
         );
         assert_eq!(delete_calls[0].args[0], vm_id);
+    }
+
+    #[test]
+    #[serial_test::serial(vm_recipe_cache_env)]
+    fn cleanup_watchdog_deletes_non_qemu_vm_and_bound_recipe_context_after_crash() {
+        use ah_vm::VmCreateOptions;
+        use ah_vm::mock::MockVmOrchestrator;
+
+        let log_path = unique_vm_test_log("cleanup-watchdog-owned-context-crash");
+        let temp = tempfile::tempdir().expect("temp cache");
+        let _cache = EnvGuard::set_path("XDG_CACHE_HOME", temp.path());
+        let mock = MockVmOrchestrator::new().with_image("base");
+        let vm_name = "crashed-recipe-build";
+        let vm_id = mock
+            .create_vm(&VmCreateOptions {
+                name: Some(vm_name),
+                image: "base",
+                cpus: None,
+                memory_mb: None,
+                disk_gb: None,
+                mounts: Vec::new(),
+                ssh_user: None,
+                cloud_init: None,
+            })
+            .expect("create mock build VM");
+        mock.start_vm(&vm_id).expect("start crashed mock build VM");
+        let token = "a".repeat(64);
+        let context = create_owned_recipe_context("build", &vm_id, vm_name, &token);
+        let sibling = context.parent().expect("context parent").join("unrelated-build");
+        fs::create_dir(&sibling).expect("create sibling context");
+        let orchs: Vec<&dyn VmOrchestrator> = vec![&mock];
+
+        let output = run_vm_cleanup_watchdog(
+            &orchs,
+            &vm_id,
+            42,
+            Duration::ZERO,
+            VmCleanupWatchdogOwnership {
+                watchdog_token: Some(&token),
+                owned_context: Some(&context),
+                owned_context_token: Some(&token),
+                ..VmCleanupWatchdogOwnership::default()
+            },
+            |_| false,
+        )
+        .expect("generic watchdog crash cleanup");
+        fs::write(
+            &log_path,
+            format!(
+                "vm_id={vm_id}\ncontext={}\noutput={output}",
+                context.display()
+            ),
+        )
+        .expect("write diagnostic log");
+
+        assert!(mock.get_vm(&vm_id).is_err(), "watchdog must delete mock VM");
+        assert!(!context.exists(), "watchdog must remove bound context");
+        assert!(
+            sibling.is_dir(),
+            "watchdog must not remove sibling contexts"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(vm_recipe_cache_env)]
+    fn cleanup_watchdog_retains_failed_vm_context_until_later_deletion() {
+        use ah_vm::VmCreateOptions;
+        use ah_vm::mock::MockVmOrchestrator;
+
+        let log_path = unique_vm_test_log("cleanup-watchdog-retained-context");
+        let temp = tempfile::tempdir().expect("temp cache");
+        let _cache = EnvGuard::set_path("XDG_CACHE_HOME", temp.path());
+        let mock = Arc::new(MockVmOrchestrator::new().with_image("base"));
+        let vm_name = "retained-recipe-build";
+        let vm_id = mock
+            .create_vm(&VmCreateOptions {
+                name: Some(vm_name),
+                image: "base",
+                cpus: None,
+                memory_mb: None,
+                disk_gb: None,
+                mounts: Vec::new(),
+                ssh_user: None,
+                cloud_init: None,
+            })
+            .expect("create retained mock VM");
+        let token = "b".repeat(64);
+        let context = create_owned_recipe_context("build", &vm_id, vm_name, &token);
+        let watchdog_root = recipe::vm_recipe_work_dir("build").join("cleanup-watchdogs");
+        fs::create_dir_all(&watchdog_root).expect("create watchdog root");
+        let retain_file = watchdog_root.join(format!("{}.retain", &token[..32]));
+        fs::write(
+            &retain_file,
+            vm_cleanup_watchdog_retain_marker(&vm_id, &token),
+        )
+        .expect("write retain sentinel");
+
+        let watchdog_mock = Arc::clone(&mock);
+        let watchdog_vm_id = vm_id.clone();
+        let watchdog_context = context.clone();
+        let watchdog_retain_file = retain_file.clone();
+        let watchdog_token = token.clone();
+        let output = std::thread::scope(|scope| {
+            let handle = scope.spawn(move || {
+                let orchs: Vec<&dyn VmOrchestrator> = vec![watchdog_mock.as_ref()];
+                run_vm_cleanup_watchdog(
+                    &orchs,
+                    &watchdog_vm_id,
+                    42,
+                    Duration::from_millis(1),
+                    VmCleanupWatchdogOwnership {
+                        retain_file: Some(&watchdog_retain_file),
+                        watchdog_token: Some(&watchdog_token),
+                        owned_context: Some(&watchdog_context),
+                        owned_context_token: Some(&watchdog_token),
+                        ..VmCleanupWatchdogOwnership::default()
+                    },
+                    |_| false,
+                )
+            });
+            for _ in 0..200 {
+                if !retain_file.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(mock.get_vm(&vm_id).is_ok(), "retained VM must remain live");
+            assert!(context.is_dir(), "context must remain while VM is retained");
+            mock.delete_vm(&vm_id, true).expect("later operator VM deletion");
+            handle.join().expect("watchdog thread").expect("watchdog result")
+        });
+        fs::write(&log_path, &output).expect("write diagnostic log");
+
+        assert!(
+            !context.exists(),
+            "watchdog must collect context after later VM deletion"
+        );
+        assert!(output.contains("owned context removed after later VM deletion"));
+    }
+
+    #[test]
+    #[serial_test::serial(vm_recipe_cache_env)]
+    fn cleanup_watchdog_rejects_forged_marker_and_context_path_escape() {
+        use ah_vm::VmCreateOptions;
+        use ah_vm::mock::MockVmOrchestrator;
+
+        let log_path = unique_vm_test_log("cleanup-watchdog-context-rejection");
+        let temp = tempfile::tempdir().expect("temp cache");
+        let _cache = EnvGuard::set_path("XDG_CACHE_HOME", temp.path());
+        let mock = MockVmOrchestrator::new().with_image("base");
+        let escaped_vm_name = "escaped-recipe-build";
+        let escaped_vm_id = mock
+            .create_vm(&VmCreateOptions {
+                name: Some(escaped_vm_name),
+                image: "base",
+                cpus: None,
+                memory_mb: None,
+                disk_gb: None,
+                mounts: Vec::new(),
+                ssh_user: None,
+                cloud_init: None,
+            })
+            .expect("create guarded mock VM");
+        mock.start_vm(&escaped_vm_id).expect("start escaped mock VM");
+        let token = "c".repeat(64);
+        let outside = temp.path().join("outside").join(escaped_vm_name);
+        fs::create_dir_all(&outside).expect("create escaped context");
+        fs::write(
+            outside.join(VM_OWNED_CLEANUP_MARKER_FILE),
+            vm_owned_cleanup_marker("mock", &escaped_vm_id, escaped_vm_name, &token),
+        )
+        .expect("write escaped marker");
+        let orchs: Vec<&dyn VmOrchestrator> = vec![&mock];
+        let escaped_error = run_vm_cleanup_watchdog(
+            &orchs,
+            &escaped_vm_id,
+            42,
+            Duration::ZERO,
+            VmCleanupWatchdogOwnership {
+                watchdog_token: Some(&token),
+                owned_context: Some(&outside),
+                owned_context_token: Some(&token),
+                ..VmCleanupWatchdogOwnership::default()
+            },
+            |_| false,
+        )
+        .expect_err("outside context must be rejected");
+
+        let forged_vm_name = "forged-recipe-build";
+        let forged_vm_id = mock
+            .create_vm(&VmCreateOptions {
+                name: Some(forged_vm_name),
+                image: "base",
+                cpus: None,
+                memory_mb: None,
+                disk_gb: None,
+                mounts: Vec::new(),
+                ssh_user: None,
+                cloud_init: None,
+            })
+            .expect("create forged-marker mock VM");
+        mock.start_vm(&forged_vm_id).expect("start forged-marker mock VM");
+        let forged =
+            create_owned_recipe_context("build", &forged_vm_id, forged_vm_name, &"d".repeat(64));
+        let forged_error = run_vm_cleanup_watchdog(
+            &orchs,
+            &forged_vm_id,
+            42,
+            Duration::ZERO,
+            VmCleanupWatchdogOwnership {
+                watchdog_token: Some(&token),
+                owned_context: Some(&forged),
+                owned_context_token: Some(&token),
+                ..VmCleanupWatchdogOwnership::default()
+            },
+            |_| false,
+        )
+        .expect_err("forged context marker must be rejected");
+        fs::write(
+            &log_path,
+            format!("escaped={escaped_error:#}\nforged={forged_error:#}\n"),
+        )
+        .expect("write diagnostic log");
+
+        assert!(
+            mock.get_vm(&escaped_vm_id).is_err(),
+            "path rejection must not prevent VM deletion"
+        );
+        assert!(
+            mock.get_vm(&forged_vm_id).is_err(),
+            "marker rejection must not prevent VM deletion"
+        );
+        assert!(outside.is_dir(), "rejection must not delete escaped path");
+        assert!(forged.is_dir(), "rejection must not delete forged context");
+        assert_eq!(mock.calls_for("delete_vm").len(), 2);
     }
 
     #[test]

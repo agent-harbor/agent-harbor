@@ -18,6 +18,9 @@ anyhow = { workspace = true }
 chrono = { workspace = true }
 fs2 = { workspace = true }
 glob = { workspace = true }
+hex = { workspace = true }
+libc = { workspace = true }
+rand_core = { version = "0.6.4", features = ["getrandom"] }
 regex = "1.0"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

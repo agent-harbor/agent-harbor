@@ -318,6 +318,7 @@ dirs = { workspace = true }
 # SSZ serialization (matching agentfs-proto)
 ethereum_ssz = { workspace = true }
 ethereum_ssz_derive = { workspace = true }
+fs2 = { workspace = true }
 futures-util = "0.3"
 gethostname = { workspace = true }
 glob = { workspace = true }
