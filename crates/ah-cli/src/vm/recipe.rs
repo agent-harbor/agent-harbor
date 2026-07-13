@@ -48,6 +48,7 @@ const AGENT_HARBOR_STARTING_POINT_STAGE_SCRIPT: &str =
 const AGENT_HARBOR_PROJECT_COMMON_SCRIPT: &str =
     "scripts/dev-vm/stages/agent-harbor-project-common.sh";
 const STARTING_POINT_BUNDLE_DIR: &str = "target/ah-vm-starting-point/git-bundles";
+const STARTING_POINT_GENERATED_DIR: &str = "target/ah-vm-starting-point";
 const STARTING_POINT_BUNDLE_MANIFEST_DEST: &str = "/tmp/ah-vm-build/git-bundles/manifest.tsv";
 const STARTING_POINT_SUPERPROJECT_BUNDLE_DEST: &str =
     "/tmp/ah-vm-build/git-bundles/superproject.bundle";
@@ -785,6 +786,7 @@ fn starting_point_repo_url_aliases(recipe_root: &Path) -> Vec<String> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Layer4ParentCandidate {
     record_id: String,
+    record_kind: String,
     artifact_identity: String,
     parent_artifact_identity: Option<String>,
     provider_reference: String,
@@ -1009,7 +1011,7 @@ fn layer4_candidate_from_record(
     architecture: &StartingPointArchitecture,
 ) -> Option<Layer4ParentCandidate> {
     if record.status != "active"
-        || record.kind != "clean-build"
+        || !matches!(record.kind.as_str(), "clean-build" | "dirty")
         || starting_point_record_layer(record) != Some(4)
         || !record_matches_artifact_selectors(record, artifact_kind, environment, architecture)
     {
@@ -1017,6 +1019,7 @@ fn layer4_candidate_from_record(
     }
     Some(Layer4ParentCandidate {
         record_id: record.id.clone(),
+        record_kind: record.kind.clone(),
         artifact_identity: record.artifact_identity.clone()?,
         parent_artifact_identity: record.parent_artifact_identity.clone(),
         provider_reference: provider_reference_from_record(record)?,
@@ -1027,6 +1030,39 @@ fn layer4_candidate_from_record(
         recipe_cache_key: record.recipe_cache_key.clone(),
         created_at: record.artifact_created_at.clone().unwrap_or_else(|| record.created_at.clone()),
     })
+}
+
+fn select_exact_layer4_materializations<F>(
+    target_commit: &str,
+    record_kind: &str,
+    candidates: &[Layer4ParentCandidate],
+    mut materialization_key_for_parent: F,
+) -> Vec<Layer4ParentCandidate>
+where
+    F: FnMut(&str) -> String,
+{
+    let mut matches = candidates
+        .iter()
+        .filter(|candidate| candidate.record_kind == record_kind)
+        .filter(|candidate| candidate.resolved_source_commit == target_commit)
+        .filter(|candidate| {
+            candidate
+                .recipe_cache_key
+                .as_deref()
+                .zip(candidate.parent_artifact_identity.as_deref())
+                .is_some_and(|(recorded_key, parent_artifact_identity)| {
+                    materialization_key_for_parent(parent_artifact_identity) == recorded_key
+                })
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    matches.sort_by(|left, right| {
+        right
+            .created_at
+            .cmp(&left.created_at)
+            .then_with(|| left.artifact_identity.cmp(&right.artifact_identity))
+    });
+    matches
 }
 
 fn layer3_parent_decision_from_record(
@@ -1085,18 +1121,16 @@ fn layer4_artifact_store_enabled() -> bool {
     }
 }
 
-fn find_layer4_ancestor_parent_blocking(
+fn find_layer4_candidates_blocking(
     repo_urls: Vec<String>,
-    target_commit: String,
-    git_workdir: PathBuf,
     artifact_kind: StartingPointArtifactKind,
     environment: StartingPointExecutionEnvironment,
     architecture: StartingPointArchitecture,
-) -> Result<Option<Layer4ParentDecision>> {
+) -> Result<Vec<Layer4ParentCandidate>> {
     let handle =
         std::thread::Builder::new()
             .name("ah-layer4-parent-selector".to_string())
-            .spawn(move || -> Result<Option<Layer4ParentDecision>> {
+            .spawn(move || -> Result<Vec<Layer4ParentCandidate>> {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -1116,7 +1150,7 @@ fn find_layer4_ancestor_parent_blocking(
                             }
                         }
                     }
-                    let candidates = records
+                    Ok(records
                         .iter()
                         .filter_map(|record| {
                             layer4_candidate_from_record(
@@ -1126,24 +1160,7 @@ fn find_layer4_ancestor_parent_blocking(
                                 &architecture,
                             )
                         })
-                        .collect::<Vec<_>>();
-                    Ok(select_best_layer4_ancestor(
-                        &target_commit,
-                        &candidates,
-                        |ancestor, descendant| {
-                            git_ancestor_distance(&git_workdir, ancestor, descendant)
-                        },
-                    )
-                    .map(|candidate| Layer4ParentDecision {
-                        kind: Layer4ParentKind::Layer4Ancestor,
-                        record_id: Some(candidate.record_id),
-                        artifact_identity: candidate.artifact_identity,
-                        parent_artifact_identity: candidate.parent_artifact_identity,
-                        provider_reference: candidate.provider_reference,
-                        resolved_source_commit: candidate.resolved_source_commit,
-                        recipe_cache_key: candidate.recipe_cache_key,
-                        reason: "nearest reusable Layer-4 ancestor".to_string(),
-                    }))
+                        .collect::<Vec<_>>())
                 })
             })
             .context("spawn Layer-4 parent selector thread")?;
@@ -2268,7 +2285,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
                     "AH_WORKSPACE_DELTA_FILE": STARTING_POINT_DELTA_DEST,
                     "AH_WORKSPACE_DELTA_APPLIED": "<optional dirty-mode override when the delta was already applied>",
                 },
-                "dirty_source_provisioning": "tracked-source ah-workspace-delta payload copied as a stage host_file and applied inside the target environment; direct host-share rsync is not supported",
+                "dirty_source_provisioning": "workspace-source ah-workspace-delta payload, including non-ignored untracked files, copied as a stage host_file and applied inside the target environment; direct host-share rsync is not supported",
             }))? + "\n");
         }
 
@@ -2287,7 +2304,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
             "\nIn-guest stage that would be invoked: \
              scripts/dev-vm/stages/agent-harbor-starting-point.sh\n\
              with AH_STARTING_POINT_MODE=<mode> AH_STARTING_POINT_REF=<ref>.\n\
-             Dirty mode copies a serialized tracked-source ah-workspace-delta \
+             Dirty mode copies a serialized workspace-source ah-workspace-delta \
              payload into the target environment and applies it there; direct \
              host-share rsync is not supported.\n",
         );
@@ -2316,36 +2333,64 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
     let execution_environment = execution_environment_for_recipe(&recipe, orch.id());
     let architecture = architecture_for_recipe(&recipe, std::env::consts::ARCH);
 
-    let mut layer4_parent = if args.rebuild || !layer4_artifact_store_enabled() {
-        None
+    let layer4_candidates = if args.rebuild || !layer4_artifact_store_enabled() {
+        Vec::new()
     } else {
-        match find_layer4_ancestor_parent_blocking(
+        match find_layer4_candidates_blocking(
             repo_url_aliases.clone(),
-            resolved_commit.clone(),
-            workdir.clone(),
             artifact_kind,
             execution_environment.clone(),
             architecture.clone(),
         ) {
-            Ok(parent) => parent,
+            Ok(candidates) => candidates,
             Err(error) => {
                 tracing::warn!(
                     error = %error,
-                    "failed to query Layer-4 starting-point ancestors; falling back to Layer-3"
+                    "failed to query Layer-4 starting-point artifacts; falling back to Layer-3"
                 );
-                None
+                Vec::new()
             }
         }
     };
-    if let Some(parent) = layer4_parent.take() {
+
+    let clean_preflight_candidate = (mode == "clean")
+        .then(|| {
+            let clean_candidates = layer4_candidates
+                .iter()
+                .filter(|candidate| candidate.record_kind == "clean-build")
+                .cloned()
+                .collect::<Vec<_>>();
+            select_best_layer4_ancestor(
+                &resolved_commit,
+                &clean_candidates,
+                |ancestor, descendant| git_ancestor_distance(&workdir, ancestor, descendant),
+            )
+        })
+        .flatten();
+    let mut known_available_layer4_artifacts = BTreeSet::new();
+    let mut stale_layer4_artifacts = BTreeSet::new();
+    let mut stale_same_commit_materialization = false;
+    if let Some(candidate) = clean_preflight_candidate.as_ref() {
+        let parent = Layer4ParentDecision {
+            kind: Layer4ParentKind::Layer4Ancestor,
+            record_id: Some(candidate.record_id.clone()),
+            artifact_identity: candidate.artifact_identity.clone(),
+            parent_artifact_identity: candidate.parent_artifact_identity.clone(),
+            provider_reference: candidate.provider_reference.clone(),
+            resolved_source_commit: candidate.resolved_source_commit.clone(),
+            recipe_cache_key: candidate.recipe_cache_key.clone(),
+            reason: "nearest reusable Layer-4 ancestor".to_string(),
+        };
         if layer4_parent_provider_image_available(orch.as_ref(), &parent)? {
-            layer4_parent = Some(parent);
+            known_available_layer4_artifacts.insert(candidate.artifact_identity.clone());
         } else {
             tracing::warn!(
                 record_id = ?parent.record_id,
                 image = %parent.provider_reference,
                 "Layer-4 starting-point artifact record is stale in the selected backend; ignoring it"
             );
+            stale_same_commit_materialization = candidate.resolved_source_commit == resolved_commit;
+            stale_layer4_artifacts.insert(candidate.artifact_identity.clone());
         }
     }
 
@@ -2358,30 +2403,59 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
             &resolved_commit,
         )?);
     }
-    if let Some(existing_layer4) = layer4_parent.as_ref().filter(|parent| {
-        parent.kind == Layer4ParentKind::Layer4Ancestor
-            && parent.resolved_source_commit == resolved_commit
-    }) {
-        let exact_materialization_key = existing_layer4
-            .recipe_cache_key
-            .as_ref()
-            .zip(existing_layer4.parent_artifact_identity.as_ref())
-            .and_then(|(cache_key, parent_artifact_identity)| {
-                let computed =
-                    starting_point_materialization_key(StartingPointMaterializationKeyInput {
-                        recipe_bytes: &recipe_bytes,
-                        recipe: &recipe,
-                        recipe_root: &recipe_root,
-                        mode,
-                        target_ref: &resolved_commit,
-                        sha_output: &sha_output,
-                        layer3_fingerprint: Some(parent_artifact_identity),
-                        ah_digest: &ah_digest,
-                        additional_host_files: &starting_point_host_files,
-                    });
-                (computed == *cache_key).then_some(computed)
-            });
-        if let Some(existing_cache_key) = exact_materialization_key {
+    let requested_record_kind = if mode == "dirty" {
+        "dirty"
+    } else {
+        "clean-build"
+    };
+    let exact_candidate_pool = if mode == "clean" {
+        clean_preflight_candidate
+            .iter()
+            .filter(|candidate| {
+                known_available_layer4_artifacts.contains(&candidate.artifact_identity)
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    } else {
+        layer4_candidates.clone()
+    };
+    let exact_candidates = select_exact_layer4_materializations(
+        &resolved_commit,
+        requested_record_kind,
+        &exact_candidate_pool,
+        |parent_artifact_identity| {
+            starting_point_materialization_key(StartingPointMaterializationKeyInput {
+                recipe_bytes: &recipe_bytes,
+                recipe: &recipe,
+                recipe_root: &recipe_root,
+                mode,
+                target_ref: &resolved_commit,
+                sha_output: &sha_output,
+                layer3_fingerprint: Some(parent_artifact_identity),
+                ah_digest: &ah_digest,
+                additional_host_files: &starting_point_host_files,
+            })
+        },
+    );
+    let mut stale_exact_materialization = stale_same_commit_materialization;
+    for exact_candidate in exact_candidates {
+        let existing_layer4 = Layer4ParentDecision {
+            kind: Layer4ParentKind::Layer4Ancestor,
+            record_id: Some(exact_candidate.record_id),
+            artifact_identity: exact_candidate.artifact_identity,
+            parent_artifact_identity: exact_candidate.parent_artifact_identity,
+            provider_reference: exact_candidate.provider_reference,
+            resolved_source_commit: exact_candidate.resolved_source_commit,
+            recipe_cache_key: exact_candidate.recipe_cache_key,
+            reason: "exact Layer-4 materialization key match".to_string(),
+        };
+        if known_available_layer4_artifacts.contains(&existing_layer4.artifact_identity)
+            || layer4_parent_provider_image_available(orch.as_ref(), &existing_layer4)?
+        {
+            let existing_cache_key = existing_layer4
+                .recipe_cache_key
+                .clone()
+                .context("exact Layer-4 materialization is missing its cache key")?;
             let existing_tag_suffix =
                 starting_point_tag_suffix(mode, &sha_output, &existing_cache_key);
             if json {
@@ -2436,8 +2510,58 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
                  cache hit: image {}\n",
                 existing_layer4.provider_reference
             ));
+        } else {
+            tracing::warn!(
+                record_id = ?existing_layer4.record_id,
+                image = %existing_layer4.provider_reference,
+                "exact Layer-4 starting-point artifact is stale in the selected backend; trying another exact artifact or rebuilding"
+            );
+            stale_exact_materialization = true;
+            stale_layer4_artifacts.insert(existing_layer4.artifact_identity);
         }
-        layer4_parent = None;
+    }
+
+    let clean_layer4_candidates = layer4_candidates
+        .iter()
+        .filter(|candidate| candidate.record_kind == "clean-build")
+        .filter(|candidate| !stale_layer4_artifacts.contains(&candidate.artifact_identity))
+        .cloned()
+        .collect::<Vec<_>>();
+    let same_commit_clean_artifact_unusable = mode == "clean"
+        && clean_preflight_candidate
+            .as_ref()
+            .is_some_and(|candidate| candidate.resolved_source_commit == resolved_commit);
+    let mut layer4_parent = if same_commit_clean_artifact_unusable {
+        None
+    } else {
+        select_best_layer4_ancestor(
+            &resolved_commit,
+            &clean_layer4_candidates,
+            |ancestor, descendant| git_ancestor_distance(&workdir, ancestor, descendant),
+        )
+        .map(|candidate| Layer4ParentDecision {
+            kind: Layer4ParentKind::Layer4Ancestor,
+            record_id: Some(candidate.record_id),
+            artifact_identity: candidate.artifact_identity,
+            parent_artifact_identity: candidate.parent_artifact_identity,
+            provider_reference: candidate.provider_reference,
+            resolved_source_commit: candidate.resolved_source_commit,
+            recipe_cache_key: candidate.recipe_cache_key,
+            reason: "nearest reusable Layer-4 ancestor".to_string(),
+        })
+    };
+    if let Some(parent) = layer4_parent.take() {
+        if known_available_layer4_artifacts.contains(&parent.artifact_identity)
+            || layer4_parent_provider_image_available(orch.as_ref(), &parent)?
+        {
+            layer4_parent = Some(parent);
+        } else {
+            tracing::warn!(
+                record_id = ?parent.record_id,
+                image = %parent.provider_reference,
+                "Layer-4 starting-point artifact record is stale in the selected backend; ignoring it"
+            );
+        }
     }
 
     let reusable_layer3_parent = if layer4_parent.is_some()
@@ -2642,7 +2766,9 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
         &sp_recipe_bytes,
         recipe_root,
         BuildOptions {
-            no_cache: false,
+            // A stale exact artifact can still have a local recipe-stage cache
+            // entry. Bypass it so provider absence results in a real rebuild.
+            no_cache: args.rebuild || stale_exact_materialization,
             from_stage: None,
             keep_on_failure: false,
             tag_override: Some(tag_suffix.clone()),
@@ -3106,11 +3232,14 @@ fn prepare_starting_point_dirty_delta(
 ) -> Result<Vec<StageHostFile>> {
     let repo = ah_repo::VcsRepo::new(workdir)
         .with_context(|| format!("open workspace repo {}", workdir.display()))?;
-    let delta = ah_workspace_delta::compute_workspace_delta(
+    let mut delta = ah_workspace_delta::compute_workspace_delta(
         &repo,
         ancestor_commit,
         &ah_workspace_delta::DeltaConfig {
-            include_untracked: false,
+            // A dirty starting point must reproduce every non-ignored source
+            // file that contributed to its cache identity. Generated files
+            // remain excluded through the repository's ignore rules.
+            include_untracked: true,
             max_file_size: None,
         },
     )
@@ -3121,6 +3250,34 @@ fn prepare_starting_point_dirty_delta(
             workdir.display()
         )
     })?;
+    // The carrier is generated inside the recipe root because both the VM and
+    // Docker drivers resolve host files there. AH runtime/cache roots can also
+    // be configured below the workspace. None of those generated files are
+    // source inputs, even when a repository does not explicitly ignore them.
+    let mut generated_roots = vec![PathBuf::from(STARTING_POINT_GENERATED_DIR)];
+    let workdir_abs = workdir
+        .canonicalize()
+        .with_context(|| format!("canonicalize workspace root {}", workdir.display()))?;
+    for variable in ["AH_HOME", "XDG_CACHE_HOME"] {
+        let Some(configured) = std::env::var_os(variable).filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        let configured = PathBuf::from(configured);
+        let configured_abs = if configured.is_absolute() {
+            configured
+        } else {
+            workdir_abs.join(configured)
+        };
+        if let Ok(relative) = configured_abs.strip_prefix(&workdir_abs) {
+            if !relative.as_os_str().is_empty() {
+                generated_roots.push(relative.to_path_buf());
+            }
+        }
+    }
+    delta.untracked_files.retain(|file| {
+        let path = Path::new(&file.path);
+        !generated_roots.iter().any(|root| path.starts_with(root))
+    });
     let delta_bytes =
         serde_json::to_vec_pretty(&delta).context("serialize dirty starting-point delta")?;
 
@@ -3342,15 +3499,63 @@ fn starting_point_materialization_key(input: StartingPointMaterializationKeyInpu
     hasher.update(b"\nrecipe=\n");
     hasher.update(input.recipe_bytes);
 
-    let derived_stage = derived_starting_point_stage_with_host_files(
+    let mut derived_stage = derived_starting_point_stage_with_host_files(
         input.recipe,
         input.mode,
         input.target_ref,
         input.additional_host_files.to_vec(),
     );
+    let host_files = std::mem::take(&mut derived_stage.host_files);
     if let Ok(stage_toml) = toml::to_string(&derived_stage) {
         hasher.update(b"\nderived-stage=\n");
         hasher.update(stage_toml.as_bytes());
+    }
+
+    // Match the recipe driver's cache identity: host paths and mtimes are
+    // transport details. The logical destination and transfer semantics are
+    // stable, while content-mode carriers additionally contribute their bytes.
+    hasher.update(b"\nhost-files=\n");
+    for host_file in host_files {
+        for field in [
+            host_file.dest.as_bytes(),
+            host_file.mode.as_bytes(),
+            if host_file.strip {
+                b"strip"
+            } else {
+                b"no-strip"
+            },
+            if host_file.optional {
+                b"optional"
+            } else {
+                b"required"
+            },
+            match host_file.cache_key {
+                HostFileCacheKeyMode::Content => b"content",
+                HostFileCacheKeyMode::Metadata => b"metadata",
+            },
+        ] {
+            hasher.update((field.len() as u64).to_le_bytes());
+            hasher.update(field);
+        }
+        match host_file.cache_key {
+            HostFileCacheKeyMode::Content => {
+                let source = Path::new(&host_file.source);
+                let resolved = if source.is_absolute() {
+                    source.to_path_buf()
+                } else {
+                    input.recipe_root.join(source)
+                };
+                match std::fs::read(resolved) {
+                    Ok(bytes) => {
+                        hasher.update((bytes.len() as u64).to_le_bytes());
+                        hasher.update(bytes);
+                    }
+                    Err(_) => hasher.update(b"<unreadable>"),
+                }
+            }
+            HostFileCacheKeyMode::Metadata => hasher.update(b"<metadata-only>"),
+        }
+        hasher.update(b"\n");
     }
 
     for rel in [
@@ -3603,7 +3808,9 @@ tags = ["latest"]
     }
 
     fn write_m66_log(name: &str, body: impl AsRef<str>) -> PathBuf {
-        let dir = PathBuf::from("target/test-logs/ah-cli-vm-recipe");
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("target/test-logs/ah-cli-vm-recipe");
         std::fs::create_dir_all(&dir).expect("create M66 recipe test log dir");
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -4677,6 +4884,374 @@ tags = ["latest"]
     }
 
     #[test]
+    fn starting_point_dirty_payload_content_keys_exact_cache_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        prepare_image_backed_starting_point_project(
+            root,
+            ".ah/devcontainer-recipe.toml",
+            LINUX_DEVCONTAINER_RECIPE,
+        );
+        write_file(&root.join("deleted.txt"), "delete me\n");
+        std::fs::write(root.join("binary.dat"), [0_u8, 1, 2, 0, 255]).unwrap();
+        write_file(&root.join("executable.sh"), "#!/bin/sh\nexit 0\n");
+        write_file(&root.join(".gitignore"), "ignored-generated/\n");
+        write_file(
+            &root.join("ignored-generated").join("compiler-output"),
+            "ignored baseline\n",
+        );
+        run_git_for_test(root, &["add", "."]);
+        run_git_for_test(root, &["commit", "--quiet", "-m", "add delta fixtures"]);
+        let commit = run_git_for_test(root, &["rev-parse", "HEAD"]);
+        let log_path = write_m66_log(
+            "starting_point_dirty_payload_content_keys_exact_cache_identity",
+            format!("root={}\ncommit={commit}\n", root.display()),
+        );
+        let recipe_path = root.join(".ah").join("devcontainer-recipe.toml");
+        let recipe_bytes = std::fs::read(&recipe_path).expect("read recipe");
+        let recipe = Recipe::from_str(std::str::from_utf8(&recipe_bytes).unwrap()).unwrap();
+        let key_for_current_delta = || {
+            let mut host_files =
+                prepare_starting_point_git_bundles(root, &commit, &commit[..7]).unwrap();
+            host_files.extend(prepare_starting_point_dirty_delta(root, root, &commit).unwrap());
+            starting_point_materialization_key(StartingPointMaterializationKeyInput {
+                recipe_bytes: &recipe_bytes,
+                recipe: &recipe,
+                recipe_root: root,
+                mode: "dirty",
+                target_ref: &commit,
+                sha_output: &commit[..7],
+                layer3_fingerprint: Some("stable-layer3-identity"),
+                ah_digest: "stable-ah-digest",
+                additional_host_files: &host_files,
+            })
+        };
+        let clean_delta_key = key_for_current_delta();
+        let clean_delta_tag = starting_point_tag_suffix("dirty", &commit[..7], &clean_delta_key);
+        let repeated_key = key_for_current_delta();
+        let repeated_tag = starting_point_tag_suffix("dirty", &commit[..7], &repeated_key);
+        assert_eq!(
+            repeated_key,
+            clean_delta_key,
+            "identical dirty payloads must reuse one cache identity; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            repeated_tag,
+            clean_delta_tag,
+            "identical dirty payloads must reuse one image tag; log={}",
+            log_path.display()
+        );
+
+        write_file(
+            &root.join("ignored-generated").join("compiler-output"),
+            "ignored changed output\n",
+        );
+        let ignored_change_key = key_for_current_delta();
+        assert_eq!(
+            ignored_change_key,
+            clean_delta_key,
+            "ignored generated output must not affect dirty source identity; log={}",
+            log_path.display()
+        );
+
+        let mut relocated_host_files =
+            prepare_starting_point_git_bundles(root, &commit, &commit[..7]).unwrap();
+        relocated_host_files
+            .extend(prepare_starting_point_dirty_delta(root, root, &commit).unwrap());
+        let delta_host_file = relocated_host_files.last_mut().expect("dirty delta host file");
+        let original_source = root.join(&delta_host_file.source);
+        let relocated_source =
+            root.join(STARTING_POINT_GENERATED_DIR).join("relocated-identical-delta.json");
+        std::fs::copy(&original_source, &relocated_source)
+            .expect("relocate identical delta carrier");
+        delta_host_file.source = relocated_source
+            .strip_prefix(root)
+            .expect("relocated carrier below recipe root")
+            .display()
+            .to_string();
+        let relocated_carrier_key =
+            starting_point_materialization_key(StartingPointMaterializationKeyInput {
+                recipe_bytes: &recipe_bytes,
+                recipe: &recipe,
+                recipe_root: root,
+                mode: "dirty",
+                target_ref: &commit,
+                sha_output: &commit[..7],
+                layer3_fingerprint: Some("stable-layer3-identity"),
+                ah_digest: "stable-ah-digest",
+                additional_host_files: &relocated_host_files,
+            });
+        assert_eq!(
+            relocated_carrier_key,
+            clean_delta_key,
+            "carrier host path must not affect logical materialization identity; log={}",
+            log_path.display()
+        );
+
+        let assert_tracked_change_changes_identity = |case: &str, changed_key: &str| {
+            assert_ne!(
+                changed_key,
+                clean_delta_key,
+                "{case} must change the complete dirty materialization key; log={}",
+                log_path.display()
+            );
+            assert_ne!(
+                starting_point_tag_suffix("dirty", &commit[..7], changed_key),
+                clean_delta_tag,
+                "{case} must change the exact-cache image tag; log={}",
+                log_path.display()
+            );
+        };
+
+        write_file(&root.join("README.md"), "unstaged tracked payload\n");
+        let unstaged_key = key_for_current_delta();
+        assert_tracked_change_changes_identity("unstaged tracked content", &unstaged_key);
+        run_git_for_test(root, &["reset", "--hard", "HEAD"]);
+
+        write_file(&root.join("README.md"), "staged tracked payload\n");
+        run_git_for_test(root, &["add", "README.md"]);
+        let staged_key = key_for_current_delta();
+        assert_tracked_change_changes_identity("staged tracked content", &staged_key);
+        run_git_for_test(root, &["reset", "--hard", "HEAD"]);
+
+        std::fs::remove_file(root.join("deleted.txt")).unwrap();
+        let deleted_key = key_for_current_delta();
+        assert_tracked_change_changes_identity("tracked deletion", &deleted_key);
+        run_git_for_test(root, &["reset", "--hard", "HEAD"]);
+
+        std::fs::write(root.join("binary.dat"), [0_u8, 9, 8, 0, 255]).unwrap();
+        let binary_key = key_for_current_delta();
+        assert_tracked_change_changes_identity("tracked binary content", &binary_key);
+        run_git_for_test(root, &["reset", "--hard", "HEAD"]);
+
+        run_git_for_test(root, &["update-index", "--chmod=+x", "executable.sh"]);
+        let executable_key = key_for_current_delta();
+        assert_tracked_change_changes_identity("tracked executable bit", &executable_key);
+        run_git_for_test(root, &["reset", "--hard", "HEAD"]);
+
+        write_file(&root.join("untracked.txt"), "first untracked payload\n");
+        let untracked_key = key_for_current_delta();
+        assert_tracked_change_changes_identity("untracked file content", &untracked_key);
+        write_file(&root.join("untracked.txt"), "second untracked payload\n");
+        let changed_untracked_key = key_for_current_delta();
+        assert_ne!(
+            changed_untracked_key,
+            untracked_key,
+            "different untracked payloads must not alias; log={}",
+            log_path.display()
+        );
+        std::fs::remove_file(root.join("untracked.txt")).unwrap();
+
+        let symlink_blob = run_git_for_test(root, &["hash-object", "-w", "README.md"]);
+        let symlink_cacheinfo = format!("120000,{symlink_blob},tracked-link");
+        run_git_for_test(
+            root,
+            &["update-index", "--add", "--cacheinfo", &symlink_cacheinfo],
+        );
+        let symlink_key = key_for_current_delta();
+        assert_tracked_change_changes_identity("tracked symlink payload", &symlink_key);
+        run_git_for_test(root, &["reset", "--hard", "HEAD"]);
+
+        let gitlink_cacheinfo = format!("160000,{commit},vendor/submodule");
+        run_git_for_test(
+            root,
+            &["update-index", "--add", "--cacheinfo", &gitlink_cacheinfo],
+        );
+        let submodule_key = key_for_current_delta();
+        assert_tracked_change_changes_identity("staged submodule gitlink", &submodule_key);
+        run_git_for_test(root, &["reset", "--hard", "HEAD"]);
+
+        append_m66_log(
+            &log_path,
+            format!(
+                "clean={clean_delta_key}\nunstaged={unstaged_key}\nstaged={staged_key}\n\
+                 deleted={deleted_key}\nbinary={binary_key}\nexecutable={executable_key}\n\
+                 untracked={untracked_key}\nchanged_untracked={changed_untracked_key}\n\
+                 ignored_change={ignored_change_key}\nrelocated_carrier={relocated_carrier_key}\n\
+                 symlink={symlink_key}\nsubmodule={submodule_key}"
+            ),
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn e2e_dirty_starting_point_reuses_only_identical_materialization() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let ah_home = tempfile::tempdir().unwrap();
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _cache_env = EnvVarGuard::set_path("XDG_CACHE_HOME", &root.join("cache"));
+        let _layer3_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER3_ARTIFACT_RECORDING", "1");
+        let _layer4_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER4_ARTIFACT_RECORDING", "1");
+        let _layer3_recording_enabled = EnvVarGuard::remove("AH_LAYER3_ARTIFACT_RECORDING");
+        let _layer4_recording_enabled = EnvVarGuard::remove("AH_LAYER4_ARTIFACT_RECORDING");
+        let commit = prepare_image_backed_starting_point_project(
+            root,
+            ".ah/vm-recipe-linux.toml",
+            LINUX_VM_RECIPE,
+        );
+        let log_path = write_m66_log(
+            "e2e_dirty_starting_point_reuses_only_identical_materialization",
+            format!(
+                "root={}\nah_home={}\ncommit={commit}\n",
+                root.display(),
+                ah_home.path().display()
+            ),
+        );
+        let args = VmStartingPointArgs {
+            from_recipe: Some(root.join(".ah").join("vm-recipe-linux.toml")),
+            clean: false,
+            dirty: true,
+            r#ref: None,
+            backend: None,
+            rebuild: false,
+            dry_run: false,
+        };
+        let mock = Arc::new(MockOrchestrator::new());
+
+        write_file(&root.join("README.md"), "first dirty state\n");
+        let first = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("first dirty starting point");
+        append_m66_log(&log_path, format!("first_json={first}"));
+        append_m66_log(
+            &log_path,
+            format!(
+                "untracked_after_first={:?}",
+                git_stdout(root, &["ls-files", "--others", "--exclude-standard"])
+            ),
+        );
+        let first: serde_json::Value = serde_json::from_str(&first).expect("valid first JSON");
+        assert_eq!(first["mode"], "dirty", "{}", m66_log_context(&log_path));
+        assert_eq!(
+            first["build"]["status"],
+            "built",
+            "{}",
+            m66_log_context(&log_path)
+        );
+        let first_key = first["materialization_key"]
+            .as_str()
+            .expect("first materialization key")
+            .to_string();
+        let first_artifact = first["artifact"]["artifact_identity"]
+            .as_str()
+            .expect("first artifact identity")
+            .to_string();
+
+        let repeated = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("identical dirty starting point");
+        append_m66_log(&log_path, format!("repeated_json={repeated}"));
+        let repeated: serde_json::Value =
+            serde_json::from_str(&repeated).expect("valid repeated JSON");
+        assert_eq!(
+            repeated["build"]["status"],
+            "cache-hit",
+            "identical dirty materialization must use the recorded exact-key artifact; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(repeated["materialization_key"], first_key);
+        assert_eq!(repeated["artifact"]["artifact_identity"], first_artifact);
+        assert!(
+            repeated["build"]["stages"].as_array().expect("cache-hit stages").is_empty(),
+            "an exact dirty cache hit must execute no build stage; {}",
+            m66_log_context(&log_path)
+        );
+
+        write_file(&root.join("README.md"), "second dirty state\n");
+        let changed = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("changed dirty starting point");
+        append_m66_log(&log_path, format!("changed_json={changed}"));
+        let changed: serde_json::Value =
+            serde_json::from_str(&changed).expect("valid changed JSON");
+        assert_eq!(
+            changed["build"]["status"],
+            "built",
+            "a changed tracked delta must not reuse the prior dirty artifact; {}",
+            m66_log_context(&log_path)
+        );
+        assert_ne!(changed["materialization_key"], first_key);
+        assert_ne!(changed["artifact"]["artifact_identity"], first_artifact);
+        let changed_key = changed["materialization_key"]
+            .as_str()
+            .expect("changed materialization key")
+            .to_string();
+        let changed_artifact = changed["artifact"]["artifact_identity"]
+            .as_str()
+            .expect("changed artifact identity")
+            .to_string();
+
+        let changed_repeated = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("repeated changed dirty starting point");
+        append_m66_log(
+            &log_path,
+            format!("changed_repeated_json={changed_repeated}"),
+        );
+        let changed_repeated: serde_json::Value =
+            serde_json::from_str(&changed_repeated).expect("valid changed repeat JSON");
+        assert_eq!(changed_repeated["build"]["status"], "cache-hit");
+        assert_eq!(changed_repeated["materialization_key"], changed_key);
+        assert_eq!(
+            changed_repeated["artifact"]["artifact_identity"],
+            changed_artifact
+        );
+
+        let changed_image = changed_repeated["build"]["image"]
+            .as_str()
+            .expect("changed exact-cache image")
+            .to_string();
+        mock.mark_image_missing(&changed_image);
+        let create_count_before_stale =
+            mock.calls().iter().filter(|call| call.as_str() == "create_vm").count();
+        let stale_rebuilt = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("stale exact dirty starting point should rebuild");
+        append_m66_log(&log_path, format!("stale_rebuilt_json={stale_rebuilt}"));
+        let stale_rebuilt: serde_json::Value =
+            serde_json::from_str(&stale_rebuilt).expect("valid stale rebuild JSON");
+        assert_eq!(
+            stale_rebuilt["build"]["status"],
+            "built",
+            "a missing provider image must not be returned as an exact dirty cache hit; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            stale_rebuilt["parent_layer"]["kind"],
+            "layer3-project-image",
+            "dirty artifacts are exact-cache candidates, never incremental rebuild parents; {}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            stale_rebuilt["build"]["stages"]
+                .as_array()
+                .is_some_and(|stages| !stages.is_empty()),
+            "stale exact dirty artifacts must execute the Layer-4 build stage; {}",
+            m66_log_context(&log_path)
+        );
+        let calls_after_stale = mock.calls();
+        assert!(
+            calls_after_stale
+                .iter()
+                .any(|call| call == &format!("image_digest:{changed_image}")),
+            "exact dirty provider availability must be probed; calls={calls_after_stale:?}; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            calls_after_stale.iter().filter(|call| call.as_str() == "create_vm").count(),
+            create_count_before_stale + 1,
+            "a stale exact dirty artifact must build one replacement Layer-4 image; calls={calls_after_stale:?}; {}",
+            m66_log_context(&log_path)
+        );
+        append_m66_log(
+            &log_path,
+            format!(
+                "first_key={first_key}\nfirst_artifact={first_artifact}\n\
+                 changed_key={changed_key}\nchanged_artifact={changed_artifact}"
+            ),
+        );
+    }
+
+    #[test]
     #[serial_test::serial(vm_recipe_cache_env)]
     fn run_vm_starting_point_clean_linux_vm_recipe_runs_derived_stage() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4818,6 +5393,7 @@ tags = ["latest"]
 
         let first = run_vm_starting_point(mock.clone(), &args, Some(root), true)
             .expect("first QEMU-style Layer-4 starting point");
+        append_m66_log(&log_path, format!("first_json={first}"));
         let first: serde_json::Value = serde_json::from_str(&first).expect("valid first JSON");
         assert_eq!(first["mode"], "clean", "log={}", log_path.display());
         assert_eq!(
@@ -4838,6 +5414,8 @@ tags = ["latest"]
             .as_str()
             .expect("first artifact identity")
             .to_string();
+        let first_image =
+            first["build"]["image"].as_str().expect("first provider image").to_string();
 
         let calls_after_first = mock.calls();
         assert_eq!(
@@ -4849,6 +5427,7 @@ tags = ["latest"]
 
         let repeated = run_vm_starting_point(mock.clone(), &args, Some(root), true)
             .expect("repeat QEMU-style Layer-4 starting point");
+        append_m66_log(&log_path, format!("repeated_json={repeated}"));
         let repeated: serde_json::Value =
             serde_json::from_str(&repeated).expect("valid repeated JSON");
         assert_eq!(repeated["build"]["status"], "cache-hit");
@@ -4875,6 +5454,44 @@ tags = ["latest"]
             2,
             "repeat launch must reuse the exact Layer-4 artifact without creating another VM; calls={calls_after_repeat:?}; log={}",
             log_path.display()
+        );
+
+        mock.mark_image_missing(&first_image);
+        let stale_rebuilt = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("missing clean provider image should rebuild Layer 4");
+        append_m66_log(&log_path, format!("stale_rebuilt_json={stale_rebuilt}"));
+        let stale_rebuilt: serde_json::Value =
+            serde_json::from_str(&stale_rebuilt).expect("valid stale clean rebuild JSON");
+        assert_eq!(
+            stale_rebuilt["build"]["status"],
+            "built",
+            "a missing clean provider image must bypass exact and recipe-stage caches; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            stale_rebuilt["parent_layer"]["kind"],
+            "layer3-project-image"
+        );
+        assert!(
+            stale_rebuilt["build"]["stages"]
+                .as_array()
+                .is_some_and(|stages| !stages.is_empty()),
+            "missing clean provider image must execute the Layer-4 stage; {}",
+            m66_log_context(&log_path)
+        );
+        let calls_after_stale = mock.calls();
+        assert!(
+            calls_after_stale
+                .iter()
+                .any(|call| call == &format!("image_digest:{first_image}")),
+            "clean exact-provider availability must be probed; calls={calls_after_stale:?}; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            calls_after_stale.iter().filter(|call| call.as_str() == "create_vm").count(),
+            3,
+            "stale clean exact reuse must create one replacement Layer-4 VM; calls={calls_after_stale:?}; {}",
+            m66_log_context(&log_path)
         );
 
         let db = ah_local_db::Database::open_default().await.expect("open isolated AH database");

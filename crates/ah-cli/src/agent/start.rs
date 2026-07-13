@@ -204,7 +204,7 @@ async fn resolve_devcontainer_starting_point_image_with<S, SFut, E, EFut, M, MFu
     image_ref: String,
     select_existing_image: S,
     select_exact_image: E,
-    materialize_clean: M,
+    materialize_starting_point: M,
 ) -> anyhow::Result<String>
 where
     S: FnOnce(StartingPointImageSelectionMode) -> SFut,
@@ -242,15 +242,13 @@ where
             {
                 return Ok(existing_image);
             }
-            materialize_clean().await
+            materialize_starting_point().await
         }
         Some(StartingPointMode::Dirty) => {
-            if let Some(existing_image) =
-                select_existing_image(StartingPointImageSelectionMode::Dirty).await?
-            {
-                return Ok(existing_image);
-            }
-            materialize_clean().await
+            info!(
+                "materializing or validating dirty devcontainer starting point against the current workspace source state"
+            );
+            materialize_starting_point().await
         }
         Some(StartingPointMode::Specific(id)) => select_exact_image(id.as_str()).await,
     }
@@ -304,7 +302,7 @@ async fn resolve_vm_starting_point_image_with<S, SFut, E, EFut, V, VFut, M, MFut
     select_existing_image: S,
     select_exact_image: E,
     image_exists: V,
-    materialize_clean: M,
+    materialize_starting_point: M,
 ) -> anyhow::Result<Option<String>>
 where
     S: FnOnce(StartingPointImageSelectionMode) -> SFut,
@@ -362,7 +360,7 @@ where
             {
                 return Ok(Some(existing_image));
             }
-            materialize_clean().await.map(Some)
+            materialize_starting_point().await.map(Some)
         }
         Some(StartingPointMode::Dirty) => {
             if let Some(name) = vm_name {
@@ -373,15 +371,10 @@ where
                      can create a temporary VM from the materialized Layer-4 image."
                 );
             }
-            if let Some(existing_image) = available_vm_starting_point_image(
-                select_existing_image(StartingPointImageSelectionMode::Dirty).await?,
-                &image_exists,
-            )
-            .await?
-            {
-                return Ok(Some(existing_image));
-            }
-            materialize_clean().await.map(Some)
+            info!(
+                "materializing or validating dirty VM starting point against the current workspace source state"
+            );
+            materialize_starting_point().await.map(Some)
         }
         Some(StartingPointMode::Specific(id)) => {
             if let Some(name) = vm_name {
@@ -14142,8 +14135,12 @@ trust_level = "trusted"
     }
 
     #[tokio::test]
-    async fn devcontainer_dirty_starting_point_uses_existing_layer4_image() {
-        let _log = create_test_log("devcontainer-dirty-starting-point-uses-existing-layer4-image");
+    async fn devcontainer_dirty_starting_point_validates_delta_through_materializer() {
+        let _log = create_test_log(
+            "devcontainer-dirty-starting-point-validates-delta-through-materializer",
+        );
+        let selection_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let selections = std::sync::Arc::clone(&selection_calls);
         let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let calls = std::sync::Arc::clone(&materialize_calls);
 
@@ -14151,61 +14148,74 @@ trust_level = "trusted"
             None,
             Some(&StartingPointMode::Dirty),
             "ah-linux-nixos-24.11-agent-harbor:latest".to_string(),
-            |mode| async move {
-                assert_eq!(mode, StartingPointImageSelectionMode::Dirty);
+            move |_mode| async move {
+                selections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(Some(
-                    "ah-linux-nixos-24.11-agent-harbor:startingpoint-dirty-existing".to_string(),
+                    "ah-linux-nixos-24.11-agent-harbor:commit-only-stale-dirty".to_string(),
                 ))
             },
             unexpected_exact_starting_point_query,
             move || async move {
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                anyhow::bail!("dirty hit must not materialize")
+                Ok("ah-linux-nixos-24.11-agent-harbor:exact-delta-cache-hit".to_string())
             },
         )
         .await
-        .expect("dirty should select the existing devcontainer image");
+        .expect("dirty should validate the current delta through materialization");
 
         assert_eq!(
-            image, "ah-linux-nixos-24.11-agent-harbor:startingpoint-dirty-existing",
-            "devcontainer dirty must prefer a compatible Layer-4 OCI image"
+            image, "ah-linux-nixos-24.11-agent-harbor:exact-delta-cache-hit",
+            "devcontainer dirty must return the materializer's exact-key cache result"
         );
         assert_eq!(
             materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
-            0
+            1,
+            "dirty resolution must invoke materialization exactly once"
+        );
+        assert_eq!(
+            selection_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "dirty resolution must never query the commit-only artifact selector"
         );
     }
 
     #[tokio::test]
-    async fn devcontainer_dirty_starting_point_no_match_materializes_launch_image() {
-        let _log = create_test_log("devcontainer-dirty-starting-point-no-match-materializes");
+    async fn devcontainer_dirty_starting_point_materializer_error_propagates() {
+        let _log = create_test_log("devcontainer-dirty-starting-point-materializer-error");
+        let selection_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let selections = std::sync::Arc::clone(&selection_calls);
         let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let calls = std::sync::Arc::clone(&materialize_calls);
 
-        let image = super::resolve_devcontainer_starting_point_image_with(
+        let error = super::resolve_devcontainer_starting_point_image_with(
             None,
             Some(&StartingPointMode::Dirty),
             "ah-linux-nixos-24.11-agent-harbor:latest".to_string(),
-            |mode| async move {
-                assert_eq!(mode, StartingPointImageSelectionMode::Dirty);
+            move |_mode| async move {
+                selections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(None)
             },
             unexpected_exact_starting_point_query,
             move || async move {
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok("ah-linux-nixos-24.11-agent-harbor:startingpoint-dirty123".to_string())
+                anyhow::bail!("current dirty delta materialization failed")
             },
         )
         .await
-        .expect("dirty starting point should materialize");
+        .expect_err("dirty devcontainer materialization errors must propagate");
 
-        assert_eq!(
-            image, "ah-linux-nixos-24.11-agent-harbor:startingpoint-dirty123",
-            "devcontainer dirty starting points must launch the Layer-4 image"
+        assert!(
+            error.to_string().contains("current dirty delta materialization failed"),
+            "dirty devcontainer failure must retain the materializer diagnostic: {error:#}"
         );
         assert_eq!(
             materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
             1
+        );
+        assert_eq!(
+            selection_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "dirty resolution must bypass commit-only selection when materialization fails"
         );
     }
 
@@ -14770,8 +14780,10 @@ trust_level = "trusted"
     }
 
     #[tokio::test]
-    async fn vm_dirty_starting_point_uses_existing_layer4_image_without_vm_name() {
-        let _log = create_test_log("vm-dirty-starting-point-uses-existing-layer4-image");
+    async fn vm_dirty_starting_point_validates_delta_through_materializer() {
+        let _log = create_test_log("vm-dirty-starting-point-validates-delta-through-materializer");
+        let selection_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let selections = std::sync::Arc::clone(&selection_calls);
         let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let calls = std::sync::Arc::clone(&materialize_calls);
 
@@ -14779,65 +14791,77 @@ trust_level = "trusted"
             None,
             Some(&StartingPointMode::Dirty),
             None,
-            |mode| async move {
-                assert_eq!(mode, StartingPointImageSelectionMode::Dirty);
+            move |_mode| async move {
+                selections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(Some(
-                    "agent-harbor-local-vm:startingpoint-dirty-existing".to_string(),
+                    "agent-harbor-local-vm:commit-only-stale-dirty".to_string(),
                 ))
             },
             unexpected_exact_starting_point_query,
             vm_starting_point_image_exists,
             move || async move {
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                anyhow::bail!("dirty hit must not materialize")
+                Ok("agent-harbor-local-vm:exact-delta-cache-hit".to_string())
             },
         )
         .await
-        .expect("dirty should select the existing VM image");
+        .expect("dirty should validate the current delta through materialization");
 
         assert_eq!(
             image.as_deref(),
-            Some("agent-harbor-local-vm:startingpoint-dirty-existing"),
-            "VM dirty must prefer a compatible Layer-4 local VM image"
+            Some("agent-harbor-local-vm:exact-delta-cache-hit"),
+            "VM dirty must return the materializer's exact-key cache result"
         );
         assert_eq!(
             materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
-            0
+            1,
+            "dirty VM resolution must invoke materialization exactly once"
+        );
+        assert_eq!(
+            selection_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "dirty VM resolution must never query the commit-only artifact selector"
         );
     }
 
     #[tokio::test]
-    async fn vm_dirty_starting_point_no_match_materializes_temporary_vm_image() {
-        let _log = create_test_log("vm-dirty-starting-point-no-match-materializes");
+    async fn vm_dirty_starting_point_materializer_error_propagates() {
+        let _log = create_test_log("vm-dirty-starting-point-materializer-error");
+        let selection_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let selections = std::sync::Arc::clone(&selection_calls);
         let materialize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let calls = std::sync::Arc::clone(&materialize_calls);
 
-        let image = super::resolve_vm_starting_point_image_with(
+        let error = super::resolve_vm_starting_point_image_with(
             None,
             Some(&StartingPointMode::Dirty),
             None,
-            |mode| async move {
-                assert_eq!(mode, StartingPointImageSelectionMode::Dirty);
+            move |_mode| async move {
+                selections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(None)
             },
             unexpected_exact_starting_point_query,
             vm_starting_point_image_exists,
             move || async move {
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok("ah-linux-nixos-24.11-agent-harbor:startingpoint-dirty123".to_string())
+                anyhow::bail!("current dirty VM delta materialization failed")
             },
         )
         .await
-        .expect("dirty VM starting point should materialize");
+        .expect_err("dirty VM materialization errors must propagate");
 
-        assert_eq!(
-            image.as_deref(),
-            Some("ah-linux-nixos-24.11-agent-harbor:startingpoint-dirty123"),
-            "VM dirty starting points must create temporary VMs from the Layer-4 image"
+        assert!(
+            error.to_string().contains("current dirty VM delta materialization failed"),
+            "dirty VM failure must retain the materializer diagnostic: {error:#}"
         );
         assert_eq!(
             materialize_calls.load(std::sync::atomic::Ordering::SeqCst),
             1
+        );
+        assert_eq!(
+            selection_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "dirty VM resolution must bypass commit-only selection when materialization fails"
         );
     }
 
