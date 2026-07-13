@@ -182,12 +182,28 @@ install Extras. Design borrows the deferred adapter-marketplace framing
 
 ## CLI / GUI Surface
 
-- `ah extras list | info <name> | add <name> | remove <name> |
-install <name>[@version] | publish` — manage the declared/default set
-  and Marketplace flow.
+- `ah extras list | info <name> | add <name> [--from <path>] |
+remove <name> | install <name>[@version] | publish` — manage the
+  declared/default set. `--from <path>` adds an Extra from a local
+  file/directory (the primitive the Marketplace install reduces to).
 - `ah <agent> --with <extra> --without <extra>` and
   `ah agent start --with … --without …` — per-task overrides at launch.
 - The GUI/web surface exposes the same, plus Marketplace browse/install.
+
+## Testing Strategy
+
+Adding an Extra from a **local file/directory** is the first-class
+primitive; the Marketplace install reduces to fetch → verify →
+add-from-file, so both share one tested path. This makes the backbone
+verifiable with real sessions: integration tests set `AH_HOME` to a temp
+dir (isolated `config.toml` + `state.db`), add an Extra from a fixture
+directory, and launch a **real agent session with the deterministic
+`--agent mock`** (no live LLM keys) against a test vault — then assert
+the Extra's per-agent artifacts materialized, its credential was injected
+into the session sandbox (and never into the repo), the session ran, and
+`--without` + teardown leave a clean home. The EX4 flagship test
+(`e2e_extra_live_in_real_session_isolated_home`) exercises the full
+launch → materialize → inject → teardown cycle end-to-end.
 
 ## Cross-References
 

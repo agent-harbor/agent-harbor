@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Nothing landed yet — the whole initiative is planned. Start with EX0 (the source-format-neutral Extra manifest + model + resolver), because EX2 (per-agent translation) and EX3 (layered config) both build on it. EX1 (credential-sync extension for named service secrets) can proceed in parallel since it only extends the existing vault. The motivating end-to-end is the `figma-wireframing` Extra (the `figma-wireframing` skill + the official Figma MCP server + a `figma-pat` credential), which EX1+EX2+EX4 collapse from a hand-wired, per-machine, per-agent setup into one declaration.
+  :next_steps: Nothing landed yet — the whole initiative is planned. Start with EX0 (the source-format-neutral Extra manifest + model + resolver), because EX2 (per-agent translation) and EX3 (layered config) both build on it. EX1 (credential-sync extension for named service secrets) can proceed in parallel since it only extends the existing vault. The motivating end-to-end is the `figma-wireframing` Extra (the `figma-wireframing` skill + the official Figma MCP server + a `figma-pat` credential), which EX1+EX2+EX4 collapse from a hand-wired, per-machine, per-agent setup into one declaration. EX0 includes the add-from-file primitive (the Marketplace download reduces to fetch→verify→add-from-file), which is what makes the backbone properly testable: the integration tests run REAL `ah mock` agent sessions in an isolated AH_HOME temp dir — hermetic via the deterministic mock agent + a test vault — asserting the Extra is added, translated into per-agent artifacts, and its credential injected into the session sandbox end-to-end (the EX4 flagship).
   :last_updated: 2026-07-13
   :current_milestone: EX0
   :executive_summary: Planned. User-defined named "Extras" — reusable bundles of skill files, MCP servers, plugins, and the credentials they require — declared once and translated into each coding agent's native format at launch. Credentials live in the existing encrypted, synced vault (no new crypto). Default Extras are layered per workspace and per repository (repo defaults apply to every workspace including the repo) with per-task add/remove at launch, all under a security-monotonic policy floor. Extras are resolved and injected at agent launch (`ah <agent>` / `ah agent start`) and shared through an Extras Marketplace on the AH website.
@@ -48,16 +48,21 @@
       (same MCP server name, clashing credential injection) reported, not
       silently merged.
     - [ ] Content-addressing + version identity for provenance.
+    - [ ] **Add an Extra from a local file/directory** (an `extra.toml`
+      plus its payload) as the first-class primitive: `load_extra(path)`.
+      Everything else — CLI `--from`, and the Marketplace download (EX6)
+      — reduces to this (fetch to a dir, then add from it), so the tested
+      install path and the Marketplace path are the same code.
 
 *** Verification
     - test_name: verify_extra_manifest_parses_and_validates
       description: A well-formed extra.toml parses into the typed model; unknown fields and unregistered credential kinds are rejected with a clear error.
       status: pending
       notes: Intended unit test over the Extra manifest parser; covers the figma-wireframing manifest (skill + figma MCP + figma-pat) as a fixture.
-    - test_name: verify_extra_resolver_dedupes_and_reports_conflicts
-      description: The resolver deduplicates an Extra set, orders it deterministically, and reports MCP-name / credential-injection conflicts instead of silently merging.
+    - test_name: verify_add_extra_from_local_directory
+      description: load_extra(path) reads an extra.toml + payload from a local directory into the typed model, deduplicates/orders the effective set, and reports MCP-name / credential-injection conflicts instead of silently merging.
       status: pending
-      notes: Intended unit test over the effective-set resolver.
+      notes: Intended unit test over the add-from-file primitive + resolver, using the figma-wireframing fixture directory.
 
 ** EX1: Credential-Sync Extension for Named Service Secrets
    :PROPERTIES:
@@ -128,10 +133,10 @@
       no stale artifacts left behind).
 
 *** Verification
-    - test_name: verify_extra_translates_to_claude_native_artifacts
-      description: The figma-wireframing Extra materializes as a Claude Code SKILL.md plus a merged .mcp.json entry, with the credential exposed via the declared env target.
+    - test_name: e2e_extra_from_file_materializes_native_artifacts_isolated_home
+      description: In an isolated AH_HOME temp dir, the figma-wireframing Extra added from a local fixture directory materializes the correct per-agent native artifacts (Claude Code .claude/skills/<name>/SKILL.md + a merged .mcp.json entry; the mock agent's equivalents), asserted by inspecting the isolated home after a real `ah mock` launch.
       status: pending
-      notes: Intended integration test over the Claude Code translator.
+      notes: Integration test — set AH_HOME to a tempdir, `ah extras add --from <fixture>`, launch `ah mock`, assert the materialized files exist and are correct. Run via scripts/run-test-suite.sh; extends the unified-e2e harness.
     - test_name: verify_translation_reports_unsupported_pieces_honestly
       description: Translating an MCP-bearing Extra for an agent without MCP support yields an explicit unsupported diagnostic (naming agent + version + piece), not a silent drop.
       status: pending
@@ -204,14 +209,14 @@
       Extras, which versions, which credential scopes) for audit.
 
 *** Verification
-    - test_name: e2e_launch_with_extra_materializes_and_injects
-      description: `ah claude --with figma-wireframing` on a repo with default extras resolves the effective set, writes the SKILL.md + .mcp.json, injects the figma-pat, and the agent starts with the Extra live; `--without` removes it.
+    - test_name: e2e_extra_live_in_real_session_isolated_home
+      description: THE FLAGSHIP integration test. In an isolated AH_HOME, add the figma-wireframing Extra from a file, set a test-vault figma-pat secret, launch a REAL agent session (`ah mock --with figma-wireframing`), and assert the effective set resolved, native artifacts materialized, the credential was injected into the session sandbox (visible to the mock agent, absent from the repo tree), and the session ran to completion; then a repo-default Extra removed via `--without` is absent, and teardown leaves no artifacts.
       status: pending
-      notes: Intended end-to-end launch test across at least Claude Code and one other agent.
+      notes: Hermetic (mock agent, temp AH_HOME, test vault) but a real `ah <agent>` launch→materialize→inject→teardown cycle. Run via scripts/run-test-suite.sh; extends the unified-e2e harness. Also parametrized over a second agent to prove per-agent translation.
     - test_name: verify_launch_fails_closed_on_withheld_extra
-      description: Launching with an Extra the policy floor withholds fails closed with a clear message; no partial credential injection occurs.
+      description: In an isolated AH_HOME, launching with an Extra the policy floor withholds fails closed with a clear message and NO partial credential injection into the session sandbox.
       status: pending
-      notes: Intended test over the fail-closed launch path.
+      notes: Integration test over the fail-closed launch path in an isolated home.
 
 ** EX5: CLI & GUI Surface
    :PROPERTIES:
@@ -224,9 +229,11 @@
    overrides, in both the CLI and the GUI/web app.
 
 *** Deliverables
-    - [ ] `ah extras list | info <name> | add <name> | remove <name> |
-      install <name>[@version]` — manage the declared/default set and the
-      Marketplace install flow.
+    - [ ] `ah extras list | info <name> | add <name> [--from <path>] |
+      remove <name> | install <name>[@version]` — manage the
+      declared/default set. **`--from <path>` adds an Extra from a local
+      file/directory** (the EX0 primitive); `install` fetches from the
+      Marketplace and reduces to the same add-from-file path.
     - [ ] Launch flags `--with <extra>` / `--without <extra>` on
       `ah <agent>` and `ah agent start`, plus the REST task-creation
       field; documented in CLI.md.
@@ -234,10 +241,10 @@
       toggle per-task Extras, and browse/install from the Marketplace.
 
 *** Verification
-    - test_name: verify_ah_extras_cli_manages_default_set
-      description: `ah extras add/remove/list/info` edit and report the layered default set at the correct scope; `ah extras install` fetches a Marketplace Extra.
+    - test_name: e2e_ah_extras_add_from_file_isolated_home
+      description: In an isolated AH_HOME, `ah extras add --from <dir>` adds an Extra from a local file/directory into the correct scope's default set; `ah extras list/info` report it; a subsequent real `ah mock` session picks it up live.
       status: pending
-      notes: Intended CLI test over the extras subcommands.
+      notes: Integration test over the add-from-file CLI path in an isolated home; run via scripts/run-test-suite.sh.
     - test_name: verify_launch_flags_override_after_merge
       description: `--with`/`--without` on the launch command apply after the config layers merge, matching the manager.auto-answer resolution order.
       status: pending
@@ -260,6 +267,10 @@
       manifest's declared capabilities + credential scopes, install into a
       workspace/repo default set (a new page on the existing Next.js
       shell).
+    - [ ] **Install reduces to the EX0 add-from-file primitive:** fetch
+      the signed, versioned Extra to a local dir, verify it, then add from
+      that dir — the Marketplace shares the exact add-from-file path that
+      EX4/EX5 integration-test, with no separate download-and-apply code.
     - [ ] Signed, versioned, content-addressed publishing; org-internal
       distribution via `.ah/org/`.
     - [ ] `publication.approve` gate on outward publish (per
@@ -272,10 +283,10 @@
       description: Publishing an Extra outward requires the publication.approve grant; an unauthorized publish is denied and audit-logged; org-internal publish to .ah/org works without it.
       status: pending
       notes: Intended test over the publish authorization path.
-    - test_name: verify_marketplace_install_roundtrip
-      description: An Extra published to the Marketplace can be browsed, its declared capabilities inspected, and installed into a repo/workspace default set at a pinned version.
+    - test_name: e2e_marketplace_install_roundtrip_isolated_home
+      description: In an isolated AH_HOME, an Extra published to the Marketplace is fetched, signature-verified, and added via the add-from-file primitive; a subsequent real `ah mock` session runs with it live — proving install shares the exact add-from-file path integration-tested in EX4/EX5.
       status: pending
-      notes: Intended end-to-end publish→browse→install test.
+      notes: Integration test — publish→fetch→verify→add-from-file→real mock session, in an isolated home.
 
 ** EX7: Trust, Sandboxing & Capability Auditing
    :PROPERTIES:
