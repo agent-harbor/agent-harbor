@@ -6,7 +6,7 @@
   :PROPERTIES:
   :status: in_progress
   :next_steps: Execute M1..M8 in order via the orchestrated sub-agent process (impl -> verify+commit -> self-review). M1 is active.
-  :current_milestone: M1 exhaustive event-coverage contract + OpenCode reference scenario
+  :current_milestone: M2 OpenCode per-version archives + coverage gate
   :last_updated: 2026-07-13
   :owner_process: orchestrated sub-agents (impl -> verify -> self-review), one milestone at a time
   :executive_summary: Close every remaining gap so the AHR session-file agreement test is the single multi-version vehicle that exercises EVERY session event type and interaction for EVERY auto-tracked agent (claude-code, codex, opencode, goose, gemini, qwen, copilot), across all in-window versions, on all platforms; and so the latest version of each agent is exercised by all the OTHER matrices too. Builds on Multi-Version-Agent-Compatibility (packaging + discovery already landed) and the opencode record-arm wiring already landed there.
@@ -61,7 +61,7 @@
 
 ** M1: Exhaustive event-coverage contract + OpenCode reference scenario
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :END:
 
@@ -253,4 +253,16 @@
 * Status log
   # The active implementation sub-agent appends a dated line here when it
   # completes a milestone; the verification sub-agent appends its verdict.
-  - (none yet)
+  - 2026-07-13 M1 completed (impl): authored the canonical event-coverage
+    contract at ~scenarios/session_format/EVENT-COVERAGE.md~ (enumerated event
+    types + interactions with a per-agent applicability table) and extended
+    ~scenarios/session_format/opencode_all_events.yaml~ to 418 lines so every
+    opencode-applicable event type/interaction is exercised (multi-turn user
+    turns, assistant text, read/write/edit(->diff)/shell(terminal, streaming,
+    truncation)/glob/grep tool calls, tool success + tool ERROR result,
+    concurrent/parallel tool calls, completion/summary). Thinking/reasoning and
+    sub-agent dispatch marked N/A for opencode (single-role, no thinking, no
+    sub-agents). ~session_file_agreement_opencode~ (fallback, env unset)
+    verified passing under ~nix develop~ + ~AH_TEST_RESOURCE_GUARD=1~:
+    "Summary [64.150s] 1 test run: 1 passed (1 slow), 1214 skipped". No other
+    scenario/test touched; no tests weakened/ignored; no git commits made.
