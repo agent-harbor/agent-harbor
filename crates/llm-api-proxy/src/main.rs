@@ -3043,9 +3043,16 @@ async fn handle_cursor_analytics_json() -> Response {
 /// The token values are opaque to the mock — the RunSSE/BidiAppend backend is what
 /// serves the scripted turn — so echo a deterministic session token pair.
 async fn handle_cursor_exchange_user_api_key() -> Response {
+    // Return JWT-FORMAT tokens (header.payload.signature, exp far in the future).
+    // Cursor validates the exchanged accessToken as a JWT and reads its `exp`; a
+    // non-JWT opaque string fails that check so cursor refuses to cache it and
+    // re-exchanges on every authenticated request (~37x/turn, every ~2.3s). A
+    // well-formed long-lived JWT lets cursor cache the session token and stop the
+    // re-auth churn. The signature is not verified by the mock backend.
+    const ACCESS_TOKEN: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhaC1tb2NrLWN1cnNvci11c2VyIiwiaXNzIjoiaHR0cHM6Ly9hcGkyLmN1cnNvci5zaCIsImF1ZCI6ImN1cnNvciIsInNjb3BlIjoiY3Vyc29yIiwiZXhwIjo0MTAyNDQ0ODAwLCJpYXQiOjE3MDAwMDAwMDB9.YWgtbW9jay1zaWduYXR1cmUtbm90LXZlcmlmaWVk";
     axum::response::Json(serde_json::json!({
-        "accessToken": "ah-mock-cursor-access-token",
-        "refreshToken": "ah-mock-cursor-refresh-token",
+        "accessToken": ACCESS_TOKEN,
+        "refreshToken": ACCESS_TOKEN,
     }))
     .into_response()
 }
@@ -3247,8 +3254,19 @@ async fn drive_cursor_run_sse(
             );
             send_cursor_message(tx, dispatch.encode_server_frame()).await?;
 
+            // Cursor's FULL interactive Ink render loop under the recorder PTY takes
+            // tens of seconds (observed ~45-48s from RunSSE to the on-screen "Run this
+            // command?" dialog) before the user (here: the recorder auto-answer pipe)
+            // can approve and the SAME cursor self-execs the gated shell command and
+            // posts its result back over BidiAppend. A tight 30s wait here would close
+            // the RunSSE stream WHILE the pipe is still working toward the answer — the
+            // stream-end aborts cursor's in-flight turn/exec so the marker never lands
+            // (the intermittent "Timed out waiting for Cursor tool result id=1" +
+            // "RunSSE stream failed" mode). Give the result a generous window that
+            // comfortably exceeds cursor's slow interactive render+approve+exec path
+            // yet stays well inside the nextest per-cell budget (anti-runaway).
             let Some(result) = state
-                .wait_for_write_result(&request_id, bookkeeping.exec_id, Duration::from_secs(30))
+                .wait_for_write_result(&request_id, bookkeeping.exec_id, Duration::from_secs(150))
                 .await
             else {
                 return Err(format!(

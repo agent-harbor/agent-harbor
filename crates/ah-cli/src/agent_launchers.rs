@@ -1036,6 +1036,23 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
     if acp_wraps_cursor {
         wrapper_args.push("--disable-http2".to_string());
     }
+    if matches!(agent, AgentSoftware::CursorCli) {
+        // Native cursor-agent's INTERACTIVE turn stream (`agent.v1.AgentService/
+        // RunSSE`, a Connect server-streaming POST carrying `x-cursor-streaming:
+        // true`) wedges the raw MITM's HTTP/2 path exactly like Grok's streaming
+        // /v1/responses: the unary bootstrap calls (GetMe/exchange/…) proxy fine,
+        // but the streaming RunSSE never forwards, so cursor's stall detector fires
+        // "Connection lost. Retry attempted." and the turn never opens. Forcing the
+        // MITM to HTTP/1.1 lets the streaming RunSSE forward (verified first-hand: a
+        // controlled recorder+MITM drive with `--disable-http2` reaches RunSSE, the
+        // gated shell frame streams, cursor renders "Run this command?", and the
+        // marker lands — whereas without it the RunSSE POST never appears in the
+        // request-capture ndjson). cursor is already pinned to HTTP/1.1 for the
+        // agent transport via AH_CURSOR_FORCE_HTTP1_AGENT, so this only aligns the
+        // MITM listener. The ACP cursor path (`--agent acp`) has `agent == Acp`, so
+        // it is unaffected and keeps passing.
+        wrapper_args.push("--disable-http2".to_string());
+    }
     if matches!(agent, AgentSoftware::Codex | AgentSoftware::CloudCodex) {
         // Codex 0.144's Nix package launches a statically linked agent binary.
         // Keep the native shim for its dynamic wrapper and tool subprocesses,
