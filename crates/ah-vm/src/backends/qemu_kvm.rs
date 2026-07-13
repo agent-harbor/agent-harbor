@@ -88,8 +88,9 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 
 use crate::{
-    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmImageSize, VmInfo,
-    VmOrchestrator, VmState,
+    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmImageSize,
+    VmImageStoreReconcileFailure, VmImageStoreReconcileOptions, VmImageStoreReconcileReport,
+    VmInfo, VmOrchestrator, VmState,
 };
 
 // ---------------------------------------------------------------------------
@@ -1098,6 +1099,121 @@ impl VmOrchestrator for QemuKvmOrchestrator {
             )));
         }
         fs::remove_file(&image_path).map_err(VmError::Io)
+    }
+
+    fn reconcile_image_store(
+        &self,
+        options: VmImageStoreReconcileOptions,
+    ) -> Result<VmImageStoreReconcileReport, VmError> {
+        let images_dir = self.images_dir();
+        if !images_dir.is_dir() {
+            return Ok(VmImageStoreReconcileReport::default());
+        }
+
+        // Resolve and sort the directory entries before cleanup starts. This
+        // avoids losing successful-removal accounting because a later
+        // read_dir entry could not be decoded.
+        let mut paths = fs::read_dir(&images_dir)
+            .map_err(VmError::Io)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(VmError::Io)?;
+        paths.sort();
+
+        let mut report = VmImageStoreReconcileReport::default();
+        for path in paths {
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    report.failures.push(VmImageStoreReconcileFailure {
+                        path,
+                        error: error.to_string(),
+                    });
+                    continue;
+                }
+            };
+            if !metadata.file_type().is_file() {
+                continue;
+            }
+            let Some(dest) = qemu_image_alias_temp_destination(&path) else {
+                continue;
+            };
+            let is_stale = match qemu_image_store_artifact_is_stale(&path, options.stale_after) {
+                Ok(is_stale) => is_stale,
+                Err(VmError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    report.failures.push(VmImageStoreReconcileFailure {
+                        path,
+                        error: error.to_string(),
+                    });
+                    continue;
+                }
+            };
+            if !is_stale {
+                continue;
+            }
+
+            // QemuImageAliasUpdate holds this exact advisory lock before it
+            // creates the temp path and until rename/drop. A nonblocking lock
+            // therefore distinguishes abandoned crash residue from a long
+            // running conversion without trusting PIDs or lock-file mtimes.
+            let lock_path = qemu_image_alias_lock_path(&dest);
+            if fs::symlink_metadata(&lock_path)
+                .is_ok_and(|metadata| metadata.file_type().is_symlink())
+            {
+                continue;
+            }
+            let lock = match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+            {
+                Ok(lock) => lock,
+                Err(error) => {
+                    report.failures.push(VmImageStoreReconcileFailure {
+                        path,
+                        error: format!(
+                            "failed to open alias lock {}: {error}",
+                            lock_path.display()
+                        ),
+                    });
+                    continue;
+                }
+            };
+            match FileExt::try_lock_exclusive(&lock) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(error) => {
+                    report.failures.push(VmImageStoreReconcileFailure {
+                        path,
+                        error: format!(
+                            "failed to acquire alias lock {}: {error}",
+                            lock_path.display()
+                        ),
+                    });
+                    continue;
+                }
+            }
+
+            report.candidates.push(path.clone());
+            if !options.dry_run {
+                match fs::remove_file(&path) {
+                    Ok(()) => report.removed.push(path),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => report.failures.push(VmImageStoreReconcileFailure {
+                        path,
+                        error: error.to_string(),
+                    }),
+                }
+            }
+        }
+        report.candidates.sort();
+        report.removed.sort();
+        report.failures.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(report)
     }
 
     fn create_vm(&self, opts: &VmCreateOptions) -> Result<VmId, VmError> {
@@ -2615,6 +2731,35 @@ fn qemu_image_alias_temp_path(dest: &Path, purpose: &str) -> PathBuf {
     ))
 }
 
+/// Recover the destination alias from a temp path emitted by
+/// [`qemu_image_alias_temp_path`]. Strict suffix validation prevents GC from
+/// treating unrelated hidden files in the managed directory as AH residue.
+fn qemu_image_alias_temp_destination(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?.strip_prefix('.')?;
+    let (dest_name, suffix) = ["finalize", "import", "tag"].into_iter().find_map(|purpose| {
+        let marker = format!(".tmp-{purpose}-");
+        let (dest_name, suffix) = name.rsplit_once(&marker)?;
+        Some((dest_name, suffix))
+    })?;
+    let mut components = suffix.split('-');
+    let generated_suffix = (0..3).all(|_| {
+        components.next().is_some_and(|component| {
+            !component.is_empty() && component.bytes().all(|b| b.is_ascii_digit())
+        })
+    }) && components.next().is_none();
+    if !generated_suffix || !is_disk_image(Path::new(dest_name)) {
+        return None;
+    }
+    Some(path.parent()?.join(dest_name))
+}
+
+fn qemu_image_store_artifact_is_stale(path: &Path, stale_after: Duration) -> Result<bool, VmError> {
+    let modified = fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .map_err(VmError::Io)?;
+    Ok(SystemTime::now().duration_since(modified).is_ok_and(|age| age >= stale_after))
+}
+
 fn qemu_img_measure_required_bytes(source_disk: &Path) -> Result<u64, VmError> {
     let output = host_tool_command("qemu-img")
         .args([
@@ -2905,6 +3050,29 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use serial_test::serial;
+
+    fn qemu_test_log_path(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("target/test-logs/ah-vm-qemu");
+        fs::create_dir_all(&dir).expect("create QEMU test log directory");
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before epoch")
+            .as_nanos();
+        let path = dir.join(format!("{name}-{}-{nanos}.log", std::process::id()));
+        fs::write(&path, "test started\n").expect("create QEMU test log");
+        path
+    }
+
+    fn append_qemu_test_log(path: &Path, body: impl AsRef<str>) {
+        let mut log = OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap_or_else(|error| panic!("open QEMU test log {}: {error}", path.display()));
+        writeln!(log, "{}", body.as_ref())
+            .unwrap_or_else(|error| panic!("append QEMU test log {}: {error}", path.display()));
+    }
 
     struct EnvVarGuard {
         key: &'static str,
@@ -3639,6 +3807,163 @@ esac
                 .expect("resolve final image alias")
                 .exists(),
             "final image alias should exist after both serialized updates"
+        );
+    }
+
+    #[test]
+    fn qemu_reconcile_removes_only_stale_unlocked_finalization_residue() {
+        let log_path =
+            qemu_test_log_path("qemu_reconcile_removes_only_stale_unlocked_finalization_residue");
+        let temp = tempfile::tempdir().expect("temp qemu image store");
+        let orch = QemuKvmOrchestrator {
+            base_dir: temp.path().join("store"),
+            qemu_binary: "qemu-system-x86_64".to_owned(),
+            host_arch: "x86_64".to_owned(),
+        };
+        fs::create_dir_all(orch.images_dir()).expect("create QEMU images directory");
+
+        let abandoned_finalize = orch.images_dir().join(
+            ".ah-linux-nixos-24.11-agent-harbor-startingpoint-085739c04-f3594030a3a8.qcow2.tmp-finalize-3636019-1783557754454255392-0",
+        );
+        let abandoned_import = orch
+            .images_dir()
+            .join(".ah-import.qcow2.tmp-import-3636020-1783557754454255393-1");
+        let abandoned_tag =
+            orch.images_dir().join(".ah-tag.qcow2.tmp-tag-3636021-1783557754454255394-2");
+        let active =
+            orch.images_dir().join(".ah-active.qcow2.tmp-finalize-42-1783557754454255395-3");
+        let inaccessible = orch
+            .images_dir()
+            .join(".ah-inaccessible.qcow2.tmp-finalize-43-1783557754454255396-4");
+        let malformed = orch.images_dir().join(".notes.qcow2.tmp-finalize-not-ah-residue");
+        for path in [
+            &abandoned_finalize,
+            &abandoned_import,
+            &abandoned_tag,
+            &active,
+            &inaccessible,
+            &malformed,
+        ] {
+            fs::write(path, b"partial image bytes").expect("write temp image artifact");
+        }
+
+        let active_dest = orch.images_dir().join("ah-active.qcow2");
+        let active_lock_path = qemu_image_alias_lock_path(&active_dest);
+        let active_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&active_lock_path)
+            .expect("open active image lock");
+        active_lock.lock_exclusive().expect("hold active image lock");
+
+        let inaccessible_dest = orch.images_dir().join("ah-inaccessible.qcow2");
+        let inaccessible_lock_path = qemu_image_alias_lock_path(&inaccessible_dest);
+        fs::create_dir(&inaccessible_lock_path).expect("create inaccessible lock lookalike");
+
+        let fresh = orch
+            .reconcile_image_store(VmImageStoreReconcileOptions {
+                stale_after: Duration::from_secs(60 * 60),
+                dry_run: false,
+            })
+            .expect("fresh residue reconciliation");
+        append_qemu_test_log(&log_path, format!("fresh={fresh:#?}"));
+        assert!(
+            fresh.candidates.is_empty() && fresh.removed.is_empty() && fresh.failures.is_empty(),
+            "fresh artifacts must not be candidates; log={}",
+            log_path.display()
+        );
+
+        let dry_run = orch
+            .reconcile_image_store(VmImageStoreReconcileOptions {
+                stale_after: Duration::ZERO,
+                dry_run: true,
+            })
+            .expect("dry-run residue reconciliation");
+        append_qemu_test_log(&log_path, format!("dry_run={dry_run:#?}"));
+        let mut expected_abandoned = vec![
+            abandoned_finalize.clone(),
+            abandoned_import.clone(),
+            abandoned_tag.clone(),
+        ];
+        expected_abandoned.sort();
+        assert_eq!(
+            dry_run.candidates,
+            expected_abandoned,
+            "all exact, unlocked AH alias temp artifacts are dry-run candidates; log={}",
+            log_path.display()
+        );
+        assert!(
+            dry_run.removed.is_empty()
+                && abandoned_finalize.exists()
+                && abandoned_import.exists()
+                && abandoned_tag.exists(),
+            "dry-run must not remove its candidate; log={}",
+            log_path.display()
+        );
+        assert_eq!(dry_run.failures.len(), 1, "log={}", log_path.display());
+        assert_eq!(
+            dry_run.failures[0].path,
+            inaccessible,
+            "an inaccessible lock must be reported without hiding other candidates; log={}",
+            log_path.display()
+        );
+
+        let applied = orch
+            .reconcile_image_store(VmImageStoreReconcileOptions {
+                stale_after: Duration::ZERO,
+                dry_run: false,
+            })
+            .expect("apply residue reconciliation");
+        append_qemu_test_log(&log_path, format!("applied={applied:#?}"));
+        assert_eq!(applied.candidates, expected_abandoned);
+        assert_eq!(applied.removed, applied.candidates);
+        assert_eq!(applied.failures.len(), 1, "log={}", log_path.display());
+        assert!(
+            !abandoned_finalize.exists() && !abandoned_import.exists() && !abandoned_tag.exists(),
+            "abandoned finalize, import, and tag artifacts should be removed; log={}",
+            log_path.display()
+        );
+        assert!(
+            active.exists(),
+            "artifact protected by the finalizer lock must remain; log={}",
+            log_path.display()
+        );
+        assert!(
+            malformed.exists(),
+            "unowned lookalike must remain; log={}",
+            log_path.display()
+        );
+        assert!(
+            inaccessible.exists(),
+            "artifact whose destination lock cannot be opened must remain; log={}",
+            log_path.display()
+        );
+        let abandoned_dest = orch
+            .images_dir()
+            .join("ah-linux-nixos-24.11-agent-harbor-startingpoint-085739c04-f3594030a3a8.qcow2");
+        assert!(
+            qemu_image_alias_lock_path(&abandoned_dest).exists()
+                && qemu_image_alias_lock_path(&orch.images_dir().join("ah-import.qcow2")).exists()
+                && qemu_image_alias_lock_path(&orch.images_dir().join("ah-tag.qcow2")).exists(),
+            "persistent flock inode must not be unlinked; log={}",
+            log_path.display()
+        );
+
+        FileExt::unlock(&active_lock).expect("release active image lock");
+        let after_unlock = orch
+            .reconcile_image_store(VmImageStoreReconcileOptions {
+                stale_after: Duration::ZERO,
+                dry_run: false,
+            })
+            .expect("reconcile after finalizer exits");
+        append_qemu_test_log(&log_path, format!("after_unlock={after_unlock:#?}"));
+        assert_eq!(
+            after_unlock.removed,
+            vec![active],
+            "artifact becomes eligible only after its finalizer releases the lock; log={}",
+            log_path.display()
         );
     }
 

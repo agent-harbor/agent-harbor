@@ -56,6 +56,7 @@ const STARTING_POINT_DELTA_DIR: &str = "target/ah-vm-starting-point/workspace-de
 const STARTING_POINT_DELTA_DEST: &str = "/tmp/ah-vm-build/workspace-delta/dirty.json";
 const STARTING_POINT_BUNDLE_LOCK_TIMEOUT: Duration = Duration::from_secs(120);
 const STARTING_POINT_BUNDLE_LOCK_POLL: Duration = Duration::from_millis(100);
+const VM_IMAGE_STORE_RESIDUE_STALE_AFTER: Duration = Duration::from_secs(60 * 60);
 const STARTING_POINT_DB_URL_ENV: &str = "AH_STARTING_POINT_DB_URL";
 const LOCAL_VM_TARGET_SSH_USER_METADATA_KEY: &str = "targetSshUser";
 
@@ -1376,6 +1377,20 @@ pub fn run_vm_gc_with_format(
     args: &VmGcArgs,
     json: bool,
 ) -> Result<String> {
+    run_vm_gc_with_format_and_stale_after(
+        orchestrators,
+        args,
+        json,
+        VM_IMAGE_STORE_RESIDUE_STALE_AFTER,
+    )
+}
+
+fn run_vm_gc_with_format_and_stale_after(
+    orchestrators: &[&dyn VmOrchestrator],
+    args: &VmGcArgs,
+    json: bool,
+    residue_stale_after: Duration,
+) -> Result<String> {
     struct GcCandidate {
         image: String,
         label: String,
@@ -1403,17 +1418,61 @@ pub fn run_vm_gc_with_format(
         error: String,
     }
 
+    struct ImageStoreResidue<'a> {
+        path: PathBuf,
+        orch: &'a dyn VmOrchestrator,
+    }
+
+    struct ImageStoreReconcileFailure {
+        orchestrator: String,
+        path: Option<PathBuf>,
+        error: String,
+    }
+
     let mut out = String::new();
     let mut to_delete: Vec<GcTarget<'_>> = Vec::new();
     let mut older_than_skipped_backends: Vec<&str> = Vec::new();
+    let mut image_store_residue = Vec::new();
+    let mut removed_image_store_residue = Vec::new();
+    let mut image_store_reconcile_failures = Vec::new();
 
-    // Resolve --older-than into an absolute cutoff. Bail loudly on a
-    // malformed duration so the operator notices their mistake before
-    // the sweep silently does nothing.
+    // Validate every argument before invoking backend reconciliation because
+    // non-dry-run reconciliation can remove crash residue immediately.
     let cutoff: Option<chrono::DateTime<chrono::Utc>> = match &args.older_than {
         Some(s) => Some(chrono::Utc::now() - parse_human_duration(s)?),
         None => None,
     };
+
+    for orch in orchestrators {
+        match orch.reconcile_image_store(ah_vm::VmImageStoreReconcileOptions {
+            stale_after: residue_stale_after,
+            dry_run: args.dry_run,
+        }) {
+            Ok(report) => {
+                image_store_residue.extend(
+                    report
+                        .candidates
+                        .into_iter()
+                        .map(|path| ImageStoreResidue { path, orch: *orch }),
+                );
+                removed_image_store_residue.extend(
+                    report.removed.into_iter().map(|path| ImageStoreResidue { path, orch: *orch }),
+                );
+                image_store_reconcile_failures.extend(report.failures.into_iter().map(|failure| {
+                    ImageStoreReconcileFailure {
+                        orchestrator: orch.id().to_string(),
+                        path: Some(failure.path),
+                        error: failure.error,
+                    }
+                }));
+            }
+            Err(error) => image_store_reconcile_failures.push(ImageStoreReconcileFailure {
+                orchestrator: orch.id().to_string(),
+                path: None,
+                error: error.to_string(),
+            }),
+        }
+    }
 
     for orch in orchestrators {
         let images = match orch.list_images() {
@@ -1540,16 +1599,25 @@ pub fn run_vm_gc_with_format(
     }
 
     if json {
-        let candidates = to_delete
+        let mut candidates = to_delete
             .iter()
             .map(|target| {
                 serde_json::json!({
+                    "kind": "image",
                     "image": target.image.as_str(),
                     "label": target.label.as_str(),
                     "orchestrator": target.orch.id(),
                 })
             })
             .collect::<Vec<_>>();
+        let image_candidate_count = candidates.len();
+        candidates.extend(image_store_residue.iter().map(|target| {
+            serde_json::json!({
+                "kind": "interrupted-image-operation",
+                "path": target.path,
+                "orchestrator": target.orch.id(),
+            })
+        }));
         let stopped_executor_candidates = stopped_executor_targets
             .iter()
             .map(|target| {
@@ -1562,8 +1630,27 @@ pub fn run_vm_gc_with_format(
                 })
             })
             .collect::<Vec<_>>();
-        let mut deleted = Vec::new();
-        let mut failures = Vec::new();
+        let mut deleted = removed_image_store_residue
+            .iter()
+            .map(|target| {
+                serde_json::json!({
+                    "kind": "interrupted-image-operation",
+                    "path": target.path,
+                    "orchestrator": target.orch.id(),
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut failures = image_store_reconcile_failures
+            .iter()
+            .map(|failure| {
+                serde_json::json!({
+                    "kind": "image-store-reconciliation",
+                    "orchestrator": failure.orchestrator,
+                    "path": failure.path,
+                    "error": failure.error,
+                })
+            })
+            .collect::<Vec<_>>();
         let mut pruned_stopped_executors = Vec::new();
         let mut stopped_executor_failures_json = stopped_executor_failures
             .iter()
@@ -1619,6 +1706,8 @@ pub fn run_vm_gc_with_format(
             "older_than": args.older_than,
             "prune_stopped_executors": args.prune_stopped_executors,
             "candidate_count": candidates.len(),
+            "image_candidate_count": image_candidate_count,
+            "image_store_residue_candidate_count": image_store_residue.len(),
             "candidates": candidates,
             "stopped_executor_candidate_count": stopped_executor_candidates.len(),
             "stopped_executor_candidates": stopped_executor_candidates,
@@ -1627,6 +1716,7 @@ pub fn run_vm_gc_with_format(
             "stopped_executor_failure_count": stopped_executor_failures_json.len(),
             "stopped_executor_failures": stopped_executor_failures_json,
             "deleted_count": deleted.len(),
+            "image_store_residue_removed_count": removed_image_store_residue.len(),
             "deleted": deleted,
             "failure_count": failures.len(),
             "failures": failures,
@@ -1636,13 +1726,34 @@ pub fn run_vm_gc_with_format(
 
     let has_gc_work = !to_delete.is_empty()
         || !stopped_executor_targets.is_empty()
-        || !stopped_executor_failures.is_empty();
+        || !stopped_executor_failures.is_empty()
+        || !image_store_residue.is_empty()
+        || !image_store_reconcile_failures.is_empty();
     if !has_gc_work {
         out.push_str("Nothing to GC.\n");
     } else if args.dry_run {
         out.push_str("Would delete:\n");
         for target in &to_delete {
             out.push_str(&format!("  {} ({})\n", target.label, target.orch.id()));
+        }
+        for target in &image_store_residue {
+            out.push_str(&format!(
+                "  interrupted image operation {} ({})\n",
+                target.path.display(),
+                target.orch.id()
+            ));
+        }
+        for failure in &image_store_reconcile_failures {
+            out.push_str(&format!(
+                "  Failed to inspect image-store residue{} on {}: {}\n",
+                failure
+                    .path
+                    .as_ref()
+                    .map(|path| format!(" {}", path.display()))
+                    .unwrap_or_default(),
+                failure.orchestrator,
+                failure.error
+            ));
         }
         if args.prune_stopped_executors {
             for target in &stopped_executor_targets {
@@ -1664,6 +1775,25 @@ pub fn run_vm_gc_with_format(
             }
         }
     } else {
+        for target in &removed_image_store_residue {
+            out.push_str(&format!(
+                "Deleted interrupted image operation {} ({}).\n",
+                target.path.display(),
+                target.orch.id()
+            ));
+        }
+        for failure in &image_store_reconcile_failures {
+            out.push_str(&format!(
+                "Failed to reconcile image-store residue{} on {}: {}\n",
+                failure
+                    .path
+                    .as_ref()
+                    .map(|path| format!(" {}", path.display()))
+                    .unwrap_or_default(),
+                failure.orchestrator,
+                failure.error
+            ));
+        }
         for target in &stopped_executor_targets {
             match target.orch.delete_vm(&target.vm_id, true) {
                 Ok(()) => out.push_str(&format!(
@@ -7258,6 +7388,184 @@ tags = ["latest"]
             mock.calls_for("delete_image").len(),
             0,
             "dry-run JSON must not delete images"
+        );
+    }
+
+    #[test]
+    fn run_vm_gc_reconciles_backend_owned_image_store_residue() {
+        use ah_vm::mock::MockVmOrchestrator;
+
+        let residue =
+            PathBuf::from("/managed/images/.ah-startingpoint.qcow2.tmp-finalize-123-456-0");
+        let inaccessible =
+            PathBuf::from("/managed/images/.ah-inaccessible.qcow2.tmp-import-123-457-1");
+        let mock = MockVmOrchestrator::new()
+            .with_image_store_residue(residue.clone())
+            .with_image_store_reconcile_failure(
+                inaccessible.clone(),
+                "destination lock is inaccessible",
+            );
+        let orchs: Vec<&dyn ah_vm::VmOrchestrator> = vec![&mock];
+        let mut args = VmGcArgs {
+            keep: None,
+            older_than: None,
+            dry_run: true,
+            prune_stopped_executors: false,
+        };
+
+        let dry_output = run_vm_gc_with_format_and_stale_after(&orchs, &args, true, Duration::ZERO)
+            .expect("dry-run image-store reconciliation");
+        args.dry_run = false;
+        let apply_output =
+            run_vm_gc_with_format_and_stale_after(&orchs, &args, true, Duration::ZERO)
+                .expect("apply image-store reconciliation");
+        args.dry_run = true;
+        let after_output =
+            run_vm_gc_with_format_and_stale_after(&orchs, &args, true, Duration::ZERO)
+                .expect("post-cleanup image-store reconciliation");
+        let log_path = write_m66_log(
+            "run_vm_gc_reconciles_backend_owned_image_store_residue",
+            format!(
+                "dry_run={dry_output}\napply={apply_output}\nafter={after_output}\ncalls={:#?}\n",
+                mock.calls_for("reconcile_image_store")
+            ),
+        );
+        let dry: serde_json::Value = serde_json::from_str(&dry_output).unwrap_or_else(|error| {
+            panic!("parse dry-run JSON: {error}; log={}", log_path.display())
+        });
+        let apply: serde_json::Value =
+            serde_json::from_str(&apply_output).unwrap_or_else(|error| {
+                panic!("parse apply JSON: {error}; log={}", log_path.display())
+            });
+        let after: serde_json::Value =
+            serde_json::from_str(&after_output).unwrap_or_else(|error| {
+                panic!(
+                    "parse post-cleanup JSON: {error}; log={}",
+                    log_path.display()
+                )
+            });
+
+        assert_eq!(dry["candidate_count"], 1, "log={}", log_path.display());
+        assert_eq!(
+            dry["image_candidate_count"],
+            0,
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            dry["image_store_residue_candidate_count"],
+            1,
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            dry["candidates"][0]["kind"],
+            "interrupted-image-operation",
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            dry["candidates"][0]["path"],
+            residue.to_string_lossy().as_ref(),
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(dry["deleted_count"], 0, "log={}", log_path.display());
+        assert_eq!(dry["failure_count"], 1, "log={}", log_path.display());
+        assert_eq!(
+            dry["failures"][0]["path"],
+            inaccessible.to_string_lossy().as_ref(),
+            "per-artifact failures must retain their path; log={}",
+            log_path.display()
+        );
+
+        assert_eq!(apply["candidate_count"], 1, "log={}", log_path.display());
+        assert_eq!(apply["deleted_count"], 1, "log={}", log_path.display());
+        assert_eq!(
+            apply["image_store_residue_removed_count"],
+            1,
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            apply["deleted"][0]["path"],
+            residue.to_string_lossy().as_ref(),
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(after["candidate_count"], 0, "log={}", log_path.display());
+        assert_eq!(
+            mock.calls_for("reconcile_image_store").len(),
+            3,
+            "every GC invocation must reconcile backend residue; log={}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn run_vm_gc_rejects_invalid_age_before_reconciling_image_store() {
+        use ah_vm::mock::MockVmOrchestrator;
+
+        let residue =
+            PathBuf::from("/managed/images/.ah-startingpoint.qcow2.tmp-finalize-123-456-0");
+        let mock = MockVmOrchestrator::new().with_image_store_residue(residue.clone());
+        let orchs: Vec<&dyn ah_vm::VmOrchestrator> = vec![&mock];
+        let invalid_args = VmGcArgs {
+            keep: None,
+            older_than: Some("not-a-duration".to_owned()),
+            dry_run: false,
+            prune_stopped_executors: false,
+        };
+
+        let error =
+            run_vm_gc_with_format_and_stale_after(&orchs, &invalid_args, true, Duration::ZERO)
+                .expect_err("invalid age must reject the GC request");
+        let valid_dry_run = run_vm_gc_with_format_and_stale_after(
+            &orchs,
+            &VmGcArgs {
+                keep: None,
+                older_than: None,
+                dry_run: true,
+                prune_stopped_executors: false,
+            },
+            true,
+            Duration::ZERO,
+        )
+        .expect("dry-run after rejected request");
+        let error_chain = format!("{error:#}");
+        let log_path = write_m66_log(
+            "run_vm_gc_rejects_invalid_age_before_reconciling_image_store",
+            format!(
+                "error={error_chain}\nvalid_dry_run={valid_dry_run}\ncalls={:#?}\n",
+                mock.calls_for("reconcile_image_store")
+            ),
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&valid_dry_run).unwrap_or_else(|parse_error| {
+                panic!(
+                    "parse valid dry-run JSON: {parse_error}; log={}",
+                    log_path.display()
+                )
+            });
+
+        assert!(
+            error_chain.contains("--older-than 'not-a-duration'")
+                && error_chain.contains("cannot parse integer"),
+            "unexpected validation error; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            mock.calls_for("reconcile_image_store").len(),
+            1,
+            "only the valid follow-up may reconcile; log={}",
+            log_path.display()
+        );
+        assert_eq!(parsed["candidate_count"], 1, "log={}", log_path.display());
+        assert_eq!(
+            parsed["candidates"][0]["path"],
+            residue.to_string_lossy().as_ref(),
+            "the rejected apply must leave residue intact; log={}",
+            log_path.display()
         );
     }
 

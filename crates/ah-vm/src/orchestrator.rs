@@ -70,6 +70,47 @@ pub struct VmImageSize {
     pub logical_bytes: Option<u64>,
 }
 
+/// Options for reconciling backend-owned image-store residue.
+///
+/// Image stores can contain temporary artifacts that are intentionally hidden
+/// from [`VmOrchestrator::list_images`]. Backends must use their native
+/// synchronization mechanism before reporting or removing an artifact so an
+/// in-progress image operation cannot race reconciliation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VmImageStoreReconcileOptions {
+    /// Minimum artifact age before it is eligible for reconciliation.
+    pub stale_after: Duration,
+
+    /// Discover eligible artifacts without removing them.
+    pub dry_run: bool,
+}
+
+/// Result of reconciling backend-owned image-store residue.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VmImageStoreReconcileReport {
+    /// Stale artifacts that were safe to remove at inspection time.
+    pub candidates: Vec<PathBuf>,
+
+    /// Candidate artifacts removed by a non-dry-run reconciliation.
+    pub removed: Vec<PathBuf>,
+
+    /// Artifacts that could not be inspected or removed.
+    ///
+    /// Backends report per-artifact failures here so successful cleanup of
+    /// other candidates is not lost when one directory entry is inaccessible.
+    pub failures: Vec<VmImageStoreReconcileFailure>,
+}
+
+/// Failure encountered while reconciling one backend-owned image artifact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VmImageStoreReconcileFailure {
+    /// Artifact path whose inspection or removal failed.
+    pub path: PathBuf,
+
+    /// Human-readable backend error.
+    pub error: String,
+}
+
 impl VmImageSize {
     /// Return `true` when the backend did not expose either size.
     pub fn is_empty(self) -> bool {
@@ -436,6 +477,21 @@ pub trait VmOrchestrator: Send + Sync {
     fn delete_image(&self, image: &str) -> Result<(), VmError> {
         let _ = image;
         Err(VmError::NotAvailable(self.id()))
+    }
+
+    /// Reconcile stale temporary artifacts in the backend's image store.
+    ///
+    /// The default reports no residue. Implementations must limit discovery to
+    /// artifacts whose naming and location prove backend ownership, enforce
+    /// [`VmImageStoreReconcileOptions::stale_after`], and acquire the same
+    /// native lock used by image mutation before reporting or deleting a
+    /// candidate.
+    fn reconcile_image_store(
+        &self,
+        options: VmImageStoreReconcileOptions,
+    ) -> Result<VmImageStoreReconcileReport, VmError> {
+        let _ = options;
+        Ok(VmImageStoreReconcileReport::default())
     }
 
     /// Create a new VM from an image.

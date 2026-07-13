@@ -4896,6 +4896,16 @@
          deleted, or left pending according to active refs/provider state. Live
          process crash/fault-injection during real Docker/QEMU/cloud builds
          remains outstanding.
+       - Partial: a real 2026-07-09 host crash left a 22 GiB allocated
+         (58,561,593,344-byte logical) hidden QEMU finalization artifact in the
+         production =~/.ah-vm/qemu/images= store. The production
+         =ah vm gc --orchestrator qemu --dry-run --json= path now reports that
+         exact stale artifact as one backend-owned interrupted image operation
+         with zero reconciliation failures and does not mutate it in dry-run.
+         Apply mode uses the same destination-alias advisory lock held by live
+         finalize/import/tag operations before deleting. Automated process
+         crash injection and an apply run against this retained forensic
+         artifact remain outstanding.
      - [-] WebUI/TUI/API validation: artifact status, build progress, selected artifact, and GC status are visible
        - Partial: REST branch-maintenance status exposes the completed build
          result and artifact; the Task Details ViewModel preserves
@@ -5257,6 +5267,34 @@
        command: cargo fmt --check --package acp-client-runs-scenario
        status: passed
 
+     - test_name: qemu_reconcile_removes_only_stale_unlocked_finalization_residue
+       description: QEMU image-store reconciliation recognizes the exact live-crash finalization filename plus import/tag temp artifacts, enforces the stale-age threshold, preserves active lock holders and malformed lookalikes, reports per-artifact lock failures without hiding successful cleanup, leaves dry-run candidates untouched, removes eligible artifacts after lock release, and preserves persistent flock inodes
+       test_type: focused production-backend filesystem/locking regression
+       mocks: temporary QEMU image store only; real filesystem metadata, advisory locks, filename parser, and removal path
+       command: just test-rust-single qemu_reconcile_removes_only_stale_unlocked_finalization_residue
+       status: passed 1/1 on 2026-07-13
+
+     - test_name: run_vm_gc_reconciles_backend_owned_image_store_residue / run_vm_gc_rejects_invalid_age_before_reconciling_image_store
+       description: CLI GC reports backend-owned residue and per-path failures in JSON, distinguishes image and residue counts, preserves dry-run state, removes apply candidates, reports post-cleanup state, and rejects malformed age arguments before invoking side-effecting reconciliation
+       test_type: focused deterministic CLI GC regressions
+       mocks: ah-vm MockVmOrchestrator with stateful residue and per-path failure reports
+       command: just test-rust-single run_vm_gc_reconciles_backend_owned_image_store_residue; just test-rust-single run_vm_gc_rejects_invalid_age_before_reconciling_image_store; just test-rust-single run_vm_gc
+       status: passed individually and as part of the 6/6 matching CLI GC group on 2026-07-13
+
+     - test_name: ah-vm backend compatibility after image-store reconciliation hook
+       description: The default-compatible VmOrchestrator reconciliation hook and QEMU implementation preserve all existing backend behavior
+       test_type: package suite
+       mocks: mixed existing backend unit/integration fixtures; no graceful skip is used as evidence for this cleanup fix
+       command: just test-rust-package ah-vm
+       status: passed 173/173 on 2026-07-13
+
+     - test_name: production_qemu_gc_detects_real_host_crash_residue
+       description: The built production CLI scans the real QEMU image store and reports the retained 2026-07-09 host-crash artifact as exactly one stale interrupted image-operation candidate with no deletion and no reconciliation failure
+       test_type: live production-path dry-run
+       mocks: none
+       command: target/debug/ah vm gc --orchestrator qemu --dry-run --json
+       status: passed on 2026-07-13; candidate_count=1, image_store_residue_candidate_count=1, deleted_count=0, failure_count=0, and the 22 GiB allocated artifact remained unchanged
+
 *** Key Source Files
      - tests/integration/starting_points_devcontainer.rs
      - tests/integration/starting_points_vm.rs
@@ -5269,6 +5307,9 @@
      - tests/mock-cloud/
      - crates/ah-cli/src/browser.rs
      - crates/ah-cli/src/browser_playwright_runtime.js
+     - crates/ah-vm/src/orchestrator.rs
+     - crates/ah-vm/src/backends/qemu_kvm.rs
+     - crates/ah-vm/src/mock.rs
      - crates/ah-rest-server/src/mock_control.rs
      - webui/e2e-tests/tests/complete-rest-m66-task-details-starting-points.spec.ts
      - webui/e2e-tests/tests/complete-rest-m66-task-details-ah-browser.spec.ts
@@ -5336,6 +5377,15 @@
        regressions for interrupted local and cloud image builds. These use
        fake provider surfaces plus SQLite stores, so they verify reconciliation
        behavior without requiring live Docker/QEMU/cloud resources.
+     - QEMU backend-owned image-store reconciliation is now part of production
+       =ah vm gc=. It discovers only exact AH alias-update temp names for
+       finalize/import/tag operations, waits until artifacts are at least one
+       hour old, acquires the destination alias's nonblocking advisory lock
+       before reporting or deleting, preserves active operations and persistent
+       lock inodes, and returns per-path failures without discarding successful
+       cleanup accounting. GC validates =--older-than= before invoking this
+       side-effecting hook. A retained 22 GiB artifact from a real host crash is
+       detected through the production JSON dry-run path.
      - Live devcontainer task-launch coverage now exercises the production
        REST client handoff path against a retained image-backed target that
        runs the real AH binary/server from the local test build. The target
@@ -5380,8 +5430,10 @@
      - Add live crash/fault-injection E2E coverage proving interrupted local
        Docker/QEMU image builds and live cloud image builds leave no
        unreconciled images/intents. Current coverage proves the deterministic
-       GC reconciliation route with fakes/SQLite, not OS-process crashes during
-       live provider mutation.
+       GC reconciliation route with fakes/SQLite and proves production QEMU GC
+       detects a retained artifact from a real host crash, but it does not yet
+       automate OS-process crashes during live provider mutation or verify
+       Docker/cloud native residue cleanup under those crashes.
      - Extend live WebUI/TUI validation to inspect artifact status, selected
        artifact, branch-maintenance build progress, and the read-only image GC
        status while sessions are running.
