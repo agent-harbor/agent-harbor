@@ -4329,6 +4329,114 @@ pub struct ExtrasRequest {
 }
 
 // =============================================================================
+// Extras management REST surface (EX5) — `/api/v1/extras`
+// =============================================================================
+// The list/info/add/remove/install management endpoints used by the CLI, GUI,
+// and Marketplace. See `specs/Public/Extras.md` §"REST surface". The scope of an
+// `add`/`remove` is the config scope its `[extras] default` edit lands in
+// (`user` | `repo` | `repo-user`); the workspace scopes are untrusted and
+// surface the EX3 monotonic policy floor.
+
+/// A single MCP server contributed by an Extra, summarized for `ExtraInfo`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExtraMcpServerInfo {
+    /// The MCP server name (the key the translator materializes it under).
+    pub name: String,
+    /// The transport: `stdio`, `local`, `http`, or `sse`.
+    pub transport: String,
+}
+
+/// A single credential an Extra requires, summarized for `ExtraInfo`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExtraCredentialInfo {
+    /// The credential name (the vault key it is looked up under).
+    pub name: String,
+    /// The credential kind (e.g. `bearer_token`, `api_key`).
+    pub kind: String,
+}
+
+/// An Extra's parsed manifest summary — the payload of `GET /api/v1/extras/{name}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExtraInfo {
+    /// The Extra name.
+    pub name: String,
+    /// The semantic version string.
+    pub version: String,
+    /// One-line human-readable description.
+    pub description: String,
+    /// Whether the Extra is security-critical (grants secret/MCP/plugin access →
+    /// obeys the monotonic policy floor).
+    pub privileged: bool,
+    /// The Extra's content address (blake3 over the manifest + payload).
+    pub content_address: String,
+    /// Skill payload paths (relative to the Extra root).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    /// MCP servers contributed by the Extra.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<ExtraMcpServerInfo>,
+    /// Credentials the Extra requires from the vault.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credentials: Vec<ExtraCredentialInfo>,
+    /// Plugin names the Extra installs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<String>,
+}
+
+/// Response for `GET /api/v1/extras`: the effective default set + installed store.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExtrasListResponse {
+    /// The effective layered default set (after the monotonic policy floor).
+    pub default: Vec<String>,
+    /// Extra names installed in the local store.
+    pub installed: Vec<String>,
+    /// Diagnostics for privileged grants clamped by the policy floor.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clamped: Vec<String>,
+}
+
+/// Request for `POST /api/v1/extras` (add) and `POST /api/v1/extras/install`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AddExtraRequest {
+    /// The Extra reference to add: `name` (add) or `name[@version]` (install).
+    pub name: String,
+    /// The config scope to edit: `user` (default), `repo`, or `repo-user`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// A local source directory to add-from-file into the store before enabling
+    /// (the add-from-file primitive the Marketplace install reduces to).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+}
+
+/// Response for a management mutation (`add` / `remove` / `install`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExtrasMutationResponse {
+    /// The scope that was edited (`user` | `repo` | `repo-user`).
+    pub scope: String,
+    /// The Extra reference that was added/removed.
+    pub reference: String,
+    /// The resulting `[extras] default` list at the edited scope.
+    pub default: Vec<String>,
+    /// An honest warning when a privileged Extra is added at an untrusted scope
+    /// (the monotonic policy floor may clamp it at launch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_warning: Option<String>,
+}
+
+// =============================================================================
 // Task API Types (Long-Horizon Task Execution)
 // =============================================================================
 // These types support the long-horizon loop driver's Task management endpoints.

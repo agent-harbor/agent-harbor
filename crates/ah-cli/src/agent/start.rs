@@ -4749,11 +4749,12 @@ impl AgentStartArgs {
 
     /// Directories searched for Extra source trees (`<root>/<name>/extra.toml`),
     /// rooted at the AH home's `extras/` directory (honoring `AH_HOME`).
+    ///
+    /// Shares one definition with the `ah extras` CLI
+    /// ([`crate::extras::extras_store_roots`]) so the store contract does not
+    /// diverge between the launch path and the management commands.
     fn extras_store_roots(&self) -> Vec<PathBuf> {
-        let base = std::env::var("AH_HOME").map(PathBuf::from).unwrap_or_else(|_| {
-            dirs::config_dir().unwrap_or_else(|| PathBuf::from("/tmp")).join("agent-harbor")
-        });
-        vec![base.join("extras")]
+        crate::extras::extras_store_roots()
     }
 
     /// Build AgentLaunchConfig from command line arguments

@@ -1,0 +1,436 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The Extras management service: pure, data-returning operations shared by the
+//! `ah extras` CLI and the REST surface (`/api/v1/extras`), so the two never
+//! diverge.
+//!
+//! Nothing here prints; callers render the returned data (human text, `--json`,
+//! or a REST contract type). `add`/`install` reduce to the add-from-file
+//! primitive ([`crate::load_extra`]); edits land in the `[extras] default` set
+//! at the chosen config scope via an array-aware read-modify-write; and the EX3
+//! monotonic policy floor ([`crate::floor`]) composes the effective set.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use config_core::paths::Paths;
+use config_core::provenance::Provenance;
+
+use crate::floor::{
+    compose_layered_default_with_floor, layered_default_contributions, ref_identity,
+};
+use crate::store::{DirExtraStore, ExtraStore, extras_store_root, extras_store_roots, ref_name};
+use crate::{Extra, ExtraRef, load_extra};
+
+/// The config scope an `add`/`remove` edits (`user` | `repo` | `repo-user`).
+/// The workspace scopes (`repo`/`repo-user`) are untrusted and surface the EX3
+/// monotonic policy floor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ExtrasScope {
+    /// The per-user config (`$AH_HOME/config.toml`) — the default.
+    #[default]
+    User,
+    /// The repository config (`.agents/config.toml`) — untrusted (policy floor).
+    Repo,
+    /// The per-user repository config (`.agents/config.user.toml`) — untrusted.
+    RepoUser,
+}
+
+impl ExtrasScope {
+    /// The scope token (`user` | `repo` | `repo-user`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExtrasScope::User => "user",
+            ExtrasScope::Repo => "repo",
+            ExtrasScope::RepoUser => "repo-user",
+        }
+    }
+
+    /// Whether this is an untrusted workspace scope (policy floor applies).
+    pub fn is_untrusted(self) -> bool {
+        matches!(self, ExtrasScope::Repo | ExtrasScope::RepoUser)
+    }
+
+    /// Parse a scope token (`user` | `repo` | `repo-user`).
+    pub fn parse(token: &str) -> Result<Self> {
+        match token {
+            "user" => Ok(ExtrasScope::User),
+            "repo" => Ok(ExtrasScope::Repo),
+            "repo-user" => Ok(ExtrasScope::RepoUser),
+            other => bail!("unsupported scope '{other}'; expected user, repo, or repo-user"),
+        }
+    }
+
+    /// The config file a write at this scope lands in.
+    fn config_path(self, paths: &Paths) -> Result<PathBuf> {
+        match self {
+            ExtrasScope::User => Ok(paths.user.clone()),
+            ExtrasScope::Repo => paths
+                .repo
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("repo scope is unavailable outside a repository")),
+            ExtrasScope::RepoUser => paths.repo_user.clone().ok_or_else(|| {
+                anyhow::anyhow!("repo-user scope is unavailable outside a repository")
+            }),
+        }
+    }
+}
+
+/// A parsed Extra manifest summary (the `info` payload).
+#[derive(Debug, Clone)]
+pub struct ExtraInfoData {
+    /// The Extra name.
+    pub name: String,
+    /// The semantic version string.
+    pub version: String,
+    /// One-line description.
+    pub description: String,
+    /// Whether the Extra is security-critical (grants secret/MCP/plugin access).
+    pub privileged: bool,
+    /// The blake3 content address over the manifest + payload.
+    pub content_address: String,
+    /// Skill payload paths.
+    pub skills: Vec<String>,
+    /// MCP servers as `(name, transport)`.
+    pub mcp_servers: Vec<(String, String)>,
+    /// Required credentials as `(name, kind)`.
+    pub credentials: Vec<(String, String)>,
+    /// Plugin names.
+    pub plugins: Vec<String>,
+}
+
+impl ExtraInfoData {
+    fn from_extra(extra: &Extra) -> Self {
+        let manifest = &extra.manifest;
+        ExtraInfoData {
+            name: manifest.name.clone(),
+            version: manifest.version.clone(),
+            description: manifest.description.clone(),
+            privileged: extra.is_privileged(),
+            content_address: extra.content_address().to_string(),
+            skills: manifest.skills.iter().map(|s| s.path.clone()).collect(),
+            mcp_servers: manifest
+                .mcp_servers
+                .iter()
+                .map(|m| {
+                    (
+                        m.name.clone(),
+                        format!("{:?}", m.transport_type).to_lowercase(),
+                    )
+                })
+                .collect(),
+            credentials: manifest
+                .credentials
+                .iter()
+                .map(|c| (c.name.clone(), format!("{:?}", c.kind).to_lowercase()))
+                .collect(),
+            plugins: manifest.plugins.iter().map(|p| p.name.clone()).collect(),
+        }
+    }
+}
+
+/// The effective default set, floor-clamped, plus the clamp diagnostics.
+#[derive(Debug, Clone, Default)]
+pub struct DefaultSet {
+    /// The effective layered default after the monotonic policy floor.
+    pub effective: Vec<String>,
+    /// Human-readable clamp diagnostics.
+    pub clamped: Vec<String>,
+}
+
+/// The result of a mutating operation (`add`/`remove`/`install`).
+#[derive(Debug, Clone, Default)]
+pub struct MutationOutcome {
+    /// The resulting `[extras] default` list at the edited scope.
+    pub default: Vec<String>,
+    /// An honest warning when a privileged Extra is added at an untrusted scope
+    /// (the EX3 monotonic policy floor may clamp it at launch).
+    pub floor_warning: Option<String>,
+}
+
+/// Compose the floor-clamped effective layered default from the resolved
+/// config's provenance.
+pub fn effective_default(provenance: &Provenance) -> DefaultSet {
+    let per_scope = layered_default_contributions(provenance);
+    let store = DirExtraStore::new(extras_store_roots());
+    let composed = compose_layered_default_with_floor(&per_scope, |reference| {
+        store
+            .extra_dir(&ref_name(reference))
+            .and_then(|dir| load_extra(&dir).ok())
+            .map(|e| e.is_privileged())
+    });
+    DefaultSet {
+        effective: composed.effective,
+        clamped: composed.clamped.iter().map(|d| d.reason.clone()).collect(),
+    }
+}
+
+/// Extra names installed in the local store (`<root>/<name>/extra.toml`).
+pub fn installed_extras() -> Vec<String> {
+    let mut names = Vec::new();
+    for root in extras_store_roots() {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry.path().join("extra.toml").is_file() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if !names.iter().any(|n| n == name) {
+                        names.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+/// Locate an Extra's source directory in the local store.
+pub fn store_dir_for(name: &str) -> Option<PathBuf> {
+    DirExtraStore::new(extras_store_roots()).extra_dir(name)
+}
+
+/// Load and summarize an installed Extra's manifest.
+pub fn extra_info(name: &str) -> Result<ExtraInfoData> {
+    let dir = store_dir_for(name).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Extra '{name}' is not installed in the local store ({}); add it with \
+             `ah extras add {name} --from <path>`",
+            extras_store_root().display()
+        )
+    })?;
+    let extra = load_extra(&dir)
+        .with_context(|| format!("failed to load Extra '{name}' from {}", dir.display()))?;
+    Ok(ExtraInfoData::from_extra(&extra))
+}
+
+/// Recursively copy an Extra source tree into the store at `dst`, replacing any
+/// existing tree so a re-add is idempotent.
+fn materialize_into_store(src: &Path, dst: &Path) -> Result<()> {
+    if src == dst {
+        return Ok(());
+    }
+    if dst.exists() {
+        std::fs::remove_dir_all(dst)
+            .with_context(|| format!("failed to clear existing store dir {}", dst.display()))?;
+    }
+    copy_dir_recursive(src, dst)
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    std::fs::create_dir_all(dst).with_context(|| format!("failed to create {}", dst.display()))?;
+    for entry in
+        std::fs::read_dir(src).with_context(|| format!("failed to read {}", src.display()))?
+    {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else {
+            std::fs::copy(&from, &to).with_context(|| {
+                format!("failed to copy {} -> {}", from.display(), to.display())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// The shared add-from-file path: validate the source with [`load_extra`],
+/// materialize it into the store under `name`, and return the loaded Extra.
+fn add_from_file(name: &str, from: &Path) -> Result<Extra> {
+    let extra = load_extra(from)
+        .with_context(|| format!("failed to load Extra from {}", from.display()))?;
+    if extra.manifest.name != name {
+        bail!(
+            "Extra manifest name '{}' does not match the requested name '{name}' \
+             (the store key and the `[extras] default` reference must agree)",
+            extra.manifest.name
+        );
+    }
+    let dst = extras_store_root().join(name);
+    materialize_into_store(from, &dst)?;
+    Ok(extra)
+}
+
+/// Build the honest floor warning for a privileged Extra added at an untrusted
+/// scope, or `None` when it does not apply.
+fn floor_warning(scope: ExtrasScope, privileged: bool, name: &str) -> Option<String> {
+    if scope.is_untrusted() && privileged {
+        Some(format!(
+            "Extra '{name}' is privileged (grants secret/MCP/plugin access) and is being added at \
+             the untrusted '{}' scope. The monotonic policy floor may CLAMP this grant at launch \
+             unless a trusted (user/system) scope already permits it. See `ah config \
+             --explain-security`.",
+            scope.as_str()
+        ))
+    } else {
+        None
+    }
+}
+
+/// Array-aware read-modify-write of the `[extras] default` list in a single
+/// scope's config file. De-duplicates by Extra **name identity** (a bare `name`
+/// and a pinned `name@version` are the same Extra), then either appends
+/// `element` (`add = true`) or drops every entry sharing its identity
+/// (`add = false`). When the resulting list is empty the key is removed entirely
+/// rather than leaving a `default = []` that would wholesale-clear lower scopes
+/// on merge. Returns the resulting list.
+pub fn write_extras_default(
+    scope: ExtrasScope,
+    paths: &Paths,
+    element: &str,
+    add: bool,
+) -> Result<Vec<String>> {
+    let path = scope.config_path(paths)?;
+
+    let mut document = if path.exists() {
+        let content = std::fs::read_to_string(&path)
+            .with_context(|| format!("failed to read config '{}'", path.display()))?;
+        if content.trim().is_empty() {
+            toml::Value::Table(Default::default())
+        } else {
+            content
+                .parse::<toml::Value>()
+                .with_context(|| format!("failed to parse config '{}'", path.display()))?
+        }
+    } else {
+        toml::Value::Table(Default::default())
+    };
+
+    let identity = ref_identity(element);
+    let mut array: Vec<toml::Value> = document
+        .get("extras")
+        .and_then(|e| e.get("default"))
+        .and_then(|d| d.as_array())
+        .cloned()
+        .unwrap_or_default();
+    array.retain(|value| {
+        value.as_str().map(|entry| ref_identity(entry) != identity).unwrap_or(true)
+    });
+    if add {
+        array.push(toml::Value::String(element.to_string()));
+    }
+
+    let result: Vec<String> =
+        array.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect();
+
+    // Ensure the `[extras]` table exists, then set/remove `default`.
+    let table = document
+        .as_table_mut()
+        .ok_or_else(|| anyhow::anyhow!("config root of '{}' is not a table", path.display()))?;
+    let extras = table
+        .entry("extras".to_string())
+        .or_insert_with(|| toml::Value::Table(Default::default()));
+    let extras_table = extras
+        .as_table_mut()
+        .ok_or_else(|| anyhow::anyhow!("[extras] in '{}' is not a table", path.display()))?;
+    if array.is_empty() {
+        extras_table.remove("default");
+    } else {
+        extras_table.insert("default".to_string(), toml::Value::Array(array));
+    }
+
+    let rendered = toml::to_string_pretty(&document)
+        .with_context(|| format!("failed to serialize config '{}'", path.display()))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create config dir '{}'", parent.display()))?;
+    }
+    std::fs::write(&path, rendered)
+        .with_context(|| format!("failed to write config '{}'", path.display()))?;
+    Ok(result)
+}
+
+/// Add `name` to the `[extras] default` set at `scope`. When `from` is set, the
+/// tree is added-from-file into the store first; otherwise `name` must already
+/// exist in the store.
+pub fn add_extra(
+    paths: &Paths,
+    name: &str,
+    from: Option<&Path>,
+    scope: ExtrasScope,
+) -> Result<MutationOutcome> {
+    let privileged = if let Some(from) = from {
+        add_from_file(name, from)?.is_privileged()
+    } else {
+        match store_dir_for(name) {
+            Some(dir) => load_extra(&dir)
+                .with_context(|| format!("failed to load Extra '{name}' from {}", dir.display()))?
+                .is_privileged(),
+            None => bail!(
+                "Extra '{name}' is not installed in the local store; pass `--from <path>` to add \
+                 it from a local source, or `ah extras install {name}` (Marketplace — EX6)"
+            ),
+        }
+    };
+
+    let warning = floor_warning(scope, privileged, name);
+    let default = write_extras_default(scope, paths, name, true)?;
+    Ok(MutationOutcome {
+        default,
+        floor_warning: warning,
+    })
+}
+
+/// Remove `name` from the `[extras] default` set at `scope`, optionally purging
+/// the Extra's files from the store.
+pub fn remove_extra(
+    paths: &Paths,
+    name: &str,
+    scope: ExtrasScope,
+    purge: bool,
+) -> Result<Vec<String>> {
+    let default = write_extras_default(scope, paths, name, false)?;
+    if purge {
+        if let Some(dir) = store_dir_for(name) {
+            std::fs::remove_dir_all(&dir)
+                .with_context(|| format!("failed to purge store dir {}", dir.display()))?;
+        }
+    }
+    Ok(default)
+}
+
+/// Install `spec` (`name[@version]`). For EX5a the Marketplace fetch is deferred
+/// to EX6, so a local `from` source is required; the pinned `name@version` (or
+/// bare `name`) is added to the default set over the same add-from-file path.
+pub fn install_extra(
+    paths: &Paths,
+    spec: &str,
+    from: Option<&Path>,
+    scope: ExtrasScope,
+) -> Result<MutationOutcome> {
+    let reference = spec
+        .parse::<ExtraRef>()
+        .map_err(|err| anyhow::anyhow!("invalid Extra reference '{spec}': {err}"))?;
+    let name = reference.name.clone();
+
+    let Some(from) = from else {
+        bail!(
+            "Marketplace fetch is not yet available (delivered in EX6). Provide `--from <path>` to \
+             install '{spec}' from a local source — `install` reduces to the same add-from-file \
+             path as `ah extras add --from`."
+        );
+    };
+
+    let privileged = add_from_file(&name, from)?.is_privileged();
+    let warning = floor_warning(scope, privileged, &name);
+    let default = write_extras_default(scope, paths, spec, true)?;
+    Ok(MutationOutcome {
+        default,
+        floor_warning: warning,
+    })
+}
+
+/// Validate an Extra tree for publish, then report that the Marketplace publish
+/// path is delivered in EX6. Returns `Err` so callers surface it honestly.
+pub fn publish_extra(path: &Path) -> Result<()> {
+    let _ = load_extra(path)
+        .with_context(|| format!("failed to load Extra from {}", path.display()))?;
+    bail!(
+        "`ah extras publish` is not implemented in EX5: the Marketplace publish path — gated by the \
+         `publication.approve` grant — is delivered in EX6 (see specs/Public/Extras.milestones.org)"
+    )
+}

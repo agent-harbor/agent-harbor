@@ -15,6 +15,15 @@ repository.workspace = true
 # server declaration parses identically to the rest of the codebase.
 ah-domain-types = { workspace = true }
 
+# The layered-defaults floor + management service participate in the same
+# config precedence/provenance the CLI and REST server merge, so both consumers
+# share one definition (no duplicated security-critical floor logic).
+anyhow = { workspace = true }
+config-core = { workspace = true }
+
+# Resolve `$AH_HOME`/platform config dir for the on-disk Extra store root.
+dirs = { workspace = true }
+
 # Manifests are TOML; serde + toml handle the round-trip. serde_json is used
 # for canonical debugging/round-trip helpers in tests.
 serde = { workspace = true, features = ["derive"] }

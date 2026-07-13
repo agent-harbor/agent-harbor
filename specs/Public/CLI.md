@@ -2198,13 +2198,18 @@ SUBCOMMANDS
   list                          List available and default-enabled Extras (by scope).
   info <NAME>                   Show an Extra's manifest: skills, MCP servers,
                                 plugins, required credentials, declared capabilities.
-  add <NAME> [--from <PATH>]    Add an Extra to the default set at the current
-                                scope. `--from <PATH>` adds from a local
+  add <NAME> [--from <PATH>]    Add an Extra to the default set at the chosen
+                                scope (`--scope <user|repo|repo-user>`, default
+                                `user`). `--from <PATH>` adds from a local
                                 file/directory (the primitive the Marketplace
                                 install reduces to).
-  remove <NAME>                 Remove an Extra from the default set.
+  remove <NAME>                 Remove an Extra from the default set at the
+                                chosen scope (`--scope`, default `user`).
   install <NAME>[@<VERSION>]    Fetch a signed Extra from the Marketplace, verify
                                 it, and add it (reduces to add-from-file).
+                                Until the Marketplace lands (EX6), pass
+                                `--from <PATH>` to install from a local source
+                                over the same add-from-file path.
   publish <PATH>                Publish an Extra to the Marketplace
                                 (requires the `publication.approve` grant).
 

@@ -42,7 +42,7 @@ use ah_agents::extras_translate::{
 };
 use ah_agents::traits::AgentLaunchConfig;
 use ah_domain_types::AgentSoftware;
-use ah_extras::{Extra, ExtraRef, InjectTarget, load_extra};
+use ah_extras::{Extra, InjectTarget, load_extra};
 use ah_vault::Vault;
 use anyhow::{Context, Result, anyhow, bail};
 use config_core::Scope;
@@ -50,49 +50,11 @@ use serde::Serialize;
 
 use crate::extras_resolve::{compose_layered_default_with_floor, resolve_extras};
 
-/// Locates an Extra's on-disk source directory (an `extra.toml` plus its
-/// payload) by reference name. In production this is a filesystem store rooted
-/// at the AH home's `extras/` directory; tests supply an in-memory or temp-dir
-/// implementation.
-pub trait ExtraStore {
-    /// The directory containing `<name>/extra.toml`, or `None` when this store
-    /// has no Extra by that name.
-    fn extra_dir(&self, name: &str) -> Option<PathBuf>;
-}
-
-/// A filesystem [`ExtraStore`]: an Extra named `foo` lives at
-/// `<root>/foo/extra.toml`, searched across the configured roots in order.
-pub struct DirExtraStore {
-    roots: Vec<PathBuf>,
-}
-
-impl DirExtraStore {
-    /// Build a store searching the given roots (highest priority first).
-    pub fn new(roots: Vec<PathBuf>) -> Self {
-        Self { roots }
-    }
-}
-
-impl ExtraStore for DirExtraStore {
-    fn extra_dir(&self, name: &str) -> Option<PathBuf> {
-        for root in &self.roots {
-            let dir = root.join(name);
-            if dir.join("extra.toml").is_file() {
-                return Some(dir);
-            }
-        }
-        None
-    }
-}
-
-/// The name identity of an Extra reference (`name` from `name[@version]`),
-/// falling back to the trimmed raw string when it does not parse.
-fn ref_name(reference: &str) -> String {
-    reference
-        .parse::<ExtraRef>()
-        .map(|parsed| parsed.name)
-        .unwrap_or_else(|_| reference.trim().to_string())
-}
+// The on-disk Extra store (the `ExtraStore` trait + `DirExtraStore`) and the
+// `name[@version]` identity helper now live in `ah_extras::store` so the launch
+// path, the `ah extras` CLI, and the REST server share one store contract.
+use ah_extras::store::ref_name;
+pub use ah_extras::store::{DirExtraStore, ExtraStore};
 
 /// One resolved, loaded Extra plus the directory it was loaded from.
 #[derive(Clone, Debug)]

@@ -1781,7 +1781,10 @@ name = "ah-extras"
 version = "0.4.0"
 dependencies = [
  "ah-domain-types",
+ "anyhow",
  "blake3",
+ "config-core",
+ "dirs 5.0.1",
  "serde",
  "serde_json",
  "tempfile",
@@ -2711,6 +2714,7 @@ dependencies = [
  "ah-devcontainer",
  "ah-domain-types",
  "ah-executor-control-proto",
+ "ah-extras",
  "ah-followerd",
  "ah-fs-snapshots",
  "ah-fs-snapshots-traits",
@@ -2749,6 +2753,7 @@ dependencies = [
  "chrono",
  "ci-skip-tracker",
  "clap",
+ "config-core",
  "dashmap 6.2.1",
  "data-encoding",
  "dirs 5.0.1",

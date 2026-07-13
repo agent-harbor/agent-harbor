@@ -33,6 +33,7 @@ pub mod editor;
 pub mod editor_mux;
 pub mod enroll;
 pub mod executor;
+pub mod extras;
 pub mod extras_resolve;
 pub mod feedback_cmd;
 pub mod gc;
@@ -286,6 +287,9 @@ pub enum Commands {
     Logout(logout::LogoutArgs),
     /// Credential management commands
     Credentials(credentials::CredentialsArgs),
+    /// Manage Extras — named bundles of skills + MCP servers + plugins + the
+    /// credentials they require (`ah extras list|info|add|remove|install|publish`).
+    Extras(extras::ExtrasArgs),
     /// Browser profile management commands
     #[command(name = "browser-profiles")]
     BrowserProfiles(browser_profiles::BrowserProfilesArgs),
@@ -573,6 +577,7 @@ impl Cli {
             Some(Commands::Login(_)) => {}
             Some(Commands::Logout(_)) => {}
             Some(Commands::Credentials(_)) => {}
+            Some(Commands::Extras(_)) => {}
             Some(Commands::BrowserProfiles(_)) => {}
             Some(Commands::Browser(_)) => {}
             Some(Commands::Daemon(_)) => {}

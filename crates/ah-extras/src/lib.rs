@@ -30,11 +30,15 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod floor;
+pub mod manage;
 pub mod resolver;
 pub mod schema;
+pub mod store;
 
 pub use resolver::{EffectiveExtraSet, ExtraRef, resolve};
 pub use schema::{
     Credential, CredentialKind, Extra, ExtraError, ExtraManifest, InjectTarget, McpServer, Plugin,
     Requires, Skill, VersionIdentity, load_extra,
 };
+pub use store::{DirExtraStore, ExtraStore, extras_store_root, extras_store_roots};

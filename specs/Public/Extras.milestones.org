@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: EX0–EX4 have landed; **EX4 is now `completed`**. EX4a wired the EX1 vault + EX2a translator + EX3 effective-set resolver into the live LOCAL-launch path in `crates/ah-cli` (the `extras_launch.rs` seam in `AgentStartArgs::run`: fail-closed resolve under the EX3 floor → materialize per-agent artifacts + fold skills/MCP into `AgentLaunchConfig` → inject each `ah-extra-credential:<name>` placeholder from the vault → record provenance → RAII teardown; `--with`/`--without` thread through `into_agent_start_args`). **EX4b landed the FLAGSHIP** `e2e_extra_live_in_real_session_via_llm_proxy` (`tests/e2e-tests/acp-client-runs-scenario/tests/extras_live_launch.rs`): it drives the REAL `ah <agent>` binary end-to-end through the LLM API Proxy against a test vault, matrixed across Codex / Claude Code / OpenCode (all 3 PASSED, verified across 4 consecutive runs). Every cell asserts the launch-machinery guarantees over the real `ah` launch (effective set resolved + provenance, credential injected without tripping fail-closed, secret absent from the repo tree, `--without` removal); the MCP-capable Claude Code cell proves the load-bearing model-facing chain (fixture MCP tool in the proxy-captured `tools`, `.mcp.json` materialized, the injected `figma-pat` observed by the agent-spawned MCP, `--without` removes the tool). The per-agent HOME-relative materialization gap that once blocked EX4 is FIXED (`CodexAgent::prepare_launch` materializes the Extra skill + MCP config into the isolated `CODEX_HOME` Codex reads; the flagship's Codex cell deterministically proves this and that Codex consumes that home) AND the Codex model-facing skill surface is now a DETERMINISTIC HARD ASSERTION: the Extra skill's name + description surface in the model instruction surface of a real proxy-captured request (the on-disk skill catalog, rendered into a developer block). The earlier "collaboration nondeterminism" concern was diagnosed to ground: the meta-tool tool set (`exec`/`wait`/`request_user_input`/`collaboration`) is MODEL-forced by `gpt-5.6-sol` metadata and is NOT disableable by a supported flat-single-agent config (`--disable multi_agent`/`multi_agent_v2` do not remove it — model metadata overrides features for a top-level `codex exec`), so the shared production launcher is intentionally left unchanged; but the skill catalog lives in the INSTRUCTION surface (loaded synchronously at session init, no async race) and surfaces deterministically. The apparent nondeterminism was an artifact of a first-developer-block-only extractor (`extract_system_prompt` now concatenates every system/developer/instruction block). Genuinely-deferred non-blocking follow-ups remain tracked (teardown on the foreground exec/exit path; remote-executor `<agent>-setup` delivery; a real keychain/file injector). Next: **EX5** (CLI/GUI surface), then **EX6/EX7** (Marketplace, trust/sandboxing).
+  :next_steps: EX0–EX4 have landed; **EX4 is now `completed`**. EX4a wired the EX1 vault + EX2a translator + EX3 effective-set resolver into the live LOCAL-launch path in `crates/ah-cli` (the `extras_launch.rs` seam in `AgentStartArgs::run`: fail-closed resolve under the EX3 floor → materialize per-agent artifacts + fold skills/MCP into `AgentLaunchConfig` → inject each `ah-extra-credential:<name>` placeholder from the vault → record provenance → RAII teardown; `--with`/`--without` thread through `into_agent_start_args`). **EX4b landed the FLAGSHIP** `e2e_extra_live_in_real_session_via_llm_proxy` (`tests/e2e-tests/acp-client-runs-scenario/tests/extras_live_launch.rs`): it drives the REAL `ah <agent>` binary end-to-end through the LLM API Proxy against a test vault, matrixed across Codex / Claude Code / OpenCode (all 3 PASSED, verified across 4 consecutive runs). Every cell asserts the launch-machinery guarantees over the real `ah` launch (effective set resolved + provenance, credential injected without tripping fail-closed, secret absent from the repo tree, `--without` removal); the MCP-capable Claude Code cell proves the load-bearing model-facing chain (fixture MCP tool in the proxy-captured `tools`, `.mcp.json` materialized, the injected `figma-pat` observed by the agent-spawned MCP, `--without` removes the tool). The per-agent HOME-relative materialization gap that once blocked EX4 is FIXED (`CodexAgent::prepare_launch` materializes the Extra skill + MCP config into the isolated `CODEX_HOME` Codex reads; the flagship's Codex cell deterministically proves this and that Codex consumes that home) AND the Codex model-facing skill surface is now a DETERMINISTIC HARD ASSERTION: the Extra skill's name + description surface in the model instruction surface of a real proxy-captured request (the on-disk skill catalog, rendered into a developer block). The earlier "collaboration nondeterminism" concern was diagnosed to ground: the meta-tool tool set (`exec`/`wait`/`request_user_input`/`collaboration`) is MODEL-forced by `gpt-5.6-sol` metadata and is NOT disableable by a supported flat-single-agent config (`--disable multi_agent`/`multi_agent_v2` do not remove it — model metadata overrides features for a top-level `codex exec`), so the shared production launcher is intentionally left unchanged; but the skill catalog lives in the INSTRUCTION surface (loaded synchronously at session init, no async race) and surfaces deterministically. The apparent nondeterminism was an artifact of a first-developer-block-only extractor (`extract_system_prompt` now concatenates every system/developer/instruction block). Genuinely-deferred non-blocking follow-ups remain tracked (teardown on the foreground exec/exit path; remote-executor `<agent>-setup` delivery; a real keychain/file injector). **EX5 is now `partially_completed` (EX5a landed).** EX5a shipped the CLI + REST management surface: the documented `ah extras list|info|add|remove|install|publish` subcommands (`--from` reduces to the EX0 `load_extra` primitive + an array-aware `[extras] default` write at the chosen scope; `install --from` shares that path; `publish` is an honest EX6 deferral), plus the `/api/v1/extras` REST endpoints with new `ah-rest-api-contract` types and a regenerated-green OpenAPI golden. Both unit verifications pass — `verify_ah_extras_subcommands` (binary-driven end-to-end over an isolated AH_HOME) and `verify_launch_flags_override_after_merge` (override-after-merge order). The reusable logic was relocated into `ah-extras` (`floor`/`store`/`manage`) so the CLI, the launch path, and the REST server share ONE definition of the security-critical floor (the CLI→rest-server dependency forbade the reverse). Next: **EX5b** (the real-agent `e2e_ah_extras_add_from_file_then_real_session_via_proxy` + the GUI/web panel), then **EX6/EX7** (Marketplace, trust/sandboxing).
   :last_updated: 2026-07-14
   :current_milestone: EX5
-  :executive_summary: EX0–EX4 complete. EX4 resolves & injects the effective Extra set at agent launch: EX4a wired the EX1 vault + EX2a translator + EX3 resolver into the live LOCAL launch at a single unit-testable seam in `AgentStartArgs::run` (`crates/ah-cli/src/agent/extras_launch.rs`) — resolve under the EX3 monotonic floor and FAIL CLOSED (before any vault access) on a withheld/missing/unresolvable Extra (no partial injection); materialize the per-agent artifacts on the local executor and fold skills/MCP into the launch config; inject each `ah-extra-credential:<name>` env placeholder to the real sealed secret (secrets land only in the child env, never the repo); record effective-set provenance (no secret); and tear down on session end via an RAII guard. EX4b landed the FLAGSHIP `e2e_extra_live_in_real_session_via_llm_proxy`, which drives the REAL `ah <agent>` binary end-to-end through the LLM API Proxy against a test vault, matrixed across Codex / Claude Code / OpenCode (all three ran and PASSED, confirmed deterministic across 4 consecutive runs): every cell proves the launch-machinery guarantees over the real `ah` launch (effective set + provenance, credential injected without tripping fail-closed, secret absent from the repo tree, `--without` removal), and the MCP-capable Claude Code cell proves the load-bearing model-facing chain — the hermetic fixture MCP tool surfaces in the proxy-captured `tools`, `.mcp.json` is materialized, the injected `figma-pat` is OBSERVED by the agent-spawned MCP (proving the secret reached the session sandbox), and `--without` removes it. The per-agent HOME-relative materialization gap that previously blocked EX4 is FIXED: `CodexAgent::prepare_launch` finalizes the isolated `CODEX_HOME` up front and materializes EVERY session artifact into it — the MCP `config.toml` (`configure_mcp_servers` targets the finalized home, not `config.home_dir/.codex`) and the Extra skills (`skills/<name>/SKILL.md` under the finalized home) — so for a host-home custom-`--llm-api` launch they land in the `codex-custom-api-homes/<uuid>` home Codex actually reads; a companion fix routes non-interactive custom-`--llm-api` launches over the plain HTTP Responses wire (auto-disabling Codex's WebSocket variant, unit-covered). The flagship's Codex cell DETERMINISTICALLY asserts the Extra skill + MCP config land in that isolated `CODEX_HOME`, that Codex CONSUMES it (Codex seeds its own `.system` skills + a `[projects]` trust entry there), AND that the skill's name + description surface in the model instruction surface of a real proxy-captured request. On Codex's current default model (`gpt-5.6-sol`) the top-level `tools` are the orchestration meta-tools (`exec`/`wait`/`request_user_input`/`collaboration`), which are MODEL-forced (chosen by `ModelInfo.multi_agent_version` + code-mode, overriding `features.multi_agent`/`multi_agent_v2` for a fresh top-level `codex exec`), so there is NO supported flat-single-agent config to pin — and none is needed: the skill catalog lives in the instruction surface (a developer block), is loaded synchronously (awaited) at session init, and surfaces deterministically. The earlier "nondeterministic omission" was an artifact of the test's first-developer-block-only extractor; `extract_system_prompt` now concatenates every system/developer/instruction block, so the later skill-catalog block is inspected and the Codex model-facing surface is a hard assertion. Background: EX0 shipped the source-format-neutral Extra model; EX1 extended the vault for named service credentials (the Figma PAT) with NO new crypto; EX2a translates one Extra into each agent's native artifacts via a version-aware capability gate, and EX2b proved (proxy-captured real-agent requests) that a materialized Extra surfaces to the model; EX3 added the precedence-participating `[extras] default` config with `--with`/`--without` + REST field and the monotonic policy floor. Remaining EX5–EX7 are planned: the CLI/GUI surface and the Extras Marketplace with trust/sandboxing.
+  :executive_summary: EX0–EX4 complete. EX4 resolves & injects the effective Extra set at agent launch: EX4a wired the EX1 vault + EX2a translator + EX3 resolver into the live LOCAL launch at a single unit-testable seam in `AgentStartArgs::run` (`crates/ah-cli/src/agent/extras_launch.rs`) — resolve under the EX3 monotonic floor and FAIL CLOSED (before any vault access) on a withheld/missing/unresolvable Extra (no partial injection); materialize the per-agent artifacts on the local executor and fold skills/MCP into the launch config; inject each `ah-extra-credential:<name>` env placeholder to the real sealed secret (secrets land only in the child env, never the repo); record effective-set provenance (no secret); and tear down on session end via an RAII guard. EX4b landed the FLAGSHIP `e2e_extra_live_in_real_session_via_llm_proxy`, which drives the REAL `ah <agent>` binary end-to-end through the LLM API Proxy against a test vault, matrixed across Codex / Claude Code / OpenCode (all three ran and PASSED, confirmed deterministic across 4 consecutive runs): every cell proves the launch-machinery guarantees over the real `ah` launch (effective set + provenance, credential injected without tripping fail-closed, secret absent from the repo tree, `--without` removal), and the MCP-capable Claude Code cell proves the load-bearing model-facing chain — the hermetic fixture MCP tool surfaces in the proxy-captured `tools`, `.mcp.json` is materialized, the injected `figma-pat` is OBSERVED by the agent-spawned MCP (proving the secret reached the session sandbox), and `--without` removes it. The per-agent HOME-relative materialization gap that previously blocked EX4 is FIXED: `CodexAgent::prepare_launch` finalizes the isolated `CODEX_HOME` up front and materializes EVERY session artifact into it — the MCP `config.toml` (`configure_mcp_servers` targets the finalized home, not `config.home_dir/.codex`) and the Extra skills (`skills/<name>/SKILL.md` under the finalized home) — so for a host-home custom-`--llm-api` launch they land in the `codex-custom-api-homes/<uuid>` home Codex actually reads; a companion fix routes non-interactive custom-`--llm-api` launches over the plain HTTP Responses wire (auto-disabling Codex's WebSocket variant, unit-covered). The flagship's Codex cell DETERMINISTICALLY asserts the Extra skill + MCP config land in that isolated `CODEX_HOME`, that Codex CONSUMES it (Codex seeds its own `.system` skills + a `[projects]` trust entry there), AND that the skill's name + description surface in the model instruction surface of a real proxy-captured request. On Codex's current default model (`gpt-5.6-sol`) the top-level `tools` are the orchestration meta-tools (`exec`/`wait`/`request_user_input`/`collaboration`), which are MODEL-forced (chosen by `ModelInfo.multi_agent_version` + code-mode, overriding `features.multi_agent`/`multi_agent_v2` for a fresh top-level `codex exec`), so there is NO supported flat-single-agent config to pin — and none is needed: the skill catalog lives in the instruction surface (a developer block), is loaded synchronously (awaited) at session init, and surfaces deterministically. The earlier "nondeterministic omission" was an artifact of the test's first-developer-block-only extractor; `extract_system_prompt` now concatenates every system/developer/instruction block, so the later skill-catalog block is inspected and the Codex model-facing surface is a hard assertion. Background: EX0 shipped the source-format-neutral Extra model; EX1 extended the vault for named service credentials (the Figma PAT) with NO new crypto; EX2a translates one Extra into each agent's native artifacts via a version-aware capability gate, and EX2b proved (proxy-captured real-agent requests) that a materialized Extra surfaces to the model; EX3 added the precedence-participating `[extras] default` config with `--with`/`--without` + REST field and the monotonic policy floor. EX5a then landed the user-facing management surface — the `ah extras` CLI (list/info/add/remove/install/publish, matching CLI.md) and the `/api/v1/extras` REST endpoints — over a single shared service relocated into `ah-extras` (`floor`/`store`/`manage`) so the CLI, launch path, and REST server never diverge on the security-critical floor; add-from-file reduces to the EX0 `load_extra` primitive plus an array-aware, dedup-by-name write of `[extras] default` at the chosen scope, and both unit verifications pass. Remaining: EX5b (the real-agent add-from-file e2e + a minimal GUI/web panel; Marketplace-browse UI awaits EX6), and EX6–EX7 (the Extras Marketplace with trust/sandboxing).
   :END:
 
 * Introduction
@@ -787,7 +787,7 @@
 
 ** EX5: CLI & GUI Surface
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: EX0 EX3 EX4
    :complexity: medium
    :END:
@@ -795,33 +795,148 @@
    The user-facing surface for managing Extras and driving the launch
    overrides, in both the CLI and the GUI/web app.
 
+   EX5a (this pass) landed the CLI + REST core with both unit
+   verifications passing. The higher-layer real-agent e2e
+   (`e2e_ah_extras_add_from_file_then_real_session_via_proxy`) and the
+   GUI/web panel remain *Outstanding* (EX5b + a Marketplace-browse UI that
+   depends on EX6).
+
 *** Deliverables
-    - [ ] `ah extras list | info <name> | add <name> [--from <path>] |
-      remove <name> | install <name>[@version]` — manage the
-      declared/default set. **`--from <path>` adds an Extra from a local
-      file/directory** (the EX0 primitive); `install` fetches from the
-      Marketplace and reduces to the same add-from-file path.
-    - [ ] Launch flags `--with <extra>` / `--without <extra>` on
-      `ah <agent>` and `ah agent start` (documented in CLI.md §20 + the
-      `ah extras` command block), plus the REST `CreateTaskRequest.extras`
-      field and the `/api/v1/extras` management endpoints
-      (list/info/add/remove/install/publish).
+    - [X] `ah extras list | info <name> | add <name> [--from <path>] |
+      remove <name> | install <name>[@version] | publish` — manage the
+      declared/default set, matching the documented CLI.md `#### ah extras`
+      surface (`ah extras [--json] <SUBCOMMAND>`, `--scope
+      <user|repo|repo-user>` on add/remove). **`--from <path>` adds an
+      Extra from a local file/directory** via the EX0 `load_extra`
+      primitive (validates + materializes the tree into
+      `$AH_HOME/extras/<name>/` AND appends the name to `[extras] default`
+      at the chosen scope through the array-aware config write);
+      `install --from` shares that exact add-from-file path (the
+      Marketplace fetch is honestly deferred to EX6); `publish` returns an
+      honest not-implemented (EX6, `publication.approve`-gated).
+    - [X] Launch flags `--with <extra>` / `--without <extra>` on
+      `ah <agent>` and `ah agent start` (landed EX3/EX4; documented in
+      CLI.md + the `ah extras` command block), plus the REST
+      `CreateTaskRequest.extras` field (EX3) and the `/api/v1/extras`
+      management endpoints (list/info/add/remove/install/publish) — new
+      `ah-rest-api-contract` types (`ExtraInfo`, `ExtrasListResponse`,
+      `AddExtraRequest`, `ExtrasMutationResponse`, …) registered in the
+      OpenAPI components (golden regenerated + green), handlers wired in
+      `ah-rest-server`, delegating to the SAME shared service the CLI uses.
     - [ ] GUI/web surface: view/edit default Extras per workspace/repo,
       toggle per-task Extras, and browse/install from the Marketplace.
+      *Outstanding* — deferred to EX5b; the Marketplace-browse half depends
+      on EX6.
 
 *** Verification
     - test_name: verify_ah_extras_subcommands
-      description: Lowest layer — `ah extras add [--from <path>] / remove / list / info` edit and report the layered default set at the correct scope (argv + resolver unit tests).
-      status: pending
-      notes: crates/ah-cli unit tests over the extras subcommands.
+      file: crates/ah-cli/tests/extras_cli_subcommands.rs
+      description: Lowest layer — drives the REAL `ah extras add [--from <path>] / remove / list / info / install` binary against an isolated AH_HOME: `add --from` lands the store tree (`$AH_HOME/extras/<name>/extra.toml` + payload) AND appends the name to `[extras] default` at the (user) scope; a second add extends the set in order; re-adding dedups by name; `list --json` reports the effective default set + the installed store; `info --json` reports the parsed manifest (name/version/skills/privileged); `remove` drops it; `install name@version` collapses the pinned ref over a bare name (dedup-by-name across versions). Real assertions on the config file contents + store.
+      status: passing
+      notes: EX5a landed. Binary-driven end-to-end (`env!("CARGO_BIN_EXE_ah")` with `AH_HOME` set), so the production `ExtrasArgs::run` dispatch → shared `ah_extras::manage` service performs load_extra→materialize→array-aware config write for real. The shared service (`ah_extras::manage`) is used verbatim by the REST handlers, so CLI and REST cannot diverge.
+    - test_name: verify_launch_flags_override_after_merge
+      file: crates/ah-cli/tests/extras_cli_subcommands.rs
+      description: `--with`/`--without` on the launch command apply AFTER the config layers merge, matching the manager.auto-answer resolution order. Drives REAL config-core layering (user default `[a,b]` + repo default `[a,b,c]`), composes the floored layered default (`[a,b,c]`), then applies `--with d` / `--without b` on top → `[a,c,d]` (merge first, override wins, removals beat a simultaneous `--with`).
+      status: passing
+      notes: EX5a. Asserts the post-merge order via `ah_extras::floor::{compose_layered_default_with_floor, layered_default_contributions, resolve_extras}` over real `config_core::load_all` provenance — the same resolver the launch path threads. Companion `test_extras_management_contract_types` (crates/ah-rest-api-contract/tests/public_contract_tests.rs) round-trips the new REST types and asserts their OpenAPI registration; the golden `test_generated_openapi_output_validates_current_contract_types` stays green.
     - test_name: e2e_ah_extras_add_from_file_then_real_session_via_proxy
       description: Higher layer — in an isolated AH_HOME, `ah extras add --from <dir>` then a real agent session driven through the LLM API Proxy picks up the Extra live.
       status: pending
-      notes: tests/e2e-tests/acp-client-runs-scenario/.
-    - test_name: verify_launch_flags_override_after_merge
-      description: `--with`/`--without` on the launch command apply after the config layers merge, matching the manager.auto-answer resolution order.
-      status: pending
-      notes: Unit test asserting override ordering in crates/ah-cli.
+      notes: tests/e2e-tests/acp-client-runs-scenario/. EX5b — the add-from-file → real-session path reuses EX4b's flagship harness (`extras_live_launch.rs`), swapping the fixture's inline `[extras] default` seeding for a real `ah extras add --from` on the same isolated AH_HOME.
+
+*** Implementation Details
+    EX5a keeps the CLI thin and puts the reusable logic in the Extras
+    crate so the CLI, the launch path, and the REST server share ONE
+    definition of every security-critical primitive (no duplicated floor
+    logic).
+
+    - **Shared service in `ah-extras`.** The layered-defaults policy floor
+      + post-merge resolver moved from `crates/ah-cli/src/extras_resolve.rs`
+      into `ah_extras::floor` (`compose_layered_default_with_floor`,
+      `layered_default_contributions`, `resolve_extras`, `ref_identity`);
+      the on-disk store (`ExtraStore`/`DirExtraStore`, `$AH_HOME/extras`
+      roots) into `ah_extras::store`; and the management operations into
+      `ah_extras::manage` (`ExtrasScope`, `effective_default`,
+      `installed_extras`, `extra_info`, `add_extra`, `remove_extra`,
+      `install_extra`, `publish_extra`, and the array-aware
+      `write_extras_default`). `ah-cli` re-exports these for the historical
+      `ah_cli::extras_resolve` / `crate::agent::extras_launch::{ExtraStore,
+      DirExtraStore}` paths, so the EX3/EX4 launch code and its tests
+      compile unchanged. This was required because `ah-cli` depends on
+      `ah-rest-server`, so the server could not reach back into `ah-cli`;
+      `ah-extras` (gaining `config-core`) is the common crate below both.
+    - **add-from-file primitive.** `add --from <path>` / `install --from`
+      call `ah_extras::load_extra` (parse + validate + content-address),
+      require the manifest name to match the requested store key, then
+      recursively copy the tree into `$AH_HOME/extras/<name>/` (idempotent
+      replace) and append the reference to `[extras] default`.
+    - **Array-aware config write.** `write_extras_default(scope, paths,
+      element, add)` read-modify-writes just the `extras.default` array in
+      the target scope's TOML file: it de-dups by Extra name identity
+      (reusing `ref_identity`, so `name` and `name@version` collide),
+      appends or drops the element, and removes the key entirely when the
+      list becomes empty (so a `remove` never leaves a `default = []` that
+      would wholesale-clear lower scopes on merge). Default scope is
+      `user`; `repo`/`repo-user` are supported and, being untrusted,
+      surface an honest floor warning when adding a privileged Extra.
+    - **Post-merge override.** `list` composes the floored layered default
+      from the resolved config provenance; the launch `--with`/`--without`
+      apply after that merge via `resolve_extras`, exactly mirroring
+      `manager.auto-answer` (proven by `verify_launch_flags_override_after_merge`).
+    - **REST surface.** `crates/ah-rest-server/src/handlers/extras.rs`
+      exposes `GET /api/v1/extras` (list), `GET /api/v1/extras/{name}`
+      (info), `POST /api/v1/extras` (add), `DELETE /api/v1/extras/{name}`
+      (remove), `POST /api/v1/extras/install`, and `POST
+      /api/v1/extras/publish` (honest `503`, EX6). Handlers resolve the
+      host's `config_core` paths/provenance and delegate to
+      `ah_extras::manage`. The contract types live in
+      `ah-rest-api-contract` with the feature-gated `utoipa::ToSchema`
+      derive and are registered in `openapi_schema()`; the published golden
+      `public-repo/api/openapi.json` was regenerated (`cargo run --example
+      dump_openapi -p ah-rest-api-contract --features utoipa`).
+
+*** Key Source Files
+    - `crates/ah-extras/src/floor.rs` — the EX3 monotonic policy floor +
+      post-merge resolver (relocated; shared by CLI, launch, REST).
+    - `crates/ah-extras/src/store.rs` — the on-disk Extra store contract
+      (`ExtraStore`/`DirExtraStore`, `$AH_HOME/extras` roots).
+    - `crates/ah-extras/src/manage.rs` — the shared management service
+      (add/remove/install/info/list + array-aware config write).
+    - `crates/ah-cli/src/extras/{mod.rs,commands.rs}` — the `ah extras`
+      argv + rendering layer over `ah_extras::manage`.
+    - `crates/ah-cli/src/extras_resolve.rs`,
+      `crates/ah-cli/src/agent/extras_launch.rs` — re-export shims keeping
+      the historical paths after the relocation.
+    - `crates/ah-cli/tests/extras_cli_subcommands.rs` — both EX5a unit
+      verifications.
+    - `crates/ah-rest-api-contract/src/types.rs`,
+      `crates/ah-rest-api-contract/src/lib.rs` — the REST contract types +
+      OpenAPI registration; `tests/public_contract_tests.rs` — golden +
+      the new roundtrip test.
+    - `crates/ah-rest-server/src/handlers/extras.rs`,
+      `crates/ah-rest-server/src/handlers/{mod.rs,openapi.rs}`,
+      `crates/ah-rest-server/src/server.rs` — the `/api/v1/extras` handlers,
+      ApiDoc registration, and route table.
+    - `specs/Public/CLI.md` `#### ah extras` — the documented CLI surface
+      (updated to note `--scope` + the EX6 `install --from` bridge).
+
+*** Outstanding Tasks
+    - **EX5b — real-agent e2e**
+      (`e2e_ah_extras_add_from_file_then_real_session_via_proxy`): drive
+      `ah extras add --from` then a real agent session through the LLM API
+      Proxy on the same isolated AH_HOME, reusing EX4b's
+      `extras_live_launch.rs` harness. Not landed here.
+    - **GUI/web panel**: a minimal SolidJS settings panel to view/edit the
+      default Extras set via the new REST endpoints (anchor:
+      `webui/app/src/routes/(app)/settings.tsx`, client:
+      `webui/app/src/services/api-client.ts`) with a Vitest. Deferred
+      honestly — the REST surface it needs is in place, but the wiring +
+      test were out of scope for EX5a. The Marketplace browse/install UI
+      depends on EX6 and is deferred with it.
+    - **`install` Marketplace fetch** + **`publish`**: both reduce to the
+      EX6 Marketplace (fetch→verify→add-from-file; `publication.approve`
+      gate). EX5a implements the add-from-file half and returns honest
+      not-yet-available errors for the Marketplace half.
 
 ** EX6: Extras Marketplace
    :PROPERTIES:

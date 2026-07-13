@@ -40,6 +40,33 @@
           }
         }
       },
+      "AddExtraRequest": {
+        "type": "object",
+        "description": "Request for `POST /api/v1/extras` (add) and `POST /api/v1/extras/install`.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A local source directory to add-from-file into the store before enabling\n(the add-from-file primitive the Marketplace install reduces to)."
+          },
+          "name": {
+            "type": "string",
+            "description": "The Extra reference to add: `name` (add) or `name[@version]` (install)."
+          },
+          "scope": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The config scope to edit: `user` (default), `repo`, or `repo-user`."
+          }
+        }
+      },
       "AgentCapabilities": {
         "type": "object",
         "description": "Agent capabilities and metadata",
@@ -2714,6 +2741,167 @@
             "type": "integer",
             "description": "Total number of registered executors.",
             "minimum": 0
+          }
+        }
+      },
+      "ExtraCredentialInfo": {
+        "type": "object",
+        "description": "A single credential an Extra requires, summarized for `ExtraInfo`.",
+        "required": [
+          "name",
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "The credential kind (e.g. `bearer_token`, `api_key`)."
+          },
+          "name": {
+            "type": "string",
+            "description": "The credential name (the vault key it is looked up under)."
+          }
+        }
+      },
+      "ExtraInfo": {
+        "type": "object",
+        "description": "An Extra's parsed manifest summary — the payload of `GET /api/v1/extras/{name}`.",
+        "required": [
+          "name",
+          "version",
+          "description",
+          "privileged",
+          "contentAddress"
+        ],
+        "properties": {
+          "contentAddress": {
+            "type": "string",
+            "description": "The Extra's content address (blake3 over the manifest + payload)."
+          },
+          "credentials": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExtraCredentialInfo"
+            },
+            "description": "Credentials the Extra requires from the vault."
+          },
+          "description": {
+            "type": "string",
+            "description": "One-line human-readable description."
+          },
+          "mcpServers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExtraMcpServerInfo"
+            },
+            "description": "MCP servers contributed by the Extra."
+          },
+          "name": {
+            "type": "string",
+            "description": "The Extra name."
+          },
+          "plugins": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Plugin names the Extra installs."
+          },
+          "privileged": {
+            "type": "boolean",
+            "description": "Whether the Extra is security-critical (grants secret/MCP/plugin access →\nobeys the monotonic policy floor)."
+          },
+          "skills": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Skill payload paths (relative to the Extra root)."
+          },
+          "version": {
+            "type": "string",
+            "description": "The semantic version string."
+          }
+        }
+      },
+      "ExtraMcpServerInfo": {
+        "type": "object",
+        "description": "A single MCP server contributed by an Extra, summarized for `ExtraInfo`.",
+        "required": [
+          "name",
+          "transport"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The MCP server name (the key the translator materializes it under)."
+          },
+          "transport": {
+            "type": "string",
+            "description": "The transport: `stdio`, `local`, `http`, or `sse`."
+          }
+        }
+      },
+      "ExtrasListResponse": {
+        "type": "object",
+        "description": "Response for `GET /api/v1/extras`: the effective default set + installed store.",
+        "required": [
+          "default",
+          "installed"
+        ],
+        "properties": {
+          "clamped": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Diagnostics for privileged grants clamped by the policy floor."
+          },
+          "default": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The effective layered default set (after the monotonic policy floor)."
+          },
+          "installed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Extra names installed in the local store."
+          }
+        }
+      },
+      "ExtrasMutationResponse": {
+        "type": "object",
+        "description": "Response for a management mutation (`add` / `remove` / `install`).",
+        "required": [
+          "scope",
+          "reference",
+          "default"
+        ],
+        "properties": {
+          "default": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The resulting `[extras] default` list at the edited scope."
+          },
+          "floorWarning": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "An honest warning when a privileged Extra is added at an untrusted scope\n(the monotonic policy floor may clamp it at launch)."
+          },
+          "reference": {
+            "type": "string",
+            "description": "The Extra reference that was added/removed."
+          },
+          "scope": {
+            "type": "string",
+            "description": "The scope that was edited (`user` | `repo` | `repo-user`)."
           }
         }
       },
