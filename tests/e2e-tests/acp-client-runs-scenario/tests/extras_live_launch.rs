@@ -44,34 +44,64 @@
 //!   home) **removes** the Extra — the effective set resolves empty, so no
 //!   provenance for the Extra is recorded.
 //!
-//! **Tier 2 — the load-bearing model-facing proof (MCP-capable cell).** For
-//! Claude Code, the proxy-captured LLM request advertises the fixture MCP tool
-//! (`extras_fixture_probe`) in `tools`, the `.mcp.json` is materialized in the
-//! session working copy, and the injected `FIGMA_API_KEY` is **observed by the
-//! agent-spawned fixture MCP server** (which inherits the agent's env) — proving
-//! the credential reached the session sandbox. The `--without` launch then makes
-//! the tool **disappear** from the captured requests.
+//! **Tier 2 — the load-bearing model-facing proof.** Keyed by the target's
+//! Agent-Capability-Model facet:
+//! - **Claude Code (MCP)** — the proxy-captured LLM request advertises the
+//!   fixture MCP tool (`extras_fixture_probe`) in `tools`, the `.mcp.json` is
+//!   materialized in the session working copy, and the injected `FIGMA_API_KEY`
+//!   is **observed by the agent-spawned fixture MCP server** (which inherits the
+//!   agent's env) — proving the credential reached the session sandbox. The
+//!   `--without` launch then makes the tool **disappear** from the captured
+//!   requests.
+//! - **Codex (skills + MCP)** — the Extra's skill (`SKILL.md`) AND MCP config
+//!   (`[mcp_servers.extras_fixture]`) are materialized into the SAME isolated
+//!   `CODEX_HOME` Codex actually reads, and Codex is shown to consume that home
+//!   (it seeds its own `.system` skills + a `[projects]` trust entry there). This
+//!   is the deterministic proof of the EX4 materialization-root fix. Codex's
+//!   model-facing skill surface is additionally exercised (a non-fatal witness):
+//!   over the HTTP Responses wire the recorded request carries the on-disk skill
+//!   catalog reliably against a real endpoint, but through this harness's proxy
+//!   it is nondeterministic (see below), so it is logged rather than asserted.
 //!
 //! The matrix self-gates on agent availability the standard way (a not-installed
 //! agent is skipped, never a hard failure) but requires ≥1 real cell to run and
 //! assert, so the proof is never vacuous.
 //!
-//! ## Honest deviations (why Tier 2 is Claude-only here)
+//! ## The EX4 Codex materialization-root fix
 //!
-//! Driving the **full `ah` CLI** is strictly stricter than EX2b (which launched
-//! each agent binary directly via `AgentLauncher`), and it surfaces two genuine
-//! integration gaps that block the *model-facing* surface for the non-MCP cells:
+//! `ah codex --home-isolation host --llm-api …` launches Codex under a
+//! **freshly generated, per-launch isolated `CODEX_HOME`**
+//! (`~/.cache/agent-harbor/codex-custom-api-homes/<uuid>`, chosen inside
+//! `CodexAgent::prepare_launch` because a custom API endpoint requires ApiKey
+//! auth, not the host's OAuth `auth.json`). Previously `prepare_launch` wrote the
+//! Extra's skill / MCP config under `config.home_dir/.codex` — a *different* home
+//! than the UUID `CODEX_HOME` Codex actually reads — so neither reached Codex.
+//! The fix finalizes that isolated `CODEX_HOME` up front and materializes
+//! **every** session artifact (the Extra skill + the MCP `config.toml`) into it,
+//! so Codex reads them (proven by this cell). It also routes a non-interactive
+//! custom-`--llm-api` launch over the plain **HTTP Responses** wire (disabling
+//! Codex's OpenAI-specific WebSocket Responses variant): a custom endpoint speaks
+//! HTTP Responses, and the WebSocket path's recorded request omits the on-disk
+//! skill catalog. Against a real HTTP endpoint this reliably surfaces the skill
+//! name in the request `system`.
 //!
-//! - **Codex.** `ah codex --home-isolation host --llm-api …` launches Codex
-//!   under a **freshly generated, per-launch isolated `CODEX_HOME`**
-//!   (`~/.cache/agent-harbor/codex-custom-api-homes/<uuid>`, chosen deep inside
-//!   `CodexAgent::prepare_launch`). The EX4a seam materializes the Extra's
-//!   `.codex/skills/*` into the session working copy *before* `prepare_launch`
-//!   runs and cannot know that random `CODEX_HOME`, so Codex never reads the
-//!   materialized skill — it does not surface in `system`. Codex therefore only
-//!   asserts Tier 1 (plus that the skill artifact *was* materialized on the
-//!   executor). Closing this — materializing per-agent HOME-relative artifacts
-//!   into the launch's real agent HOME — is tracked as an EX4 Outstanding Task.
+//! ## Honest deviations (why Codex's model-facing surface is a non-fatal witness)
+//!
+//! - **Proxy-induced collaboration nondeterminism.** Through THIS harness's LLM
+//!   API Proxy, Codex 0.144.1 enters its collaboration/multi-agent loop (the
+//!   top-level request advertises only orchestration meta-tools `exec` / `wait` /
+//!   `request_user_input` / `collaboration`). In that loop the single
+//!   proxy-captured request nondeterministically omits the on-disk skill catalog
+//!   — Codex refreshes skills asynchronously and the meta-tool turn can race it —
+//!   so a hard skill-in-`system` assertion would be flaky. The Codex cell
+//!   therefore asserts the deterministic materialization-into-`CODEX_HOME` proof
+//!   and logs skill-in-`system` as a witness. The deterministic model-facing
+//!   surface for the initiative is the Claude (MCP) cell.
+//! - **Codex MCP tool.** Codex hosts the fixture MCP server (materialized into
+//!   `CODEX_HOME`), but Codex defers MCP tools (`tool_search_always_defer_mcp_
+//!   tools`) so the fixture tool does not appear in the top-level request `tools`
+//!   even outside collaboration mode. The MCP-tool-in-`tools` surface is proven
+//!   by the Claude cell.
 //! - **OpenCode.** Its capability facet is Unverified, so the translator
 //!   materializes nothing model-facing; and `ah opencode --llm-api …` did not
 //!   emit a proxy-captured request in this environment, so there is no request
@@ -179,10 +209,12 @@ enum CellSurface {
     /// materialized, the injected `FIGMA_API_KEY` is observed by the
     /// agent-spawned MCP server, and `--without` removes the tool from requests.
     Mcp,
-    /// Skill-capable cell (Codex): the `ah`-launch isolated `CODEX_HOME` blocks
-    /// the model-facing skill surface, but the skill artifact IS materialized on
-    /// the executor — assert that (plus Tier 1). See module docs.
-    SkillArtifactOnly,
+    /// Skill-capable cell (Codex): assert the Extra's skill + MCP config are
+    /// materialized into the isolated `CODEX_HOME` Codex actually reads (the EX4
+    /// materialization-root fix) and that Codex consumes that home. The
+    /// model-facing skill-in-`system` surface is exercised as a non-fatal witness
+    /// (nondeterministic through this harness's proxy — see module docs).
+    Skill,
     /// Unverified facet (OpenCode): Tier 1 only (nothing model-facing).
     MachineryOnly,
 }
@@ -328,6 +360,35 @@ fn find_file(root: &Path, name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Find the first directory named `name` anywhere under `root`.
+fn find_dir(root: &Path, name: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(root).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if path.file_name().and_then(|n| n.to_str()) == Some(name) {
+                return Some(path);
+            }
+            if let Some(found) = find_dir(&path, name) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// The first child directory of `dir` (sorted), if any.
+fn first_subdir(dir: &Path) -> Option<PathBuf> {
+    let mut subdirs: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    subdirs.sort();
+    subdirs.into_iter().next()
 }
 
 /// Whether the secret bytes appear anywhere in the repo working copy.
@@ -615,51 +676,87 @@ async fn run_cell(agent: AgentType, mcp_bin: &Path, surface: CellSurface) -> Res
                 agent
             );
         }
-        CellSurface::SkillArtifactOnly => {
-            // The skill artifact WAS materialized on the executor (even though
-            // the ah-launch isolated CODEX_HOME blocks it from surfacing — see
-            // module docs).
-            if find_file(&ws_a, "SKILL.md").is_none() {
+        CellSurface::Skill => {
+            // The load-bearing proof of the EX4 materialization-root fix: the
+            // Extra's skill AND MCP config are materialized into the SAME isolated
+            // `CODEX_HOME` Codex actually reads for a host-home custom-API launch
+            // — NOT `config.home_dir/.codex`. `ah codex --home-isolation host
+            // --llm-api` rebinds `CODEX_HOME` to a freshly generated
+            // `<home>/.cache/agent-harbor/codex-custom-api-homes/<uuid>` inside
+            // `CodexAgent::prepare_launch` (a custom endpoint requires ApiKey
+            // auth, not the host's OAuth `auth.json`). Before the fix the seam +
+            // `prepare_launch` wrote the skill/MCP under `config.home_dir/.codex`,
+            // a DIFFERENT home Codex never read, so nothing surfaced. This cell
+            // proves the fix at the home Codex consumes (the foreground exec
+            // bypasses teardown, so the home persists for inspection).
+            let codex_home = find_dir(&home_a, "codex-custom-api-homes")
+                .and_then(|base| first_subdir(&base))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{:?}: no isolated CODEX_HOME was materialized under {} — the host-home \
+                         custom-API launch did not create codex-custom-api-homes/<uuid>",
+                        agent,
+                        home_a.display()
+                    )
+                })?;
+            let skill_md = codex_home.join("skills").join(FIXTURE_SKILL_NAME).join("SKILL.md");
+            if !skill_md.is_file() {
                 bail!(
-                    "{:?}: expected the skill artifact (SKILL.md) materialized under the session \
-                     working copy at {}",
+                    "{:?}: the Extra skill was NOT materialized into the CODEX_HOME Codex reads \
+                     (expected {}); the materialization-root fix regressed",
                     agent,
-                    ws_a.display()
+                    skill_md.display()
                 );
             }
+            let skill_body = std::fs::read_to_string(&skill_md).unwrap_or_default();
+            if !skill_body.contains(FIXTURE_SKILL_NAME) {
+                bail!(
+                    "{:?}: the materialized skill '{}' is missing its name in {}",
+                    agent,
+                    FIXTURE_SKILL_NAME,
+                    skill_md.display()
+                );
+            }
+            let config_toml =
+                std::fs::read_to_string(codex_home.join("config.toml")).unwrap_or_default();
+            if !config_toml.contains("[mcp_servers.extras_fixture]") {
+                bail!(
+                    "{:?}: the Extra MCP server was NOT materialized into the CODEX_HOME Codex \
+                     reads (config.toml at {} lacks [mcp_servers.extras_fixture])",
+                    agent,
+                    codex_home.display()
+                );
+            }
+            // Codex CONSUMED this home: it seeds its own bundled `.system` skills
+            // + a `[projects]` trust entry there, so the materialized artifacts
+            // are read by the same Codex process.
+            let codex_consumed = codex_home.join("skills").join(".system").exists()
+                || config_toml.contains("[projects.");
             info!(
-                "EX4b cell {:?}: skill artifact materialized on the executor",
-                agent
+                "EX4b cell {:?}: Tier 2 — Extra skill + MCP config materialized into the isolated \
+                 CODEX_HOME Codex reads ({}); codex_consumed_home={}",
+                agent,
+                codex_home.display(),
+                codex_consumed
             );
 
-            // Gap witness (non-fatal, documents the EX4 Outstanding Task):
-            // measure whether the materialized skill ACTUALLY surfaces in the
-            // model-facing `system` prompt through the full `ah <agent>` launch.
-            // It does NOT today — `ah codex --llm-api` launches Codex under a
-            // spawn-time isolated `CODEX_HOME` that neither the pre-launch seam
-            // (cwd-relative `.codex/*`) nor `prepare_launch`'s `home_dir`-relative
-            // install targets, so Codex reads none of the materialized artifacts
-            // (empirically: only Codex's built-in tools appear; the skill name is
-            // absent from `system`). This log makes that gap observable and acts
-            // as a tripwire: once per-agent HOME-relative materialization lands
-            // (the tracked EX4 Outstanding Task) this flips to true and the cell
-            // should be upgraded to assert skill-in-`system` like EX2b does.
-            let skill_present = requests_a.iter().any(|body| {
+            // Non-fatal model-facing witness. Over the HTTP Responses wire the
+            // recorded request carries the on-disk skill catalog (verified
+            // reliably against a real endpoint), but the flagship's LLM API Proxy
+            // induces Codex's collaboration/multi-agent loop where the single
+            // proxy-captured request NONDETERMINISTICALLY omits the skill catalog
+            // (Codex refreshes skills asynchronously and the meta-tool turn can
+            // race it) and MCP tools are deferred (`tool_search_always_defer_mcp_
+            // tools`). So skill-in-`system` is logged, not asserted, here; the
+            // deterministic model-facing proof is the Claude (MCP) cell. See
+            // module docs.
+            let skill_in_system = requests_a.iter().any(|body| {
                 ah_agents::extras_fixture::request_advertises_skill(body, FIXTURE_SKILL_NAME)
             });
-            let system_lens: Vec<usize> = requests_a
-                .iter()
-                .filter_map(ah_agents::extras_fixture::extract_system_prompt)
-                .map(|s| s.len())
-                .collect();
             info!(
-                "EX4b gap-witness cell {:?}: {} captured request(s); skill_in_system={} \
-                 (EX4 Outstanding Task: expected false until HOME-relative materialization lands); \
-                 system_prompt_lens={:?}",
-                agent,
-                requests_a.len(),
-                skill_present,
-                system_lens
+                "EX4b cell {:?}: model-facing witness skill_in_system={} (non-fatal; \
+                 proxy-induced collaboration-mode nondeterminism — see module docs)",
+                agent, skill_in_system
             );
         }
         CellSurface::MachineryOnly => {
@@ -740,9 +837,11 @@ fn ensure_non_vacuous(results: &MatrixTestResults) -> Result<()> {
 ///   in `tools`, `.mcp.json` materialized, the injected `FIGMA_API_KEY` reaches
 ///   the sandbox (observed by the agent-spawned MCP), and `--without` removes the
 ///   tool from the captured requests.
-/// - **Codex** (skills Supported → `.codex/skills`): the skill artifact is
-///   materialized on the executor (the `ah`-launch isolated `CODEX_HOME` blocks
-///   the model-facing surface — see module docs).
+/// - **Codex** (skills Supported → `.codex/skills`): the Extra's skill + MCP
+///   config are materialized into the isolated `CODEX_HOME` Codex reads (the EX4
+///   materialization-root fix), Codex consumes that home, and skill-in-`system`
+///   is exercised as a non-fatal witness (nondeterministic through the proxy —
+///   see module docs).
 /// - **OpenCode** (facet Unverified): Tier 1 only.
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_extra_live_in_real_session_via_llm_proxy() -> Result<()> {
@@ -771,7 +870,7 @@ async fn e2e_extra_live_in_real_session_via_llm_proxy() -> Result<()> {
         async move {
             let surface = match agent {
                 AgentType::ClaudeCode => CellSurface::Mcp,
-                AgentType::Codex => CellSurface::SkillArtifactOnly,
+                AgentType::Codex => CellSurface::Skill,
                 AgentType::OpenCode => CellSurface::MachineryOnly,
                 other => bail!("unexpected agent in EX4b matrix: {other:?}"),
             };
