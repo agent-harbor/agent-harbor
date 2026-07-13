@@ -322,8 +322,16 @@ class ChecksumSource:
 
     def _github_asset_sha(self, tool: dict, version: str, target_key: str) -> str:
         # For the "sources-asset" shape, unix_targets maps platform -> the
-        # literal upstream asset filename.
-        asset = tool["unix_targets"][target_key]
+        # literal upstream asset filename.  Windows env-suffixes (e.g.
+        # WIN32_X64, X86_64_PC_WINDOWS_MSVC) resolve through windows_targets,
+        # whose second tuple element is likewise the literal asset filename.
+        asset = None
+        for env_suffix, asset_name in tool.get("windows_targets", []) or []:
+            if env_suffix == target_key:
+                asset = asset_name
+                break
+        if asset is None:
+            asset = tool["unix_targets"][target_key]
         by_version = self._github_digest_map(tool).get(version, {})
         if asset in by_version:
             return by_version[asset]
@@ -524,17 +532,19 @@ def apply_env_updates(
     # Update plural list.
     env_lines = update_env_lines(env_lines, plural_key, new_versions)
 
-    # Gather existing SHAs, drop removed versions, add new-version SHAs
-    # (fetching via the sha_source).
+    # Gather existing SHAs, drop removed versions, and fetch any (version,
+    # target) hashes that are missing.  We iterate every kept version rather
+    # than only `additions` so a first-time bootstrap of a newly-tracked
+    # agent (empty plural key, no existing SHA block) fills in every entry.
     existing = _collect_existing_shas(env_lines, tool)
     for removed in removals:
         for env_suffix, _ in tool["windows_targets"]:
             existing.pop((removed, env_suffix), None)
-    for added in additions:
+    for version in new_versions:
         for env_suffix, _ in tool["windows_targets"]:
-            key = (added, env_suffix)
+            key = (version, env_suffix)
             if key not in existing:
-                existing[key] = sha_source.sha256(tool, added, env_suffix)
+                existing[key] = sha_source.sha256(tool, version, env_suffix)
 
     start, end = _find_sha_block_bounds(env_lines, tool)
     line_ending = _line_ending(env_lines) or "\n"

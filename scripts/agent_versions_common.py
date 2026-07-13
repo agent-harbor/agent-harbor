@@ -168,8 +168,8 @@ TOOLS: List[dict] = [
             "https://github.com/anomalyco/opencode/releases/download/v{version}/{asset}"
         ),
         "windows_targets": [
-            ("WIN32_X64", "opencode-windows-x64.zip"),
-            ("WIN32_ARM64", "opencode-windows-arm64.zip"),
+            ("WINDOWS_X64", "opencode-windows-x64.zip"),
+            ("WINDOWS_ARM64", "opencode-windows-arm64.zip"),
         ],
         "unix_targets": {
             "darwin-arm64": "opencode-darwin-arm64.zip",
