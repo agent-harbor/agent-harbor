@@ -95,20 +95,59 @@ technical claim before the pagers are considered test-ready.
 
 --- STAGE ---
 
-STAGE 7 — BLIND TEST ROUND
+STAGE 7 — BLIND TEST ROUND(S) — ITERATE TO CONVERGENCE
 Per the `blind-persona-testing` skill and the
 `ah-lib/workflows/persona-blind-test.md` template: launch one
 isolated, web-armed agent per persona × pager pairing; synthesize
 `Marketing/Blind-Test-Round1.md` (scoreboard, copy doctrine,
 product-findings table routed to owning specs, convergence notes,
 next-round criteria).
+**One round is not enough — iterate the SAME hostile buyer to
+convergence.** Objections migrate in a predictable order and you fix
+each layer before the next surfaces: **round 1 = strategic mis-frame**
+(wrong product led, wrong buyer, category error); **round 2 = economics**
+(pricing UNIT wrong, not just the number — align it to the buyer's cost
+driver AND your COGS); **round 3 = contract terms** (cap, SLA teeth,
+exit, tenancy). Stop when the remaining objections are _negotiation_,
+not _product_ — that is convergence (the CRA arc ran 3→6→8/10). Record
+each round's before/after so fixed issues are not re-reported.
 
 --- STAGE ---
 
-STAGE 8 — FIXES, ROLLOUT, AND STAGE REGISTER
+STAGE 8 — FIXES, ROLLOUT ROADMAP, AND STAGE REGISTER
 Apply the unambiguous copy fixes as v2 of the one-pagers; route
 product-level findings to their owning specs as [status:proposed]
-decisions; write `Marketing/Rollout.milestones.org` (launch phases,
-artifact gates from the round report, legal-readiness items, and the
-validation stage register per the stage ladder). Close by listing
-what you changed and every decision that awaits a human owner.
+decisions; write `Marketing/Rollout.milestones.org` (+ optional
+narrative `Marketing/Rollout-Roadmap.md`) per the
+`ah-lib/templates/Rollout-Roadmap.md` template: launch phases each
+GATED by a real product-fact/artifact from the round, sequenced by
+**earliest-deadline / recurring-revenue first and by buyer segment**
+(not feature completeness), legal-readiness items, and the validation
+stage register. Close by listing what you changed and every decision
+that awaits a human owner.
+
+--- STAGE ---
+
+STAGE 9 — WEBSITE INFORMATION ARCHITECTURE
+Write `Marketing/Website-IA.md` per the
+`ah-lib/templates/Website-Information-Architecture.md` template: the
+public site as the one-pagers made navigable — a page map where **every
+page traces to an offering, a persona, and a pager**, one primary
+conversion per page, each leading with the differentiated wedge, with
+trust/pricing/proof as first-class surfaces. **No claim on the site that
+isn't already in a pager or spec** (Claims firewall). Mark product-fact
+gates that must be real before a page ships.
+
+--- STAGE ---
+
+STAGE 10 — COMMERCIAL TERMS [only for contract-stage services/managed offerings]
+Where an offering is a managed service or enterprise contract (not pure
+self-serve), write `Marketing/Commercial-Terms.md` per the
+`ah-lib/templates/Commercial-Terms-Quote-And-SLA.md` template: pricing on
+the buyer's cost-driver UNIT (aligned to COGS), a flat all-in cap below
+the buyer's documented status quo, a fixed/enumerated billing-unit
+definition, an SLA with real penalties + human-sign-off invariant, a
+clean-exit/portability guarantee, tenancy/residency, and a paid pilot
+that proves the one load-bearing execution claim. Skip this stage for
+offerings that are purely self-serve/usage-metered (their terms live in
+the pricing page / Website-IA).
