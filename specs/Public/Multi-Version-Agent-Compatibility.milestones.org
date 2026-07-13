@@ -713,6 +713,28 @@
     :machine: any host WITH the agents installed + the mock LLM proxy (i.e. a
       full `nix develop` + network); NOT verifiable from a bare eval
     :END:
+
+    **opencode — record-arm version matrix LANDED + verified on macOS.**
+    ``ah-agents/src/opencode.rs`` now honors ``AH_OPENCODE_BINARY`` (via
+    ``resolve_preferred_binary``, like claude/codex/grok) so a pinned build is
+    used; ``build.rs`` emits an ``opencode_agreement_matrix.rs``;
+    ``session_file_ahr_agreement.rs`` gained
+    ``run_opencode_agreement_for_install`` / ``_via_which`` + a
+    ``mod session_file_agreement_opencode`` (the standalone unversioned test is
+    now the matrix ``fallback`` sub-test) + the archive-precheck /
+    binary-pin arms; the recorder's ``SUPPORTED_TOOLS`` + env-key arms accept
+    ``opencode``.  Verified: full compile; ``session_file_agreement_opencode``
+    fallback passes (89s); with ``AH_INSTALLED_OPENCODE_VERSIONS`` set the
+    codegen emits ``v1_17_18`` / ``v1_14_49`` sub-tests; the recorder writes
+    ``opencode/<ver>/tools.json`` from a corpus ``request.json``.  REMAINING for
+    opencode: the 37 window versions each need a live-captured
+    ``crates/llm-api-proxy/tests/fixtures/recorded-agent-requests/opencode/<ver>/request.json``
+    (run the real binary against the proxy) before their per-version sub-tests
+    go green and before opencode is added to the M6x coverage gate.  Only three
+    opencode corpus versions exist today (1.2.27 / 1.14.35 / 8.14.1), none
+    in-window.
+
+    For the OTHER agents:
     - Realize versions + export env: ``nix build .#agentVersionMatrix`` (or the
       individual ``.#<slug>-versions.<ver>``), then set
       ``AH_INSTALLED_{GOOSE,OPENCODE,GEMINI,QWEN}_VERSIONS`` from that build's
