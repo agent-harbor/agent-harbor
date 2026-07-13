@@ -658,6 +658,7 @@ async fn insert_poisoned_task_session_with_branch(
         },
         workspace: WorkspaceInfo {
             snapshot_provider: "in_place".to_string(),
+            snapshot_preference: Vec::new(),
             mount_path: "/tmp/poisoned-cross-tenant-session".to_string(),
             host: None,
             devcontainer_details: None,

@@ -1525,6 +1525,16 @@ pub struct TaskInfo {
 pub struct WorkspaceInfo {
     #[serde(rename = "snapshotProvider")]
     pub snapshot_provider: String,
+    /// Ordered filesystem snapshot provider preferences retained from task
+    /// creation. The executor uses the first entry when a working-copy mode
+    /// requires an explicit provider; an empty list preserves auto/default
+    /// selection.
+    #[serde(
+        rename = "snapshotPreference",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub snapshot_preference: Vec<String>,
     #[serde(rename = "mountPath")]
     pub mount_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]

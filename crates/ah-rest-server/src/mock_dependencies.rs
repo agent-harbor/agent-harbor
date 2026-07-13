@@ -596,6 +596,11 @@ impl SessionStore for ScenarioSessionStore {
                     runtime: request.runtime.clone(),
                     workspace: WorkspaceInfo {
                         snapshot_provider: "git".to_string(),
+                        snapshot_preference: request
+                            .workspace
+                            .as_ref()
+                            .map(|workspace| workspace.snapshot_preference.clone())
+                            .unwrap_or_default(),
                         // Prefer the request's workspace_path so downstream
                         // endpoints (fs-snapshots, moments, seek) get an
                         // absolute path. The old literal "/tmp/workspace"

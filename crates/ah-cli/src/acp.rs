@@ -784,6 +784,7 @@ mod tests {
             },
             workspace: ah_rest_api_contract::WorkspaceInfo {
                 snapshot_provider: "mock".into(),
+                snapshot_preference: Vec::new(),
                 mount_path: "/workspace".into(),
                 host: None,
                 devcontainer_details: None,

@@ -51,7 +51,7 @@ use ah_core::task_manager::TaskManager;
 use ah_domain_types::{AcpLaunchCommand, AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
     CreateTaskRequest, LlmProviderConfig, OutputConfig, RepoConfig, RepoMode, RuntimeConfig,
-    RuntimeType,
+    RuntimeType, WorkspaceConfig,
 };
 use ah_rest_client::{RestClient, auth::AuthConfig};
 use ah_rest_server::{Server, config::ServerConfig, dependencies::DefaultServerDependencies};
@@ -244,6 +244,10 @@ pub struct RestTaskHarness {
     /// - `"snapshot"`: Use filesystem snapshots (ZFS/Btrfs) for isolation
     working_copy_mode: Option<String>,
 
+    /// Ordered filesystem snapshot providers sent through the REST workspace
+    /// contract when the scenario needs an explicit native backend.
+    snapshot_preference: Vec<String>,
+
     /// Sandbox configuration for security isolation.
     ///
     /// Controls the security sandbox environment in which the agent executes,
@@ -380,6 +384,7 @@ impl std::fmt::Debug for RestTaskHarness {
             .field("timeout", &self.timeout)
             .field("prompt", &self.prompt)
             .field("working_copy_mode", &self.working_copy_mode)
+            .field("snapshot_preference", &self.snapshot_preference)
             .field("sandbox_config", &self.sandbox_config)
             .field("session_id", &self.session_id)
             .field("server_addr", &self.server_addr)
@@ -416,6 +421,7 @@ impl RestTaskHarness {
             timeout,
             prompt: "Test scenario execution".to_string(),
             working_copy_mode: None,
+            snapshot_preference: Vec::new(),
             sandbox_config: None,
             commit_hash: None,
             log_dir: None,
@@ -454,6 +460,7 @@ impl RestTaskHarness {
             timeout,
             prompt,
             working_copy_mode: None,
+            snapshot_preference: Vec::new(),
             sandbox_config: None,
             commit_hash: None,
             log_dir: None,
@@ -689,7 +696,9 @@ impl RestTaskHarness {
                 devcontainer_path: None,
                 resources: None,
             },
-            workspace: None,
+            workspace: (!self.snapshot_preference.is_empty()).then(|| WorkspaceConfig {
+                snapshot_preference: self.snapshot_preference.clone(),
+            }),
             // Pass the working directory as workspace_path so the server can provision
             // an isolated workspace (e.g., git worktree) from this source directory.
             // Without this, workspace_config in create_session is None and no
@@ -1305,6 +1314,10 @@ pub struct RestTaskHarnessBuilder {
     /// - `"snapshot"`: Use filesystem snapshots (ZFS/Btrfs) for isolation
     working_copy_mode: Option<String>,
 
+    /// Ordered filesystem snapshot providers forwarded through
+    /// `workspace.snapshotPreference`.
+    snapshot_preference: Vec<String>,
+
     /// Sandbox configuration for security isolation.
     sandbox_config: Option<SandboxConfig>,
 
@@ -1339,6 +1352,7 @@ impl RestTaskHarnessBuilder {
             timeout: None,
             prompt: None,
             working_copy_mode: None,
+            snapshot_preference: Vec::new(),
             sandbox_config: None,
             commit_hash: None,
             log_dir: None,
@@ -1372,6 +1386,7 @@ impl RestTaskHarnessBuilder {
             timeout: None,
             prompt: None,
             working_copy_mode: None,
+            snapshot_preference: Vec::new(),
             sandbox_config: None,
             commit_hash: None,
             log_dir: None,
@@ -1387,6 +1402,7 @@ impl RestTaskHarnessBuilder {
             timeout: None,
             prompt: None,
             working_copy_mode: None,
+            snapshot_preference: Vec::new(),
             sandbox_config: None,
             commit_hash: None,
             log_dir: None,
@@ -1438,6 +1454,12 @@ impl RestTaskHarnessBuilder {
     /// ```
     pub fn working_copy_mode(mut self, mode: impl Into<String>) -> Self {
         self.working_copy_mode = Some(mode.into());
+        self
+    }
+
+    /// Set the ordered filesystem provider preferences for this workspace.
+    pub fn snapshot_preference(mut self, providers: Vec<String>) -> Self {
+        self.snapshot_preference = providers;
         self
     }
 
@@ -1600,6 +1622,7 @@ impl RestTaskHarnessBuilder {
                     working_copy_mode: Some(
                         self.working_copy_mode.unwrap_or_else(|| "in_place".into()),
                     ),
+                    snapshot_preference: self.snapshot_preference,
                     sandbox_config: self.sandbox_config,
                     commit_hash: self.commit_hash,
                     log_dir: self.log_dir,
@@ -1636,6 +1659,7 @@ impl RestTaskHarnessBuilder {
                     working_copy_mode: Some(
                         self.working_copy_mode.unwrap_or_else(|| "in_place".into()),
                     ),
+                    snapshot_preference: self.snapshot_preference,
                     sandbox_config: self.sandbox_config,
                     commit_hash: self.commit_hash,
                     log_dir: self.log_dir,

@@ -90,6 +90,11 @@ impl SessionStore for MockControlSessionStore {
                     runtime: request.runtime.clone(),
                     workspace: ah_rest_api_contract::WorkspaceInfo {
                         snapshot_provider: "git".to_string(),
+                        snapshot_preference: request
+                            .workspace
+                            .as_ref()
+                            .map(|workspace| workspace.snapshot_preference.clone())
+                            .unwrap_or_default(),
                         // Honour the request's workspace_path so downstream
                         // endpoints (fs-snapshots, moments, seek) get an
                         // absolute path. Falling back to "/tmp/workspace"
@@ -453,6 +458,7 @@ mod tests {
                 },
                 workspace: ah_rest_api_contract::WorkspaceInfo {
                     snapshot_provider: "git".to_string(),
+                    snapshot_preference: Vec::new(),
                     mount_path: "/tmp/workspace".to_string(),
                     host: None,
                     devcontainer_details: None,

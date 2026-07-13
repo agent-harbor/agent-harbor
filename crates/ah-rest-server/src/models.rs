@@ -632,6 +632,11 @@ impl SessionStore for InMemorySessionStore {
                             .working_copy_mode
                             .clone()
                             .unwrap_or_else(|| "isolated".to_string()),
+                        snapshot_preference: request
+                            .workspace
+                            .as_ref()
+                            .map(|workspace| workspace.snapshot_preference.clone())
+                            .unwrap_or_default(),
                         mount_path: request
                             .workspace_path
                             .clone()
@@ -1295,6 +1300,7 @@ impl DatabaseSessionStore {
         let runtime = persisted.runtime.clone().unwrap_or_else(default_runtime_config);
         let workspace = persisted.workspace.clone().unwrap_or_else(|| WorkspaceInfo {
             snapshot_provider: "in_place".to_string(),
+            snapshot_preference: Vec::new(),
             mount_path: record.workspace_path.clone().unwrap_or("/tmp/workspace".to_string()),
             host: None,
             devcontainer_details: None,
@@ -1856,6 +1862,11 @@ impl SessionStore for DatabaseSessionStore {
                                 .working_copy_mode
                                 .clone()
                                 .unwrap_or_else(|| "isolated".to_string()),
+                            snapshot_preference: request
+                                .workspace
+                                .as_ref()
+                                .map(|workspace| workspace.snapshot_preference.clone())
+                                .unwrap_or_default(),
                             mount_path: request
                                 .workspace_path
                                 .clone()
@@ -3092,6 +3103,7 @@ mod tests {
                 },
                 workspace: WorkspaceInfo {
                     snapshot_provider: "devcontainer".to_string(),
+                    snapshot_preference: Vec::new(),
                     mount_path: "/home/agent/agent-harbor".to_string(),
                     host: Some(image.to_string()),
                     devcontainer_details: None,

@@ -773,6 +773,7 @@ mod tests {
             },
             workspace: ah_rest_api_contract::WorkspaceInfo {
                 snapshot_provider: "git".to_string(),
+                snapshot_preference: Vec::new(),
                 mount_path: "/tmp".to_string(),
                 host: None,
                 devcontainer_details: None,

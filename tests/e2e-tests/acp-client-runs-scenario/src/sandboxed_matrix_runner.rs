@@ -166,6 +166,10 @@ pub struct SandboxedMatrixConfig {
     /// Real agents support all three modes.
     pub execution_modes: Vec<ExecutionMode>,
 
+    /// Ordered filesystem snapshot provider preferences forwarded through the
+    /// REST workspace contract. Empty preserves the server's default provider.
+    pub snapshot_preference: Vec<String>,
+
     /// Base directory for logs.
     ///
     /// When set, each cell creates a subdirectory named after the configuration:
@@ -189,6 +193,7 @@ impl Default for SandboxedMatrixConfig {
             timeout: Duration::from_secs(60),
             // Default to DirectAcp for backwards compatibility
             execution_modes: vec![ExecutionMode::DirectAcp],
+            snapshot_preference: Vec::new(),
             log_dir: None,
         }
     }
@@ -669,6 +674,7 @@ pub async fn run_sandboxed_matrix_test(
                         config.timeout,
                         *exec_mode,
                         &caps,
+                        &config.snapshot_preference,
                         config.log_dir.as_deref(),
                     )
                     .await;
@@ -695,6 +701,7 @@ async fn run_matrix_cell(
     timeout: Duration,
     execution_mode: ExecutionMode,
     caps: &TestFilesystemCapabilities,
+    snapshot_preference: &[String],
     base_log_dir: Option<&Path>,
 ) -> SandboxedCellResult {
     info!(
@@ -807,9 +814,14 @@ async fn run_matrix_cell(
     //
     // For other modes (in_place, git_worktree), we use the system's default temp
     // directory which is faster and doesn't require special setup.
+    let native_cow_provider = snapshot_preference
+        .first()
+        .map(String::as_str)
+        .filter(|provider| matches!(*provider, "zfs" | "btrfs"));
     let temp_base = match working_copy_mode {
         "snapshot" => caps.test_root.clone(),
         "overlay" => caps.agentfs_mount.clone(),
+        "cow-overlay" | "cow_overlay" if native_cow_provider.is_some() => caps.test_root.clone(),
         // FSKit and Interpose work with any directory (no FUSE mount required)
         "overlay_fskit" | "overlay_interpose" => None,
         _ => None,
@@ -1048,6 +1060,7 @@ async fn run_matrix_cell(
                 timeout,
                 agent,
                 commit_hash.as_deref(), // Pass commit hash for workspace provisioning
+                snapshot_preference,
                 cell_log_dir.as_deref(), // Pass log directory for debug logs
             )
             .await
@@ -1777,6 +1790,7 @@ async fn run_scenario_via_rest_api(
     timeout: Duration,
     agent: AgentType,
     commit_hash: Option<&str>,
+    snapshot_preference: &[String],
     log_dir: Option<&Path>,
 ) -> Result<(Vec<TestEvent>, PathBuf)> {
     // Load the scenario to get the initial prompt
@@ -1875,6 +1889,7 @@ async fn run_scenario_via_rest_api(
             .timeout(timeout)
             .prompt(&initial_prompt)
             .working_copy_mode(working_copy_mode)
+            .snapshot_preference(snapshot_preference.to_vec())
             .llm_provider(llm_provider_config);
 
         // Add commit hash for workspace provisioning (required by TaskExecutor)
@@ -1908,7 +1923,8 @@ async fn run_scenario_via_rest_api(
             .working_dir(source_path.to_path_buf())
             .timeout(timeout)
             .prompt(&initial_prompt)
-            .working_copy_mode(working_copy_mode);
+            .working_copy_mode(working_copy_mode)
+            .snapshot_preference(snapshot_preference.to_vec());
 
         // Add commit hash for workspace provisioning (required by TaskExecutor)
         if let Some(hash) = commit_hash {
