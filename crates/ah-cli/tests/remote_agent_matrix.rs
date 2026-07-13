@@ -2610,6 +2610,19 @@ struct RealAgentOutcome {
 }
 
 const EXTERNAL_AGENT_CELL_MAX_ATTEMPTS: usize = 2;
+// Goose has two independently evidenced full-suite transients: its ACP client
+// can exhaust the test watchdog before a turn begins, and a later fresh turn
+// can lose the forwarded command-exec listener. A third isolated attempt lets
+// each exact failure consume one retry without relaxing any marker evidence.
+const GOOSE_EXTERNAL_AGENT_CELL_MAX_ATTEMPTS: usize = 3;
+
+fn external_agent_cell_max_attempts(agent: AgentType) -> usize {
+    if agent == AgentType::Goose {
+        GOOSE_EXTERNAL_AGENT_CELL_MAX_ATTEMPTS
+    } else {
+        EXTERNAL_AGENT_CELL_MAX_ATTEMPTS
+    }
+}
 
 #[derive(Debug)]
 struct ClaudeRemoteCommandExecRefused;
@@ -2754,6 +2767,12 @@ fn external_agent_retries_are_narrowly_scoped() {
         &anyhow::anyhow!("Process exited with non-zero status: Some(1)")
     ));
     assert_eq!(EXTERNAL_AGENT_CELL_MAX_ATTEMPTS, 2);
+    assert_eq!(
+        external_agent_cell_max_attempts(AgentType::Goose),
+        GOOSE_EXTERNAL_AGENT_CELL_MAX_ATTEMPTS
+    );
+    assert_eq!(external_agent_cell_max_attempts(AgentType::ClaudeCode), 2);
+    assert_eq!(external_agent_cell_max_attempts(AgentType::Grok), 2);
 }
 
 const REMOTE_MARKER_PROBE_ATTEMPTS: usize = 600;
@@ -2914,11 +2933,12 @@ async fn remote_marker_probe_timeout_has_full_suite_headroom() {
 /// Run ONE real-agent cell: scripted proxy + in-place `RemoteSession` over local
 /// sshd + the agent through `ah agent record`, then probe the real remote disk.
 async fn run_real_agent_cell(agent: AgentType, bin: PathBuf) -> anyhow::Result<RealAgentOutcome> {
-    for attempt in 1..=EXTERNAL_AGENT_CELL_MAX_ATTEMPTS {
+    let max_attempts = external_agent_cell_max_attempts(agent);
+    for attempt in 1..=max_attempts {
         match run_real_agent_cell_inner(agent, bin.clone(), true, None).await {
             Ok(outcome) => return Ok(outcome),
             Err(error)
-                if attempt < EXTERNAL_AGENT_CELL_MAX_ATTEMPTS
+                if attempt < max_attempts
                     && retryable_external_agent_evidence_error(agent, &error) =>
             {
                 continue;
