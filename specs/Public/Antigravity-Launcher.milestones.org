@@ -2,16 +2,16 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: The research spike behind AG0 has already been executed live on macOS against Antigravity 2.2.1 (see Antigravity-Launcher.md for the verified handshake: LS port discovery via ~/Library/Logs/Antigravity/language_server.log, CSRF via GET / window.__APP_CONFIG__, agentapi new-conversation/send-message/get-conversation-metadata with ANTIGRAVITY_LS_ADDRESS + ANTIGRAVITY_CSRF_TOKEN + ANTIGRAVITY_PROJECT_ID). AG0 remains open only to turn that ad-hoc spike into a committed, replayable proof (a hermetic handshake script + captured fixtures + version pin). Start AG1 (the discovery module) immediately after — everything else stacks on it. AG2/AG3 give the user-facing flow (ah antigravity launch + prompt handover + session surfacing). AG4 decides the testing story: the LS accepts --api_server_url / --cloud_code_endpoint / --inference_api_server_url overrides (verified in --help and in live process args), and the LLM API Proxy already speaks the native Gemini wire for the Gemini CLI integration, so proxy-based tests are the primary plan with a fake-agentapi contract suite as the fallback. AG5 (Extras/MCP) and AG6 (docs) close the loop. The open questions in Antigravity-Launcher.md (conversation-to-window binding, project auto-creation, headless auth) gate specific deliverables and are called out per milestone.
+  :next_steps: The research spike behind AG0 has already been executed live on macOS against Antigravity 2.2.1 (see Antigravity-Launcher.md for the verified handshake: LS port discovery via ~/Library/Logs/Antigravity/language_server.log, CSRF via GET / window.__APP_CONFIG__, agentapi new-conversation/send-message/get-conversation-metadata with ANTIGRAVITY_LS_ADDRESS + ANTIGRAVITY_CSRF_TOKEN + ANTIGRAVITY_PROJECT_ID). AG0 remains open only to turn that ad-hoc spike into a committed, replayable proof (a hermetic handshake script + captured fixtures + version pin). Start AG1 (the discovery module) immediately after — everything else stacks on it. AG2/AG3 give the user-facing flow (ah antigravity launch + prompt handover + session surfacing). AG4 decides the testing story: the LS accepts --api_server_url / --cloud_code_endpoint / --inference_api_server_url overrides (verified in --help and in live process args), and the LLM API Proxy already speaks the native Gemini wire for the Gemini CLI integration, so proxy-based tests are the primary plan with a fake-agentapi contract suite as the fallback. AG5 (Extras/MCP) and AG6 (docs) close the loop. Founder-added requirements now bound into the plan: the launcher composes via `ah branch create --exec` / `ah agent fs branch exec` (no launcher-side cwd handling), and window isolation is guaranteed project-scoped (dedicated per-branch project; the app is single-instance with all windows viewing one LS-served SPA, so the fresh-window lever — SPA route, antigravity:// deep link, or `ah desktop` dock "New Window" automation — is an explicit AG0 deliverable). These shared GUI-IDE requirements are hosted in Antigravity-Launcher.md (Shared GUI-IDE launcher concerns) and also bind the Cursor launcher (Cursor-Launcher.milestones.org). The open questions in Antigravity-Launcher.md (conversation-to-window binding, project auto-creation, headless auth, programmatic fresh window) gate specific deliverables and are called out per milestone.
   :last_updated: 2026-07-13
   :current_milestone: AG0
-  :executive_summary: Planned. Integrate Google Antigravity — the agentic GUI built around Gemini 3 — as a launchable Agent Harbor agent. The normal AH flow is preserved: `ah branch` prepares an isolated workspace, then `ah antigravity [PROMPT]` launches the Antigravity GUI on that workspace and hands over the starting prompt programmatically through the app's local language_server `agentapi` (new-conversation), with follow-ups via send-message and status via get-conversation-metadata. The handshake (LS port + CSRF token + project id) was verified live on Antigravity 2.2.1; it is a private, undocumented interface, so all touchpoints are isolated in one version-pinned discovery module, guarded by contract tests against a fake agentapi server and, where endpoint overrides permit, real-agent integration tests through the LLM API Proxy's existing Gemini wire.
+  :executive_summary: Planned. Integrate Google Antigravity — the agentic GUI built around Gemini 3 — as a launchable Agent Harbor agent. The normal AH flow is preserved: `ah branch create --exec -- ah antigravity …` (or `ah agent fs branch exec` into an existing branch) runs the launcher INSIDE the isolated workspace, launches the Antigravity GUI on it, and hands over the starting prompt programmatically through the app's local language_server `agentapi` (new-conversation), with follow-ups via send-message and status via get-conversation-metadata. Window isolation is project-scoped: the conversation is created under a dedicated per-branch Antigravity project so it can never land in a pre-existing project/window context (the app is single-instance and every window is a view of one LS-served SPA); surfacing it in a fresh window is an AG0 question with an `ah desktop` desktop-automation fallback, per the Shared GUI-IDE launcher concerns section of Antigravity-Launcher.md. The handshake (LS port + CSRF token + project id) was verified live on Antigravity 2.2.1; it is a private, undocumented interface, so all touchpoints are isolated in one version-pinned discovery module, guarded by contract tests against a fake agentapi server and, where endpoint overrides permit, real-agent integration tests through the LLM API Proxy's existing Gemini wire.
   :END:
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: Let users run Google Antigravity from Agent Harbor exactly like the CLI agents: enter a branch/workspace with `ah branch`, launch the Antigravity GUI on that workspace, and hand it the starting prompt as AH does for other clients. Concretely - add an `antigravity` variant to the AgentSoftware enum and a direct launcher `ah antigravity [PROMPT] [OPTIONS]` per CLI.md section 20 conventions; build a discovery module that finds/launches the app, resolves the language_server address, CSRF token, and the Antigravity project matching the workspace directory; deliver the starting prompt via `agentapi new-conversation`, route `ah session prompt` follow-ups via `agentapi send-message`, and surface conversation status in AH session listings via `agentapi get-conversation-metadata`; test the integration through the LLM API Proxy using the language_server's --api_server_url/--cloud_code_endpoint overrides (falling back to contract tests against a fake agentapi server); and translate Extras MCP servers into Antigravity's native config (~/.gemini/config/mcp_config.json for the agent manager, `antigravity-ide --add-mcp` for the IDE surface). Because every interface involved is private and unversioned, pin the tested app version, centralize all touchpoints, and fail honestly on drift.
-  :related_specs: [[file:Antigravity-Launcher.md][Antigravity Launcher — Research & Design]], [[file:CLI.md][CLI]], [[file:CLI-Direct-Launchers.milestones.org][CLI Direct Launchers Milestones]], [[file:Extras.md][Extras — Design]], [[file:Agent-Capability-Model.md][Agent Capability Model]], [[file:LLM-Request-Capture.md][LLM Request Capture]], [[file:3rd-Party-Agents/Gemini-CLI.md][Gemini CLI Integration Notes]], [[file:Third-Party-Agents/Gemini.md][Gemini Remote-Session Integration]], [[file:Milestones-Files.md][Milestone Files Specification]]
+  :initiative_goals: Let users run Google Antigravity from Agent Harbor exactly like the CLI agents: enter a branch/workspace with `ah branch`, launch the Antigravity GUI on that workspace via the branch-exec composition (`ah branch create --exec -- ah antigravity …` / `ah agent fs branch exec <BRANCH_ID> -- …`, so the launcher inherits exec_path + AH_BRANCH_ID and never re-implements workspace resolution), and hand it the starting prompt as AH does for other clients. Concretely - add an `antigravity` variant to the AgentSoftware enum and a direct launcher `ah antigravity [PROMPT] [OPTIONS]` per CLI.md section 20 conventions; build a discovery module that finds/launches the app, resolves the language_server address, CSRF token, and a DEDICATED per-branch Antigravity project for the workspace directory (the window-isolation guarantee: never bind a session into a pre-existing project or window context, with focus/surface verification via `ah desktop` where UI attachment matters); deliver the starting prompt via `agentapi new-conversation`, route `ah session prompt` follow-ups via `agentapi send-message`, and surface conversation status in AH session listings via `agentapi get-conversation-metadata`; test the integration through the LLM API Proxy using the language_server's --api_server_url/--cloud_code_endpoint overrides (falling back to contract tests against a fake agentapi server); and translate Extras MCP servers into Antigravity's native config (~/.gemini/config/mcp_config.json for the agent manager, `antigravity-ide --add-mcp` for the IDE surface). Because every interface involved is private and unversioned, pin the tested app version, centralize all touchpoints, and fail honestly on drift.
+  :related_specs: [[file:Antigravity-Launcher.md][Antigravity Launcher — Research & Design]], [[file:Cursor-Launcher.md][Cursor Launcher]], [[file:CLI.md][CLI]], [[file:CLI-Direct-Launchers.milestones.org][CLI Direct Launchers Milestones]], [[file:Computer-Use/Computer-Use.md][Computer Use Automation]], [[file:Extras.md][Extras — Design]], [[file:Agent-Capability-Model.md][Agent Capability Model]], [[file:LLM-Request-Capture.md][LLM Request Capture]], [[file:3rd-Party-Agents/Gemini-CLI.md][Gemini CLI Integration Notes]], [[file:Third-Party-Agents/Gemini.md][Gemini Remote-Session Integration]], [[file:Milestones-Files.md][Milestone Files Specification]]
   :END:
 
   Antigravity is the first GUI-class agent in the supported set: the
@@ -19,10 +19,15 @@
   GUI merely fronts, and that server exposes a programmatic
   conversation API. AH therefore treats the GUI as the user-facing
   surface and drives the agent through `agentapi`, the same way it
-  drives CLI agents through their CLIs. The verified handshake, the
-  on-disk project model, and the full open-questions list live in
+  drives CLI agents through their CLIs. The requirements shared with
+  the Cursor launcher — branch-exec composition, window isolation,
+  desktop-automation submit/attach — are hosted in the Shared GUI-IDE
+  launcher concerns section of Antigravity-Launcher.md. The verified
+  handshake, the window model (single-instance app; project-scoped
+  isolation), the on-disk project model, and the full open-questions
+  list live in
   [[file:Antigravity-Launcher.md][Antigravity-Launcher.md]]; milestones
-  below reference open questions by number (OQ1-OQ10).
+  below reference open questions by number (OQ1-OQ11).
 
 * Milestones
 
@@ -60,6 +65,12 @@
       are honoured by a running LS, or an RPC is required.
     - [ ] OQ3 answered: `send-message` recipient_id semantics verified
       against a live conversation.
+    - [ ] OQ1/OQ11 answered: whether/where an agentapi-created
+      conversation surfaces in the manager UI, and which lever (SPA
+      route, `antigravity://` deep link, dock "New Window" via
+      `ah desktop`) opens/focuses a FRESH window on the per-branch
+      project — the window-isolation requirement from the Shared
+      GUI-IDE launcher concerns section.
     - [ ] Antigravity-Launcher.md updated with the answers; open
       questions renumbered/closed accordingly.
 
@@ -127,8 +138,15 @@
    conventions: an `AgentSoftware` variant with
    `has_direct_launcher() == true`, giving `ah antigravity [PROMPT]
    [OPTIONS] [-- AGENT_ARGS...]` and `ah agent start --agent
-   antigravity`. The launcher composes with branch/workspace stacking
-   (`AH_BRANCH_ID` auto-detection, `--cwd`) exactly like other agents.
+   antigravity`. The launcher composes through branch exec per the
+   Shared GUI-IDE launcher concerns: `ah branch create --exec -- ah
+   antigravity …` (or `ah agent fs branch exec <BRANCH_ID> -- …`), so
+   it inherits the workspace from exec_path/`AH_BRANCH_ID` like other
+   agents and adds no cwd logic of its own. Window isolation is
+   enforced project-scoped: the session binds only to the dedicated
+   per-branch project from AG1, never to a pre-existing project, and
+   any UI surfacing uses the AG0-determined fresh-window lever with
+   `ah desktop` focus verification.
    GUI-class deviations are made explicit rather than papered over:
    sandbox wrapping does not apply to an externally-running GUI process
    (OQ6), so the capability model must report sandboxing unsupported
@@ -139,9 +157,15 @@
     - [ ] `AgentSoftware::Antigravity` variant + direct launcher wired
       per CLI-Direct-Launchers conventions; CLI.md section 20 table
       gains `ah antigravity` (docs land in AG6).
-    - [ ] Launch flow: resolve workspace → `ensure_running()` →
-      `discover()` → `resolve_project()` → open the GUI on the
-      workspace (attach/reuse policy for an already-running app).
+    - [ ] Launch flow: run inside the branch (branch-exec composition;
+      workspace = cwd/exec_path) → `ensure_running()` → `discover()` →
+      `resolve_project()` (dedicated per-branch project) → surface the
+      session per the window-isolation rule.
+    - [ ] Window isolation: the session is never attached to a
+      pre-existing project/window; when a fresh window is required,
+      the launcher uses the AG0 lever and verifies focus/attachment
+      via `ah desktop` accessibility queries before any UI-visible
+      action, aborting with a typed error on verification failure.
     - [ ] `--model` mapping to agentapi models (flash_lite | flash |
       pro) with the same UX as other launchers' model flags.
     - [ ] Honest capability reporting: Agent-Capability-Model entries
@@ -154,9 +178,13 @@
 
 *** Verification
     - test_name: verify_ah_antigravity_launch_sequence_dry_run
-      description: `ah antigravity --dry-run`-style test (or launcher unit test with a mocked discovery module) shows the exact sequence - workspace resolution, ensure_running, discovery, project resolution - with AH_BRANCH_ID stacking honoured.
+      description: Launcher unit test with a mocked discovery module shows the exact sequence - branch-exec workspace inheritance (cwd/exec_path + AH_BRANCH_ID, no launcher-side cwd logic), ensure_running, discovery, per-branch project resolution - as when invoked via `ah branch create --exec -- ah antigravity`.
       status: pending
       notes: Uses the AG1 fixture home; asserts no GUI is spawned in non-interactive mode.
+    - test_name: verify_session_never_binds_to_preexisting_project
+      description: With a fixture home containing an existing project whose folderUri covers the workspace's parent directory, the launcher still creates/uses a dedicated per-branch project and refuses to bind the session to the pre-existing one.
+      status: pending
+      notes: The project-scoped half of the window-isolation guarantee; the UI-surfacing half is covered by the AG0 lever finding and AG3.
     - test_name: verify_capability_model_reports_gui_agent_facets
       description: The capability registry entry for antigravity reports sandboxing unsupported and the supported model set; `ah antigravity --non-interactive` without headless support fails with the honest capability error.
       status: pending
@@ -193,7 +221,10 @@
     - [ ] Session listing shows the Antigravity session with its
       conversation id and, where OQ1 allows, a hint for locating it in
       the GUI (or an `antigravity://` deep link if OQ9 yields a usable
-      route).
+      route). Where no programmatic surfacing route exists, the
+      `ah desktop` fallback from the Shared GUI-IDE launcher concerns
+      (dock "New Window" + SPA navigation with focus verification)
+      opens the conversation for the user.
     - [ ] Prompt sources honoured per CLI.md: positional PROMPT,
       `--prompt`, `--prompt-file`, interactive editor fallback.
 
@@ -329,7 +360,9 @@
 
 * References
 
-  - [[file:Antigravity-Launcher.md][Antigravity Launcher — Research & Design]] (verified handshake, launch sequence, open questions OQ1-OQ10)
+  - [[file:Antigravity-Launcher.md][Antigravity Launcher — Research & Design]] (verified handshake, window model, Shared GUI-IDE launcher concerns, open questions OQ1-OQ11)
+  - [[file:Cursor-Launcher.milestones.org][Cursor Launcher Milestones]] — the sibling GUI-IDE launcher bound by the same shared concerns
+  - [[file:Computer-Use/Computer-Use.md][Computer Use Automation]] (`ah desktop`) — window verification and UI fallbacks
   - [[file:CLI.md][CLI]] — Direct Agent Launchers (section 20), `ah branch`, `ah session prompt`
   - [[file:CLI-Direct-Launchers.milestones.org][CLI Direct Launchers Milestones]]
   - [[file:Extras.md][Extras — Design]] and [[file:Extras.milestones.org][Extras Milestones]]

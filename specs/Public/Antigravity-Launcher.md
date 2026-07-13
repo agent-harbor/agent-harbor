@@ -14,10 +14,16 @@ that exposes a programmatic conversation API (`agentapi`). This makes the
 familiar AH flow possible:
 
 1. `ah branch create` (or the task system) prepares an isolated
-   workspace, exporting `AH_BRANCH_ID` as usual.
+   workspace; the launcher runs **inside** it via the branch-exec
+   composition (`ah branch create --exec -- ah antigravity …`, or
+   `ah agent fs branch exec <BRANCH_ID> -- ah antigravity …` for an
+   existing branch), so the launcher inherits `exec_path` as its cwd
+   and `AH_BRANCH_ID` from the environment — it never invents its own
+   cwd handling (see
+   [Shared GUI-IDE launcher concerns](#shared-gui-ide-launcher-concerns)).
 2. `ah antigravity [PROMPT]` launches (or attaches to) the Antigravity
-   GUI with the workspace directory registered as an Antigravity
-   project.
+   GUI with the workspace directory registered as a **dedicated,
+   per-branch** Antigravity project.
 3. The starting prompt is delivered programmatically via
    `agentapi new-conversation`; follow-ups map to
    `agentapi send-message`; status polling maps to
@@ -44,6 +50,48 @@ Two distinct applications ship under the Antigravity brand on macOS:
 The launcher integration targets the agent-manager app; the IDE is
 relevant mainly for Extras/MCP translation and as a secondary editor
 surface.
+
+## Shared GUI-IDE launcher concerns
+
+This section hosts the requirements common to all GUI-IDE launchers
+(Antigravity here, Cursor in
+[Cursor-Launcher.md](Cursor-Launcher.md)); the per-IDE specs reference
+it rather than restating it.
+
+1. **Launch via branch exec.** GUI-IDE launchers are executed _inside_
+   the prepared branch workspace using the CLI.md branch-exec
+   composition: `ah branch create --exec -- ah <ide> …` (cwd =
+   `exec_path`, `AH_BRANCH_ID` exported) for a fresh branch, or
+   `ah agent fs branch exec <BRANCH_ID> -- ah <ide> …` to bind into an
+   existing one. The launcher derives the workspace directory from its
+   own cwd + `AH_BRANCH_ID` exactly like the CLI/TUI launchers; it
+   must not re-implement workspace resolution.
+2. **Window isolation.** The session must never land in a
+   _pre-existing_ IDE window. The launcher must guarantee a fresh
+   window/instance bound to the branch workspace and must **verify**
+   the binding before delivering any prompt: query the OS
+   accessibility tree (via the
+   [Computer Use](Computer-Use/Computer-Use.md) primitive, `ah
+desktop`) and assert the focused window belongs to the branch
+   workspace (e.g. window title / focused document path contains the
+   workspace directory name) — only then deliver the prompt. On
+   verification failure the launcher aborts with a typed error rather
+   than risking prompt delivery into an unrelated window. The
+   mechanism for obtaining the fresh window is IDE-specific (Cursor:
+   `--new-window` / `--user-data-dir`; Antigravity: dedicated
+   per-branch project + the levers below).
+3. **Desktop automation for the final submit / attach.** Where an IDE
+   deliberately stops short of programmatic execution (Cursor's
+   deeplink only _pre-fills_ the prompt — a security posture; see
+   Cursor-Launcher.md), the final submit (Enter) is performed through
+   AH's desktop automation (`ah desktop`,
+   [Computer-Use.md](Computer-Use/Computer-Use.md)),
+   accessibility-first: locate the prompt input in the verified
+   window, confirm its value matches the delivered prompt, then send
+   the submit keystroke. For Antigravity the same primitive is the
+   fallback for _surfacing_ an agentapi-created conversation in the
+   GUI (opening/focusing a window on the right project) if no
+   programmatic route exists (OQ1/OQ9/OQ11).
 
 ## Verified discovery & handshake (Antigravity 2.2.1, macOS)
 
@@ -148,19 +196,54 @@ output for a Google OAuth authorization URL — suggesting headless
 first-run auth prints the URL rather than opening a browser. This is a
 promising path for CI and remote executors, but is unverified.
 
+### Window model (isolation implications)
+
+Verified from the Electron main sources in `app.asar`:
+
+- The app takes a **single-instance lock**
+  (`requestSingleInstanceLock`); a second launch forwards its argv
+  (deep-link URLs only) to the first instance and exits. `open -n` /
+  a second process is therefore **not** a window-isolation lever.
+- Every window is just another Chromium view of the **same** LS-served
+  SPA (`createWindow(url)` with `url = https://127.0.0.1:<port>/`);
+  the macOS dock menu exposes a "New Window" item calling the same
+  function. There is **no per-workspace window** in the VS Code sense
+  and **no CLI flag** to open one.
+- Deep links (`antigravity://…`) are forwarded to the SPA
+  (`deep-link` IPC / `pendingDeepLink`); their routes are unknown
+  (OQ9) but are the only external per-window navigation lever found.
+
+Consequently, Antigravity window isolation is **project-scoped, not
+window-scoped**: the hard guarantee AH can provide is that the
+conversation is created under a dedicated per-branch project
+(`ANTIGRAVITY_PROJECT_ID`), so it cannot mingle with an existing
+project's conversations even when the manager UI is shared. Getting
+the conversation _displayed_ in a fresh window is OQ1/OQ11; the
+desktop-automation fallback (dock "New Window" + SPA navigation via
+`ah desktop`) is specced in
+[Shared GUI-IDE launcher concerns](#shared-gui-ide-launcher-concerns).
+
 ## Proposed launch sequence
 
-1. Resolve the workspace directory (branch/workspace stacking per
-   CLI.md; `AH_BRANCH_ID` auto-detection).
-2. Ensure a project exists for the workspace dir (read
-   `projects.json` + `config/projects/*.json`; create/register when
-   missing — mechanism TBD, see open questions).
+1. Run inside the branch via branch exec (`ah branch create --exec --
+ah antigravity …` or `ah agent fs branch exec <BRANCH_ID> -- …`);
+   the launcher takes the workspace directory from its cwd
+   (`exec_path`) and `AH_BRANCH_ID` (see
+   [Shared GUI-IDE launcher concerns](#shared-gui-ide-launcher-concerns)).
+2. Ensure a **dedicated per-branch project** exists for the workspace
+   dir (read `projects.json` + `config/projects/*.json`;
+   create/register when missing — mechanism TBD, see open questions).
+   Never reuse a pre-existing project that spans other directories.
 3. Ensure the app is running (`open -a Antigravity` on macOS; headless
    variant for CI), then discover `<http-port>` + CSRF token via the
    log-file/HTTP handshake above.
-4. `agentapi new-conversation` with the starting prompt and mapped
+4. Surface/verify the session destination per the window-isolation
+   rule: confirm (via `ah desktop` accessibility queries where
+   needed) that the conversation will land under the per-branch
+   project and not in a pre-existing window's context.
+5. `agentapi new-conversation` with the starting prompt and mapped
    `--model`; record `conversationId` against the AH session.
-5. Follow-ups: `ah session prompt` → `agentapi send-message`.
+6. Follow-ups: `ah session prompt` → `agentapi send-message`.
    Status: poll `agentapi get-conversation-metadata`.
 
 ## Testability
@@ -233,11 +316,22 @@ must therefore:
 10. **Concurrency.** One hub LS per user (singleton lock in app data);
     how do multiple concurrent AH sessions share it, and is the CSRF
     token stable across the app's lifetime only?
+11. **Programmatic fresh window.** The only found levers for opening a
+    new window are the macOS dock "New Window" menu (drivable via
+    `ah desktop`) and possibly `antigravity://` deep links (OQ9). Is
+    there an SPA route or agentapi call that opens/focuses a window on
+    a given project or conversation, satisfying the window-isolation
+    requirement without UI automation?
 
 ## References
 
-- [CLI.md](CLI.md) — Direct Agent Launchers (§20), `ah branch`,
-  `ah session prompt`.
+- [CLI.md](CLI.md) — Direct Agent Launchers (§20), `ah branch` (incl.
+  `--exec`), `ah agent fs branch exec`, `ah session prompt`.
+- [Cursor-Launcher.md](Cursor-Launcher.md) — the sibling GUI-IDE
+  launcher; references the shared concerns section above.
+- [Computer-Use/Computer-Use.md](Computer-Use/Computer-Use.md) —
+  desktop automation (`ah desktop`) used for window verification and
+  UI fallbacks.
 - [CLI-Direct-Launchers.milestones.org](CLI-Direct-Launchers.milestones.org)
 - [Extras.md](Extras.md) — per-agent MCP/skill translation.
 - [LLM-Request-Capture.md](LLM-Request-Capture.md) — proxy vs MITM.
