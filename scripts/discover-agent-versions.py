@@ -3,21 +3,27 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 """
-Discover new claude-code and codex GitHub releases and print a proposed
+Discover new third-party agent releases and print a proposed
 toolchain-versions.env update as a unified diff.
 
-Rolling multi-version compatibility (see M1 in
+Rolling multi-version compatibility (see M1/M1x in
 specs/Public/Multi-Version-Agent-Compatibility.milestones.org) requires
-that DIY_CLAUDE_CODE_VERSIONS and DIY_CODEX_VERSIONS enumerate every
-release from the last two months.  This script does the discovery half:
-it queries the upstream Releases API (or a checked-in JSON snapshot),
-filters to tags published within the rolling window, unions the result
-with the versions already listed in the env file, and emits a unified
-diff to stdout.  A human or scheduled CI job then applies the diff and
-adds the matching *_SHA256_* entries in the same PR.
+that every ``DIY_<AGENT>_VERSIONS`` list enumerate every release in the
+rolling 60-day window.  This script does the discovery half: it queries
+each tool's upstream release feed (GitHub Releases API for github-release
+channels; the npm registry packument for npm channels — see
+``TOOLS`` in ``agent_versions_common.py``), filters to versions published
+within the rolling window, unions the result with the versions already
+listed in the env file, and emits a unified diff to stdout.  A human or
+scheduled CI job then applies the diff and adds the matching
+``*_SHA256_*`` entries (github-release tools only) in the same PR.
+
+The tools covered today are: claude-code, codex, goose, opencode
+(github-release); gemini, qwen (npm, self-contained); copilot (npm,
+per-platform native).
 
 The script never mutates any file; the diff is advisory output only.
-The M8 write half lives in ``scripts/update-agent-versions.py``; the
+The M8/M8x write half lives in ``scripts/update-agent-versions.py``; the
 shared discovery logic (fetching releases, filtering, parsing versions)
 lives in ``scripts/agent_versions_common.py`` so the two scripts stay
 in lock-step.
@@ -25,10 +31,12 @@ in lock-step.
 Offline / testing mode
 ----------------------
     --cache <dir>
-        Read <dir>/claude-code-releases.json and <dir>/codex-releases.json
-        instead of hitting the network.  Used by the regression test in
-        scripts/test_discover_agent_versions.py and by CI runs that want
-        deterministic input.
+        Read <dir>/<tool>-releases.json (one snapshot per entry in
+        ``TOOLS``) instead of hitting the network.  Used by the
+        regression tests in scripts/test_discover_agent_versions.py and
+        scripts/test_discover_agent_channels.py, and by CI runs that
+        want deterministic input.  Tools whose snapshot is absent are
+        silently skipped (see ``load_releases``).
 
     --now <ISO8601>
         Pin the reference "now" for the rolling-window cut.  The tests
@@ -112,7 +120,11 @@ def build_diff(
 
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Discover claude-code / codex releases and propose an env-file update.",
+        description=(
+            "Discover third-party agent releases across all tracked tools "
+            "(claude-code, codex, goose, opencode, gemini, qwen, copilot) "
+            "and propose an env-file update."
+        ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
@@ -126,8 +138,8 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         type=Path,
         default=None,
         help=(
-            "Read <cache>/claude-code-releases.json and <cache>/codex-releases.json "
-            "instead of the network."
+            "Read <cache>/<tool>-releases.json (one snapshot per tool) "
+            "instead of the network. Missing snapshots are silently skipped."
         ),
     )
     parser.add_argument(
@@ -167,7 +179,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if not updates:
         print(
-            "# No new claude-code or codex releases in the last "
+            "# No new agent releases in the last "
             f"{args.window_days} days; toolchain-versions.env is already current."
         )
         return 0

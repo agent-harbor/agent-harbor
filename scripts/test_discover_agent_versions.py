@@ -118,7 +118,7 @@ def test_no_new_versions_prints_noop_sentinel() -> None:
             )
 
         stdout = result.stdout
-        if "No new claude-code or codex releases" not in stdout:
+        if "No new agent releases" not in stdout:
             raise TestFailure(
                 f"expected no-op sentinel missing from stdout:\n{stdout}"
             )
