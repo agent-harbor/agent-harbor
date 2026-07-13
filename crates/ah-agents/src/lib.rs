@@ -132,6 +132,8 @@ pub mod agent_init;
 pub mod command_trace_bridge;
 pub mod credential_acquisition;
 pub mod credentials;
+pub mod extras_fixture;
+pub mod extras_translate;
 pub mod mcp_config;
 pub mod message_rewriter;
 pub mod message_router;
@@ -205,6 +207,13 @@ pub mod common;
 pub use traits::{
     AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion,
     SkillConfig,
+};
+
+// Re-export the Extras per-agent translation layer (EX2)
+pub use extras_translate::{
+    ArtifactKind, ExtraPieceKind, ExtraSource, MaterializedArtifact, PlannedCredential,
+    PlannedPlugin, TranslationError, TranslationOutcome, UnsupportedPiece, UnsupportedReason,
+    apply_to_launch_config, materialize, teardown, translate,
 };
 
 // Re-export ACP session types
