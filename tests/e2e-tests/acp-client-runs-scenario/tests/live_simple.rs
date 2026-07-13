@@ -27,7 +27,6 @@
 
 use acp_client_runs_scenario::{
     TestContext, client::TestAcpClient, orchestrator::TestOrchestrator,
-    port_allocator::allocate_port,
 };
 use agent_client_protocol::{self as acp, Agent};
 use ah_scenario_format::Scenario;
@@ -103,17 +102,16 @@ async fn e2e_live_simple_text_response() -> Result<()> {
         .with_spawn_timeout(Duration::from_secs(30))
         .with_health_check_timeout(Duration::from_secs(10));
 
-    // Allocate port dynamically
-    let port = allocate_port().await.context("Failed to allocate port")?;
-    info!("Allocated port: {}", port);
-
-    // Spawn proxy
+    // Let the proxy hold an OS-assigned port from bind onward. Allocating and
+    // releasing a port before spawning leaves a race with parallel test
+    // processes that can make the health check reach an unrelated listener.
     info!("Spawning LLM API Proxy...");
     let proxy = orchestrator
-        .spawn_proxy(&scenario_file, port)
+        .spawn_proxy_dynamic(&scenario_file)
         .await
         .context("Failed to spawn proxy")?;
-    info!("Proxy spawned on port {}", proxy.port());
+    let port = proxy.port();
+    info!("Proxy spawned on dynamically assigned port {}", port);
 
     // Spawn agent
     info!("Spawning OpenCode agent...");
@@ -262,17 +260,15 @@ async fn e2e_live_response_streaming() -> Result<()> {
         .with_spawn_timeout(Duration::from_secs(30))
         .with_health_check_timeout(Duration::from_secs(10));
 
-    // Allocate port dynamically
-    let port = allocate_port().await.context("Failed to allocate port")?;
-    info!("Allocated port: {}", port);
-
-    // Spawn proxy
+    // Bind port zero in the proxy itself so no other test process can claim
+    // the selected port between allocation and proxy startup.
     info!("Spawning LLM API Proxy...");
     let proxy = orchestrator
-        .spawn_proxy(&scenario_file, port)
+        .spawn_proxy_dynamic(&scenario_file)
         .await
         .context("Failed to spawn proxy")?;
-    info!("Proxy spawned on port {}", proxy.port());
+    let port = proxy.port();
+    info!("Proxy spawned on dynamically assigned port {}", port);
 
     // Spawn agent
     info!("Spawning OpenCode agent...");
@@ -415,12 +411,9 @@ async fn e2e_live_stop_reason() -> Result<()> {
         .with_spawn_timeout(Duration::from_secs(30))
         .with_health_check_timeout(Duration::from_secs(10));
 
-    // Allocate port dynamically
-    let port = allocate_port().await.context("Failed to allocate port")?;
-    info!("Allocated port: {}", port);
-
-    // Spawn proxy and agent
-    let _proxy = orchestrator.spawn_proxy(&scenario_file, port).await?;
+    // Spawn proxy and agent using the proxy's atomically assigned port.
+    let proxy = orchestrator.spawn_proxy_dynamic(&scenario_file).await?;
+    let port = proxy.port();
     let agent = orchestrator.spawn_agent(port).await?;
 
     // Get stdin/stdout from agent
