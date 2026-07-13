@@ -1,0 +1,199 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+# Extras — User-Defined Agent Capability Bundles
+
+> **Status:** Design draft, 2026-07-13. Plans an unbuilt feature; the
+> implementation plan is [Extras.milestones.org](./Extras.milestones.org).
+> "Extra" is deliberately distinct from the
+> [Agent-Capability-Model](./Agent-Capability-Model.md) (which describes
+> what an agent _can do_); an Extra is what a _user adds_ to an agent.
+
+## Summary
+
+An **Extra** is a named, versioned bundle that a user defines once and
+reuses across machines, workspaces, and agents. A single Extra can carry
+any of: **skill files**, **MCP servers**, **plugins/extensions**, and the
+**credentials** those pieces require. Agent Harbor translates one
+source-format-neutral Extra into each coding agent's _native_ format at
+launch — a Claude Code `SKILL.md` + `.mcp.json` entry, a Cursor
+`.cursor/mcp.json`, a Goose `--with-extension`, a Codex `config.toml`
+block — and injects the required credentials from the encrypted vault.
+
+The Figma wireframing setup is the motivating example: it is one Extra
+(`figma-wireframing`) = the `figma-wireframing` skill + the official
+Figma MCP server + a `figma-pat` credential. Today a user wires those by
+hand, per machine, per agent; an Extra makes it one declaration.
+
+Users control a **default set of Extras per workspace and per
+repository** (repo defaults apply to every workspace that includes the
+repo), and **add or remove** specific Extras per task at launch. Extras
+are shared and discovered through the **Extras Marketplace** on the AH
+website.
+
+## Motivation & Principles
+
+- **One declaration, every agent, every machine.** The pain this removes
+  is exactly what we hit standing up Figma: an MCP server, a credential,
+  and a skill file, replicated by hand per agent and per machine. An
+  Extra is declared once and materialized everywhere.
+- **Credentials are first-class, not env-var afterthoughts.** An Extra's
+  secrets live in the encrypted, synced vault
+  ([Credentials-Management](./Credentials-Management.md),
+  [Platform-Login-and-Credential-Sync](./Platform-Login-and-Credential-Sync.md)),
+  not in a plaintext `.mcp.json` env field.
+- **Honest per-agent translation, never silent drop.** Where an agent
+  cannot host part of an Extra (no MCP transport, no skills), the
+  translator surfaces it as _unsupported_ per the
+  [Agent-Capability-Model](./Agent-Capability-Model.md) honest-unknown
+  discipline — it does not pretend the Extra is fully active.
+- **Layered, but security-monotonic.** Extras carry code execution,
+  network egress, and secret access, so **Extra grants are
+  security-critical** ([Configuration](./Configuration.md) §"monotonic
+  policy floor"): a lower-trust scope (a repo's `.agents/config.toml`)
+  may _add a repo-appropriate Extra_ or _remove_ one, but must not
+  silently grant itself a privileged Extra the user/org floor withholds.
+  Removals and narrowing always win.
+- **Marketplace trust is explicit.** Third-party Extras run code; their
+  distribution, signing, capability auditing, and sandbox posture are
+  designed in, borrowing the deferred adapter-marketplace framing
+  ([Agent-Messaging-and-Presence-Adapters](./Agent-Messaging-and-Presence-Adapters.md)
+  §"Adapter marketplace").
+
+## The Extra Model
+
+An Extra is a manifest plus its payload. The manifest is
+source-format-neutral; the payload is whatever the pieces need.
+
+```toml
+# extra.toml
+name = "figma-wireframing"
+version = "1.0.0"
+description = "Wireframe websites in Figma from a Website-IA."
+
+[[skills]]                     # → agent-native skill files
+path = "skills/figma-wireframing.md"
+
+[[mcp_servers]]                # → agent-native MCP config
+name = "figma"
+type = "http"
+url  = "https://mcp.figma.com/mcp"
+
+[[credentials]]                # → vault-backed secrets, injected at launch
+name = "figma-pat"
+kind = "bearer_token"          # reuses Credentials-Management auth classes
+scopes = ["file_content:read"]
+inject_as = { env = "FIGMA_API_KEY" }
+
+[[plugins]]                    # optional agent-native plugins/extensions
+# ...
+
+[requires]                     # capability facets the Extra needs
+mcp = true
+skills = true
+```
+
+- **Resolution** produces an _effective Extra set_ for a task (see
+  Layering). **Translation** (per agent) emits the native artifacts.
+  **Injection** places credentials into the launched agent's sandbox.
+- Extras are **versioned** and content-addressed for provenance; the
+  Marketplace distributes signed versions.
+
+## Credential Integration
+
+An Extra's `[[credentials]]` reuse the existing vault with **no new
+crypto**: each secret is another sealed object with its own per-secret
+DEK under the RUK → UMK → identity → DEK envelope
+([Platform-Login-and-Credential-Sync](./Platform-Login-and-Credential-Sync.md)
+§"Key hierarchy"), so it syncs across devices, shares to a team by
+re-wrapping one DEK, and rotates independently. Adding a **new credential
+type** (the Figma PAT/OAuth is the first beyond agent logins) is:
+
+1. register the credential kind in the `(name, agent|service)` model
+   (`bearer_token`, `oauth_subscription`, `api_key` classes already
+   exist);
+2. optionally add a **refresh adapter** — a per-service script that mints
+   or rotates the credential via `ah browser`/`ah desktop` + AMPA,
+   generalizing `ah credentials reauth --method web`.
+
+At launch the resolved credential is materialized into the sandbox as the
+Extra declares (`inject_as = { env = … }`, a keychain entry, or a config
+file), never persisted in the repo.
+
+## Layering, Defaults & Per-Task Overrides
+
+Default Extras are declared as config-layer sections, mirroring
+`[bundles.<name>]` and resolved like `manager.auto-answer`
+([Configuration](./Configuration.md)):
+
+```toml
+# .agents/config.toml (repo scope) — applies to every workspace including this repo
+[extras]
+default = ["figma-wireframing", "spec-review"]
+```
+
+- **Precedence** follows the standard chain (CLI > `--config` > ENV >
+  repo-user > repo > user > system) — _except_ for the security-critical
+  grant dimension, which obeys the **monotonic policy floor**: a
+  lower-trust scope may narrow (remove) freely but may only _add_
+  privileged Extras within the user/org floor.
+- **Per-task overrides** are launch flags on `ah <agent>` /
+  `ah agent start` (NOT a session command): `--with <extra>` /
+  `--without <extra>`, resolved _after_ the config layers merge (the
+  `manager.auto-answer` pattern) and mirrored by a REST field on task
+  creation.
+- **Repo defaults propagating to every workspace** = the repo-scope
+  `.agents/config.toml` layer, inherited by any workspace that includes
+  the repo.
+
+## Per-Agent Translation
+
+At launch the translator materializes the effective Extra set into each
+agent's native surfaces, hooking the existing `<agent>-setup` bootstrap
+and `ah-lib`/`.agents` delivery:
+
+| Piece      | Claude Code                      | Cursor             | Goose                     | Codex         |
+| ---------- | -------------------------------- | ------------------ | ------------------------- | ------------- |
+| Skill      | `.claude/skills/<name>/SKILL.md` | (n/a)              | (n/a)                     | (n/a)         |
+| MCP        | `.mcp.json` entry                | `.cursor/mcp.json` | `--with-remote-extension` | `config.toml` |
+| Plugin     | plugin install                   | extension          | `--with-extension`        | —             |
+| Credential | env/keychain per `inject_as`     | env/keychain       | env/keychain              | env/keychain  |
+
+The translator queries the [Agent-Capability-Model](./Agent-Capability-Model.md)
+(`supports_skills()`, MCP/plugin facets) to decide feasibility; an agent
+that cannot host a piece yields an honest _unsupported_ result, surfaced
+to the user, never a silent no-op.
+
+## Extras Marketplace
+
+The AH website gains an **Extras Marketplace** to publish, browse, and
+install Extras. Design borrows the deferred adapter-marketplace framing
+(distribution, signing, capability auditing, dispute resolution) and:
+
+- **Publishing an Extra outward is gated by `publication.approve`**
+  ([Organizational-Context](./Organizational-Context.md)); org-internal
+  Extras live in the versioned `.ah/org/` set.
+- **Trust:** signed, versioned, content-addressed; the manifest's
+  declared capabilities (which MCP servers, which credential scopes,
+  which network egress) are the **audit surface**; third-party Extras run
+  under the sandbox posture of
+  [Inbound-Agent-Policies](./Inbound-Agent-Policies.md).
+- **Paid Extras** (if any) entitle through the platform versioned price
+  catalog (`platform/specs/Platform-Commercial.md`).
+
+## CLI / GUI Surface
+
+- `ah extras list | info <name> | add <name> | remove <name> |
+install <name>[@version] | publish` — manage the declared/default set
+  and Marketplace flow.
+- `ah <agent> --with <extra> --without <extra>` and
+  `ah agent start --with … --without …` — per-task overrides at launch.
+- The GUI/web surface exposes the same, plus Marketplace browse/install.
+
+## Cross-References
+
+- [Extras.milestones.org](./Extras.milestones.org) — the implementation plan (EX0–EX7).
+- [Credentials-Management.md](./Credentials-Management.md), [Platform-Login-and-Credential-Sync.md](./Platform-Login-and-Credential-Sync.md) — the vault this reuses.
+- [Configuration.md](./Configuration.md) — the layering + monotonic policy floor.
+- [Agent-Capability-Model.md](./Agent-Capability-Model.md) — consumed for per-agent feasibility.
+- [Organizational-Context.md](./Organizational-Context.md) — `publication.approve` gate.
+- [Inbound-Agent-Policies.md](./Inbound-Agent-Policies.md) — sandbox posture for third-party Extras.
