@@ -106,7 +106,7 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
 
   return (
     <nav
-      class="flex min-w-0 items-center gap-1 overflow-hidden text-sm"
+      class="flex min-w-0 max-w-full items-center gap-1 overflow-hidden text-sm"
       aria-label="Session navigation"
       data-testid="session-breadcrumbs"
     >
@@ -116,7 +116,7 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
           e.stopPropagation();
           props.onWorkspaceClick();
         }}
-        class="flex flex-shrink-0 items-center gap-1.5 px-2 py-1 rounded text-secondary hover:text-heading hover:bg-surface-hover transition-colors"
+        class="flex min-w-0 flex-[1_1_8rem] items-center gap-1.5 rounded px-2 py-1 text-secondary transition-colors hover:bg-surface-hover hover:text-heading sm:flex-none"
         title="Go to workspace"
         aria-label="Go to workspace"
         data-testid="workspace-link"
@@ -129,7 +129,7 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
             d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"
           />
         </svg>
-        <span class="truncate max-w-[120px] text-xs">{props.workspaceName}</span>
+        <span class="min-w-0 truncate text-xs sm:max-w-[120px]">{props.workspaceName}</span>
       </button>
 
       {/* Session path breadcrumbs (truncate middle for deep paths) */}
@@ -183,14 +183,14 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
 
               {/* Last: current session with SessionGraph dropdown */}
               <Show when={isLast() && !isEllipsis()}>
-                <div class="relative min-w-0">
+                <div class="relative min-w-0 flex-1 sm:flex-none">
                   <button
                     onClick={e => {
                       e.stopPropagation();
                       setIsDropdownOpen(!isDropdownOpen());
                     }}
                     class={`
-                      flex min-w-0 max-w-[150px] items-center gap-1 px-1.5 py-1 rounded text-xs transition-colors
+                      flex min-w-0 max-w-full items-center gap-1 rounded px-1.5 py-1 text-xs transition-colors sm:max-w-[150px]
                       ${session.isActive ? 'text-cyan-300 font-medium' : 'text-secondary'}
                       hover:bg-surface-hover cursor-pointer
                     `}
