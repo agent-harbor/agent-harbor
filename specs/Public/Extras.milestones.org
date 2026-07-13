@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: EX0, EX1, and EX2a have landed. EX2a (per-agent translation layer) added the version-aware capability facets (`AgentSoftware::extra_translation_capability` → `supports_skills`/`supports_mcp`/`supports_plugins`), the translator + feasibility gate in `crates/ah-agents/src/extras_translate.rs` (skill → `.claude|.codex|.cursor/skills/<name>/SKILL.md`; MCP → `.mcp.json` / `.cursor/mcp.json` / Codex `config.toml` / Goose `--with-remote-extension`; credential → `inject_as` env mapping via an EX4-resolved placeholder), idempotent materialize/teardown, and the hermetic test affordances (stdio fixture MCP server `extras_fixture_mcp` + a `request_advertises_tool`/`request_advertises_skill` helper). Both EX2a verification tests pass. Next: EX2b — the proxy-driven `e2e_extra_surfaced_in_agent_llm_requests_via_proxy` (a separate agent) — plus the `<agent>-setup` launch wiring; EX3 (layered config); EX4 adds the launch-time injector that materializes a resolved `figma-pat` into the sandbox (env/keychain/config), promotes the plaintext `FIGMA_API_KEY` in `.mcp.json` into the vault, and wires the EX2a translator + EX1 refresh scaffold into the live launch path. The motivating end-to-end is the `figma-wireframing` Extra, which EX1+EX2+EX4 collapse from a hand-wired, per-machine, per-agent setup into one declaration.
+  :next_steps: EX0, EX1, EX2a, and EX2b have landed. EX2a (per-agent translation layer) added the version-aware capability facets (`AgentSoftware::extra_translation_capability` → `supports_skills`/`supports_mcp`/`supports_plugins`), the translator + feasibility gate in `crates/ah-agents/src/extras_translate.rs` (skill → `.claude|.codex|.cursor/skills/<name>/SKILL.md`; MCP → `.mcp.json` / `.cursor/mcp.json` / Codex `config.toml` / Goose `--with-remote-extension`; credential → `inject_as` env mapping via an EX4-resolved placeholder), idempotent materialize/teardown, and the hermetic test affordances (stdio fixture MCP server `extras_fixture_mcp` + a `request_advertises_tool`/`request_advertises_skill` helper). EX2b landed the proxy-driven `e2e_extra_surfaced_in_agent_llm_requests_via_proxy` (`tests/e2e-tests/acp-client-runs-scenario/tests/extras_proxy_surface.rs`): real agents launched with a materialized hermetic Extra genuinely surface it to the model — Claude Code advertises the fixture MCP tool in `tools`, Codex surfaces the skill in `system`, OpenCode asserts honest absence — with the runtime capture path extended to persist the full `request.json` (behind `LLM_API_PROXY_AGENT_REQUESTS_DIR`) so the skill-in-`system` proof is real. All EX2 verification tests pass. The one remaining EX2 deliverable is the production `<agent>-setup` launch wiring, deferred to EX4. Next: EX3 (layered config); EX4 adds the launch-time injector that materializes a resolved `figma-pat` into the sandbox (env/keychain/config), promotes the plaintext `FIGMA_API_KEY` in `.mcp.json` into the vault, and wires the EX2a translator + EX1 refresh scaffold into the live launch path. The motivating end-to-end is the `figma-wireframing` Extra, which EX1+EX2+EX4 collapse from a hand-wired, per-machine, per-agent setup into one declaration.
   :last_updated: 2026-07-13
   :current_milestone: EX2
-  :executive_summary: EX0 + EX1 complete; EX2a (per-agent translation) complete (EX2b e2e remains). EX0 shipped the source-format-neutral Extra model in `crates/ah-extras` (the `extra.toml` manifest, a serde-validated typed model, blake3 content-addressing, the `load_extra(path)` add-from-file primitive, and a conflict-reporting effective-set resolver). EX1 extended the encrypted vault to hold arbitrary named service credentials (the Figma PAT is the first beyond agent logins) with NO new crypto — each secret is another sealed object with its own per-secret DEK under the existing RUK → UMK → identity → DEK envelope, keyed by `(name, service)` so it syncs, shares via single-DEK re-wrap, and rotates like any credential. EX2a translates one Extra into each agent's native artifacts (Claude/Cursor/Codex/Goose) via a version-aware capability gate that surfaces honest `unsupported`/`unverified` diagnostics rather than silently dropping pieces, with idempotent materialize/teardown and a hermetic fixture MCP + request-inspection helper for the EX2b proxy proof. Remaining EX2b–EX7 are planned: the proxy-driven e2e proof, layered defaults under a monotonic policy floor, launch-time resolve+inject, CLI/GUI surface, and the Extras Marketplace.
+  :executive_summary: EX0 + EX1 complete; EX2 per-agent translation is proven end-to-end — EX2a (translator + capability gate + hermetic affordances) and EX2b (the proxy-driven real-agent e2e proof) both landed; only the production `<agent>-setup` launch wiring remains for EX2, deferred to EX4. EX0 shipped the source-format-neutral Extra model in `crates/ah-extras` (the `extra.toml` manifest, a serde-validated typed model, blake3 content-addressing, the `load_extra(path)` add-from-file primitive, and a conflict-reporting effective-set resolver). EX1 extended the encrypted vault to hold arbitrary named service credentials (the Figma PAT is the first beyond agent logins) with NO new crypto — each secret is another sealed object with its own per-secret DEK under the existing RUK → UMK → identity → DEK envelope, keyed by `(name, service)` so it syncs, shares via single-DEK re-wrap, and rotates like any credential. EX2a translates one Extra into each agent's native artifacts (Claude/Cursor/Codex/Goose) via a version-aware capability gate that surfaces honest `unsupported`/`unverified` diagnostics rather than silently dropping pieces, with idempotent materialize/teardown and a hermetic fixture MCP + request-inspection helper for the EX2b proxy proof. Remaining EX2b–EX7 are planned: the proxy-driven e2e proof, layered defaults under a monotonic policy floor, launch-time resolve+inject, CLI/GUI surface, and the Extras Marketplace.
   :END:
 
 * Introduction
@@ -251,9 +251,14 @@
 
    EX2a landed the translator, the version-aware capability facets +
    feasibility gate, idempotent materialize/teardown, and the hermetic
-   test affordances (fixture MCP server + request-inspection helper). The
-   proxy-driven e2e proof (EX2b) and the per-agent `<agent>-setup`
-   integration remain (see *Outstanding Tasks*).
+   test affordances (fixture MCP server + request-inspection helper). EX2b
+   landed the proxy-driven e2e proof
+   (`e2e_extra_surfaced_in_agent_llm_requests_via_proxy`): real agents
+   launched with a materialized hermetic Extra genuinely surface it to the
+   model (Claude Code advertises the fixture MCP tool in `tools`; Codex
+   surfaces the skill in `system`; OpenCode asserts honest absence). Only
+   the production `<agent>-setup` launch-time wiring remains, which lands
+   with the EX4 injector (see *Outstanding Tasks*).
 
 *** Deliverables
     - [x] Translators: skill → Claude Code `.claude/skills/<name>/SKILL.md`
@@ -272,8 +277,9 @@
       discipline.
     - [ ] Integration with the per-agent setup scripts (`codex-setup`,
       `goose-setup`, …) as the "materialize Extras for agent X" step.
-      (EX2b/EX4: the translator API is ready; the launch-time wiring lands
-      with the injector.)
+      (EX4: the translator API is ready and EX2b has proven the
+      translate→materialize→launch→surface path end-to-end with real agents;
+      the production launch-time wiring lands with the injector.)
     - [x] Idempotent materialize + teardown (a second `materialize`
       reproduces byte-identical artifacts; `teardown` removes exactly what
       was written, leaving a clean tree).
@@ -294,9 +300,10 @@
       status: passing
       notes: Unit tests in crates/ah-agents over the translators (no agent launch); asserts file contents / parsed config, materialize idempotency (twice → byte-identical), teardown removes exactly the materialized artifacts, and launch-config wiring (skills + MCP servers + credential env placeholder). Uses the in-crate figma-wireframing fixture.
     - test_name: e2e_extra_surfaced_in_agent_llm_requests_via_proxy
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/extras_proxy_surface.rs
       description: Higher layer — the proxy-captured LLM request from a real agent launched with the Extra CONTAINS the fixture MCP server's tool definitions (in `tools`) and the skill's name/description (in `system`), keyed by the Agent-Capability-Model (MCP-capable agents assert the tools; skill-capable agents assert the skill; unsupported cells assert honest absence). Matrixed across agents; everything but the LLM real; hermetic fixture MCP.
-      status: pending
-      notes: EX2b. tests/e2e-tests/acp-client-runs-scenario/; reuses LLM-Request-Capture (LLM_API_PROXY_AGENT_REQUESTS_DIR -> assert on captured request.json tools/system) — NO new proxy endpoint. Consumes the EX2a fixture MCP (crates/ah-agents/src/bin/extras_fixture_mcp.rs) + request-inspection helper (crates/ah-agents/src/extras_fixture.rs).
+      status: passing
+      notes: EX2b. Real agents driven through the LLM API Proxy in tests/e2e-tests/acp-client-runs-scenario/. The EX2a translator materializes a hermetic fixture Extra (stdio `extras_fixture_mcp` advertising `extras_fixture_probe` + a stably-named skill) into each agent's native surface; the real agent launches through the proxy on a scripted scenario and the outbound request is captured via the existing LLM-Request-Capture surface — NO new proxy endpoint. The runtime capture path was extended to also persist the FULL request body as `request.json` alongside the canonicalized `tools.json` (gated on `LLM_API_PROXY_AGENT_REQUESTS_DIR`, never touching the git-tracked corpus) so the skill-in-`system` assertion is real. Matrix keyed by `extra_translation_capability()`: **Claude Code** (mcp Supported, `.mcp.json` loaded from the session cwd) surfaces `mcp__extras_fixture__extras_fixture_probe` in `tools`; **Codex** (skills Supported, `.codex/skills/<name>/SKILL.md` under CODEX_HOME) surfaces the skill name in `system`; **OpenCode** (facet Unverified) asserts honest absence of both. Consumes the EX2a fixture MCP (crates/ah-agents/src/bin/extras_fixture_mcp.rs) + request-inspection helper (crates/ah-agents/src/extras_fixture.rs: advertised_tool_names / extract_system_prompt). Self-gates on agent availability (not-installed → tracked skip) but requires ≥1 real cell to run so the proof is never vacuous. All three cells RAN and PASSED locally (Claude Code 2.1.207, Codex 0.144.1, opencode 1.14.31); stable across repeated runs.
     - test_name: verify_translation_reports_unsupported_pieces_honestly
       file: crates/ah-agents/tests/extras_translation.rs
       description: Translating an MCP-bearing Extra for an agent without MCP support (CloudCodex, whose facet reports MCP Unsupported) yields an explicit unsupported diagnostic (naming agent + version + piece), not a silent drop.
@@ -356,6 +363,24 @@
       `canonical_tool_definitions` / `fixture_declares_question_tool` and
       `extract_system_prompt_from_request`, so EX2b can assert an Extra is
       surfaced to the model without a new introspection endpoint.
+    - **EX2b proxy proof (the higher-layer e2e).** `extras_proxy_surface.rs`
+      builds a hermetic fixture Extra (a stdio `extras_fixture_mcp` MCP server +
+      a stably-named skill), translates+materializes it per agent via the EX2a
+      translator, launches the REAL agent through the LLM API Proxy on a
+      scripted scenario, and asserts on the proxy-captured request keyed by
+      `extra_translation_capability()`. The runtime capture path was extended
+      (`write_full_request_fixture` / `AGENT_REQUEST_FULL_FIXTURE_FILE` in
+      `llm-api-proxy`) to persist the full request body as `request.json`
+      alongside the canonicalized `tools.json` — gated on
+      `LLM_API_PROXY_AGENT_REQUESTS_DIR` so it never lands in the git-tracked
+      corpus and never disturbs `tools.json` consumers — because `tools.json`
+      carries only tool definitions and the skill assertion needs `system`.
+      Observed reality (deterministic across runs): Claude Code loads the
+      materialized `.mcp.json` from the session cwd and advertises
+      `mcp__extras_fixture__extras_fixture_probe` in `tools`; Codex loads the
+      `.codex/skills/<name>/SKILL.md` from `CODEX_HOME` and surfaces the skill
+      name in `system`; OpenCode (Unverified facet) materializes nothing and
+      advertises neither — the honest-absence cell.
 
 *** Key Source Files
     - crates/ah-domain-types/src/agent.rs - `AgentSoftware::extra_translation_capability` + `supports_skills`/`supports_mcp`/`supports_plugins` facets and the `ExtraTranslationCapability` / `ExtraPieceSupport` types.
@@ -364,20 +389,17 @@
     - crates/ah-agents/src/bin/extras_fixture_mcp.rs - The hermetic stdio fixture MCP server advertising `extras_fixture_probe`.
     - crates/ah-agents/tests/extras_translation.rs - EX2a verification tests.
     - crates/ah-agents/tests/fixtures/figma-wireframing/ - In-crate figma-wireframing Extra fixture (manifest + skill payload).
+    - tests/e2e-tests/acp-client-runs-scenario/tests/extras_proxy_surface.rs - EX2b verification: the proxy-driven real-agent e2e proof, matrixed across Claude Code / Codex / OpenCode.
+    - crates/llm-api-proxy/src/scenario/mod.rs - EX2b capture extension: `write_full_request_fixture` + `AGENT_REQUEST_FULL_FIXTURE_FILE` persist the full request body as `request.json` alongside `tools.json` (runtime path only, gated on `LLM_API_PROXY_AGENT_REQUESTS_DIR`) so the skill-in-`system` assertion is real; `tools.json` consumers are unchanged.
+    - tests/e2e-tests/acp-client-runs-scenario/src/workspace_binaries.rs - Registers the `extras_fixture_mcp` workspace binary so the e2e (re)builds it hermetically.
 
 *** Outstanding Tasks
-    - [ ] EX2b — `e2e_extra_surfaced_in_agent_llm_requests_via_proxy`
-      (tests/e2e-tests/acp-client-runs-scenario/): launch a REAL agent with
-      the figma-wireframing Extra materialized, capture its LLM request via
-      the existing LLM-Request-Capture surface
-      (`LLM_API_PROXY_AGENT_REQUESTS_DIR` → `request.json`), and assert — via
-      the EX2a `request_advertises_tool`/`request_advertises_skill` helper and
-      the hermetic fixture MCP — that MCP-capable agents surface the fixture
-      tool in `tools` and skill-capable agents surface the skill in `system`,
-      with unsupported cells asserting honest absence. Matrixed across agents.
+    EX2b (`e2e_extra_surfaced_in_agent_llm_requests_via_proxy`) is DONE and
+    passing (see *Verification* and *Implementation Details*). The single
+    remaining EX2 deliverable is:
     - [ ] Wire the translator into the per-agent `<agent>-setup` bootstrap /
-      launch path (the "materialize Extras for agent X" step) — lands with the
-      EX4 launch-time resolve + inject.
+      launch path (the production "materialize Extras for agent X" step) —
+      lands with the EX4 launch-time resolve + inject.
 
 ** EX3: Layered Defaults & Monotonic Policy Floor
    :PROPERTIES:

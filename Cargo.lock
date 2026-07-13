@@ -31,6 +31,7 @@ dependencies = [
  "ah-config-types",
  "ah-core",
  "ah-domain-types",
+ "ah-extras",
  "ah-fs-snapshots",
  "ah-fs-snapshots-daemon",
  "ah-ipc",
