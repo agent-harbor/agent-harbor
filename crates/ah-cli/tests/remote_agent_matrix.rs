@@ -2293,9 +2293,10 @@ struct RealAgentOutcome {
     exec_nonce: String,
 }
 
-const REMOTE_MARKER_PROBE_ATTEMPTS: usize = 200;
+const REMOTE_MARKER_PROBE_ATTEMPTS: usize = 600;
 const REMOTE_MARKER_PROBE_TIMEOUT: Duration = Duration::from_secs(120);
 const REMOTE_MARKER_PROBE_SLEEP: Duration = Duration::from_millis(150);
+const REMOTE_MARKER_PROBE_TRANSPORT_HEADROOM: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy)]
 struct RemoteMarkerProbeLimits {
@@ -2431,10 +2432,19 @@ async fn remote_marker_probe_returns_contextual_error_on_timeout() {
 
 #[tokio::test]
 async fn remote_marker_probe_timeout_has_full_suite_headroom() {
+    let polling_window = REMOTE_MARKER_PROBE_SLEEP
+        .checked_mul(REMOTE_MARKER_PROBE_ATTEMPTS as u32)
+        .expect("marker polling window should fit in Duration");
+
     assert!(
-        REMOTE_MARKER_PROBE_TIMEOUT >= Duration::from_secs(120),
-        "the single SSH-side marker probe needs enough transport headroom under \
-         full-suite process pressure"
+        polling_window >= Duration::from_secs(90),
+        "the SSH-side marker poll must keep checking long enough for a saturated \
+         real-agent command to reach the remote filesystem"
+    );
+    assert!(
+        polling_window + REMOTE_MARKER_PROBE_TRANSPORT_HEADROOM <= REMOTE_MARKER_PROBE_TIMEOUT,
+        "the single SSH command timeout must retain transport headroom beyond \
+         its SSH-side polling window"
     );
 }
 
