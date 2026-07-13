@@ -302,7 +302,15 @@ where
     };
     let intent = store
         .provision(&plan, move |intent| async move {
-            allocate(intent).await.map_err(|e| ah_local_db::Error::generic(e.to_string()))
+            // Preserve the full anyhow source chain (`{:#}`), not just the top
+            // context (`to_string()`). Otherwise a provider failure like
+            // "…: this AgentFS session owns process-local resources and cannot
+            // be handed off" is flattened to the bare top context and surfaces
+            // as an opaque "Generic database error: Failed to transfer …",
+            // masking the real cause.
+            allocate(intent)
+                .await
+                .map_err(|e| ah_local_db::Error::generic(format!("{e:#}")))
         })
         .await?;
     Ok(intent)
