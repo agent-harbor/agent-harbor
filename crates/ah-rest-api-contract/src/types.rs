@@ -1123,6 +1123,22 @@ pub struct CreateTaskRequest {
     /// ```
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub manager: Option<ManagerRequest>,
+    /// Per-task Extra overrides (`--with` / `--without`).
+    ///
+    /// The REST surface of the launch-time Extra overrides. Carries `with` /
+    /// `without` reference lists, resolved on the executor after the layered
+    /// `[extras] default` merges under the monotonic policy floor. Omitting it
+    /// (serde default) falls through to the layered defaults. See
+    /// `specs/Public/Extras.md`.
+    ///
+    /// Example:
+    /// ```json
+    /// {
+    ///   "extras": { "with": ["figma-wireframing"], "without": ["spec-review"] }
+    /// }
+    /// ```
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub extras: Option<ExtrasRequest>,
     #[serde(skip_serializing_if = "HashMap::is_empty", default)]
     pub labels: HashMap<String, String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
@@ -4283,6 +4299,33 @@ pub struct ManagerRequest {
     /// The set of categories Agent Harbor may auto-answer for this task.
     #[serde(default)]
     pub auto_answer: Vec<ah_domain_types::AutoAnswerCategory>,
+}
+
+/// Per-task Extra overrides — the REST surface of the `--with` / `--without`
+/// launch flags (`specs/Public/Extras.md` §"Layering, Defaults & Per-Task
+/// Overrides").
+///
+/// Carried on `CreateTaskRequest.extras`. Resolved on the executor **after** the
+/// layered `[extras] default` merges (and passes through the monotonic policy
+/// floor): `effective = (layered_default ∪ with) \ without`. Omitting the field
+/// (serde default) falls through to the layered defaults, exactly as
+/// `manager.autoAnswer` is carried and defaulted.
+///
+/// ## Example JSON
+/// ```json
+/// { "with": ["figma-wireframing"], "without": ["spec-review"] }
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExtrasRequest {
+    /// Extras to add to the effective set for this task (`name[@version]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub with: Vec<String>,
+    /// Extras to remove from the effective set for this task (by name; removals
+    /// always win).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub without: Vec<String>,
 }
 
 // =============================================================================

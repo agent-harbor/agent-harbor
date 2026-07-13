@@ -246,3 +246,72 @@ path = "skills/missing.md"
         "expected MissingPayload, got: {err}"
     );
 }
+
+/// Privilege classification for the monotonic policy floor (EX3): an Extra is
+/// privileged iff it carries a credential, an MCP server, or a plugin; a
+/// skills-only Extra is non-privileged / repo-appropriate.
+#[test]
+fn verify_extra_privilege_classification() {
+    // The figma-wireframing fixture carries both a credential and an MCP server
+    // → privileged.
+    let figma = Extra::from_str(&fixture_manifest()).expect("parse figma fixture");
+    assert!(
+        figma.is_privileged(),
+        "an Extra carrying a credential + MCP server must be privileged"
+    );
+
+    // A skills-only Extra is non-privileged (repo-appropriate).
+    let skills_only = Extra::from_str(
+        r#"
+name = "repo-skill"
+version = "1.0.0"
+description = "a skill-only, repo-appropriate extra"
+
+[[skills]]
+path = "skills/repo-skill.md"
+"#,
+    )
+    .expect("parse skills-only extra");
+    assert!(
+        !skills_only.is_privileged(),
+        "a skills-only Extra must be non-privileged"
+    );
+
+    // A credential-only Extra is privileged (secret access).
+    let cred_only = Extra::from_str(
+        r#"
+name = "cred-only"
+version = "1.0.0"
+description = "carries only a credential"
+
+[[credentials]]
+name = "some-pat"
+kind = "bearer_token"
+inject_as = { env = "SOME_PAT" }
+"#,
+    )
+    .expect("parse cred-only extra");
+    assert!(
+        cred_only.is_privileged(),
+        "a credential-bearing Extra must be privileged"
+    );
+
+    // An MCP-only Extra is privileged (unsandboxed server).
+    let mcp_only = Extra::from_str(
+        r#"
+name = "mcp-only"
+version = "1.0.0"
+description = "carries only an mcp server"
+
+[[mcp_servers]]
+name = "svc"
+type = "http"
+url = "https://example.com/mcp"
+"#,
+    )
+    .expect("parse mcp-only extra");
+    assert!(
+        mcp_only.is_privileged(),
+        "an MCP-server-bearing Extra must be privileged"
+    );
+}

@@ -961,6 +961,7 @@ impl TaskCreateArgs {
             delivery: None,
             output: self.rest_output_config(),
             task_executor: Some(TaskExecutorRequest::agent_harbor()),
+            extras: None,
             manager: None,
             labels: labels.iter().cloned().collect(),
             webhooks: vec![],

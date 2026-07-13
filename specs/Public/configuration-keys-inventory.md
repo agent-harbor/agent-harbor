@@ -138,6 +138,21 @@ applied after configuration is merged and the execution engine resolved.
 
 **Subsystem Config Type**: `ManagerConfig`
 
+### 4c. Extras Configuration (ah-config-types, ah-cli, ah-extras crates)
+
+**Primary Crates**: `ah-config-types`, `ah-cli`, `ah-extras`
+
+Configuration keys (under the `[extras]` section):
+
+- `extras.default` (array of `name[@version]` reference strings) - The default set of Extras (skills/MCP servers/plugins + their credentials) for the scope, resolved after merge like `manager.auto-answer`. The repo-scope `.agents/config.toml` default is inherited by every workspace including the repo (Repo scope IS the workspace-inheritance mechanism). **Security-critical / monotonic policy floor**: because Extras carry code execution, network egress, and secret access, this key participates in the monotonic policy floor — a lower-trust scope (repo/repo-user) may remove/narrow freely, but may only _add_ a **privileged** Extra (one carrying a credential, an MCP server, or a plugin) that the trusted user/org floor already permits; a privileged addition outside the floor is clamped (dropped) with a diagnostic, while a non-privileged (skills-only) Extra a repo may freely add. Reported by `ah config --explain-security` (`extras.default` is in `SECURITY_CRITICAL_KEYS`).
+  - **CLI**: `--with <extra>` / `--without <extra>` (per-task launch overrides on `ah <agent>` / `ah agent start`, resolved after merge) · **REST**: `extras` (`{ with: [...], without: [...] }`) on `CreateTaskRequest`
+  - **Default**: none — `None` when no layer set it; the effective set is composed after merge under the monotonic floor, then `--with`/`--without` apply: `effective = (layered_default ∪ with) \ without` (order-preserving, dedup by name).
+  - **Sources**: Extras.md ("Layering, Defaults & Per-Task Overrides"), Configuration.md ("Security-critical keys and the monotonic policy floor"), Extras.milestones.org ("EX3")
+
+Precedence: for ordinary resolution, CLI/`--with`/`--without` > config file (repo-user/repo/user/system); for the security-critical grant dimension, the monotonic policy floor overrides ordinary precedence (a lower-trust scope may narrow but not silently grant a privileged Extra). Declared as `Option<Vec<String>>` (no `default_value`); the effective set and the floor clamp are applied after configuration is merged (`ah-cli` `extras_resolve`), because privilege classification requires `ah-extras` (on which `ah-config-types` does not depend).
+
+**Subsystem Config Type**: `ExtrasConfig`
+
 ### 5. Logging/Debug Configuration (ah-logging crate)
 
 **Primary Crate**: `ah-logging`

@@ -33,6 +33,7 @@ pub mod editor;
 pub mod editor_mux;
 pub mod enroll;
 pub mod executor;
+pub mod extras_resolve;
 pub mod feedback_cmd;
 pub mod gc;
 pub mod health;

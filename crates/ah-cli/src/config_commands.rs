@@ -421,6 +421,11 @@ const SECURITY_CRITICAL_KEYS: &[&str] = &[
     "secret-shielding.patterns",
     "branch.pre-create",
     "branch.post-create",
+    // EX3: Extra grants carry code execution, network egress, and secret access,
+    // so `[extras] default` is security-critical and obeys the monotonic policy
+    // floor (a lower-trust scope may remove/narrow freely but may only add a
+    // privileged Extra within the user/org floor). See `crate::extras_resolve`.
+    "extras.default",
 ];
 
 /// Whether the winning scope is an untrusted workspace scope (repo/repo-user)

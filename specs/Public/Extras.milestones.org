@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: EX0, EX1, EX2a, and EX2b have landed. EX2a (per-agent translation layer) added the version-aware capability facets (`AgentSoftware::extra_translation_capability` → `supports_skills`/`supports_mcp`/`supports_plugins`), the translator + feasibility gate in `crates/ah-agents/src/extras_translate.rs` (skill → `.claude|.codex|.cursor/skills/<name>/SKILL.md`; MCP → `.mcp.json` / `.cursor/mcp.json` / Codex `config.toml` / Goose `--with-remote-extension`; credential → `inject_as` env mapping via an EX4-resolved placeholder), idempotent materialize/teardown, and the hermetic test affordances (stdio fixture MCP server `extras_fixture_mcp` + a `request_advertises_tool`/`request_advertises_skill` helper). EX2b landed the proxy-driven `e2e_extra_surfaced_in_agent_llm_requests_via_proxy` (`tests/e2e-tests/acp-client-runs-scenario/tests/extras_proxy_surface.rs`): real agents launched with a materialized hermetic Extra genuinely surface it to the model — Claude Code advertises the fixture MCP tool in `tools`, Codex surfaces the skill in `system`, OpenCode asserts honest absence — with the runtime capture path extended to persist the full `request.json` (behind `LLM_API_PROXY_AGENT_REQUESTS_DIR`) so the skill-in-`system` proof is real. All EX2 verification tests pass. The one remaining EX2 deliverable is the production `<agent>-setup` launch wiring, deferred to EX4. Next: EX3 (layered config); EX4 adds the launch-time injector that materializes a resolved `figma-pat` into the sandbox (env/keychain/config), promotes the plaintext `FIGMA_API_KEY` in `.mcp.json` into the vault, and wires the EX2a translator + EX1 refresh scaffold into the live launch path. The motivating end-to-end is the `figma-wireframing` Extra, which EX1+EX2+EX4 collapse from a hand-wired, per-machine, per-agent setup into one declaration.
+  :next_steps: EX0, EX1, EX2a, and EX2b have landed. EX2a (per-agent translation layer) added the version-aware capability facets (`AgentSoftware::extra_translation_capability` → `supports_skills`/`supports_mcp`/`supports_plugins`), the translator + feasibility gate in `crates/ah-agents/src/extras_translate.rs` (skill → `.claude|.codex|.cursor/skills/<name>/SKILL.md`; MCP → `.mcp.json` / `.cursor/mcp.json` / Codex `config.toml` / Goose `--with-remote-extension`; credential → `inject_as` env mapping via an EX4-resolved placeholder), idempotent materialize/teardown, and the hermetic test affordances (stdio fixture MCP server `extras_fixture_mcp` + a `request_advertises_tool`/`request_advertises_skill` helper). EX2b landed the proxy-driven `e2e_extra_surfaced_in_agent_llm_requests_via_proxy` (`tests/e2e-tests/acp-client-runs-scenario/tests/extras_proxy_surface.rs`): real agents launched with a materialized hermetic Extra genuinely surface it to the model — Claude Code advertises the fixture MCP tool in `tools`, Codex surfaces the skill in `system`, OpenCode asserts honest absence — with the runtime capture path extended to persist the full `request.json` (behind `LLM_API_PROXY_AGENT_REQUESTS_DIR`) so the skill-in-`system` proof is real. All EX2 verification tests pass. The one remaining EX2 deliverable is the production `<agent>-setup` launch wiring, deferred to EX4. EX3 (layered defaults & monotonic policy floor) has now landed: `[extras] default` config sections at every scope (repo-scope inherited by every workspace including the repo), a post-merge `resolve_extras` override with `--with`/`--without` launch flags + the REST `CreateTaskRequest.extras` field, and — the genuinely new behavior — a REAL monotonic policy floor that clamps privileged Extra grants (credential/MCP/plugin) a lower-trust workspace scope tries to self-grant outside the trusted user/org floor, while removals/narrowing always win. Next: EX4 adds the launch-time injector that materializes a resolved `figma-pat` into the sandbox (env/keychain/config), promotes the plaintext `FIGMA_API_KEY` in `.mcp.json` into the vault, and wires the EX2a translator + EX1 refresh scaffold + the EX3 effective-set resolver into the live launch path. The motivating end-to-end is the `figma-wireframing` Extra, which EX1+EX2+EX3+EX4 collapse from a hand-wired, per-machine, per-agent setup into one declaration.
   :last_updated: 2026-07-13
-  :current_milestone: EX2
-  :executive_summary: EX0 + EX1 complete; EX2 per-agent translation is proven end-to-end — EX2a (translator + capability gate + hermetic affordances) and EX2b (the proxy-driven real-agent e2e proof) both landed; only the production `<agent>-setup` launch wiring remains for EX2, deferred to EX4. EX0 shipped the source-format-neutral Extra model in `crates/ah-extras` (the `extra.toml` manifest, a serde-validated typed model, blake3 content-addressing, the `load_extra(path)` add-from-file primitive, and a conflict-reporting effective-set resolver). EX1 extended the encrypted vault to hold arbitrary named service credentials (the Figma PAT is the first beyond agent logins) with NO new crypto — each secret is another sealed object with its own per-secret DEK under the existing RUK → UMK → identity → DEK envelope, keyed by `(name, service)` so it syncs, shares via single-DEK re-wrap, and rotates like any credential. EX2a translates one Extra into each agent's native artifacts (Claude/Cursor/Codex/Goose) via a version-aware capability gate that surfaces honest `unsupported`/`unverified` diagnostics rather than silently dropping pieces, with idempotent materialize/teardown and a hermetic fixture MCP + request-inspection helper for the EX2b proxy proof. Remaining EX2b–EX7 are planned: the proxy-driven e2e proof, layered defaults under a monotonic policy floor, launch-time resolve+inject, CLI/GUI surface, and the Extras Marketplace.
+  :current_milestone: EX3
+  :executive_summary: EX0 + EX1 complete; EX2 per-agent translation is proven end-to-end — EX2a (translator + capability gate + hermetic affordances) and EX2b (the proxy-driven real-agent e2e proof) both landed; only the production `<agent>-setup` launch wiring remains for EX2, deferred to EX4. EX3 (layered defaults & monotonic policy floor) is complete: a precedence-participating `[extras] default` config section (repo-scope inherited by every workspace including the repo), a post-merge `resolve_extras` override surfaced as `--with`/`--without` launch flags + the REST `CreateTaskRequest.extras` field, and REAL monotonic-floor enforcement — privilege is classified from the `ah-extras` manifest (credential/MCP/plugin ⇒ privileged; skills-only ⇒ repo-appropriate), and a lower-trust workspace scope's privileged grant outside the trusted user/org floor is clamped (dropped with a diagnostic) while removals/narrowing always win. Because config arrays merge wholesale, the floor composes per-scope contributions read from provenance rather than the merged array. EX0 shipped the source-format-neutral Extra model in `crates/ah-extras` (the `extra.toml` manifest, a serde-validated typed model, blake3 content-addressing, the `load_extra(path)` add-from-file primitive, and a conflict-reporting effective-set resolver). EX1 extended the encrypted vault to hold arbitrary named service credentials (the Figma PAT is the first beyond agent logins) with NO new crypto — each secret is another sealed object with its own per-secret DEK under the existing RUK → UMK → identity → DEK envelope, keyed by `(name, service)` so it syncs, shares via single-DEK re-wrap, and rotates like any credential. EX2a translates one Extra into each agent's native artifacts (Claude/Cursor/Codex/Goose) via a version-aware capability gate that surfaces honest `unsupported`/`unverified` diagnostics rather than silently dropping pieces, with idempotent materialize/teardown and a hermetic fixture MCP + request-inspection helper for the EX2b proxy proof. Remaining EX2b–EX7 are planned: the proxy-driven e2e proof, layered defaults under a monotonic policy floor, launch-time resolve+inject, CLI/GUI surface, and the Extras Marketplace.
   :END:
 
 * Introduction
@@ -403,7 +403,7 @@
 
 ** EX3: Layered Defaults & Monotonic Policy Floor
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: EX0
    :complexity: medium
    :END:
@@ -416,28 +416,132 @@
    security-critical and enforce the monotonic policy floor.
 
 *** Deliverables
-    - [ ] `[extras] default = [...]` config sections at system/user/repo/
+    - [x] `[extras] default = [...]` config sections at system/user/repo/
       repo-user scope; the repo-scope `.agents/config.toml` default is
-      inherited by every workspace including the repo.
-    - [ ] Per-task overrides resolved AFTER config-layer merge: a
-      `--with <extra>` / `--without <extra>` surface (wired in EX4/EX5)
-      and a REST task-creation field, mirroring `manager.auto-answer`.
-    - [ ] Security-critical classification of Extra grants: enforce the
-      monotonic policy floor — a lower-trust scope may remove/narrow
-      freely, but may only add privileged Extras within the user/org
-      floor; a repo `.agents/config.toml` cannot silently grant itself a
-      withheld credential or unsandboxed MCP server.
-    - [ ] `configuration-keys-inventory.md` extended with the new keys.
+      inherited by every workspace including the repo. New `ExtrasConfig`
+      in `crates/ah-config-types/src/extras.rs`, wired into the root
+      `Config` (`crates/ah-cli/src/config.rs`) with `extras()` /
+      `extras_default()` accessors.
+    - [x] Per-task overrides resolved AFTER config-layer merge: a
+      `--with <extra>` / `--without <extra>` surface on the launch/task
+      commands (`CommonAgentFlags`; wiring into the actual launch is
+      EX4/EX5) and the REST `CreateTaskRequest.extras` field
+      (`ExtrasRequest { with, without }`), mirroring `manager.auto-answer`
+      / `ManagerRequest`. The post-merge resolver
+      `resolve_extras(layered_default, with, without)` computes
+      `effective = (layered_default ∪ with) \ without` (order-preserving,
+      dedup by name), mirroring `resolve_auto_answer`.
+    - [x] Security-critical classification of Extra grants: enforce the
+      monotonic policy floor — a lower-trust scope (Repo/RepoUser) may
+      remove/narrow freely (removals always win), but may only add
+      privileged Extras within the trusted user/org floor; a repo
+      `.agents/config.toml` cannot silently grant itself a withheld
+      privileged Extra (one carrying a credential, an MCP server, or a
+      plugin). `"extras.default"` added to `SECURITY_CRITICAL_KEYS` so
+      `ah config --explain-security` surfaces Extra grants via the existing
+      `is_untrusted_scope`.
+    - [x] `configuration-keys-inventory.md` extended with the new
+      `[extras]` keys (new §4c, mirroring the §4b `manager.auto-answer`
+      entry).
 
 *** Verification
     - test_name: verify_repo_default_extras_apply_across_workspaces
+      file: crates/ah-config-types/tests/extras_config_precedence.rs
       description: A repo-scope [extras] default is inherited by every workspace including that repo, and merges with user/system defaults by the documented precedence.
-      status: pending
-      notes: Intended test over the layered-config resolution for [extras].
+      status: passing
+      notes: Drives the real config-core `load_all` layering (system < user < repo). Asserts the resolved effective set (repo-scope default wins wholesale — Repo scope IS the workspace-inheritance mechanism, so every workspace including the repo inherits it) AND `provenance.winner["extras.default"] == Repo`, plus the full ordered per-scope contribution history the monotonic-floor resolver consumes. A companion test asserts user-over-system when no repo scope sets the key.
     - test_name: verify_extra_grant_obeys_monotonic_floor
+      file: crates/ah-cli/tests/extras_monotonic_floor.rs
       description: A repo-scope config can remove an Extra and add a repo-appropriate one, but an attempt to grant a privileged Extra the user/org floor withholds is clamped; removals always win.
-      status: pending
-      notes: Intended test over the security-critical Extra-grant path.
+      status: passing
+      notes: Drives config-core layering (user floor grants two privileged Extras; the repo removes one by omission, adds a non-privileged skills-only Extra, and attempts to self-grant a privileged credential-bearing Extra). Reads per-scope contributions from `Resolved.provenance.changes["extras.default"]` and composes under the floor via `compose_layered_default_with_floor`, classifying privilege with the real `ah_extras::Extra::is_privileged`. Asserts the clamped privileged Extra is absent, the repo removal is honored, the floor-permitted privileged Extra + the repo-appropriate addition survive, and a diagnostic naming scope + Extra + reason is produced. Also exercises the full pipeline `resolve_extras(floored_default, with, without)`. Eight `extras_resolve` unit tests cover the set-algebra and floor edge cases (dedup-by-name, without-ignores-version, fail-closed on unknown Extra, trusted-winner-never-clamped); the REST field round-trips in `test_rest_extras_request_field` (`crates/ah-rest-api-contract/src/validation.rs`).
+
+*** Implementation Details
+    Mirrors the `manager.auto-answer` precedent throughout: a
+    precedence-participating config section with **no clap/config default**,
+    resolved after the layers merge, plus a REST request field of the same
+    shape. The genuinely new behavior is the monotonic policy floor.
+
+    - **`[extras]` config type.** `crates/ah-config-types/src/extras.rs`
+      adds `ExtrasConfig { default: Option<Vec<String>> }` (kebab-case,
+      `[extras] default`), mirroring `bundles.rs`. References are stored
+      **verbatim** as raw `name[@version]` strings because
+      `ah-config-types` deliberately does **not** depend on `ah-extras`
+      (avoids the heavy edge/cycle); parsing via `ExtraRef` and privilege
+      classification happen downstream in `ah-cli`. Wired into the root
+      `Config` alongside `bundles`/`manager`.
+    - **Per-task override resolver.** `crates/ah-cli/src/extras_resolve.rs`
+      `resolve_extras(layered_default, with, without)` returns the effective
+      set `(layered_default ∪ with) \ without`, order-preserving and
+      de-duplicated **by Extra name** (a bare `name` and a pinned
+      `name@version` are the same Extra; `--without <name>` removes it
+      regardless of version). `--with`/`--without` come from the invoking
+      user (trusted) and are therefore not clamped. CLI flags `--with` /
+      `--without` live on `CommonAgentFlags`; the REST `ExtrasRequest {
+      with, without }` is carried on `CreateTaskRequest.extras`
+      (`skip_serializing_if = Option::is_none`, serde default → falls
+      through to the layered defaults).
+    - **Privilege classification (what counts as "privileged").**
+      `ah_extras::ExtraManifest::is_privileged` / `Extra::is_privileged`:
+      an Extra is privileged iff it carries **any** of a `[[credentials]]`
+      entry (secret access), an `[[mcp_servers]]` entry (an MCP server is
+      unsandboxed — `http`/`sse` reach the network, `stdio`/`local` execute
+      an arbitrary command), or a `[[plugins]]` entry (code execution). A
+      **non-privileged / repo-appropriate** Extra is therefore a skills-only
+      Extra: pure context a repo may freely add.
+    - **Monotonic policy floor (where the clamp runs).** Because config
+      arrays merge **wholesale** (`config-core` `merge_two_json` replaces
+      arrays), the naïve merged array would let a repo scope replace the
+      user list — silently *granting* itself a privileged Extra. The floor
+      does **not** rely on the merged array. Instead
+      `layered_default_contributions` reads the per-scope
+      `[extras] default` history from
+      `Resolved.provenance.changes["extras.default"]` (config-core records
+      every array value wholesale, one ordered `(scope, value)` entry per
+      contributing scope — the per-scope visibility the floor needs), and
+      `compose_layered_default_with_floor` composes it:
+      - **Requested set** = the highest-precedence scope's list, taken
+        wholesale (standard array-replacement precedence). This is what lets
+        a lower-trust scope *remove/narrow freely*: a repo list omitting a
+        user Extra removes it, and removals always win.
+      - **Floor** = the set of Extra names any **trusted** scope listed
+        (trusted = `System`/`User` plus the user-invoked
+        `Env`/`CliConfig`/`Flags`; untrusted = the workspace scopes
+        `Repo`/`RepoUser`, the complement of
+        `config_commands::is_untrusted_scope`).
+      - **Clamp** = for each Extra the *untrusted* winning scope introduced,
+        drop it (with a diagnostic naming scope + Extra + reason) when it is
+        **privileged** and **not** permitted by the floor; a non-privileged
+        addition is kept. An unknown/unresolvable Extra classifies as
+        privileged (**fail-closed**). A trusted winning scope is never
+        clamped.
+      `"extras.default"` is added to `SECURITY_CRITICAL_KEYS`
+      (`crates/ah-cli/src/config_commands.rs`) so `ah config
+      --explain-security` surfaces Extra grants through the existing
+      untrusted-scope reporter.
+    - **Blast radius.** Adding the `CreateTaskRequest.extras` field required
+      `extras: None` at every `CreateTaskRequest` struct-literal site across
+      the workspace (mirroring the earlier `manager` field), and
+      regenerating the published OpenAPI golden
+      `public-repo/api/openapi.json` (via `cargo run --example dump_openapi
+      -p ah-rest-api-contract --features utoipa`).
+
+*** Key Source Files
+    - crates/ah-config-types/src/extras.rs - `ExtrasConfig` (`[extras] default`) config type; raw `name[@version]` strings (no ah-extras dep).
+    - crates/ah-config-types/src/lib.rs - Registers the `extras` module.
+    - crates/ah-config-types/tests/extras_config_precedence.rs - `verify_repo_default_extras_apply_across_workspaces` + the user-over-system companion.
+    - crates/ah-cli/src/extras_resolve.rs - `resolve_extras` (post-merge override), `compose_layered_default_with_floor` (the monotonic floor), `layered_default_contributions` (per-scope reader over provenance), and the floor/set-algebra unit tests.
+    - crates/ah-cli/src/config.rs - Root `Config` `extras` field + `extras()`/`extras_default()` accessors.
+    - crates/ah-cli/src/common_agent_flags.rs - `--with` / `--without` launch flags on `CommonAgentFlags`.
+    - crates/ah-cli/src/config_commands.rs - `"extras.default"` added to `SECURITY_CRITICAL_KEYS`.
+    - crates/ah-cli/tests/extras_monotonic_floor.rs - `verify_extra_grant_obeys_monotonic_floor`.
+    - crates/ah-extras/src/schema.rs - `ExtraManifest::is_privileged` / `Extra::is_privileged` privilege classifier.
+    - crates/ah-extras/tests/extras.rs - `verify_extra_privilege_classification` unit test.
+    - crates/ah-rest-api-contract/src/types.rs - `ExtrasRequest { with, without }` + `CreateTaskRequest.extras` field.
+    - crates/ah-rest-api-contract/src/lib.rs - Registers `ExtrasRequest` in the OpenAPI schema component list.
+    - crates/ah-rest-api-contract/src/validation.rs - `test_rest_extras_request_field` round-trip test.
+    - public-repo/api/openapi.json - Regenerated golden including `ExtrasRequest` + the `CreateTaskRequest.extras` property.
+    - specs/Public/configuration-keys-inventory.md - New §4c documenting the `[extras]` keys.
 
 ** EX4: Resolve & Inject at Agent Launch
    :PROPERTIES:

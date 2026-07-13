@@ -149,6 +149,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             NodejsInterpreterConfig,
             TaskExecutorRequest,
             ManagerRequest,
+            ExtrasRequest,
             ah_domain_types::AutoAnswerCategory,
             LoopType,
             TaskStatus,

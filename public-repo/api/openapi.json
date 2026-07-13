@@ -2048,6 +2048,17 @@
               }
             ]
           },
+          "extras": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ExtrasRequest",
+                "description": "Per-task Extra overrides (`--with` / `--without`).\n\nThe REST surface of the launch-time Extra overrides. Carries `with` /\n`without` reference lists, resolved on the executor after the layered\n`[extras] default` merges under the monotonic policy floor. Omitting it\n(serde default) falls through to the layered defaults. See\n`specs/Public/Extras.md`.\n\nExample:\n```json\n{\n  \"extras\": { \"with\": [\"figma-wireframing\"], \"without\": [\"spec-review\"] }\n}\n```"
+              }
+            ]
+          },
           "fleet": {
             "oneOf": [
               {
@@ -2703,6 +2714,26 @@
             "type": "integer",
             "description": "Total number of registered executors.",
             "minimum": 0
+          }
+        }
+      },
+      "ExtrasRequest": {
+        "type": "object",
+        "description": "Per-task Extra overrides — the REST surface of the `--with` / `--without`\nlaunch flags (`specs/Public/Extras.md` §\"Layering, Defaults & Per-Task\nOverrides\").\n\nCarried on `CreateTaskRequest.extras`. Resolved on the executor **after** the\nlayered `[extras] default` merges (and passes through the monotonic policy\nfloor): `effective = (layered_default ∪ with) \\ without`. Omitting the field\n(serde default) falls through to the layered defaults, exactly as\n`manager.autoAnswer` is carried and defaulted.\n\n## Example JSON\n```json\n{ \"with\": [\"figma-wireframing\"], \"without\": [\"spec-review\"] }\n```",
+        "properties": {
+          "with": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Extras to add to the effective set for this task (`name[@version]`)."
+          },
+          "without": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Extras to remove from the effective set for this task (by name; removals\nalways win)."
           }
         }
       },

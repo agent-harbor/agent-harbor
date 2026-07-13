@@ -329,6 +329,35 @@ impl ExtraManifest {
     ///   inject into the same target.
     /// - Plugin names are unique within the Extra.
     pub fn validate(&self) -> Result<(), ExtraError> {
+        self.validate_inner()
+    }
+
+    /// Whether this Extra is **security-critical / privileged** for the purposes
+    /// of the layered-defaults monotonic policy floor
+    /// (`specs/Public/Configuration.md` §"Security-critical keys and the
+    /// monotonic policy floor" and `specs/Public/Extras.md` §"Layered, but
+    /// security-monotonic").
+    ///
+    /// An Extra is privileged when its payload grants privileged access —
+    /// concretely, when it carries **any** of:
+    ///
+    /// - a `[[credentials]]` entry (grants secret access — a vault-backed
+    ///   secret injected into the sandbox), OR
+    /// - an `[[mcp_servers]]` entry (an MCP server is unsandboxed: `http`/`sse`
+    ///   transports reach the network, and `stdio`/`local` transports execute an
+    ///   arbitrary command), OR
+    /// - a `[[plugins]]` entry (an agent-native plugin/extension executes code).
+    ///
+    /// A **non-privileged / repo-appropriate** Extra is therefore one that
+    /// carries only skill files (and/or a bare `[requires]` demand): pure
+    /// context a repo scope may freely add. A lower-trust scope may add a
+    /// non-privileged Extra freely, but may only add a privileged one if the
+    /// user/org floor already permits it.
+    pub fn is_privileged(&self) -> bool {
+        !self.credentials.is_empty() || !self.mcp_servers.is_empty() || !self.plugins.is_empty()
+    }
+
+    fn validate_inner(&self) -> Result<(), ExtraError> {
         if self.name.trim().is_empty() {
             return Err(ExtraError::Validation(
                 "extra.name must not be empty".to_string(),
@@ -485,6 +514,12 @@ impl Extra {
     /// The raw manifest text this Extra was parsed from.
     pub fn raw_manifest(&self) -> &str {
         &self.raw_manifest
+    }
+
+    /// Whether this Extra is security-critical / privileged for the monotonic
+    /// policy floor — see [`ExtraManifest::is_privileged`].
+    pub fn is_privileged(&self) -> bool {
+        self.manifest.is_privileged()
     }
 
     /// The version identity combining `name`, `version`, and content hash.
