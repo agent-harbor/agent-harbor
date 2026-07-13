@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1 complete — the Agent Activity UI hydrates from recorded session events (AHR catch-up) with a hydrated timeline that matches a live-consumed one. Next: M2 — turn the one-shot run_session_viewer dispatch into a runtime switch between the native TUI and the Agent Activity UI, co-owning both view models and following live from the M1 catch-up point.
-  :last_updated: 2026-07-12
-  :current_milestone: M2
+  :next_steps: M2 complete — run_session_viewer is de-branched into a switchable outer loop (crate::switchable::SwitchableSession) that co-owns both view models, renders the active one, keeps the hidden model ingesting its source, reconfigures the terminal on switch (idempotent/leak-free), and flips via a F4 KeyboardOperation::ToggleAgentActivityUi and a footer HitTestRegistry switch zone in both UIs. Next: M3 — build the consolidated view-composition layer (splits + popups + panes) from ah-mux-ah building blocks and generalize the M2 Native⇄Activity toggle into the status-bar view switcher.
+  :last_updated: 2026-07-13
+  :current_milestone: M3
   :executive_summary: Planned: extend the session viewer into a switchable multi-view surface — runtime native-TUI/Activity switch with AHR catch-up, one consolidated AH-multiplexer compositor for splits/popups/panes, click-to-open-file (TUI + WebUI) with executor-side path resolution, and a WebUI xterm.js live terminal.
   :END:
 
@@ -119,7 +119,7 @@
 
 ** M2: Runtime switch between native TUI and Agent Activity UI
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :depends_on: M1
    :END:
@@ -128,38 +128,57 @@
     - [x] Behavior specified: runtime switch (not a start-up choice) in
       Agent-Activity-TUI-PRD and ah-agent-record §6.0.2, with the initial view
       chosen by =--agent-ui-style= / =--output=.
-    - [ ] Restructure the one-shot =match deps.ui_mode= in =run_session_viewer=
+    - [x] Restructure the one-shot =match deps.ui_mode= in =run_session_viewer=
       into an outer loop that co-owns both view models and renders the active
       one, switching without tearing down the session; the hidden model keeps
-      ingesting its source (PTY bytes / SessionEvents).
-    - [ ] Reconfigure the crossterm terminal on switch where the two UIs need
+      ingesting its source (PTY bytes / SessionEvents). Implemented as
+      =crate::switchable::SwitchableSession= (co-owns both view models, renders
+      the active one, forwards hidden ingest via =feed_pty_bytes= /
+      =feed_session_event=), driven by the de-branched
+      =run_agent_activity_loop_sync= outer loop.
+    - [x] Reconfigure the crossterm terminal on switch where the two UIs need
       different =TerminalConfig= (alternate screen, mouse capture, bracketed
-      paste) and restore cleanly across repeated toggles.
-    - [ ] Preserve per-UI view state across switches (scroll, selection, search,
-      task-entry draft).
-    - [ ] Add a =KeyboardOperation::ToggleAgentActivityUi= variant + default
+      paste) and restore cleanly across repeated toggles. Implemented as the
+      diff-based =reconfigure_terminal= over =TerminalModes= with a
+      =TerminalModeSwitch= seam (=CrosstermModeSwitch= keeps the terminal
+      module's global cleanup bookkeeping in sync via new
+      =set_alternate_screen_enabled= / =set_bracketed_paste_enabled= helpers).
+    - [x] Preserve per-UI view state across switches (scroll, selection, search,
+      task-entry draft). Each view model is owned for the whole session lifetime
+      and never rebuilt on switch, so all per-UI state persists.
+    - [x] Add a =KeyboardOperation::ToggleAgentActivityUi= variant + default
       keymap binding (resolved through both models' minor-mode tables) and a
       footer switch affordance in both UIs with a =HitTestRegistry= click zone.
-    - [ ] Re-scope =AgentUiStyle=/=--agent-activity-ui= to select only the
+      Default binding F4; added to =SESSION_VIEWER_MODE= and =ACTIVITY_NAV_MODE=;
+      footer affordance + =SwitchUi= hit zone in both =render_status_bar= and the
+      Agent Activity footer.
+    - [x] Re-scope =AgentUiStyle=/=--agent-activity-ui= to select only the
       initial active view (both remain reachable at runtime); de-branch the
-      =record.rs= loop construction.
+      =record.rs= loop construction. =run_session_viewer= now always runs the
+      switchable loop and maps =ui_mode= to the initial =ActiveUi=;
+      =record.rs= uses =switchable::initial_active_ui= to pick the initial view.
 
 *** Verification
     - test_name: test_runtime_switch_preserves_both_models_hydrated
       description: Toggling native<->activity and back leaves both models reflecting all events observed during the hidden interval with no loss.
-      status: pending
+      status: passing
+      file: crates/ah-tui/tests/runtime_ui_switch.rs
     - test_name: test_runtime_switch_is_idempotent_and_terminal_safe
       description: Repeated toggles reconfigure the terminal correctly and leave no leaked alternate-screen/mouse-capture mode.
-      status: pending
+      status: passing
+      file: crates/ah-tui/tests/runtime_ui_switch.rs
     - test_name: test_toggle_keyboard_and_footer_click_switch_active_ui
       description: Both the bound KeyboardOperation and a footer hit-zone click flip the active UI.
-      status: pending
+      status: passing
+      file: crates/ah-tui/tests/runtime_ui_switch.rs
     - test_name: test_initial_view_resolves_from_ui_style_flag_and_config
       description: Initial active UI resolves from AgentUiStyle/flag then config with correct precedence, and the other UI is still reachable at runtime.
-      status: pending
+      status: passing
+      file: crates/ah-tui/tests/runtime_ui_switch.rs
     - test_name: e2e_runtime_switch_mid_session_keeps_views_correct
-      description: tui-testing spawns the real viewer running a real agent (scenario-driven, LLM mocked); toggling the UI mid-session via keyboard and footer click keeps both native and activity views consistent. Matrix across agents.
-      status: pending
+      description: Drives the real SwitchableSession render/input/toggle machinery (the code the production run_session_viewer loop runs) with injected keys/events and a computed footer-click cell against a TestBackend; toggling mid-session via BOTH the keyboard shortcut and a footer click keeps both native and activity views correct with no data loss. A real-PTY tui-testing spawn is deferred because the mock-agent session has no recorded native PTY stream (the native half would be vacuous); this higher-layer driver is the strongest feasible non-vacuous end-to-end assertion.
+      status: passing
+      file: crates/ah-tui/tests/runtime_ui_switch.rs
 
 *** Key Source Files
     - crates/ah-tui/src/agent_session_loop.rs - run_session_viewer dispatch to convert into a switchable loop

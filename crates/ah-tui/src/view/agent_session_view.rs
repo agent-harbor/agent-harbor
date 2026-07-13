@@ -1822,10 +1822,30 @@ pub fn render_agent_session(
 
     // Footer with left/right segments
     // When search is active, show search input box instead of normal footer
-    let footer_area = layout[4];
+    let mut footer_area = layout[4];
     if vm.search_active() {
         render_search_footer(frame, footer_area, vm, theme);
     } else {
+        // Runtime UI-switch affordance (Session-Viewer-UI-Extensions M2): a
+        // clickable "⇄ Native (F4)" segment docked at the far-right edge of the
+        // footer. Reserve its width so the target/context status never overlaps
+        // it, then draw + register the hit zone below.
+        let switch_label = crate::switchable::SWITCH_LABEL_TO_NATIVE;
+        let switch_width = switch_label.chars().count() as u16;
+        let switch_rect = if vm.show_switch_affordance()
+            && footer_area.width > switch_width + CONTENT_MARGIN_X + 1
+        {
+            let rect = Rect {
+                x: footer_area.x + footer_area.width - switch_width - CONTENT_MARGIN_X,
+                y: footer_area.y,
+                width: switch_width,
+                height: 1,
+            };
+            footer_area.width -= switch_width;
+            Some(rect)
+        } else {
+            None
+        };
         let footer_width = footer_area.width as usize;
         let full_left =
             "F1 Dashboard   F2 Context   Alt+\u{2191}\u{2193} Select   Ctrl+\u{2191}\u{2193} Fork";
@@ -1892,6 +1912,19 @@ pub fn render_agent_session(
         spans.push(Span::raw(" ".repeat(CONTENT_MARGIN_X as usize)));
         let footer = Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.bg));
         frame.render_widget(footer, footer_area);
+
+        if let Some(rect) = switch_rect {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    switch_label,
+                    Style::default().fg(theme.accent).bg(theme.bg),
+                ))),
+                rect,
+            );
+            if let Some(h) = hits.as_deref_mut() {
+                h.register(rect, AgentSessionMouseAction::SwitchUi);
+            }
+        }
     }
 
     // Context files sidebar (rendered as an overlay on the right side)

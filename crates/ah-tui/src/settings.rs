@@ -188,6 +188,13 @@ pub enum KeyboardOperation {
     /// Toggle the context files sidebar in the agent session view (F2)
     ToggleContextSidebar,
 
+    /// Toggle between the native session viewer TUI and the Agent Activity UI
+    /// at run time (Session-Viewer-UI-Extensions M2). Bound by default to F4 and
+    /// resolved through both the SessionViewer and Agent Activity minor-mode
+    /// tables so either active view can flip to the other without tearing down
+    /// the session.
+    ToggleAgentActivityUi,
+
     // AH Multiplexer - Pane Operations
     MuxSplitHorizontal,
     MuxSplitVertical,
@@ -309,6 +316,7 @@ impl KeyboardOperation {
             KeyboardOperation::OpenRepositorySwitcher => "shortcut-open-repository-switcher",
             KeyboardOperation::OpenBranchSwitcher => "shortcut-open-branch-switcher",
             KeyboardOperation::ToggleContextSidebar => "shortcut-toggle-context-sidebar",
+            KeyboardOperation::ToggleAgentActivityUi => "shortcut-toggle-agent-activity-ui",
             // AH Multiplexer - Pane Operations
             KeyboardOperation::MuxSplitHorizontal => "shortcut-mux-split-horizontal",
             KeyboardOperation::MuxSplitVertical => "shortcut-mux-split-vertical",
@@ -423,6 +431,9 @@ impl KeyboardOperation {
             KeyboardOperation::OpenRepositorySwitcher => "Open repository switcher",
             KeyboardOperation::OpenBranchSwitcher => "Open branch switcher",
             KeyboardOperation::ToggleContextSidebar => "Toggle context files sidebar",
+            KeyboardOperation::ToggleAgentActivityUi => {
+                "Switch between native and Agent Activity UI"
+            }
             // AH Multiplexer - Pane Operations
             KeyboardOperation::MuxSplitHorizontal => "Split pane horizontally",
             KeyboardOperation::MuxSplitVertical => "Split pane vertically",
@@ -896,6 +907,8 @@ pub struct KeymapConfig {
     pub open_branch_switcher: Option<Vec<KeyMatcher>>,
     // Context Sidebar
     pub toggle_context_sidebar: Option<Vec<KeyMatcher>>,
+    // Runtime native <-> Agent Activity UI switch (Session-Viewer-UI-Extensions M2)
+    pub toggle_agent_activity_ui: Option<Vec<KeyMatcher>>,
     // AH Multiplexer - Pane Operations
     pub mux_split_horizontal: Option<Vec<KeyMatcher>>,
     pub mux_split_vertical: Option<Vec<KeyMatcher>>,
@@ -1312,6 +1325,10 @@ impl KeymapConfig {
                 KeyboardOperation::ToggleContextSidebar,
                 vec!["F2".to_string()],
             ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::ToggleAgentActivityUi,
+                vec!["F4".to_string()],
+            ),
             // Session Viewer Task Entry
             KeyboardOperationDefinition::new(
                 KeyboardOperation::MoveToNextSnapshot,
@@ -1509,6 +1526,7 @@ impl KeymapConfig {
             KeyboardOperation::OpenRepositorySwitcher => &self.open_repository_switcher,
             KeyboardOperation::OpenBranchSwitcher => &self.open_branch_switcher,
             KeyboardOperation::ToggleContextSidebar => &self.toggle_context_sidebar,
+            KeyboardOperation::ToggleAgentActivityUi => &self.toggle_agent_activity_ui,
             // AH Multiplexer - Pane Operations
             KeyboardOperation::MuxSplitHorizontal => &self.mux_split_horizontal,
             KeyboardOperation::MuxSplitVertical => &self.mux_split_vertical,
@@ -1727,6 +1745,9 @@ impl KeymapConfig {
             KeyboardOperation::ToggleContextSidebar => {
                 self.toggle_context_sidebar.clone().unwrap_or_default()
             }
+            KeyboardOperation::ToggleAgentActivityUi => {
+                self.toggle_agent_activity_ui.clone().unwrap_or_default()
+            }
             // AH Multiplexer - Pane Operations
             KeyboardOperation::MuxSplitHorizontal => {
                 self.mux_split_horizontal.clone().unwrap_or_default()
@@ -1883,6 +1904,7 @@ impl Default for KeymapConfig {
             open_repository_switcher: None,
             open_branch_switcher: None,
             toggle_context_sidebar: None,
+            toggle_agent_activity_ui: None,
             // AH Multiplexer - Pane Operations
             mux_split_horizontal: None,
             mux_split_vertical: None,
@@ -2099,6 +2121,9 @@ impl Default for KeymapConfig {
                     }
                     KeyboardOperation::ToggleContextSidebar => {
                         config.toggle_context_sidebar = Some(matchers)
+                    }
+                    KeyboardOperation::ToggleAgentActivityUi => {
+                        config.toggle_agent_activity_ui = Some(matchers)
                     }
                     // AH Multiplexer - Pane Operations
                     KeyboardOperation::MuxSplitHorizontal => {

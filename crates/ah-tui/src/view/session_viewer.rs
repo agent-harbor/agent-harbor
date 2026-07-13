@@ -183,7 +183,7 @@ pub fn render_session_viewer(
             render_search_overlay(frame, search, theme);
         }
 
-        render_status_bar(frame, status_area, view_model, theme);
+        render_status_bar(frame, status_area, view_model, hit_registry, theme);
     } else {
         // Bottom positioning: task entry at bottom (legacy behavior or replay mode)
         let overlay_height = if view_model.task_entry_visible {
@@ -228,7 +228,7 @@ pub fn render_session_viewer(
             render_search_overlay(frame, search, theme);
         }
 
-        render_status_bar(frame, status_area, view_model, theme);
+        render_status_bar(frame, status_area, view_model, hit_registry, theme);
     }
 
     // The recorded-changes management modal renders on top of everything.
@@ -799,6 +799,7 @@ fn render_status_bar(
     frame: &mut Frame<'_>,
     area: Rect,
     view_model: &SessionViewerViewModel,
+    hit_registry: &mut HitTestRegistry<SessionViewerMouseAction>,
     theme: &Theme,
 ) {
     let mut footer_area = area;
@@ -809,6 +810,26 @@ fn render_status_bar(
             .split(area);
         footer_area = horizontal_chunks[1];
     }
+
+    // Runtime UI-switch affordance (Session-Viewer-UI-Extensions M2): a clickable
+    // "⇄ Activity (F4)" segment docked at the far-right edge of the status bar.
+    // Clicking it (or pressing F4) flips to the Agent Activity UI without tearing
+    // down the session. Reserve its width up-front so the health/scroll
+    // indicators never overlap it, then draw + register the hit zone below.
+    let switch_label = crate::switchable::SWITCH_LABEL_TO_ACTIVITY;
+    let switch_width = switch_label.chars().count() as u16;
+    let switch_rect = if view_model.show_switch_affordance && footer_area.width > switch_width + 1 {
+        let rect = Rect {
+            x: footer_area.x + footer_area.width - switch_width,
+            y: footer_area.y,
+            width: switch_width,
+            height: 1,
+        };
+        footer_area.width -= switch_width;
+        Some(rect)
+    } else {
+        None
+    };
 
     // Health indicators replace the former raw "Scroll / Snapshots" counters
     // (see specs/Public/ah-agent-record.md §Status Bar Indicators). They are
@@ -887,4 +908,15 @@ fn render_status_bar(
         Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.bg)),
         footer_area,
     );
+
+    if let Some(rect) = switch_rect {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                switch_label,
+                Style::default().fg(theme.accent).bg(theme.bg),
+            ))),
+            rect,
+        );
+        hit_registry.register(rect, SessionViewerMouseAction::SwitchUi);
+    }
 }

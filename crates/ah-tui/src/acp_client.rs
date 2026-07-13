@@ -2365,6 +2365,11 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
             // broker is armed (M3 `ArmedBroker`); the ACP replay/viewer path
             // does not arm a broker, so no registry is provided here.
             sudo_registry: None,
+            // The ACP interactive path is structured-only (no recorded PTY
+            // stream), so the co-owned native SessionViewer starts empty; it
+            // still remains reachable at runtime via the F4 toggle (M2).
+            native_terminal_seed: None,
+            initial_active: crate::switchable::ActiveUi::Activity,
         })
     } else {
         None

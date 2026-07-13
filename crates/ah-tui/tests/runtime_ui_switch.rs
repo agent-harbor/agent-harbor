@@ -1,0 +1,514 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Session-Viewer-UI-Extensions M2 — runtime switch between the native
+//! SessionViewer TUI and the Agent Activity UI.
+//!
+//! Layers exercised (per `docs/contributors/Designing-Automated-Tests.md`):
+//! - **Lowest-layer unit** — the pure resolution / terminal-reconfiguration
+//!   algorithms (`initial_active_ui`, `reconfigure_terminal` +
+//!   `TerminalModes`), driven with a recording terminal-switch double so no TTY
+//!   is required (`test_initial_view_resolves_from_ui_style_flag_and_config`,
+//!   `test_runtime_switch_is_idempotent_and_terminal_safe`).
+//! - **Higher layer** — the real `SwitchableSession` co-owning both view models:
+//!   toggling via the bound keyboard operation and a rendered footer hit-zone
+//!   click, and driving a scenario mid-session (feed PTY bytes + SessionEvents,
+//!   toggle both ways, assert both views stay correct)
+//!   (`test_runtime_switch_preserves_both_models_hydrated`,
+//!   `test_toggle_keyboard_and_footer_click_switch_active_ui`,
+//!   `e2e_runtime_switch_mid_session_keeps_views_correct`).
+//!
+//! The `e2e_*` test drives the **real** `SwitchableSession` render/input/toggle
+//! machinery — the exact code the production `run_session_viewer` loop runs —
+//! with injected keys/events and a computed footer-click cell, rendering to a
+//! `TestBackend`. A real-PTY `tui-testing` spawn is intentionally *not* used
+//! here: the mock-agent session that `tui-testing` would launch produces only a
+//! structured event stream (no recorded native PTY), so the native half of the
+//! switch would be empty and the assertion would be vacuous. Driving the loop
+//! core directly gives a deterministic, non-vacuous end-to-end assertion that
+//! both views stay correct across a mid-session toggle via **both** the keyboard
+//! shortcut and a footer click.
+
+use std::cell::RefCell;
+use std::io;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use ah_domain_types::AgentUiStyle;
+use ah_recorder::{InMemoryLineIndex, TerminalState};
+use ah_tui::settings::Settings;
+use ah_tui::switchable::{
+    ActiveUi, SwitchKeyOutcome, SwitchMouseOutcome, SwitchableSession, TerminalModeSwitch,
+    TerminalModes, initial_active_ui, reconfigure_terminal,
+};
+use ah_tui::terminal::TerminalConfig;
+use ah_tui::theme::Theme;
+use ah_tui::view_model::agent_session_model::AgentSessionViewModel;
+use ah_tui::view_model::autocomplete::AutocompleteDependencies;
+use ah_tui::view_model::session_viewer_model::{
+    GutterConfig, SessionViewerMode, SessionViewerViewModel,
+};
+use ah_tui::view_model::task_execution::AgentActivityRow;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+// ---------------------------------------------------------------------------
+// Test doubles / helpers
+// ---------------------------------------------------------------------------
+
+/// A [`TerminalModeSwitch`] that records every mode change instead of touching a
+/// real terminal, so idempotent + leak-free reconfiguration can be asserted
+/// headlessly.
+#[derive(Default)]
+struct RecordingSwitch {
+    ops: Vec<(&'static str, bool)>,
+}
+
+impl TerminalModeSwitch for RecordingSwitch {
+    fn set_alternate_screen(&mut self, on: bool) -> io::Result<()> {
+        self.ops.push(("alt", on));
+        Ok(())
+    }
+    fn set_mouse_capture(&mut self, on: bool) -> io::Result<()> {
+        self.ops.push(("mouse", on));
+        Ok(())
+    }
+    fn set_bracketed_paste(&mut self, on: bool) -> io::Result<()> {
+        self.ops.push(("paste", on));
+        Ok(())
+    }
+}
+
+fn native_config() -> TerminalConfig {
+    TerminalConfig {
+        alternate_screen: true,
+        mouse_capture: true,
+        bracketed_paste: true,
+        ..TerminalConfig::minimal()
+    }
+}
+
+fn activity_config() -> TerminalConfig {
+    TerminalConfig {
+        alternate_screen: false,
+        mouse_capture: false,
+        bracketed_paste: true,
+        ..TerminalConfig::minimal()
+    }
+}
+
+fn make_native(width: u16, height: u16) -> SessionViewerViewModel {
+    use ah_core::WorkspaceFilesEnumerator;
+    use ah_workflows::{WorkflowConfig, WorkflowProcessor, WorkspaceWorkflowsEnumerator};
+
+    let workspace_files: Arc<dyn WorkspaceFilesEnumerator> =
+        Arc::new(ah_repo::VcsRepo::new(std::path::PathBuf::from(".")).unwrap());
+    let workspace_workflows: Arc<dyn WorkspaceWorkflowsEnumerator> =
+        Arc::new(WorkflowProcessor::new(WorkflowConfig::default()));
+    let settings = Settings::default();
+    let workspace_terms: Arc<dyn ah_core::WorkspaceTermsEnumerator> = Arc::new(
+        ah_core::DefaultWorkspaceTermsEnumerator::new(Arc::clone(&workspace_files)),
+    );
+    let autocomplete_deps = Arc::new(AutocompleteDependencies {
+        workspace_files,
+        workspace_workflows,
+        workspace_terms,
+        settings,
+    });
+    let task_entry = SessionViewerViewModel::build_task_entry_view_model(
+        &autocomplete_deps,
+        "switch-native",
+        None,
+        &Theme::default(),
+    );
+    let terminal_state = TerminalState::new_with_scrollback(height, width, 100_000);
+    SessionViewerViewModel::new(
+        task_entry,
+        Rc::new(RefCell::new(terminal_state)),
+        GutterConfig::default(),
+        width,
+        height,
+        autocomplete_deps,
+        SessionViewerMode::SessionReview,
+        Theme::default(),
+    )
+}
+
+fn make_session(active: ActiveUi) -> SwitchableSession {
+    let native = make_native(100, 30);
+    let activity = AgentSessionViewModel::new(
+        "switch-session",
+        Vec::new(),
+        20,
+        Settings::default(),
+        None,
+        Theme::default(),
+    );
+    SwitchableSession::new(
+        active,
+        native,
+        activity,
+        native_config(),
+        activity_config(),
+        Settings::default(),
+        Theme::default(),
+    )
+}
+
+fn thought(text: &str) -> ah_core::SessionEvent {
+    ah_core::SessionEvent::Thought {
+        thought: text.to_string(),
+        reasoning: None,
+        ts: chrono::Utc::now(),
+    }
+}
+
+fn f4() -> KeyEvent {
+    KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE)
+}
+
+fn rows_contain(rows: &[AgentActivityRow], needle: &str) -> bool {
+    rows.iter().any(|r| format!("{r:?}").contains(needle))
+}
+
+fn native_dump(session: &SwitchableSession) -> String {
+    let ts = session.native().recording_terminal_state.borrow();
+    let total = ts.total_output_lines_in_memory();
+    (0..total)
+        .map(|i| ts.line_content(InMemoryLineIndex(i)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn buffer_string(terminal: &Terminal<TestBackend>) -> String {
+    let buffer = terminal.backend().buffer();
+    let area = buffer.area();
+    let mut out = String::new();
+    for y in 0..area.height {
+        for x in 0..area.width {
+            out.push(buffer.cell((x, y)).unwrap().symbol().chars().next().unwrap_or(' '));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// test_initial_view_resolves_from_ui_style_flag_and_config
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_initial_view_resolves_from_ui_style_flag_and_config() {
+    // 1. The explicit `--agent-activity-ui` flag wins over everything.
+    assert_eq!(
+        initial_active_ui(true, Some(AgentUiStyle::Native), Some("native")),
+        ActiveUi::Activity,
+        "activity flag selects the Activity UI regardless of style/config"
+    );
+
+    // 2. With no flag, `--agent-ui-style` decides and beats config.
+    assert_eq!(
+        initial_active_ui(false, Some(AgentUiStyle::Ah), Some("native")),
+        ActiveUi::Activity,
+        "ui-style=ah selects Activity even when config says native"
+    );
+    assert_eq!(
+        initial_active_ui(false, Some(AgentUiStyle::Native), Some("ah")),
+        ActiveUi::Native,
+        "ui-style=native selects Native even when config says ah"
+    );
+
+    // 3. With neither flag nor style, the config string decides.
+    assert_eq!(
+        initial_active_ui(false, None, Some("ah")),
+        ActiveUi::Activity,
+        "config agent-ui-style=ah selects Activity"
+    );
+    assert_eq!(
+        initial_active_ui(false, None, Some("agent-harbor")),
+        ActiveUi::Activity,
+        "config agent-ui-style=agent-harbor alias selects Activity"
+    );
+    assert_eq!(
+        initial_active_ui(false, None, Some("native")),
+        ActiveUi::Native,
+        "config agent-ui-style=native selects Native"
+    );
+
+    // 4. Nothing configured / unrecognized config → native default.
+    assert_eq!(initial_active_ui(false, None, None), ActiveUi::Native);
+    assert_eq!(
+        initial_active_ui(false, None, Some("bogus")),
+        ActiveUi::Native,
+        "an unparseable config value falls back to the native default"
+    );
+
+    // The other UI is still reachable at runtime from whatever starts active:
+    // a single toggle flips to the other view, and two toggles return.
+    for start in [ActiveUi::Native, ActiveUi::Activity] {
+        assert_ne!(start, start.toggled(), "toggle must reach the other view");
+        assert_eq!(
+            start.toggled().toggled(),
+            start,
+            "double toggle is identity"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// test_runtime_switch_is_idempotent_and_terminal_safe
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_runtime_switch_is_idempotent_and_terminal_safe() {
+    let native = TerminalModes::from_config(&native_config());
+    let activity = TerminalModes::from_config(&activity_config());
+
+    // Start from a clean terminal and apply the initial (activity) setup so the
+    // recording double sees every enable, mirroring `setup_terminal`.
+    let mut switch = RecordingSwitch::default();
+    let mut current = TerminalModes::all_off();
+    reconfigure_terminal(&mut switch, &mut current, &activity).unwrap();
+    assert_eq!(current, activity);
+
+    // Toggle native<->activity many times. Each reconfiguration applies only the
+    // diff, so after an even number of toggles we are back at the activity modes
+    // with nothing drifting.
+    for i in 0..8 {
+        let target = if i % 2 == 0 { native } else { activity };
+        reconfigure_terminal(&mut switch, &mut current, &target).unwrap();
+    }
+    assert_eq!(
+        current, activity,
+        "even number of toggles returns to the starting modes"
+    );
+
+    // Idempotency: re-applying the same target performs no further ops.
+    let ops_before = switch.ops.len();
+    reconfigure_terminal(&mut switch, &mut current, &activity).unwrap();
+    assert_eq!(
+        switch.ops.len(),
+        ops_before,
+        "re-applying identical modes must be a no-op"
+    );
+
+    // Terminal-safe teardown: after the final cleanup to all-off, no mode leaks,
+    // and every enable was matched by exactly one disable (no dangling
+    // alternate-screen / mouse-capture / bracketed-paste state).
+    reconfigure_terminal(&mut switch, &mut current, &TerminalModes::all_off()).unwrap();
+    assert!(
+        !current.any_on(),
+        "no leaked alternate-screen/mouse-capture/bracketed-paste mode after cleanup"
+    );
+    for mode in ["alt", "mouse", "paste"] {
+        let enables = switch.ops.iter().filter(|(m, on)| *m == mode && *on).count();
+        let disables = switch.ops.iter().filter(|(m, on)| *m == mode && !*on).count();
+        assert_eq!(
+            enables, disables,
+            "mode `{mode}` enable/disable counts must balance (no leak)"
+        );
+    }
+
+    // The same guarantees hold when driving the real `SwitchableSession::toggle`
+    // path: repeated toggles flip the active view and never leave the modes in an
+    // inconsistent state.
+    let mut session = make_session(ActiveUi::Activity);
+    let mut sw = RecordingSwitch::default();
+    for _ in 0..4 {
+        session.toggle(&mut sw).unwrap();
+    }
+    assert_eq!(
+        session.active(),
+        ActiveUi::Activity,
+        "even toggles return to the initial active view"
+    );
+    assert_eq!(
+        session.modes(),
+        TerminalModes::from_config(&activity_config()),
+        "modes restored to the active UI's config after even toggles"
+    );
+    session.toggle(&mut sw).unwrap();
+    assert_eq!(session.active(), ActiveUi::Native);
+    assert_eq!(
+        session.modes(),
+        TerminalModes::from_config(&native_config())
+    );
+}
+
+// ---------------------------------------------------------------------------
+// test_runtime_switch_preserves_both_models_hydrated
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_runtime_switch_preserves_both_models_hydrated() {
+    let mut session = make_session(ActiveUi::Native);
+    let mut sw = RecordingSwitch::default();
+
+    // Native is active. Feed PTY bytes (native source) AND a SessionEvent — the
+    // hidden Agent Activity model must ingest the event even though it is not
+    // rendered.
+    session.feed_pty_bytes(b"alpha line one\r\n");
+    session.feed_session_event(&thought("thinking ALPHA"));
+    assert!(
+        rows_contain(session.activity_rows(), "thinking ALPHA"),
+        "hidden Activity model ingested the event while Native was active"
+    );
+
+    // Switch to Activity.
+    session.toggle(&mut sw).unwrap();
+    assert_eq!(session.active(), ActiveUi::Activity);
+
+    // Activity is active. Feed more PTY bytes (now the native model is hidden)
+    // and another event.
+    session.feed_pty_bytes(b"beta line two\r\n");
+    session.feed_session_event(&thought("thinking BETA"));
+    assert!(
+        session.native_total_rows() >= 2,
+        "hidden Native model kept ingesting PTY bytes while Activity was active"
+    );
+
+    // Switch back to Native.
+    session.toggle(&mut sw).unwrap();
+    assert_eq!(session.active(), ActiveUi::Native);
+
+    // Both models now reflect ALL events observed across the whole run — nothing
+    // was lost during either hidden interval.
+    assert!(rows_contain(session.activity_rows(), "thinking ALPHA"));
+    assert!(rows_contain(session.activity_rows(), "thinking BETA"));
+    let dump = native_dump(&session);
+    assert!(dump.contains("alpha line one"), "native dump: {dump:?}");
+    assert!(dump.contains("beta line two"), "native dump: {dump:?}");
+}
+
+// ---------------------------------------------------------------------------
+// test_toggle_keyboard_and_footer_click_switch_active_ui
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_toggle_keyboard_and_footer_click_switch_active_ui() {
+    let mut session = make_session(ActiveUi::Native);
+    let mut sw = RecordingSwitch::default();
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+    // --- Keyboard: the bound KeyboardOperation flips the active UI both ways ---
+    assert!(session.active().is_native());
+    assert!(
+        matches!(
+            session.handle_key(f4(), &mut sw).unwrap(),
+            SwitchKeyOutcome::Toggled
+        ),
+        "F4 toggles from the native SessionViewer"
+    );
+    assert!(session.active().is_activity());
+
+    assert!(
+        matches!(
+            session.handle_key(f4(), &mut sw).unwrap(),
+            SwitchKeyOutcome::Toggled
+        ),
+        "F4 toggles back from the Agent Activity UI"
+    );
+    assert!(session.active().is_native());
+
+    // --- Footer click: render to populate the hit registry, then click the
+    // registered switch zone. Native SessionViewer status bar first. ---
+    session.render(&mut terminal).unwrap();
+    let (col, row) = session.switch_zone_cell().expect("native footer switch hit-zone registered");
+    assert!(
+        matches!(
+            session.handle_mouse_click(col, row, &mut sw).unwrap(),
+            SwitchMouseOutcome::Toggled
+        ),
+        "clicking the native footer switch affordance toggles to Activity"
+    );
+    assert!(session.active().is_activity());
+
+    // Agent Activity footer next.
+    session.render(&mut terminal).unwrap();
+    let (col, row) =
+        session.switch_zone_cell().expect("activity footer switch hit-zone registered");
+    assert!(
+        matches!(
+            session.handle_mouse_click(col, row, &mut sw).unwrap(),
+            SwitchMouseOutcome::Toggled
+        ),
+        "clicking the Activity footer switch affordance toggles to Native"
+    );
+    assert!(session.active().is_native());
+}
+
+// ---------------------------------------------------------------------------
+// e2e_runtime_switch_mid_session_keeps_views_correct
+// ---------------------------------------------------------------------------
+
+#[test]
+fn e2e_runtime_switch_mid_session_keeps_views_correct() {
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    let mut session = make_session(ActiveUi::Activity);
+    let mut sw = RecordingSwitch::default();
+
+    // Mid-session: both sources produce output. The native recording gets PTY
+    // bytes; the Agent Activity stream gets a structured event.
+    session.feed_pty_bytes(b"native output ONE\r\n");
+    session.feed_session_event(&thought("activity ALPHA"));
+
+    // Activity is the active view — render and confirm its content is shown.
+    session.render(&mut terminal).unwrap();
+    assert!(
+        buffer_string(&terminal).contains("ALPHA"),
+        "Activity view renders the activity content while active"
+    );
+
+    // Toggle to native via the KEYBOARD shortcut, mid-session.
+    assert!(matches!(
+        session.handle_key(f4(), &mut sw).unwrap(),
+        SwitchKeyOutcome::Toggled
+    ));
+    assert!(session.active().is_native());
+    session.render(&mut terminal).unwrap();
+    assert!(
+        buffer_string(&terminal).contains("native output ONE"),
+        "native view renders the recorded PTY content after switching to it"
+    );
+
+    // More output arrives while native is active — the hidden Activity model must
+    // keep ingesting it, and the native recording keeps growing.
+    session.feed_session_event(&thought("activity BETA"));
+    session.feed_pty_bytes(b"native output TWO\r\n");
+    session.render(&mut terminal).unwrap();
+    assert!(
+        buffer_string(&terminal).contains("native output TWO"),
+        "native view reflects PTY bytes produced mid-session"
+    );
+
+    // Toggle back to Activity via a FOOTER CLICK (coordinate-based, computed from
+    // the rendered hit-zone — the M2-feasible substitute for the content-
+    // addressed click primitives that arrive in M5).
+    let (col, row) = session.switch_zone_cell().expect("native footer switch hit-zone registered");
+    assert!(matches!(
+        session.handle_mouse_click(col, row, &mut sw).unwrap(),
+        SwitchMouseOutcome::Toggled
+    ));
+    assert!(session.active().is_activity());
+
+    // The Activity view is correct: it shows BOTH events, including the one that
+    // arrived while it was hidden.
+    session.render(&mut terminal).unwrap();
+    let rendered = buffer_string(&terminal);
+    assert!(
+        rendered.contains("ALPHA"),
+        "activity ALPHA visible after switch back"
+    );
+    assert!(
+        rendered.contains("BETA"),
+        "activity BETA (arrived while hidden) visible"
+    );
+
+    // And both models remain internally consistent — no loss on either side.
+    assert!(rows_contain(session.activity_rows(), "activity ALPHA"));
+    assert!(rows_contain(session.activity_rows(), "activity BETA"));
+    let dump = native_dump(&session);
+    assert!(dump.contains("native output ONE"));
+    assert!(dump.contains("native output TWO"));
+}

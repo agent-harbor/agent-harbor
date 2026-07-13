@@ -21,6 +21,7 @@ pub mod scheduled_tasks;
 pub mod session_viewer_deps;
 pub mod settings;
 pub mod shell_completion;
+pub mod switchable;
 pub mod task;
 pub mod terminal;
 pub mod theme;

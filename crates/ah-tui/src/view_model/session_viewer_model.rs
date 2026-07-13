@@ -61,6 +61,10 @@ pub static SESSION_VIEWER_MODE: crate::view_model::input::InputMinorMode =
         KeyboardOperation::MoveToPreviousField,
         KeyboardOperation::DismissOverlay,
         KeyboardOperation::DraftNewTask,
+        // Runtime switch to the Agent Activity UI (Session-Viewer-UI-Extensions
+        // M2). Resolved through this minor-mode table so the native viewer can
+        // flip to the Activity view without tearing down the session.
+        KeyboardOperation::ToggleAgentActivityUi,
     ]);
 
 // Minor mode active while the recorded-changes management modal is open
@@ -185,6 +189,9 @@ pub enum SessionViewerMouseAction {
     ClickLine(usize),
     /// Click on the gutter area
     ClickGutter,
+    /// Footer switch affordance click — flip to the Agent Activity UI
+    /// (Session-Viewer-UI-Extensions M2).
+    SwitchUi,
 }
 
 /// UI messages for the SessionViewer interface
@@ -434,6 +441,12 @@ pub struct SessionViewerViewModel {
 
     /// Session ID used for indicator deep-links, when known.
     pub session_id: Option<String>,
+
+    /// Whether to render the footer runtime UI-switch affordance
+    /// (Session-Viewer-UI-Extensions M2). Only the switchable session loop
+    /// enables it; standalone renders leave it off so the status bar is
+    /// unchanged.
+    pub show_switch_affordance: bool,
 }
 
 impl SessionViewerViewModel {
@@ -496,6 +509,7 @@ impl SessionViewerViewModel {
             changes_modal: None,
             pending_nav: None,
             session_id: None,
+            show_switch_affordance: false,
         }
     }
 

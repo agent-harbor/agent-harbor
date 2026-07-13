@@ -7090,8 +7090,13 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         }
     }
 
-    // Optional Agent Activity UI playback after recording completes.
-    // Skipped on ESC exit — user explicitly wanted to leave.
+    // Optional post-recording session viewer playback. Session-Viewer-UI-
+    // Extensions M2 de-branches this: the `--agent-activity-ui` flag no longer
+    // selects a whole separate loop — it only picks the *initial* active view.
+    // The switchable loop co-owns both the native SessionViewer and the Agent
+    // Activity UI, so the user can flip between them at runtime (F4 / footer).
+    // The flag still gates *whether* a post-record viewer runs, preserving the
+    // prior behavior where a plain recording exits without a viewer.
     if args.agent_activity_ui && !args.headless && !esc_exit_requested {
         let terminal_state = recording_terminal_state.clone();
         let viewer_config = activity_viewer_config.unwrap_or(ViewerConfig {
@@ -7101,6 +7106,16 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             gutter: gutter_config,
             is_replay_mode: true,
         });
+        // Initial active view resolved from the flag (both remain reachable at
+        // runtime). Config precedence is applied by the shared resolver.
+        let initial_ui_mode = match crate::switchable::initial_active_ui(
+            args.agent_activity_ui,
+            None,
+            deps.settings.agent_ui_style.as_deref(),
+        ) {
+            crate::switchable::ActiveUi::Activity => AgentSessionUiMode::AgentActivity,
+            crate::switchable::ActiveUi::Native => AgentSessionUiMode::SessionViewer,
+        };
         let deps = AgentSessionDependencies {
             recording_terminal_state: terminal_state,
             viewer_config,
@@ -7118,7 +7133,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                 bracketed_paste: true,
                 ..TerminalConfig::minimal()
             },
-            ui_mode: AgentSessionUiMode::AgentActivity,
+            ui_mode: initial_ui_mode,
             activity_entries,
             live_activity_rx: None,
             prompt_tx: None,

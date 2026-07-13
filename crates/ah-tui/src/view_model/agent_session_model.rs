@@ -47,6 +47,11 @@ pub enum AgentSessionMsg {
     },
     ForkAt(usize),
     TaskEntry(KeyboardOperation),
+    /// Runtime request to switch away from the Agent Activity UI back to the
+    /// native SessionViewer TUI (Session-Viewer-UI-Extensions M2). The
+    /// switchable session loop flips the active view without tearing down the
+    /// session; this model keeps ingesting activity rows while hidden.
+    ToggleAgentActivityUi,
     /// A sudo-broker approval decision was made in the approval dialog. The
     /// agent-session loop posts `(id, outcome)` to the broker's
     /// `PendingRegistry::resolve`, unblocking the escalated invocation.
@@ -196,6 +201,11 @@ pub struct AgentSessionViewModel {
     /// `Settings::activity_rows` is intentionally *not* used here because the
     /// full Agent Activity UI keeps a scrollable history.
     activity_retain_max: usize,
+    /// Whether to render the footer runtime UI-switch affordance
+    /// (Session-Viewer-UI-Extensions M2). Only the switchable session loop
+    /// enables it; standalone renders (dashboard preview, snapshot goldens)
+    /// leave it off so the footer is unchanged.
+    show_switch_affordance: bool,
 }
 
 /// Mouse actions produced by hit testing in the Agent Activity view.
@@ -209,9 +219,16 @@ pub enum AgentSessionMouseAction {
     Stop(usize),
     /// Fork tooltip click between cards (target index represents insert position)
     ForkHere(usize),
+    /// Footer switch affordance click — flip to the native SessionViewer TUI
+    /// (Session-Viewer-UI-Extensions M2).
+    SwitchUi,
 }
 
-static ACTIVITY_NAV_MODE: crate::view_model::input::InputMinorMode =
+/// Minor-mode table for the Agent Activity timeline. Public so the runtime
+/// UI-switch resolver (`crate::switchable`) can confirm the
+/// `ToggleAgentActivityUi` operation is resolved through this model's table
+/// (Session-Viewer-UI-Extensions M2).
+pub static ACTIVITY_NAV_MODE: crate::view_model::input::InputMinorMode =
     crate::view_model::input::InputMinorMode::new(&[
         KeyboardOperation::MoveToNextLine,
         KeyboardOperation::MoveToPreviousLine,
@@ -230,6 +247,8 @@ static ACTIVITY_NAV_MODE: crate::view_model::input::InputMinorMode =
         // the agent detail view. The footer already advertises "F1 Dashboard".
         KeyboardOperation::FocusDashboard,
         KeyboardOperation::ToggleContextSidebar,
+        // Runtime switch to the native SessionViewer TUI (M2).
+        KeyboardOperation::ToggleAgentActivityUi,
     ]);
 
 impl AgentSessionViewModel {
@@ -280,7 +299,19 @@ impl AgentSessionViewModel {
             render_now: None,
             clock: Arc::new(SystemClock),
             activity_retain_max: AGENT_ACTIVITY_RETAIN_MAX,
+            show_switch_affordance: false,
         }
+    }
+
+    /// Enable/disable the footer runtime UI-switch affordance
+    /// (Session-Viewer-UI-Extensions M2). Enabled by the switchable session loop.
+    pub fn set_show_switch_affordance(&mut self, show: bool) {
+        self.show_switch_affordance = show;
+    }
+
+    /// Whether the footer runtime UI-switch affordance should render.
+    pub fn show_switch_affordance(&self) -> bool {
+        self.show_switch_affordance
     }
 
     /// Override the retained-timeline bound (Session-Viewer-UI-Extensions M1).
@@ -1134,6 +1165,7 @@ impl AgentSessionViewModel {
                 self.show_fork_tooltip = true;
                 Some(AgentSessionMsg::ForkAt(idx))
             }
+            SwitchUi => Some(AgentSessionMsg::ToggleAgentActivityUi),
         }
     }
 
@@ -1520,8 +1552,27 @@ impl AgentSessionViewModel {
                 self.toggle_context_sidebar();
                 Some(AgentSessionMsg::RedrawRequested)
             }
+            KeyboardOperation::ToggleAgentActivityUi => {
+                // Runtime UI switch (M2): the switchable session loop reacts to
+                // this message and flips the active view. The model state is
+                // preserved so the timeline is intact when it becomes visible
+                // again.
+                Some(AgentSessionMsg::ToggleAgentActivityUi)
+            }
             _ => None,
         }
+    }
+
+    /// Resolve a key event to a keyboard operation through this model's
+    /// minor-mode tables without applying any side effects on the timeline
+    /// (Session-Viewer-UI-Extensions M2). Used by the runtime UI-switch loop to
+    /// detect the `ToggleAgentActivityUi` operation while the Agent Activity UI
+    /// is the active view.
+    pub fn resolve_minor_mode_operation(
+        &mut self,
+        key: ratatui::crossterm::event::KeyEvent,
+    ) -> Option<KeyboardOperation> {
+        self.resolve_operation(key)
     }
 
     fn build_control_activation(&self, focus: ControlFocus) -> Option<AgentSessionMsg> {
