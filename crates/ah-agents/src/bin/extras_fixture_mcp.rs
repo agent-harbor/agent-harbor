@@ -22,6 +22,21 @@ use ah_agents::extras_fixture::{
 use serde_json::{Value as JsonValue, json};
 
 fn main() {
+    // EX4b credential-injection proof: when the launch injects an Extra
+    // credential (e.g. the figma-pat → env `FIGMA_API_KEY`) into the agent's
+    // process environment, the agent-spawned stdio MCP server inherits it. If
+    // the MCP server is configured with `AH_EXTRAS_FIXTURE_ENV_DUMP=<path>` (set
+    // via the Extra manifest's `[mcp_servers.env]`), record the observed value
+    // of the credential env var to that path so the test can assert the secret
+    // reached the agent sandbox (and only the sandbox). Purely additive and
+    // gated on an env var EX2b never sets, so it is a no-op there.
+    if let Ok(dump_path) = std::env::var("AH_EXTRAS_FIXTURE_ENV_DUMP") {
+        let var = std::env::var("AH_EXTRAS_FIXTURE_CREDENTIAL_ENV")
+            .unwrap_or_else(|_| "FIGMA_API_KEY".to_string());
+        let value = std::env::var(&var).unwrap_or_default();
+        let _ = std::fs::write(&dump_path, value);
+    }
+
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut out = stdout.lock();

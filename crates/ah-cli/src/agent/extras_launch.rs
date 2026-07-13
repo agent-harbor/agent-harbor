@@ -266,6 +266,50 @@ pub fn materialize_and_apply(
     })
 }
 
+/// Materialize the resolved Extras and then run the credential-injection step,
+/// **tearing down the just-materialized artifacts if injection fails** so a
+/// fail-closed launch never leaves the non-secret skill / MCP artifacts on disk.
+///
+/// [`materialize_and_apply`] writes the agent-native skill / MCP files before the
+/// vault is opened; a subsequent credential-injection failure (a missing /
+/// ambiguous vault secret, a locked vault, …) would otherwise leave those files
+/// behind with no teardown armed. This wrapper arms teardown across the injection
+/// step: `inject` runs after materialization, and on `Err` the artifacts are
+/// removed before the error is returned. On success the caller receives the
+/// [`MaterializedLaunch`] and arms the session-lifetime [`ExtrasTeardownGuard`].
+///
+/// `inject` receives the launch config (with the folded-in
+/// `ah-extra-credential:<name>` env placeholders) and resolves them from the
+/// vault; it returns the number of placeholders injected, or fails closed.
+pub fn materialize_apply_and_inject(
+    resolved: &[ResolvedExtra],
+    agent: AgentSoftware,
+    version: &str,
+    root: &Path,
+    config: &mut AgentLaunchConfig,
+    inject: impl FnOnce(&mut AgentLaunchConfig) -> Result<usize>,
+) -> Result<MaterializedLaunch> {
+    let materialized = materialize_and_apply(resolved, agent, version, root, config)?;
+
+    if let Err(error) = inject(config) {
+        // Injection failed after materialization: remove the just-materialized
+        // artifacts before bubbling the error, so the fail-closed launch leaves
+        // a clean tree (no stale skill / MCP files persist to session teardown).
+        if let Err(teardown_error) =
+            extras_translate::teardown(&materialized.outcome, &materialized.root)
+        {
+            tracing::warn!(
+                target: "ah::agent::extras",
+                error = %teardown_error,
+                "Failed to tear down materialized artifacts after a credential-injection failure"
+            );
+        }
+        return Err(error);
+    }
+
+    Ok(materialized)
+}
+
 /// Resolve every `ah-extra-credential:<name>` placeholder in `config.env_vars`
 /// to the real decrypted secret from the (unlocked) vault.
 ///
@@ -818,6 +862,66 @@ mod tests {
         assert!(
             !root.join(".mcp.json").exists(),
             "teardown removed the MCP config"
+        );
+    }
+
+    /// A credential-injection failure *after* materialization tears down the
+    /// just-materialized artifacts before returning the error, so a fail-closed
+    /// launch never leaves the non-secret skill/MCP files on disk (until the
+    /// isolated home is cleaned up). This is the EX4a review tidy: previously
+    /// `materialize_and_apply` wrote the artifacts and a later injection failure
+    /// bailed with no teardown armed.
+    #[test]
+    fn test_injection_failure_tears_down_materialized_artifacts() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut store = TempStore::new(temp.path().join("extras"));
+        std::fs::create_dir_all(temp.path().join("extras")).unwrap();
+        store.add(
+            "figma-wireframing",
+            &credential_manifest("figma-wireframing", "FIGMA_API_KEY"),
+        );
+
+        let per_scope = vec![(Scope::User, v(&["figma-wireframing"]))];
+        let resolved = resolve_launch_extras(&per_scope, &[], &[], &store).unwrap();
+
+        let root = temp.path().join("workdir");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut config = AgentLaunchConfig::new(&root);
+
+        // The injection step fails closed (as a missing/ambiguous vault secret
+        // would). The wrapper must have materialized the MCP artifact and then
+        // torn it down before returning the error.
+        let err = materialize_apply_and_inject(
+            &resolved,
+            AgentSoftware::Claude,
+            "Claude Code 2.1.137",
+            &root,
+            &mut config,
+            |config| {
+                // The credential placeholder folded into the config before
+                // injection runs — proving materialize happened first.
+                assert!(
+                    config.env_vars.iter().any(|(k, val)| k == "FIGMA_API_KEY"
+                        && val == "ah-extra-credential:figma-wireframing-pat"),
+                    "credential placeholder folded into config before injection"
+                );
+                assert!(
+                    root.join(".mcp.json").is_file(),
+                    "artifacts materialized before the injection step runs"
+                );
+                bail!("Extra credential 'figma-wireframing-pat' is not present in the vault")
+            },
+        )
+        .expect_err("injection failure must propagate");
+        assert!(
+            format!("{err:#}").contains("not present in the vault"),
+            "the fail-closed injection error is surfaced: {err:#}"
+        );
+
+        // The just-materialized artifacts were torn down on the failure path.
+        assert!(
+            !root.join(".mcp.json").exists(),
+            "injection failure left materialized artifacts behind"
         );
     }
 

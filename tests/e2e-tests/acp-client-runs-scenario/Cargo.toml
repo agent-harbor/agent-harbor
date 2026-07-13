@@ -67,6 +67,11 @@ path = "tests/extras_proxy_surface.rs"
 harness = true
 
 [[test]]
+name = "extras_live_launch"
+path = "tests/extras_live_launch.rs"
+harness = true
+
+[[test]]
 name = "live_api_styles"
 path = "tests/live_api_styles.rs"
 harness = true
@@ -337,6 +342,9 @@ ah-manager-agent = { workspace = true }
 ah-mux-core = { workspace = true }
 ah-running-agent = { workspace = true }
 ah-tui-multiplexer = { workspace = true }
+# EX4b flagship: seal the figma-pat service credential into a test vault so the
+# real `ah` launch injects it from the vault into the agent session sandbox.
+ah-vault = { workspace = true }
 
 # REST API support (for RestTaskManager)
 ah-rest-api-contract = { workspace = true }

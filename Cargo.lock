@@ -46,6 +46,7 @@ dependencies = [
  "ah-running-agent",
  "ah-scenario-format",
  "ah-tui-multiplexer",
+ "ah-vault",
  "anthropic-ai-sdk",
  "anyhow",
  "async-openai",

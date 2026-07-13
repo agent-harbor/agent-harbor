@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: EX0, EX1, EX2, EX3 have landed, and EX4a (the launch-time machinery half of EX4) is now in. EX4a wires the EX1 vault + EX2a translator + EX3 effective-set resolver into the live LOCAL-launch path in `crates/ah-cli`: a small unit-testable module `crates/ah-cli/src/agent/extras_launch.rs` (called from a single seam in `AgentStartArgs::run`, right after `build_agent_config`/the sudo-broker guard) resolves the effective Extra set under the EX3 monotonic floor and **fails closed before any vault open** on a withheld/unresolvable Extra; materializes the per-agent artifacts + folds skills/MCP into `AgentLaunchConfig`; resolves each `ah-extra-credential:<name>` env placeholder to the real secret from the vault (matching the sealed service credential by payload `name`); records effective-set provenance (Extras, version identities, credential scopes — no secret) under the isolated home; and arms an RAII `ExtrasTeardownGuard` that removes materialized artifacts at session end. `--with`/`--without` now thread through `into_agent_start_args` into `AgentStartArgs` so both `ah <agent>` and `ah agent start` converge on the same set. Keychain/file inject targets fail closed (no real injector yet). Next: **EX4b — the flagship e2e** `e2e_extra_live_in_real_session_via_llm_proxy` (a later agent) drives a REAL agent through the LLM API Proxy against a test vault to prove the figma-wireframing Extra resolves, its artifacts materialize, its `figma-pat` is injected into the session sandbox (never the repo tree), the proxy-captured requests advertise the MCP tool + skill, and `--without` + teardown leave a clean home — matrixed across agents. Remaining EX4 tail: remote-executor `<agent>-setup` delivery + a real keychain/file injector. Then EX5 (CLI/GUI surface) and EX6/EX7 (Marketplace, trust/sandboxing).
+  :next_steps: EX0–EX3 have landed and **EX4 is partially complete** (core launch machinery + the flagship's live MCP-path proof landed; per-agent HOME-relative materialization for the Codex/OpenCode model-facing surface remains outstanding, so EX4 is `partially_completed`). EX4a wired the EX1 vault + EX2a translator + EX3 effective-set resolver into the live LOCAL-launch path in `crates/ah-cli` (the `extras_launch.rs` seam in `AgentStartArgs::run`: fail-closed resolve under the EX3 floor → materialize per-agent artifacts + fold skills/MCP into `AgentLaunchConfig` → inject each `ah-extra-credential:<name>` placeholder from the vault → record provenance → RAII teardown; `--with`/`--without` thread through `into_agent_start_args`). **EX4b landed the FLAGSHIP** `e2e_extra_live_in_real_session_via_llm_proxy` (`tests/e2e-tests/acp-client-runs-scenario/tests/extras_live_launch.rs`): it drives the REAL `ah <agent>` binary end-to-end through the LLM API Proxy against a test vault, matrixed across Codex / Claude Code / OpenCode (all 3 PASSED here). Every cell asserts the launch-machinery guarantees over the real `ah` launch (effective set resolved + provenance, credential injected without tripping fail-closed, secret absent from the repo tree, `--without` removal); the MCP-capable Claude Code cell proves the load-bearing model-facing chain (fixture MCP tool in the proxy-captured `tools`, `.mcp.json` materialized, the injected `figma-pat` observed by the agent-spawned MCP, `--without` removes the tool). EX4b also tidied the injection path (`materialize_apply_and_inject` tears down just-materialized artifacts if injection fails closed). Honest EX4 follow-ups (tracked Outstanding Tasks): per-agent HOME-relative materialization so the model-facing surface works through the full `ah` CLI for Codex/OpenCode too (Codex's custom-`--llm-api` launch uses a per-launch isolated `CODEX_HOME` the seam can't target — the flagship's Codex 0.130.0 cell empirically captured a real request in which neither the skill nor the MCP tool surfaced); running teardown on the foreground exec/exit path; remote-executor `<agent>-setup` delivery; and a real keychain/file injector. Next: close the EX4 HOME-relative-materialization gap (skill-in-`system` for a skill-capable agent through the real CLI), then **EX5** (CLI/GUI surface) and **EX6/EX7** (Marketplace, trust/sandboxing).
   :last_updated: 2026-07-13
   :current_milestone: EX4
-  :executive_summary: EX0–EX3 complete; EX4a (the launch-time machinery half of the flagship EX4) has landed. EX4a threads `--with`/`--without` into the launch path and wires the EX1 vault + EX2a translator + EX3 resolver into the live LOCAL launch at a single seam in `AgentStartArgs::run`, factored into the unit-testable `crates/ah-cli/src/agent/extras_launch.rs`: it resolves the effective Extra set under the EX3 monotonic floor and FAILS CLOSED (before any vault access) on an Extra the floor withholds or that is missing/unresolvable — guaranteeing no partial injection; materializes the per-agent artifacts on the local executor and folds skills/MCP into the launch config; injects the required vault credentials by resolving each `ah-extra-credential:<name>` env placeholder to the real sealed secret (secrets land only in the child env, never the repo); records effective-set provenance (Extras + version identities + credential scopes, no secret) for audit; and tears down materialized artifacts on session end via an RAII guard mirroring the sudo-broker guard. The step is a strict no-op when no Extras are configured/requested. The lowest-layer verification `verify_launch_fails_closed_on_withheld_extra` passes, alongside focused unit tests on the effective-set resolver, the vault credential injector, the no-op path, materialize→teardown, and keychain/file fail-closed. The FLAGSHIP e2e `e2e_extra_live_in_real_session_via_llm_proxy` (real agent through the LLM API Proxy, matrixed across agents) is deferred to EX4b, and remote `<agent>-setup` delivery + a real keychain/file injector remain EX4 outstanding tasks. Background: EX0 shipped the source-format-neutral Extra model in `crates/ah-extras`; EX1 extended the encrypted vault to hold named service credentials (the Figma PAT) with NO new crypto; EX2a translates one Extra into each agent's native artifacts via a version-aware capability gate with honest unsupported/unverified diagnostics, and EX2b proved end-to-end (proxy-captured real-agent requests) that a materialized Extra genuinely surfaces to the model; EX3 added the precedence-participating `[extras] default` config with `--with`/`--without` + REST field and the REAL monotonic policy floor clamping privileged grants a lower-trust scope self-grants outside the user/org floor. Remaining EX4b–EX7 are planned: the flagship launch e2e, CLI/GUI surface, and the Extras Marketplace with trust/sandboxing.
+  :executive_summary: EX0–EX3 complete; EX4 PARTIALLY complete — its core launch machinery landed and the flagship proves the model-facing chain LIVE for the MCP path, but per-agent HOME-relative materialization (the model-facing surface for Codex/OpenCode through the full `ah` CLI) remains outstanding, so EX4 stays `partially_completed`. EX4 resolves & injects the effective Extra set at agent launch: EX4a wired the EX1 vault + EX2a translator + EX3 resolver into the live LOCAL launch at a single unit-testable seam in `AgentStartArgs::run` (`crates/ah-cli/src/agent/extras_launch.rs`) — resolve under the EX3 monotonic floor and FAIL CLOSED (before any vault access) on a withheld/missing/unresolvable Extra (no partial injection); materialize the per-agent artifacts on the local executor and fold skills/MCP into the launch config; inject each `ah-extra-credential:<name>` env placeholder to the real sealed secret (secrets land only in the child env, never the repo); record effective-set provenance (no secret); and tear down on session end via an RAII guard. EX4b landed the FLAGSHIP `e2e_extra_live_in_real_session_via_llm_proxy`, which drives the REAL `ah <agent>` binary end-to-end through the LLM API Proxy against a test vault, matrixed across Codex / Claude Code / OpenCode (all three ran and PASSED): every cell proves the launch-machinery guarantees over the real `ah` launch (effective set + provenance, credential injected without tripping fail-closed, secret absent from the repo tree, `--without` removal), and the MCP-capable Claude Code cell proves the load-bearing model-facing chain — the hermetic fixture MCP tool surfaces in the proxy-captured `tools`, `.mcp.json` is materialized, the injected `figma-pat` is OBSERVED by the agent-spawned MCP (proving the secret reached the session sandbox), and `--without` removes it. EX4b also tidied the injection path so a fail-closed credential injection tears down the just-materialized artifacts (`materialize_apply_and_inject`). EX4 stays `partially_completed` because one Outstanding Task is squarely in the core deliverable ("materialize per-agent artifacts WHERE THE AGENT LAUNCHES"): per-agent HOME-relative materialization so the model-facing surface works through the full `ah` CLI for a skill-capable agent, not only Claude's project-relative MCP path. Empirically (flagship run, Codex CLI 0.130.0) the `ah codex --llm-api` cell captured a real request in which NEITHER the skill (in `system`) NOR the MCP tool (in `tools`) surfaced — Codex's custom-`--llm-api` launch uses a per-launch isolated `CODEX_HOME` generated at spawn time inside `CodexAgent::prepare_launch` that neither the pre-launch seam (which writes cwd-relative `.codex/*`) nor `prepare_launch`'s own `config.home_dir`-relative install targets, so Codex reads none of the materialized artifacts. The flagship therefore proves the model-facing chain live only for the MCP path (Claude); the skill-in-`system` surface for a skill-capable agent through the real CLI is not yet demonstrated. The remaining follow-ups do not block the core goal and are tracked too: teardown on the foreground exec/exit path, remote-executor `<agent>-setup` delivery, and a real keychain/file injector. Background: EX0 shipped the source-format-neutral Extra model; EX1 extended the vault for named service credentials (the Figma PAT) with NO new crypto; EX2a translates one Extra into each agent's native artifacts via a version-aware capability gate, and EX2b proved (proxy-captured real-agent requests) that a materialized Extra surfaces to the model; EX3 added the precedence-participating `[extras] default` config with `--with`/`--without` + REST field and the monotonic policy floor. Remaining EX5–EX7 are planned: the CLI/GUI surface and the Extras Marketplace with trust/sandboxing.
   :END:
 
 * Introduction
@@ -590,9 +590,10 @@
 
 *** Verification
     - test_name: e2e_extra_live_in_real_session_via_llm_proxy
-      description: THE FLAGSHIP. Via the LLM API Proxy in the acp-client-runs-scenario harness (scripted LLM responses; real CLI/launch/materialization/agent/tools), in an isolated AH_HOME against a test vault — add the figma-wireframing Extra from a file, launch a REAL agent with it, and assert the effective set resolved, artifacts materialized on the executor, the figma-pat injected into the session sandbox (visible to the agent, absent from the repo tree), and — the load-bearing proof — the agent's proxy-captured LLM requests CONTAIN the fixture MCP server's tool definitions (in `tools`) and the skill's name/description (in `system`); then `--without` removes a repo-default Extra (its tools/skill disappear from subsequent requests) and teardown leaves no artifacts. Matrixed across agents.
-      status: pending
-      notes: EX4b (deferred to a later agent). tests/e2e-tests/acp-client-runs-scenario/ via the LLM API Proxy, reusing LLM-Request-Capture (LLM_API_PROXY_AGENT_REQUESTS_DIR -> captured request.json tools/system) — no new proxy endpoint. The lowest-layer companion (the launch-time effective-set resolver + credential injector unit tests in crates/ah-cli) landed with EX4a.
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/extras_live_launch.rs
+      description: THE FLAGSHIP. Via the LLM API Proxy in the acp-client-runs-scenario harness (scripted LLM responses; real CLI/launch/materialization/agent/tools), in an isolated AH_HOME against a test vault — add the figma-wireframing Extra from a file, launch a REAL agent with it, and assert the effective set resolved, artifacts materialized on the executor, the figma-pat injected into the session sandbox (visible to the agent, absent from the repo tree), and — the load-bearing proof — the agent's proxy-captured LLM requests CONTAIN the fixture MCP server's tool definitions (in `tools`); then `--without` removes the default Extra (its tool disappears from subsequent requests and nothing materializes). Matrixed across agents.
+      status: passing
+      notes: EX4b landed. Drives the REAL `ah <agent>` binary end-to-end (build `ah` + the hermetic stdio fixture MCP `extras_fixture_mcp`, then `ah <agent> --non-interactive --no-sandbox --home-isolation host --working-copy in-place --llm-api <proxy>[/v1] --cwd <ws>`), so the PRODUCTION `AgentStartArgs::run` → `apply_launch_extras` performs resolve→materialize→inject→provenance for real; the launched agent's LLM traffic is routed through the LLM API Proxy and captured via LLM-Request-Capture (LLM_API_PROXY_AGENT_REQUESTS_DIR -> request.json tools/system) — no new proxy endpoint. Matrixed across Codex / Claude Code / OpenCode with the standard availability gating + a non-vacuous guard (>=1 real cell must run; all 3 ran and PASSED here). Every cell asserts the Tier-1 launch-machinery guarantees over the real `ah` launch: launch succeeds (fail-closed injection did NOT trip -> the vault secret resolved), effective-set provenance (<home>/.ah/extras/effective-set.json) lists the Extra + its env:FIGMA_API_KEY credential scope with no secret, the secret is ABSENT from the repo tree, and a second `--without figma-wireframing` launch resolves the set empty -> no provenance/artifacts. The MCP-capable Claude Code cell additionally proves the load-bearing model-facing chain: the fixture MCP tool `extras_fixture_probe` surfaces in the captured `tools`, `.mcp.json` is materialized in the session working copy, the injected FIGMA_API_KEY is OBSERVED by the agent-spawned stdio fixture MCP (which inherits the agent env — proving the figma-pat reached the sandbox), and `--without` removes the tool from the captured requests. The privileged credential-bearing Extra is a TRUSTED user-scope `[extras] default` (a repo/workspace scope self-granting it is clamped by the EX3 floor — proven by verify_launch_fails_closed_on_withheld_extra). Honest scope: driving the FULL `ah` CLI is stricter than EX2b's direct AgentLauncher launch and surfaces two integration gaps that keep the *model-facing* surface Claude-only here — (1) `ah codex` under a custom `--llm-api` uses a freshly-generated isolated CODEX_HOME chosen inside prepare_launch, so the seam-materialized `.codex/skills` (written to the cwd before prepare_launch) is never read by Codex (Codex asserts Tier 1 + that the skill artifact WAS materialized on the executor); (2) `ah opencode --llm-api` did not emit a proxy-captured request in this env (OpenCode asserts Tier 1 only). Both are tracked EX4 Outstanding Tasks (per-agent HOME-relative materialization). The lowest-layer companion (launch-time resolver + credential injector unit tests in crates/ah-cli) landed with EX4a.
     - test_name: verify_launch_fails_closed_on_withheld_extra
       file: crates/ah-cli/src/agent/extras_launch.rs
       description: Lowest layer — the launch-time resolver fails closed on an Extra the monotonic policy floor withholds: `resolve_launch_extras` returns a clear error (naming the floor), performs NO credential injection, and — because resolution never takes a vault — does NOT open the vault. Asserts the error and that the secret never lands in the launch config.
@@ -639,13 +640,19 @@
       silently dropped), or (b) a surviving reference is missing (no source
       dir) or unresolvable (`load_extra` fails). This guarantees no partial
       injection.
-    - **Materialize + inject.** `materialize_and_apply` runs the EX2a
-      `translate` for the launched `(agent, verified_version)`, `materialize`s
+    - **Materialize + inject (atomic, teardown-on-injection-failure).**
+      `materialize_apply_and_inject` runs `materialize_and_apply` (the EX2a
+      `translate` for the launched `(agent, verified_version)`, `materialize` of
       the native artifacts under the session working dir on the local
-      executor, and `apply_to_launch_config` folds skills → `skill_files`,
+      executor, and `apply_to_launch_config` folding skills → `skill_files`,
       MCP → `mcp_servers`, and each `inject_as = { env }` credential → an
-      `ah-extra-credential:<name>` env placeholder. The injector
-      (`resolve_credential_placeholders`) then rewrites every such placeholder
+      `ah-extra-credential:<name>` env placeholder) and then the injection step;
+      if injection **fails closed** (a missing/ambiguous vault secret, a
+      locked/un-enrolled vault) it **tears down the just-materialized artifacts
+      before returning the error**, so a fail-closed launch never leaves the
+      non-secret skill/MCP files on disk (EX4b review tidy; unit-covered by
+      `test_injection_failure_tears_down_materialized_artifacts`). The injector
+      (`resolve_credential_placeholders`) rewrites every such placeholder
       in `config.env_vars` to the real secret: because an Extra manifest
       carries no `service`, it opens each sealed vault service credential
       (`open_object` over `service_credential_ids`) and matches the payload's
@@ -674,8 +681,10 @@
       for audit (torn down with the isolated home).
 
 *** Key Source Files
-    - crates/ah-cli/src/agent/extras_launch.rs - EX4a launch machinery: `resolve_launch_extras` (fail-closed resolver over the EX3 floor), `materialize_and_apply` (EX2 translate+materialize+apply, keychain/file fail-closed), `resolve_credential_placeholders` (vault injector), `ExtrasTeardownGuard` (RAII teardown), `ExtrasProvenance` (audit record), the `ExtraStore`/`DirExtraStore` source lookup, and the EX4a unit tests (incl. `verify_launch_fails_closed_on_withheld_extra`).
-    - crates/ah-cli/src/agent/start.rs - The launch seam: `AgentStartArgs::apply_launch_extras` + `extras_store_roots`, called from `run` right after `build_agent_config`/`_sudo_broker_guard`; new `with_extras`/`without_extras` fields on `AgentStartArgs`.
+    - crates/ah-cli/src/agent/extras_launch.rs - EX4a launch machinery: `resolve_launch_extras` (fail-closed resolver over the EX3 floor), `materialize_and_apply` (EX2 translate+materialize+apply, keychain/file fail-closed), `materialize_apply_and_inject` (EX4b tidy — materialize then inject, tearing down the just-materialized artifacts if injection fails closed), `resolve_credential_placeholders` (vault injector), `ExtrasTeardownGuard` (RAII teardown), `ExtrasProvenance` (audit record), the `ExtraStore`/`DirExtraStore` source lookup, and the EX4a/EX4b unit tests (incl. `verify_launch_fails_closed_on_withheld_extra`, `test_injection_failure_tears_down_materialized_artifacts`).
+    - crates/ah-cli/src/agent/start.rs - The launch seam: `AgentStartArgs::apply_launch_extras` (calls `materialize_apply_and_inject` with the `inject_launch_credentials` closure) + `extras_store_roots`, called from `run` right after `build_agent_config`/`_sudo_broker_guard`; new `with_extras`/`without_extras` fields on `AgentStartArgs`.
+    - tests/e2e-tests/acp-client-runs-scenario/tests/extras_live_launch.rs - EX4b FLAGSHIP e2e `e2e_extra_live_in_real_session_via_llm_proxy`: drives the real `ah <agent>` binary end-to-end through the LLM API Proxy, matrixed across Codex / Claude Code / OpenCode (Tier-1 launch-machinery guarantees every cell; Tier-2 model-facing MCP proof on the Claude Code cell). Registered in that package's Cargo.toml (`[[test]]`); a per-binary timeout override lives in `.config/nextest.toml`.
+    - crates/ah-agents/src/bin/extras_fixture_mcp.rs - The hermetic stdio fixture MCP server, extended (additively, gated on `AH_EXTRAS_FIXTURE_ENV_DUMP`) to record the injected credential env var so the flagship's Claude cell can prove the `figma-pat` reached the agent-spawned MCP's environment.
     - crates/ah-cli/src/agent/mod.rs - Registers the `extras_launch` module.
     - crates/ah-cli/src/common_agent_flags.rs - `into_agent_start_args` copies `--with`/`--without` into `AgentStartArgs`.
     - crates/ah-cli/src/extras_resolve.rs - EX3 `compose_layered_default_with_floor` / `resolve_extras` / `layered_default_contributions` consumed by the launch resolver.
@@ -683,15 +692,55 @@
     - crates/ah-vault/src/vault.rs - EX1 `service_credential_ids`/`open_object`/`unlock` the injector uses to resolve the placeholder to the real secret.
 
 *** Outstanding Tasks
-    - [ ] **EX4b — the flagship e2e** `e2e_extra_live_in_real_session_via_llm_proxy`
-      (status `pending`): via the LLM API Proxy in
-      `tests/e2e-tests/acp-client-runs-scenario/`, in an isolated `AH_HOME`
-      against a test vault, add the figma-wireframing Extra from a file,
-      launch a REAL agent through the launch path built here, and assert the
-      effective set resolved, artifacts materialized, the `figma-pat` injected
-      into the session sandbox (visible to the agent, absent from the repo
-      tree), the proxy-captured requests advertise the MCP tool + skill, and
-      `--without` + teardown leave a clean home — matrixed across agents.
+    - [X] **EX4b — the flagship e2e** `e2e_extra_live_in_real_session_via_llm_proxy`
+      landed (status `passing`): drives the REAL `ah <agent>` binary
+      end-to-end through the LLM API Proxy in
+      `tests/e2e-tests/acp-client-runs-scenario/tests/extras_live_launch.rs`,
+      matrixed across Codex / Claude Code / OpenCode (all 3 ran + PASSED). The
+      MCP-capable Claude Code cell proves the full load-bearing chain (effective
+      set resolved, artifacts materialized, `figma-pat` injected + observed by
+      the agent-spawned MCP, secret absent from the repo tree, fixture MCP tool
+      in the proxy-captured `tools`, `--without` removes it); every cell proves
+      the launch-machinery guarantees over the real `ah` launch.
+    - [ ] **[BLOCKS EX4 completion — this is why EX4 is `partially_completed`]**
+      Per-agent **HOME-relative materialization** so the model-facing surface
+      works through the FULL `ah` CLI for a *skill-capable* agent, not just
+      Claude (whose `.mcp.json`/`.claude` are project-relative to the cwd EX4a
+      already materializes into). This is squarely inside EX4's core deliverable
+      ("materialize per-agent artifacts WHERE THE AGENT LAUNCHES, before it
+      starts"): today, **skills do not yet surface to a skill-capable agent via
+      the real CLI launch due to a per-agent HOME materialization-root
+      mismatch**. `ah codex` under a custom `--llm-api` launches Codex in a
+      freshly-generated isolated `CODEX_HOME`
+      (`~/.cache/agent-harbor/codex-custom-api-homes/<uuid>`, chosen at spawn
+      time inside `CodexAgent::prepare_launch`, `crates/ah-agents/src/codex.rs`,
+      after the EX4a seam), while the seam materializes cwd-relative `.codex/*`
+      and `prepare_launch`'s own skill/MCP install writes `config.home_dir`-
+      relative `.codex/*` — so Codex reads NONE of the materialized artifacts.
+      Empirically confirmed by the flagship (Codex CLI 0.130.0): the `ah codex
+      --llm-api` cell captured a real LLM request in which **neither the skill
+      (in `system`) nor the fixture MCP tool (in `tools`) surfaced** — only
+      Codex's built-in tools (`exec`/`wait`/…) appeared. The flagship's Codex
+      cell therefore asserts the skill artifact was materialized on the executor
+      but does NOT (and cannot, on this launch path) assert it surfaces to the
+      model. Fix: materialize HOME-relative agent artifacts into the launch's
+      resolved agent HOME (redirect the per-agent skill/MCP install to the
+      finalized `CODEX_HOME`, and/or surface that home to the pre-launch seam) —
+      a change in the shared production Codex launcher, not the extras seam
+      alone, hence deferred rather than folded into EX4b. `ah opencode
+      --llm-api` likewise did not emit a proxy-captured request in the flagship
+      env (OpenCode's facet is Unverified, so nothing model-facing materializes
+      regardless).
+    - [ ] **Teardown on the foreground exec path.** The RAII
+      `ExtrasTeardownGuard` removes materialized artifacts on Drop, but the
+      foreground `ah <agent>` launch `exec()`s / `std::process::exit()`s (never
+      unwinds), so Drop is bypassed and artifacts persist under the isolated
+      home until it is reclaimed. Run teardown explicitly before the
+      exec/exit (mirroring the agent-home cleanup in
+      `run_prepared_command_and_exit`) so foreground launches also leave a clean
+      tree. The guard's teardown-on-drop is unit-covered
+      (`test_launch_materialize_then_teardown_leaves_clean_tree`) and the
+      flagship proves removal via a fresh-session `--without` launch.
     - [ ] Remote-executor delivery: wire the launch-time materialization into
       the per-agent `<agent>-setup` bootstrap so the Extra payload is built /
       delivered on a **remote** executor (EX4a materializes on the LOCAL

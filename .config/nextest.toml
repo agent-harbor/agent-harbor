@@ -729,6 +729,18 @@ slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
 # parallelism they race the access-point's per-upstream initialization or the
 # daemon's PID-file write. Cap concurrency to keep them deterministic.
 [[profile.default.overrides]]
+# EX4b flagship: `extras_live_launch` drives the REAL `ah <agent>` binary
+# end-to-end (build `ah` + fixture MCP, then launch a real agent through the LLM
+# API Proxy) once per matrix cell (Codex / Claude Code / OpenCode) and TWICE per
+# cell (the active + `--without` launches). Claude's headless turn alone runs
+# tens of seconds, so the whole matrix needs a generous budget well beyond the
+# default 60s ceiling. Serialize under acp-spawn-heavy so the many proxy/agent
+# forks do not flood the host.
+filter = 'package(acp-client-runs-scenario) & binary(extras_live_launch)'
+test-group = 'acp-spawn-heavy'
+slow-timeout = { period = "120s", terminate-after = 6, grace-period = "20s" }
+
+[[profile.default.overrides]]
 filter = 'package(acp-client-runs-scenario) & binary(session_file_ahr_agreement) & test(session_file_agreement_grok)'
 test-group = 'acp-spawn-heavy'
 slow-timeout = { period = "60s", terminate-after = 8, grace-period = "10s" }
