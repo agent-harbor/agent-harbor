@@ -94,6 +94,28 @@ pub fn vm_cleanup_watchdog_retain_marker(vm_id: &str, ownership_token: &str) -> 
     format!("agent-harbor-vm-cleanup-retain/v1\nvm_id={vm_id}\ntoken={ownership_token}\n")
 }
 
+/// Render the authenticated sentinel written when a recipe build has handed
+/// off or removed its build VM through the normal lifecycle.
+///
+/// `preserve_vm` distinguishes providers whose finalized output remains the
+/// build VM from the usual path where normal cleanup expects the VM to be
+/// absent. A detached watchdog may exit immediately for the former, but must
+/// keep its crash-cleanup responsibility if an expected deletion failed.
+pub fn vm_cleanup_watchdog_completion_marker(
+    vm_id: &str,
+    ownership_token: &str,
+    preserve_vm: bool,
+) -> String {
+    let disposition = if preserve_vm {
+        "preserve"
+    } else {
+        "expect-absent"
+    };
+    format!(
+        "agent-harbor-vm-cleanup-complete/v1\nvm_id={vm_id}\ntoken={ownership_token}\ndisposition={disposition}\n"
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Data types
 // ---------------------------------------------------------------------------

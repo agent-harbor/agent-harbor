@@ -22,7 +22,8 @@ use std::time::{Duration, Instant};
 use ah_vm::{
     ExecOptions, ExecResult, SshEndpoint, VM_OWNED_CLEANUP_MARKER_FILE, VmCreateOptions, VmError,
     VmId, VmImageSize, VmInfo, VmMount, VmMountMode, VmOrchestrator, parse_vm_owned_cleanup_marker,
-    vm_cleanup_watchdog_retain_marker, vm_owned_cleanup_marker,
+    vm_cleanup_watchdog_completion_marker, vm_cleanup_watchdog_retain_marker,
+    vm_owned_cleanup_marker,
 };
 use anyhow::Context as _;
 
@@ -110,16 +111,19 @@ impl BuildVmCleanupWatchdogCommand {
             None => build_cleanup_token()?,
         };
         let retain_file = watchdog_root.join(format!("{}.retain", &watchdog_token[..32]));
-        match std::fs::symlink_metadata(&retain_file) {
-            Ok(_) => anyhow::bail!(
-                "build VM cleanup retain sentinel already exists: {}",
-                retain_file.display()
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("inspect build VM retain sentinel {}", retain_file.display())
-                });
+        let completion_file = watchdog_root.join(format!("{}.complete", &watchdog_token[..32]));
+        for (kind, path) in [("retain", &retain_file), ("completion", &completion_file)] {
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => anyhow::bail!(
+                    "build VM cleanup {kind} sentinel already exists: {}",
+                    path.display()
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("inspect build VM {kind} sentinel {}", path.display())
+                    });
+                }
             }
         }
         let mut command = Command::new(&self.executable);
@@ -131,6 +135,8 @@ impl BuildVmCleanupWatchdogCommand {
             .arg(&watchdog_token)
             .arg("--retain-file")
             .arg(&retain_file)
+            .arg("--completion-file")
+            .arg(&completion_file)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -153,6 +159,10 @@ impl BuildVmCleanupWatchdogCommand {
             vm_id: vm_id.clone(),
             watchdog_token,
             retain_file,
+            completion_file,
+            retained: false,
+            completion_signaled: false,
+            preserve_completed_vm: false,
         })
     }
 }
@@ -162,10 +172,14 @@ struct SpawnedBuildVmCleanupWatchdog {
     vm_id: VmId,
     watchdog_token: String,
     retain_file: PathBuf,
+    completion_file: PathBuf,
+    retained: bool,
+    completion_signaled: bool,
+    preserve_completed_vm: bool,
 }
 
 impl SpawnedBuildVmCleanupWatchdog {
-    fn retain_failed_vm(&self) -> anyhow::Result<()> {
+    fn retain_failed_vm(&mut self) -> anyhow::Result<()> {
         let mut sentinel = std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -191,7 +205,64 @@ impl SpawnedBuildVmCleanupWatchdog {
                 "sync retained build VM sentinel {}",
                 self.retain_file.display()
             )
-        })
+        })?;
+        self.retained = true;
+        Ok(())
+    }
+
+    fn preserve_completed_vm(&mut self) {
+        self.preserve_completed_vm = true;
+    }
+
+    fn signal_normal_completion(&mut self) -> anyhow::Result<()> {
+        let mut sentinel = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&self.completion_file)
+            .with_context(|| {
+                format!(
+                    "create completed build VM sentinel {}",
+                    self.completion_file.display()
+                )
+            })?;
+        sentinel
+            .write_all(
+                vm_cleanup_watchdog_completion_marker(
+                    &self.vm_id,
+                    &self.watchdog_token,
+                    self.preserve_completed_vm,
+                )
+                .as_bytes(),
+            )
+            .with_context(|| {
+                format!(
+                    "write completed build VM sentinel {}",
+                    self.completion_file.display()
+                )
+            })?;
+        sentinel.sync_all().with_context(|| {
+            format!(
+                "sync completed build VM sentinel {}",
+                self.completion_file.display()
+            )
+        })?;
+        self.completion_signaled = true;
+        Ok(())
+    }
+}
+
+impl Drop for SpawnedBuildVmCleanupWatchdog {
+    fn drop(&mut self) {
+        if !self.retained && !self.completion_signaled {
+            if let Err(error) = self.signal_normal_completion() {
+                tracing::warn!(
+                    vm_id = %self.vm_id,
+                    path = %self.completion_file.display(),
+                    error = %error,
+                    "failed to signal normal build VM cleanup completion"
+                );
+            }
+        }
     }
 }
 
@@ -746,7 +817,8 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                 )
             })
             .transpose()?;
-        if let Some(watchdog) = cleanup_watchdog.as_ref() {
+        cleanup_guard.set_cleanup_watchdog(cleanup_watchdog);
+        if let Some(watchdog) = cleanup_guard.cleanup_watchdog() {
             tracing::info!(
                 vm_id = %vm_id,
                 watchdog_pid = watchdog.pid,
@@ -1056,7 +1128,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                     cleanup_guard.disarm();
                 }
             } else {
-                if let Some(watchdog) = cleanup_watchdog.as_ref() {
+                if let Some(watchdog) = cleanup_guard.cleanup_watchdog_mut() {
                     watchdog.retain_failed_vm().with_context(|| {
                         format!("{failure}; failed to retain build VM '{vm_id}'")
                     })?;
@@ -1093,7 +1165,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                     cleanup_guard.disarm();
                 }
             } else {
-                if let Some(watchdog) = cleanup_watchdog.as_ref() {
+                if let Some(watchdog) = cleanup_guard.cleanup_watchdog_mut() {
                     watchdog.retain_failed_vm().context(
                         "build failed; failed to create retained build VM watchdog sentinel",
                     )?;
@@ -1154,6 +1226,9 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             if let Some(context_guard) = share_context_guard.as_mut() {
                 context_guard.disarm();
             }
+            if let Some(watchdog) = cleanup_guard.cleanup_watchdog_mut() {
+                watchdog.preserve_completed_vm();
+            }
         }
 
         if let Some(context_guard) = share_context_guard.as_mut() {
@@ -1189,6 +1264,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                 stages: stage_reports,
             },
         );
+        cleanup_guard.signal_normal_completion()?;
         Ok(BuildOutcome {
             image_name,
             cache_key,
@@ -2067,6 +2143,7 @@ struct BuildVmCleanupGuard<'a, O: VmOrchestrator + ?Sized> {
     orch: &'a O,
     vm_id: VmId,
     armed: bool,
+    cleanup_watchdog: Option<SpawnedBuildVmCleanupWatchdog>,
 }
 
 impl<'a, O: VmOrchestrator + ?Sized> BuildVmCleanupGuard<'a, O> {
@@ -2075,7 +2152,28 @@ impl<'a, O: VmOrchestrator + ?Sized> BuildVmCleanupGuard<'a, O> {
             orch,
             vm_id,
             armed: true,
+            cleanup_watchdog: None,
         }
+    }
+
+    fn set_cleanup_watchdog(&mut self, watchdog: Option<SpawnedBuildVmCleanupWatchdog>) {
+        self.cleanup_watchdog = watchdog;
+    }
+
+    fn cleanup_watchdog(&self) -> Option<&SpawnedBuildVmCleanupWatchdog> {
+        self.cleanup_watchdog.as_ref()
+    }
+
+    fn cleanup_watchdog_mut(&mut self) -> Option<&mut SpawnedBuildVmCleanupWatchdog> {
+        self.cleanup_watchdog.as_mut()
+    }
+
+    fn signal_normal_completion(&mut self) -> anyhow::Result<()> {
+        self.cleanup_watchdog
+            .as_mut()
+            .map(SpawnedBuildVmCleanupWatchdog::signal_normal_completion)
+            .transpose()
+            .map(|_| ())
     }
 
     fn disarm(&mut self) {
@@ -2088,6 +2186,9 @@ impl<O: VmOrchestrator + ?Sized> Drop for BuildVmCleanupGuard<'_, O> {
         if self.armed {
             let _ = self.orch.delete_vm(&self.vm_id, true);
         }
+        // Struct fields are dropped after this method returns. The watchdog's
+        // normal-completion marker is therefore published only after this
+        // in-process deletion attempt has completed.
     }
 }
 
@@ -2114,6 +2215,7 @@ pub struct MockOrchestrator {
     materialized_mounts_at_create: Mutex<Vec<(PathBuf, bool, bool)>>,
     create_vm_delay: Mutex<Option<Duration>>,
     transient_missing_vms: Mutex<BTreeSet<VmId>>,
+    finalize_as_image_available: Mutex<bool>,
 }
 
 impl Default for MockOrchestrator {
@@ -2137,6 +2239,7 @@ impl MockOrchestrator {
             materialized_mounts_at_create: Mutex::new(Vec::new()),
             create_vm_delay: Mutex::new(None),
             transient_missing_vms: Mutex::new(BTreeSet::new()),
+            finalize_as_image_available: Mutex::new(true),
         }
     }
 
@@ -2174,6 +2277,11 @@ impl MockOrchestrator {
     /// normal visibility. This exercises reconciliation's final absence probe.
     pub fn report_vm_missing_once(&self, vm: &VmId) {
         self.transient_missing_vms.lock().unwrap().insert(vm.clone());
+    }
+
+    /// Make image finalization report unsupported, leaving the build VM as output.
+    pub fn disable_finalize_as_image(&self) {
+        *self.finalize_as_image_available.lock().unwrap() = false;
     }
 
     /// Return the ordered list of method invocations (inner + SC4 extensions).
@@ -2326,6 +2434,9 @@ impl VmOrchestrator for MockOrchestrator {
             .lock()
             .unwrap()
             .push(format!("finalize_as_image:{vm}:{image_name}"));
+        if !*self.finalize_as_image_available.lock().unwrap() {
+            return Err(VmError::NotAvailable("mock image finalization"));
+        }
         Ok(image_name.to_string())
     }
     fn suspend_to_image(&self, base_image: &str, suspended_image: &str) -> Result<String, VmError> {
@@ -2894,6 +3005,7 @@ tags = ["latest"]
                 TWO_STAGE_RECIPE.as_bytes(),
                 root.to_path_buf(),
                 BuildOptions {
+                    no_cache: true,
                     cleanup_watchdog: Some(BuildVmCleanupWatchdogCommand {
                         executable: recorder.clone(),
                         args_before_vm_id: vec![args_file.as_os_str().to_os_string()],
@@ -2913,10 +3025,12 @@ tags = ["latest"]
         );
 
         let mut recorded = String::new();
-        for _ in 0..50 {
+        for _ in 0..250 {
             if let Ok(contents) = std::fs::read_to_string(&args_file) {
-                recorded = contents;
-                break;
+                if !contents.is_empty() {
+                    recorded = contents;
+                    break;
+                }
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -2945,6 +3059,83 @@ tags = ["latest"]
         assert!(
             !Path::new(args[retain_index + 1]).exists(),
             "successful builds must not create a retained-failure sentinel"
+        );
+        let token_index = args
+            .iter()
+            .position(|arg| *arg == "--watchdog-token")
+            .expect("watchdog must receive an ownership token");
+        let completion_index = args
+            .iter()
+            .position(|arg| *arg == "--completion-file")
+            .expect("watchdog must receive a completion sentinel path");
+        assert_eq!(
+            std::fs::read_to_string(args[completion_index + 1])
+                .expect("successful build completion sentinel"),
+            vm_cleanup_watchdog_completion_marker(
+                start_vm_id.as_str(),
+                args[token_index + 1],
+                false
+            ),
+            "successful finalized builds must authenticate normal watchdog completion"
+        );
+
+        let retained_mock = Arc::new(MockOrchestrator::new());
+        retained_mock.disable_finalize_as_image();
+        let retained_work_dir = tempfile::tempdir().unwrap();
+        let retained_driver: RecipeDriver<MockOrchestrator> = RecipeDriver::new(
+            retained_mock.clone(),
+            retained_work_dir.path().to_path_buf(),
+        );
+        retained_driver
+            .build(
+                &recipe,
+                TWO_STAGE_RECIPE.as_bytes(),
+                root.to_path_buf(),
+                BuildOptions {
+                    no_cache: true,
+                    cleanup_watchdog: Some(BuildVmCleanupWatchdogCommand {
+                        executable: PathBuf::from("true"),
+                        args_before_vm_id: Vec::new(),
+                        args_after_vm_id: Vec::new(),
+                    }),
+                    ..BuildOptions::default()
+                },
+                "sha256:test-ah",
+            )
+            .expect("build with retained output VM");
+        let retained_calls = retained_mock.calls();
+        let output_vm = retained_mock
+            .inner
+            .list_vms()
+            .expect("list output VMs")
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| {
+                panic!(
+                    "non-finalizing provider must retain its output VM; calls={retained_calls:?}"
+                )
+            });
+        let completion_files =
+            std::fs::read_dir(retained_work_dir.path().join("cleanup-watchdogs"))
+                .expect("list retained-output completion markers")
+                .map(|entry| entry.expect("completion marker entry").path())
+                .filter(|path| path.extension().is_some_and(|extension| extension == "complete"))
+                .collect::<Vec<_>>();
+        assert_eq!(
+            completion_files.len(),
+            1,
+            "a successful build must publish exactly one completion marker"
+        );
+        let completion = std::fs::read_to_string(&completion_files[0])
+            .expect("retained-output completion sentinel");
+        let token = completion
+            .lines()
+            .find_map(|line| line.strip_prefix("token="))
+            .expect("completion marker ownership token");
+        assert_eq!(
+            completion,
+            vm_cleanup_watchdog_completion_marker(&output_vm.id, token, true),
+            "successful non-finalizing builds must stop the watchdog without deleting their output VM"
         );
     }
 
@@ -3044,6 +3235,7 @@ tags = ["latest"]
         let args = recorded.lines().collect::<Vec<_>>();
         let token_index = args.iter().position(|arg| *arg == "--watchdog-token").unwrap();
         let retain_index = args.iter().position(|arg| *arg == "--retain-file").unwrap();
+        let completion_index = args.iter().position(|arg| *arg == "--completion-file").unwrap();
         let vm_id = mock.inner.list_vms().expect("list retained VMs")[0].id.clone();
         let token = args[token_index + 1];
         let retain_file = Path::new(args[retain_index + 1]);
@@ -3062,6 +3254,10 @@ tags = ["latest"]
         assert!(
             mock.get_vm(&vm_id).is_ok(),
             "intentional failure must retain VM"
+        );
+        assert!(
+            !Path::new(args[completion_index + 1]).exists(),
+            "retained failures must not publish normal completion"
         );
     }
 

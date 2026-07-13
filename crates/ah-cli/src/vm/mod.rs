@@ -55,8 +55,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ah_vm::{
-    VM_OWNED_CLEANUP_MARKER_FILE, VmOrchestrator, vm_cleanup_watchdog_retain_marker,
-    vm_owned_cleanup_marker,
+    VM_OWNED_CLEANUP_MARKER_FILE, VmOrchestrator, vm_cleanup_watchdog_completion_marker,
+    vm_cleanup_watchdog_retain_marker, vm_owned_cleanup_marker,
 };
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
@@ -210,6 +210,10 @@ pub struct VmCleanupWatchdogArgs {
     /// One-shot sentinel created only after a failed build is retained.
     #[arg(long, hide = true)]
     pub retain_file: Option<PathBuf>,
+
+    /// Authenticated sentinel created after normal recipe-build cleanup.
+    #[arg(long, hide = true)]
+    pub completion_file: Option<PathBuf>,
 
     /// Recipe-owned VM share context to remove after deleting the VM.
     #[arg(long, hide = true)]
@@ -491,6 +495,7 @@ impl VmArgs {
                     VmCleanupWatchdogOwnership {
                         cancel_file: args.cancel_file.as_deref(),
                         retain_file: args.retain_file.as_deref(),
+                        completion_file: args.completion_file.as_deref(),
                         watchdog_token: args.watchdog_token.as_deref(),
                         owned_context: args.owned_context.as_deref(),
                         owned_context_token: args.owned_context_token.as_deref(),
@@ -795,6 +800,8 @@ pub struct VmCleanupWatchdogOwnership<'a> {
     pub cancel_file: Option<&'a Path>,
     /// Recipe-build sentinel created only after an intentional retained failure.
     pub retain_file: Option<&'a Path>,
+    /// Authenticated normal-completion sentinel for recipe build watchdogs.
+    pub completion_file: Option<&'a Path>,
     /// Token binding the retain sentinel to this watchdog invocation.
     pub watchdog_token: Option<&'a str>,
     /// Recipe-owned share context removed only after VM deletion succeeds.
@@ -825,6 +832,14 @@ where
                 "VM cleanup watchdog for '{vm_name_or_id}' cancelled before parent {parent_pid} exited\n"
             ));
         }
+        if let Some(output) = cleanup_watchdog_completed_normally(
+            orchestrators,
+            vm_name_or_id,
+            parent_pid,
+            ownership,
+        )? {
+            return Ok(output);
+        }
         std::thread::sleep(poll_interval);
     }
     if cleanup_watchdog_cancelled_after_vm_absent(
@@ -835,6 +850,11 @@ where
         return Ok(format!(
             "VM cleanup watchdog for '{vm_name_or_id}' cancelled after parent {parent_pid} exited\n"
         ));
+    }
+    if let Some(output) =
+        cleanup_watchdog_completed_normally(orchestrators, vm_name_or_id, parent_pid, ownership)?
+    {
+        return Ok(output);
     }
 
     let found_vm = find_vm_optional(orchestrators, vm_name_or_id)?;
@@ -948,6 +968,9 @@ where
 fn validate_cleanup_watchdog_option_pairs(ownership: VmCleanupWatchdogOwnership<'_>) -> Result<()> {
     if ownership.retain_file.is_some() && ownership.watchdog_token.is_none() {
         bail!("cleanup watchdog --retain-file requires --watchdog-token");
+    }
+    if ownership.completion_file.is_some() && ownership.watchdog_token.is_none() {
+        bail!("cleanup watchdog --completion-file requires --watchdog-token");
     }
     if ownership.owned_context.is_some() != ownership.owned_context_token.is_some() {
         bail!(
@@ -1091,6 +1114,111 @@ fn read_regular_file_no_follow(path: &Path) -> std::io::Result<String> {
     let mut contents = String::new();
     file.read_to_string(&mut contents)?;
     Ok(contents)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CleanupWatchdogCompletion {
+    ExpectAbsent,
+    Preserve,
+}
+
+fn cleanup_watchdog_completed_normally(
+    orchestrators: &[&dyn VmOrchestrator],
+    vm_name_or_id: &str,
+    parent_pid: u32,
+    ownership: VmCleanupWatchdogOwnership<'_>,
+) -> Result<Option<String>> {
+    let Some(completion) = cleanup_watchdog_completion(vm_name_or_id, ownership)? else {
+        return Ok(None);
+    };
+    let found_vm = find_vm_optional(orchestrators, vm_name_or_id)?;
+    if found_vm.is_some() && completion == CleanupWatchdogCompletion::ExpectAbsent {
+        // The in-process cleanup guard has not finished yet, or its first
+        // deletion attempt failed. Keep both the sentinel and watchdog armed;
+        // parent death will still trigger force deletion.
+        return Ok(None);
+    }
+
+    if found_vm.is_none() {
+        let vm_name = ownership
+            .owned_context
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .unwrap_or(vm_name_or_id);
+        let context = validate_recipe_owned_vm_context(
+            orchestrators.first().map(|orch| orch.id()),
+            vm_name_or_id,
+            vm_name,
+            ownership.owned_context,
+            ownership.owned_context_token,
+        )?;
+        if let Some(context) = context {
+            context.remove_after_vm_delete()?;
+        }
+    }
+
+    if let Some(path) = ownership.completion_file {
+        let _ = fs::remove_file(path);
+    }
+    let disposition = match (completion, found_vm.is_some()) {
+        (CleanupWatchdogCompletion::Preserve, true) => "preserving completed output VM",
+        _ => "after normal VM cleanup",
+    };
+    Ok(Some(format!(
+        "VM cleanup watchdog for '{vm_name_or_id}' completed {disposition} (parent: {parent_pid})\n"
+    )))
+}
+
+fn cleanup_watchdog_completion(
+    vm_id: &str,
+    ownership: VmCleanupWatchdogOwnership<'_>,
+) -> Result<Option<CleanupWatchdogCompletion>> {
+    let (Some(completion_file), Some(watchdog_token)) =
+        (ownership.completion_file, ownership.watchdog_token)
+    else {
+        return Ok(None);
+    };
+    let metadata = match fs::symlink_metadata(completion_file) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("inspect completed build VM sentinel"),
+    };
+    let valid_root = completion_file
+        .parent()
+        .and_then(|parent| parent.canonicalize().ok())
+        .is_some_and(|parent| {
+            [
+                recipe::vm_recipe_work_dir("build").join("cleanup-watchdogs"),
+                recipe::vm_recipe_work_dir("starting-point").join("cleanup-watchdogs"),
+            ]
+            .into_iter()
+            .filter_map(|root| root.canonicalize().ok())
+            .any(|root| root == parent)
+        });
+    let expected_name = format!("{}.complete", &watchdog_token[..32]);
+    let valid_name =
+        completion_file.file_name().and_then(|name| name.to_str()) == Some(expected_name.as_str());
+    let contents = read_regular_file_no_follow(completion_file).ok();
+    let completion = contents.as_deref().and_then(|contents| {
+        if contents == vm_cleanup_watchdog_completion_marker(vm_id, watchdog_token, false) {
+            Some(CleanupWatchdogCompletion::ExpectAbsent)
+        } else if contents == vm_cleanup_watchdog_completion_marker(vm_id, watchdog_token, true) {
+            Some(CleanupWatchdogCompletion::Preserve)
+        } else {
+            None
+        }
+    });
+    if metadata.file_type().is_file() && valid_root && valid_name && completion.is_some() {
+        return Ok(completion);
+    }
+
+    let _ = fs::remove_file(completion_file);
+    tracing::warn!(
+        vm = vm_id,
+        completion_file = %completion_file.display(),
+        "ignoring invalid completed build VM sentinel"
+    );
+    Ok(None)
 }
 
 fn cleanup_watchdog_retains_failed_vm(
@@ -1476,6 +1604,23 @@ mod tests {
         path
     }
 
+    fn create_watchdog_completion(
+        kind: &str,
+        vm_id: &str,
+        token: &str,
+        preserve_vm: bool,
+    ) -> PathBuf {
+        let root = recipe::vm_recipe_work_dir(kind).join("cleanup-watchdogs");
+        fs::create_dir_all(&root).expect("create watchdog root");
+        let path = root.join(format!("{}.complete", &token[..32]));
+        fs::write(
+            &path,
+            vm_cleanup_watchdog_completion_marker(vm_id, token, preserve_vm),
+        )
+        .expect("write watchdog completion marker");
+        path
+    }
+
     fn unique_vm_test_log(name: &str) -> PathBuf {
         let dir = PathBuf::from("target/test-logs/ah-cli-vm");
         fs::create_dir_all(&dir).expect("create VM test log dir");
@@ -1781,6 +1926,126 @@ mod tests {
             mock.calls_for("delete_vm").is_empty(),
             "watchdog must not issue delete when the VM is already absent"
         );
+    }
+
+    #[test]
+    #[serial_test::serial(vm_recipe_cache_env)]
+    fn cleanup_watchdog_exits_after_authenticated_normal_cleanup_with_live_parent() {
+        let log_path = unique_vm_test_log("cleanup-watchdog-normal-completion");
+        let temp = tempfile::tempdir().expect("temp cache");
+        let _cache = EnvGuard::set_path("XDG_CACHE_HOME", temp.path());
+        let mock = ah_vm::mock::MockVmOrchestrator::new();
+        let vm_id = "completed-build-vm";
+        let vm_name = "completed-recipe-build";
+        let token = "d".repeat(64);
+        let context = create_owned_recipe_context("build", vm_id, vm_name, &token);
+        let completion = create_watchdog_completion("build", vm_id, &token, false);
+        let orchs: Vec<&dyn VmOrchestrator> = vec![&mock];
+        let mut parent_polls = 0;
+
+        let output = run_vm_cleanup_watchdog(
+            &orchs,
+            vm_id,
+            42,
+            Duration::ZERO,
+            VmCleanupWatchdogOwnership {
+                completion_file: Some(&completion),
+                watchdog_token: Some(&token),
+                owned_context: Some(&context),
+                owned_context_token: Some(&token),
+                ..VmCleanupWatchdogOwnership::default()
+            },
+            |_| {
+                parent_polls += 1;
+                parent_polls == 1
+            },
+        )
+        .expect("normal completion should stop watchdog");
+        fs::write(
+            &log_path,
+            format!(
+                "polls={parent_polls}\noutput={output}\ncontext={}\n",
+                context.display()
+            ),
+        )
+        .expect("write diagnostic log");
+
+        assert_eq!(
+            parent_polls,
+            1,
+            "watchdog must not wait for a still-live parent after authenticated completion; log={}",
+            log_path.display()
+        );
+        assert!(output.contains("after normal VM cleanup"));
+        assert!(!completion.exists(), "completion sentinel must be consumed");
+        assert!(!context.exists(), "absent VM context must be removed");
+        assert!(mock.calls_for("delete_vm").is_empty());
+    }
+
+    #[test]
+    #[serial_test::serial(vm_recipe_cache_env)]
+    fn cleanup_watchdog_preserves_authenticated_completed_output_vm() {
+        use ah_vm::VmCreateOptions;
+
+        let log_path = unique_vm_test_log("cleanup-watchdog-preserved-output");
+        let temp = tempfile::tempdir().expect("temp cache");
+        let _cache = EnvGuard::set_path("XDG_CACHE_HOME", temp.path());
+        let mock = ah_vm::mock::MockVmOrchestrator::new().with_image("base");
+        let vm_name = "completed-output-build";
+        let vm_id = mock
+            .create_vm(&VmCreateOptions {
+                name: Some(vm_name),
+                image: "base",
+                cpus: None,
+                memory_mb: None,
+                disk_gb: None,
+                mounts: Vec::new(),
+                ssh_user: None,
+                cloud_init: None,
+            })
+            .expect("create completed output VM");
+        let token = "e".repeat(64);
+        let context = create_owned_recipe_context("build", &vm_id, vm_name, &token);
+        let completion = create_watchdog_completion("build", &vm_id, &token, true);
+        let orchs: Vec<&dyn VmOrchestrator> = vec![&mock];
+        let mut parent_polls = 0;
+
+        let output = run_vm_cleanup_watchdog(
+            &orchs,
+            &vm_id,
+            42,
+            Duration::ZERO,
+            VmCleanupWatchdogOwnership {
+                completion_file: Some(&completion),
+                watchdog_token: Some(&token),
+                owned_context: Some(&context),
+                owned_context_token: Some(&token),
+                ..VmCleanupWatchdogOwnership::default()
+            },
+            |_| {
+                parent_polls += 1;
+                parent_polls == 1
+            },
+        )
+        .expect("transferred output should stop watchdog");
+        fs::write(
+            &log_path,
+            format!("polls={parent_polls}\nvm_id={vm_id}\noutput={output}\n"),
+        )
+        .expect("write diagnostic log");
+
+        assert_eq!(parent_polls, 1, "log={}", log_path.display());
+        assert!(output.contains("preserving completed output VM"));
+        assert!(
+            mock.get_vm(&vm_id).is_ok(),
+            "output VM must remain available"
+        );
+        assert!(
+            context.is_dir(),
+            "live output VM context must remain available"
+        );
+        assert!(mock.calls_for("delete_vm").is_empty());
+        assert!(!completion.exists(), "completion sentinel must be consumed");
     }
 
     #[test]
