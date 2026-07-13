@@ -2199,7 +2199,7 @@ fn run_real_agent_recorded(
     disable_shim: bool,
     prompt_override: Option<&str>,
     force_goose_gate: bool,
-) -> anyhow::Result<(String, String, bool, bool, bool)> {
+) -> anyhow::Result<(String, String, bool, bool, bool, bool)> {
     let ah = ah_bin();
     // Per-session request-capture out-dir where `raw-tls-mitm-launch` writes its
     // CA material; the agent's CA-injection env points at `<out_dir>/ca.pem`.
@@ -2431,10 +2431,11 @@ fn run_real_agent_recorded(
     drain_result?;
     let runtime_log = std::fs::read_to_string(&runtime_log_path).unwrap_or_default();
     let watchdog_triggered = acp_client_watchdog_triggered(&runtime_log);
+    let runtime_command_exec_refused = remote_command_exec_socket_refused(&runtime_log);
     std::fs::write(
         &output_log_path,
         format!(
-            "agent={agent:?}\nsession_id={session_id}\nstatus={:?}\nstdout_bytes={}\nstderr_bytes={}\nruntime_log={}\nruntime_log_bytes={}\nwatchdog_triggered={watchdog_triggered}\n\n--- stdout ---\n{}\n\n--- stderr ---\n{}\n",
+            "agent={agent:?}\nsession_id={session_id}\nstatus={:?}\nstdout_bytes={}\nstderr_bytes={}\nruntime_log={}\nruntime_log_bytes={}\nwatchdog_triggered={watchdog_triggered}\nruntime_command_exec_refused={runtime_command_exec_refused}\n\n--- stdout ---\n{}\n\n--- stderr ---\n{}\n",
             output.status,
             output.stdout.len(),
             output.stderr.len(),
@@ -2470,6 +2471,7 @@ fn run_real_agent_recorded(
         recording_contains_allow_once_permission_request(&bytes),
         claude_remote_command_exec_refused(agent, &bytes),
         watchdog_triggered,
+        runtime_command_exec_refused,
     ))
 }
 
@@ -2580,6 +2582,15 @@ fn acp_client_watchdog_triggered(runtime_log: &str) -> bool {
     ))
 }
 
+/// Recognize the exact ACP runtime warning emitted after the remote command
+/// listener has disappeared. A generic connection failure is insufficient:
+/// the retry is reserved for the session-scoped command-exec Unix socket and
+/// the Linux `ECONNREFUSED` diagnostic observed under full-suite pressure.
+fn remote_command_exec_socket_refused(runtime_log: &str) -> bool {
+    runtime_log.contains("Failed to connect to remote command-exec socket ")
+        && runtime_log.contains(": Connection refused (os error 111)")
+}
+
 /// Outcome of one real-agent M12 cell.
 struct RealAgentOutcome {
     /// The recording signature (volatile-scrubbed) — substantive-content check.
@@ -2612,6 +2623,17 @@ impl std::fmt::Display for ClaudeRemoteCommandExecRefused {
 impl std::error::Error for ClaudeRemoteCommandExecRefused {}
 
 #[derive(Debug)]
+struct GooseRemoteCommandExecRefused;
+
+impl std::fmt::Display for GooseRemoteCommandExecRefused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Goose's ACP runtime could not reach the remote command-exec socket")
+    }
+}
+
+impl std::error::Error for GooseRemoteCommandExecRefused {}
+
+#[derive(Debug)]
 struct AcpClientWatchdogExpired {
     agent: AgentType,
 }
@@ -2631,6 +2653,8 @@ impl std::error::Error for AcpClientWatchdogExpired {}
 fn retryable_external_agent_evidence_error(agent: AgentType, error: &anyhow::Error) -> bool {
     (agent == AgentType::ClaudeCode
         && error.downcast_ref::<ClaudeRemoteCommandExecRefused>().is_some())
+        || (agent == AgentType::Goose
+            && error.downcast_ref::<GooseRemoteCommandExecRefused>().is_some())
         || (agent == AgentType::Goose
             && error
                 .downcast_ref::<AcpClientWatchdogExpired>()
@@ -2659,6 +2683,16 @@ fn external_agent_retries_are_narrowly_scoped() {
         &refused_socket
     ));
 
+    let goose_refused_socket = anyhow::Error::new(GooseRemoteCommandExecRefused);
+    assert!(retryable_external_agent_evidence_error(
+        AgentType::Goose,
+        &goose_refused_socket
+    ));
+    assert!(!retryable_external_agent_evidence_error(
+        AgentType::ClaudeCode,
+        &goose_refused_socket
+    ));
+
     let goose_watchdog = anyhow::Error::new(AcpClientWatchdogExpired {
         agent: AgentType::Goose,
     });
@@ -2675,6 +2709,16 @@ fn external_agent_retries_are_narrowly_scoped() {
     ));
     assert!(!acp_client_watchdog_triggered(
         "agent exited without the watchdog warning"
+    ));
+    assert!(remote_command_exec_socket_refused(
+        "error=Failed to connect to remote command-exec socket /tmp/ah/command-exec.sock: \
+         Connection refused (os error 111)"
+    ));
+    assert!(!remote_command_exec_socket_refused(
+        "Failed to connect to remote command-exec socket /tmp/test.sock: transport closed"
+    ));
+    assert!(!remote_command_exec_socket_refused(
+        "unrelated TCP request: Connection refused (os error 111)"
     ));
 
     let refused_recording =
@@ -3124,6 +3168,7 @@ async fn run_real_agent_cell_inner(
         permission_request_observed,
         command_exec_refused,
         watchdog_triggered,
+        runtime_command_exec_refused,
     ) = tokio::task::spawn_blocking(move || {
         run_real_agent_recorded(
             agent,
@@ -3146,6 +3191,16 @@ async fn run_real_agent_cell_inner(
         drop(proxy);
         session.close().await.context("close watchdog-expired remote session")?;
         return Err(AcpClientWatchdogExpired { agent }.into());
+    }
+
+    // Goose reports this transport loss in the ACP runtime log rather than in
+    // the AHR tool result. The exact socket + errno evidence makes the current
+    // marker poll impossible, so let the bounded outer retry rebuild the proxy,
+    // SSH daemon, remote session, nonce, and workdir.
+    if agent == AgentType::Goose && runtime_command_exec_refused {
+        drop(proxy);
+        session.close().await.context("close refused Goose remote session")?;
+        return Err(GooseRemoteCommandExecRefused.into());
     }
 
     // Under full-workspace process pressure the forwarded listener has
