@@ -96,6 +96,34 @@ fn access_point_ipc_ready_timeout_has_full_suite_headroom() {
     );
 }
 
+fn contains_all_expected_model_ids<'a>(
+    model_ids: impl IntoIterator<Item = &'a str>,
+    expected_model_ids: &[&str],
+) -> bool {
+    let model_ids = model_ids.into_iter().collect::<std::collections::HashSet<_>>();
+    expected_model_ids.iter().all(|expected| model_ids.contains(expected))
+}
+
+#[test]
+fn access_point_readiness_requires_each_expected_upstream_model() {
+    let first = "OpenCode/test-proxy-a/test-model-a";
+    let second = "OpenCode-2/test-proxy-b/test-model-b";
+    let first_upstream_only = [
+        "OpenCode/opencode/big-pickle",
+        "OpenCode/opencode/gpt-5-nano",
+        first,
+    ];
+
+    assert!(
+        !contains_all_expected_model_ids(first_upstream_only, &[first, second]),
+        "multiple built-in models from one upstream must not satisfy readiness"
+    );
+    assert!(contains_all_expected_model_ids(
+        first_upstream_only.into_iter().chain([second]),
+        &[first, second]
+    ));
+}
+
 impl IsolatedOpenCode {
     async fn create(
         root: &Path,
@@ -461,7 +489,6 @@ async fn access_point_merges_models_with_prefixes() -> anyhow::Result<()> {
             // opencode-local instances, the `has_mock` guard kept the loop
             // running for the full 120s every time. Drop it.
             let mut models = Vec::new();
-            let mut opencode_count = 0usize;
             for attempt in 0..60 {
                 let session = client
                     .new_session(NewSessionRequest {
@@ -476,17 +503,15 @@ async fn access_point_merges_models_with_prefixes() -> anyhow::Result<()> {
                     .map(|m| &m.available_models)
                     .cloned()
                     .unwrap_or_default();
-                opencode_count = models
-                    .iter()
-                    .filter(|m| m.model_id.0.to_lowercase().starts_with("opencode/"))
-                    .count();
-                if opencode_count >= 2 {
+                if contains_all_expected_model_ids(
+                    models.iter().map(|model| model.model_id.0.as_ref()),
+                    &[&first_expected_model, &second_expected_model],
+                ) {
                     break;
                 }
                 let _ = attempt;
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
-            let _ = opencode_count;
 
             let model_ids = models
                 .iter()
