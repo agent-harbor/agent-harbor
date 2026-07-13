@@ -50,7 +50,8 @@ use ah_core::{
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
     AcpLaunchCommand, AgentChoice, CreateTaskRequest, OutputConfig, RepoConfig, RepoMode,
-    RuntimeConfig, RuntimeType, SessionEvent as ApiSessionEvent, SessionStatus, SessionToolStatus,
+    RuntimeConfig, RuntimeType, SessionEvent as ApiSessionEvent, SessionLogLevel, SessionStatus,
+    SessionToolStatus,
 };
 use ah_rest_client::RestClient;
 use ah_rest_client::auth::AuthConfig;
@@ -196,6 +197,7 @@ async fn wait_for_child_output(
 // unused allowance to a starved client, while nextest retains a fixed cleanup
 // and diagnostic reserve.
 const AHR_CAPTURE_EVENT_TIMEOUT: Duration = Duration::from_secs(180);
+const AHR_CAPTURE_MAX_ATTEMPTS: usize = 2;
 const RESUME_MATRIX_PHASE_BUDGET: Duration = Duration::from_secs(360);
 const RESUME_MATRIX_NEXTEST_TIMEOUT: Duration = Duration::from_secs(480);
 const RESUME_MATRIX_TIMEOUT_HEADROOM: Duration = Duration::from_secs(120);
@@ -226,14 +228,74 @@ async fn record_ahr_session_within_phase_budget(
     scenario_file: &str,
     started_at: Instant,
 ) -> Result<(Vec<ApiSessionEvent>, tempfile::TempDir)> {
-    let remaining = remaining_resume_phase_budget(started_at, "AHR capture")?;
-    tokio::time::timeout(remaining, record_ahr_session(scenario_file))
-        .await
-        .with_context(|| {
+    for attempt in 1..=AHR_CAPTURE_MAX_ATTEMPTS {
+        let remaining = remaining_resume_phase_budget(started_at, "AHR capture")?;
+        let capture = tokio::time::timeout(remaining, record_ahr_session(scenario_file))
+            .await
+            .with_context(|| {
             format!(
                 "AHR capture exceeded the shared {RESUME_MATRIX_PHASE_BUDGET:?} resume phase budget"
             )
-        })?
+        })??;
+
+        if let Some(deficit) = ahr_capture_deficit(&capture.0) {
+            if attempt == AHR_CAPTURE_MAX_ATTEMPTS {
+                anyhow::bail!(
+                    "AHR capture remained incomplete after {attempt} attempts: {deficit}"
+                );
+            }
+
+            tracing::warn!(
+                attempt,
+                max_attempts = AHR_CAPTURE_MAX_ATTEMPTS,
+                %deficit,
+                "Retrying incomplete AHR capture with a fresh server and workspace"
+            );
+            continue;
+        }
+
+        return Ok(capture);
+    }
+
+    unreachable!("AHR capture loop always returns or reports its final deficit")
+}
+
+fn ahr_capture_deficit(events: &[ApiSessionEvent]) -> Option<String> {
+    let completed = events.iter().any(
+        |event| matches!(event, ApiSessionEvent::Status(status) if status.status == SessionStatus::Completed),
+    );
+    let history = serde_json::to_string(events).expect("serialize reconstructed AHR events");
+    let missing_markers = REQUIRED_HISTORY_MARKERS
+        .iter()
+        .copied()
+        .filter(|marker| !history.contains(marker))
+        .collect::<Vec<_>>();
+
+    if completed && missing_markers.is_empty() {
+        return None;
+    }
+
+    Some(format!(
+        "completed_status={completed}, missing_history_markers={missing_markers:?}, event_count={}",
+        events.len()
+    ))
+}
+
+#[test]
+fn incomplete_ahr_captures_require_retry() {
+    let queued_only = vec![ApiSessionEvent::status(SessionStatus::Queued, 1)];
+    assert!(ahr_capture_deficit(&queued_only).is_some());
+
+    let completed_without_history = vec![ApiSessionEvent::status(SessionStatus::Completed, 2)];
+    assert!(ahr_capture_deficit(&completed_without_history).is_some());
+
+    let mut complete_history = REQUIRED_HISTORY_MARKERS.join(" ");
+    complete_history.push_str(" captured");
+    let complete = vec![
+        ApiSessionEvent::log(SessionLogLevel::Info, complete_history, None, 3),
+        ApiSessionEvent::status(SessionStatus::Completed, 4),
+    ];
+    assert_eq!(ahr_capture_deficit(&complete), None);
 }
 
 fn bounded_output_excerpt(output: &str) -> &str {
