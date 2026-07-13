@@ -91,58 +91,74 @@ pub fn request_advertises_tool(body: &JsonValue, tool_name: &str) -> bool {
         .is_some_and(|tools| tools.iter().any(|t| tool_entry_name(t) == Some(tool_name)))
 }
 
-/// Extract the system prompt from a captured LLM request body.
+/// Extract the model-facing system/instructions text from a captured LLM
+/// request body.
 ///
-/// Handles the two API styles the proxy normalizes (mirrors the proxy's
-/// private `extract_system_prompt_from_request`):
+/// Returns the concatenation of **every** system/developer/instruction block,
+/// not just the first. This is load-bearing for the Responses "code mode"
+/// format newer Codex uses: it does not carry a single `system` string but
+/// spreads the instruction surface across **multiple developer messages**
+/// (base instructions, tool docs, the on-disk **skill catalog**, environment
+/// context, …). A skill advertised to the model lands in a *later* developer
+/// block, so returning only the first block (as an earlier version did) would
+/// miss it even though the skill deterministically reaches the model. Joining
+/// all instruction blocks captures the full surface the model actually sees.
+///
+/// Handles the API styles the proxy normalizes (mirrors the proxy's private
+/// `extract_system_prompt_from_request`):
 ///
 /// - **Anthropic**: top-level `system` (a string, or an array of content
 ///   blocks with `text`).
-/// - **OpenAI chat**: the first `messages` entry with `role: "system"`.
-/// - **OpenAI Responses**: the first `input` item with a
+/// - **OpenAI chat**: every `messages` entry with `role: "system"`.
+/// - **OpenAI Responses**: every `input` item with a
 ///   `system`/`developer`/`instruction` role.
 pub fn extract_system_prompt(body: &JsonValue) -> Option<String> {
+    let mut sections: Vec<String> = Vec::new();
+
     // Anthropic: top-level "system".
     if let Some(system) = body.get("system") {
         if let Some(text) = system.as_str() {
-            return Some(text.to_string());
-        }
-        if let Some(parts) = system.as_array() {
+            sections.push(text.to_string());
+        } else if let Some(parts) = system.as_array() {
             let texts: Vec<String> = parts
                 .iter()
                 .filter_map(|part| part.get("text").and_then(|t| t.as_str()))
                 .map(|s| s.to_string())
                 .collect();
             if !texts.is_empty() {
-                return Some(texts.join("\n"));
+                sections.push(texts.join("\n"));
             }
         }
     }
 
-    // OpenAI chat: first system message.
+    // OpenAI chat: every system message.
     if let Some(messages) = body.get("messages").and_then(|v| v.as_array()) {
         for message in messages {
             if message.get("role").and_then(|r| r.as_str()) == Some("system") {
                 if let Some(text) = message.get("content").and_then(extract_text_from_content) {
-                    return Some(text);
+                    sections.push(text);
                 }
             }
         }
     }
 
-    // OpenAI Responses: first system/developer/instruction input item.
+    // OpenAI Responses: every system/developer/instruction input item.
     if let Some(input_items) = body.get("input").and_then(|v| v.as_array()) {
         for item in input_items {
             let role = item.get("role").and_then(|r| r.as_str());
             if matches!(role, Some("system" | "developer" | "instruction")) {
                 if let Some(text) = item.get("content").and_then(extract_text_from_content) {
-                    return Some(text);
+                    sections.push(text);
                 }
             }
         }
     }
 
-    None
+    if sections.is_empty() {
+        None
+    } else {
+        Some(sections.join("\n"))
+    }
 }
 
 /// Pull plain text out of an OpenAI-style `content` value (a bare string, or an
@@ -237,5 +253,57 @@ mod tests {
             ],
         });
         assert!(request_advertises_skill(&body, "figma-wireframing"));
+    }
+
+    /// Regression guard for the Responses "code mode" format newer Codex emits:
+    /// the instruction surface is spread across MULTIPLE developer messages, and
+    /// the on-disk skill catalog lands in a *later* developer block. The
+    /// extractor must concatenate every developer/system block (not stop at the
+    /// first) so a skill in a later block is still detected. This mirrors the
+    /// real proxy-captured `gpt-5.6-sol` request in the EX4b flagship, whose
+    /// first developer block is base instructions and whose second developer
+    /// block is the skill catalog.
+    #[test]
+    fn detects_skill_in_later_responses_developer_block() {
+        let body = json!({
+            "model": "gpt-5.6-sol",
+            "input": [
+                { "type": "additional_tools", "role": "developer", "tools": [] },
+                {
+                    "type": "message",
+                    "role": "developer",
+                    "content": [{ "type": "text", "text": "You are Codex. Base instructions only." }],
+                },
+                {
+                    "type": "message",
+                    "role": "developer",
+                    "content": [{
+                        "type": "text",
+                        "text": "# Available skills\n- extras-fixture-skill-ex4b: Hermetic probe skill."
+                    }],
+                },
+                { "type": "message", "role": "user", "content": [{ "type": "text", "text": "Say hello" }] },
+            ],
+        });
+        // The skill is in the SECOND developer block; the first has only base
+        // instructions. A first-block-only extractor would miss it.
+        assert!(request_advertises_skill(&body, "extras-fixture-skill-ex4b"));
+        assert!(!request_advertises_skill(&body, "never-materialized-skill"));
+        // The base-instructions block alone must NOT contain the skill (proving
+        // the detection comes from the later catalog block, not the first).
+        let first_block_only = json!({
+            "model": "gpt-5.6-sol",
+            "input": [
+                {
+                    "type": "message",
+                    "role": "developer",
+                    "content": [{ "type": "text", "text": "You are Codex. Base instructions only." }],
+                },
+            ],
+        });
+        assert!(!request_advertises_skill(
+            &first_block_only,
+            "extras-fixture-skill-ex4b"
+        ));
     }
 }

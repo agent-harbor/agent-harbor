@@ -58,10 +58,10 @@
 //!   `CODEX_HOME` Codex actually reads, and Codex is shown to consume that home
 //!   (it seeds its own `.system` skills + a `[projects]` trust entry there). This
 //!   is the deterministic proof of the EX4 materialization-root fix. Codex's
-//!   model-facing skill surface is additionally exercised (a non-fatal witness):
-//!   over the HTTP Responses wire the recorded request carries the on-disk skill
-//!   catalog reliably against a real endpoint, but through this harness's proxy
-//!   it is nondeterministic (see below), so it is logged rather than asserted.
+//!   model-facing skill surface is then HARD-ASSERTED: the Extra's skill name +
+//!   description surface in the model's instruction surface of a real
+//!   proxy-captured request (the on-disk skill catalog, rendered into a developer
+//!   block). This is deterministic — see below for why.
 //!
 //! The matrix self-gates on agent availability the standard way (a not-installed
 //! agent is skipped, never a hard failure) but requires ≥1 real cell to run and
@@ -85,23 +85,38 @@
 //! skill catalog. Against a real HTTP endpoint this reliably surfaces the skill
 //! name in the request `system`.
 //!
-//! ## Honest deviations (why Codex's model-facing surface is a non-fatal witness)
+//! ## Honest scope notes (Codex's model-facing surface)
 //!
-//! - **Proxy-induced collaboration nondeterminism.** Through THIS harness's LLM
-//!   API Proxy, Codex 0.144.1 enters its collaboration/multi-agent loop (the
-//!   top-level request advertises only orchestration meta-tools `exec` / `wait` /
-//!   `request_user_input` / `collaboration`). In that loop the single
-//!   proxy-captured request nondeterministically omits the on-disk skill catalog
-//!   — Codex refreshes skills asynchronously and the meta-tool turn can race it —
-//!   so a hard skill-in-`system` assertion would be flaky. The Codex cell
-//!   therefore asserts the deterministic materialization-into-`CODEX_HOME` proof
-//!   and logs skill-in-`system` as a witness. The deterministic model-facing
-//!   surface for the initiative is the Claude (MCP) cell.
+//! - **Codex meta-tool tool set is model-forced (not a flat single-agent loop).**
+//!   Through this harness's LLM API Proxy — and, verified by direct
+//!   reproduction, against any endpoint — Codex 0.144.1 on its default model
+//!   (`gpt-5.6-sol`) drives a Responses "code mode" turn whose top-level `tools`
+//!   are the orchestration meta-tools (`exec` / `wait` / `request_user_input` /
+//!   `collaboration`). This is chosen by the model's baked-in metadata
+//!   (`ModelInfo.multi_agent_version` + code-mode), NOT by config: a fresh
+//!   top-level `codex exec` leaves the session's multi-agent version unset, so
+//!   `resolve_multi_agent_version_for_model` uses the model metadata, which
+//!   overrides `features.multi_agent` / `features.multi_agent_v2`. Empirically
+//!   `--disable multi_agent`/`--disable multi_agent_v2` do NOT remove the
+//!   `collaboration` tool. There is therefore no SUPPORTED config/flag that pins
+//!   an AH-managed headless Codex launch to a flat single-agent loop, so the
+//!   shared production launcher is intentionally left unchanged. Crucially this
+//!   does not matter for the skill proof: the meta-tool loop is about the TOOL
+//!   surface, while the skill catalog lives in the INSTRUCTION surface.
+//! - **The skill catalog is deterministic (no async race).** Codex loads the
+//!   on-disk skill catalog (`CODEX_HOME/skills/*`) synchronously — it is awaited
+//!   at session init and re-rendered into a developer instruction block every
+//!   turn. So the Extra's skill name + description reach the model reliably; the
+//!   Codex cell HARD-ASSERTS this. (The earlier "nondeterministic omission"
+//!   diagnosis was an artifact of a first-developer-block-only extractor: in code
+//!   mode the first developer block is base instructions and the skill catalog is
+//!   a *later* developer block, so the old helper missed it. `extract_system_
+//!   prompt` now concatenates every system/developer/instruction block.)
 //! - **Codex MCP tool.** Codex hosts the fixture MCP server (materialized into
 //!   `CODEX_HOME`), but Codex defers MCP tools (`tool_search_always_defer_mcp_
-//!   tools`) so the fixture tool does not appear in the top-level request `tools`
-//!   even outside collaboration mode. The MCP-tool-in-`tools` surface is proven
-//!   by the Claude cell.
+//!   tools`, an always-on stub on this version) so the fixture tool does not
+//!   appear in the top-level request `tools`. The MCP-tool-in-`tools` surface is
+//!   proven by the Claude cell.
 //! - **OpenCode.** Its capability facet is Unverified, so the translator
 //!   materializes nothing model-facing; and `ah opencode --llm-api …` did not
 //!   emit a proxy-captured request in this environment, so there is no request
@@ -211,9 +226,10 @@ enum CellSurface {
     Mcp,
     /// Skill-capable cell (Codex): assert the Extra's skill + MCP config are
     /// materialized into the isolated `CODEX_HOME` Codex actually reads (the EX4
-    /// materialization-root fix) and that Codex consumes that home. The
-    /// model-facing skill-in-`system` surface is exercised as a non-fatal witness
-    /// (nondeterministic through this harness's proxy — see module docs).
+    /// materialization-root fix), that Codex consumes that home, AND that the
+    /// skill surfaces (name + description) in the model's instruction surface of a
+    /// real proxy-captured request (the on-disk skill catalog rendered into a
+    /// developer block) — a deterministic hard assertion (see module docs).
     Skill,
     /// Unverified facet (OpenCode): Tier 1 only (nothing model-facing).
     MachineryOnly,
@@ -740,23 +756,45 @@ async fn run_cell(agent: AgentType, mcp_bin: &Path, surface: CellSurface) -> Res
                 codex_consumed
             );
 
-            // Non-fatal model-facing witness. Over the HTTP Responses wire the
-            // recorded request carries the on-disk skill catalog (verified
-            // reliably against a real endpoint), but the flagship's LLM API Proxy
-            // induces Codex's collaboration/multi-agent loop where the single
-            // proxy-captured request NONDETERMINISTICALLY omits the skill catalog
-            // (Codex refreshes skills asynchronously and the meta-tool turn can
-            // race it) and MCP tools are deferred (`tool_search_always_defer_mcp_
-            // tools`). So skill-in-`system` is logged, not asserted, here; the
-            // deterministic model-facing proof is the Claude (MCP) cell. See
-            // module docs.
+            // THE model-facing proof for the skill-capable cell: the Extra's
+            // skill surfaces in the model's instruction surface of a real
+            // proxy-captured request. Newer Codex (`gpt-5.6-sol`) drives a
+            // Responses "code mode" turn whose top-level tools are the
+            // orchestration meta-tools (`exec`/`wait`/`request_user_input`/
+            // `collaboration`) and whose instruction surface is spread across
+            // MULTIPLE developer messages — base instructions in the first block,
+            // the on-disk **skill catalog** (rendered from `CODEX_HOME/skills/*`)
+            // in a later block. Because the skill catalog is loaded synchronously
+            // at session init (awaited) and re-rendered every turn, the Extra's
+            // skill name + description reach the model DETERMINISTICALLY; the
+            // `request_advertises_skill` helper concatenates every
+            // developer/system block so the later catalog block is inspected.
+            // (The meta-tool tool set is model-forced on this Codex version and
+            // is not disableable by a supported flat-single-agent config — see
+            // module docs — but that does not affect the instruction surface,
+            // which always carries the catalog.)
             let skill_in_system = requests_a.iter().any(|body| {
                 ah_agents::extras_fixture::request_advertises_skill(body, FIXTURE_SKILL_NAME)
             });
+            if !skill_in_system {
+                let systems: Vec<String> = requests_a
+                    .iter()
+                    .filter_map(ah_agents::extras_fixture::extract_system_prompt)
+                    .collect();
+                bail!(
+                    "{:?}: the Extra skill '{}' did NOT surface in any proxy-captured request's \
+                     model-facing instruction surface (system/developer blocks). {} request(s) \
+                     captured. Instruction surfaces: {:?}",
+                    agent,
+                    FIXTURE_SKILL_NAME,
+                    requests_a.len(),
+                    systems
+                );
+            }
             info!(
-                "EX4b cell {:?}: model-facing witness skill_in_system={} (non-fatal; \
-                 proxy-induced collaboration-mode nondeterminism — see module docs)",
-                agent, skill_in_system
+                "EX4b cell {:?}: Tier 2 — Extra skill surfaced in the proxy-captured model \
+                 instruction surface (skill catalog developer block)",
+                agent
             );
         }
         CellSurface::MachineryOnly => {
@@ -839,9 +877,9 @@ fn ensure_non_vacuous(results: &MatrixTestResults) -> Result<()> {
 ///   tool from the captured requests.
 /// - **Codex** (skills Supported → `.codex/skills`): the Extra's skill + MCP
 ///   config are materialized into the isolated `CODEX_HOME` Codex reads (the EX4
-///   materialization-root fix), Codex consumes that home, and skill-in-`system`
-///   is exercised as a non-fatal witness (nondeterministic through the proxy —
-///   see module docs).
+///   materialization-root fix), Codex consumes that home, and the skill's name +
+///   description are HARD-ASSERTED to surface in the model instruction surface of
+///   a real proxy-captured request (deterministic — see module docs).
 /// - **OpenCode** (facet Unverified): Tier 1 only.
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_extra_live_in_real_session_via_llm_proxy() -> Result<()> {
