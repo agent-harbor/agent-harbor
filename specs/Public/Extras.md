@@ -219,9 +219,24 @@ injection, the agent binary, its tools/MCP) runs for real.
   `AH_HOME` temp dir against a test vault, **matrixed across agents**.
   The flagship asserts an Extra resolves, its per-agent artifacts
   materialize, its credential is injected into the session sandbox
-  (never into the repo tree), a real agent actually _uses_ it (the MCP
-  server is reachable / the skill is present), and `--without` + teardown
-  leave a clean home.
+  (never into the repo tree), and — the load-bearing proof — the agent
+  **surfaces the Extra to the model**: the proxy-captured LLM request
+  contains the (fixture) MCP server's tool definitions in `tools` and the
+  skill's name/description in the `system` prompt, **keyed by the
+  Agent-Capability-Model** (MCP-capable agents assert the tools,
+  skill-capable agents assert the skill, unsupported cells assert honest
+  absence). `--without` removes them from subsequent requests; teardown
+  leaves a clean home.
+  - **No new proxy introspection endpoint is required.** This reuses the
+    existing **LLM-Request-Capture** surface: the captured `request.json`
+    already carries `tools` + `system`, and tests already inspect tool
+    definitions (`capability_registry_fixtures.rs`). Point
+    `LLM_API_PROXY_AGENT_REQUESTS_DIR` at a temp dir for the run and
+    assert on the captured request. Per-API-style shape differences
+    (Anthropic vs OpenAI `tools`/`system` layout) reuse the proxy's
+    existing normalization (`live_api_styles` / `live_translation`); the
+    only test-side addition is a small helper that extracts "does this
+    request advertise tool T / skill S" per agent.
 
 Adding an Extra from a **local file/directory** is the first-class
 primitive; the Marketplace install reduces to fetch → verify →
