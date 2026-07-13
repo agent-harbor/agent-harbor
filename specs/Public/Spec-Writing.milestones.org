@@ -202,24 +202,24 @@
 
 ** M6: Consolidation pass + contradiction detection
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :depends_on: M4
    :END:
 
 *** Deliverables
-    - [ ] `ah spec consolidate [<subsystem-glob>]` (`--loop smart`) running a removal/simplification/contradiction-resolution pass over a subsystem
-    - [ ] Contradiction detection that flags when a round introduced a new internal contradiction (single-source-of-truth checks across the subsystem) and records it as a regression in the ledger
-    - [ ] The refine loop invokes consolidation every N rounds and before declaring convergence
-    - [ ] A round that introduces a contradiction blocks convergence until resolved
+    - [x] `ah spec consolidate [<subsystem-glob>]` (`--loop smart`) running a removal/simplification/contradiction-resolution pass over a subsystem
+    - [x] Contradiction detection that flags when a round introduced a new internal contradiction (single-source-of-truth checks across the subsystem) and records it as a regression in the ledger
+    - [x] The refine loop invokes consolidation every N rounds and before declaring convergence
+    - [x] A round that introduces a contradiction blocks convergence until resolved
 
 *** Verification
     - test_name: test_consolidate_removes_redundancy_and_resolves_contradiction
       description: "Higher-layer, mock LLM only. Seed a spec with a duplicated authority and a contradiction (a value specified two mutually-exclusive ways); script the consolidation model to identify them; assert the real apply collapses the duplication to a single source of truth, resolves the contradiction, and the ledger records the consolidation pass."
-      status: pending
+      status: passed
     - test_name: test_introduced_contradiction_marked_regression
       description: "Higher-layer + unit. Drive a round whose applied change introduces a new internal contradiction; assert the single-source-of-truth checker flags it, the ledger records contradictions-introduced≥1 for that round, and the gate refuses convergence until it is resolved."
-      status: pending
+      status: passed
 
 ** M7: Generalize the refinement runtime to `ah research`
    :PROPERTIES:
