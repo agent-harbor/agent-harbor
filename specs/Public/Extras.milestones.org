@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Nothing landed yet — the whole initiative is planned. Start with EX0 (the source-format-neutral Extra manifest + model + resolver), because EX2 (per-agent translation) and EX3 (layered config) both build on it. EX1 (credential-sync extension for named service secrets) can proceed in parallel since it only extends the existing vault. The motivating end-to-end is the `figma-wireframing` Extra (the `figma-wireframing` skill + the official Figma MCP server + a `figma-pat` credential), which EX1+EX2+EX4 collapse from a hand-wired, per-machine, per-agent setup into one declaration. EX0 includes the add-from-file primitive (the Marketplace download reduces to fetch→verify→add-from-file), which is what makes the backbone properly testable: the integration tests run REAL `ah mock` agent sessions in an isolated AH_HOME temp dir — hermetic via the deterministic mock agent + a test vault — asserting the Extra is added, translated into per-agent artifacts, and its credential injected into the session sandbox end-to-end (the EX4 flagship).
+  :next_steps: Nothing landed yet — the whole initiative is planned. Start with EX0 (the source-format-neutral Extra manifest + model + resolver), because EX2 (per-agent translation) and EX3 (layered config) both build on it. EX1 (credential-sync extension for named service secrets) can proceed in parallel since it only extends the existing vault. The motivating end-to-end is the `figma-wireframing` Extra (the `figma-wireframing` skill + the official Figma MCP server + a `figma-pat` credential), which EX1+EX2+EX4 collapse from a hand-wired, per-machine, per-agent setup into one declaration. EX0 includes the add-from-file primitive (the Marketplace download reduces to fetch→verify→add-from-file), which is what makes the backbone properly testable per docs/contributors/Designing-Automated-Tests.md: lowest-layer unit tests plus higher-layer integration tests that drive REAL agents through the LLM API Proxy (mock only the LLM) in the tests/e2e-tests/acp-client-runs-scenario/ harness, in an isolated AH_HOME temp dir against a test vault, matrixed across agents — asserting the Extra is added, translated into per-agent artifacts materialized on the executor, and its credential injected into the session sandbox end-to-end (the EX4 flagship).
   :last_updated: 2026-07-13
   :current_milestone: EX0
   :executive_summary: Planned. User-defined named "Extras" — reusable bundles of skill files, MCP servers, plugins, and the credentials they require — declared once and translated into each coding agent's native format at launch. Credentials live in the existing encrypted, synced vault (no new crypto). Default Extras are layered per workspace and per repository (repo defaults apply to every workspace including the repo) with per-task add/remove at launch, all under a security-monotonic policy floor. Extras are resolved and injected at agent launch (`ah <agent>` / `ah agent start`) and shared through an Extras Marketplace on the AH website.
@@ -133,14 +133,18 @@
       no stale artifacts left behind).
 
 *** Verification
-    - test_name: e2e_extra_from_file_materializes_native_artifacts_isolated_home
-      description: In an isolated AH_HOME temp dir, the figma-wireframing Extra added from a local fixture directory materializes the correct per-agent native artifacts (Claude Code .claude/skills/<name>/SKILL.md + a merged .mcp.json entry; the mock agent's equivalents), asserted by inspecting the isolated home after a real `ah mock` launch.
+    - test_name: verify_extra_translator_materializes_native_artifacts
+      description: Lowest layer — each per-agent translator emits the correct native artifacts for the figma-wireframing Extra (Claude Code .claude/skills/<name>/SKILL.md + merged .mcp.json; Cursor .cursor/mcp.json; Codex config.toml), asserted on the materialized output.
       status: pending
-      notes: Integration test — set AH_HOME to a tempdir, `ah extras add --from <fixture>`, launch `ah mock`, assert the materialized files exist and are correct. Run via scripts/run-test-suite.sh; extends the unified-e2e harness.
+      notes: Unit tests in crates/ah-agents / crates/ah-cli over the translators (no agent launch).
+    - test_name: e2e_extra_materialized_and_used_by_real_agent_via_proxy
+      description: Higher layer — via the LLM API Proxy in the acp-client-runs-scenario harness, a real agent launched with the Extra sees its materialized skill and reaches its MCP server; matrixed across agents, everything but the LLM real, in an isolated AH_HOME.
+      status: pending
+      notes: tests/e2e-tests/acp-client-runs-scenario/ matrix cell.
     - test_name: verify_translation_reports_unsupported_pieces_honestly
       description: Translating an MCP-bearing Extra for an agent without MCP support yields an explicit unsupported diagnostic (naming agent + version + piece), not a silent drop.
       status: pending
-      notes: Intended test wiring the translator to the Agent-Capability-Model facets.
+      notes: Unit test wiring the translator to the Agent-Capability-Model facets.
 
 ** EX3: Layered Defaults & Monotonic Policy Floor
    :PROPERTIES:
@@ -201,22 +205,25 @@
       the effective Extra set (layered defaults + `--with`/`--without`),
       report it, and fail closed on an unresolvable/withheld Extra.
     - [ ] Materialize (EX2) + inject credentials (EX1) into the agent
-      sandbox before the agent starts; secrets exposed only for the
-      session lifetime, never written to the repo.
+      sandbox **on the executor** where the agent launches, before it
+      starts: credentials ride the existing cross-executor vault sync,
+      and the Extra payload is delivered to / built on the executor.
+      Secrets are exposed only for the session lifetime, never written to
+      the repo.
     - [ ] Teardown on exit: remove materialized artifacts + revoke
       in-sandbox secret exposure.
     - [ ] Effective-set provenance recorded for the session (which
       Extras, which versions, which credential scopes) for audit.
 
 *** Verification
-    - test_name: e2e_extra_live_in_real_session_isolated_home
-      description: THE FLAGSHIP integration test. In an isolated AH_HOME, add the figma-wireframing Extra from a file, set a test-vault figma-pat secret, launch a REAL agent session (`ah mock --with figma-wireframing`), and assert the effective set resolved, native artifacts materialized, the credential was injected into the session sandbox (visible to the mock agent, absent from the repo tree), and the session ran to completion; then a repo-default Extra removed via `--without` is absent, and teardown leaves no artifacts.
+    - test_name: e2e_extra_live_in_real_session_via_llm_proxy
+      description: THE FLAGSHIP. Via the LLM API Proxy in the acp-client-runs-scenario harness (scripted LLM responses; real CLI/launch/materialization/agent/tools), in an isolated AH_HOME against a test vault — add the figma-wireframing Extra from a file, launch a REAL agent with it, and assert the effective set resolved, artifacts materialized on the executor, the figma-pat injected into the session sandbox (visible to the agent, absent from the repo tree), and the agent actually reaches the MCP server; then `--without` removes a repo-default Extra and teardown leaves no artifacts. Matrixed across agents.
       status: pending
-      notes: Hermetic (mock agent, temp AH_HOME, test vault) but a real `ah <agent>` launch→materialize→inject→teardown cycle. Run via scripts/run-test-suite.sh; extends the unified-e2e harness. Also parametrized over a second agent to prove per-agent translation.
+      notes: tests/e2e-tests/acp-client-runs-scenario/ via the LLM API Proxy. Lowest-layer companion — unit tests on the launch-time effective-set resolver + injector in crates/ah-cli.
     - test_name: verify_launch_fails_closed_on_withheld_extra
-      description: In an isolated AH_HOME, launching with an Extra the policy floor withholds fails closed with a clear message and NO partial credential injection into the session sandbox.
+      description: Lowest layer — the launch resolver fails closed on an Extra the policy floor withholds (clear message, no credential injection); a higher-layer proxy cell confirms no partial injection into a real session.
       status: pending
-      notes: Integration test over the fail-closed launch path in an isolated home.
+      notes: Unit in crates/ah-cli plus a companion acp-client-runs-scenario cell.
 
 ** EX5: CLI & GUI Surface
    :PROPERTIES:
@@ -235,20 +242,26 @@
       file/directory** (the EX0 primitive); `install` fetches from the
       Marketplace and reduces to the same add-from-file path.
     - [ ] Launch flags `--with <extra>` / `--without <extra>` on
-      `ah <agent>` and `ah agent start`, plus the REST task-creation
-      field; documented in CLI.md.
+      `ah <agent>` and `ah agent start` (documented in CLI.md §20 + the
+      `ah extras` command block), plus the REST `CreateTaskRequest.extras`
+      field and the `/api/v1/extras` management endpoints
+      (list/info/add/remove/install/publish).
     - [ ] GUI/web surface: view/edit default Extras per workspace/repo,
       toggle per-task Extras, and browse/install from the Marketplace.
 
 *** Verification
-    - test_name: e2e_ah_extras_add_from_file_isolated_home
-      description: In an isolated AH_HOME, `ah extras add --from <dir>` adds an Extra from a local file/directory into the correct scope's default set; `ah extras list/info` report it; a subsequent real `ah mock` session picks it up live.
+    - test_name: verify_ah_extras_subcommands
+      description: Lowest layer — `ah extras add [--from <path>] / remove / list / info` edit and report the layered default set at the correct scope (argv + resolver unit tests).
       status: pending
-      notes: Integration test over the add-from-file CLI path in an isolated home; run via scripts/run-test-suite.sh.
+      notes: crates/ah-cli unit tests over the extras subcommands.
+    - test_name: e2e_ah_extras_add_from_file_then_real_session_via_proxy
+      description: Higher layer — in an isolated AH_HOME, `ah extras add --from <dir>` then a real agent session driven through the LLM API Proxy picks up the Extra live.
+      status: pending
+      notes: tests/e2e-tests/acp-client-runs-scenario/.
     - test_name: verify_launch_flags_override_after_merge
       description: `--with`/`--without` on the launch command apply after the config layers merge, matching the manager.auto-answer resolution order.
       status: pending
-      notes: Intended test asserting override ordering.
+      notes: Unit test asserting override ordering in crates/ah-cli.
 
 ** EX6: Extras Marketplace
    :PROPERTIES:
@@ -283,10 +296,10 @@
       description: Publishing an Extra outward requires the publication.approve grant; an unauthorized publish is denied and audit-logged; org-internal publish to .ah/org works without it.
       status: pending
       notes: Intended test over the publish authorization path.
-    - test_name: e2e_marketplace_install_roundtrip_isolated_home
-      description: In an isolated AH_HOME, an Extra published to the Marketplace is fetched, signature-verified, and added via the add-from-file primitive; a subsequent real `ah mock` session runs with it live — proving install shares the exact add-from-file path integration-tested in EX4/EX5.
+    - test_name: e2e_marketplace_install_roundtrip_via_proxy
+      description: In an isolated AH_HOME, an Extra published to the Marketplace is fetched, signature-verified, and added via the add-from-file primitive; a subsequent real agent session driven through the LLM API Proxy runs with it live — proving install shares the add-from-file path integration-tested in EX4/EX5.
       status: pending
-      notes: Integration test — publish→fetch→verify→add-from-file→real mock session, in an isolated home.
+      notes: tests/e2e-tests/acp-client-runs-scenario/; publish→fetch→verify→add-from-file→real session.
 
 ** EX7: Trust, Sandboxing & Capability Auditing
    :PROPERTIES:

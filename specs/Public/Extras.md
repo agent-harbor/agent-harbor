@@ -140,10 +140,20 @@ default = ["figma-wireframing", "spec-review"]
   `ah agent start` (NOT a session command): `--with <extra>` /
   `--without <extra>`, resolved _after_ the config layers merge (the
   `manager.auto-answer` pattern) and mirrored by a REST field on task
-  creation.
+  creation: **`CreateTaskRequest.extras = { with: [...], without: [...] }`**
+  (serde default — omitting it falls through to the layered defaults),
+  exactly as `manager.auto_answer` is carried on `CreateTaskRequest`.
 - **Repo defaults propagating to every workspace** = the repo-scope
   `.agents/config.toml` layer, inherited by any workspace that includes
   the repo.
+
+### REST surface
+
+- **Task creation** gains the `CreateTaskRequest.extras` field above.
+- **Extras management** (for the CLI, GUI, and Marketplace) adds
+  endpoints under `/api/v1/extras` — list/info, add/remove on a scope's
+  default set, install (fetch + verify + add-from-file), and publish
+  (gated by `publication.approve`). Specified in EX5/EX6.
 
 ## Per-Agent Translation
 
@@ -192,18 +202,42 @@ remove <name> | install <name>[@version] | publish` — manage the
 
 ## Testing Strategy
 
+Per [Designing-Automated-Tests](../../docs/contributors/Designing-Automated-Tests.md):
+land tests at the lowest meaningful layer, add non-negotiable
+higher-layer coverage, and stay deterministic by mocking **only the
+LLM** — everything else (CLI, launch, materialization, credential
+injection, the agent binary, its tools/MCP) runs for real.
+
+- **Lowest layer** — unit tests for the manifest parser/validator, the
+  effective-set resolver, the `load_extra(path)` add-from-file primitive,
+  the layered-config + policy-floor resolution, and each per-agent
+  translator's materialization output, in `crates/ah-cli` /
+  `crates/ah-agents`.
+- **Higher layer** — real agents driven through the **LLM API Proxy**
+  (scripted LLM responses) in the
+  `tests/e2e-tests/acp-client-runs-scenario/` harness, in an isolated
+  `AH_HOME` temp dir against a test vault, **matrixed across agents**.
+  The flagship asserts an Extra resolves, its per-agent artifacts
+  materialize, its credential is injected into the session sandbox
+  (never into the repo tree), a real agent actually _uses_ it (the MCP
+  server is reachable / the skill is present), and `--without` + teardown
+  leave a clean home.
+
 Adding an Extra from a **local file/directory** is the first-class
 primitive; the Marketplace install reduces to fetch → verify →
-add-from-file, so both share one tested path. This makes the backbone
-verifiable with real sessions: integration tests set `AH_HOME` to a temp
-dir (isolated `config.toml` + `state.db`), add an Extra from a fixture
-directory, and launch a **real agent session with the deterministic
-`--agent mock`** (no live LLM keys) against a test vault — then assert
-the Extra's per-agent artifacts materialized, its credential was injected
-into the session sandbox (and never into the repo), the session ran, and
-`--without` + teardown leave a clean home. The EX4 flagship test
-(`e2e_extra_live_in_real_session_isolated_home`) exercises the full
-launch → materialize → inject → teardown cycle end-to-end.
+add-from-file, so both share the one integration-tested path.
+
+## Executors
+
+Agents run on **executors**, so an Extra must be live _there_, not only on
+the client. Both halves reuse existing machinery: credentials ride the
+**cross-executor vault sync** (the vault is already "available to every
+agent session on every executor" —
+[Platform-Login-and-Credential-Sync](./Platform-Login-and-Credential-Sync.md)),
+and the Extra's payload (skill/MCP/plugin definitions) is delivered to and
+materialized **on the executor** as part of launch. Injection therefore
+happens on the executor, for the session lifetime, and is never persisted
+in the repo.
 
 ## Cross-References
 
