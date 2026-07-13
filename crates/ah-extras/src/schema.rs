@@ -1,0 +1,598 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Extra manifest schema — serde-derived Rust types mirroring the
+//! `extra.toml` format defined in
+//! [`specs/Public/Extras.md`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Public/Extras.md).
+//!
+//! All structs use `#[serde(deny_unknown_fields)]` so typos in a user's
+//! manifest surface as errors rather than being silently ignored, and the
+//! credential `kind` is constrained to the registered set via
+//! [`CredentialKind`] so unregistered kinds are rejected at parse time.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use ah_domain_types::McpTransportType;
+use serde::{Deserialize, Serialize};
+
+/// Errors returned by the Extra parser, loader, and resolver.
+#[derive(thiserror::Error, Debug)]
+pub enum ExtraError {
+    /// IO error reading the manifest or a payload file.
+    #[error("io error reading {path:?}: {source}")]
+    Io {
+        /// Path that caused the error.
+        path: PathBuf,
+        /// Underlying error.
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// A payload file referenced by the manifest is missing or unreadable.
+    #[error("extra payload missing: {path:?}: {source}")]
+    MissingPayload {
+        /// Path of the missing payload file.
+        path: PathBuf,
+        /// Underlying error.
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// TOML parse error. Wraps `toml::de::Error`, which carries span info and
+    /// produces the `unknown field` / `unknown variant` diagnostics that make
+    /// unknown fields and unregistered credential kinds fail with a clear
+    /// message.
+    #[error("extra manifest parse error: {0}")]
+    Parse(#[from] toml::de::Error),
+
+    /// Semantic validation error (e.g. duplicate MCP server name within one
+    /// Extra, empty `name`, or a payload path escaping the Extra root).
+    #[error("extra validation error: {0}")]
+    Validation(String),
+
+    /// A malformed `name[@version]` Extra reference.
+    #[error("invalid extra reference '{0}'")]
+    InvalidReference(String),
+
+    /// Two different Extras in the resolved set declare the same MCP server
+    /// name — reported instead of silently merging.
+    #[error(
+        "mcp server name '{server}' conflicts between extras '{first}' and '{second}'; \
+         extras must not redeclare the same MCP server"
+    )]
+    McpServerConflict {
+        /// The clashing MCP server name.
+        server: String,
+        /// Name of the Extra that first declared the server.
+        first: String,
+        /// Name of the Extra that redeclared it.
+        second: String,
+    },
+
+    /// Two different Extras in the resolved set inject a credential into the
+    /// same target (e.g. both `inject_as = { env = "FIGMA_API_KEY" }`).
+    #[error(
+        "credential injection target '{target}' conflicts between extras '{first}' and '{second}'; \
+         extras must not inject into the same target"
+    )]
+    CredentialInjectionConflict {
+        /// The clashing injection target key (e.g. `env:FIGMA_API_KEY`).
+        target: String,
+        /// Name of the Extra that first claimed the target.
+        first: String,
+        /// Name of the Extra that reused it.
+        second: String,
+    },
+
+    /// Two Extras share a `name` but resolve to different version identities
+    /// (a different `version` or content hash) — an ambiguous request.
+    #[error("extra '{name}' requested with conflicting versions: '{first}' vs '{second}'")]
+    VersionConflict {
+        /// The Extra name requested twice.
+        name: String,
+        /// First version identity seen.
+        first: String,
+        /// Conflicting version identity seen later.
+        second: String,
+    },
+}
+
+/// The registered credential kinds an Extra may declare.
+///
+/// These mirror the `AuthMode` classes in
+/// `crates/ah-agents/src/traits.rs` (`api_key`, `oauth_subscription`,
+/// `bearer_token`). The `#[serde(rename_all = "snake_case")]` attribute makes
+/// the TOML spelling exactly those three tokens; any other spelling is
+/// rejected by serde with an `unknown variant` error, which is how
+/// unregistered credential kinds fail with a clear message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialKind {
+    /// Standard API-key credential (`api_key`).
+    ApiKey,
+    /// OAuth / subscription token credential (`oauth_subscription`).
+    OauthSubscription,
+    /// Opaque provider-native bearer token (`bearer_token`); the Figma PAT is
+    /// the motivating example.
+    BearerToken,
+}
+
+/// Where a resolved credential is materialized into the launched agent's
+/// sandbox. Serialized as a single-key inline table, e.g.
+/// `inject_as = { env = "FIGMA_API_KEY" }`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InjectTarget {
+    /// Inject as an environment variable of the given name.
+    Env(String),
+    /// Inject as a keychain / secret-store entry of the given name.
+    Keychain(String),
+    /// Inject as a file at the given (sandbox-relative) path.
+    File(String),
+}
+
+impl InjectTarget {
+    /// A canonical, collision-detecting key for this injection target, used by
+    /// the resolver to detect two Extras injecting into the same place.
+    /// Distinct target kinds never collide (`env:X` vs `file:X`).
+    pub fn target_key(&self) -> String {
+        match self {
+            InjectTarget::Env(name) => format!("env:{name}"),
+            InjectTarget::Keychain(name) => format!("keychain:{name}"),
+            InjectTarget::File(path) => format!("file:{path}"),
+        }
+    }
+}
+
+/// A `[[skills]]` entry — an agent-native skill file delivered by the Extra.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Skill {
+    /// Path to the skill file, relative to the Extra directory root.
+    pub path: String,
+}
+
+/// A `[[mcp_servers]]` entry — a Model Context Protocol server the Extra
+/// contributes. Reuses [`McpTransportType`] for the `type` field so the shape
+/// matches the rest of the codebase's MCP config.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpServer {
+    /// Server name (the key under which the translator materializes it).
+    pub name: String,
+
+    /// Transport type: `stdio`, `local`, `http`, or `sse`.
+    #[serde(rename = "type")]
+    pub transport_type: McpTransportType,
+
+    /// URL endpoint (for `http` / `sse` transports).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+
+    /// Command to execute (for `stdio` / `local` transports).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+
+    /// Arguments for the command (for `stdio` / `local` transports).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+
+    /// Environment variables for the MCP server process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<BTreeMap<String, String>>,
+
+    /// HTTP headers (for `http` / `sse` transports).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: Option<BTreeMap<String, String>>,
+}
+
+impl McpServer {
+    /// Validate that the transport-specific fields are consistent with the
+    /// declared [`McpTransportType`].
+    fn validate(&self) -> Result<(), ExtraError> {
+        match self.transport_type {
+            McpTransportType::Stdio | McpTransportType::Local => {
+                if self.command.is_none() {
+                    return Err(ExtraError::Validation(format!(
+                        "mcp server '{}': stdio/local transport requires a 'command'",
+                        self.name
+                    )));
+                }
+                if self.url.is_some() {
+                    return Err(ExtraError::Validation(format!(
+                        "mcp server '{}': stdio/local transport must not set 'url'",
+                        self.name
+                    )));
+                }
+            }
+            McpTransportType::Http | McpTransportType::Sse => {
+                if self.url.is_none() {
+                    return Err(ExtraError::Validation(format!(
+                        "mcp server '{}': http/sse transport requires a 'url'",
+                        self.name
+                    )));
+                }
+                if self.command.is_some() {
+                    return Err(ExtraError::Validation(format!(
+                        "mcp server '{}': http/sse transport must not set 'command'",
+                        self.name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A `[[credentials]]` entry — a vault-backed secret the Extra requires,
+/// injected at launch per [`InjectTarget`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Credential {
+    /// Credential name (the key under which it is stored/looked up).
+    pub name: String,
+
+    /// Credential class, constrained to the registered [`CredentialKind`] set.
+    pub kind: CredentialKind,
+
+    /// Optional capability scopes the credential is limited to.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+
+    /// Where the resolved secret is materialized into the agent sandbox.
+    pub inject_as: InjectTarget,
+}
+
+/// A `[[plugins]]` entry — an optional agent-native plugin/extension.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plugin {
+    /// Plugin name / identifier.
+    pub name: String,
+
+    /// Optional source reference (registry id, URL, or path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+
+    /// Optional pinned version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+/// The `[requires]` capability-facets table — which facets the Extra needs an
+/// agent to support (consumed by EX2's feasibility gate).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Requires {
+    /// The Extra needs MCP-server support.
+    #[serde(default)]
+    pub mcp: bool,
+    /// The Extra needs skill-file support.
+    #[serde(default)]
+    pub skills: bool,
+    /// The Extra needs plugin/extension support.
+    #[serde(default)]
+    pub plugins: bool,
+    /// The Extra needs credential injection.
+    #[serde(default)]
+    pub credentials: bool,
+}
+
+/// The parsed `extra.toml` manifest — the typed model.
+///
+/// This is exactly the on-disk document; [`Extra`] wraps it with a content
+/// address and version identity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtraManifest {
+    /// Short stable identifier for the Extra.
+    pub name: String,
+
+    /// Semantic version string (e.g. `1.0.0`).
+    pub version: String,
+
+    /// One-line human-readable description.
+    pub description: String,
+
+    /// `[[skills]]` — agent-native skill files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<Skill>,
+
+    /// `[[mcp_servers]]` — MCP servers contributed by the Extra.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<McpServer>,
+
+    /// `[[credentials]]` — vault-backed secrets the Extra requires.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credentials: Vec<Credential>,
+
+    /// `[[plugins]]` — optional agent-native plugins/extensions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<Plugin>,
+
+    /// `[requires]` — capability facets the Extra needs.
+    #[serde(default)]
+    pub requires: Requires,
+}
+
+impl ExtraManifest {
+    /// Apply semantic validation beyond what serde enforces:
+    ///
+    /// - `name`, `version`, and `description` are non-empty.
+    /// - Skill payload paths are non-empty, relative, and stay under the
+    ///   Extra root (no absolute paths or `..` traversal).
+    /// - MCP server names are unique within the Extra and their transport
+    ///   fields are consistent.
+    /// - Credential names are unique within the Extra, and no two credentials
+    ///   inject into the same target.
+    /// - Plugin names are unique within the Extra.
+    pub fn validate(&self) -> Result<(), ExtraError> {
+        if self.name.trim().is_empty() {
+            return Err(ExtraError::Validation(
+                "extra.name must not be empty".to_string(),
+            ));
+        }
+        if self.version.trim().is_empty() {
+            return Err(ExtraError::Validation(format!(
+                "extra '{}': version must not be empty",
+                self.name
+            )));
+        }
+        if self.description.trim().is_empty() {
+            return Err(ExtraError::Validation(format!(
+                "extra '{}': description must not be empty",
+                self.name
+            )));
+        }
+
+        for skill in &self.skills {
+            validate_relative_payload_path(
+                &format!("extra '{}': skill path", self.name),
+                &skill.path,
+            )?;
+        }
+
+        let mut mcp_names = HashSet::new();
+        for server in &self.mcp_servers {
+            if server.name.trim().is_empty() {
+                return Err(ExtraError::Validation(format!(
+                    "extra '{}': an mcp server has an empty name",
+                    self.name
+                )));
+            }
+            if !mcp_names.insert(server.name.as_str()) {
+                return Err(ExtraError::Validation(format!(
+                    "extra '{}': mcp server name '{}' is not unique within the extra",
+                    self.name, server.name
+                )));
+            }
+            server.validate()?;
+        }
+
+        let mut cred_names = HashSet::new();
+        let mut inject_targets = HashSet::new();
+        for credential in &self.credentials {
+            if credential.name.trim().is_empty() {
+                return Err(ExtraError::Validation(format!(
+                    "extra '{}': a credential has an empty name",
+                    self.name
+                )));
+            }
+            if !cred_names.insert(credential.name.as_str()) {
+                return Err(ExtraError::Validation(format!(
+                    "extra '{}': credential name '{}' is not unique within the extra",
+                    self.name, credential.name
+                )));
+            }
+            let target = credential.inject_as.target_key();
+            if !inject_targets.insert(target.clone()) {
+                return Err(ExtraError::Validation(format!(
+                    "extra '{}': two credentials inject into the same target '{}'",
+                    self.name, target
+                )));
+            }
+        }
+
+        let mut plugin_names = HashSet::new();
+        for plugin in &self.plugins {
+            if plugin.name.trim().is_empty() {
+                return Err(ExtraError::Validation(format!(
+                    "extra '{}': a plugin has an empty name",
+                    self.name
+                )));
+            }
+            if !plugin_names.insert(plugin.name.as_str()) {
+                return Err(ExtraError::Validation(format!(
+                    "extra '{}': plugin name '{}' is not unique within the extra",
+                    self.name, plugin.name
+                )));
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// A blake3-derived version identity for provenance, combining an Extra's
+/// `name`, `version`, and content hash.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VersionIdentity {
+    /// Extra name.
+    pub name: String,
+    /// Declared version string.
+    pub version: String,
+    /// blake3 hex digest over the manifest (and payload, when loaded from a
+    /// directory).
+    pub content_hash: String,
+}
+
+impl std::fmt::Display for VersionIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}@{}+blake3:{}",
+            self.name, self.version, self.content_hash
+        )
+    }
+}
+
+/// A parsed, validated Extra: the typed [`ExtraManifest`] plus a content
+/// address and version identity for provenance.
+#[derive(Clone, Debug)]
+pub struct Extra {
+    /// The parsed manifest (the typed model).
+    pub manifest: ExtraManifest,
+    content_address: String,
+    raw_manifest: String,
+}
+
+impl Extra {
+    /// Parse an Extra from a manifest TOML string (no payload). The content
+    /// address is computed over the manifest bytes only; use [`load_extra`]
+    /// when payload files should be folded into the address.
+    ///
+    /// Follows the parse-then-`validate()` two-step of the recipe schema.
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(toml_str: &str) -> Result<Self, ExtraError> {
+        let manifest: ExtraManifest = toml::from_str(toml_str)?;
+        manifest.validate()?;
+        let content_address = compute_content_address(toml_str, &[]);
+        Ok(Extra {
+            manifest,
+            content_address,
+            raw_manifest: toml_str.to_string(),
+        })
+    }
+
+    /// The Extra's name.
+    pub fn name(&self) -> &str {
+        &self.manifest.name
+    }
+
+    /// The Extra's declared version.
+    pub fn version(&self) -> &str {
+        &self.manifest.version
+    }
+
+    /// The blake3 hex content address over the manifest (and payload, when the
+    /// Extra was produced by [`load_extra`]).
+    pub fn content_address(&self) -> &str {
+        &self.content_address
+    }
+
+    /// The raw manifest text this Extra was parsed from.
+    pub fn raw_manifest(&self) -> &str {
+        &self.raw_manifest
+    }
+
+    /// The version identity combining `name`, `version`, and content hash.
+    pub fn version_identity(&self) -> VersionIdentity {
+        VersionIdentity {
+            name: self.manifest.name.clone(),
+            version: self.manifest.version.clone(),
+            content_hash: self.content_address.clone(),
+        }
+    }
+}
+
+/// The add-from-file primitive: read an `extra.toml` **plus its payload** from
+/// a local directory into the typed [`Extra`] model.
+///
+/// This is the first-class primitive EX5 `--from` and the EX6 Marketplace
+/// download reduce to (fetch to a dir, then add from it). It:
+///
+/// 1. reads and parses `<dir>/extra.toml` (parse-then-validate);
+/// 2. validates that every referenced payload path (skill `path`, ...) exists
+///    and is readable relative to `dir`;
+/// 3. folds the payload bytes into the content address for provenance.
+pub fn load_extra<P: AsRef<Path>>(dir: P) -> Result<Extra, ExtraError> {
+    let dir = dir.as_ref();
+    let manifest_path = dir.join("extra.toml");
+    let raw_manifest = fs::read_to_string(&manifest_path).map_err(|source| ExtraError::Io {
+        path: manifest_path.clone(),
+        source,
+    })?;
+
+    let manifest: ExtraManifest = toml::from_str(&raw_manifest)?;
+    manifest.validate()?;
+
+    // Read the payload (referenced skill files); a missing/unreadable payload
+    // path is a hard error — the manifest promised it.
+    let mut payload: Vec<(String, Vec<u8>)> = Vec::new();
+    for skill in &manifest.skills {
+        let payload_path = dir.join(&skill.path);
+        let bytes = fs::read(&payload_path).map_err(|source| ExtraError::MissingPayload {
+            path: payload_path.clone(),
+            source,
+        })?;
+        payload.push((skill.path.clone(), bytes));
+    }
+    // Deterministic order so the content address is stable regardless of
+    // manifest declaration order.
+    payload.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let content_address = compute_content_address(&raw_manifest, &payload);
+    Ok(Extra {
+        manifest,
+        content_address,
+        raw_manifest,
+    })
+}
+
+/// Compute a blake3 content address over the manifest and (optionally) its
+/// payload. Uses tagged, length-prefixed framing (the agentfs-cas idiom) so
+/// the digest is unambiguous and stable.
+fn compute_content_address(manifest: &str, payload: &[(String, Vec<u8>)]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"ah.extra.manifest.v1");
+    hasher.update(&(manifest.len() as u64).to_le_bytes());
+    hasher.update(manifest.as_bytes());
+    for (name, bytes) in payload {
+        hasher.update(b"ah.extra.payload.v1");
+        hasher.update(&(name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Validate a payload path is a non-empty, recipe-relative path that stays
+/// under the Extra root (no absolute paths or `..` traversal, POSIX
+/// separators).
+fn validate_relative_payload_path(field: &str, value: &str) -> Result<(), ExtraError> {
+    if value.is_empty() {
+        return Err(ExtraError::Validation(format!(
+            "{field} must be a non-empty extra-relative path"
+        )));
+    }
+    if value.contains('\\') {
+        return Err(ExtraError::Validation(format!(
+            "{field} = '{value}' must use POSIX '/' separators and stay under the extra root"
+        )));
+    }
+
+    let mut has_normal_component = false;
+    for component in Path::new(value).components() {
+        match component {
+            Component::Normal(_) => has_normal_component = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(ExtraError::Validation(format!(
+                    "{field} = '{value}' must stay under the extra root and must not contain \
+                     absolute paths or '..' components"
+                )));
+            }
+        }
+    }
+
+    if !has_normal_component {
+        return Err(ExtraError::Validation(format!(
+            "{field} = '{value}' must name a file under the extra root"
+        )));
+    }
+
+    Ok(())
+}

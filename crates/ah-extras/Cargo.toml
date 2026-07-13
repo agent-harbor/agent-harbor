@@ -1,0 +1,31 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-extras"
+description = "Extras — user-defined agent capability bundles: the source-format-neutral extra.toml manifest, typed model, content-addressing, and effective-set resolver (EX0 of the Extras initiative)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The MCP `type` field reuses the shared transport enum so an Extra's MCP
+# server declaration parses identically to the rest of the codebase.
+ah-domain-types = { workspace = true }
+
+# Manifests are TOML; serde + toml handle the round-trip. serde_json is used
+# for canonical debugging/round-trip helpers in tests.
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+toml = { workspace = true }
+
+# blake3 content-addressing for provenance (same idiom as agentfs-cas).
+blake3 = { workspace = true }
+
+# Error helpers.
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

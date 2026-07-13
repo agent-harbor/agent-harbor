@@ -1773,6 +1773,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-extras"
+version = "0.4.0"
+dependencies = [
+ "ah-domain-types",
+ "blake3",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "toml 0.8.2",
+]
+
+[[package]]
 name = "ah-fleet-orchestrator"
 version = "0.4.0"
 dependencies = [

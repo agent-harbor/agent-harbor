@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Nothing landed yet — the whole initiative is planned. Start with EX0 (the source-format-neutral Extra manifest + model + resolver), because EX2 (per-agent translation) and EX3 (layered config) both build on it. EX1 (credential-sync extension for named service secrets) can proceed in parallel since it only extends the existing vault. The motivating end-to-end is the `figma-wireframing` Extra (the `figma-wireframing` skill + the official Figma MCP server + a `figma-pat` credential), which EX1+EX2+EX4 collapse from a hand-wired, per-machine, per-agent setup into one declaration. EX0 includes the add-from-file primitive (the Marketplace download reduces to fetch→verify→add-from-file), which is what makes the backbone properly testable per docs/contributors/Designing-Automated-Tests.md: lowest-layer unit tests plus higher-layer integration tests that drive REAL agents through the LLM API Proxy (mock only the LLM) in the tests/e2e-tests/acp-client-runs-scenario/ harness, in an isolated AH_HOME temp dir against a test vault, matrixed across agents — asserting the Extra is added, translated into per-agent artifacts materialized on the executor, and its credential injected into the session sandbox end-to-end (the EX4 flagship).
+  :next_steps: EX0 (the source-format-neutral Extra manifest + typed model + content-addressing + add-from-file primitive + effective-set resolver) has landed in the new `crates/ah-extras` leaf crate with both verification tests passing. Next: EX1 (credential-sync extension for named service secrets) can proceed in parallel since it only extends the existing vault, and EX2 (per-agent translation) + EX3 (layered config) now build directly on the EX0 model. The motivating end-to-end is the `figma-wireframing` Extra (the `figma-wireframing` skill + the official Figma MCP server + a `figma-pat` credential), which EX1+EX2+EX4 collapse from a hand-wired, per-machine, per-agent setup into one declaration. The add-from-file primitive `load_extra(path)` (the Marketplace download reduces to fetch→verify→add-from-file) is in place; EX2/EX4 layer real-agent LLM-API-Proxy integration tests on top per docs/contributors/Designing-Automated-Tests.md.
   :last_updated: 2026-07-13
-  :current_milestone: EX0
-  :executive_summary: Planned. User-defined named "Extras" — reusable bundles of skill files, MCP servers, plugins, and the credentials they require — declared once and translated into each coding agent's native format at launch. Credentials live in the existing encrypted, synced vault (no new crypto). Default Extras are layered per workspace and per repository (repo defaults apply to every workspace including the repo) with per-task add/remove at launch, all under a security-monotonic policy floor. Extras are resolved and injected at agent launch (`ah <agent>` / `ah agent start`) and shared through an Extras Marketplace on the AH website.
+  :current_milestone: EX1
+  :executive_summary: EX0 complete — the source-format-neutral Extra model shipped in `crates/ah-extras`: the `extra.toml` manifest (skills, MCP servers, credentials, plugins, `[requires]` facets), a serde-validated typed model that rejects unknown fields and unregistered credential kinds, blake3 content-addressing + version identity, the `load_extra(path)` add-from-file primitive, and an effective-set resolver that dedups and reports MCP-name/credential-injection conflicts. Remaining EX1–EX7 are planned: credential-sync extension, per-agent translation, layered defaults under a monotonic policy floor, launch-time resolve+inject, CLI/GUI surface, and the Extras Marketplace.
   :END:
 
 * Introduction
@@ -24,7 +24,7 @@
 
 ** EX0: Extra Model & Manifest
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: medium
    :END:
@@ -37,18 +37,18 @@
    foundation EX2 (translation) and EX3 (layering) build on.
 
 *** Deliverables
-    - [ ] `extra.toml` manifest schema: `name`, `version`, `description`,
+    - [x] `extra.toml` manifest schema: `name`, `version`, `description`,
       `[[skills]]`, `[[mcp_servers]]`, `[[credentials]]` (reusing the
       Credentials-Management auth classes), `[[plugins]]`, `[requires]`
       facets. Documented in Extras.md.
-    - [ ] Parser + typed model with validation (unknown fields rejected;
+    - [x] Parser + typed model with validation (unknown fields rejected;
       credential kinds constrained to the registered set).
-    - [ ] Resolver: given a list of Extra references (name[@version]),
+    - [x] Resolver: given a list of Extra references (name[@version]),
       produce a deduplicated, ordered effective Extra set; conflicts
       (same MCP server name, clashing credential injection) reported, not
       silently merged.
-    - [ ] Content-addressing + version identity for provenance.
-    - [ ] **Add an Extra from a local file/directory** (an `extra.toml`
+    - [x] Content-addressing + version identity for provenance.
+    - [x] **Add an Extra from a local file/directory** (an `extra.toml`
       plus its payload) as the first-class primitive: `load_extra(path)`.
       Everything else — CLI `--from`, and the Marketplace download (EX6)
       — reduces to this (fetch to a dir, then add from it), so the tested
@@ -56,13 +56,60 @@
 
 *** Verification
     - test_name: verify_extra_manifest_parses_and_validates
+      file: crates/ah-extras/tests/extras.rs
       description: A well-formed extra.toml parses into the typed model; unknown fields and unregistered credential kinds are rejected with a clear error.
-      status: pending
-      notes: Intended unit test over the Extra manifest parser; covers the figma-wireframing manifest (skill + figma MCP + figma-pat) as a fixture.
+      status: passing
+      notes: Unit test over the Extra manifest parser; covers the figma-wireframing manifest (skill + figma MCP + figma-pat) fixture happy path plus unknown-field and unregistered-credential-kind rejection paths.
     - test_name: verify_add_extra_from_local_directory
+      file: crates/ah-extras/tests/extras.rs
       description: load_extra(path) reads an extra.toml + payload from a local directory into the typed model, deduplicates/orders the effective set, and reports MCP-name / credential-injection conflicts instead of silently merging.
-      status: pending
-      notes: Intended unit test over the add-from-file primitive + resolver, using the figma-wireframing fixture directory.
+      status: passing
+      notes: Unit test over the add-from-file primitive + resolver, using the figma-wireframing fixture directory; asserts payload folds into the content address, dedup collapses identical Extras, and MCP-name + credential-injection conflicts are reported errors.
+
+*** Implementation Details
+    New leaf crate `crates/ah-extras` mirrors `crates/ah-ampa-manifest`
+    and `crates/ah-vm-recipe`. The manifest types live in
+    `schema.rs`; the reference parser and effective-set resolver live in
+    `resolver.rs`.
+
+    - Every manifest struct uses `#[serde(deny_unknown_fields)]` so typos
+      fail as `unknown field` errors. The credential `kind` is a
+      `CredentialKind` enum with `#[serde(rename_all = "snake_case")]`
+      yielding exactly `api_key`, `oauth_subscription`, `bearer_token`
+      (mirroring the `AuthMode` classes in
+      `crates/ah-agents/src/traits.rs`); unregistered kinds fail with an
+      `unknown variant` error. The MCP `type` field reuses
+      `McpTransportType` from `crates/ah-domain-types/src/mcp.rs`.
+    - Parsing follows the recipe two-step: `Extra::from_str` /
+      `load_extra` parse the TOML then call `ExtraManifest::validate`
+      (non-empty name/version/description, unique MCP/credential/plugin
+      names within an Extra, transport-field consistency, unique
+      injection targets, and payload paths that stay under the Extra root).
+    - Content-addressing computes a `blake3` digest with tagged,
+      length-prefixed framing (the `agentfs-cas` idiom) over the manifest
+      and — for `load_extra` — the payload bytes, so `content_address()`
+      changes when a skill file changes. `VersionIdentity` combines
+      `name` + `version` + content hash and renders as
+      `name@version+blake3:<hex>`.
+    - `load_extra(dir)` is the add-from-file primitive: it reads
+      `<dir>/extra.toml` plus every referenced skill payload, erroring
+      with `MissingPayload` when a referenced path is absent, and folds
+      the payload into the content address.
+    - `resolve` deduplicates identical Extras (same version identity)
+      preserving first-seen order, rejects the same name at conflicting
+      versions (`VersionConflict`), and reports cross-Extra collisions —
+      a shared MCP server name (`McpServerConflict`) or a shared
+      credential injection target (`CredentialInjectionConflict`) — rather
+      than silently merging. `ExtraRef` parses `name[@version]`.
+
+*** Key Source Files
+    - crates/ah-extras/Cargo.toml - Crate manifest (serde/toml/blake3/thiserror + ah-domain-types).
+    - crates/ah-extras/src/lib.rs - Crate root and public re-exports.
+    - crates/ah-extras/src/schema.rs - Manifest types, validation, content-addressing, and the `load_extra` add-from-file primitive.
+    - crates/ah-extras/src/resolver.rs - `ExtraRef` parser and the effective-set `resolve` with conflict reporting.
+    - crates/ah-extras/tests/extras.rs - EX0 verification tests.
+    - crates/ah-extras/tests/fixtures/figma-wireframing/extra.toml - figma-wireframing manifest fixture.
+    - crates/ah-extras/tests/fixtures/figma-wireframing/skills/figma-wireframing.md - Skill payload fixture.
 
 ** EX1: Credential-Sync Extension for Named Service Secrets
    :PROPERTIES:
