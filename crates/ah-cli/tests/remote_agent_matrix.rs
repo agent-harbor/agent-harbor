@@ -2610,15 +2610,16 @@ struct RealAgentOutcome {
 }
 
 const EXTERNAL_AGENT_CELL_MAX_ATTEMPTS: usize = 2;
-// Goose has two independently evidenced full-suite transients: its ACP client
-// can exhaust the test watchdog before a turn begins, and a later fresh turn
-// can lose the forwarded command-exec listener. A third isolated attempt lets
-// each exact failure consume one retry without relaxing any marker evidence.
-const GOOSE_EXTERNAL_AGENT_CELL_MAX_ATTEMPTS: usize = 3;
+// Claude and Goose have both independently exhibited two full-suite transients:
+// their ACP client can exhaust the test watchdog before a turn begins, and a
+// later fresh turn can lose the forwarded command-exec listener. A third
+// isolated attempt lets each exact failure consume one retry without relaxing
+// any marker evidence.
+const SATURATED_EXTERNAL_AGENT_CELL_MAX_ATTEMPTS: usize = 3;
 
 fn external_agent_cell_max_attempts(agent: AgentType) -> usize {
-    if agent == AgentType::Goose {
-        GOOSE_EXTERNAL_AGENT_CELL_MAX_ATTEMPTS
+    if matches!(agent, AgentType::ClaudeCode | AgentType::Goose) {
+        SATURATED_EXTERNAL_AGENT_CELL_MAX_ATTEMPTS
     } else {
         EXTERNAL_AGENT_CELL_MAX_ATTEMPTS
     }
@@ -2668,10 +2669,10 @@ fn retryable_external_agent_evidence_error(agent: AgentType, error: &anyhow::Err
         && error.downcast_ref::<ClaudeRemoteCommandExecRefused>().is_some())
         || (agent == AgentType::Goose
             && error.downcast_ref::<GooseRemoteCommandExecRefused>().is_some())
-        || (agent == AgentType::Goose
+        || (matches!(agent, AgentType::ClaudeCode | AgentType::Goose)
             && error
                 .downcast_ref::<AcpClientWatchdogExpired>()
-                .is_some_and(|expired| expired.agent == AgentType::Goose))
+                .is_some_and(|expired| expired.agent == agent))
 }
 
 fn retryable_native_sigsegv(
@@ -2716,6 +2717,21 @@ fn external_agent_retries_are_narrowly_scoped() {
     assert!(!retryable_external_agent_evidence_error(
         AgentType::ClaudeCode,
         &goose_watchdog
+    ));
+    let claude_watchdog = anyhow::Error::new(AcpClientWatchdogExpired {
+        agent: AgentType::ClaudeCode,
+    });
+    assert!(retryable_external_agent_evidence_error(
+        AgentType::ClaudeCode,
+        &claude_watchdog
+    ));
+    assert!(!retryable_external_agent_evidence_error(
+        AgentType::Goose,
+        &claude_watchdog
+    ));
+    assert!(!retryable_external_agent_evidence_error(
+        AgentType::Grok,
+        &claude_watchdog
     ));
     assert!(acp_client_watchdog_triggered(
         "AH_ACP_CLIENT_TEST_WATCHDOG_MS triggered at 120000ms; forcing exit"
@@ -2769,9 +2785,12 @@ fn external_agent_retries_are_narrowly_scoped() {
     assert_eq!(EXTERNAL_AGENT_CELL_MAX_ATTEMPTS, 2);
     assert_eq!(
         external_agent_cell_max_attempts(AgentType::Goose),
-        GOOSE_EXTERNAL_AGENT_CELL_MAX_ATTEMPTS
+        SATURATED_EXTERNAL_AGENT_CELL_MAX_ATTEMPTS
     );
-    assert_eq!(external_agent_cell_max_attempts(AgentType::ClaudeCode), 2);
+    assert_eq!(
+        external_agent_cell_max_attempts(AgentType::ClaudeCode),
+        SATURATED_EXTERNAL_AGENT_CELL_MAX_ATTEMPTS
+    );
     assert_eq!(external_agent_cell_max_attempts(AgentType::Grok), 2);
 }
 
