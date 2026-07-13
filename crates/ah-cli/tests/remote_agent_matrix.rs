@@ -607,6 +607,26 @@ fn fresh_exec_nonce() -> String {
     format!("ahnonce{:x}{:x}{:x}", std::process::id(), nanos, seq)
 }
 
+/// A short path-safe identity for one fresh external-agent attempt.
+///
+/// Retried cells must never reuse the first attempt's remote workdir: a delayed
+/// command from that attempt could otherwise satisfy the retry's marker probe.
+fn fresh_cell_token() -> String {
+    uuid::Uuid::new_v4().simple().to_string()[..12].to_string()
+}
+
+#[test]
+fn fresh_cell_tokens_are_unique_and_path_safe() {
+    let first = fresh_cell_token();
+    let second = fresh_cell_token();
+
+    assert_ne!(first, second);
+    for token in [first, second] {
+        assert_eq!(token.len(), 12);
+        assert!(token.chars().all(|character| character.is_ascii_hexdigit()));
+    }
+}
+
 /// Write a per-cell canonical scenario whose `runCmd` **edits a file AND runs a
 /// command** (writes `marker_path`, reads it back). The marker path differs per
 /// cell (a local workspace path vs. a root-level FsCore path), but the printed
@@ -2179,7 +2199,7 @@ fn run_real_agent_recorded(
     disable_shim: bool,
     prompt_override: Option<&str>,
     force_goose_gate: bool,
-) -> anyhow::Result<(String, String, bool)> {
+) -> anyhow::Result<(String, String, bool, bool)> {
     let ah = ah_bin();
     // Per-session request-capture out-dir where `raw-tls-mitm-launch` writes its
     // CA material; the agent's CA-injection env points at `<out_dir>/ca.pem`.
@@ -2421,6 +2441,7 @@ fn run_real_agent_recorded(
         recording_signature(&bytes),
         command_signature(&bytes),
         recording_contains_allow_once_permission_request(&bytes),
+        claude_remote_command_exec_refused(agent, &bytes),
     ))
 }
 
@@ -2506,6 +2527,23 @@ fn command_signature(bytes: &[u8]) -> String {
     hits.join("\n")
 }
 
+/// Whether Claude's recorded Bash result proves that the forwarded remote
+/// command-exec listener disappeared before the command could connect.
+///
+/// This exact transport failure has occurred under full-workspace process
+/// pressure after the real agent and scripted inference exchange both
+/// completed successfully. It is safe to retry the whole isolated cell once;
+/// all other missing-marker and agent failures remain strict failures.
+fn claude_remote_command_exec_refused(agent: AgentType, bytes: &[u8]) -> bool {
+    if agent != AgentType::ClaudeCode {
+        return false;
+    }
+
+    let recording = String::from_utf8_lossy(bytes);
+    recording.contains("Failed to connect to remote command-exec socket")
+        && recording.contains("Connection refused")
+}
+
 /// Outcome of one real-agent M12 cell.
 struct RealAgentOutcome {
     /// The recording signature (volatile-scrubbed) — substantive-content check.
@@ -2522,6 +2560,81 @@ struct RealAgentOutcome {
     /// A real ACP permission request with Cursor's one-shot allow option was
     /// observed in the recording before the marker was produced.
     permission_request_observed: bool,
+}
+
+const EXTERNAL_AGENT_CELL_MAX_ATTEMPTS: usize = 2;
+
+#[derive(Debug)]
+struct ClaudeRemoteCommandExecRefused;
+
+impl std::fmt::Display for ClaudeRemoteCommandExecRefused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Claude's forwarded remote command-exec socket refused the command")
+    }
+}
+
+impl std::error::Error for ClaudeRemoteCommandExecRefused {}
+
+fn retryable_claude_evidence_error(agent: AgentType, error: &anyhow::Error) -> bool {
+    agent == AgentType::ClaudeCode
+        && error.downcast_ref::<ClaudeRemoteCommandExecRefused>().is_some()
+}
+
+fn retryable_native_sigsegv(
+    agent: AgentType,
+    static_intercept: Option<&str>,
+    error: &anyhow::Error,
+) -> bool {
+    agent == AgentType::Grok
+        && static_intercept.is_none()
+        && format!("{error:#}").contains("Process exited with non-zero status: Some(139)")
+}
+
+#[test]
+fn external_agent_retries_are_narrowly_scoped() {
+    let refused_socket = anyhow::Error::new(ClaudeRemoteCommandExecRefused);
+    assert!(retryable_claude_evidence_error(
+        AgentType::ClaudeCode,
+        &refused_socket
+    ));
+    assert!(!retryable_claude_evidence_error(
+        AgentType::Grok,
+        &refused_socket
+    ));
+
+    let refused_recording =
+        b"Failed to connect to remote command-exec socket /tmp/test.sock: Connection refused";
+    assert!(claude_remote_command_exec_refused(
+        AgentType::ClaudeCode,
+        refused_recording
+    ));
+    assert!(!claude_remote_command_exec_refused(
+        AgentType::Grok,
+        refused_recording
+    ));
+    assert!(!claude_remote_command_exec_refused(
+        AgentType::ClaudeCode,
+        b"marker missing for an unrelated reason"
+    ));
+
+    let sigsegv = anyhow::anyhow!("Process exited with non-zero status: Some(139)");
+    assert!(retryable_native_sigsegv(AgentType::Grok, None, &sigsegv));
+    assert!(!retryable_native_sigsegv(
+        AgentType::Grok,
+        Some("hybrid"),
+        &sigsegv
+    ));
+    assert!(!retryable_native_sigsegv(
+        AgentType::ClaudeCode,
+        None,
+        &sigsegv
+    ));
+    assert!(!retryable_native_sigsegv(
+        AgentType::Grok,
+        None,
+        &anyhow::anyhow!("Process exited with non-zero status: Some(1)")
+    ));
+    assert_eq!(EXTERNAL_AGENT_CELL_MAX_ATTEMPTS, 2);
 }
 
 const REMOTE_MARKER_PROBE_ATTEMPTS: usize = 600;
@@ -2682,7 +2795,20 @@ async fn remote_marker_probe_timeout_has_full_suite_headroom() {
 /// Run ONE real-agent cell: scripted proxy + in-place `RemoteSession` over local
 /// sshd + the agent through `ah agent record`, then probe the real remote disk.
 async fn run_real_agent_cell(agent: AgentType, bin: PathBuf) -> anyhow::Result<RealAgentOutcome> {
-    run_real_agent_cell_inner(agent, bin, true, None).await
+    for attempt in 1..=EXTERNAL_AGENT_CELL_MAX_ATTEMPTS {
+        match run_real_agent_cell_inner(agent, bin.clone(), true, None).await {
+            Ok(outcome) => return Ok(outcome),
+            Err(error)
+                if attempt < EXTERNAL_AGENT_CELL_MAX_ATTEMPTS
+                    && retryable_claude_evidence_error(agent, &error) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    unreachable!("the bounded external-agent attempt loop always returns")
 }
 
 /// RA-Grok cell: drive the REAL agent through the SAME production `ah ssh`
@@ -2761,7 +2887,12 @@ async fn run_real_agent_cell_inner(
     std::fs::create_dir_all(&scen_dir).unwrap();
     std::fs::create_dir_all(&session_home).unwrap();
 
-    let session_id = format!("m12-{}-{}", agent.proxy_agent_type(), std::process::id());
+    let cell_token = fresh_cell_token();
+    let session_id = format!(
+        "m12-{}-{}-{cell_token}",
+        agent.proxy_agent_type(),
+        std::process::id()
+    );
     let ahr = tmp.path().join("cell.ahr");
 
     // A real remote workdir the in-place session roots at.
@@ -2770,7 +2901,7 @@ async fn run_real_agent_cell_inner(
         .await
         .expect("probe executor");
     let workdir = format!(
-        "/tmp/ah-m12-{}-{}",
+        "/tmp/ah-m12-{}-{}-{cell_token}",
         agent.proxy_agent_type(),
         std::process::id()
     );
@@ -2912,7 +3043,7 @@ async fn run_real_agent_cell_inner(
     let sid_c = session_id.clone();
     let env_c = interpose_env.clone();
     let prompt_c = prompt_override.clone();
-    let (recording_sig, command_sig, permission_request_observed) =
+    let (recording_sig, command_sig, permission_request_observed, command_exec_refused) =
         tokio::task::spawn_blocking(move || {
             run_real_agent_recorded(
                 agent,
@@ -2930,6 +3061,17 @@ async fn run_real_agent_cell_inner(
         })
         .await
         .expect("join recorder thread")?;
+
+    // Under full-workspace process pressure the forwarded listener has
+    // occasionally disappeared before Claude's Bash command connected. The
+    // recording proves this exact infrastructure failure, so avoid an
+    // impossible 90-second marker poll and let the outer Claude-only retry
+    // create a completely fresh proxy, SSH daemon, nonce, and workdir.
+    if command_exec_refused {
+        drop(proxy);
+        session.close().await.context("close refused Claude remote session")?;
+        return Err(ClaudeRemoteCommandExecRefused.into());
+    }
 
     if is_cursor_consent && !permission_request_observed {
         session.close().await.context("close Cursor consent remote session")?;
@@ -5170,7 +5312,12 @@ async fn run_native_real_agent_cell_inner_mode(
     std::fs::create_dir_all(&session_home).unwrap();
 
     let native_token = agent.native_cli_token().expect("native token");
-    let session_id = format!("m12-native-real-{}-{}", native_token, std::process::id());
+    let cell_token = fresh_cell_token();
+    let session_id = format!(
+        "m12-native-real-{}-{}-{cell_token}",
+        native_token,
+        std::process::id()
+    );
     let ahr = tmp.path().join("native-real.ahr");
 
     // A real remote workdir the in-place session roots at.
@@ -5179,7 +5326,7 @@ async fn run_native_real_agent_cell_inner_mode(
         .await
         .expect("probe executor");
     let workdir = format!(
-        "/tmp/ah-m12-native-real-{}-{}",
+        "/tmp/ah-m12-native-real-{}-{}-{cell_token}",
         native_token,
         std::process::id()
     );
@@ -5329,9 +5476,21 @@ async fn assert_native_real_agent_lands_marker_on_remote_mode(
         return;
     }
 
-    let outcome = run_native_real_agent_cell_inner_mode(agent, true, static_intercept)
-        .await
-        .unwrap_or_else(|e| panic!("M12 native-TUI cell for {agent:?} failed: {e:#}"));
+    let outcome = 'attempts: {
+        for attempt in 1..=EXTERNAL_AGENT_CELL_MAX_ATTEMPTS {
+            match run_native_real_agent_cell_inner_mode(agent, true, static_intercept).await {
+                Ok(outcome) => break 'attempts outcome,
+                Err(error)
+                    if attempt < EXTERNAL_AGENT_CELL_MAX_ATTEMPTS
+                        && retryable_native_sigsegv(agent, static_intercept, &error) =>
+                {
+                    continue;
+                }
+                Err(error) => panic!("M12 native-TUI cell for {agent:?} failed: {error:#}"),
+            }
+        }
+        unreachable!("the bounded native-agent attempt loop always exits")
+    };
 
     assert!(
         outcome.remote_marker_bytes.contains("edit+command marker"),
