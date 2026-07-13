@@ -5366,6 +5366,21 @@ fn trace_log_size(path: &Path) -> u64 {
     std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
+fn unique_snapshot_test_log_path(test_name: &str) -> anyhow::Result<PathBuf> {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .context("resolve workspace root for snapshot test log")?;
+    let log_dir = workspace.join("target/test-logs/ah-tui");
+    std::fs::create_dir_all(&log_dir)
+        .with_context(|| format!("create snapshot test log directory {}", log_dir.display()))?;
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("system clock before UNIX_EPOCH")?
+        .as_nanos();
+    Ok(log_dir.join(format!("{test_name}-{}-{unique}.log", std::process::id())))
+}
+
 fn validate_shim_trace_log(
     path: &Path,
     expected_min_snapshots: usize,
@@ -5850,42 +5865,9 @@ fn validates_goose_shim_trace_log_direct_child_ordering() -> anyhow::Result<()> 
 
 #[test]
 fn validates_codex_transparent_main_session_trace_boundary() -> anyhow::Result<()> {
-    struct TraceFixture {
-        path: PathBuf,
-    }
-
-    impl TraceFixture {
-        fn new(test_name: &str) -> anyhow::Result<Self> {
-            let unique = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .context("system clock before UNIX_EPOCH")?
-                .as_nanos();
-            let path = std::env::temp_dir().join(format!(
-                "ah-tui-{test_name}-{}-{unique}.log",
-                std::process::id()
-            ));
-            Ok(Self { path })
-        }
-    }
-
-    impl Drop for TraceFixture {
-        fn drop(&mut self) {
-            if std::thread::panicking() {
-                let size = trace_log_size(&self.path);
-                eprintln!(
-                    "test log available at {} ({} bytes)",
-                    self.path.display(),
-                    size
-                );
-            } else {
-                let _ = std::fs::remove_file(&self.path);
-            }
-        }
-    }
-
-    let fixture = TraceFixture::new("validates_codex_transparent_main_session_trace_boundary")?;
+    let path = unique_snapshot_test_log_path("codex-transparent-main-session-trace-boundary")?;
     std::fs::write(
-        &fixture.path,
+        &path,
         "\
 [expected #001] EXPECTED tool=exec_command id=codex-read-config may_modify_fs=true pending=1
 [expected #002] TOOL_RESULT tool=exec_command id=codex-read-config ACCEPTED(pending_remaining=0)
@@ -5915,17 +5897,38 @@ fn validates_codex_transparent_main_session_trace_boundary() -> anyhow::Result<(
 [expected #026] TOOL_RESULT tool=exec_command id=codex-await-tests-complete ACCEPTED(pending_remaining=0)
 [expected #027] EXPECTED tool=spawn_agent id=codex-task-cleanup may_modify_fs=true pending=1
 [expected #028] TOOL_RESULT tool=spawn_agent id=codex-task-cleanup ACCEPTED(pending_remaining=0)
-[expected #029] EXPECTED tool=interrupt_agent id=codex-interrupt-tests may_modify_fs=true pending=1
-[expected #030] TOOL_RESULT tool=interrupt_agent id=codex-interrupt-tests ACCEPTED(pending_remaining=0)
 ",
     )?;
 
+    let missing_boundary = validate_shim_trace_log(
+        &path,
+        15,
+        14,
+        ShimTraceValidation::CodexTransparentMainToolResults,
+    )
+    .expect_err("a 14-snapshot trace must fail without the interrupt boundary");
+    anyhow::ensure!(
+        missing_boundary
+            .to_string()
+            .contains("expected at least 15 modifying expected events, observed 14"),
+        "missing-boundary diagnostic changed: {missing_boundary:#}"
+    );
+
+    use std::io::Write as _;
+    let mut trace = std::fs::OpenOptions::new().append(true).open(&path)?;
+    trace.write_all(
+        b"[expected #029] EXPECTED tool=interrupt_agent id=codex-interrupt-tests may_modify_fs=true pending=1\n\
+[expected #030] TOOL_RESULT tool=interrupt_agent id=codex-interrupt-tests ACCEPTED(pending_remaining=0)\n",
+    )?;
+    trace.flush()?;
+
     validate_shim_trace_log(
-        &fixture.path,
+        &path,
         15,
         15,
         ShimTraceValidation::CodexTransparentMainToolResults,
-    )
+    )?;
+    Ok(())
 }
 
 #[test]

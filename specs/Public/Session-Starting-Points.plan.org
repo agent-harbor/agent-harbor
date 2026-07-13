@@ -4896,6 +4896,16 @@
          deleted, or left pending according to active refs/provider state. Live
          process crash/fault-injection during real Docker/QEMU/cloud builds
          remains outstanding.
+       - Partial: a real 2026-07-09 host crash left a 22 GiB allocated
+         (58,561,593,344-byte logical) hidden QEMU finalization artifact in the
+         production =~/.ah-vm/qemu/images= store. The production
+         =ah vm gc --orchestrator qemu --dry-run --json= path now reports that
+         exact stale artifact as one backend-owned interrupted image operation
+         with zero reconciliation failures and does not mutate it in dry-run.
+         Apply mode uses the same destination-alias advisory lock held by live
+         finalize/import/tag operations before deleting. Automated process
+         crash injection and an apply run against this retained forensic
+         artifact remain outstanding.
      - [-] WebUI/TUI/API validation: artifact status, build progress, selected artifact, and GC status are visible
        - Partial: REST branch-maintenance status exposes the completed build
          result and artifact; the Task Details ViewModel preserves
@@ -5133,6 +5143,41 @@
        command: just test-rust-single run_vm_starting_point_same_commit_stale_layer4_key_rebuilds
        status: passed
 
+     - test_name: starting_point_dirty_payload_content_keys_exact_cache_identity
+       description: Dirty Layer-4 identity is deterministic for identical source state, ignores AH-generated carriers/cache roots and VCS-ignored output, is independent of carrier host path, and changes for staged/unstaged content, deletion, binary content, executable mode, non-ignored untracked content, tracked symlink, and staged submodule gitlink changes
+       test_type: package-scoped deterministic source-materialization regression
+       mocks: none
+       command: just test-rust-single starting_point_dirty_payload_content_keys_exact_cache_identity
+       status: passed in three implementation runs plus two independent review runs (0.39s and 0.49s test bodies) on 2026-07-13
+
+     - test_name: devcontainer_dirty_starting_point_validates_delta_through_materializer / devcontainer_dirty_starting_point_materializer_error_propagates / vm_dirty_starting_point_validates_delta_through_materializer / vm_dirty_starting_point_materializer_error_propagates
+       description: Legacy VM/devcontainer dirty launch bypasses commit-only artifact selection, invokes the exact-delta materializer once, returns its exact-cache result, and propagates materialization failures
+       test_type: package-scoped launch resolver unit regressions
+       mocks: injected selector/materializer closures
+       command: just test-rust-single dirty_starting_point
+       status: passed as part of 8/8 matching tests on 2026-07-13
+
+     - test_name: e2e_dirty_starting_point_reuses_only_identical_materialization
+       description: Production CLI materialization plus SQLite artifact recording reuses an identical dirty Layer-4 artifact with no build stages, rebuilds and records a different artifact after source changes, reuses that changed state exactly, probes provider availability, and executes one replacement Layer-4 build when the matching provider image is missing
+       test_type: package-scoped deterministic CLI/artifact-store E2E
+       mocks: ah-vm-recipe MockOrchestrator; real workspace delta, Git bundles, recipe driver, and SQLite starting-point store
+       command: just test-rust-single e2e_dirty_starting_point_reuses_only_identical_materialization; just test-rust-single dirty_starting_point
+       status: passed in the implementation run and twice in independent review (79.22s and 23.62s test bodies), as well as the 8/8 grouped run, on 2026-07-13
+
+     - test_name: stale Layer-4 cache compatibility matrix
+       description: Stale same-commit materialization keys and missing Layer-4 ancestor provider images rebuild from Layer 3, while dirty exact-provider misses bypass the lower recipe-stage cache
+       test_type: package-scoped deterministic cache regression group
+       mocks: ah-vm-recipe MockOrchestrator
+       command: just test-rust-single stale_layer4
+       status: passed 2/2 in independent review (5.86s group time) on 2026-07-13
+
+     - test_name: ah-cli library and image-backed compatibility gates (2026-07-13)
+       description: Full ah-cli library coverage plus QEMU-style, real local Docker devcontainer, cloud mock, and tracked-branch image-backed paths remain compatible with exact dirty materialization
+       test_type: package library gate plus focused image-backed E2E group
+       mocks: mixed; the devcontainer test uses real local Docker, while QEMU/cloud/branch provider edges are deterministic mocks
+       command: just test-rust-package ah-cli --lib; just test-rust-single e2e_image_backed_starting_points_
+       status: passed 1790/1790 selected tests in the first final-code ah-cli run (434.57s) with 6 pre-existing ignored tests not used as evidence; a second run passed 1789 and timed out only in the unrelated pre-existing task::tests::integration_test_dirty_repo_unstaged (527.67s total), which then passed alone in 0.68s and does not enter starting-point selection or materialization; image-backed group 4/4 passed in 10.77s, including real local Docker (7.37s) and the strengthened QEMU path (2.76s; also passed alone in 3.29s)
+
      - test_name: docker_image_inspect_accepts_nullable_config_fields
        description: Docker inspect parsing tolerates nullable Config/RootFS fields observed in real Docker output
        test_type: package-scoped unit
@@ -5222,6 +5267,34 @@
        command: cargo fmt --check --package acp-client-runs-scenario
        status: passed
 
+     - test_name: qemu_reconcile_removes_only_stale_unlocked_finalization_residue
+       description: QEMU image-store reconciliation recognizes the exact live-crash finalization filename plus import/tag temp artifacts, enforces the stale-age threshold, preserves active lock holders and malformed lookalikes, reports per-artifact lock failures without hiding successful cleanup, leaves dry-run candidates untouched, removes eligible artifacts after lock release, and preserves persistent flock inodes
+       test_type: focused production-backend filesystem/locking regression
+       mocks: temporary QEMU image store only; real filesystem metadata, advisory locks, filename parser, and removal path
+       command: just test-rust-single qemu_reconcile_removes_only_stale_unlocked_finalization_residue
+       status: passed 1/1 on 2026-07-13
+
+     - test_name: run_vm_gc_reconciles_backend_owned_image_store_residue / run_vm_gc_rejects_invalid_age_before_reconciling_image_store
+       description: CLI GC reports backend-owned residue and per-path failures in JSON, distinguishes image and residue counts, preserves dry-run state, removes apply candidates, reports post-cleanup state, and rejects malformed age arguments before invoking side-effecting reconciliation
+       test_type: focused deterministic CLI GC regressions
+       mocks: ah-vm MockVmOrchestrator with stateful residue and per-path failure reports
+       command: just test-rust-single run_vm_gc_reconciles_backend_owned_image_store_residue; just test-rust-single run_vm_gc_rejects_invalid_age_before_reconciling_image_store; just test-rust-single run_vm_gc
+       status: passed individually and as part of the 6/6 matching CLI GC group on 2026-07-13
+
+     - test_name: ah-vm backend compatibility after image-store reconciliation hook
+       description: The default-compatible VmOrchestrator reconciliation hook and QEMU implementation preserve all existing backend behavior
+       test_type: package suite
+       mocks: mixed existing backend unit/integration fixtures; no graceful skip is used as evidence for this cleanup fix
+       command: just test-rust-package ah-vm
+       status: passed 173/173 on 2026-07-13
+
+     - test_name: production_qemu_gc_detects_real_host_crash_residue
+       description: The built production CLI scans the real QEMU image store and reports the retained 2026-07-09 host-crash artifact as exactly one stale interrupted image-operation candidate with no deletion and no reconciliation failure
+       test_type: live production-path dry-run
+       mocks: none
+       command: target/debug/ah vm gc --orchestrator qemu --dry-run --json
+       status: passed on 2026-07-13; candidate_count=1, image_store_residue_candidate_count=1, deleted_count=0, failure_count=0, and the 22 GiB allocated artifact remained unchanged
+
 *** Key Source Files
      - tests/integration/starting_points_devcontainer.rs
      - tests/integration/starting_points_vm.rs
@@ -5234,6 +5307,9 @@
      - tests/mock-cloud/
      - crates/ah-cli/src/browser.rs
      - crates/ah-cli/src/browser_playwright_runtime.js
+     - crates/ah-vm/src/orchestrator.rs
+     - crates/ah-vm/src/backends/qemu_kvm.rs
+     - crates/ah-vm/src/mock.rs
      - crates/ah-rest-server/src/mock_control.rs
      - webui/e2e-tests/tests/complete-rest-m66-task-details-starting-points.spec.ts
      - webui/e2e-tests/tests/complete-rest-m66-task-details-ah-browser.spec.ts
@@ -5243,6 +5319,27 @@
      - webui/
 
 *** Implementation Details
+     - Legacy `--starting-point dirty` VM/devcontainer launch no longer queries
+       the commit-only artifact selector. It always enters the materializer so
+       the current workspace source state can be compared with exact Layer-4
+       records before launch.
+     - Dirty source materialization uses `ah-workspace-delta` with non-ignored
+       untracked files enabled. Its exact identity covers staged and unstaged
+       patches, deletions, binary payloads, executable mode, untracked source,
+       tracked symlinks, and staged submodule gitlinks. AH-owned carrier files
+       and configured `AH_HOME`/`XDG_CACHE_HOME` roots below the workspace are
+       excluded only from the untracked layer; tracked files remain represented
+       by Git patches.
+     - Exact materialization host-file identity follows the recipe cache model:
+       logical destination, mode, transfer flags, cache policy, and content for
+       content-keyed files. Host source paths and mtimes are transport details
+       and do not affect the Layer-4 key.
+     - Dirty Layer-4 artifacts are eligible only for an exact same-commit,
+       same-parent, same-materialization-key cache hit. Incremental rebuild
+       parents continue to come only from clean Layer-4 ancestry or Layer 3.
+       Provider availability is checked before every exact reuse; a missing
+       exact image also bypasses the lower recipe-stage cache so fallback is a
+       real Layer-4 rebuild rather than a stale local cache hit.
      - `ah vm starting-point` exact Layer-4 no-work reuse now fails closed
        unless the selected same-commit Layer-4 artifact has both a stored
        `recipe_cache_key` and a stored parent artifact identity and the stored
@@ -5280,6 +5377,15 @@
        regressions for interrupted local and cloud image builds. These use
        fake provider surfaces plus SQLite stores, so they verify reconciliation
        behavior without requiring live Docker/QEMU/cloud resources.
+     - QEMU backend-owned image-store reconciliation is now part of production
+       =ah vm gc=. It discovers only exact AH alias-update temp names for
+       finalize/import/tag operations, waits until artifacts are at least one
+       hour old, acquires the destination alias's nonblocking advisory lock
+       before reporting or deleting, preserves active operations and persistent
+       lock inodes, and returns per-path failures without discarding successful
+       cleanup accounting. GC validates =--older-than= before invoking this
+       side-effecting hook. A retained 22 GiB artifact from a real host crash is
+       detected through the production JSON dry-run path.
      - Live devcontainer task-launch coverage now exercises the production
        REST client handoff path against a retained image-backed target that
        runs the real AH binary/server from the local test build. The target
@@ -5313,14 +5419,21 @@
      - Extend live Linux QEMU/KVM coverage from the bounded Layer-3/Layer-4
        fixture to the full Agent Harbor production recipe/dependency
        materialization path.
+     - Add live dirty-source reconstruction proof for both a real local VM and
+       a real devcontainer, including cross-OS workspace-source transfer. Current
+       dirty coverage uses the real delta/Git/SQLite/recipe-driver path with a
+       mock VM orchestrator; the real Docker image-backed test exercises clean
+       Layer-4 materialization, not dirty reconstruction.
      - Add live cloud-provider or provider-emulator coverage for launching from
        Layer-4 cloud images and reconciling all provider-native cleanup paths;
        current coverage is limited to mock cloud APIs and GC/reconcile behavior.
      - Add live crash/fault-injection E2E coverage proving interrupted local
        Docker/QEMU image builds and live cloud image builds leave no
        unreconciled images/intents. Current coverage proves the deterministic
-       GC reconciliation route with fakes/SQLite, not OS-process crashes during
-       live provider mutation.
+       GC reconciliation route with fakes/SQLite and proves production QEMU GC
+       detects a retained artifact from a real host crash, but it does not yet
+       automate OS-process crashes during live provider mutation or verify
+       Docker/cloud native residue cleanup under those crashes.
      - Extend live WebUI/TUI validation to inspect artifact status, selected
        artifact, branch-maintenance build progress, and the read-only image GC
        status while sessions are running.

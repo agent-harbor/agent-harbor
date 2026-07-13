@@ -1,15 +1,17 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# Rolling multi-version compatibility for claude-code + codex (M8).
+# Rolling multi-version compatibility for every auto-tracked agent (M8 / M8x).
 #
 # The Multi-Version-Agent-Compatibility milestone requires that every
-# claude-code / codex release published in the last 60 days is enumerated
-# in DIY_{CLAUDE_CODE,CODEX}_VERSIONS + nix/agent-versions.nix, and that
-# newly-fallen-off versions are dropped from those lists.  M1 shipped the
-# read half (scripts/discover-agent-versions.py); this workflow is the
-# scheduled write half — it runs the M8 update script and opens a PR
-# whenever the tree drifts from the rolling window.
+# release of every auto-tracked agent published in the last 60 days is
+# enumerated in nix/agent-versions.nix (and, for claude-code/codex, in
+# DIY_{CLAUDE_CODE,CODEX}_VERSIONS), and that newly-fallen-off versions are
+# dropped.  Auto-tracked agents: claude-code, codex (GitHub releases); goose,
+# opencode (GitHub releases); gemini, qwen (npm); copilot (npm per-platform
+# native).  M1/M1x shipped the read half (scripts/discover-agent-versions.py);
+# this workflow is the scheduled write half — it runs the M8/M8x update script
+# and opens a PR whenever the tree drifts from the rolling window.
 #
 # Cron cadence: daily at 06:00 UTC.  Daily (not weekly) because the
 # 60-day cutoff also DROPS versions; a stale drop lingers up to a week
@@ -27,9 +29,11 @@ on:
     inputs:
       agents:
         description: >
-          Comma-separated agents to scan (default: all supported —
-          claude-code, codex).  The M8 update script always processes
-          both tools; this input is reserved for a future filter.
+          Comma-separated agent slugs to scan, e.g. "gemini,qwen" or
+          "opencode".  Empty = all auto-tracked agents (claude-code, codex,
+          goose, opencode, gemini, qwen, copilot).  Passed through to the
+          update script's --agents filter; handy for a narrowly-scoped manual
+          run while validating this workflow.
         required: false
         default: ''
       dry_run:
@@ -96,13 +100,19 @@ jobs:
           AGENT_HARBOR_NOW: ${{ vars.AGENT_HARBOR_NOW || '' }}
         run: |
           set +e
+          # Optional --agents filter (from the workflow_dispatch input). Empty
+          # means "all auto-tracked agents".
+          AGENTS_ARG=()
+          if [[ -n "${{ inputs.agents }}" ]]; then
+            AGENTS_ARG=(--agents "${{ inputs.agents }}")
+          fi
           # In dry-run mode we exercise the --dry-run flag on top of the
           # normal invocation so the planned edits print but nothing is
           # written; exit codes are still 0/2/3 per the M8 spec.
           if [[ "${{ inputs.dry_run }}" == "true" ]]; then
-            python3 scripts/update-agent-versions.py --dry-run > /tmp/update.out 2> /tmp/update.err
+            python3 scripts/update-agent-versions.py "${AGENTS_ARG[@]}" --dry-run > /tmp/update.out 2> /tmp/update.err
           else
-            python3 scripts/update-agent-versions.py > /tmp/update.out 2> /tmp/update.err
+            python3 scripts/update-agent-versions.py "${AGENTS_ARG[@]}" > /tmp/update.out 2> /tmp/update.err
           fi
           rc=$?
           echo "exit_code=$rc" >> "$GITHUB_OUTPUT"
@@ -150,62 +160,65 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY' > /tmp/pr-body.md
-          import os
           import re
           from pathlib import Path
 
-          def parse_versions(text: str, key: str) -> set[str]:
-              for line in text.splitlines():
-                  s = line.strip()
-                  if s.startswith(f"{key}="):
-                      return {v.strip() for v in s[len(key)+1:].split(",") if v.strip()}
-              return set()
+          # Every agent's rolling list lives in nix/agent-versions.nix as
+          # `<slug> = [ "x" "y" ];`. Parse from there so all channels (env-backed
+          # claude/codex AND nix-only goose/opencode/gemini/qwen/copilot) are
+          # reported uniformly. Keys are the `just record-agent-archive` slugs.
+          AGENTS = ["claude-code", "codex", "goose", "opencode", "gemini", "qwen", "copilot"]
 
-          before_env = Path("/tmp/before-versions.env").read_text(encoding="utf-8")
-          after_env = Path("scripts/windows-devenv/toolchain-versions.env").read_text(encoding="utf-8")
+          def parse_nix_list(text: str, slug: str) -> set[str]:
+              m = re.search(rf'^\s*{re.escape(slug)}\s*=\s*\[(.*?)\]\s*;', text,
+                            re.MULTILINE | re.DOTALL)
+              if not m:
+                  return set()
+              return set(re.findall(r'"([^"]+)"', m.group(1)))
 
-          claude_before = parse_versions(before_env, "DIY_CLAUDE_CODE_VERSIONS")
-          claude_after = parse_versions(after_env, "DIY_CLAUDE_CODE_VERSIONS")
-          codex_before = parse_versions(before_env, "DIY_CODEX_VERSIONS")
-          codex_after = parse_versions(after_env, "DIY_CODEX_VERSIONS")
+          before = Path("/tmp/before-agent-versions.nix").read_text(encoding="utf-8")
+          after = Path("nix/agent-versions.nix").read_text(encoding="utf-8")
 
-          claude_added = sorted(claude_after - claude_before)
-          claude_removed = sorted(claude_before - claude_after)
-          codex_added = sorted(codex_after - codex_before)
-          codex_removed = sorted(codex_before - codex_after)
+          def fmt(vs) -> str:
+              return ", ".join(f"`{v}`" for v in sorted(vs)) if vs else "_none_"
 
-          def fmt(vs: list[str]) -> str:
-              return ", ".join(f"`{v}`" for v in vs) if vs else "_none_"
+          changes = {}
+          for slug in AGENTS:
+              b = parse_nix_list(before, slug)
+              a = parse_nix_list(after, slug)
+              changes[slug] = (sorted(a - b), sorted(b - a))
 
           print("## Rolling agent-version window update")
           print()
           print("This PR was opened by the `update-agent-versions` workflow.")
-          print("It aligns `DIY_{CLAUDE_CODE,CODEX}_VERSIONS` in")
-          print("`scripts/windows-devenv/toolchain-versions.env` and the mirror")
-          print("in `nix/agent-versions.nix` with the last 60 days of upstream")
-          print("releases.")
+          print("It aligns the per-agent version lists in `nix/agent-versions.nix`")
+          print("(and `DIY_{CLAUDE_CODE,CODEX}_VERSIONS` in")
+          print("`scripts/windows-devenv/toolchain-versions.env`) with the last 60")
+          print("days of upstream releases.")
           print()
           print("### Changes")
           print()
-          print("| Tool | Added | Removed |")
-          print("|------|-------|---------|")
-          print(f"| claude-code | {fmt(claude_added)} | {fmt(claude_removed)} |")
-          print(f"| codex       | {fmt(codex_added)}  | {fmt(codex_removed)}  |")
+          print("| Agent | Added | Removed |")
+          print("|-------|-------|---------|")
+          for slug in AGENTS:
+              added, removed = changes[slug]
+              if added or removed:
+                  print(f"| {slug} | {fmt(added)} | {fmt(removed)} |")
           print()
           print("### Merge checklist")
           print()
-          if claude_added or codex_added:
+          any_added = any(added for added, _ in changes.values())
+          if any_added:
               print("- [ ] For each ADDED version, record the archive:")
-              for v in claude_added:
-                  print(f"    - `just record-agent-archive claude-code {v}`")
-              for v in codex_added:
-                  print(f"    - `just record-agent-archive codex {v}`")
+              for slug in AGENTS:
+                  for v in changes[slug][0]:
+                      print(f"    - `just record-agent-archive {slug} {v}`")
           else:
               print("- [x] No versions added; no archives to record.")
           print("- [ ] Run `just check-agent-archive-coverage` locally and confirm exit 0.")
-          print("- [ ] Confirm the new per-version sub-tests in the M4 record-side")
-          print("      matrix (`session_file_agreement_{claude_code,codex}::v<ver>`)")
-          print("      and the M7 resume-side matrix pass on the CI shards.")
+          print("- [ ] Confirm the per-version record-side sub-tests")
+          print("      (`session_file_agreement_<agent>::v<ver>`) pass on the CI shards")
+          print("      (for agents wired into the matrix; see M4x).")
           print("- [ ] Confirm the singular pins `DIY_CLAUDE_CODE_VERSION` /")
           print("      `DIY_CODEX_VERSION` were NOT auto-rolled forward (they're")
           print("      the interactive-shim resolution target; rolling them")

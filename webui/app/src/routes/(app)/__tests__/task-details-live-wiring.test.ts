@@ -53,9 +53,12 @@ describe('Task details live wiring', () => {
         `declares_startingPointMaintenanceStatus=${source.includes('const startingPointMaintenanceStatus = createMemo(() =>')}`,
         `declares_startingPointImageGcStatus=${source.includes('const startingPointImageGcStatus = createMemo(() =>')}`,
         `passes_focused_task_to_maintenance_vm=${source.includes('session: task(),')}`,
-        `renders_startingPointSummary=${source.includes('<StartingPointSummary summary={startingPointSummary()} />')}`,
-        `renders_startingPointMaintenanceStatus=${source.includes('<StartingPointMaintenanceStatus status={startingPointMaintenanceStatus()} />')}`,
-        `renders_startingPointImageGcStatus=${source.includes('<StartingPointImageGcStatus status={startingPointImageGcStatus()} />')}`,
+        `renders_startingPointSummary=${source.includes('<StartingPointSummary summary={startingPointSummary()}')}`,
+        `renders_startingPointMaintenanceStatus=${source.includes('<StartingPointMaintenanceStatus')}`,
+        `renders_startingPointImageGcStatus=${source.includes('<StartingPointImageGcStatus')}`,
+        `declares_live_gate=${source.includes('const liveFocusedSessionId = createMemo')}`,
+        `gates_modified_files=${source.includes('useModifiedFiles(liveFocusedSessionId')}`,
+        `passes_authoritative_status=${source.includes('sessionStatus={focusedSessionStatus()!}')}`,
         `declares_sessionDetails=${source.includes('const sessionDetails = useSessionDetails')}`,
       ].join('\n'),
     );
@@ -99,14 +102,16 @@ describe('Task details live wiring', () => {
     );
     expect(source, `log: ${logPath}`).toContain('session: task(),');
     expect(source, `log: ${logPath}`).toContain(
-      '<StartingPointSummary summary={startingPointSummary()} />',
+      '<StartingPointSummary summary={startingPointSummary()}',
     );
-    expect(source, `log: ${logPath}`).toContain(
-      '<StartingPointMaintenanceStatus status={startingPointMaintenanceStatus()} />',
-    );
-    expect(source, `log: ${logPath}`).toContain(
-      '<StartingPointImageGcStatus status={startingPointImageGcStatus()} />',
-    );
+    expect(source, `log: ${logPath}`).toContain('<StartingPointMaintenanceStatus');
+    expect(source, `log: ${logPath}`).toContain('<StartingPointImageGcStatus');
+    expect(source, `log: ${logPath}`).toContain('const liveFocusedSessionId = createMemo');
+    expect(source, `log: ${logPath}`).toContain('useModifiedFiles(liveFocusedSessionId');
+    expect(source, `log: ${logPath}`).toContain('useTokenUsage(liveFocusedSessionId)');
+    expect(source, `log: ${logPath}`).toContain('useContextFiles(liveFocusedSessionId)');
+    expect(source, `log: ${logPath}`).toContain('focusedSessionStatus() !== undefined');
+    expect(source, `log: ${logPath}`).toContain('sessionStatus={focusedSessionStatus()!}');
     expect(source, `log: ${logPath}`).not.toContain('import { useSessionDetails }');
     expect(source, `log: ${logPath}`).not.toContain('const sessionDetails = useSessionDetails');
   });
@@ -182,9 +187,9 @@ describe('Task details live wiring', () => {
       ].join('\n'),
     );
 
-    expect(source, `log: ${logPath}`).toContain(
-      '<Show when={clientMounted() && focusedSessionId()}>',
-    );
+    expect(source, `log: ${logPath}`).toContain('clientMounted() &&');
+    expect(source, `log: ${logPath}`).toContain('focusedSessionId() !== undefined');
+    expect(source, `log: ${logPath}`).toContain('focusedSessionStatus() !== undefined');
     expect(source, `log: ${logPath}`).toContain('sessionId={focusedSessionId()!}');
     expect(source, `log: ${logPath}`).toContain('initialEvents={initialActivityEvents}');
     expect(source, `log: ${logPath}`).not.toContain("sessionId={focusedSessionId() ?? ''}");
@@ -210,5 +215,32 @@ describe('Task details live wiring', () => {
     );
     expect(source, `log: ${logPath}`).toContain('class="hidden border-t border-bdr sm:block"');
     expect(source, `log: ${logPath}`).toContain('class="min-h-0 flex-1"');
+  });
+
+  it('keeps production and Storybook on the shared Task Details shell', () => {
+    const testDir = dirname(fileURLToPath(import.meta.url));
+    const routePath = resolve(testDir, '../tasks/[id].tsx');
+    const storiesPath = resolve(testDir, '../../../stories/Pages.stories.tsx');
+    const appShellPath = resolve(testDir, '../../../components/task-details/TaskDetailsShell.tsx');
+    const route = readFileSync(routePath, 'utf8');
+    const stories = readFileSync(storiesPath, 'utf8');
+    const appShell = readFileSync(appShellPath, 'utf8');
+    const logPath = writeTestLog(
+      'task-details-shared-production-storybook-shell',
+      [
+        `route=${routePath}`,
+        `stories=${storiesPath}`,
+        `app_shell=${appShellPath}`,
+        `route_uses_shell=${route.includes('<TaskDetailsShell')}`,
+        `storybook_uses_shell=${stories.includes('<TaskDetailsShell')}`,
+        `app_shell_reexports_shared=${appShell.includes('@agent-harbor/webui-shared/components/task-details/TaskDetailsShell')}`,
+      ].join('\n'),
+    );
+
+    expect(route, `log: ${logPath}`).toContain('<TaskDetailsShell');
+    expect(stories, `log: ${logPath}`).toContain('<TaskDetailsShell');
+    expect(appShell, `log: ${logPath}`).toContain(
+      '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell',
+    );
   });
 });

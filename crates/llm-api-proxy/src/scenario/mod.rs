@@ -149,6 +149,7 @@ pub struct ScenarioPlayer {
     agent_requests_dir: Option<PathBuf>,
     pub scenarios: Vec<ScenarioRecord>,
     active_sessions: HashMap<String, ScenarioSession>,
+    observed_declared_tools: HashMap<String, tool_profiles::DeclaredTools>,
     prompt_cache_roles: HashMap<String, String>,
     tool_profiles: Arc<tool_profiles::ToolProfiles>,
 }
@@ -679,6 +680,7 @@ impl ScenarioPlayer {
             agent_requests_dir,
             scenarios: scenario_records,
             active_sessions: HashMap::new(),
+            observed_declared_tools: HashMap::new(),
             prompt_cache_roles: HashMap::new(),
             tool_profiles,
         })
@@ -727,8 +729,22 @@ impl ScenarioPlayer {
     /// turn. In particular, Codex WebSocket clients declare their tool catalog
     /// in a `generate: false` warmup. Those requests still belong in raw
     /// request captures even though they must not consume a scenario step.
-    pub async fn log_observed_request(&self, request: &ProxyRequest) -> Result<()> {
-        self.log_request(request).await
+    pub async fn log_observed_request(&mut self, request: &ProxyRequest) -> Result<()> {
+        self.log_request(request).await?;
+
+        let declared_tools = tool_profiles::DeclaredTools::from_request_payload(&request.payload);
+        if declared_tools.is_empty() {
+            return Ok(());
+        }
+        let session_id = self.extract_session_id(request)?;
+        self.observed_declared_tools.insert(session_id.clone(), declared_tools.clone());
+        let role_prefix = format!("{session_id}::");
+        for (key, session) in &mut self.active_sessions {
+            if key == &session_id || key.starts_with(&role_prefix) {
+                session.declared_tools = declared_tools.clone();
+            }
+        }
+        Ok(())
     }
 
     /// Play a request using scenario playback (implements the full mock server algorithm)
@@ -769,6 +785,8 @@ impl ScenarioPlayer {
         let role = self.identify_role_for_session(request, &scenario, &session_id);
 
         let session_key = scenario_session_key(&session_id, role.as_deref());
+        let warmup_declared_tools =
+            self.observed_declared_tools.get(&session_id).cloned().unwrap_or_default();
 
         // Get or create session for this API key and role. Sub-agents may
         // inherit the parent key, but their scenario cursors must stay separate.
@@ -786,8 +804,12 @@ impl ScenarioPlayer {
                 backend_style,
             );
             s.role = role.clone();
+            s.declared_tools = warmup_declared_tools.clone();
             s
         });
+        if session.declared_tools.is_empty() && !warmup_declared_tools.is_empty() {
+            session.declared_tools = warmup_declared_tools;
+        }
         // Update role if session was created without one (first request didn't have enough info)
         if session.role.is_none() {
             session.role = role;
@@ -6543,9 +6565,100 @@ timeline:
             agent_requests_dir: None,
             scenarios: Vec::new(),
             active_sessions: HashMap::new(),
+            observed_declared_tools: HashMap::new(),
             prompt_cache_roles: HashMap::new(),
             tool_profiles: Arc::new(tool_profiles::ToolProfiles::new()),
         }
+    }
+
+    #[tokio::test]
+    async fn codex_websocket_warmup_catalog_is_retained_for_followup_turns() {
+        let mut player = make_player();
+        let request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAIResponses,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "generate": false,
+                "input": [{
+                    "type": "additional_tools",
+                    "tools": [{
+                        "type": "namespace",
+                        "name": "collaboration",
+                        "tools": [{
+                            "type": "function",
+                            "name": "wait_agent",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "timeout_ms": { "type": "number" }
+                                },
+                                "additionalProperties": false
+                            }
+                        }]
+                    }]
+                }]
+            }),
+            headers: HashMap::from([(
+                "authorization".to_string(),
+                "Bearer test-key-main_agent".to_string(),
+            )]),
+            request_id: "codex-warmup-catalog".to_string(),
+            streaming: true,
+        };
+
+        player
+            .log_observed_request(&request)
+            .await
+            .expect("observe Codex warmup without advancing playback");
+        let declared = player
+            .observed_declared_tools
+            .get("test-key-main_agent")
+            .expect("warmup catalog should be retained by API-key session");
+        let args = HashMap::from([
+            (
+                "targets".to_string(),
+                serde_yaml::Value::Sequence(vec![serde_yaml::Value::String(
+                    "/root/validation_tests".to_string(),
+                )]),
+            ),
+            (
+                "timeout_ms".to_string(),
+                serde_yaml::Value::Number(serde_yaml::Number::from(30_000)),
+            ),
+        ]);
+        let call = player
+            .tool_profiles
+            .map_tool_call_for_declared(
+                tool_profiles::AgentSoftware::Codex,
+                "wait_agent",
+                &args,
+                Some("codex-wait-tests"),
+                declared,
+            )
+            .expect("retained catalog should reconcile wait_agent");
+
+        let mut log = TestLog::new("codex_websocket_warmup_catalog_retained");
+        writeln!(
+            log.file,
+            "retained={declared:#?}\nreconciled_call={call:#?}"
+        )
+        .expect("write warmup retention regression log");
+        assert!(
+            declared.contains("wait_agent"),
+            "retained catalog log={}",
+            log.path.display()
+        );
+        assert_eq!(
+            call.args.get("timeout_ms"),
+            args.get("timeout_ms"),
+            "retained catalog log={}",
+            log.path.display()
+        );
+        assert!(
+            !call.args.contains_key("targets"),
+            "retained current Codex schema must remove legacy targets; log={}",
+            log.path.display()
+        );
     }
 
     /// The canonical Anthropic-style request envelope used by the fixture tests:

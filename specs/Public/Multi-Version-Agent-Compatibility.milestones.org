@@ -744,9 +744,13 @@
 
    - *amp / cursor / grok:* keep as single "current" pins; document that they
      are intentionally excluded from the rolling matrix.
-   - *M8x automation:* wire ``update-agent-versions.py --agents …`` into the
-     daily workflow (``.github/workflows/update-agent-versions.yml``) so the
-     new agents' lists stay current; today population is a manual run.
+   - *M8x automation (LANDED):* ``.github/workflows/update-agent-versions.yml``
+     now passes its ``agents`` dispatch input through to
+     ``update-agent-versions.py --agents`` and its PR summary reports every
+     agent (parsed from ``nix/agent-versions.nix``), so the daily cron keeps
+     all auto-tracked agents current.  Still needs live manually-triggered
+     ``workflow_dispatch`` runs to confirm the self-hosted runner has network +
+     the app-token secrets behave as expected.
    - *devshell cost (RESOLVED):* the interactive ``nix develop`` originally
      force-built every populated version (~150, incl. large opencode/goose
      binaries, GBs on a cold cache).  Fixed by splitting the on-demand
