@@ -269,6 +269,14 @@ pub struct SpecRefineArgs {
     /// Maximum number of campaign rounds to run before stopping.
     #[arg(long, value_name = "N")]
     pub rounds: Option<usize>,
+
+    /// Which refinement domain the shared runtime is driving. Not a CLI flag —
+    /// `ah spec refine` leaves it `Spec`; `ah research refine` sets it `Research`
+    /// so the same round/gate/ledger machinery writes the `.feature-discovery`
+    /// ledger and dispatches completeness (facet) reviews. See
+    /// [`RefinementDomain`].
+    #[arg(skip)]
+    pub(crate) domain: RefinementDomain,
 }
 
 /// Arguments for `ah spec consolidate`.
@@ -310,6 +318,11 @@ pub struct SpecConsolidateArgs {
     /// Only use local agents.
     #[arg(long, conflicts_with = "with_agents")]
     pub only_agents: bool,
+
+    /// Refinement domain (see [`RefinementDomain`]). `ah spec consolidate` leaves
+    /// it `Spec`; `ah research consolidate` sets it `Research`.
+    #[arg(skip)]
+    pub(crate) domain: RefinementDomain,
 }
 
 impl SpecConsolidateArgs {
@@ -348,6 +361,7 @@ impl SpecConsolidateArgs {
             instant: true,
             until_converged: false,
             rounds: Some(1),
+            domain: self.domain,
         };
         let ledger_path = refine_args.bootstrap_refinement(&project_dir, None).await?;
 
@@ -420,6 +434,12 @@ pub struct SpecStatusArgs {
     /// Project name whose refinement ledger should be rendered.
     #[arg(long)]
     pub project_name: Option<String>,
+
+    /// Refinement domain (see [`RefinementDomain`]). `ah spec status` leaves it
+    /// `Spec`; `ah research status` sets it `Research` to locate the
+    /// `.feature-discovery` coverage ledger.
+    #[arg(skip)]
+    pub(crate) domain: RefinementDomain,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -427,6 +447,79 @@ pub enum SpecRefineLoopMode {
     Rigid,
     Agentic,
     Smart,
+}
+
+/// The refinement domain the shared runtime is driving.
+///
+/// M7 generalizes the `ah spec refine` runtime to `ah research refine`:
+/// **completeness (research) is the analogue of soundness (specs)**. The ledger
+/// machinery, four-signal gate, per-round checkpoint discipline, consolidation,
+/// and contradiction detection are all domain-agnostic — they operate over
+/// generic "subsystems", "reviewers", "must-fix findings", and "convergence".
+/// Only three things vary by domain, all captured here:
+///
+/// - the durable ledger root (`.spec-refinement` vs `.feature-discovery`) and
+///   ledger title;
+/// - the review-dispatch prompt persona/lens (an external design *reviewer*
+///   probing for soundness gaps vs a *facet angle* probing for completeness /
+///   feature-coverage gaps);
+/// - the agentic driver workflow file (`subagent-spec-refinement.md` vs
+///   `subagent-feature-discovery.md`).
+///
+/// The gate mapping is exact: feature-gap ↔ must-fix, facet ↔ reviewer,
+/// completeness ↔ convergence. A round that surfaces a new feature/coverage gap
+/// is the completeness analogue of a round that surfaces a new must-fix; a facet
+/// angle going clean is the analogue of a reviewer going clean; the completeness
+/// gate is the same four-signal convergence gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum RefinementDomain {
+    /// `ah spec refine`: drive a spec suite to the soundness convergence gate.
+    #[default]
+    Spec,
+    /// `ah research refine`: drive a feature catalog to the completeness gate.
+    Research,
+}
+
+impl RefinementDomain {
+    /// Directory (relative to the spec/features parent) holding the ledger.
+    pub(crate) fn ledger_dir(self) -> &'static str {
+        match self {
+            Self::Spec => ".spec-refinement",
+            Self::Research => ".feature-discovery",
+        }
+    }
+
+    /// Human title for a freshly-created ledger.
+    fn ledger_title(self) -> &'static str {
+        match self {
+            Self::Spec => "Spec Refinement Ledger",
+            Self::Research => "Feature Discovery Coverage Ledger",
+        }
+    }
+
+    /// The command name printed in the ledger `:generated_by:` field.
+    fn generated_by(self) -> &'static str {
+        match self {
+            Self::Spec => "ah spec refine",
+            Self::Research => "ah research refine",
+        }
+    }
+
+    /// Default review persona/lens when the caller supplies none.
+    fn default_reviewer_persona(self) -> &'static str {
+        match self {
+            Self::Spec => "design reviewer",
+            Self::Research => "completeness facet angle",
+        }
+    }
+
+    /// The agentic driver workflow file under `ah-lib/workflows/`.
+    fn driver_workflow(self) -> &'static str {
+        match self {
+            Self::Spec => "ah-lib/workflows/subagent-spec-refinement.md",
+            Self::Research => "ah-lib/workflows/subagent-feature-discovery.md",
+        }
+    }
 }
 
 impl SpecNewArgs {
@@ -836,6 +929,7 @@ impl SpecNewArgs {
             instant: false,
             until_converged: true,
             rounds: None,
+            domain: RefinementDomain::Spec,
         };
         refine_args.bootstrap_refinement(project_dir, ledger_root_override).await?;
 
@@ -893,6 +987,7 @@ impl SpecRefineArgs {
             &workspace,
             &self.agent,
             self.pin_agent,
+            self.domain,
         )?;
 
         if self.dry_run {
@@ -956,8 +1051,12 @@ impl SpecRefineArgs {
         let project_name = self.project_name.as_deref().ok_or_else(|| {
             anyhow::anyhow!("missing project name for refinement ledger bootstrap")
         })?;
-        let ledger_path =
-            refinement_ledger_path(project_name, &self.output_dir, ledger_root_override);
+        let ledger_path = refinement_ledger_path(
+            project_name,
+            &self.output_dir,
+            ledger_root_override,
+            self.domain,
+        );
         let ledger_root = ledger_path.parent().ok_or_else(|| {
             anyhow::anyhow!("invalid refinement ledger path: {}", ledger_path.display())
         })?;
@@ -970,7 +1069,7 @@ impl SpecRefineArgs {
         if !ledger_path.exists() {
             std::fs::write(
                 &ledger_path,
-                initial_refinement_ledger(project_name, project_dir),
+                initial_refinement_ledger(project_name, project_dir, self.domain),
             )
             .with_context(|| format!("Failed to write {}", ledger_path.display()))?;
             eprintln!("  Created: {}", ledger_path.display());
@@ -1102,6 +1201,7 @@ impl SpecRefineArgs {
                         query_config,
                         query,
                         &review_dir,
+                        self.domain,
                     )
                     .await?;
 
@@ -1144,10 +1244,16 @@ impl SpecRefineArgs {
                 };
 
                 if all_findings.is_empty() && clean_reviewers.len() < 2 {
-                    anyhow::bail!(
-                        "refinement round for {bundle_name} is not convergence-eligible: need at least 2 distinct reviewers, got {}",
-                        clean_reviewers.len()
-                    );
+                    match self.domain {
+                        RefinementDomain::Spec => anyhow::bail!(
+                            "refinement round for {bundle_name} is not convergence-eligible: need at least 2 distinct reviewers, got {}",
+                            clean_reviewers.len()
+                        ),
+                        RefinementDomain::Research => anyhow::bail!(
+                            "completeness claim for {bundle_name} refused: a single facet angle cannot certify completeness — need at least 2 independent facet angles, got {}",
+                            clean_reviewers.len()
+                        ),
+                    }
                 }
 
                 if !all_findings.is_empty() {
@@ -1554,7 +1660,10 @@ impl SpecRefineArgs {
                         reviewer.provider_name
                     )
                 })?;
-            let persona = reviewer.persona.clone().unwrap_or_else(|| "design reviewer".to_string());
+            let persona = reviewer
+                .persona
+                .clone()
+                .unwrap_or_else(|| self.domain.default_reviewer_persona().to_string());
             resolved.push(ResolvedReviewer {
                 distinct_perspective_key: match &reviewer.persona {
                     Some(persona) => format!("{}:{persona}", reviewer.provider_name),
@@ -1578,18 +1687,19 @@ impl SpecStatusArgs {
         Ok(())
     }
 
-    fn render_status_dashboard(&self) -> Result<String> {
+    pub(crate) fn render_status_dashboard(&self) -> Result<String> {
         let project_name = self.project_name.as_deref().ok_or_else(|| {
             anyhow::anyhow!(
                 "`ah spec status` requires --project-name so it can locate the refinement ledger."
             )
         })?;
-        let ledger_path = refinement_ledger_path(project_name, &self.output_dir, None);
+        let ledger_path = refinement_ledger_path(project_name, &self.output_dir, None, self.domain);
         let ledger = read_refinement_ledger(&ledger_path)?;
         Ok(render_refinement_status(
             &ledger_path,
             &ledger,
             self.bundle_glob.as_deref(),
+            self.domain,
         ))
     }
 }
@@ -1872,10 +1982,14 @@ fn generate_spec_index(description: &str, docs: &[(&str, String)]) -> String {
     out
 }
 
-fn initial_refinement_ledger(project_name: &str, project_dir: &Path) -> String {
+pub(crate) fn initial_refinement_ledger(
+    project_name: &str,
+    project_dir: &Path,
+    domain: RefinementDomain,
+) -> String {
     let today = chrono::Utc::now().format("%Y-%m-%d");
     format!(
-        "#+TITLE: Spec Refinement Ledger — {project_name}\n\n\
+        "#+TITLE: {ledger_title} — {project_name}\n\n\
 * Document\n\
   :PROPERTIES:\n\
   :next_steps: Run the first refinement round and create subsystem milestones in this ledger\n\
@@ -1884,7 +1998,7 @@ fn initial_refinement_ledger(project_name: &str, project_dir: &Path) -> String {
   :status: in_progress\n\
   :project: {project_name}\n\
   :spec_dir: {spec_dir}\n\
-  :generated_by: ah spec refine\n\
+  :generated_by: {generated_by}\n\
   :END:\n\n\
 * Introduction\n\
   :PROPERTIES:\n\
@@ -1914,17 +2028,20 @@ fn initial_refinement_ledger(project_name: &str, project_dir: &Path) -> String {
 \n\
 *** Outstanding Tasks\n\
     - [ ] Start subsystem review rounds and persist them here\n",
+        ledger_title = domain.ledger_title(),
+        generated_by = domain.generated_by(),
         spec_dir = project_dir.display()
     )
 }
 
-fn refinement_ledger_path(
+pub(crate) fn refinement_ledger_path(
     project_name: &str,
     output_dir: &Path,
     ledger_root_override: Option<&Path>,
+    domain: RefinementDomain,
 ) -> PathBuf {
     let ledger_root = ledger_root_override.map(Path::to_path_buf).unwrap_or_else(|| {
-        output_dir.parent().unwrap_or_else(|| Path::new(".")).join(".spec-refinement")
+        output_dir.parent().unwrap_or_else(|| Path::new(".")).join(domain.ledger_dir())
     });
     ledger_root.join(format!("{project_name}.milestones.org"))
 }
@@ -2115,8 +2232,24 @@ fn review_is_on_topic(review_output: &str, topic: &BundleTopic) -> bool {
         || referenced_files.iter().any(|file| topic.files.contains(file))
 }
 
-fn render_review_prompt(bundle_content: &str, reviewer: &ResolvedReviewer) -> String {
+fn render_review_prompt(
+    bundle_content: &str,
+    reviewer: &ResolvedReviewer,
+    domain: RefinementDomain,
+) -> String {
     let mut prompt = render_external_design_review_prompt(bundle_content, &reviewer.persona);
+    // In the research (completeness) domain the "review" is a facet angle probing
+    // for MISSING features/coverage rather than soundness defects. Frame the angle
+    // toward completeness so a clean angle means "no new feature/coverage gap".
+    if matches!(domain, RefinementDomain::Research) {
+        prompt.push_str(
+            "\nThis is a COMPLETENESS review from the facet angle above: surface FEATURE and \
+             COVERAGE GAPS the catalog is MISSING (features, edge cases, personas, market/\
+             technical/competitive/user angles), not soundness defects. Report each missing \
+             capability as a finding; if the catalog is complete from your facet, say so with no \
+             findings.\n",
+        );
+    }
     if matches!(
         reviewer.provider,
         provider_discovery::Provider::Agent { .. }
@@ -2136,12 +2269,13 @@ async fn query_reviewer_with_retry<F, Fut>(
     query_config: &QueryConfig,
     query: &F,
     review_dir: &Path,
+    domain: RefinementDomain,
 ) -> Result<AcceptedReview>
 where
     F: Fn(&str, &[provider_discovery::Provider], &QueryConfig) -> Fut,
     Fut: Future<Output = Vec<ProviderResult>>,
 {
-    let review_prompt = render_review_prompt(bundle_content, reviewer);
+    let review_prompt = render_review_prompt(bundle_content, reviewer, domain);
     let mut review_query_config = query_config.clone();
     review_query_config.incognito = true;
     for attempt in 1..=2 {
@@ -2360,6 +2494,38 @@ fn added_lines(original: &str, updated: &str) -> Vec<String> {
     added
 }
 
+/// Test-only seeding helper: record one round into a coverage/refinement ledger
+/// from plain values, without exposing the private `LedgerRoundRecord`. Used by
+/// the `ah research status` renderer test to seed a `.feature-discovery` ledger
+/// exactly as a real campaign round would.
+#[cfg(test)]
+pub(crate) fn seed_ledger_round(
+    ledger_path: &Path,
+    bundle_name: &str,
+    bundle_content: &str,
+    reviewers: &[&str],
+    new_must_fix_count: usize,
+    contradictions_introduced: usize,
+    checkpoint_commit: Option<&str>,
+    accepted_summaries: &[&str],
+) -> Result<()> {
+    record_round_in_ledger(
+        ledger_path,
+        bundle_name,
+        bundle_content,
+        &LedgerRoundRecord {
+            reviewers: reviewers.iter().map(|s| s.to_string()).collect(),
+            new_must_fix_count,
+            contradictions_introduced,
+            frame_challenge_open_count: 0,
+            consolidation_passes: 1,
+            convergence_verdict: "needs_changes".to_string(),
+            checkpoint_commit: checkpoint_commit.map(ToString::to_string),
+            accepted_summaries: accepted_summaries.iter().map(|s| s.to_string()).collect(),
+        },
+    )
+}
+
 fn record_round_in_ledger(
     ledger_path: &Path,
     bundle_name: &str,
@@ -2507,20 +2673,19 @@ fn render_spec_refinement_driver_prompt(
     workspace: &Path,
     agent: &str,
     pin_agent: bool,
+    domain: RefinementDomain,
 ) -> Result<String> {
-    let workflow_path = crate::implement::resolve_workflow_path(
-        repo_root,
-        "ah-lib/workflows/subagent-spec-refinement.md",
-    )?;
+    let workflow_path =
+        crate::implement::resolve_workflow_path(repo_root, domain.driver_workflow())?;
     let raw = std::fs::read_to_string(&workflow_path).with_context(|| {
         format!(
-            "failed to read spec-refinement driver workflow at {}",
+            "failed to read refinement driver workflow at {}",
             workflow_path.display()
         )
     })?;
     let body = crate::implement::extract_workflow_prompt(&raw).ok_or_else(|| {
         anyhow::anyhow!(
-            "spec-refinement driver workflow {} has no fenced ``` prompt block under `## Prompt`",
+            "refinement driver workflow {} has no fenced ``` prompt block under `## Prompt`",
             workflow_path.display()
         )
     })?;
@@ -3162,6 +3327,7 @@ fn render_refinement_status(
     ledger_path: &Path,
     ledger: &RefinementLedger,
     bundle_glob: Option<&str>,
+    domain: RefinementDomain,
 ) -> String {
     let filtered = ledger
         .subsystems
@@ -3171,17 +3337,21 @@ fn render_refinement_status(
         })
         .collect::<Vec<_>>();
 
+    // The underlying ledger fields are domain-agnostic; only the column labels
+    // change so the completeness view reads in research vocabulary (features-added,
+    // rounds-since-new-feature, completeness) while the spec view keeps its
+    // soundness vocabulary. The mapping is exact: feature-gap ↔ must-fix,
+    // completeness ↔ convergence.
+    let (new_col, since_col, verdict_col) = match domain {
+        RefinementDomain::Spec => ("NewMustFix", "RoundsSinceNewMustFix", "Convergence"),
+        RefinementDomain::Research => ("FeaturesAdded", "RoundsSinceNewFeature", "Completeness"),
+    };
+
     let mut output = String::new();
     output.push_str(&format!("Refinement ledger: {}\n", ledger_path.display()));
     output.push_str(&format!(
         "{:<8} {:<12} {:<20} {:<14} {:<18} {:<24} {}\n",
-        "ID",
-        "Status",
-        "Subsystem",
-        "NewMustFix",
-        "Contradictions",
-        "RoundsSinceNewMustFix",
-        "Convergence"
+        "ID", "Status", "Subsystem", new_col, "Contradictions", since_col, verdict_col
     ));
     output.push_str(&format!("{}\n", "-".repeat(115)));
 
@@ -3431,7 +3601,11 @@ mod tests {
 
     #[test]
     fn test_initial_refinement_ledger_contains_project_metadata() {
-        let ledger = initial_refinement_ledger("my-project", Path::new("specs/my-project"));
+        let ledger = initial_refinement_ledger(
+            "my-project",
+            Path::new("specs/my-project"),
+            RefinementDomain::Spec,
+        );
         assert!(ledger.contains("Spec Refinement Ledger"));
         assert!(ledger.contains(":project: my-project"));
         assert!(ledger.contains(":spec_dir: specs/my-project"));
@@ -3444,7 +3618,7 @@ mod tests {
         let ledger_path = tmp.path().join("demo.milestones.org");
         std::fs::write(
             &ledger_path,
-            initial_refinement_ledger("demo", Path::new("specs/demo")),
+            initial_refinement_ledger("demo", Path::new("specs/demo"), RefinementDomain::Spec),
         )
         .unwrap();
 
@@ -3500,7 +3674,7 @@ mod tests {
         let ledger_path = tmp.path().join("demo.milestones.org");
         std::fs::write(
             &ledger_path,
-            initial_refinement_ledger("demo", Path::new("specs/demo")),
+            initial_refinement_ledger("demo", Path::new("specs/demo"), RefinementDomain::Spec),
         )
         .unwrap();
 
@@ -3586,7 +3760,7 @@ mod tests {
         let ledger_path = tmp.path().join("demo.milestones.org");
         std::fs::write(
             &ledger_path,
-            initial_refinement_ledger("demo", Path::new("specs/demo")),
+            initial_refinement_ledger("demo", Path::new("specs/demo"), RefinementDomain::Spec),
         )
         .unwrap();
 
@@ -3839,7 +4013,7 @@ mod tests {
         let ledger_path = ledger_root.join("demo.milestones.org");
         std::fs::write(
             &ledger_path,
-            initial_refinement_ledger("demo", &project_dir),
+            initial_refinement_ledger("demo", &project_dir, RefinementDomain::Spec),
         )
         .unwrap();
 
@@ -3898,6 +4072,7 @@ mod tests {
             bundle_glob: None,
             output_dir,
             project_name: Some("demo".to_string()),
+            domain: RefinementDomain::Spec,
         }
         .render_status_dashboard()
         .unwrap();
@@ -4981,6 +5156,7 @@ mod tests {
             instant: false,
             until_converged: true,
             rounds: None,
+            domain: RefinementDomain::Spec,
         };
         let ledger_path =
             args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
@@ -5213,6 +5389,269 @@ mod tests {
         assert!(ledger.contains("Initial refinement bootstrap"));
     }
 
+    // ---------------------------------------------------------------------
+    // M7: `ah research refine` — completeness is the analogue of soundness.
+    //
+    // These reuse the SAME shared runtime (`run_agentic_campaign_with_query`,
+    // `run_rigid_round_with_query`, the four-signal gate, the ledger) through
+    // `RefinementDomain::Research`, proving the generalization: facet ↔ reviewer,
+    // feature-gap ↔ must-fix, completeness ↔ convergence. Only the LLM is mocked.
+    // ---------------------------------------------------------------------
+
+    /// Build `SpecRefineArgs` in the RESEARCH domain (the shape
+    /// `ResearchRefineArgs::into_spec_refine` produces): `--facets` occupy the
+    /// shared `reviewers` slot and the ledger goes to `.feature-discovery`.
+    fn test_research_refine_args(root: &Path, facets: Vec<&str>) -> SpecRefineArgs {
+        let mut args = test_refine_args(root, facets);
+        args.domain = RefinementDomain::Research;
+        args
+    }
+
+    /// Content-aware mock for the completeness campaign. It inspects each
+    /// dispatched prompt (facet-angle review vs completeness-critic triage vs
+    /// apply) and returns a self-consistent response:
+    /// - the `market` facet angle surfaces a real MISSING FEATURE on
+    ///   `Architecture.md` for the first `market_gap_rounds` rounds, then reports
+    ///   the catalog complete from its angle (no findings);
+    /// - the `technical` facet angle always reports complete (the independent
+    ///   second angle);
+    /// - the completeness critic ACCEPTs a surfaced gap and marks a clean angle
+    ///   ALREADY_PRESENT;
+    /// - apply returns the base catalog plus a round-numbered feature line so each
+    ///   applied round produces a real diff (and a real per-round checkpoint).
+    #[allow(clippy::type_complexity)]
+    fn research_campaign_mock(
+        market_gap_rounds: usize,
+    ) -> impl Fn(
+        &str,
+        &[provider_discovery::Provider],
+        &QueryConfig,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Vec<ProviderResult>> + Send>>
+    + Clone {
+        let market_angles = Arc::new(Mutex::new(0usize));
+        let apply_calls = Arc::new(Mutex::new(0usize));
+        move |prompt: &str, _providers: &[provider_discovery::Provider], _config: &QueryConfig| {
+            let prompt = prompt.to_string();
+            let market_angles = Arc::clone(&market_angles);
+            let apply_calls = Arc::clone(&apply_calls);
+            Box::pin(async move {
+                let response = if prompt.contains("# External Design Review") {
+                    // A facet-angle dispatch. The facet was substituted as the
+                    // persona in the review header, so we tell the two angles apart
+                    // by the persona line — NOT by a bare `contains("market")`,
+                    // because the appended research framing text itself lists
+                    // "market/technical/…" and would match both angles.
+                    let is_market = prompt.contains("skeptical market")
+                        && !prompt.contains("skeptical technical");
+                    if is_market {
+                        let mut n = market_angles.lock().unwrap();
+                        *n += 1;
+                        if *n <= market_gap_rounds {
+                            "SEVERITY: HIGH\nLocation: Architecture.md / Reliability\n\
+                             Problem: The catalog is MISSING a bulk-import feature the market expects.\n\
+                             External dependencies I could not verify: none.\n"
+                                .to_string()
+                        } else {
+                            "SEVERITY: LOW\nLocation: Architecture.md / Reliability\n\
+                             Problem: No missing features from the market angle.\n\
+                             External dependencies I could not verify: none.\n"
+                                .to_string()
+                        }
+                    } else {
+                        "SEVERITY: LOW\nLocation: Architecture.md / Reliability\n\
+                         Problem: No missing features from the technical angle.\n\
+                         External dependencies I could not verify: none.\n"
+                            .to_string()
+                    }
+                } else if prompt.contains("# Un-primed Triage") {
+                    if prompt.contains("SEVERITY: HIGH") {
+                        "- STATUS: ACCEPT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n  \
+                         SUMMARY: Add a bulk-import feature.\n  \
+                         INSTRUCTION: Document a bulk-import capability for the catalog.\n"
+                            .to_string()
+                    } else {
+                        "- STATUS: ALREADY_PRESENT\n  LOCATION: Architecture.md\n  \
+                         SECTION: Reliability\n  SUMMARY: No new coverage gap.\n  INSTRUCTION: None.\n"
+                            .to_string()
+                    }
+                } else {
+                    let mut n = apply_calls.lock().unwrap();
+                    *n += 1;
+                    let mut doc = String::from("# Architecture\n\n## Reliability\n\n");
+                    doc.push_str("- Keep the first release simple.\n");
+                    for i in 1..=*n {
+                        doc.push_str(&format!("- Support bulk import (catalog area {i}).\n"));
+                    }
+                    doc
+                };
+                vec![mock_result(response)]
+            })
+        }
+    }
+
+    /// M7 e2e: `ah research refine` drives real bundle→angle-review→completeness-
+    /// critic→apply→consolidate rounds via the shared runtime and STOPS exactly
+    /// when the coverage ledger's four completeness-gate signals are all satisfied
+    /// — not merely when a facet angle returned fewer items. Mock LLM only.
+    #[tokio::test]
+    async fn test_research_refine_reaches_completeness_gate() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        assert!(
+            std::process::Command::new("git")
+                .args(["add", "specs/demo/Architecture.md"])
+                .current_dir(tmp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["commit", "-m", "chore: seed demo catalog"])
+                .current_dir(tmp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let ledger_root = tmp.path().join(".feature-discovery");
+        let args = test_research_refine_args(tmp.path(), vec!["mock:market", "mock:technical"]);
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        // market surfaces a missing feature for 2 rounds, then goes clean;
+        // technical is always clean. Completeness therefore needs 4 rounds:
+        // 2 with a new-feature gap + 2 clean re-sweeps.
+        let mock = research_campaign_mock(2);
+        let outcome = args
+            .run_agentic_campaign_with_query(
+                &project_dir,
+                &ledger_path,
+                BundlesConfig::new(),
+                &test_reviewers(&["mock:market", "mock:technical"]),
+                &test_query_config(),
+                &mock,
+                &default_git_commit,
+                20,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            outcome.converged,
+            "completeness campaign must stop at the completeness gate"
+        );
+        assert_eq!(
+            outcome.rounds_completed, 4,
+            "should take 2 new-feature rounds + 2 clean re-sweeps to satisfy the gate"
+        );
+
+        // The STOP must coincide with ALL FOUR gate signals in the coverage ledger
+        // (the completeness analogue of the convergence gate) — assert each
+        // directly, not merely that a facet angle returned fewer items.
+        let ledger = read_refinement_ledger(&ledger_path).unwrap();
+        let area = ledger
+            .subsystems
+            .iter()
+            .find(|s| s.bundle_name == "full-spec")
+            .expect("catalog area recorded in the coverage ledger");
+        assert_eq!(area.rounds.len(), 4);
+        let signals = convergence_signals(area).unwrap();
+        assert!(
+            signals.clean_independent_reviewers >= 2,
+            "gate signal 1: ≥2 independent facet angles surfaced no new feature gap"
+        );
+        assert_eq!(
+            signals.contradictions_introduced, 0,
+            "gate signal 2: last round introduced zero contradictions"
+        );
+        assert_eq!(
+            signals.frame_challenge_open_count, 0,
+            "gate signal 3: completeness critic empty"
+        );
+        assert!(
+            signals.survived_re_reviews >= 2,
+            "gate signal 4: ≥2 re-sweeps survived"
+        );
+        assert!(subsystem_has_converged(area));
+
+        // The first two rounds recorded a real new-feature gap + checkpoint commit;
+        // the last two are clean re-sweeps. Proves the stop is gate-driven, not
+        // sweep-count-driven.
+        assert_eq!(area.rounds[0].new_must_fix_count, 1);
+        assert_eq!(area.rounds[1].new_must_fix_count, 1);
+        assert_eq!(area.rounds[2].new_must_fix_count, 0);
+        assert_eq!(area.rounds[3].new_must_fix_count, 0);
+        assert!(area.rounds[0].checkpoint_commit.is_some());
+        assert!(area.rounds[1].checkpoint_commit.is_some());
+
+        // The coverage ledger lives under `.feature-discovery`, not
+        // `.spec-refinement`, and reads in completeness vocabulary.
+        assert!(ledger_path.to_string_lossy().contains(".feature-discovery"));
+        let rendered = SpecStatusArgs {
+            bundle_glob: None,
+            output_dir: tmp.path().join("specs"),
+            project_name: Some("demo".to_string()),
+            domain: RefinementDomain::Research,
+        }
+        .render_status_dashboard()
+        .unwrap();
+        assert!(rendered.contains("FeaturesAdded"));
+        assert!(rendered.contains("Completeness"));
+    }
+
+    /// M7: a single facet angle cannot certify completeness — the round is
+    /// REFUSED, mirroring the single-reviewer refusal in spec refine. Mock LLM only.
+    #[tokio::test]
+    async fn test_research_refine_refuses_single_facet_completeness() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        let ledger_root = tmp.path().join(".feature-discovery");
+        let args = test_research_refine_args(tmp.path(), vec!["mock:market"]);
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        // A single facet angle immediately reports the catalog complete. With only
+        // ONE independent angle, the completeness claim must be refused.
+        let responses = Arc::new(Mutex::new(VecDeque::from([
+            String::from(
+                "SEVERITY: LOW\nLocation: Architecture.md / Reliability\nProblem: No missing features from the market angle.\n",
+            ),
+            String::from(
+                "- STATUS: ALREADY_PRESENT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n  SUMMARY: No new coverage gap.\n  INSTRUCTION: None.\n",
+            ),
+        ])));
+
+        let err = args
+            .run_rigid_round_with_query(
+                &project_dir,
+                &ledger_path,
+                BundlesConfig::new(),
+                &test_reviewers(&["mock:market"]),
+                &test_query_config(),
+                &move |_prompt, _providers, _config| {
+                    let responses = Arc::clone(&responses);
+                    async move { vec![mock_result(responses.lock().unwrap().pop_front().unwrap())] }
+                },
+                &default_git_commit,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.to_string().contains("single facet angle cannot certify completeness"),
+            "single-facet completeness claim must be refused: {err}"
+        );
+        // The catalog is untouched — no completeness was certified.
+        assert_eq!(
+            std::fs::read_to_string(project_dir.join("Architecture.md")).unwrap(),
+            "# Architecture\n\n## Reliability\n\n- Keep the first release simple.\n"
+        );
+    }
+
     fn test_query_config() -> QueryConfig {
         QueryConfig {
             timeout_secs: 1,
@@ -5246,6 +5685,7 @@ mod tests {
             instant: false,
             until_converged: true,
             rounds: None,
+            domain: RefinementDomain::Spec,
         }
     }
 

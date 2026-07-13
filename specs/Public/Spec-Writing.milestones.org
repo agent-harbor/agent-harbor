@@ -223,7 +223,7 @@
 
 ** M7: Generalize the refinement runtime to `ah research`
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :depends_on: M5 M6
    :END:
@@ -233,25 +233,25 @@
    [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]] Phase 3.
 
 *** Deliverables
-    - [ ] `ah research discover|refine|consolidate|status` subcommands mirroring `ah spec`; bare `ah research <desc>` == `discover`; discover defaults to deep-research modality
-    - [ ] `ah research refine` reuses the agentic supervisor + workspace isolation from M5 via a `subagent-feature-discovery.md` workflow
-    - [ ] `--facets` is the reviewer-diversity analogue (market/technical/competitive/user + personas); `--with-agents`/`--only-agents` route to local agents (fed the same prompt, told to use web research); a single-facet completeness claim is refused; each angle runs isolated (`--incognito` or a fresh agent session) in a chosen modality (`--deep-research`/`--deep-think`/`--instant`)
-    - [ ] A completeness gate (≥2 independent facet angles surface no new feature/coverage gap; zero new contradictions; completeness critic empty; survived ≥2 re-sweeps) and a `.feature-discovery/<project>.milestones.org` coverage ledger (milestone-file format)
-    - [ ] Consolidation (dedup/merge/split, contradiction-as-regression) reusing the M6 machinery
+    - [x] `ah research discover|refine|consolidate|status` subcommands mirroring `ah spec`; bare `ah research <desc>` == `discover`; discover defaults to deep-research modality
+    - [x] `ah research refine` reuses the agentic supervisor + workspace isolation from M5 via a `subagent-feature-discovery.md` workflow
+    - [x] `--facets` is the reviewer-diversity analogue (market/technical/competitive/user + personas); `--with-agents`/`--only-agents` route to local agents (fed the same prompt, told to use web research); a single-facet completeness claim is refused; each angle runs isolated (`--incognito` or a fresh agent session) in a chosen modality (`--deep-research`/`--deep-think`/`--instant`)
+    - [x] A completeness gate (≥2 independent facet angles surface no new feature/coverage gap; zero new contradictions; completeness critic empty; survived ≥2 re-sweeps) and a `.feature-discovery/<project>.milestones.org` coverage ledger (milestone-file format)
+    - [x] Consolidation (dedup/merge/split, contradiction-as-regression) reusing the M6 machinery
 
 *** Verification
     - test_name: test_research_refine_reaches_completeness_gate
       description: "Full higher-layer via the shared runtime; mock LLM only. Script ≥2 facet angles that surface new features for 2 sweeps then go clean; assert `ah research refine` runs real bundle→angle-review→completeness-critic→apply→consolidate sweeps and stops at the completeness gate (all four signals in the coverage ledger), not on a sweep count."
-      status: pending
+      status: passing
     - test_name: test_research_refine_refuses_single_facet_completeness
       description: "Higher-layer, mock LLM only. Configure a single facet angle; assert a completeness claim is refused, mirroring single-reviewer refusal in spec refine."
-      status: pending
+      status: passing
     - test_name: test_research_discover_defaults_deep_research
       description: "Higher-layer, mock LLM only. Assert `ah research discover` dispatches its facet queries in deep-research modality by default (captured at the proxy)."
-      status: pending
+      status: passing
     - test_name: test_research_status_renders_coverage_ledger
       description: "Unit + CLI, no LLM. Seed a .feature-discovery/<project>.milestones.org; assert `ah research status` renders features-added, contradictions-introduced, rounds-since-new-feature, and completeness state."
-      status: pending
+      status: passing
 
 ** M8: End-to-end "from scratch" workflow integration
    :PROPERTIES:
