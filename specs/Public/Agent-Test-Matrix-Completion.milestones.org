@@ -1,0 +1,256 @@
+#+TITLE: Agent Test-Matrix Completion Milestones
+
+# cspell:words rollout jsonl nextest rstest AHR devshell packument
+
+* Document
+  :PROPERTIES:
+  :status: in_progress
+  :next_steps: Execute M1..M8 in order via the orchestrated sub-agent process (impl -> verify+commit -> self-review). M1 is active.
+  :current_milestone: M1 exhaustive event-coverage contract + OpenCode reference scenario
+  :last_updated: 2026-07-13
+  :owner_process: orchestrated sub-agents (impl -> verify -> self-review), one milestone at a time
+  :executive_summary: Close every remaining gap so the AHR session-file agreement test is the single multi-version vehicle that exercises EVERY session event type and interaction for EVERY auto-tracked agent (claude-code, codex, opencode, goose, gemini, qwen, copilot), across all in-window versions, on all platforms; and so the latest version of each agent is exercised by all the OTHER matrices too. Builds on Multi-Version-Agent-Compatibility (packaging + discovery already landed) and the opencode record-arm wiring already landed there.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: The AHR session-file agreement test is the single multi-version vehicle exercising every session event type/interaction for every auto-tracked agent across all in-window versions; the latest version of each agent is also covered by the other matrices.
+  :related_specs: [[file:Multi-Version-Agent-Compatibility.milestones.org][Multi-Version-Agent-Compatibility.milestones.org]]
+  :END:
+
+  *Goal.* The AHR agreement test
+  (~tests/e2e-tests/acp-client-runs-scenario/tests/session_file_ahr_agreement.rs~)
+  is the canonical test that runs against EVERY installed version of an
+  agent. Its per-agent scenario (~scenarios/session_format/<agent>_all_events.yaml~)
+  MUST be comprehensive — it must drive the agent through every session event
+  type and every interaction the agent can produce. Every auto-tracked agent
+  must be wired into this per-version matrix, and the latest version of each
+  agent must also be covered by the other matrices (resume arm, native-TUI).
+
+  *Already landed (do NOT redo).* Packaging + discovery for all agents
+  (Multi-Version-Agent-Compatibility M1x/M3x/M8x). OpenCode record-arm
+  version-matrix WIRING + recorder slug support (that spec's M4x note):
+  ~AH_OPENCODE_BINARY~ pin, ~build.rs~ opencode matrix, ~mod
+  session_file_agreement_opencode~ with a passing ~fallback~ sub-test,
+  ~ah-agent-archive-recorder~ accepts ~opencode~.
+
+  *Agreement basis.* Agents with a native session-event file
+  (claude-code, codex, opencode, goose, grok) keep the native-file-vs-AHR
+  comparison. Agents WITHOUT one (gemini, qwen, copilot — they only tar up
+  their whole state dir) get a new AHR-vs-scenario-expectation agreement mode:
+  the comprehensive scenario's expected events are the contract, and the test
+  asserts the AHR reproduces every one. Making the scenario exhaustive is
+  therefore load-bearing for those three.
+
+  *Process contract (for the orchestrator + sub-agents).*
+  - Implementation sub-agents MUST NOT make git commits and MUST NOT weaken,
+    ignore, ~#[ignore]~, ~cfg(false)~, or delete existing tests to go green.
+  - A verification sub-agent independently confirms the milestone's automated
+    tests are genuinely implemented and passing AND runs the full test suite
+    for regressions; it rejects weakened/ignored tests; it commits ONLY when
+    green with no regressions.
+  - The implementation agent updates this file's per-milestone ~:status:~ and
+    the Document ~:current_milestone:~ when done; the verification agent must
+    confirm that status edit is accurate.
+  - Never run two working-copy-mutating sub-agents at once. One commit per
+    fix before the next begins.
+  - Tests run under ~nix develop~ with ~AH_TEST_RESOURCE_GUARD=1~ (the setup
+    script wants the cgroup wrapper; the bypass is legitimate for local runs).
+
+* Milestones
+
+** M1: Exhaustive event-coverage contract + OpenCode reference scenario
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - A documented canonical list of every session event type + interaction
+      the AHR agreement must exercise (user turn, multi-turn, assistant text,
+      thinking/reasoning, each tool kind: read / write / edit(->diff) /
+      shell(terminal, streaming, truncation) / glob / grep, tool success,
+      tool error/failure, concurrent/parallel tool calls, sub-agent dispatch,
+      cancel/interrupt/abort, completion/summary). Place it as a header
+      comment block in a shared location the scenarios reference (e.g.
+      ~scenarios/session_format/EVENT-COVERAGE.md~), noting which agents
+      support which subset.
+    - Audit ~opencode_all_events.yaml~ against that list and extend it so it
+      covers every event type/interaction opencode can emit (it is
+      single-role, no thinking, no sub-agents — so cover the rest exhaustively,
+      incl. a tool ERROR result and concurrent tool calls if opencode emits
+      them).
+*** Verification
+    - ~session_file_agreement_opencode~ (fallback, env unset) still passes
+      under ~nix develop~ + ~AH_TEST_RESOURCE_GUARD=1~.
+    - The coverage doc enumerates each event type and, per agent, whether it
+      is applicable; a reviewer can map each opencode-applicable event to a
+      concrete step in ~opencode_all_events.yaml~.
+*** Definition of Done
+    - Enhanced scenario committed; opencode agreement passes; coverage doc in
+      place; no other scenario or test regressed.
+
+** M2: OpenCode per-version archives + coverage gate + green matrix
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - Capture the live ~request.json~ for every in-window opencode version
+      (~nix/agent-versions.nix~ ~opencode~ list) into
+      ~crates/llm-api-proxy/tests/fixtures/recorded-agent-requests/opencode/<ver>/request.json~,
+      and generate ~agent-requests/opencode/<ver>/tools.json~ via
+      ~just record-agent-archive opencode <ver>~ (the recorder already accepts
+      opencode).
+    - Add opencode to ~scripts/check-agent-archive-coverage.py~'s ~TOOLS~.
+    - Provide the mechanism the matrix uses to see installed versions:
+      ~AH_INSTALLED_OPENCODE_VERSIONS~ derived from ~nix build
+      .#agentVersionMatrix~ (document a ~just~ recipe or CI step; the
+      interactive dev shell intentionally does NOT export it).
+*** Verification
+    - With ~AH_INSTALLED_OPENCODE_VERSIONS~ set, every
+      ~session_file_agreement_opencode::v<ver>~ sub-test passes.
+    - ~just check-agent-archive-coverage~ exits 0 for opencode.
+    - Full suite: no regressions.
+*** Definition of Done
+    - All in-window opencode archives committed; coverage gate green; per-version
+      sub-tests pass; documented how CI sets the env var.
+
+** M3: Goose — session parser + matrix wiring + exhaustive scenario + archives
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - Test-side ~parse_goose_session_files~ (goose format is modeled in
+      ~ah-agents::goose::{GooseHeader,GooseMessage,GooseContentBlock}~ and
+      ~session_watchers/goose.rs~) + the ~agent_session_home~ arm
+      (~AgentSoftware::Goose => "goose"~) + the Phase-6 native-session arm.
+    - ~AH_GOOSE_BINARY~ pin in the binary-pin match; ~ah-agents::goose~ must
+      resolve via ~resolve_preferred_binary("goose","AH_GOOSE_BINARY")~ if it
+      does not already; the archive-precheck arm (~Goose => "goose"~).
+    - ~run_goose_agreement_for_install~ / ~_via_which~ + ~build.rs~ entry +
+      ~mod session_file_agreement_goose~ (fallback via ~which::which("goose")~).
+    - ~ah-agent-archive-recorder~: add ~goose~ (SUPPORTED_TOOLS + env-key arms).
+    - Rewrite ~goose_all_events.yaml~ to be exhaustive per the M1 contract
+      (goose supports sub-agents? confirm; cover its full event set).
+    - Capture archives for every in-window goose version; add goose to the
+      coverage gate.
+*** Verification
+    - ~session_file_agreement_goose~ fallback passes (real goose + proxy +
+      native session agreement) under the standard run command.
+    - With ~AH_INSTALLED_GOOSE_VERSIONS~ set, per-version sub-tests pass.
+    - Coverage gate green for goose; full suite: no regressions.
+*** Definition of Done
+    - Goose fully in the AHR agreement matrix, exhaustive scenario, archives +
+      coverage green, no regressions.
+
+** M4: Gemini — AHR-vs-scenario agreement mode + wiring + exhaustive scenario
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - Investigate whether gemini-cli persists a recoverable session-event log
+      (~~/.gemini~ checkpoints/logs). If a clean parseable log exists, build a
+      ~session_watchers/gemini.rs~ + test parser (preferred, uniform basis).
+      If NOT, implement the AHR-vs-scenario-expectation agreement mode in
+      ~session_file_ahr_agreement.rs~ (assert the AHR reproduces every event
+      the comprehensive scenario declares) and route gemini through it.
+    - Wire gemini into the version matrix: ~AH_GEMINI_BINARY~ pin
+      (+ ~ah-agents::gemini~ resolver), ~build.rs~ entry, for_install/_via_which,
+      ~mod session_file_agreement_gemini~, recorder slug.
+    - Rewrite ~gemini_all_events.yaml~ exhaustive per the M1 contract.
+    - Capture archives for every in-window gemini version; coverage gate.
+*** Verification
+    - ~session_file_agreement_gemini~ fallback passes under the standard run.
+    - Per-version sub-tests pass with ~AH_INSTALLED_GEMINI_VERSIONS~ set.
+    - Coverage gate green for gemini; full suite: no regressions.
+    - The agreement mode used is documented and genuinely asserts event
+      reproduction (NOT a trivially-true assertion).
+*** Definition of Done
+    - Gemini fully in the AHR agreement matrix with a real, non-weak agreement
+      assertion, exhaustive scenario, archives + coverage green, no regressions.
+
+** M5: Qwen — agreement mode + wiring + exhaustive scenario + archives
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4
+   :END:
+
+*** Deliverables
+    - As M4, for qwen-code (~@qwen-code/qwen-code~, binary ~qwen~,
+      ~AH_QWEN_BINARY~). Reuse the M4 agreement mode. Rewrite
+      ~qwen_all_events.yaml~ exhaustive. Capture archives; coverage gate.
+*** Verification
+    - ~session_file_agreement_qwen~ fallback + per-version pass; coverage green;
+      no regressions; non-weak agreement assertion.
+*** Definition of Done
+    - Qwen fully in the AHR agreement matrix, exhaustive scenario, archives +
+      coverage green, no regressions.
+
+** M6: Copilot — agreement mode + wiring + exhaustive scenario + archives
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4
+   :END:
+
+*** Deliverables
+    - As M4, for copilot (~@github/copilot~, binary ~copilot~,
+      ~AH_COPILOT_BINARY~). Reuse the M4 agreement mode. Rewrite
+      ~copilot_all_events.yaml~ exhaustive. Capture archives; coverage gate.
+*** Verification
+    - ~session_file_agreement_copilot~ fallback + per-version pass; coverage
+      green; no regressions; non-weak agreement assertion.
+*** Definition of Done
+    - Copilot fully in the AHR agreement matrix, exhaustive scenario, archives +
+      coverage green, no regressions.
+
+** M7: AH_INSTALLED_* export mechanism + CI runs the full per-version matrix
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2, M3, M4, M5, M6
+   :END:
+
+*** Deliverables
+    - A ~just~ recipe (e.g. ~agent-matrix-env~) that builds
+      ~.#agentVersionMatrix~ and prints/export the ~AH_INSTALLED_<AGENT>_VERSIONS~
+      values for all agents from its per-agent passthru.
+    - A CI job that builds the matrix, exports the env vars, and runs the
+      per-version ~session_file_agreement_*~ matrices for every agent, plus
+      ~check-agent-archive-coverage~ as a merge gate.
+*** Verification
+    - The recipe produces valid ~;~-joined install-dir lists for every agent.
+    - A CI dry-run (or documented local run) shows per-version sub-tests
+      generated for every agent.
+*** Definition of Done
+    - CI wiring committed; coverage gate is a merge gate; no regressions.
+
+** M8: Latest version of every agent in the OTHER matrices
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3, M4, M5, M6
+   :END:
+
+*** Deliverables
+    - Ensure the resume arm (~resume_from_ahr_matrix.rs~) and the native-TUI
+      question matrix cover the LATEST installed version of every agent
+      (goose, opencode, gemini, qwen, copilot) where applicable, reusing the
+      same install-dir resolution. Native session-format writers needed for
+      the resume arm are in scope ONLY where already modeled; otherwise record
+      the gap explicitly (no silent skips).
+*** Verification
+    - Each applicable agent shows a latest-version sub-test in the other
+      matrices; gaps are logged via ~ci_skip_tracker~ with a clear reason, not
+      silently dropped.
+*** Definition of Done
+    - Other matrices cover latest versions or log explicit, reviewed gaps; no
+      regressions.
+
+* Status log
+  # The active implementation sub-agent appends a dated line here when it
+  # completes a milestone; the verification sub-agent appends its verdict.
+  - (none yet)
