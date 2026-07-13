@@ -189,17 +189,24 @@ async fn wait_for_child_output(
     })
 }
 
-// Versioned resume clients can spend substantial wall time starting and
-// draining while the proxy remains healthy and the full workspace competes
-// for CPU and I/O. Keep this below the matrix's 480-second nextest budget while
-// allowing the observed 45-second saturated wait to complete.
+// Versioned resume clients can spend substantial wall time waiting for the
+// shared executor, starting, and draining while the proxy remains healthy and
+// the full workspace competes for CPU and I/O. Budget the capture and resume
+// phases explicitly while retaining setup and cleanup time below nextest's
+// 480-second outer limit.
+const AHR_CAPTURE_EVENT_TIMEOUT: Duration = Duration::from_secs(180);
 const RESUME_AGENT_EXIT_TIMEOUT: Duration = Duration::from_secs(180);
 const RESUME_MATRIX_NEXTEST_TIMEOUT: Duration = Duration::from_secs(480);
+const RESUME_MATRIX_TIMEOUT_HEADROOM: Duration = Duration::from_secs(120);
 
 #[test]
-fn resume_agent_exit_timeout_preserves_nextest_headroom() {
-    assert!(RESUME_AGENT_EXIT_TIMEOUT >= Duration::from_secs(180));
-    assert!(RESUME_AGENT_EXIT_TIMEOUT < RESUME_MATRIX_NEXTEST_TIMEOUT);
+fn resume_phase_timeouts_preserve_nextest_headroom() {
+    assert_eq!(AHR_CAPTURE_EVENT_TIMEOUT, Duration::from_secs(180));
+    assert_eq!(RESUME_AGENT_EXIT_TIMEOUT, Duration::from_secs(180));
+    assert_eq!(
+        AHR_CAPTURE_EVENT_TIMEOUT + RESUME_AGENT_EXIT_TIMEOUT + RESUME_MATRIX_TIMEOUT_HEADROOM,
+        RESUME_MATRIX_NEXTEST_TIMEOUT
+    );
 }
 
 fn bounded_output_excerpt(output: &str) -> &str {
@@ -498,7 +505,7 @@ async fn record_ahr_session(
     tracing::info!("Task created, session_id = {}", session_id);
 
     let _events =
-        collect_events_until_complete(&client, &session_id, Duration::from_secs(60)).await?;
+        collect_events_until_complete(&client, &session_id, AHR_CAPTURE_EVENT_TIMEOUT).await?;
 
     tracing::info!("SSE collection complete ({} events)", _events.len());
 
