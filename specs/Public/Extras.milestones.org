@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: EX0 (the source-format-neutral Extra manifest + typed model + content-addressing + add-from-file primitive + effective-set resolver) has landed in the new `crates/ah-extras` leaf crate with both verification tests passing. Next: EX1 (credential-sync extension for named service secrets) can proceed in parallel since it only extends the existing vault, and EX2 (per-agent translation) + EX3 (layered config) now build directly on the EX0 model. The motivating end-to-end is the `figma-wireframing` Extra (the `figma-wireframing` skill + the official Figma MCP server + a `figma-pat` credential), which EX1+EX2+EX4 collapse from a hand-wired, per-machine, per-agent setup into one declaration. The add-from-file primitive `load_extra(path)` (the Marketplace download reduces to fetch→verify→add-from-file) is in place; EX2/EX4 layer real-agent LLM-API-Proxy integration tests on top per docs/contributors/Designing-Automated-Tests.md.
+  :next_steps: EX0 and EX1 have landed. EX1 (credential-sync extension for named service secrets) extended the existing M1–M7 vault with NO new crypto: `svc/{name}/{service}` id keying alongside the agent-login `acct/…` namespace, a `ServiceCredentialKind` registered-kinds enum, `seal/open/remove_service_credential` + `seal_shared_service_credential` facade wrappers (reusing the personal- and shared-object seal paths), an `ah credentials add/import/list/remove --service` CLI surface, and a service-keyed refresh-adapter scaffold (a `figma` `ProviderLogin` + `ServiceRefreshAdapter`). Both EX1 verification tests pass. Next: EX2 (per-agent translation) + EX3 (layered config) build directly on the EX0 model; EX4 adds the launch-time injector that materializes a resolved `figma-pat` into the sandbox (env/keychain/config) and lets us promote the plaintext `FIGMA_API_KEY` in `.mcp.json` into the vault, and can also wire the EX1 refresh scaffold into a live `ah credentials refresh --service` flow. The motivating end-to-end is the `figma-wireframing` Extra, which EX1+EX2+EX4 collapse from a hand-wired, per-machine, per-agent setup into one declaration.
   :last_updated: 2026-07-13
-  :current_milestone: EX1
-  :executive_summary: EX0 complete — the source-format-neutral Extra model shipped in `crates/ah-extras`: the `extra.toml` manifest (skills, MCP servers, credentials, plugins, `[requires]` facets), a serde-validated typed model that rejects unknown fields and unregistered credential kinds, blake3 content-addressing + version identity, the `load_extra(path)` add-from-file primitive, and an effective-set resolver that dedups and reports MCP-name/credential-injection conflicts. Remaining EX1–EX7 are planned: credential-sync extension, per-agent translation, layered defaults under a monotonic policy floor, launch-time resolve+inject, CLI/GUI surface, and the Extras Marketplace.
+  :current_milestone: EX2
+  :executive_summary: EX0 + EX1 complete. EX0 shipped the source-format-neutral Extra model in `crates/ah-extras` (the `extra.toml` manifest, a serde-validated typed model, blake3 content-addressing, the `load_extra(path)` add-from-file primitive, and a conflict-reporting effective-set resolver). EX1 extended the encrypted vault to hold arbitrary named service credentials (the Figma PAT is the first beyond agent logins) with NO new crypto — each secret is another sealed object with its own per-secret DEK under the existing RUK → UMK → identity → DEK envelope, keyed by `(name, service)` so it syncs, shares via single-DEK re-wrap, and rotates like any credential; the `ah credentials add/import/list/remove` CLI accepts service-scoped secrets, retrieval yields the decrypted secret to the launch-time injector only, and a minimal service-keyed refresh-adapter scaffold generalizes `reauth --method web`. Remaining EX2–EX7 are planned: per-agent translation, layered defaults under a monotonic policy floor, launch-time resolve+inject, CLI/GUI surface, and the Extras Marketplace.
   :END:
 
 * Introduction
@@ -113,7 +113,7 @@
 
 ** EX1: Credential-Sync Extension for Named Service Secrets
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on:
    :complexity: medium
    :END:
@@ -128,28 +128,113 @@
    mint/rotate. Proceeds in parallel with EX0.
 
 *** Deliverables
-    - [ ] Register service-credential kinds (`bearer_token`,
+    - [x] Register service-credential kinds (`bearer_token`,
       `oauth_subscription`, `api_key`) keyed by `(name, service)` in the
       vault object model; a `figma-pat` stores/retrieves as a sealed
       object and syncs across devices.
-    - [ ] `ah credentials add/import/list/remove` accept
+    - [x] `ah credentials add/import/list/remove` accept
       service-scoped secrets (not only agent logins); team sharing via
       DEK re-wrap works unchanged.
-    - [ ] Retrieval API that yields a decrypted secret to the launch-time
+    - [x] Retrieval API that yields a decrypted secret to the launch-time
       injector only (never written to the repo).
-    - [ ] Optional refresh-adapter scaffold: a per-service script that
+    - [x] Optional refresh-adapter scaffold: a per-service script that
       mints/rotates the credential via `ah browser`/`ah desktop` + AMPA,
       generalizing `ah credentials reauth --method web`.
 
 *** Verification
     - test_name: verify_service_credential_roundtrips_through_vault
-      description: A named service credential (figma-pat) is added, sealed with its own DEK, synced, retrieved, and rotated — reusing the existing envelope with no new crypto.
-      status: pending
-      notes: Intended integration test over the vault service-secret path; asserts the plaintext never touches the repo.
+      file: crates/ah-vault/src/lib.rs
+      description: A named service credential (figma-pat) is added, sealed with its own DEK, retrieved byte-identically, and rotated — reusing the existing envelope with no new crypto.
+      status: passing
+      notes: Tempdir test over the vault service-secret path (`seal_service_credential` / `open_service_credential`, keyed by `svc_object_id`); asserts the sealed on-disk object contains no plaintext-token substring, the service namespace never collides with an agent-login `acct/…` id, rotation bumps the sync-state version, and a wrong UMK cannot open the object.
     - test_name: verify_credential_share_rewraps_single_dek
-      description: Sharing a service credential to a team re-wraps exactly one DEK and grants read to members, per the existing team model.
-      status: pending
-      notes: Intended test over the share/unshare path for a service secret.
+      file: crates/ah-vault/src/team.rs
+      description: Sharing a figma-pat service credential to a team wraps exactly one DEK to the Team Key and grants read to members; membership churn re-wraps that single DEK forward without decrypting the payload, per the existing team model.
+      status: passing
+      notes: Tempdir team test over `seal_shared_service_credential`; both members open byte-identically, an eager member removal reports exactly one affected secret and re-wraps its single DEK to the rotated Team Key with the sealed payload byte-for-byte unchanged (no re-encryption), and the remaining members still read via the new key.
+
+*** Implementation Details
+    Purely additive over the existing M1–M7 vault; **no new crypto**. A
+    named service secret reuses the exact sealing path as an agent-login
+    credential — a fresh per-secret DEK under the existing
+    RUK → UMK → identity → DEK envelope — differing only in a parallel id
+    namespace so it never collides with an agent login.
+
+    - **Id keying (the extension point).** `crates/ah-vault/src/object.rs`
+      gains `svc_object_id(name, service)` = `sanitize("svc/{name}/{service}")`
+      and `svc_secret_id` (logical), parallel to the existing
+      `object_id`/`secret_id` (`acct/{account}/{agent}`). Both reuse the
+      same `sanitize`/`validate_object_id` helpers, so a `svc_…` object is
+      a single filesystem-safe path component and a `svc_` prefix cleanly
+      distinguishes service secrets from agent-login `acct_…` objects.
+    - **Registered kinds.** A `ServiceCredentialKind` enum
+      (`api_key`/`oauth_subscription`/`bearer_token`, `#[serde(rename_all =
+      "snake_case")]`) mirrors the `AuthMode` classes in
+      `crates/ah-agents/src/traits.rs` and `CredentialKind` in
+      `crates/ah-extras/src/schema.rs` — the vault adds no new vocabulary.
+      A `figma-pat` is a `bearer_token`. `parse` rejects any unregistered
+      spelling.
+    - **Facade wrappers.** `crates/ah-vault/src/vault.rs` adds
+      `seal_service_credential(name, service, plaintext)` and
+      `open_service_credential(name, service)` (the latter a thin wrapper
+      over `open_object(svc_object_id(…))`) plus `remove_service_credential`
+      and `service_credential_ids` for the CLI list/remove surface. The
+      existing `seal_registry_credential` was refactored to share a private
+      `seal_personal_object(id, plaintext)` helper with the new path, so the
+      only difference between agent-login and service sealing is the id
+      namespace. Retrieval yields decrypted bytes to the launch-time
+      injector only — never written to the repo.
+    - **Team share via single-DEK re-wrap (reused unchanged).**
+      `seal_shared_service_credential(name, service, team_id, team_key,
+      plaintext)` seals a service secret as a `SharedObject` whose single
+      DEK is wrapped to the Team Key; it shares a private
+      `seal_shared_object_under_key` helper with `seal_shared_credential`.
+      Membership churn re-wraps that one DEK forward via the existing
+      `SharedObject::rewrap_dek` (never decrypting the payload) — no
+      wire/sync changes were needed (the sync client is a blind relay of
+      `WireObject::Personal(SealedObject)`).
+    - **CLI surface.** `crates/ah-cli/src/credentials/commands.rs` extends
+      `add`/`import`/`list`/`remove` with a `--service` path that routes to
+      a new `service_credentials` module: `add --service <svc> --credential
+      <name> --kind <k> [--secret|--secret-file]` seals into the vault
+      (rotating in place if present), `import` additionally resolves the
+      secret from `--secret-file`/`AH_SERVICE_SECRET`, `list --services`
+      lists sealed service-credential ids, and `remove --service <svc>
+      <name>` deletes one. The `agent` positional became optional and
+      `--service` conflicts with it; the agent-login path is byte-for-byte
+      unchanged (all pre-existing credentials CLI tests still pass).
+    - **Refresh-adapter scaffold (deliberately minimal).**
+      `crates/ah-cli/src/credentials/web_reauth.rs` adds
+      `provider_login_for_service(service)` with a `figma` entry, and
+      `refresh_adapter.rs` adds a service-keyed `ServiceRefreshAdapter` +
+      `service_adapter(service)` that drive the same
+      navigate→type→click→eval AMPA `Primitive` sequence as the agent
+      adapters (factored into a shared `drive_login_via_primitive`),
+      generalizing `ah credentials reauth --method web` from agent-keyed to
+      service-keyed. It is exercised against a deterministic mock login page
+      (no live browser). See *Outstanding Tasks* for the remaining live
+      wiring.
+
+*** Key Source Files
+    - crates/ah-vault/src/object.rs - `svc_object_id`/`svc_secret_id` id keying and the `ServiceCredentialKind` registered-kinds enum.
+    - crates/ah-vault/src/vault.rs - `seal_service_credential`/`open_service_credential`/`remove_service_credential`/`service_credential_ids`, `seal_shared_service_credential`, and the shared `seal_personal_object`/`seal_shared_object_under_key` helpers.
+    - crates/ah-vault/src/lib.rs - Public re-exports of the new symbols and the `verify_service_credential_roundtrips_through_vault` test.
+    - crates/ah-vault/src/team.rs - The `verify_credential_share_rewraps_single_dek` test over the service-secret share/rewrap path.
+    - crates/ah-cli/src/credentials/service_credentials.rs - The `--service` CLI path (add/list/remove) and its `ServiceKindArg`, plus a CLI-layer round-trip test.
+    - crates/ah-cli/src/credentials/commands.rs - `add`/`import`/`list`/`remove` flag extensions, dispatch, and the `resolve_service_input`/`resolve_service_secret` helpers.
+    - crates/ah-cli/src/credentials/web_reauth.rs - `provider_login_for_service` with the `figma` entry.
+    - crates/ah-cli/src/credentials/refresh_adapter.rs - The service-keyed `ServiceRefreshAdapter` + `service_adapter` scaffold and the shared `drive_login_via_primitive`.
+
+*** Outstanding Tasks
+    - [ ] Wire the service-keyed refresh scaffold into a live CLI flow
+      (e.g. `ah credentials refresh --service <svc>`) that drives a real
+      `ah browser`/`ah desktop` session and writes the minted secret back
+      through `seal_service_credential`; today the scaffold is only
+      exercised against a deterministic mock login page.
+    - [ ] Promote the Figma token currently living as a plaintext
+      `FIGMA_API_KEY` in `.mcp.json` into the vault via the new `add
+      --service figma --credential figma-pat --kind bearer_token` path and
+      inject it at launch (the launch-time injector lands in EX4).
 
 ** EX2: Per-Agent Translation Layer
    :PROPERTIES:

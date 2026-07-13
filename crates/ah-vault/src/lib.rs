@@ -57,7 +57,10 @@ pub use device::{
     new_enrollment_request, sign_device_invite, verify_device_invite,
 };
 pub use error::{Result, VaultError};
-pub use object::{ObjectState, SealedObject, SyncState, object_id, secret_id, validate_object_id};
+pub use object::{
+    ObjectState, SealedObject, ServiceCredentialKind, SyncState, object_id, secret_id,
+    svc_object_id, svc_secret_id, validate_object_id,
+};
 pub use paths::VaultPaths;
 pub use provenance::{RefresherDesignation, SharedProvenance};
 pub use recovery::{
@@ -306,6 +309,126 @@ mod tests {
 
         // Sanity: the original key bytes still read back exactly.
         assert_eq!(std::fs::read(&key_path).expect("reread key"), key_bytes);
+    }
+
+    /// A realistic `figma-pat` **service-credential** payload (a Figma personal
+    /// access token, classed as a `bearer_token`), serialized to the exact bytes
+    /// the vault would seal — the first credential type beyond agent logins.
+    fn figma_pat_payload(token: &str) -> Vec<u8> {
+        let value = serde_json::json!({
+            "name": "figma-pat",
+            "service": "figma",
+            "kind": ServiceCredentialKind::BearerToken.as_str(),
+            "token": token,
+        });
+        serde_json::to_vec(&value).expect("payload serializes")
+    }
+
+    /// verify_service_credential_roundtrips_through_vault — a named service
+    /// credential (`figma-pat`) is added, sealed with its own DEK under the
+    /// existing envelope (NO new crypto), retrieved byte-identically, and rotated
+    /// — reusing the exact registry-credential sealing path, only under the
+    /// parallel `svc/…` id namespace. The sealed on-disk object never contains
+    /// the plaintext token, and a wrong UMK cannot open it.
+    #[test]
+    fn verify_service_credential_roundtrips_through_vault() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let creds = dir.path().join("credentials");
+        let passphrase = "s3cret-passphrase-for-svc-roundtrip";
+
+        // The figma-pat is a `bearer_token`, the same vocabulary as the
+        // registered `AuthMode` / `CredentialKind` classes — the vault adds no
+        // new kind and no new crypto.
+        assert_eq!(ServiceCredentialKind::BearerToken.as_str(), "bearer_token");
+        assert_eq!(
+            ServiceCredentialKind::parse("bearer_token"),
+            Some(ServiceCredentialKind::BearerToken)
+        );
+        assert_eq!(ServiceCredentialKind::parse("not_a_kind"), None);
+
+        let token_v1 = "figd_FIGMA-pat-SECRET-abc123XYZ";
+        let payload = figma_pat_payload(token_v1);
+
+        let mut v = Vault::open(&creds);
+        v.create(passphrase).expect("create vault");
+
+        // Add (seal) the named service credential under (name, service).
+        let id = v.seal_service_credential("figma-pat", "figma", &payload).expect("seal service");
+        assert_eq!(id, svc_object_id("figma-pat", "figma"));
+        // The service namespace never collides with an agent-login object.
+        assert_ne!(id, object_id("figma-pat", "figma"));
+
+        // The object file exists and holds only opaque ciphertext — the plaintext
+        // token must not appear anywhere in the stored bytes.
+        let obj_path = v.paths().object_file(&id);
+        assert!(obj_path.is_file(), "sealed service object written to disk");
+        let raw = std::fs::read(&obj_path).expect("read object file");
+        assert!(
+            !contains_subslice(&raw, token_v1.as_bytes()),
+            "stored service object must not contain the plaintext token"
+        );
+
+        // A single DEK seals the secret (parsed sealed object has exactly one
+        // wrapped DEK + one sealed-secret blob).
+        let sealed: SealedObject = serde_json::from_slice(&raw).expect("parse sealed object");
+        assert!(
+            !sealed.wrapped_dek.is_empty(),
+            "one DEK wrapped under the UMK"
+        );
+        assert!(
+            !sealed.sealed_secret.is_empty(),
+            "secret sealed under that DEK"
+        );
+
+        // Retrieve for the launch-time injector: byte-identical plaintext.
+        let opened = v.open_service_credential("figma-pat", "figma").expect("open service");
+        assert_eq!(opened, payload, "round-trip is byte-identical");
+
+        // sync-state records version 1 / epoch 1 for the fresh object.
+        let state = v.read_sync_state().expect("read sync state");
+        let os = state.get(&id).expect("object recorded");
+        assert_eq!(os.version, 1);
+        assert_eq!(os.epoch, 1);
+
+        // ROTATE: re-seal a fresh token. It reuses the same envelope (fresh DEK),
+        // bumps the version, and the new plaintext is likewise absent on disk.
+        let token_v2 = "figd_FIGMA-pat-ROTATED-def456UVW";
+        let rotated = figma_pat_payload(token_v2);
+        v.seal_service_credential("figma-pat", "figma", &rotated)
+            .expect("rotate service");
+        let raw2 = std::fs::read(&obj_path).expect("reread object");
+        assert!(
+            !contains_subslice(&raw2, token_v2.as_bytes()),
+            "rotated service object must not contain the plaintext token"
+        );
+        let opened2 = v.open_service_credential("figma-pat", "figma").expect("open rotated");
+        assert_eq!(opened2, rotated, "rotated round-trip is byte-identical");
+        let state2 = v.read_sync_state().expect("read sync state again");
+        assert_eq!(state2.get(&id).expect("still recorded").version, 2);
+
+        // WRONG UMK: an independent vault's UMK cannot open the sealed object.
+        let dir2 = tempfile::tempdir().expect("tempdir2");
+        let creds2 = dir2.path().join("credentials");
+        let mut other = Vault::open(&creds2);
+        other.create("a totally different passphrase").expect("create other");
+        let sealed_bytes = std::fs::read(&obj_path).expect("reread object bytes");
+        let sealed2: SealedObject =
+            serde_json::from_slice(&sealed_bytes).expect("parse sealed object");
+        let other_wrapped = other.read_wrapped().expect("other wrapped");
+        let other_unlocked =
+            other_wrapped.unlock("a totally different passphrase").expect("unlock other");
+        let err = sealed2
+            .open(&other_unlocked.umk)
+            .expect_err("wrong UMK must not open the service object");
+        assert!(
+            matches!(err, VaultError::Crypto(CryptoError::Decryption)),
+            "expected opaque decryption failure under wrong UMK, got {err:?}"
+        );
+
+        // Opening while locked is refused (never silently engaging the vault).
+        v.lock();
+        let err = v.open_service_credential("figma-pat", "figma").expect_err("locked refuses");
+        assert!(matches!(err, VaultError::Locked));
     }
 
     /// Recursively snapshot a directory tree as a sorted (relative-path, bytes)

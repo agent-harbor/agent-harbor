@@ -46,6 +46,72 @@ pub fn secret_id(account: &str, agent: &str) -> String {
     format!("acct/{account}/{agent}")
 }
 
+/// Map a **named service credential** identity (a secret beyond the agent
+/// logins — the Figma PAT/OAuth is the first) to a deterministic,
+/// filesystem-safe vault object id. The canonical id is `svc/{name}/{service}`;
+/// on disk we use a sanitized form so it is a single path component.
+///
+/// This is the *parallel* namespace to [`object_id`]'s `acct/{account}/{agent}`
+/// (Extras §"Credential Integration"): a service secret is sealed exactly like a
+/// registry credential — its own per-secret DEK under the existing
+/// RUK → UMK → identity → DEK envelope, with **no new crypto** — only the id
+/// prefix differs, so a `svc/…` object never collides with an agent-login
+/// `acct/…` object.
+pub fn svc_object_id(name: &str, service: &str) -> String {
+    let raw = format!("svc/{name}/{service}");
+    sanitize(&raw)
+}
+
+/// The logical (unsanitized) service-secret id used for provenance signatures
+/// (M7) and human-facing display, parallel to [`secret_id`].
+pub fn svc_secret_id(name: &str, service: &str) -> String {
+    format!("svc/{name}/{service}")
+}
+
+/// The registered credential kinds a **named service secret** may carry,
+/// alongside its `(name, service)` object id.
+///
+/// These mirror the `AuthMode` classes in `crates/ah-agents/src/traits.rs` and
+/// the `CredentialKind` enum in `crates/ah-extras/src/schema.rs` — the vault
+/// adds no new vocabulary. `#[serde(rename_all = "snake_case")]` makes the wire
+/// spelling exactly `api_key` / `oauth_subscription` / `bearer_token`; any other
+/// token is rejected by serde with an `unknown variant` error, which is how
+/// unregistered kinds fail with a clear message. A `figma-pat` is a
+/// [`ServiceCredentialKind::BearerToken`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceCredentialKind {
+    /// Standard API-key credential (`api_key`).
+    ApiKey,
+    /// OAuth / subscription token credential (`oauth_subscription`).
+    OauthSubscription,
+    /// Opaque provider-native bearer token (`bearer_token`); the Figma PAT is
+    /// the motivating example.
+    BearerToken,
+}
+
+impl ServiceCredentialKind {
+    /// The canonical snake_case token for this kind (the on-disk / CLI spelling).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ApiKey => "api_key",
+            Self::OauthSubscription => "oauth_subscription",
+            Self::BearerToken => "bearer_token",
+        }
+    }
+
+    /// Parse a snake_case token into a kind. Returns `None` for any spelling
+    /// outside the registered set (the caller surfaces the rejection).
+    pub fn parse(token: &str) -> Option<Self> {
+        match token {
+            "api_key" => Some(Self::ApiKey),
+            "oauth_subscription" => Some(Self::OauthSubscription),
+            "bearer_token" => Some(Self::BearerToken),
+            _ => None,
+        }
+    }
+}
+
 fn sanitize(s: &str) -> String {
     s.chars()
         .map(|c| match c {
