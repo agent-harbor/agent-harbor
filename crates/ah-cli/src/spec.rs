@@ -1767,15 +1767,15 @@ struct ConsolidationOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct LedgerRoundRecord {
-    reviewers: Vec<String>,
-    new_must_fix_count: usize,
-    contradictions_introduced: usize,
-    frame_challenge_open_count: usize,
-    consolidation_passes: usize,
-    convergence_verdict: String,
-    checkpoint_commit: Option<String>,
-    accepted_summaries: Vec<String>,
+pub(crate) struct LedgerRoundRecord {
+    pub(crate) reviewers: Vec<String>,
+    pub(crate) new_must_fix_count: usize,
+    pub(crate) contradictions_introduced: usize,
+    pub(crate) frame_challenge_open_count: usize,
+    pub(crate) consolidation_passes: usize,
+    pub(crate) convergence_verdict: String,
+    pub(crate) checkpoint_commit: Option<String>,
+    pub(crate) accepted_summaries: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2526,7 +2526,7 @@ pub(crate) fn seed_ledger_round(
     )
 }
 
-fn record_round_in_ledger(
+pub(crate) fn record_round_in_ledger(
     ledger_path: &Path,
     bundle_name: &str,
     bundle_content: &str,
@@ -2656,7 +2656,7 @@ const CONSOLIDATION_EVERY_N_ROUNDS: usize = 3;
 /// once the ledger reports full convergence, a crashed supervisor is treated as
 /// complete rather than relaunched. Returns `false` if the ledger is missing,
 /// unparseable, or empty (an empty ledger has not converged anything yet).
-fn refinement_ledger_fully_converged(ledger_path: &Path) -> bool {
+pub(crate) fn refinement_ledger_fully_converged(ledger_path: &Path) -> bool {
     let Ok(ledger) = read_refinement_ledger(ledger_path) else {
         return false;
     };

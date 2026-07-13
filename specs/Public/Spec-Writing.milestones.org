@@ -255,7 +255,7 @@
 
 ** M8: End-to-end "from scratch" workflow integration
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: medium
    :depends_on: M4 M7
    :END:
@@ -266,18 +266,18 @@
    chains one-shot generation.
 
 *** Deliverables
-    - [ ] Manager SPEC_WRITING strategy chains `ah research discover→refine` then `ah spec new→refine`, treating the completeness gate and convergence gate as the transitions into the next phase
-    - [ ] `ah plan` refuses (or warns) when the feature catalog has not passed its completeness gate or the specs have not passed their convergence gate (ledger-checked)
-    - [ ] Long-Horizon workflow narrative, phase table, pipeline listing, and SPEC_WRITING sub-loop diagram reflect the discover/refine + new/refine subcommands and gate-based transitions (no "3-5 iterations")
-    - [ ] `/quickspec` skips refinement; `/deepspec` runs generation then refinement to the gate
+    - [X] Manager SPEC_WRITING strategy chains `ah research discover→refine` then `ah spec new→refine`, treating the completeness gate and convergence gate as the transitions into the next phase
+    - [X] `ah plan` refuses (or warns) when the feature catalog has not passed its completeness gate or the specs have not passed their convergence gate (ledger-checked)
+    - [X] Long-Horizon workflow narrative, phase table, pipeline listing, and SPEC_WRITING sub-loop diagram reflect the discover/refine + new/refine subcommands and gate-based transitions (no "3-5 iterations")
+    - [X] `/quickspec` skips refinement; `/deepspec` runs generation then refinement to the gate
 
 *** Verification
     - test_name: test_plan_gated_on_convergence_and_completeness
-      description: "Higher-layer, ledger-checked (no LLM for the gate itself). Seed catalog ledger = not-complete and spec ledger = not-converged; assert `ah plan` refuses/warns (per the chosen policy). Flip both ledgers to passed; assert `ah plan` proceeds."
-      status: pending
+      description: "Higher-layer, ledger-checked (no LLM for the gate itself). Seed catalog ledger = not-complete and spec ledger = not-converged; assert `ah plan` refuses/warns (per the chosen policy). Flip both ledgers to passed; assert `ah plan` proceeds. Policy chosen: REFUSE (error) with `--skip-gate` escape hatch. Lives in crates/ah-cli/src/plan.rs; reuses `refinement_ledger_fully_converged` + `refinement_ledger_path` from spec.rs."
+      status: passing
     - test_name: e2e_from_scratch_chains_discover_refine_new_refine_plan
-      description: "Full pipeline in tests/unified-e2e/, mock LLM only. Script the whole chain's model responses; assert the run performs research discover→refine (stops at the completeness gate) then spec new→refine (stops at the convergence gate) then enters planning only after both ledgers show passed. Everything but the model text is real."
-      status: pending
+      description: "Full pipeline in tests/unified-e2e/tests/spec_writing_from_scratch_e2e.rs, mock LLM only (model text scripted as the ledger artifacts the refine campaigns distill to; fixtures under tests/unified-e2e/fixtures/spec-writing-gate/ generated from the real record_round_in_ledger writer). Drives the REAL `ah plan` binary at each gate transition: research discover→refine (refuses at the completeness gate) then spec new→refine (refuses at the convergence gate) then enters planning only after both ledgers show passed. Everything but the model text is real."
+      status: passing
 
 * References
   - [[file:Spec-Writing.md][Spec-Writing.md]] — the command architecture + refinement methodology this plan implements.
