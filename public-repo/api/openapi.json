@@ -1488,6 +1488,16 @@
           "auto-discovered"
         ]
       },
+      "ContextInjectionTag": {
+        "type": "string",
+        "description": "What kind of host-generated multi-participant framing a\n[`SessionContextInjectionEvent`] records (Multi-Participant-Sessions M1).",
+        "enum": [
+          "preamble",
+          "participant_joined",
+          "participant_left",
+          "attribution"
+        ]
+      },
       "ConversationExportQuery": {
         "type": "object",
         "description": "Query parameters for conversation export",
@@ -6283,6 +6293,48 @@
           }
         }
       },
+      "SessionContextInjectionEvent": {
+        "type": "object",
+        "description": "Session-lifecycle event: the host **injected multi-participant framing** into\nthe agent's context — the preamble, a join/leave announcement, or a\nper-message attribution header/envelope (Multi-Participant-Sessions M1). Every\ninjection is tagged and recorded so the framing the host applied is auditable\nand reconstructable from the recorded stream. Fields are flat byte-string /\nscalar values so the SSZ union stays a flat list.",
+        "required": [
+          "tag",
+          "text",
+          "timestamp"
+        ],
+        "properties": {
+          "participant_id": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The participant the injection concerns (the joiner/leaver, or the sender\nwhose message was framed). `None` for the session-wide preamble. UTF-8\nencoded for SSZ."
+          },
+          "tag": {
+            "$ref": "#/components/schemas/ContextInjectionTag",
+            "description": "Which framing construct this injection is."
+          },
+          "text": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The injected text (preamble / announcement note / framing marker). UTF-8\nencoded for SSZ."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
+          }
+        }
+      },
       "SessionControlRequest": {
         "type": "object",
         "description": "Control commands for sessions",
@@ -7359,6 +7411,29 @@
               }
             ],
             "description": "Session-lifecycle: a **participant roster transition** (join / active /\nidle / leave). The durable roster is reconstructable by folding these.\nSee `specs/Public/Multi-Participant-Sessions.md`."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionContextInjectionEvent",
+                "description": "Session-lifecycle: the host **injected multi-participant framing**\n(preamble / join-leave announcement / per-message attribution) into the\nagent's context. Recorded for auditability. See\n`specs/Public/Multi-Participant-Sessions.md` §\"Prompt-Engineering\nConventions\"."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "context_injection"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Session-lifecycle: the host **injected multi-participant framing**\n(preamble / join-leave announcement / per-message attribution) into the\nagent's context. Recorded for auditability. See\n`specs/Public/Multi-Participant-Sessions.md` §\"Prompt-Engineering\nConventions\"."
           }
         ]
       },

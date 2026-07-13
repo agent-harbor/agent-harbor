@@ -178,6 +178,11 @@ pub fn session_event_to_notification(
             bytes_to_string(&evt.display_name),
             bytes_to_string(&evt.participant_id)
         )),
+        ApiSessionEvent::ContextInjection(evt) => agent_chunk(&format!(
+            "[context injection {:?}] {}",
+            evt.tag,
+            bytes_to_string(&evt.text)
+        )),
     };
 
     SessionNotification {
@@ -1195,6 +1200,13 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "displayName": bytes_to_string(&evt.display_name),
             "trust": evt.trust,
             "transition": evt.transition,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::ContextInjection(evt) => json!({
+            "type": "context_injection",
+            "tag": evt.tag,
+            "participantId": evt.participant_id.as_ref().map(|p| bytes_to_string(p)),
+            "text": bytes_to_string(&evt.text),
             "timestamp": evt.timestamp,
         }),
     }

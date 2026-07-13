@@ -444,6 +444,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionLeadershipMigrated(_) => "session_leadership_migrated",
         SessionEvent::AgentQuestion(_) => "agent_question",
         SessionEvent::Participant(_) => "participant",
+        SessionEvent::ContextInjection(_) => "context_injection",
     }
 }
 
@@ -571,6 +572,9 @@ fn event_label(event: &SessionEvent) -> String {
                 event.kind,
                 event.transition
             )
+        }
+        SessionEvent::ContextInjection(event) => {
+            format!("Context injection ({:?})", event.tag)
         }
     }
 }

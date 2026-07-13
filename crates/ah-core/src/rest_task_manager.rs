@@ -597,6 +597,20 @@ where
                 tool_execution_id: None,
                 ts: datetime_ts,
             },
+            // Multi-participant framing the host injected (preamble / join-leave
+            // announcement / attribution). Surfaced as an info log so the audit
+            // trail is visible; the framing itself already rides on the delivered
+            // message (Multi-Participant-Sessions M1).
+            ah_rest_api_contract::SessionEvent::ContextInjection(event) => SessionEvent::Log {
+                level: LogLevel::Info,
+                message: format!(
+                    "context injection ({:?}): {}",
+                    event.tag,
+                    String::from_utf8_lossy(&event.text)
+                ),
+                tool_execution_id: None,
+                ts: datetime_ts,
+            },
         }
     }
 }

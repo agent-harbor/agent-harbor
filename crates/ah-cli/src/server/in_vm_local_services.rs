@@ -3666,7 +3666,8 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::AntiHaltingResumeConfirmed(_)
         | RestSessionEvent::SessionLeadershipMigrated(_)
         | RestSessionEvent::AgentQuestion(_)
-        | RestSessionEvent::Participant(_) => EVENT_TAG_SESSION_INFO,
+        | RestSessionEvent::Participant(_)
+        | RestSessionEvent::ContextInjection(_) => EVENT_TAG_SESSION_INFO,
         RestSessionEvent::SubAgent(_) | RestSessionEvent::Delegation(_) => EVENT_TAG_SESSION_INFO,
         RestSessionEvent::Log(_)
         | RestSessionEvent::Error(_)

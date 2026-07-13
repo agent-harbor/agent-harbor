@@ -31,8 +31,10 @@ use std::sync::{Arc, Mutex};
 
 use ah_domain_types::SessionLiveness;
 use ah_rest_api_contract::{
-    Participant, ParticipantTransition, SessionAgentQuestionKind, SessionAgentQuestionOption,
-    SessionDeliverer, SessionEndOutcome, SessionEvent, SessionStatus,
+    ContextInjectionTag, MULTI_PARTICIPANT_PREAMBLE, Participant, ParticipantTransition,
+    SessionAgentQuestionKind, SessionAgentQuestionOption, SessionDeliverer, SessionEndOutcome,
+    SessionEvent, SessionStatus, attribution_framing_marker, render_attributed_message,
+    render_join_announcement, render_leave_announcement,
 };
 use async_trait::async_trait;
 use tokio::sync::Mutex as AsyncMutex;
@@ -197,6 +199,12 @@ pub struct Session {
     /// ([`ah_rest_api_contract::SessionRoster::from_events`]); this set only
     /// avoids emitting a duplicate join within a single live process.
     roster_seen: std::collections::HashSet<String>,
+    /// `true` once the multi-participant preamble has been injected in this
+    /// process. Injected lazily by [`Session::deliver_as`] the first time a
+    /// *second* distinct participant is about to appear, so a solo owner session
+    /// with no sharing / bound channel never pays for it (Multi-Participant M1,
+    /// static-framing-first per `specs/Public/Prompt-Engineering.md`).
+    preamble_injected: bool,
 }
 
 impl Session {
@@ -213,6 +221,7 @@ impl Session {
             resumer: None,
             awaiting_input: false,
             roster_seen: std::collections::HashSet::new(),
+            preamble_injected: false,
         }
     }
 
@@ -227,6 +236,7 @@ impl Session {
             resumer: None,
             awaiting_input: false,
             roster_seen: std::collections::HashSet::new(),
+            preamble_injected: false,
         }
     }
 
@@ -504,10 +514,20 @@ impl Session {
     /// re-announces a join.
     pub fn mark_participant_left(&mut self, participant: &Participant) {
         self.roster_seen.remove(&participant.participant_id);
+        let now = now_millis();
         self.emit(SessionEvent::participant(
             participant,
             ParticipantTransition::Left,
-            now_millis(),
+            now,
+        ));
+        // System-authored departure note, recorded into the session timeline so
+        // the agent's context reflects the participant leaving
+        // (Multi-Participant-Sessions M1 §"Join and leave announcements").
+        self.emit(SessionEvent::context_injection(
+            ContextInjectionTag::ParticipantLeft,
+            Some(&participant.participant_id),
+            render_leave_announcement(participant),
+            now,
         ));
     }
 
@@ -590,11 +610,62 @@ impl Session {
         message: &str,
         from: Participant,
     ) -> RunningAgentResult<SessionDeliveryOutcome> {
+        let now = now_millis();
+        let is_first_appearance = !self.roster_seen.contains(&from.participant_id);
+
+        // Static framing first (cache-stable, per Prompt-Engineering.md §7): the
+        // multi-participant preamble is injected once, as a mid-session system
+        // note, the first time a *second* distinct participant is about to appear.
+        // A solo owner session (roster empty until this first sender) never pays
+        // for it.
+        let mut prefix = String::new();
+        if !self.preamble_injected && is_first_appearance && !self.roster_seen.is_empty() {
+            self.preamble_injected = true;
+            prefix.push_str(MULTI_PARTICIPANT_PREAMBLE);
+            prefix.push_str("\n\n");
+            self.emit(SessionEvent::context_injection(
+                ContextInjectionTag::Preamble,
+                None,
+                MULTI_PARTICIPANT_PREAMBLE,
+                now,
+            ));
+        }
+
+        // System-authored join announcement, delivered before the joiner's first
+        // message so the agent's context reflects the change. Emitted for a
+        // participant's first appearance once the session is multi-participant
+        // aware (i.e. the preamble has been injected); the lone session opener
+        // gets no self-announcement.
+        if is_first_appearance && self.preamble_injected {
+            let announcement = render_join_announcement(&from);
+            prefix.push_str(&announcement);
+            prefix.push_str("\n\n");
+            self.emit(SessionEvent::context_injection(
+                ContextInjectionTag::ParticipantJoined,
+                Some(&from.participant_id),
+                announcement,
+                now,
+            ));
+        }
+
         // Announce the sender on the roster before routing so the agent's
         // recorded context reflects who is delivering.
         self.touch_roster(&from);
+
+        // Per-message attribution framing (host-generated, sender-immutable): a
+        // `[from: …]` header for trusted senders, or the untrusted
+        // `<participant_message>` envelope. Record the framing marker for audit,
+        // then deliver the framed body so the agent actually receives it.
+        self.emit(SessionEvent::context_injection(
+            ContextInjectionTag::Attribution,
+            Some(&from.participant_id),
+            attribution_framing_marker(&from),
+            now,
+        ));
+        let framed = format!("{prefix}{}", render_attributed_message(&from, message));
+
         let deliverer = from.deliverer();
-        self.route_delivery(message, deliverer, Some(&from)).await
+        self.route_delivery(&framed, deliverer, Some(&from)).await
     }
 
     /// Shared routing for [`Session::deliver`] and [`Session::deliver_as`].

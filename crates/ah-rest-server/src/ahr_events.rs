@@ -247,7 +247,8 @@ fn session_event_kind_tag(event: &SessionEvent) -> u8 {
         | SessionEvent::AntiHaltingResumeConfirmed(_)
         | SessionEvent::SessionLeadershipMigrated(_)
         | SessionEvent::AgentQuestion(_)
-        | SessionEvent::Participant(_) => EVENT_TAG_SESSION_INFO,
+        | SessionEvent::Participant(_)
+        | SessionEvent::ContextInjection(_) => EVENT_TAG_SESSION_INFO,
     }
 }
 

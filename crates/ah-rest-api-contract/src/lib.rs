@@ -103,6 +103,8 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionRoster,
             SessionParticipantsResponse,
             SessionParticipantEvent,
+            ContextInjectionTag,
+            SessionContextInjectionEvent,
             PromptFrom,
             SessionEndOutcome,
             SessionStartedEvent,

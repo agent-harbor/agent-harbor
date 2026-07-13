@@ -524,6 +524,7 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionLeadershipMigrated(_) => "SessionLeadershipMigrated",
         SessionEvent::AgentQuestion(_) => "AgentQuestion",
         SessionEvent::Participant(_) => "Participant",
+        SessionEvent::ContextInjection(_) => "ContextInjection",
     }
 }
 

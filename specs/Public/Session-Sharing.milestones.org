@@ -148,7 +148,7 @@
 
 ** M1: Prompt-Engineering Conventions
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :related_spec: [[file:Multi-Participant-Sessions.md][Multi-Participant-Sessions.md §"Prompt-Engineering Conventions"]]
    :END:
@@ -158,25 +158,29 @@
     join/leave announcements, and per-message attribution envelopes.
 
 *** Deliverables
-    - [ ] Multi-participant preamble injected lazily (only when a second participant can appear); cache-stable static-first layout per Prompt-Engineering.md.
-    - [ ] System-authored join and leave announcements delivered into the session.
-    - [ ] Per-message attribution: =[from: Name (role)]= header for trusted senders; =<participant_message trust="untrusted">= wrapper (generalizing =<untrusted_input>=) for untrusted senders.
-    - [ ] Host generates all headers/envelopes; sender-supplied envelope-lookalike text in a body is escaped (anti-spoofing).
-    - [ ] Every injection tagged in the session timeline and recorded (auditability).
+    - [X] Multi-participant preamble injected lazily (only when a second participant can appear); cache-stable static-first layout per Prompt-Engineering.md. (=MULTI_PARTICIPANT_PREAMBLE= in =crates/ah-rest-api-contract/src/types.rs=; injected once by =Session::deliver_as= the first time a second distinct participant appears — =crates/ah-running-agent/src/session.rs=.)
+    - [X] System-authored join and leave announcements delivered into the session. (=render_join_announcement= / =render_leave_announcement=; join prepended before the joiner's first message in =deliver_as=, leave recorded by =mark_participant_left=.)
+    - [X] Per-message attribution: =[from: Name (role)]= header for trusted senders; =<participant_message trust="untrusted">= wrapper (generalizing =<untrusted_input>=) for untrusted senders. (=render_attributed_message= / =Participant::attribution_header=; wired into the =deliver_as= injection path so the agent receives the framed text.)
+    - [X] Host generates all headers/envelopes; sender-supplied envelope-lookalike text in a body is escaped (anti-spoofing). (=escape_participant_framing= neutralizes fake =[from:= headers and =</participant_message>= / =<untrusted_input>= delimiters; applied to every body before delivery.)
+    - [X] Every injection tagged in the session timeline and recorded (auditability). (New =SessionEvent::ContextInjection= with =ContextInjectionTag= {preamble, participant_joined, participant_left, attribution}; emitted for each injection.)
 
 *** Verification
     - test_name: test_attribution_header_rendered_per_trust
       description: A trusted participant message renders a [from: ...] header; an untrusted one renders a <participant_message trust="untrusted"> envelope.
-      status: pending
+      status: passing
+      file: crates/ah-rest-api-contract/tests/attribution_rendering_m1.rs
     - test_name: test_participant_join_leave_announced_before_first_message
       description: A joining participant's announcement is injected before their first delivered message; a leaving participant emits a departure note.
-      status: pending
+      status: passing
+      file: crates/ah-running-agent/tests/participant_framing.rs
     - test_name: test_sender_cannot_spoof_attribution_header
       description: A message body containing a fake [from: owner] line or a </participant_message> delimiter is escaped so it cannot forge or break framing.
-      status: pending
+      status: passing
+      file: crates/ah-rest-api-contract/tests/attribution_rendering_m1.rs
     - test_name: e2e_agent_distinguishes_two_human_participants
       description: With a mock agent, two participants' messages are received under distinct attribution and the agent's context reflects both senders.
-      status: pending
+      status: passing
+      file: crates/ah-running-agent/tests/participant_framing.rs
 
 ** M2: Manager-Marked and Channel-Participant Attribution
    :PROPERTIES:

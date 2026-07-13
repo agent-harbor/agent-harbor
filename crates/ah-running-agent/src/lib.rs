@@ -45,8 +45,11 @@ pub use ah_domain_types::SessionLiveness;
 // this crate already binds `SessionEvent` to `ah_core::SessionEvent` in the
 // `RunningAgent` trait; refer to them as `ah_rest_api_contract::SessionEvent`.
 pub use ah_rest_api_contract::{
-    Participant, ParticipantKind, ParticipantOrigin, ParticipantState, ParticipantTransition,
-    ParticipantTrust, RosterEntry, SessionDeliverer, SessionEndOutcome, SessionRoster,
+    ContextInjectionTag, MULTI_PARTICIPANT_PREAMBLE, Participant, ParticipantKind,
+    ParticipantOrigin, ParticipantState, ParticipantTransition, ParticipantTrust, RosterEntry,
+    SessionContextInjectionEvent, SessionDeliverer, SessionEndOutcome, SessionRoster,
+    attribution_framing_marker, escape_participant_framing, render_attributed_message,
+    render_join_announcement, render_leave_announcement,
 };
 
 use std::sync::Arc;

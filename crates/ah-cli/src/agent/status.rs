@@ -499,6 +499,11 @@ impl AgentStatusArgs {
                     timestamp, e.transition, name, id, e.kind
                 );
             }
+            SessionEvent::ContextInjection(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let text = String::from_utf8_lossy(&e.text);
+                println!("[{}] CONTEXT_INJECTION ({:?}): {}", timestamp, e.tag, text);
+            }
         }
     }
 }
