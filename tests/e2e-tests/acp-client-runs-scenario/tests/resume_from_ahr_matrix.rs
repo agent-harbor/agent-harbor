@@ -197,6 +197,8 @@ async fn wait_for_child_output(
 // unused allowance to a starved client, while nextest retains a fixed cleanup
 // and diagnostic reserve.
 const AHR_CAPTURE_EVENT_TIMEOUT: Duration = Duration::from_secs(180);
+const AHR_CAPTURE_TERMINAL_GRACE: Duration = Duration::from_secs(15);
+const AHR_CAPTURE_STREAM_DRAIN_GRACE: Duration = Duration::from_millis(500);
 const AHR_CAPTURE_MAX_ATTEMPTS: usize = 2;
 const RESUME_MATRIX_PHASE_BUDGET: Duration = Duration::from_secs(360);
 const RESUME_MATRIX_NEXTEST_TIMEOUT: Duration = Duration::from_secs(480);
@@ -205,7 +207,9 @@ const RESUME_MATRIX_TIMEOUT_HEADROOM: Duration = Duration::from_secs(120);
 #[test]
 fn resume_phase_timeouts_preserve_nextest_headroom() {
     assert_eq!(AHR_CAPTURE_EVENT_TIMEOUT, Duration::from_secs(180));
+    assert_eq!(AHR_CAPTURE_TERMINAL_GRACE, Duration::from_secs(15));
     assert_eq!(RESUME_MATRIX_PHASE_BUDGET, Duration::from_secs(360));
+    assert!(AHR_CAPTURE_TERMINAL_GRACE < AHR_CAPTURE_EVENT_TIMEOUT);
     assert!(AHR_CAPTURE_EVENT_TIMEOUT < RESUME_MATRIX_PHASE_BUDGET);
     assert_eq!(
         RESUME_MATRIX_PHASE_BUDGET + RESUME_MATRIX_TIMEOUT_HEADROOM,
@@ -281,6 +285,29 @@ fn ahr_capture_deficit(events: &[ApiSessionEvent]) -> Option<String> {
     ))
 }
 
+fn history_contains_required_markers<T: serde::Serialize>(events: &[T]) -> bool {
+    let history = serde_json::to_string(events).expect("serialize captured history events");
+    REQUIRED_HISTORY_MARKERS.iter().all(|marker| history.contains(marker))
+}
+
+fn next_ahr_event_timeout(
+    events: &[serde_json::Value],
+    terminal_seen: bool,
+    event_timeout: Duration,
+) -> Duration {
+    if terminal_seen {
+        AHR_CAPTURE_STREAM_DRAIN_GRACE
+    } else if history_contains_required_markers(events) {
+        // Once every required history marker has arrived, a missing terminal
+        // status is an incomplete capture rather than a reason to consume the
+        // full per-event allowance. Return promptly so the fresh-capture retry
+        // retains enough of the shared phase budget to run.
+        AHR_CAPTURE_TERMINAL_GRACE
+    } else {
+        event_timeout
+    }
+}
+
 #[test]
 fn incomplete_ahr_captures_require_retry() {
     let queued_only = vec![ApiSessionEvent::status(SessionStatus::Queued, 1)];
@@ -296,6 +323,27 @@ fn incomplete_ahr_captures_require_retry() {
         ApiSessionEvent::status(SessionStatus::Completed, 4),
     ];
     assert_eq!(ahr_capture_deficit(&complete), None);
+}
+
+#[test]
+fn complete_history_shortens_only_the_terminal_wait() {
+    let ordinary = vec![serde_json::json!({"message": "still collecting"})];
+    assert_eq!(
+        next_ahr_event_timeout(&ordinary, false, AHR_CAPTURE_EVENT_TIMEOUT),
+        AHR_CAPTURE_EVENT_TIMEOUT
+    );
+
+    let complete_history = vec![serde_json::json!({
+        "message": REQUIRED_HISTORY_MARKERS.join(" ")
+    })];
+    assert_eq!(
+        next_ahr_event_timeout(&complete_history, false, AHR_CAPTURE_EVENT_TIMEOUT),
+        AHR_CAPTURE_TERMINAL_GRACE
+    );
+    assert_eq!(
+        next_ahr_event_timeout(&complete_history, true, AHR_CAPTURE_EVENT_TIMEOUT),
+        AHR_CAPTURE_STREAM_DRAIN_GRACE
+    );
 }
 
 fn bounded_output_excerpt(output: &str) -> &str {
@@ -450,11 +498,10 @@ async fn collect_events_until_complete(
         .context("Failed to open SSE stream")?;
 
     let mut events: Vec<serde_json::Value> = Vec::new();
-    let grace = Duration::from_millis(500);
     let mut terminal_seen = false;
 
     loop {
-        let current_timeout = if terminal_seen { grace } else { timeout };
+        let current_timeout = next_ahr_event_timeout(&events, terminal_seen, timeout);
         match tokio::time::timeout(current_timeout, stream.next()).await {
             Ok(Some(Ok(api_event))) => {
                 let value = serde_json::to_value(&api_event)?;
@@ -483,7 +530,7 @@ async fn collect_events_until_complete(
             }
             Err(_) => {
                 if !terminal_seen {
-                    tracing::warn!("Timeout waiting for events ({:?})", timeout);
+                    tracing::warn!("Timeout waiting for events ({:?})", current_timeout);
                 }
                 break;
             }
