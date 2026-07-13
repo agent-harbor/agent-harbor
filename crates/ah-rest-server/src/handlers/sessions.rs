@@ -443,6 +443,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::AntiHaltingResumeConfirmed(_) => "anti_halting_resume_confirmed",
         SessionEvent::SessionLeadershipMigrated(_) => "session_leadership_migrated",
         SessionEvent::AgentQuestion(_) => "agent_question",
+        SessionEvent::Participant(_) => "participant",
     }
 }
 
@@ -561,6 +562,14 @@ fn event_label(event: &SessionEvent) -> String {
             format!(
                 "Agent question: {}",
                 prompt.trim().chars().take(80).collect::<String>()
+            )
+        }
+        SessionEvent::Participant(event) => {
+            format!(
+                "Participant {} ({:?}): {:?}",
+                String::from_utf8_lossy(&event.display_name),
+                event.kind,
+                event.transition
             )
         }
     }
@@ -1644,6 +1653,37 @@ fn named_header_value(name: &str, value: impl AsRef<str>) -> ServerResult<Header
 
 pub(crate) async fn load_session_events(state: &AppState, session_id: &str) -> Vec<SessionEvent> {
     load_session_events_with_ahr(state, session_id).await.events
+}
+
+/// Record a participant roster transition for an attributed delivery
+/// (Multi-Participant-Sessions M0). Reconstructs the current roster from the
+/// recorded stream to decide whether this is the participant's first appearance
+/// (`Joined`) or a subsequent one (`Active`), then appends the roster event so
+/// `GET /participants` reflects the sender. No-op semantics for a re-appearance
+/// keep the transition accurate across resume.
+pub(crate) async fn record_participant_roster(
+    state: &AppState,
+    session_id: &str,
+    participant: &Participant,
+) -> ServerResult<()> {
+    let events = load_session_events(state, session_id).await;
+    let roster = SessionRoster::from_events(&events);
+    let transition = match roster.get(&participant.participant_id) {
+        Some(entry) if entry.state != ParticipantState::Left => ParticipantTransition::Active,
+        _ => ParticipantTransition::Joined,
+    };
+    state
+        .session_store
+        .add_session_event(
+            session_id,
+            SessionEvent::participant(
+                participant,
+                transition,
+                chrono::Utc::now().timestamp_millis() as u64,
+            ),
+        )
+        .await?;
+    Ok(())
 }
 
 async fn load_session_events_with_ahr(state: &AppState, session_id: &str) -> LoadedSessionEvents {
@@ -5597,6 +5637,17 @@ pub async fn prompt_session(
 
     let mut session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
 
+    // Multi-Participant-Sessions M0: authorize the additive `from` sender
+    // against the caller's credential. Omitting `from` attributes the delivery
+    // to the caller unchanged (back-compatible); an identity the caller is not
+    // authorized for is rejected before anything is recorded.
+    let participant = match payload.from.as_ref() {
+        Some(from) => Some(
+            crate::handlers::running_agent::authorize_prompt_from_for_caller(&tenant_ctx, from)?,
+        ),
+        None => None,
+    };
+
     // Session-Lifecycle M0: a paused session is *Dormant*, not un-addressable.
     // Liveness is authoritative state (see `specs/Public/Session-Lifecycle.md`).
     // Rather than erroring on a paused session (the previous behavior), record
@@ -5613,6 +5664,9 @@ pub async fn prompt_session(
     ) {
         session.session.status = SessionStatus::Resuming;
         state.session_store.update_session(&session_id, &session).await?;
+        if let Some(participant) = participant.as_ref() {
+            record_participant_roster(&state, &session_id, participant).await?;
+        }
         state
             .session_store
             .add_session_event(
@@ -5672,6 +5726,10 @@ pub async fn prompt_session(
             .await?;
     }
 
+    if let Some(participant) = participant.as_ref() {
+        record_participant_roster(&state, &session_id, participant).await?;
+    }
+
     state
         .session_store
         .add_session_event(
@@ -5703,6 +5761,27 @@ pub async fn prompt_session(
         current_chars: None,
         over_limit_by: None,
         remaining_chars: None,
+    }))
+}
+
+/// List the live participant roster for a session
+/// (`GET /api/v1/sessions/{id}/participants`, Multi-Participant-Sessions M0).
+///
+/// The roster is reconstructed purely by folding the recorded
+/// [`SessionEvent::Participant`] transitions over the session's durable event
+/// stream, so it survives resume and OS migration.
+pub async fn get_session_participants(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ServerResult<Json<SessionParticipantsResponse>> {
+    // Authorize access to the session (tenant scoping) before reading.
+    let _session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let events = load_session_events(&state, &session_id).await;
+    let roster = SessionRoster::from_events(&events);
+    Ok(Json(SessionParticipantsResponse {
+        session_id,
+        participants: roster.participants,
     }))
 }
 

@@ -426,6 +426,7 @@ timeline:
         };
 
         let scenario = Scenario {
+            participants: Vec::new(),
             name: "test".to_string(),
             tags: vec![],
             terminal_ref: None,
@@ -466,6 +467,7 @@ timeline:
         };
 
         let invalid_scenario = Scenario {
+            participants: Vec::new(),
             name: "test".to_string(),
             tags: vec![],
             terminal_ref: None,
@@ -498,6 +500,7 @@ timeline:
         };
 
         let scenario_without_unstable = Scenario {
+            participants: Vec::new(),
             name: "test".to_string(),
             tags: vec![],
             terminal_ref: None,
@@ -532,6 +535,7 @@ timeline:
         };
 
         let scenario_with_unstable = Scenario {
+            participants: Vec::new(),
             name: "test".to_string(),
             tags: vec![],
             terminal_ref: None,
@@ -579,6 +583,7 @@ timeline:
         };
 
         let scenario = Scenario {
+            participants: Vec::new(),
             name: "test".to_string(),
             tags: vec![],
             terminal_ref: None,
@@ -737,6 +742,7 @@ timeline:
         use model::{ClientCapabilities, FilesystemCapabilities, InitializeData, TimelineEvent};
 
         let scenario = Scenario {
+            participants: Vec::new(),
             name: "init_meta".into(),
             tags: vec![],
             terminal_ref: None,
@@ -797,6 +803,7 @@ timeline:
         };
 
         let scenario_with_baseline = Scenario {
+            participants: Vec::new(),
             name: "baseline_test".to_string(),
             tags: vec![],
             terminal_ref: None,
@@ -843,6 +850,7 @@ timeline:
 
         // This should fail - image content in user input without image capability
         let scenario_with_image = Scenario {
+            participants: Vec::new(),
             name: "image_test".to_string(),
             tags: vec![],
             terminal_ref: None,
@@ -853,6 +861,7 @@ timeline:
             acp: Some(extended_config.clone()),
             timeline: vec![TimelineEvent::UserInputs {
                 user_inputs: vec![UserInputEntry {
+                    as_actor: None,
                     relative_time: 100,
                     input: InputContent::Rich(vec![RichContentBlock::Image {
                         mime_type: "image/png".to_string(),
@@ -873,6 +882,7 @@ timeline:
 
         // This should pass - audio content in user input with audio capability
         let scenario_with_audio = Scenario {
+            participants: Vec::new(),
             name: "audio_test".to_string(),
             tags: vec![],
             terminal_ref: None,
@@ -883,6 +893,7 @@ timeline:
             acp: Some(extended_config),
             timeline: vec![TimelineEvent::UserInputs {
                 user_inputs: vec![UserInputEntry {
+                    as_actor: None,
                     relative_time: 100,
                     input: InputContent::Rich(vec![RichContentBlock::Audio {
                         mime_type: "audio/wav".to_string(),
@@ -929,6 +940,7 @@ timeline:
         };
 
         let scenario = Scenario {
+            participants: Vec::new(),
             name: "sse_test".to_string(),
             tags: vec![],
             terminal_ref: None,
@@ -968,6 +980,7 @@ timeline:
         };
 
         let scenario_no_http = Scenario {
+            participants: Vec::new(),
             name: "http_test".to_string(),
             tags: vec![],
             terminal_ref: None,
@@ -993,6 +1006,7 @@ timeline:
 
         // loadSession enabled but no boundary -> fail
         let scenario_missing_boundary = Scenario {
+            participants: Vec::new(),
             name: "missing_boundary".into(),
             tags: vec![],
             terminal_ref: None,
@@ -1020,6 +1034,7 @@ timeline:
 
         // boundary present but capability disabled -> fail
         let scenario_missing_capability = Scenario {
+            participants: Vec::new(),
             name: "missing_capability".into(),
             tags: vec![],
             terminal_ref: None,
@@ -1056,6 +1071,7 @@ timeline:
 
         // capability enabled and boundary present -> ok
         let scenario_aligned = Scenario {
+            participants: Vec::new(),
             name: "aligned".into(),
             tags: vec![],
             terminal_ref: None,
@@ -1184,6 +1200,7 @@ timeline:
 
         // Valid scenario with supported content types in user input
         let valid_scenario = Scenario {
+            participants: Vec::new(),
             name: "integration_test".to_string(),
             tags: vec![],
             terminal_ref: None,
@@ -1195,6 +1212,7 @@ timeline:
             timeline: vec![
                 TimelineEvent::UserInputs {
                     user_inputs: vec![UserInputEntry {
+                        as_actor: None,
                         relative_time: 100,
                         input: InputContent::Rich(vec![RichContentBlock::Image {
                             mime_type: "image/png".to_string(),
@@ -1222,6 +1240,7 @@ timeline:
 
         // Invalid scenario - uses unsupported audio content in user input
         let invalid_scenario = Scenario {
+            participants: Vec::new(),
             name: "invalid_integration_test".to_string(),
             tags: vec![],
             terminal_ref: None,
@@ -1232,6 +1251,7 @@ timeline:
             acp: Some(acp_config),
             timeline: vec![TimelineEvent::UserInputs {
                 user_inputs: vec![UserInputEntry {
+                    as_actor: None,
                     relative_time: 100,
                     input: InputContent::Rich(vec![RichContentBlock::Audio {
                         mime_type: "audio/wav".to_string(),
@@ -1266,6 +1286,7 @@ timeline:
         };
 
         let scenario_without_image_cap = Scenario {
+            participants: Vec::new(),
             name: "assistant_capabilities_fail".to_string(),
             tags: vec![],
             terminal_ref: None,
@@ -1308,6 +1329,7 @@ timeline:
         assert!(scenario_without_image_cap.validate_acp_requirements().is_err());
 
         let scenario_with_image_cap = Scenario {
+            participants: Vec::new(),
             timeline: vec![
                 TimelineEvent::LlmResponse {
                     meta: None,
@@ -1343,6 +1365,7 @@ timeline:
         use serde_yaml::Value;
 
         let scenario = Scenario {
+            participants: Vec::new(),
             name: "partition".into(),
             tags: vec![],
             terminal_ref: None,
@@ -1471,6 +1494,7 @@ timeline: []
         use model::{AgentFileReadsData, FileReadSpec, TimelineEvent};
 
         let scenario = Scenario {
+            participants: Vec::new(),
             name: "meta_test".to_string(),
             tags: vec![],
             terminal_ref: None,

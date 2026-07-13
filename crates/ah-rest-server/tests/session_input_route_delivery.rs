@@ -172,6 +172,7 @@ async fn e2e_input_route_dispatches_through_session_live() {
         Path(session_id.clone()),
         Json(RunningAgentInputRequest {
             input: AgentInput::Prompt("live prompt".into()),
+            from: None,
         }),
     )
     .await
@@ -220,6 +221,7 @@ async fn e2e_input_route_dispatches_through_session_dormant() {
         Path(session_id.clone()),
         Json(RunningAgentInputRequest {
             input: AgentInput::Prompt("resume me".into()),
+            from: None,
         }),
     )
     .await

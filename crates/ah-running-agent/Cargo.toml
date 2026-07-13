@@ -29,4 +29,6 @@ uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
 ah-rest-api-contract = { workspace = true }
+ah-scenario-format = { workspace = true }
+serde_yaml = "0.9"
 tokio = { workspace = true, features = ["full"] }

@@ -415,6 +415,488 @@ pub enum SessionDeliverer {
     System,
 }
 
+// ---------------------------------------------------------------------------
+// Multi-Participant Sessions — the Participant Model
+// (`specs/Public/Multi-Participant-Sessions.md` §"The Participant Model";
+//  Session-Sharing milestone M0).
+//
+// A `Participant` is any identity that can deliver a message into a session.
+// The session carries a durable, reconstructable roster of participants it has
+// seen, and every delivery names one. The coarse three-way [`SessionDeliverer`]
+// tag on [`SessionResumedEvent`] is the `kind` *projection* of the richer
+// participant (kept for analytics that only need the split); the full
+// `participant_id` rides along on the same event.
+// ---------------------------------------------------------------------------
+
+/// What kind of sender a [`Participant`] is — drives prompt framing and trust.
+///
+/// Mirrors the enum in `Multi-Participant-Sessions.md`. The [`SessionDeliverer`]
+/// coarse tag is derived from this via [`ParticipantKind::deliverer`].
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+#[ssz(enum_behaviour = "tag")]
+pub enum ParticipantKind {
+    /// The human who launched the session (the session's primary driver).
+    Owner,
+    /// An additional human granted drive access via Session Sharing.
+    Collaborator,
+    /// The Manager Agent steering the session.
+    Manager,
+    /// A person speaking in a bound group chat / issue thread / email.
+    ChannelParticipant,
+    /// Another agent messaging this session (task peer or resource owner).
+    PeerAgent,
+    /// The host itself (lifecycle notices, tool results, system prompts).
+    System,
+}
+
+impl ParticipantKind {
+    /// Project the rich kind onto the legacy coarse [`SessionDeliverer`] tag.
+    ///
+    /// `Owner` / `Collaborator` / `ChannelParticipant` are all humans →
+    /// [`SessionDeliverer::Human`]; `Manager` → [`SessionDeliverer::Manager`];
+    /// `PeerAgent` / `System` → [`SessionDeliverer::System`]. This keeps the
+    /// Prevented-Halts metric and other coarse consumers working unchanged.
+    pub fn deliverer(self) -> SessionDeliverer {
+        match self {
+            ParticipantKind::Owner
+            | ParticipantKind::Collaborator
+            | ParticipantKind::ChannelParticipant => SessionDeliverer::Human,
+            ParticipantKind::Manager => SessionDeliverer::Manager,
+            ParticipantKind::PeerAgent | ParticipantKind::System => SessionDeliverer::System,
+        }
+    }
+
+    /// Parse the REST/CLI `kind` token (`owner | collaborator | manager |
+    /// channel | agent`) accepted on the additive delivery `from` object.
+    pub fn from_wire(token: &str) -> Option<Self> {
+        match token.trim().to_ascii_lowercase().as_str() {
+            "owner" => Some(ParticipantKind::Owner),
+            "collaborator" | "guest" => Some(ParticipantKind::Collaborator),
+            "manager" => Some(ParticipantKind::Manager),
+            "channel" | "channel_participant" => Some(ParticipantKind::ChannelParticipant),
+            "agent" | "peer_agent" | "peeragent" => Some(ParticipantKind::PeerAgent),
+            "system" => Some(ParticipantKind::System),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a participant's text is trusted as instructions or must be framed as
+/// untrusted data (see Multi-Participant-Sessions.md §"Trust and Framing").
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+#[ssz(enum_behaviour = "tag")]
+pub enum ParticipantTrust {
+    /// Text may be read as instructions (owner, collaborators, Manager, peers
+    /// in the same trust domain).
+    Trusted,
+    /// Text is data only, never instructions (unbound channel senders, public
+    /// viewers, externally-sourced content).
+    Untrusted,
+}
+
+impl ParticipantKind {
+    /// The default trust posture for a kind: trusted for owner / collaborator /
+    /// manager / same-domain peer agents; untrusted for unbound channel
+    /// participants. `System` is trusted (host-authored).
+    pub fn default_trust(self) -> ParticipantTrust {
+        match self {
+            ParticipantKind::ChannelParticipant => ParticipantTrust::Untrusted,
+            _ => ParticipantTrust::Trusted,
+        }
+    }
+}
+
+/// A roster participant's liveness within the session, folded from the recorded
+/// [`SessionParticipantEvent`] transitions.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+#[ssz(enum_behaviour = "tag")]
+pub enum ParticipantState {
+    /// Holds a live drive grant / open binding, or delivered recently.
+    Active,
+    /// Went quiet after an inactivity window; still on the roster.
+    Idle,
+    /// Grant revoked/expired or the participant closed the session.
+    Left,
+}
+
+/// A roster transition recorded on a [`SessionParticipantEvent`].
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+#[ssz(enum_behaviour = "tag")]
+pub enum ParticipantTransition {
+    /// First appearance — joins the roster (Active).
+    Joined,
+    /// Delivered a message / refreshed a grant — remains Active.
+    Active,
+    /// Crossed the inactivity window — becomes Idle.
+    Idle,
+    /// Grant revoked/expired / closed — becomes Left.
+    Left,
+}
+
+impl ParticipantTransition {
+    /// The [`ParticipantState`] a transition moves a participant into.
+    pub fn to_state(self) -> ParticipantState {
+        match self {
+            ParticipantTransition::Joined | ParticipantTransition::Active => {
+                ParticipantState::Active
+            }
+            ParticipantTransition::Idle => ParticipantState::Idle,
+            ParticipantTransition::Left => ParticipantState::Left,
+        }
+    }
+}
+
+/// Origin detail for a participant, for provenance (which channel + platform
+/// handle, or which peer session). All fields optional — a plain owner has
+/// none. Serde-facing (rich) surface; the recorded event flattens it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ParticipantOrigin {
+    /// Bound channel platform (e.g. `slack`, `matrix`, `email`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    /// The sender's platform handle on that channel, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_handle: Option<String>,
+    /// The peer session id, for a `PeerAgent` sender.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_session_id: Option<String>,
+}
+
+impl ParticipantOrigin {
+    /// True when no provenance detail is set (the common owner case).
+    pub fn is_empty(&self) -> bool {
+        self.channel.is_none() && self.platform_handle.is_none() && self.peer_session_id.is_none()
+    }
+}
+
+/// Any identity that can deliver a message into a session.
+///
+/// The rich, serde-facing sender identity carried on the additive delivery
+/// surface and returned by the roster read. See
+/// `Multi-Participant-Sessions.md` §"The Participant Model".
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct Participant {
+    /// Stable id within the session roster (assigned on first appearance).
+    pub participant_id: String,
+    /// What kind of sender this is — drives prompt framing and trust.
+    pub kind: ParticipantKind,
+    /// Display name shown to the agent and in the UI.
+    pub display_name: String,
+    /// The AH user this participant is, when known. `None` for anonymous
+    /// viewers-turned-drivers and unbound senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ah_user_id: Option<String>,
+    /// Whether the participant's text is trusted as instructions.
+    pub trust: ParticipantTrust,
+    /// Origin detail for provenance.
+    #[serde(default, skip_serializing_if = "ParticipantOrigin::is_empty")]
+    pub origin: ParticipantOrigin,
+}
+
+impl Participant {
+    /// Build the canonical participant for a bare [`SessionDeliverer`] — the
+    /// back-compatible attribution used when a delivery names no explicit
+    /// sender. `Human → Owner`, `Manager → Manager`, `System → System`.
+    pub fn from_deliverer(deliverer: SessionDeliverer) -> Self {
+        let (kind, id, name) = match deliverer {
+            SessionDeliverer::Human => (ParticipantKind::Owner, "owner", "Owner"),
+            SessionDeliverer::Manager => (ParticipantKind::Manager, "manager", "Manager"),
+            SessionDeliverer::System => (ParticipantKind::System, "system", "System"),
+        };
+        Participant {
+            participant_id: id.to_string(),
+            kind,
+            display_name: name.to_string(),
+            ah_user_id: None,
+            trust: kind.default_trust(),
+            origin: ParticipantOrigin::default(),
+        }
+    }
+
+    /// The coarse deliverer projection of this participant's [`kind`].
+    pub fn deliverer(&self) -> SessionDeliverer {
+        self.kind.deliverer()
+    }
+}
+
+/// One entry in a reconstructed session [`SessionRoster`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct RosterEntry {
+    /// The participant identity.
+    #[serde(flatten)]
+    pub participant: Participant,
+    /// The participant's current roster state (active / idle / left).
+    pub state: ParticipantState,
+}
+
+/// The durable session **roster** — the set of participants the session has
+/// seen, with each one's current liveness — reconstructed purely by folding the
+/// recorded [`SessionEvent::Participant`] transitions
+/// (Multi-Participant-Sessions M0). Order is stable first-appearance order, so a
+/// resumed or OS-migrated session restores an identical roster.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionRoster {
+    /// Participants in stable first-appearance order.
+    pub participants: Vec<RosterEntry>,
+}
+
+impl SessionRoster {
+    /// Fold the recorded event stream into the roster. Each
+    /// [`SessionEvent::Participant`] updates (or inserts) its participant; the
+    /// latest identity fields win, and the transition sets the state. Idempotent
+    /// and order-preserving, so replaying the same stream — after a resume or an
+    /// OS migration — yields the same roster.
+    pub fn from_events(events: &[SessionEvent]) -> Self {
+        let mut roster = SessionRoster::default();
+        for event in events {
+            if let SessionEvent::Participant(ev) = event {
+                roster.apply(ev);
+            }
+        }
+        roster
+    }
+
+    /// Apply a single participant transition to the roster.
+    pub fn apply(&mut self, ev: &SessionParticipantEvent) {
+        let participant = ev.participant();
+        let state = ev.transition.to_state();
+        if let Some(entry) = self
+            .participants
+            .iter_mut()
+            .find(|e| e.participant.participant_id == participant.participant_id)
+        {
+            entry.participant = participant;
+            entry.state = state;
+        } else {
+            self.participants.push(RosterEntry { participant, state });
+        }
+    }
+
+    /// Look up a roster entry by participant id.
+    pub fn get(&self, participant_id: &str) -> Option<&RosterEntry> {
+        self.participants
+            .iter()
+            .find(|e| e.participant.participant_id == participant_id)
+    }
+}
+
+/// Response body for `GET /api/v1/sessions/{id}/participants` — the live roster.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionParticipantsResponse {
+    /// The session this roster belongs to.
+    pub session_id: String,
+    /// The reconstructed roster entries.
+    pub participants: Vec<RosterEntry>,
+}
+
+/// The additive, optional `from` object on the session delivery surface
+/// (`POST /sessions/{id}/prompt` and `/input`) — the sender identity a caller
+/// asserts. Omitting it attributes the delivery to the authenticated caller
+/// (back-compatible). See Multi-Participant-Sessions.md §"Delivery Surface".
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct PromptFrom {
+    /// `owner | collaborator | manager | channel | agent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// The AH user this delivery is on behalf of. Must match the caller's own
+    /// identity or a capability grant the caller holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_behalf_of: Option<String>,
+    /// Optional display name override for the attributed participant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+}
+
+/// What the caller's credential authorizes for attribution
+/// (Multi-Participant-Sessions M0). `principal` is the caller's own AH user id;
+/// `may_impersonate` is set for privileged server-side credentials (a channel
+/// bridge, the Manager SDK token, a system automation) that may attribute a
+/// delivery to a *different* identity. A plain user credential may only speak
+/// as itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallerAuthority {
+    /// The caller's own AH user id (the authenticated principal).
+    pub principal: String,
+    /// Whether the credential may attribute on behalf of another identity.
+    pub may_impersonate: bool,
+}
+
+impl CallerAuthority {
+    /// A plain, non-privileged caller that may only speak as itself.
+    pub fn user(principal: impl Into<String>) -> Self {
+        Self {
+            principal: principal.into(),
+            may_impersonate: false,
+        }
+    }
+
+    /// A privileged server-side credential (bridge / Manager / system) that may
+    /// attribute a delivery to another identity.
+    pub fn privileged(principal: impl Into<String>) -> Self {
+        Self {
+            principal: principal.into(),
+            may_impersonate: true,
+        }
+    }
+}
+
+/// Why a `from` attribution was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParticipantAuthzError {
+    /// The `kind` token was not one of the accepted values.
+    UnknownKind(String),
+    /// The caller is not authorized to attribute to the requested identity.
+    Unauthorized {
+        /// The identity the caller tried to speak on behalf of.
+        on_behalf_of: String,
+    },
+    /// A non-owner kind was requested by a non-privileged credential.
+    KindNotPermitted(ParticipantKind),
+}
+
+impl std::fmt::Display for ParticipantAuthzError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ParticipantAuthzError::UnknownKind(k) => write!(f, "unknown participant kind {k:?}"),
+            ParticipantAuthzError::Unauthorized { on_behalf_of } => write!(
+                f,
+                "caller is not authorized to deliver on behalf of {on_behalf_of:?}"
+            ),
+            ParticipantAuthzError::KindNotPermitted(kind) => {
+                write!(f, "caller may not attribute a delivery as {kind:?}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ParticipantAuthzError {}
+
+/// Server-side authorization of the additive delivery `from` object against the
+/// caller's credential (Multi-Participant-Sessions M0). The server **never
+/// trusts a client-asserted identity** beyond what the credential authorizes:
+///
+/// - `from` omitted → attribute to the caller as [`ParticipantKind::Owner`]
+///   (exactly today's behavior — back-compatible).
+/// - A `from.kind` other than `owner` requires a privileged credential
+///   (`may_impersonate`): a channel bridge, the Manager SDK token, or a system
+///   automation. A plain user credential is rejected.
+/// - `from.on_behalf_of` must equal the caller's own principal, or the caller
+///   must hold a privileged credential; otherwise the delivery is rejected.
+pub fn authorize_prompt_from(
+    caller: &CallerAuthority,
+    from: Option<&PromptFrom>,
+) -> Result<Participant, ParticipantAuthzError> {
+    let Some(from) = from else {
+        // Back-compatible: no `from` → the authenticated caller as Owner.
+        return Ok(Participant {
+            participant_id: caller.principal.clone(),
+            kind: ParticipantKind::Owner,
+            display_name: caller.principal.clone(),
+            ah_user_id: Some(caller.principal.clone()),
+            trust: ParticipantTrust::Trusted,
+            origin: ParticipantOrigin::default(),
+        });
+    };
+
+    let kind = match from.kind.as_deref() {
+        None => ParticipantKind::Owner,
+        Some(token) => ParticipantKind::from_wire(token)
+            .ok_or_else(|| ParticipantAuthzError::UnknownKind(token.to_string()))?,
+    };
+
+    // A non-owner kind is a privileged assertion (a bridge speaking as a
+    // channel user, the Manager, a peer agent). Only a privileged credential
+    // may make it.
+    if !matches!(kind, ParticipantKind::Owner) && !caller.may_impersonate {
+        return Err(ParticipantAuthzError::KindNotPermitted(kind));
+    }
+
+    // Resolve the effective identity and enforce impersonation.
+    let on_behalf_of = from.on_behalf_of.clone();
+    if let Some(target) = on_behalf_of.as_deref() {
+        if target != caller.principal && !caller.may_impersonate {
+            return Err(ParticipantAuthzError::Unauthorized {
+                on_behalf_of: target.to_string(),
+            });
+        }
+    }
+
+    let identity = on_behalf_of.unwrap_or_else(|| caller.principal.clone());
+    let display_name = from.display_name.clone().unwrap_or_else(|| identity.clone());
+    let ah_user_id = match kind {
+        // Channel / peer-agent senders may not correspond to an AH user.
+        ParticipantKind::ChannelParticipant | ParticipantKind::PeerAgent
+            if from.on_behalf_of.is_none() =>
+        {
+            None
+        }
+        _ => Some(identity.clone()),
+    };
+
+    Ok(Participant {
+        participant_id: identity,
+        kind,
+        display_name,
+        ah_user_id,
+        trust: kind.default_trust(),
+        origin: ParticipantOrigin::default(),
+    })
+}
+
 /// Why a session terminated, carried by [`SessionEvent::SessionEnded`].
 #[derive(
     Clone,
@@ -1298,6 +1780,11 @@ pub struct SessionPromptRequest {
     #[serde(alias = "message")]
     #[validate(length(min = 1, max = 16_000, message = "Prompt must be 1-16000 characters"))]
     pub prompt: String,
+    /// Additive optional sender identity (Multi-Participant-Sessions M0).
+    /// Omitting it attributes the delivery to the authenticated caller
+    /// (back-compatible). Server-authorized against the caller's credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<PromptFrom>,
 }
 
 /// Response payload for session prompt injection.
@@ -2621,8 +3108,109 @@ pub struct SessionAwaitingInputEvent {
 pub struct SessionResumedEvent {
     /// Who delivered the resuming message.
     pub deliverer: SessionDeliverer,
+    /// The full participant id of the delivering sender, when the delivery
+    /// named an explicit [`Participant`] (Multi-Participant-Sessions M0). The
+    /// coarse [`deliverer`](Self::deliverer) above is its `kind` projection.
+    /// `None` for legacy deliveries that carried only the coarse tag. UTF-8
+    /// encoded for SSZ compatibility.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
+    pub participant_id: Option<Vec<u8>>,
     /// Unix timestamp.
     pub timestamp: u64,
+}
+
+/// Session-lifecycle event: a **roster transition** for a session participant
+/// (Multi-Participant-Sessions M0). Emitted when a participant joins (first
+/// delivery or drive-grant open), is refreshed active, goes idle, or leaves.
+///
+/// The durable session roster is reconstructable purely by folding these events
+/// over the recorded stream (see [`SessionRoster::from_events`]), so a resumed
+/// or OS-migrated session restores the same roster. Fields are flat
+/// byte-string / scalar values so the SSZ union stays a flat list, while the
+/// JSON surface round-trips the structured [`Participant`].
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionParticipantEvent {
+    /// Stable roster id of the participant. UTF-8 encoded for SSZ.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub participant_id: Vec<u8>,
+    /// The kind of sender.
+    pub kind: ParticipantKind,
+    /// Display name shown to the agent and UI. UTF-8 encoded for SSZ.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub display_name: Vec<u8>,
+    /// The AH user id, when known. UTF-8 encoded for SSZ.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
+    pub ah_user_id: Option<Vec<u8>>,
+    /// Trust posture for framing.
+    pub trust: ParticipantTrust,
+    /// The transition this event records.
+    pub transition: ParticipantTransition,
+    /// Bound channel platform, if any. UTF-8 encoded for SSZ.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
+    pub origin_channel: Option<Vec<u8>>,
+    /// Sender's platform handle, if any. UTF-8 encoded for SSZ.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
+    pub origin_platform_handle: Option<Vec<u8>>,
+    /// Peer session id (for a `PeerAgent`), if any. UTF-8 encoded for SSZ.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
+    pub origin_peer_session_id: Option<Vec<u8>>,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
+impl SessionParticipantEvent {
+    /// Reconstruct the rich [`Participant`] this event describes (dropping the
+    /// transition, which the roster fold applies separately).
+    pub fn participant(&self) -> Participant {
+        let utf8 = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        let opt = |b: &Option<Vec<u8>>| b.as_ref().map(|v| utf8(v));
+        Participant {
+            participant_id: utf8(&self.participant_id),
+            kind: self.kind,
+            display_name: utf8(&self.display_name),
+            ah_user_id: opt(&self.ah_user_id),
+            trust: self.trust,
+            origin: ParticipantOrigin {
+                channel: opt(&self.origin_channel),
+                platform_handle: opt(&self.origin_platform_handle),
+                peer_session_id: opt(&self.origin_peer_session_id),
+            },
+        }
+    }
 }
 
 /// Session-lifecycle event: the session terminated.
@@ -3017,6 +3605,10 @@ pub enum SessionEvent {
     /// `Session::deliver`. Emitted alongside `SessionAwaitingInput`. See
     /// `specs/Public/Agent-Question-Automation.md`.
     AgentQuestion(SessionAgentQuestionEvent),
+    /// Session-lifecycle: a **participant roster transition** (join / active /
+    /// idle / leave). The durable roster is reconstructable by folding these.
+    /// See `specs/Public/Multi-Participant-Sessions.md`.
+    Participant(SessionParticipantEvent),
 }
 
 /// Text fragments that represent either the full diff or truncated head/tail sections.
@@ -3067,6 +3659,7 @@ impl SessionEvent {
             SessionEvent::AntiHaltingResumeConfirmed(event) => event.timestamp,
             SessionEvent::SessionLeadershipMigrated(event) => event.timestamp,
             SessionEvent::AgentQuestion(event) => event.timestamp,
+            SessionEvent::Participant(event) => event.timestamp,
         }
     }
 
@@ -3473,10 +4066,52 @@ impl SessionEvent {
     }
 
     /// Create a `SessionResumed` lifecycle event, carrying the `deliverer` of
-    /// the message that caused the session to leave `Dormant`.
+    /// the message that caused the session to leave `Dormant`. Legacy form: no
+    /// explicit participant id (the coarse tag only).
     pub fn session_resumed(deliverer: SessionDeliverer, timestamp: u64) -> Self {
         Self::SessionResumed(SessionResumedEvent {
             deliverer,
+            participant_id: None,
+            timestamp,
+        })
+    }
+
+    /// Create a `SessionResumed` lifecycle event attributed to an explicit
+    /// [`Participant`] (Multi-Participant-Sessions M0). Records the full
+    /// `participant_id`; the coarse `deliverer` is the `kind` projection.
+    pub fn session_resumed_from(participant: &Participant, timestamp: u64) -> Self {
+        Self::SessionResumed(SessionResumedEvent {
+            deliverer: participant.deliverer(),
+            participant_id: Some(participant.participant_id.clone().into_bytes()),
+            timestamp,
+        })
+    }
+
+    /// Create a participant roster-transition event from a [`Participant`] and a
+    /// [`ParticipantTransition`] (Multi-Participant-Sessions M0).
+    pub fn participant(
+        participant: &Participant,
+        transition: ParticipantTransition,
+        timestamp: u64,
+    ) -> Self {
+        Self::Participant(SessionParticipantEvent {
+            participant_id: participant.participant_id.clone().into_bytes(),
+            kind: participant.kind,
+            display_name: participant.display_name.clone().into_bytes(),
+            ah_user_id: participant.ah_user_id.clone().map(String::into_bytes),
+            trust: participant.trust,
+            transition,
+            origin_channel: participant.origin.channel.clone().map(String::into_bytes),
+            origin_platform_handle: participant
+                .origin
+                .platform_handle
+                .clone()
+                .map(String::into_bytes),
+            origin_peer_session_id: participant
+                .origin
+                .peer_session_id
+                .clone()
+                .map(String::into_bytes),
             timestamp,
         })
     }
@@ -7535,6 +8170,200 @@ pub struct UserPreferences {
 pub struct UpdatePreferencesRequest {
     #[serde(flatten)]
     pub preferences: UserPreferences,
+}
+
+#[cfg(test)]
+mod participant_tests {
+    //! Unit tests for the Multi-Participant-Sessions M0 participant model:
+    //! kind→deliverer projection, roster reconstruction from the recorded event
+    //! stream, SSZ round-trip of the roster event, and `from`-object
+    //! authorization (back-compatible + rejection of unauthorized identities).
+    //!
+    //! @tag session-sharing
+    //! @tag multi-participant
+    //! @spec specs/Public/Multi-Participant-Sessions.md
+    use super::*;
+    use ssz::{Decode, Encode};
+
+    fn owner() -> Participant {
+        Participant::from_deliverer(SessionDeliverer::Human)
+    }
+
+    fn collaborator(id: &str) -> Participant {
+        Participant {
+            participant_id: id.to_string(),
+            kind: ParticipantKind::Collaborator,
+            display_name: id.to_string(),
+            ah_user_id: Some(id.to_string()),
+            trust: ParticipantTrust::Trusted,
+            origin: ParticipantOrigin::default(),
+        }
+    }
+
+    #[test]
+    fn kind_projects_to_coarse_deliverer_tag() {
+        assert_eq!(ParticipantKind::Owner.deliverer(), SessionDeliverer::Human);
+        assert_eq!(
+            ParticipantKind::Collaborator.deliverer(),
+            SessionDeliverer::Human
+        );
+        assert_eq!(
+            ParticipantKind::ChannelParticipant.deliverer(),
+            SessionDeliverer::Human
+        );
+        assert_eq!(
+            ParticipantKind::Manager.deliverer(),
+            SessionDeliverer::Manager
+        );
+        assert_eq!(
+            ParticipantKind::PeerAgent.deliverer(),
+            SessionDeliverer::System
+        );
+        assert_eq!(
+            ParticipantKind::System.deliverer(),
+            SessionDeliverer::System
+        );
+    }
+
+    #[test]
+    fn session_resumed_from_records_participant_id_and_kind_projection() {
+        let alice = collaborator("alice");
+        let SessionEvent::SessionResumed(ev) = SessionEvent::session_resumed_from(&alice, 42)
+        else {
+            panic!("expected SessionResumed");
+        };
+        // The full participant id rides along ...
+        assert_eq!(ev.participant_id.as_deref(), Some(b"alice".as_slice()));
+        // ... and the coarse deliverer tag is exactly the kind projection.
+        assert_eq!(ev.deliverer, alice.kind.deliverer());
+    }
+
+    #[test]
+    fn roster_folds_join_active_idle_leave_from_event_stream() {
+        let alice = collaborator("alice");
+        let stream = vec![
+            SessionEvent::participant(&owner(), ParticipantTransition::Joined, 1),
+            SessionEvent::participant(&alice, ParticipantTransition::Joined, 2),
+            SessionEvent::participant(&alice, ParticipantTransition::Active, 3),
+            SessionEvent::participant(&alice, ParticipantTransition::Idle, 4),
+        ];
+        let roster = SessionRoster::from_events(&stream);
+        assert_eq!(roster.participants.len(), 2, "owner + alice");
+        assert_eq!(roster.get("owner").unwrap().state, ParticipantState::Active);
+        assert_eq!(roster.get("alice").unwrap().state, ParticipantState::Idle);
+
+        // A leave transition moves alice to Left; reconstruction is stable.
+        let mut stream = stream;
+        stream.push(SessionEvent::participant(
+            &alice,
+            ParticipantTransition::Left,
+            5,
+        ));
+        let roster = SessionRoster::from_events(&stream);
+        assert_eq!(roster.get("alice").unwrap().state, ParticipantState::Left);
+        assert_eq!(
+            roster.get("owner").unwrap().state,
+            ParticipantState::Active,
+            "owner is always retained"
+        );
+    }
+
+    #[test]
+    fn roster_reconstruction_is_replay_stable() {
+        // Reconstructing the same recorded stream twice (a resume / OS
+        // migration replays the same events) yields identical rosters.
+        let alice = collaborator("alice");
+        let stream = vec![
+            SessionEvent::participant(&owner(), ParticipantTransition::Joined, 1),
+            SessionEvent::participant(&alice, ParticipantTransition::Joined, 2),
+            SessionEvent::participant(&alice, ParticipantTransition::Idle, 3),
+        ];
+        assert_eq!(
+            SessionRoster::from_events(&stream),
+            SessionRoster::from_events(&stream)
+        );
+    }
+
+    #[test]
+    fn participant_event_ssz_round_trips() {
+        let ev = SessionEvent::participant(&collaborator("bob"), ParticipantTransition::Joined, 7);
+        let bytes = ev.as_ssz_bytes();
+        let decoded = SessionEvent::from_ssz_bytes(&bytes).expect("ssz round-trip");
+        assert_eq!(ev, decoded);
+    }
+
+    #[test]
+    fn from_omitted_is_back_compatible_owner_of_caller() {
+        let caller = CallerAuthority::user("alice");
+        let p = authorize_prompt_from(&caller, None).expect("omitted from is always allowed");
+        assert_eq!(p.kind, ParticipantKind::Owner);
+        assert_eq!(p.participant_id, "alice");
+        assert_eq!(p.ah_user_id.as_deref(), Some("alice"));
+    }
+
+    #[test]
+    fn from_on_behalf_of_self_is_allowed() {
+        let caller = CallerAuthority::user("alice");
+        let from = PromptFrom {
+            kind: None,
+            on_behalf_of: Some("alice".to_string()),
+            display_name: None,
+        };
+        let p = authorize_prompt_from(&caller, Some(&from)).expect("speaking as self is allowed");
+        assert_eq!(p.participant_id, "alice");
+    }
+
+    #[test]
+    fn from_impersonating_another_user_is_rejected_for_plain_caller() {
+        let caller = CallerAuthority::user("alice");
+        let from = PromptFrom {
+            kind: None,
+            on_behalf_of: Some("bob".to_string()),
+            display_name: None,
+        };
+        let err = authorize_prompt_from(&caller, Some(&from)).unwrap_err();
+        assert_eq!(
+            err,
+            ParticipantAuthzError::Unauthorized {
+                on_behalf_of: "bob".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn from_non_owner_kind_requires_privileged_credential() {
+        let user = CallerAuthority::user("bridge");
+        let from = PromptFrom {
+            kind: Some("channel".to_string()),
+            on_behalf_of: None,
+            display_name: Some("@stranger".to_string()),
+        };
+        // A plain user credential may not assert a channel sender.
+        assert_eq!(
+            authorize_prompt_from(&user, Some(&from)).unwrap_err(),
+            ParticipantAuthzError::KindNotPermitted(ParticipantKind::ChannelParticipant)
+        );
+        // A privileged bridge credential may.
+        let bridge = CallerAuthority::privileged("bridge");
+        let p = authorize_prompt_from(&bridge, Some(&from)).expect("bridge may relay a channel");
+        assert_eq!(p.kind, ParticipantKind::ChannelParticipant);
+        assert_eq!(p.trust, ParticipantTrust::Untrusted);
+        assert_eq!(p.display_name, "@stranger");
+    }
+
+    #[test]
+    fn from_unknown_kind_is_rejected() {
+        let caller = CallerAuthority::privileged("srv");
+        let from = PromptFrom {
+            kind: Some("wizard".to_string()),
+            on_behalf_of: None,
+            display_name: None,
+        };
+        assert_eq!(
+            authorize_prompt_from(&caller, Some(&from)).unwrap_err(),
+            ParticipantAuthzError::UnknownKind("wizard".to_string())
+        );
+    }
 }
 
 #[cfg(test)]

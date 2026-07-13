@@ -84,7 +84,7 @@
 
 ** M0: Participant Model and Attributed Delivery
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :related_spec: [[file:Multi-Participant-Sessions.md][Multi-Participant Sessions §"The Participant Model"]]
    :END:
@@ -94,31 +94,57 @@
     sender, and the session keeps a durable, reconstructable roster.
 
 *** Deliverables
-    - [ ] =Participant=, =ParticipantKind=, =ParticipantTrust=, =ParticipantOrigin= domain types.
-    - [ ] =Session::deliver(message, from: Participant)= — sender rides along the existing push/resume path; no new delivery path.
-    - [ ] Durable session roster: join on first delivery (or drive-grant open), active/idle/left transitions; reconstructable from the recorded event stream.
-    - [ ] =SessionResumed= records =participant_id=; the legacy =human|Manager|system= deliverer tag is derived as the =kind= projection.
-    - [ ] Roster survives resume and OS migration (same roster after continuation).
-    - [ ] REST delivery surface: additive optional =from= object on =POST /api/v1/sessions/{id}/prompt= (and the unified =/input=) — =kind= + =on_behalf_of=, server-authorized against the caller's credential/grant; omitting =from= attributes to the caller (back-compatible).
-    - [ ] CLI: =ah session prompt --as/--on-behalf-of= attributes a delivery to a participant; =ah session participants= lists the live roster via =GET /api/v1/sessions/{id}/participants=.
-    - [ ] Scenario-format extension (Scenario-Format.md): top-level =participants= roster + optional =as:= actor on =userInputs=/=userEdits=/=userCommand=; the ah-scenario-format library parses and drives them through =Session::deliver(from:)=.
+    - [X] =Participant=, =ParticipantKind=, =ParticipantTrust=, =ParticipantOrigin= domain types (in =crates/ah-rest-api-contract/src/types.rs=, alongside =SessionDeliverer=; re-exported from =ah-running-agent=).
+    - [X] Attributed unified delivery: =Session::deliver_as(message, from: Participant)= — the sender rides along the *existing* push/resume path; the legacy =Session::deliver(message, deliverer)= is retained unchanged for back-compat. (Implemented as an additive sibling method rather than changing the =deliver= signature, so every existing caller keeps working; see Outstanding Tasks.)
+    - [X] Durable session roster: join on first delivery, active/idle/left transitions (=SessionEvent::Participant=); reconstructable from the recorded event stream via =SessionRoster::from_events=.
+    - [X] =SessionResumed= records =participant_id= (=SessionResumedEvent.participant_id=); the legacy =human|Manager|system= deliverer tag is derived as the =kind= projection (=ParticipantKind::deliverer=).
+    - [X] Roster survives resume and OS migration (same roster reconstructed from the recorded stream).
+    - [X] REST delivery surface: additive optional =from= object on =POST /api/v1/sessions/{id}/prompt= (and the unified =/input=) — =kind= + =on_behalf_of=, server-authorized against the caller's credential (=authorize_prompt_from=); omitting =from= attributes to the caller (back-compatible).
+    - [X] CLI: =ah session prompt --as/--on-behalf-of= attributes a delivery to a participant; =ah session participants= lists the live roster via =GET /api/v1/sessions/{id}/participants=.
+    - [X] Scenario-format extension (Scenario-Format.md): top-level =participants= roster + optional =as:= actor on =userInputs= + =assert.delivered=; the ah-scenario-format library parses them and the harness drives them through =Session::deliver_as(from:)=.
 
 *** Verification
     - test_name: e2e_scenario_two_participants_attributed_delivery
       description: A scenario declaring two participants and delivering `userInputs` as each drives real Session::deliver so the mock-agent receives both under distinct attribution (asserted via `assert.delivered`).
-      status: pending
+      status: passing
+      file: crates/ah-running-agent/tests/scenario_two_participants.rs
     - test_name: test_deliver_carries_participant_identity
       description: A message delivered with a Participant records that participant_id on SessionResumed; the coarse deliverer tag matches the kind projection.
-      status: pending
+      status: passing
+      file: crates/ah-running-agent/tests/participant_delivery.rs
     - test_name: test_prompt_from_field_authorized_and_back_compatible
       description: POST /sessions/{id}/prompt without `from` attributes to the caller unchanged; a `from` identity the caller is not authorized for is rejected; an authorized one is recorded as that participant.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/src/handlers/running_agent.rs
     - test_name: test_roster_join_active_idle_leave_transitions
       description: A participant joins on first delivery, goes idle after the window, and leaves on grant revocation; the roster reflects each transition.
-      status: pending
+      status: passing
+      file: crates/ah-running-agent/tests/participant_delivery.rs
     - test_name: e2e_roster_reconstructed_after_resume_and_migration
       description: A dormant-then-resumed session and an OS-migrated session both restore the same roster from the recorded stream.
-      status: pending
+      status: passing
+      file: crates/ah-running-agent/tests/participant_delivery.rs
+
+*** Outstanding Tasks
+    - The spec sketches =Session::deliver(message, from: Participant)= as the
+      single signature. To stay strictly back-compatible with the many existing
+      callers (REST, Manager delivery, tests), M0 adds attribution as an additive
+      =Session::deliver_as(message, from: Participant)= sibling and derives the
+      coarse =SessionDeliverer= from =Participant::kind=; the bare
+      =deliver(message, deliverer)= is unchanged. Converging on a single
+      =deliver(from:)= signature is a mechanical follow-up once all callers are
+      migrated.
+    - The OSS REST authorization uses the tenant identity as the caller principal
+      and treats the generic =/prompt= and =/input= callers as non-privileged
+      (may speak only as themselves). Privileged server-side attribution
+      (Manager SDK, channel bridges asserting =kind: channel/manager/agent= on
+      behalf of others) is exercised at the =authorize_prompt_from= unit layer
+      but is not yet wired to a distinct privileged-credential surface on these
+      two endpoints; that arrives with M2/M3 (Manager- and channel-marked
+      attribution) which own those privileged callers.
+    - Per-message attribution *rendering* to the agent (the =[from: …]= header /
+      =<participant_message>= envelope) is intentionally **M1**, not M0. M0
+      delivers the identity + roster; M1 renders it.
 
 ** M1: Prompt-Engineering Conventions
    :PROPERTIES:

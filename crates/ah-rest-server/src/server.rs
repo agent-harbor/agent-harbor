@@ -932,6 +932,10 @@ impl Server {
                 "/sessions/:id/prompt",
                 post(handlers::sessions::prompt_session),
             )
+            .route(
+                "/sessions/:id/participants",
+                get(handlers::sessions::get_session_participants),
+            )
             // SC32 RunningAgent — typed input, model selection, permission responses
             .route(
                 "/sessions/:id/input",

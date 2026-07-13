@@ -586,6 +586,17 @@ where
                     ts: datetime_ts,
                 }
             }
+            ah_rest_api_contract::SessionEvent::Participant(event) => SessionEvent::Log {
+                level: LogLevel::Info,
+                message: format!(
+                    "participant {} ({}): {:?}",
+                    String::from_utf8_lossy(&event.display_name),
+                    String::from_utf8_lossy(&event.participant_id),
+                    event.transition
+                ),
+                tool_execution_id: None,
+                ts: datetime_ts,
+            },
         }
     }
 }

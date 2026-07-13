@@ -16,6 +16,11 @@ pub struct Scenario {
     pub terminal_ref: Option<String>,
     /// Optional natural-language description used for fuzzy matching.
     pub initial_prompt: Option<String>,
+    /// Multi-Participant-Sessions M0: the top-level participant roster. Each
+    /// entry declares an actor a `userInputs` / `userEdits` / `userCommand`
+    /// event can be delivered `as:`. Empty in a solo-owner scenario.
+    #[serde(default)]
+    pub participants: Vec<ScenarioParticipant>,
     pub repo: Option<RepoConfig>,
     pub ah: Option<AhConfig>,
     pub server: Option<ServerConfig>,
@@ -506,6 +511,31 @@ pub fn validate_acp_config(acp: &AcpConfig) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+/// A declared participant in a multi-participant scenario
+/// (Multi-Participant-Sessions M0). Referenced by the optional `as:` actor on
+/// `userInputs` / `userEdits` / `userCommand` events; the harness maps each to a
+/// `Participant` and drives delivery through `Session::deliver(from:)`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScenarioParticipant {
+    /// Stable roster id used by an event's `as:` actor.
+    pub id: String,
+    /// Participant kind: `owner | collaborator | manager | channel | agent |
+    /// human`. Defaults to `owner` when omitted.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// Display name shown to the agent / UI (defaults to `id`). Spec field is
+    /// `display`; `displayName` is accepted as an alias.
+    #[serde(default, rename = "display", alias = "displayName")]
+    pub display_name: Option<String>,
+    /// Trust posture: `trusted | untrusted` (defaults follow the kind).
+    #[serde(default)]
+    pub trust: Option<String>,
+    /// The AH user id this participant maps to, when known.
+    #[serde(default)]
+    pub ah_user_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1106,6 +1136,22 @@ pub struct AssertionData {
     pub git: Option<GitAssertions>,
     pub acp: Option<AcpAssertions>,
     pub channel_outbound: Option<ChannelOutboundAssertion>,
+    /// Multi-Participant-Sessions M0: assert that a message was delivered to the
+    /// agent under a specific participant attribution.
+    pub delivered: Option<DeliveredAssertion>,
+}
+
+/// Assertion that a message was delivered into the session attributed to a
+/// specific participant (Multi-Participant-Sessions M0). Drives the
+/// `assert.delivered` scenario check.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveredAssertion {
+    /// The participant id the delivery must be attributed to.
+    pub from: String,
+    /// A substring the delivered message must contain (optional).
+    #[serde(default)]
+    pub contains: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1180,6 +1226,11 @@ pub struct UserInputEntry {
     pub input: InputContent,
     #[serde(default)]
     pub target: Option<String>,
+    /// Multi-Participant-Sessions M0: the participant id this input is delivered
+    /// `as:`. Must match a `participants` roster entry. When omitted the input
+    /// is attributed to the session owner (back-compatible).
+    #[serde(default, rename = "as")]
+    pub as_actor: Option<String>,
     #[serde(rename = "_meta")]
     pub meta: Option<serde_yaml::Value>,
     #[serde(rename = "expectedResponse")]

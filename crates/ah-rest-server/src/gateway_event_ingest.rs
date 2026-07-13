@@ -346,5 +346,6 @@ pub fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::AntiHaltingResumeConfirmed(_) => "anti_halting_resume_confirmed",
         SessionEvent::SessionLeadershipMigrated(_) => "session_leadership_migrated",
         SessionEvent::AgentQuestion(_) => "agent_question",
+        SessionEvent::Participant(_) => "participant",
     }
 }

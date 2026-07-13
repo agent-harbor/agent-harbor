@@ -767,6 +767,7 @@ mod tests {
             tags: vec![],
             terminal_ref: None,
             initial_prompt: None,
+            participants: vec![],
             repo: None,
             ah: None,
             server: None,

@@ -172,6 +172,12 @@ pub fn session_event_to_notification(
             evt.kind,
             bytes_to_string(&evt.prompt)
         )),
+        ApiSessionEvent::Participant(evt) => agent_chunk(&format!(
+            "[participant {:?}] {} ({})",
+            evt.transition,
+            bytes_to_string(&evt.display_name),
+            bytes_to_string(&evt.participant_id)
+        )),
     };
 
     SessionNotification {
@@ -1180,6 +1186,15 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "prompt": bytes_to_string(&evt.prompt),
             "options": serde_json::from_slice::<serde_json::Value>(&evt.options_json)
                 .unwrap_or(serde_json::Value::Array(vec![])),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::Participant(evt) => json!({
+            "type": "participant",
+            "participantId": bytes_to_string(&evt.participant_id),
+            "kind": evt.kind,
+            "displayName": bytes_to_string(&evt.display_name),
+            "trust": evt.trust,
+            "transition": evt.transition,
             "timestamp": evt.timestamp,
         }),
     }

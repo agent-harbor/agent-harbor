@@ -44,7 +44,10 @@ pub use ah_domain_types::SessionLiveness;
 // and `SessionStatus` themselves are intentionally NOT re-exported here because
 // this crate already binds `SessionEvent` to `ah_core::SessionEvent` in the
 // `RunningAgent` trait; refer to them as `ah_rest_api_contract::SessionEvent`.
-pub use ah_rest_api_contract::{SessionDeliverer, SessionEndOutcome};
+pub use ah_rest_api_contract::{
+    Participant, ParticipantKind, ParticipantOrigin, ParticipantState, ParticipantTransition,
+    ParticipantTrust, RosterEntry, SessionDeliverer, SessionEndOutcome, SessionRoster,
+};
 
 use std::sync::Arc;
 

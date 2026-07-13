@@ -1051,6 +1051,16 @@ impl RestClient {
         self.post(&url, request).await
     }
 
+    /// List the live participant roster for a session
+    /// (`GET /api/v1/sessions/{id}/participants`, Multi-Participant-Sessions M0).
+    pub async fn session_participants(
+        &self,
+        session_id: &str,
+    ) -> RestClientResult<ah_rest_api_contract::SessionParticipantsResponse> {
+        let url = format!("/api/v1/sessions/{}/participants", session_id);
+        self.get(&url).await
+    }
+
     // ----------------------------------------------------------------
     // SC32 RunningAgent endpoints
     //

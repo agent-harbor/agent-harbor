@@ -490,6 +490,15 @@ impl AgentStatusArgs {
                     timestamp, e.kind, prompt, request
                 );
             }
+            SessionEvent::Participant(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let name = String::from_utf8_lossy(&e.display_name);
+                let id = String::from_utf8_lossy(&e.participant_id);
+                println!(
+                    "[{}] PARTICIPANT {:?} ({}, id {}, {:?})",
+                    timestamp, e.transition, name, id, e.kind
+                );
+            }
         }
     }
 }
