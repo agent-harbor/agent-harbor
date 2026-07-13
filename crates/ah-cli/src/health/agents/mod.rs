@@ -34,7 +34,7 @@ pub async fn collect_agent_health(supported_agents: Option<&[String]>) -> Vec<Ag
 
     let futures = agents_to_check.into_iter().map(|agent_type| async move {
         debug!(agent_type = %agent_type, "Checking agent health");
-        match agent_type.as_str() {
+        let status = match agent_type.as_str() {
             "cursor" => check_cursor_health().await,
             "codex" => check_codex_health().await,
             "claude" => check_claude_health().await,
@@ -49,7 +49,11 @@ pub async fn collect_agent_health(supported_agents: Option<&[String]>) -> Vec<Ag
                         .with_error("Unknown agent type"),
                 )
             }
-        }
+        };
+        // Stamp the stable machine key (the agent type) onto the status so
+        // consumers like `discover_agents` can match against preference keys
+        // ("claude") rather than the human-facing display name ("Claude CLI").
+        status.map(|s| s.with_agent_key(agent_type))
     });
 
     let agent_statuses: Vec<AgentHealthStatus> =

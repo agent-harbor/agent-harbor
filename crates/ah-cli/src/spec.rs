@@ -1051,12 +1051,12 @@ impl SpecRefineArgs {
         let project_name = self.project_name.as_deref().ok_or_else(|| {
             anyhow::anyhow!("missing project name for refinement ledger bootstrap")
         })?;
-        let ledger_path = refinement_ledger_path(
-            project_name,
-            &self.output_dir,
-            ledger_root_override,
-            self.domain,
-        );
+        // Root the ledger at `<project_dir>/../<ledger_dir>/` — a sibling one
+        // level up from the project's spec directory. Use `project_dir` (not
+        // `self.output_dir`, which is the projects-*parent*), so this matches
+        // where the `ah plan` gate looks (`plan.rs` passes the project dir too).
+        let ledger_path =
+            refinement_ledger_path(project_name, project_dir, ledger_root_override, self.domain);
         let ledger_root = ledger_path.parent().ok_or_else(|| {
             anyhow::anyhow!("invalid refinement ledger path: {}", ledger_path.display())
         })?;
@@ -1693,7 +1693,10 @@ impl SpecStatusArgs {
                 "`ah spec status` requires --project-name so it can locate the refinement ledger."
             )
         })?;
-        let ledger_path = refinement_ledger_path(project_name, &self.output_dir, None, self.domain);
+        // Match `bootstrap_refinement`/`ah plan`: the ledger is rooted at the
+        // project dir's parent, so pass the project dir (`output_dir/<project>`).
+        let project_dir = self.output_dir.join(project_name);
+        let ledger_path = refinement_ledger_path(project_name, &project_dir, None, self.domain);
         let ledger = read_refinement_ledger(&ledger_path)?;
         Ok(render_refinement_status(
             &ledger_path,
@@ -4006,7 +4009,9 @@ mod tests {
     fn test_status_renders_ledger_signals() {
         let tmp = tempfile::tempdir().unwrap();
         let output_dir = tmp.path().join("custom-specs");
-        let ledger_root = tmp.path().join(".spec-refinement");
+        // Ledger is rooted a level up from the project dir (`<output_dir>/demo`),
+        // i.e. at `<output_dir>/.spec-refinement/` — where `render_status` reads.
+        let ledger_root = output_dir.join(".spec-refinement");
         let project_dir = output_dir.join("demo");
         std::fs::create_dir_all(&output_dir).unwrap();
         std::fs::create_dir_all(&ledger_root).unwrap();
@@ -5515,7 +5520,10 @@ mod tests {
                 .success()
         );
 
-        let ledger_root = tmp.path().join(".feature-discovery");
+        // Root the coverage ledger where `ah research status` (output_dir
+        // `tmp/specs`, project `demo`) looks for it: `<output_dir>/.feature-discovery`,
+        // a sibling one level up from the project dir `tmp/specs/demo`.
+        let ledger_root = tmp.path().join("specs").join(".feature-discovery");
         let args = test_research_refine_args(tmp.path(), vec!["mock:market", "mock:technical"]);
         let ledger_path =
             args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();

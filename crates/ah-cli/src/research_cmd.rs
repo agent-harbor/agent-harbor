@@ -1879,10 +1879,10 @@ That's it!"#;
         let tmp = tempfile::tempdir().unwrap();
         let output_dir = tmp.path().join("specs/features");
         let project_dir = output_dir.join("demo");
-        // `ah research status` locates the coverage ledger at
-        // `<output_dir>/../.feature-discovery/<project>.milestones.org` (the
-        // research analogue of the spec ledger path). Seed it there.
-        let ledger_root = output_dir.parent().unwrap().join(".feature-discovery");
+        // `ah research status` locates the coverage ledger a level up from the
+        // project dir (`<output_dir>/demo`), i.e. at
+        // `<output_dir>/.feature-discovery/<project>.milestones.org`. Seed it there.
+        let ledger_root = output_dir.join(".feature-discovery");
         std::fs::create_dir_all(&project_dir).unwrap();
         std::fs::create_dir_all(&ledger_root).unwrap();
 
