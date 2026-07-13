@@ -184,7 +184,7 @@
 
 ** M2: Manager-Marked and Channel-Participant Attribution
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :related_spec: [[file:Manager-Agent-Invocations.md][Manager-Agent-Invocations.md §"Workspace-pinned channel message"]]
    :END:
@@ -195,21 +195,24 @@
     channel-participant attribution is also what a human's reply arrives as in M3.
 
 *** Deliverables
-    - [ ] Manager continuations delivered as =ParticipantKind::Manager= → =[from: Manager]= header.
-    - [ ] Optional Manager relay-through: forward an upstream channel sender's words with nested attribution ("Manager, relaying Alice from Slack:").
-    - [ ] External-Conversation-Routing =InboundMessage= (platform_user_id, sender_display, RBAC scope) maps to a =ChannelParticipant=; trust follows =chat_rbac_mappings= (bound→trusted, unbound→untrusted).
-    - [ ] The group ambient buffer is rendered to the agent as a run of attributed lines rather than an anonymous block.
+    - [X] Manager continuations delivered as =ParticipantKind::Manager= → =[from: Manager]= header. (=ManagerDelivery::carry_out= now routes both the answer and continue/steer paths through =Session::deliver_as(Participant::from_deliverer(Manager))= in =crates/ah-manager-agent/src/delivery/mod.rs=; the coarse =SessionDeliverer::Manager= projection the Prevented-Halts metric reads is preserved via =Participant::deliverer()=.)
+    - [X] Optional Manager relay-through: forward an upstream channel sender's words with nested attribution ("Manager, relaying Alice from Slack:"). (Pure =render_manager_relay(upstream, body)= in =crates/ah-rest-api-contract/src/types.rs= — an outer =[from: Manager, relaying <name> from <Channel>]= frame plus the upstream's own M1-attributed message, so an untrusted upstream stays wrapped.)
+    - [X] External-Conversation-Routing =InboundMessage= (platform_user_id, sender_display, RBAC scope) maps to a =ChannelParticipant=; trust follows =chat_rbac_mappings= (bound→trusted, unbound→untrusted). (=channel_participant_from_inbound= / =channel_trust_for_decision= in =crates/ah-rest-server/src/chat_rbac.rs=: a bound admin-role sender is promoted to =Trusted=, every other outcome (operator/viewer/deny/unbound) stays =Untrusted=. Wired into =handle_group_inbound='s Invoke path, which resolves the sender and threads it onto =HandlerContext::sender=.)
+    - [X] The group ambient buffer is rendered to the agent as a run of attributed lines rather than an anonymous block. (=render_group_ambient_buffer= in =crates/ah-rest-api-contract/src/types.rs=; the dispatcher assembles the recent buffered un-addressed =channel_messages= rows into per-sender attributed lines via =ChannelInboundDispatcher::assemble_ambient_buffer= and threads them onto =HandlerContext::ambient_buffer=, which =DefaultChannelClassificationSource::conversation_context= surfaces as the Manager's conversation context.)
 
 *** Verification
     - test_name: test_manager_message_marked_from_manager
       description: A Manager Session::deliver reaches the agent with a [from: Manager] header distinct from a human's.
-      status: pending
+      status: passing
+      file: crates/ah-manager-agent/src/delivery/mod.rs
     - test_name: test_channel_sender_trust_follows_rbac
       description: A bound admin-role channel sender is framed trusted; an unbound sender is wrapped untrusted.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/src/chat_rbac.rs
     - test_name: e2e_group_buffer_rendered_with_per_sender_attribution
       description: Buffered un-addressed group messages are delivered to the agent as attributed lines so "what did the team just decide?" reads correctly.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/group_buffer_attribution_m2.rs
 
 ** M3: Cross-Agent and Human Messaging
    :PROPERTIES:
@@ -224,6 +227,21 @@
     or a decision), addressed by responsibility/capability, delivered attributed and
     governed by org-context policy; same-task peers are the narrow special case. Depends
     on M2 because a human recipient's reply returns as a =ChannelParticipant=.
+
+*** Notes — seams delivered by M2
+    - M2 built the channel-participant mapping + RBAC trust
+      (=channel_participant_from_inbound= in =crates/ah-rest-server/src/chat_rbac.rs=)
+      and threads the resolved sender onto =HandlerContext::sender=, but no handler
+      yet calls =Session::deliver_as(ChannelParticipant)=: the channel dispatcher
+      (=channel_inbound.rs=) resolves everything below the Manager and then either
+      replies on-channel via the Manager LLM (=ManagerChannelHandler=) or spawns a
+      fresh agent per message (=RealAgentHandler=) — no session-continuity handler
+      drives a live session as an attributed channel participant. That =deliver_as=
+      call for a channel sender lands here in M3, when a human recipient's reply
+      returns as a =ChannelParticipant= into a live session.
+    - M2's =render_manager_relay= (nested relay-through attribution) is the rendering
+      seam a Manager relay will call; the policy that *chooses* to relay vs.
+      paraphrase is Manager-invocation work, consumed outside this milestone.
 
 *** Deliverables
     - [ ] =ah agent command message <recipient> --message <TEXT> [--await] [--category <cat>]= CLI command (agents are prompted to run it, per the CLI-first convention; program-writing/Manager modes use the Task-Orchestration-SDK equivalent — no bespoke function-call tool). =<recipient>= is a directory descriptor (capability / responsibility / role / id).

@@ -881,6 +881,88 @@ pub fn render_leave_announcement(p: &Participant) -> String {
     )
 }
 
+/// Present a channel token (`slack`, `matrix`, …) with a leading capital for a
+/// human-facing header (`slack` → `Slack`), leaving the rest untouched. The
+/// token is sanitized first so it cannot break the surrounding header.
+fn display_channel(channel: &str) -> String {
+    let sanitized = sanitize_inline(channel);
+    let mut chars = sanitized.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => sanitized,
+    }
+}
+
+/// Render a **Manager relay-through** (`Multi-Participant-Sessions.md`
+/// §"Manager-marked messages"; `Manager-Agent-Invocations.md` §"Workspace-pinned
+/// channel message"): the Manager forwarding an upstream channel sender's words
+/// verbatim, with **nested attribution**.
+///
+/// The outer frame marks the message as coming `from: Manager` and names the
+/// upstream human + channel it is relaying ("Manager, relaying Alice from
+/// Slack"); the inner frame is the upstream sender's own attributed message,
+/// produced by the M1 [`render_attributed_message`] rendering — so an
+/// `Untrusted` upstream stays wrapped as data even though the Manager (trusted)
+/// is the relay. Used when the Manager chooses to pass a human's words through
+/// rather than paraphrase them; the Manager's own coordination instructions use
+/// the plain `[from: Manager]` attribution instead.
+pub fn render_manager_relay(upstream: &Participant, body: &str) -> String {
+    let name = sanitize_inline(&upstream.display_name);
+    let header = match upstream.origin.channel.as_deref() {
+        Some(channel) if !channel.trim().is_empty() => {
+            format!(
+                "[from: Manager, relaying {name} from {}]",
+                display_channel(channel)
+            )
+        }
+        _ => format!("[from: Manager, relaying {name}]"),
+    };
+    format!("{header}\n{}", render_attributed_message(upstream, body))
+}
+
+/// One buffered ambient group message paired with its resolved sender
+/// [`Participant`], for [`render_group_ambient_buffer`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupBufferMessage {
+    /// The resolved sender of this buffered message.
+    pub from: Participant,
+    /// The message body.
+    pub body: String,
+}
+
+impl GroupBufferMessage {
+    /// Pair a sender participant with a buffered message body.
+    pub fn new(from: Participant, body: impl Into<String>) -> Self {
+        Self {
+            from,
+            body: body.into(),
+        }
+    }
+}
+
+/// Header line introducing a rendered run of buffered ambient group messages.
+pub const GROUP_AMBIENT_BUFFER_HEADER: &str = "[recent channel messages] The following un-addressed messages were posted in the \
+linked group chat. Each is attributed to its sender.";
+
+/// Render a run of buffered, un-addressed group messages as a sequence of
+/// per-sender **attributed lines** (reusing the M1 [`render_attributed_message`]
+/// framing) rather than an anonymous block, so the agent can read "what did the
+/// team just decide?" correctly (`Multi-Participant-Sessions.md` §"Integration
+/// Points" — External Conversation Routing). Each message keeps its own
+/// sender's trust framing (trusted → `[from: …]` header; untrusted → wrapped
+/// envelope). Returns an empty string when there are no buffered messages.
+pub fn render_group_ambient_buffer(messages: &[GroupBufferMessage]) -> String {
+    if messages.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(GROUP_AMBIENT_BUFFER_HEADER);
+    for msg in messages {
+        out.push_str("\n\n");
+        out.push_str(&render_attributed_message(&msg.from, &msg.body));
+    }
+    out
+}
+
 /// One entry in a reconstructed session [`SessionRoster`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
