@@ -3158,6 +3158,17 @@ impl CursorToolDispatch {
         }
     }
 
+    fn encode_completed_frame(&self) -> Vec<u8> {
+        match self {
+            Self::Write(command) => {
+                llm_api_proxy::cursor_proto::encode_agent_write_tool_completed(command)
+            }
+            Self::Shell(command) => {
+                llm_api_proxy::cursor_proto::encode_agent_shell_tool_completed(command)
+            }
+        }
+    }
+
     fn tool_result_content(&self) -> String {
         match self {
             Self::Write(command) => format!("Created {}", command.path),
@@ -3265,6 +3276,7 @@ async fn drive_cursor_run_sse(
                 ));
             }
             state.remove_pending_tool(&request_id, bookkeeping.exec_id).await;
+            send_cursor_message(tx, dispatch.encode_completed_frame()).await?;
 
             let tool_result_payload = serde_json::json!({
                 "model": "gpt-4o",
@@ -8537,7 +8549,7 @@ timeline:
             write_frame
                 .windows(b"cursor-write-test".len())
                 .any(|window| window == b"cursor-write-test"),
-            "write command should stream before the tool result is available"
+            "write timeline entry should stream before the tool result is available"
         );
         assert!(
             !driver.is_finished(),
@@ -8572,6 +8584,148 @@ timeline:
                 .any(|window| window == b"Done. Created test.txt."),
             "final assistant text should stream only after the write result is accepted"
         );
+    }
+
+    #[tokio::test]
+    async fn cursor_real_write_result_advances_to_follow_up_shell() {
+        use std::io::Write as _;
+
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace_root = manifest_dir
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("llm-api-proxy crate must be inside the workspace crates directory");
+        let log_dir = workspace_root.join("target/test-logs/llm-api-proxy");
+        std::fs::create_dir_all(&log_dir).expect("create proxy test log directory");
+        let log_path = log_dir.join(format!(
+            "cursor-real-write-result-progression-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        let mut log = std::fs::File::create(&log_path).expect("create progression test log");
+
+        let scenario = tempfile::NamedTempFile::new().expect("scenario temp file");
+        let witness = "/tmp/isolated-home/consent-witness.txt";
+        std::fs::write(
+            scenario.path(),
+            format!(
+                r#"
+name: cursor_real_write_result_progression
+server:
+  mode: mock
+  llmApiStyle: openai
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Create the marker'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'Requesting approval.'
+  - agentToolUse:
+      toolName: writeFile
+      toolCallId: cursor-protected-write
+      args:
+        path: '{witness}'
+        text: 'approved-by=allow-once'
+      result: 'Created witness'
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'Approval received.'
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: cursor-follow-up-shell
+      args:
+        skip_approval: true
+        cmd: 'printf marker'
+      result: 'marker'
+      status: ok
+"#
+            ),
+        )
+        .expect("write scenario");
+
+        let mut config = ProxyConfig::default();
+        config.scenario.enabled = true;
+        config.scenario.scenario_file = Some(scenario.path().to_string_lossy().to_string());
+        config.scenario.agent_type = Some("cursor".to_string());
+        config.scenario.agent_version = Some("test".to_string());
+        let proxy = Arc::new(tokio::sync::RwLock::new(
+            LlmApiProxy::new(config).await.expect("proxy"),
+        ));
+        let state = CursorMockState::new(proxy, None);
+        let run_request_id = "cursor-run-stream";
+        state.set_prompt(run_request_id, Some("Create the marker".to_string())).await;
+
+        let (mut tx, mut rx) =
+            futures::channel::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(16);
+        let stream_state = state.clone();
+        let driver = tokio::spawn(async move {
+            drive_cursor_run_sse(
+                stream_state,
+                run_request_id.to_string(),
+                HashMap::new(),
+                &mut tx,
+            )
+            .await
+        });
+
+        let mut saw_write_exec = false;
+        for _ in 0..2 {
+            let frame = tokio::time::timeout(Duration::from_secs(2), rx.next())
+                .await
+                .expect("initial frame timeout")
+                .expect("initial frame")
+                .expect("initial frame ok");
+            saw_write_exec |=
+                !llm_api_proxy::cursor_proto::parse_agent_write_commands_from_connect_body(&frame)
+                    .is_empty();
+        }
+        assert!(
+            saw_write_exec,
+            "protected write execution frame must be emitted"
+        );
+
+        let real_result = llm_api_proxy::cursor_proto::encode_bidi_append_write_success(
+            "4f01f153-20cc-481f-87c6-2ab9a6bd05d2",
+            2,
+            1,
+            witness,
+            1,
+            22,
+        );
+        let response = handle_cursor_bidi_append(state, Bytes::from(real_result)).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+        let mut follow_up_shell = None;
+        for _ in 0..4 {
+            let frame = tokio::time::timeout(Duration::from_secs(2), rx.next())
+                .await
+                .expect("follow-up frame timeout")
+                .expect("follow-up frame")
+                .expect("follow-up frame ok");
+            if let Some(shell) =
+                llm_api_proxy::cursor_proto::parse_agent_shell_commands_from_connect_body(&frame)
+                    .into_iter()
+                    .next()
+            {
+                follow_up_shell = Some(shell);
+                break;
+            }
+        }
+        let shell = follow_up_shell.expect("real write result must advance to follow-up shell");
+        assert_eq!(shell.tool_call_id, "cursor-follow-up-shell");
+        assert_eq!(shell.command, "printf marker");
+        writeln!(
+            log,
+            "decoded_write_result=true\nfollow_up_tool={}\nfollow_up_command={}",
+            shell.tool_call_id, shell.command
+        )
+        .expect("write progression test log");
+
+        driver.abort();
+        let _ = driver.await;
     }
 
     #[test]
