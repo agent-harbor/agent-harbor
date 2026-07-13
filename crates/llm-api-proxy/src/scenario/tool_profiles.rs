@@ -342,7 +342,10 @@ impl ToolProfiles {
                     id,
                     name: CODEX_SHELL_TOOL.to_string(),
                     args: HashMap::from([
-                        (CODEX_SHELL_CMD_KEY.to_string(), serde_yaml::Value::String(command)),
+                        (
+                            CODEX_SHELL_CMD_KEY.to_string(),
+                            serde_yaml::Value::String(command),
+                        ),
                         ("login".to_string(), serde_yaml::Value::Bool(false)),
                     ]),
                 })
