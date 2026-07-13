@@ -300,18 +300,35 @@ fn session_poll_signature(
 }
 
 const PIPELINE_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+// A child session can remain queued while a saturated full-suite executor
+// drains the preceding session. Preserve a bounded idle failure for that
+// state, but give an observably active pipeline more headroom than a pipeline
+// with no queued, provisioning, or running work.
+const PIPELINE_ACTIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(240);
 const PIPELINE_ABSOLUTE_TIMEOUT: Duration = Duration::from_secs(480);
+
+fn pipeline_idle_timeout(session_statuses: &HashMap<String, String>) -> Duration {
+    if session_statuses
+        .values()
+        .any(|status| matches!(status.as_str(), "queued" | "provisioning" | "running"))
+    {
+        PIPELINE_ACTIVE_IDLE_TIMEOUT
+    } else {
+        PIPELINE_IDLE_TIMEOUT
+    }
+}
 
 fn refresh_pipeline_progress_deadline(
     previous_signature: Option<&str>,
     current_signature: &str,
     current_deadline: Instant,
     observed_at: Instant,
+    idle_timeout: Duration,
 ) -> Instant {
     if previous_signature == Some(current_signature) {
         current_deadline
     } else {
-        observed_at + PIPELINE_IDLE_TIMEOUT
+        observed_at + idle_timeout
     }
 }
 
@@ -445,6 +462,7 @@ fn pipeline_signature_is_order_stable_and_refreshes_progress() {
             &pending_signature,
             existing_deadline,
             observed_at,
+            PIPELINE_IDLE_TIMEOUT,
         ),
         existing_deadline,
         "an unchanged poll must not extend a stalled pipeline"
@@ -455,6 +473,7 @@ fn pipeline_signature_is_order_stable_and_refreshes_progress() {
             &completed_signature,
             existing_deadline,
             observed_at,
+            PIPELINE_IDLE_TIMEOUT,
         ),
         observed_at + PIPELINE_IDLE_TIMEOUT,
         "a status transition must refresh the no-progress deadline"
@@ -462,6 +481,20 @@ fn pipeline_signature_is_order_stable_and_refreshes_progress() {
     assert!(
         PIPELINE_ABSOLUTE_TIMEOUT >= PIPELINE_IDLE_TIMEOUT * 4,
         "the absolute ceiling must allow several independently progressing phases"
+    );
+    assert_eq!(
+        pipeline_idle_timeout(&pending_statuses),
+        PIPELINE_ACTIVE_IDLE_TIMEOUT,
+        "queued pipeline work must retain saturated-executor headroom"
+    );
+    assert_eq!(
+        pipeline_idle_timeout(&completed_statuses),
+        PIPELINE_IDLE_TIMEOUT,
+        "a pipeline without active work must keep the tighter idle bound"
+    );
+    assert!(
+        PIPELINE_ABSOLUTE_TIMEOUT >= PIPELINE_ACTIVE_IDLE_TIMEOUT * 2,
+        "active pipeline headroom must remain bounded by the absolute ceiling"
     );
 }
 
@@ -820,6 +853,7 @@ async fn test_recording_replay_pipeline() {
             &signature,
             progress_deadline,
             Instant::now(),
+            pipeline_idle_timeout(&session_statuses),
         );
         if found_development_complete
             && task_completed
@@ -1640,6 +1674,7 @@ async fn test_extended_pipeline_recording() {
             &signature,
             progress_deadline,
             Instant::now(),
+            pipeline_idle_timeout(&session_statuses),
         );
         if found_development_complete
             && task_completed
