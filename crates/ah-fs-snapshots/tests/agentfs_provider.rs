@@ -45,7 +45,19 @@ fn agentfs_prepare_snapshot_and_cleanup_cycle() -> Result<()> {
             }
         };
     assert_eq!(workspace.provider, SnapshotProviderKind::AgentFs);
-    assert_eq!(workspace.exec_path, temp_repo.path());
+    // Interpose mode returns the HostFs backstore upper-layer root as `exec_path`
+    // (see AgentFsProvider::prepare_agentfs_workspace and the "stabilize interpose
+    // workspace isolation" change). This must be a DISTINCT path from the source
+    // repo: writes land in the overlay/backstore and never leak to the source tree.
+    // AgentFS.md §"Interpose Mode Critical Requirements" — "the backstore path is
+    // never visible to applications" and all writes go to the overlay, not the
+    // host source. Mirrors the Linux FUSE sibling test below.
+    assert_ne!(
+        workspace.exec_path,
+        temp_repo.path(),
+        "interpose workspace should use a distinct backstore path, not the source repo root \
+         (equal paths would mean writes passthrough to the source tree — CoW isolation broken)"
+    );
     assert!(
         workspace.exec_path.exists(),
         "AgentFS workspace path should exist"
@@ -57,7 +69,13 @@ fn agentfs_prepare_snapshot_and_cleanup_cycle() -> Result<()> {
 
     let branch_workspace = provider.branch_from_snapshot(&snapshot, WorkingCopyMode::Isolated)?;
     assert_eq!(branch_workspace.provider, SnapshotProviderKind::AgentFs);
-    assert_eq!(branch_workspace.exec_path, temp_repo.path());
+    // Same interpose contract as the workspace above: the branch's exec_path is a
+    // distinct backstore path, isolated from the source repo tree.
+    assert_ne!(
+        branch_workspace.exec_path,
+        temp_repo.path(),
+        "interpose branch workspace should use a distinct backstore path, not the source repo root"
+    );
     assert!(
         branch_workspace.exec_path.exists(),
         "AgentFS branch workspace path should exist"
