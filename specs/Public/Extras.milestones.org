@@ -1,0 +1,352 @@
+#+TITLE: Extras Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Nothing landed yet — the whole initiative is planned. Start with EX0 (the source-format-neutral Extra manifest + model + resolver), because EX2 (per-agent translation) and EX3 (layered config) both build on it. EX1 (credential-sync extension for named service secrets) can proceed in parallel since it only extends the existing vault. The motivating end-to-end is the `figma-wireframing` Extra (the `figma-wireframing` skill + the official Figma MCP server + a `figma-pat` credential), which EX1+EX2+EX4 collapse from a hand-wired, per-machine, per-agent setup into one declaration. EX0 includes the add-from-file primitive (the Marketplace download reduces to fetch→verify→add-from-file), which is what makes the backbone properly testable per docs/contributors/Designing-Automated-Tests.md: lowest-layer unit tests plus higher-layer integration tests that drive REAL agents through the LLM API Proxy (mock only the LLM) in the tests/e2e-tests/acp-client-runs-scenario/ harness, in an isolated AH_HOME temp dir against a test vault, matrixed across agents — asserting the Extra is added, translated into per-agent artifacts materialized on the executor, and its credential injected into the session sandbox end-to-end (the EX4 flagship).
+  :last_updated: 2026-07-13
+  :current_milestone: EX0
+  :executive_summary: Planned. User-defined named "Extras" — reusable bundles of skill files, MCP servers, plugins, and the credentials they require — declared once and translated into each coding agent's native format at launch. Credentials live in the existing encrypted, synced vault (no new crypto). Default Extras are layered per workspace and per repository (repo defaults apply to every workspace including the repo) with per-task add/remove at launch, all under a security-monotonic policy floor. Extras are resolved and injected at agent launch (`ah <agent>` / `ah agent start`) and shared through an Extras Marketplace on the AH website.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Let a user define a named "Extra" once and reuse it across machines, workspaces, and agents. An Extra bundles any of: skill files, MCP servers, plugins/extensions, and the credentials those pieces require. Agent Harbor translates one source-format-neutral Extra into each agent's native format (Claude Code `.claude/skills` + `.mcp.json`, Cursor `.cursor/mcp.json`, Goose `--with-extension`, Codex `config.toml`), consulting the Agent-Capability-Model for feasibility and surfacing honest "unsupported" results rather than silently dropping pieces. Store Extra credentials as sealed vault objects (per-secret DEK; syncs, shares, rotates) — the Figma PAT/OAuth is the first credential type beyond agent logins. Let users set a default Extra set per workspace and per repository (repo defaults inherited by every workspace including that repo) and add/remove Extras per task via `--with`/`--without` launch flags, resolved after the config layers merge; because Extras carry code execution, network egress, and secret access, classify Extra grants as security-critical and clamp privileged additions under the monotonic policy floor while letting removals/narrowing always win. Resolve the effective Extra set and inject its artifacts + credentials at agent launch. Distribute and discover Extras through an Extras Marketplace on the website — signed, versioned, capability-audited, gated by `publication.approve` for outward publishing.
+  :related_specs: [[file:Extras.md][Extras — Design]], [[file:Credentials-Management.md][Credentials Management]], [[file:Platform-Login-and-Credential-Sync.md][Platform Login and Credential Sync]], [[file:Configuration.md][Configuration]], [[file:Agent-Capability-Model.md][Agent Capability Model]], [[file:Organizational-Context.md][Organizational Context]], [[file:Inbound-Agent-Policies.md][Inbound Agent Policies]], [[file:Milestones-Files.md][Milestone Files Specification]]
+  :END:
+
+  An "Extra" is deliberately distinct from the Agent-Capability-Model
+  (what an agent CAN do); an Extra is what a user ADDS to an agent. The
+  Figma wireframing setup — a skill file, an MCP server, and a
+  credential wired by hand per machine and per agent — is the motivating
+  worked example the initiative collapses into a single declaration.
+
+* Milestones
+
+** EX0: Extra Model & Manifest
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+   Define the source-format-neutral Extra: the `extra.toml` manifest
+   (skills, MCP servers, plugins, required credentials, `[requires]`
+   capability facets), the parsed Extra type, and the resolver that
+   turns a set of Extra references into an *effective Extra set*. Extras
+   are versioned and content-addressed for provenance. This is the
+   foundation EX2 (translation) and EX3 (layering) build on.
+
+*** Deliverables
+    - [ ] `extra.toml` manifest schema: `name`, `version`, `description`,
+      `[[skills]]`, `[[mcp_servers]]`, `[[credentials]]` (reusing the
+      Credentials-Management auth classes), `[[plugins]]`, `[requires]`
+      facets. Documented in Extras.md.
+    - [ ] Parser + typed model with validation (unknown fields rejected;
+      credential kinds constrained to the registered set).
+    - [ ] Resolver: given a list of Extra references (name[@version]),
+      produce a deduplicated, ordered effective Extra set; conflicts
+      (same MCP server name, clashing credential injection) reported, not
+      silently merged.
+    - [ ] Content-addressing + version identity for provenance.
+    - [ ] **Add an Extra from a local file/directory** (an `extra.toml`
+      plus its payload) as the first-class primitive: `load_extra(path)`.
+      Everything else — CLI `--from`, and the Marketplace download (EX6)
+      — reduces to this (fetch to a dir, then add from it), so the tested
+      install path and the Marketplace path are the same code.
+
+*** Verification
+    - test_name: verify_extra_manifest_parses_and_validates
+      description: A well-formed extra.toml parses into the typed model; unknown fields and unregistered credential kinds are rejected with a clear error.
+      status: pending
+      notes: Intended unit test over the Extra manifest parser; covers the figma-wireframing manifest (skill + figma MCP + figma-pat) as a fixture.
+    - test_name: verify_add_extra_from_local_directory
+      description: load_extra(path) reads an extra.toml + payload from a local directory into the typed model, deduplicates/orders the effective set, and reports MCP-name / credential-injection conflicts instead of silently merging.
+      status: pending
+      notes: Intended unit test over the add-from-file primitive + resolver, using the figma-wireframing fixture directory.
+
+** EX1: Credential-Sync Extension for Named Service Secrets
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+   Extend the encrypted vault to hold arbitrary named service
+   credentials (the Figma PAT/OAuth is the first beyond agent logins)
+   with NO new crypto: each secret is another sealed object with its own
+   per-secret DEK under the existing RUK → UMK → identity → DEK envelope,
+   so it syncs, shares, and rotates like any credential. Promote the
+   Figma token currently living as a plaintext `FIGMA_API_KEY` in
+   `.mcp.json` into the vault. Add an optional refresh adapter for
+   mint/rotate. Proceeds in parallel with EX0.
+
+*** Deliverables
+    - [ ] Register service-credential kinds (`bearer_token`,
+      `oauth_subscription`, `api_key`) keyed by `(name, service)` in the
+      vault object model; a `figma-pat` stores/retrieves as a sealed
+      object and syncs across devices.
+    - [ ] `ah credentials add/import/list/remove` accept
+      service-scoped secrets (not only agent logins); team sharing via
+      DEK re-wrap works unchanged.
+    - [ ] Retrieval API that yields a decrypted secret to the launch-time
+      injector only (never written to the repo).
+    - [ ] Optional refresh-adapter scaffold: a per-service script that
+      mints/rotates the credential via `ah browser`/`ah desktop` + AMPA,
+      generalizing `ah credentials reauth --method web`.
+
+*** Verification
+    - test_name: verify_service_credential_roundtrips_through_vault
+      description: A named service credential (figma-pat) is added, sealed with its own DEK, synced, retrieved, and rotated — reusing the existing envelope with no new crypto.
+      status: pending
+      notes: Intended integration test over the vault service-secret path; asserts the plaintext never touches the repo.
+    - test_name: verify_credential_share_rewraps_single_dek
+      description: Sharing a service credential to a team re-wraps exactly one DEK and grants read to members, per the existing team model.
+      status: pending
+      notes: Intended test over the share/unshare path for a service secret.
+
+** EX2: Per-Agent Translation Layer
+   :PROPERTIES:
+   :status: planned
+   :depends_on: EX0
+   :complexity: large
+   :END:
+
+   Materialize one Extra into each supported agent's native artifacts,
+   consulting the Agent-Capability-Model for feasibility and hooking the
+   existing `<agent>-setup` bootstrap + `ah-lib`/`.agents` delivery. An
+   agent that cannot host a piece yields an honest "unsupported" result,
+   never a silent no-op.
+
+*** Deliverables
+    - [ ] Translators: skill → Claude Code `.claude/skills/<name>/SKILL.md`;
+      MCP server → `.mcp.json` (Claude) / `.cursor/mcp.json` (Cursor) /
+      `config.toml` (Codex) / `--with-remote-extension` (Goose); plugin →
+      each agent's native install; credential → the `inject_as` target
+      (env/keychain/config).
+    - [ ] Feasibility gate: query the Agent-Capability-Model
+      (`supports_skills()`, MCP/plugin facets) per `(agent, version)`;
+      emit an honest `unsupported` diagnostic for pieces an agent cannot
+      host, per the honest-unknown discipline.
+    - [ ] Integration with the per-agent setup scripts (`codex-setup`,
+      `goose-setup`, …) as the "materialize Extras for agent X" step.
+    - [ ] Idempotent materialize + teardown (repeatable across launches;
+      no stale artifacts left behind).
+    - [ ] Test affordance (NO new proxy endpoint): a hermetic fixture MCP
+      server (advertising a known tool) + a small helper that asserts
+      whether a proxy-captured LLM request advertises a given tool/skill
+      per API style — reusing the proxy's existing LLM-Request-Capture
+      surface (`LLM_API_PROXY_AGENT_REQUESTS_DIR` → `request.json`
+      `tools`/`system`) and its `live_api_styles` normalization.
+
+*** Verification
+    - test_name: verify_extra_translator_materializes_native_artifacts
+      description: Lowest layer — each per-agent translator emits the correct native artifacts for the figma-wireframing Extra (Claude Code .claude/skills/<name>/SKILL.md + merged .mcp.json; Cursor .cursor/mcp.json; Codex config.toml), asserted on the materialized output.
+      status: pending
+      notes: Unit tests in crates/ah-agents / crates/ah-cli over the translators (no agent launch).
+    - test_name: e2e_extra_surfaced_in_agent_llm_requests_via_proxy
+      description: Higher layer — the proxy-captured LLM request from a real agent launched with the Extra CONTAINS the fixture MCP server's tool definitions (in `tools`) and the skill's name/description (in `system`), keyed by the Agent-Capability-Model (MCP-capable agents assert the tools; skill-capable agents assert the skill; unsupported cells assert honest absence). Matrixed across agents; everything but the LLM real; hermetic fixture MCP.
+      status: pending
+      notes: tests/e2e-tests/acp-client-runs-scenario/; reuses LLM-Request-Capture (LLM_API_PROXY_AGENT_REQUESTS_DIR -> assert on captured request.json tools/system) — NO new proxy endpoint.
+    - test_name: verify_translation_reports_unsupported_pieces_honestly
+      description: Translating an MCP-bearing Extra for an agent without MCP support yields an explicit unsupported diagnostic (naming agent + version + piece), not a silent drop.
+      status: pending
+      notes: Unit test wiring the translator to the Agent-Capability-Model facets.
+
+** EX3: Layered Defaults & Monotonic Policy Floor
+   :PROPERTIES:
+   :status: planned
+   :depends_on: EX0
+   :complexity: medium
+   :END:
+
+   Declare default Extra sets as config-layer sections (mirroring
+   `[bundles.<name>]`) resolved like `manager.auto-answer`: a default set
+   per scope, repo defaults inherited by every workspace including the
+   repo, and per-task add/remove resolved after the layers merge. Because
+   Extras carry code/secret/network access, classify Extra grants as
+   security-critical and enforce the monotonic policy floor.
+
+*** Deliverables
+    - [ ] `[extras] default = [...]` config sections at system/user/repo/
+      repo-user scope; the repo-scope `.agents/config.toml` default is
+      inherited by every workspace including the repo.
+    - [ ] Per-task overrides resolved AFTER config-layer merge: a
+      `--with <extra>` / `--without <extra>` surface (wired in EX4/EX5)
+      and a REST task-creation field, mirroring `manager.auto-answer`.
+    - [ ] Security-critical classification of Extra grants: enforce the
+      monotonic policy floor — a lower-trust scope may remove/narrow
+      freely, but may only add privileged Extras within the user/org
+      floor; a repo `.agents/config.toml` cannot silently grant itself a
+      withheld credential or unsandboxed MCP server.
+    - [ ] `configuration-keys-inventory.md` extended with the new keys.
+
+*** Verification
+    - test_name: verify_repo_default_extras_apply_across_workspaces
+      description: A repo-scope [extras] default is inherited by every workspace including that repo, and merges with user/system defaults by the documented precedence.
+      status: pending
+      notes: Intended test over the layered-config resolution for [extras].
+    - test_name: verify_extra_grant_obeys_monotonic_floor
+      description: A repo-scope config can remove an Extra and add a repo-appropriate one, but an attempt to grant a privileged Extra the user/org floor withholds is clamped; removals always win.
+      status: pending
+      notes: Intended test over the security-critical Extra-grant path.
+
+** EX4: Resolve & Inject at Agent Launch
+   :PROPERTIES:
+   :status: planned
+   :depends_on: EX1 EX2 EX3
+   :complexity: large
+   :END:
+
+   At agent launch (`ah <agent>` and `ah agent start`), resolve the
+   effective Extra set from the layered config (EX3) plus the launch
+   `--with`/`--without` flags, materialize the per-agent artifacts (EX2),
+   inject the required vault credentials (EX1) into the sandbox, and tear
+   down on exit. This is where the figma-wireframing Extra becomes live
+   in a launched agent from a single declaration. NOTE: launch is
+   `ah <agent>` / `ah agent start`; `ah session <…>` remains for driving
+   an already-running session and is not an injection point.
+
+*** Deliverables
+    - [ ] Launch-time resolution: `ah <agent>` / `ah agent start` compute
+      the effective Extra set (layered defaults + `--with`/`--without`),
+      report it, and fail closed on an unresolvable/withheld Extra.
+    - [ ] Materialize (EX2) + inject credentials (EX1) into the agent
+      sandbox **on the executor** where the agent launches, before it
+      starts: credentials ride the existing cross-executor vault sync,
+      and the Extra payload is delivered to / built on the executor.
+      Secrets are exposed only for the session lifetime, never written to
+      the repo.
+    - [ ] Teardown on exit: remove materialized artifacts + revoke
+      in-sandbox secret exposure.
+    - [ ] Effective-set provenance recorded for the session (which
+      Extras, which versions, which credential scopes) for audit.
+
+*** Verification
+    - test_name: e2e_extra_live_in_real_session_via_llm_proxy
+      description: THE FLAGSHIP. Via the LLM API Proxy in the acp-client-runs-scenario harness (scripted LLM responses; real CLI/launch/materialization/agent/tools), in an isolated AH_HOME against a test vault — add the figma-wireframing Extra from a file, launch a REAL agent with it, and assert the effective set resolved, artifacts materialized on the executor, the figma-pat injected into the session sandbox (visible to the agent, absent from the repo tree), and — the load-bearing proof — the agent's proxy-captured LLM requests CONTAIN the fixture MCP server's tool definitions (in `tools`) and the skill's name/description (in `system`); then `--without` removes a repo-default Extra (its tools/skill disappear from subsequent requests) and teardown leaves no artifacts. Matrixed across agents.
+      status: pending
+      notes: tests/e2e-tests/acp-client-runs-scenario/ via the LLM API Proxy, reusing LLM-Request-Capture (LLM_API_PROXY_AGENT_REQUESTS_DIR -> captured request.json tools/system) — no new proxy endpoint. Lowest-layer companion — unit tests on the launch-time effective-set resolver + injector in crates/ah-cli.
+    - test_name: verify_launch_fails_closed_on_withheld_extra
+      description: Lowest layer — the launch resolver fails closed on an Extra the policy floor withholds (clear message, no credential injection); a higher-layer proxy cell confirms no partial injection into a real session.
+      status: pending
+      notes: Unit in crates/ah-cli plus a companion acp-client-runs-scenario cell.
+
+** EX5: CLI & GUI Surface
+   :PROPERTIES:
+   :status: planned
+   :depends_on: EX0 EX3 EX4
+   :complexity: medium
+   :END:
+
+   The user-facing surface for managing Extras and driving the launch
+   overrides, in both the CLI and the GUI/web app.
+
+*** Deliverables
+    - [ ] `ah extras list | info <name> | add <name> [--from <path>] |
+      remove <name> | install <name>[@version]` — manage the
+      declared/default set. **`--from <path>` adds an Extra from a local
+      file/directory** (the EX0 primitive); `install` fetches from the
+      Marketplace and reduces to the same add-from-file path.
+    - [ ] Launch flags `--with <extra>` / `--without <extra>` on
+      `ah <agent>` and `ah agent start` (documented in CLI.md §20 + the
+      `ah extras` command block), plus the REST `CreateTaskRequest.extras`
+      field and the `/api/v1/extras` management endpoints
+      (list/info/add/remove/install/publish).
+    - [ ] GUI/web surface: view/edit default Extras per workspace/repo,
+      toggle per-task Extras, and browse/install from the Marketplace.
+
+*** Verification
+    - test_name: verify_ah_extras_subcommands
+      description: Lowest layer — `ah extras add [--from <path>] / remove / list / info` edit and report the layered default set at the correct scope (argv + resolver unit tests).
+      status: pending
+      notes: crates/ah-cli unit tests over the extras subcommands.
+    - test_name: e2e_ah_extras_add_from_file_then_real_session_via_proxy
+      description: Higher layer — in an isolated AH_HOME, `ah extras add --from <dir>` then a real agent session driven through the LLM API Proxy picks up the Extra live.
+      status: pending
+      notes: tests/e2e-tests/acp-client-runs-scenario/.
+    - test_name: verify_launch_flags_override_after_merge
+      description: `--with`/`--without` on the launch command apply after the config layers merge, matching the manager.auto-answer resolution order.
+      status: pending
+      notes: Unit test asserting override ordering in crates/ah-cli.
+
+** EX6: Extras Marketplace
+   :PROPERTIES:
+   :status: planned
+   :depends_on: EX0 EX2
+   :complexity: large
+   :END:
+
+   Publish, browse, and install Extras through a Marketplace on the AH
+   website. Outward publishing is gated by `publication.approve`;
+   org-internal Extras live in the versioned `.ah/org/` set. Distribution
+   borrows the deferred adapter-marketplace framing.
+
+*** Deliverables
+    - [ ] Website Marketplace surface: browse/search Extras, view a
+      manifest's declared capabilities + credential scopes, install into a
+      workspace/repo default set (a new page on the existing Next.js
+      shell).
+    - [ ] **Install reduces to the EX0 add-from-file primitive:** fetch
+      the signed, versioned Extra to a local dir, verify it, then add from
+      that dir — the Marketplace shares the exact add-from-file path that
+      EX4/EX5 integration-test, with no separate download-and-apply code.
+    - [ ] Signed, versioned, content-addressed publishing; org-internal
+      distribution via `.ah/org/`.
+    - [ ] `publication.approve` gate on outward publish (per
+      Organizational-Context), audit-logged with requester + role.
+    - [ ] Optional paid Extras entitled through the platform versioned
+      price catalog.
+
+*** Verification
+    - test_name: verify_marketplace_publish_requires_publication_approve
+      description: Publishing an Extra outward requires the publication.approve grant; an unauthorized publish is denied and audit-logged; org-internal publish to .ah/org works without it.
+      status: pending
+      notes: Intended test over the publish authorization path.
+    - test_name: e2e_marketplace_install_roundtrip_via_proxy
+      description: In an isolated AH_HOME, an Extra published to the Marketplace is fetched, signature-verified, and added via the add-from-file primitive; a subsequent real agent session driven through the LLM API Proxy runs with it live — proving install shares the add-from-file path integration-tested in EX4/EX5.
+      status: pending
+      notes: tests/e2e-tests/acp-client-runs-scenario/; publish→fetch→verify→add-from-file→real session.
+
+** EX7: Trust, Sandboxing & Capability Auditing
+   :PROPERTIES:
+   :status: planned
+   :depends_on: EX2 EX6
+   :complexity: large
+   :END:
+
+   Third-party Extras run code and request credentials, so make trust
+   explicit: signature verification on install, the manifest's declared
+   capabilities/credential-scopes/egress as the audit surface, third-party
+   Extras executed under the Inbound-Agent-Policies sandbox posture, and a
+   revocation path.
+
+*** Deliverables
+    - [ ] Signature verification on install; refuse or warn on an
+      unsigned/untrusted Extra per policy.
+    - [ ] Capability-audit surface: the manifest's declared MCP servers,
+      credential scopes, plugins, and network egress are presented for
+      review before install and enforced at launch (an Extra cannot reach
+      beyond its declared capabilities).
+    - [ ] Third-party Extras run under the Inbound-Agent-Policies sandbox
+      posture (network/credential scoping by source trust tier).
+    - [ ] Revocation: a compromised/withdrawn Extra version can be
+      revoked and is refused at launch.
+
+*** Verification
+    - test_name: verify_unsigned_extra_refused_or_warned_per_policy
+      description: Installing an unsigned/untrusted Extra is refused or warned per the configured trust policy; a signed one from a trusted publisher installs cleanly.
+      status: pending
+      notes: Intended test over signature verification.
+    - test_name: verify_extra_confined_to_declared_capabilities
+      description: An Extra that attempts network egress or a credential scope beyond its declared manifest is confined by the sandbox posture at launch; a revoked version is refused.
+      status: pending
+      notes: Intended test over capability confinement + revocation.
+
+* References
+  - [[file:Extras.md][Extras — Design]] — the design this plan implements.
+  - [[file:Credentials-Management.md][Credentials Management]] and [[file:Platform-Login-and-Credential-Sync.md][Platform Login and Credential Sync]] — the encrypted vault EX1 extends (no new crypto).
+  - [[file:Configuration.md][Configuration]] — the layering + monotonic policy floor EX3 builds on ([[file:configuration-keys-inventory.md][configuration keys inventory]]).
+  - [[file:Agent-Capability-Model.md][Agent Capability Model]] — consumed by EX2 for per-agent feasibility (distinct registry; same word).
+  - [[file:Organizational-Context.md][Organizational Context]] — the `publication.approve` gate EX6 requires.
+  - [[file:Inbound-Agent-Policies.md][Inbound Agent Policies]] — the sandbox posture EX7 applies to third-party Extras.
+  - [[file:Agent-Messaging-and-Presence-Adapters.md][Agent Messaging and Presence Adapters]] — the deferred adapter-marketplace framing (distribution/signing/auditing) EX6/EX7 borrow.

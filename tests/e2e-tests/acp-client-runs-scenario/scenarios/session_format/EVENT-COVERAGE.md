@@ -1,0 +1,162 @@
+<!--
+Copyright 2025 Schelling Point Labs Inc
+SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<!-- cspell:words multiset -->
+
+# Session-Event Coverage Contract
+
+Canonical enumeration of every session **event type** and **interaction** the
+AHR session-file agreement test
+(`tests/e2e-tests/acp-client-runs-scenario/tests/session_file_ahr_agreement.rs`)
+must exercise, and — per auto-tracked agent — whether each one is **applicable**
+or **N/A**.
+
+This file is the contract that every `scenarios/session_format/<agent>_all_events.yaml`
+scenario is audited against. Each agent's `*_all_events.yaml` must drive the
+agent through every event that is marked _applicable_ for it below, and must NOT
+add events the agent cannot actually produce (a real agent binary has to
+reproduce every scripted event for the agreement to hold).
+
+## How the agreement vehicle constrains applicability
+
+Applicability is **not** "can the model in principle do X" — it is "can this
+event be produced and observed through the AHR agreement vehicle for this
+agent". Three structural facts of the harness bound it:
+
+1. **Single delivered user prompt.** The harness sends exactly one prompt to the
+   real agent (`CreateTaskRequest.prompt`, derived by `first_scenario_user_prompt`
+   from the _first_ `userInputs`). Subsequent conversation turns are driven by
+   scripted assistant/tool responses from the mock LLM, not by new user inputs.
+   So _multiple distinct user turns_ are N/A for every agent; _multi-turn
+   assistant/tool exchange within one session_ is applicable for all.
+2. **Native-session vs. scenario-expectation basis.** Agents with a native
+   session-event file (claude-code, codex, opencode, goose, grok) are checked by
+   comparing that file against the AHR stream. Agents without one (gemini, qwen,
+   copilot) get the AHR-vs-scenario-expectation mode (the scenario's declared
+   events are the contract). A "session header / native metadata" event is
+   therefore only meaningful for the native-file agents.
+3. **Ordering model per agent.** OpenCode is compared with an _exact ordered_
+   tool sequence (`is_tool_sequence_exact`); most agents use an _ordered
+   subsequence_ cover (`is_tool_sequence_covered`); **only Codex** has a
+   concurrency-aware _multiset_ path (`is_codex_concurrent_scenario`). Concurrent
+   / parallel tool calls are consequently only observable as such for the
+   multi-role sub-agent agents.
+
+## Evidence basis
+
+Per-agent capability is taken from the scenario header notes and from
+`crates/llm-api-proxy/src/scenario/tool_profiles.rs` (the tool-name mappings and
+`valid_tools` sets), not from guesses:
+
+- **claude-code** — Anthropic API; captures thinking blocks; `Task` sub-agent
+  dispatch; native tools `Read`/`Write`/`Edit`/`Bash`/`Glob`/`Grep`.
+- **codex** — OpenAI API; captures thinking blocks; `spawn_agent`/`wait_agent`/
+  `interrupt_agent`/`close_agent`; no dedicated read/write/edit tools — all file
+  ops go through `shell_command`; concurrency modeled via cross-session rollouts.
+- **opencode** — OpenAI API; **no** thinking capture; **no** sub-agent dispatch;
+  native tools `read`/`write`/`edit`/`bash`/`glob`/`grep` (single role).
+- **goose** — OpenAI-compatible provider; no reasoning capture; no sub-agent
+  dispatch; `developer` extension shell/`text_editor` write/edit + `read`/`glob`/
+  `grep`.
+- **gemini** — GenerateContent API; no recoverable thinking log; no sub-agent
+  dispatch; `read_file`/`write_file`/`replace`/`run_shell_command`/`glob`/
+  `grep_search`; genuine `ask_user` question tool.
+- **qwen** — Gemini-CLI fork (OpenAI API); no reasoning capture; no sub-agent
+  dispatch; `read_file`/`write_file`/`edit`/`run_shell_command`/`glob`/
+  `grep_search`; `ask_user_question`.
+- **copilot** — OpenAI API; no reasoning capture; no sub-agent dispatch;
+  `apply_patch` (create+update), `view`, `bash`, `glob`.
+
+## Coverage matrix
+
+Legend: **Y** = applicable (must be exercised in that agent's scenario);
+**N/A** = not producible/observable through the agreement vehicle for that agent
+(reason given below the row).
+
+| #   | Event / interaction                  | claude-code | codex | opencode | goose | gemini | qwen | copilot |
+| --- | ------------------------------------ | :---------: | :---: | :------: | :---: | :----: | :--: | :-----: |
+| 1   | User turn (initial prompt)           |      Y      |   Y   |    Y     |   Y   |   Y    |  Y   |    Y    |
+| 2   | Multiple distinct user turns         |     N/A     |  N/A  |   N/A    |  N/A  |  N/A   | N/A  |   N/A   |
+| 3   | Multi-turn assistant/tool exchange   |      Y      |   Y   |    Y     |   Y   |   Y    |  Y   |    Y    |
+| 4   | Assistant text                       |      Y      |   Y   |    Y     |   Y   |   Y¹   |  Y   |    Y    |
+| 5   | Thinking / reasoning                 |      Y      |   Y   |   N/A    |  N/A  |  N/A   | N/A  |   N/A   |
+| 6   | Tool: read                           |      Y      |  Y²   |    Y     |   Y   |   Y    |  Y   |    Y    |
+| 7   | Tool: write                          |      Y      |  Y²   |    Y     |   Y   |   Y    |  Y   |    Y    |
+| 8   | Tool: edit (-> diff)                 |      Y      |  Y²   |    Y     |   Y   |   Y    |  Y   |    Y    |
+| 9   | Tool: shell / terminal               |      Y      |   Y   |    Y     |   Y   |   Y    |  Y   |    Y    |
+| 10  | Shell streaming (stdout chunks)      |     Y³      |  Y³   |    Y³    |  Y³   |   Y³   |  Y³  |   Y³    |
+| 11  | Shell output truncation              |     Y³      |  Y³   |    Y³    |  Y³   |   Y³   |  Y³  |   Y³    |
+| 12  | Tool: glob / listDir                 |      Y      |  Y²   |    Y     |   Y   |   Y    |  Y   |    Y    |
+| 13  | Tool: grep / search                  |      Y      |  Y²   |    Y     |   Y   |   Y    |  Y   |    Y    |
+| 14  | Tool success (status ok)             |      Y      |   Y   |    Y     |   Y   |   Y    |  Y   |    Y    |
+| 15  | Tool error / failure (status not ok) |      Y      |   Y   |    Y     |   Y   |   Y    |  Y   |    Y    |
+| 16  | Concurrent / parallel tool calls     |     Y⁴      |   Y   |   N/A    |  N/A  |  N/A   | N/A  |   N/A   |
+| 17  | Sub-agent dispatch                   |      Y      |   Y   |   N/A    |  N/A  |  N/A   | N/A  |   N/A   |
+| 18  | Cancel / interrupt / abort           |     Y⁴      |   Y   |   N/A    |  N/A  |  N/A   | N/A  |   N/A   |
+| 19  | Completion / summary                 |      Y      |   Y   |    Y     |   Y   |   Y    |  Y   |    Y    |
+| 20  | Session header / native metadata     |      Y      |   Y   |    Y     |   Y   |  N/A⁵  | N/A⁵ |  N/A⁵   |
+
+**Row notes / N-A reasons**
+
+1. gemini: headless Gemini does not render native tool-preamble prose, so its
+   assistant-text turns before a tool call may be empty strings; assistant text
+   is still present at the completion/summary boundary.
+2. codex: has no dedicated read/write/edit/glob/grep tools — every file and
+   search operation is expressed through `shell_command`, so rows 6–8/12–13 are
+   satisfied via shell, not distinct native tool names.
+3. Shell streaming and output truncation are runtime behaviors of the _real_
+   shell tool. In the agreement vehicle the real agent executes the command and
+   the native session records the final tool result; the agreement compares tool
+   **identities** (name + call-id + ordering), not intermediate stdout chunks or
+   byte-truncation. These rows are exercised implicitly by the shell tool (row 9)
+   but are **not separately asserted** for any agent. Scenario `toolExecution`
+   `stdout`/`completion` events drive them only in pure-mock playback.
+4. claude-code: sub-agent parallelism and sub-agent cancel/close are producible,
+   but the claude agreement compares an _ordered subsequence_ (not a multiset),
+   so parallel calls are observed in a deterministic order rather than as genuine
+   concurrency. Genuine concurrency-as-multiset is only asserted for codex.
+5. gemini / qwen / copilot: these agents tar their whole state dir rather than
+   emitting a parseable native session-event file, so there is no native
+   session-header event to compare; they use the AHR-vs-scenario-expectation
+   agreement mode instead.
+
+## OpenCode: applicable event -> concrete scenario step
+
+Mapping of every opencode-**applicable** row above to a concrete step in
+`opencode_all_events.yaml` (single-role, OpenAI API, no thinking, no sub-agents):
+
+| #   | Event                              | opencode scenario step                                                                                                                                                                                     |
+| --- | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | User turn                          | Step 1 `userInputs` (initial prompt)                                                                                                                                                                       |
+| 3   | Multi-turn assistant/tool exchange | Steps 2–10 (interleaved `llmResponse` + `agentToolUse`)                                                                                                                                                    |
+| 4   | Assistant text                     | Steps 2, 4-planning, 5-planning, ... and the final summary                                                                                                                                                 |
+| 6   | Tool: read                         | Step 4 `readFile` (Cargo.toml) and Step 5b `readFile` (lib.rs) -> native `read`                                                                                                                            |
+| 7   | Tool: write                        | Step 6 `writeFile` (src/strings.rs) -> native `write`                                                                                                                                                      |
+| 8   | Tool: edit (-> diff)               | Step 7 `editFile` (strings.rs docs) + Step 7b `editFile` (lib.rs) -> native `edit`                                                                                                                         |
+| 9   | Tool: shell / terminal             | Step 8 `runCmd` (full test suite) + Step 9 `runCmd` (focused tests) -> native `bash`                                                                                                                       |
+| 12  | Tool: glob / listDir               | Step 3 `listDir` -> native `glob`                                                                                                                                                                          |
+| 13  | Tool: grep / search                | Step 5 `grep` -> native `grep`                                                                                                                                                                             |
+| 14  | Tool success                       | Steps 3-7b, 9 (`status: ok`)                                                                                                                                                                               |
+| 15  | Tool error / failure               | **Step 8 `runCmd`** — full test suite exits non-zero (`status: error`, `exitCode: 1`); the agent recognizes the failure is a pre-existing, unrelated test and re-runs a focused suite (Step 9) that passes |
+| 19  | Completion / summary               | Step 10 `llmResponse` summary + `complete: true`                                                                                                                                                           |
+| 20  | Session header / native metadata   | Emitted by opencode's storage layer (`session/*.json` or SQLite `session` row); parsed by `parse_opencode_session_files` / `parse_opencode_sqlite_session_db`                                              |
+
+### OpenCode: rows determined N/A (with reason)
+
+- **Row 2 — multiple user turns:** the harness delivers only the first prompt;
+  N/A for all agents including opencode.
+- **Row 5 — thinking / reasoning:** opencode does not capture model reasoning
+  (no thinking/reasoning parts in its session storage), so there is nothing to
+  script or assert.
+- **Rows 10/11 — shell streaming / truncation:** exercised implicitly by the two
+  shell steps but not separately asserted (see note 3).
+- **Row 16 — concurrent / parallel tool calls:** opencode is single-role and its
+  agreement uses an _exact ordered_ tool sequence with no multiset path; it
+  persists tool calls sequentially, so genuine concurrency is not observable.
+- **Row 17 — sub-agent dispatch:** opencode has no `Task`/`spawn_agent`
+  equivalent; single-role only.
+- **Row 18 — cancel / interrupt / abort:** with no sub-agent/child to cancel and
+  no session-level abort primitive driven by the agreement harness, this is not
+  producible for opencode through this vehicle.
