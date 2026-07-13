@@ -1175,6 +1175,18 @@ pub struct AgentStartArgs {
     #[arg(long)]
     pub use_desktop_skill: bool,
 
+    /// Add an Extra (by `name` or `name@version`) to the effective set for this
+    /// launch. Repeatable. Resolved AFTER the config layers merge, mirroring
+    /// `--auto-answer`: `effective = (layered [extras] default ∪ --with) \
+    /// --without`. See `specs/Public/Extras.md`.
+    #[arg(long = "with", value_name = "EXTRA")]
+    pub with_extras: Vec<String>,
+
+    /// Remove an Extra (by name, version-agnostic) from the effective set for
+    /// this launch. Repeatable. Removals always win. See `--with`.
+    #[arg(long = "without", value_name = "EXTRA")]
+    pub without_extras: Vec<String>,
+
     /// The ah-lib loader (set by the CLI dispatcher, not a CLI flag).
     #[arg(skip)]
     pub ah_lib: ah_lib_loader::AhLib,
@@ -3051,6 +3063,17 @@ impl AgentStartArgs {
         // disarmed (the default) this is a no-op and the agent is unchanged.
         let _sudo_broker_guard = self.arm_sudo_broker(&mut config)?;
 
+        // Extras (EX4): resolve the effective Extra set from the layered config
+        // (`[extras] default`) plus the `--with`/`--without` launch flags,
+        // materialize the per-agent artifacts on the local executor, inject the
+        // required vault credentials into the child env, and arm teardown for
+        // session end. This is a strict no-op when no Extras are configured or
+        // requested, and it fails closed (bubbling through `run`) — before any
+        // vault open — on a withheld or unresolvable Extra, so a launch never
+        // partially injects. The returned guard removes materialized artifacts
+        // on drop (session end), mirroring the sudo-broker guard above.
+        let _extras_teardown_guard = self.apply_launch_extras(agent_software, &mut config)?;
+
         // If --with-desktop is set, generate MCP config and inject env vars
         #[cfg(target_os = "linux")]
         if let Some(ref mut lifecycle) = _desktop_lifecycle {
@@ -4581,6 +4604,140 @@ impl AgentStartArgs {
         }
 
         Ok(Some(armed))
+    }
+
+    /// Resolve, materialize, inject, and arm teardown for the effective Extra
+    /// set at launch (EX4). Returns a teardown guard held for the session, or
+    /// `None` when no Extras are configured/requested (a strict no-op: no
+    /// materialization, no vault access).
+    ///
+    /// Fails closed (bubbling through `run`'s `anyhow::Result`) — before any
+    /// vault open — on an Extra the monotonic policy floor withholds, or a
+    /// requested Extra that is missing/unresolvable, so a launch never partially
+    /// injects. See `specs/Public/Extras.md` §"Per-Agent Translation" /
+    /// §"Credential Integration".
+    fn apply_launch_extras(
+        &self,
+        agent_software: AgentSoftware,
+        config: &mut AgentLaunchConfig,
+    ) -> anyhow::Result<Option<crate::agent::extras_launch::ExtrasTeardownGuard>> {
+        use crate::agent::extras_launch::{
+            self, DirExtraStore, ExtrasProvenance, ExtrasTeardownGuard,
+        };
+
+        // Layered `[extras] default` contributions from the resolved config
+        // provenance (per-scope, since arrays merge wholesale), feeding the
+        // monotonic floor. A config-load hiccup must not break a launch that
+        // uses no Extras, so treat a load error as "no Extras configured".
+        let repo_path = self.cwd.as_ref().map(|p| p.to_string_lossy().to_string());
+        let config_result = match crate::config::load_config(repo_path.as_deref(), None, None) {
+            Ok(result) => result,
+            Err(error) => {
+                if self.with_extras.is_empty() {
+                    tracing::debug!(
+                        target: "ah::agent::extras",
+                        error = %error,
+                        "Config load failed while resolving Extras; no --with requested, continuing without Extras"
+                    );
+                    return Ok(None);
+                }
+                return Err(error).context("loading config to resolve launch Extras");
+            }
+        };
+        let per_scope =
+            crate::extras_resolve::layered_default_contributions(&config_result.provenance);
+
+        // No `[extras] default` at any scope and no `--with` ⇒ strict no-op.
+        if per_scope.is_empty() && self.with_extras.is_empty() {
+            return Ok(None);
+        }
+
+        let store = DirExtraStore::new(self.extras_store_roots());
+        let resolved = extras_launch::resolve_launch_extras(
+            &per_scope,
+            &self.with_extras,
+            &self.without_extras,
+            &store,
+        )?;
+
+        if resolved.is_empty() {
+            return Ok(None);
+        }
+
+        let caps = agent_software.extra_translation_capability();
+        let version = caps.verified_version;
+        let root = config.working_dir.clone();
+
+        let materialized = extras_launch::materialize_and_apply(
+            &resolved,
+            agent_software,
+            version,
+            &root,
+            config,
+        )?;
+
+        for diagnostic in &materialized.unsupported {
+            tracing::warn!(target: "ah::agent::extras", "{diagnostic}");
+        }
+
+        // Resolve credential placeholders from the vault ONLY when the effective
+        // set injected any — otherwise the vault is never opened (no-op).
+        let has_placeholders = config.env_vars.iter().any(|(_, value)| {
+            value.starts_with(ah_agents::extras_translate::EXTRA_CREDENTIAL_ENV_PLACEHOLDER_PREFIX)
+        });
+        if has_placeholders {
+            let credentials_config = self.load_credentials_config()?;
+            let vault_dir = credentials_config
+                .storage_dir()
+                .map_err(|e| anyhow::anyhow!("resolve credentials storage dir: {e}"))?;
+            let mut vault = ah_vault::Vault::open(&vault_dir);
+            if !vault.is_initialized() {
+                anyhow::bail!(
+                    "refusing to launch: the effective Extra set requires vault credentials but no \
+                     vault is enrolled on this device (run `ah login` first)"
+                );
+            }
+            let passphrase = crate::credentials::commands::resolve_vault_passphrase(None)?;
+            vault.unlock(&passphrase)?;
+            let injected = extras_launch::resolve_credential_placeholders(config, &mut vault)?;
+            tracing::info!(
+                target: "ah::agent::extras",
+                injected,
+                "Injected Extra credentials from the vault into the launch config"
+            );
+        }
+
+        // Effective-set provenance for audit (names, versions, credential
+        // scopes; never secret material), written under the session's isolated
+        // home so it is torn down with the session.
+        let provenance = ExtrasProvenance::from_resolved(agent_software, version, &resolved);
+        let provenance_path = config.home_dir.join(".ah").join("extras").join("effective-set.json");
+        if let Err(error) = provenance.write_to(&provenance_path) {
+            tracing::warn!(
+                target: "ah::agent::extras",
+                error = %error,
+                "Failed to write Extras effective-set provenance"
+            );
+        }
+
+        let effective: Vec<String> = resolved.iter().map(|item| item.reference.clone()).collect();
+        tracing::info!(
+            target: "ah::agent::extras",
+            extras = ?effective,
+            agent = ?agent_software,
+            "Resolved effective Extra set for launch"
+        );
+
+        Ok(Some(ExtrasTeardownGuard::new(&materialized)))
+    }
+
+    /// Directories searched for Extra source trees (`<root>/<name>/extra.toml`),
+    /// rooted at the AH home's `extras/` directory (honoring `AH_HOME`).
+    fn extras_store_roots(&self) -> Vec<PathBuf> {
+        let base = std::env::var("AH_HOME").map(PathBuf::from).unwrap_or_else(|_| {
+            dirs::config_dir().unwrap_or_else(|| PathBuf::from("/tmp")).join("agent-harbor")
+        });
+        vec![base.join("extras")]
     }
 
     /// Build AgentLaunchConfig from command line arguments
@@ -12604,6 +12761,8 @@ trust_level = "trusted"
             with_desktop: None,
             allow_desktop_sharing: false,
             use_desktop_skill: false,
+            with_extras: Vec::new(),
+            without_extras: Vec::new(),
             ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: vec![],
             no_record: true,
@@ -12716,6 +12875,8 @@ trust_level = "trusted"
             with_desktop: None,
             allow_desktop_sharing: false,
             use_desktop_skill: false,
+            with_extras: Vec::new(),
+            without_extras: Vec::new(),
             ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: vec![],
             no_record: true,
@@ -14930,6 +15091,8 @@ trust_level = "trusted"
             with_desktop: None,
             allow_desktop_sharing: false,
             use_desktop_skill: false,
+            with_extras: Vec::new(),
+            without_extras: Vec::new(),
             ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: vec![],
             no_record: true,

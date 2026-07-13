@@ -13,6 +13,7 @@ pub mod crash_recovery;
 pub mod credential_selection;
 pub mod devcontainer_session_launcher;
 pub mod enroll;
+pub mod extras_launch;
 pub mod followers;
 pub mod fs;
 pub mod fuzzy_select;
