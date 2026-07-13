@@ -65,6 +65,10 @@ pub static SESSION_VIEWER_MODE: crate::view_model::input::InputMinorMode =
         // M2). Resolved through this minor-mode table so the native viewer can
         // flip to the Activity view without tearing down the session.
         KeyboardOperation::ToggleAgentActivityUi,
+        // Status-bar view switcher sub-menu + tool-execution follower pane
+        // (Session-Viewer-UI-Extensions M3), resolved in the native viewer.
+        KeyboardOperation::OpenViewSwitcher,
+        KeyboardOperation::ShowExecutionFollower,
     ]);
 
 // Minor mode active while the recorded-changes management modal is open

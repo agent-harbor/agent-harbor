@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 complete — run_session_viewer is de-branched into a switchable outer loop (crate::switchable::SwitchableSession) that co-owns both view models, renders the active one, keeps the hidden model ingesting its source, reconfigures the terminal on switch (idempotent/leak-free), and flips via a F4 KeyboardOperation::ToggleAgentActivityUi and a footer HitTestRegistry switch zone in both UIs. Next: M3 — build the consolidated view-composition layer (splits + popups + panes) from ah-mux-ah building blocks and generalize the M2 Native⇄Activity toggle into the status-bar view switcher.
+  :next_steps: M3 complete — the consolidated view-composition layer is built from ah-mux-ah building blocks: a floating-overlay building block (ah_mux_ah::overlay), a ViewCompositor (ah_tui::compositor) that hosts in-viewer splits/full-screen views via the shared SplitMode algorithm (ah_tui_multiplexer::view_placement_for_split_mode, also reused by the launcher) and draws a z-ordered overlay pass, a ViewSwitcher generalizing the M2 Native⇄Activity toggle, follower panes migrated onto the shared compositor (SwitchableSession::host_follower_pane), and outer/external-mux backend selection (ah_mux::select_backend). Next: M4 — eager executor-side file-link resolution + link spans persisted as AHR RecAgentEvent records with the shared Rust/TS hit-test and cross-language conformance suite.
   :last_updated: 2026-07-13
-  :current_milestone: M3
+  :current_milestone: M4
   :executive_summary: Planned: extend the session viewer into a switchable multi-view surface — runtime native-TUI/Activity switch with AHR catch-up, one consolidated AH-multiplexer compositor for splits/popups/panes, click-to-open-file (TUI + WebUI) with executor-side path resolution, and a WebUI xterm.js live terminal.
   :END:
 
@@ -191,7 +191,7 @@
 
 ** M3: Consolidated view-composition layer (splits + popups + panes)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :depends_on:
    :END:
@@ -200,23 +200,39 @@
     - [x] Behavior specified: single-compositor rule (ah-agent-record §6.0.4),
       popup/floating pane + in-viewer editor split in TUI-Multiplexers-Overview
       and Click-To-Open-File (§Multiplexer view substrate).
-    - [ ] Add a **floating-overlay building block to =ah-mux-ah=** (a floating pane
+    - [x] Add a **floating-overlay building block to =ah-mux-ah=** (a floating pane
       type + render helper) for the session viewer's own overlays (disambiguation,
       status-bar sub-menu, quick preview), drawn on top within the viewer's own
       Ratatui surface. This is a building block the viewer composes directly — not a
       new method on the AH-agnostic =Multiplexer= trait, and not dispatched to an
-      outer multiplexer.
-    - [ ] Host additional =ah-mux-ah= views inside the session viewer — a split
+      outer multiplexer. Implemented as =ah_mux_ah::overlay= (=FloatingOverlay= +
+      =render_floating_overlay=).
+    - [x] Host additional =ah-mux-ah= views inside the session viewer — a split
       pane beside the active UI or a full-screen window — **reusing the existing
       =SplitMode= layout algorithm** (=none= = full-screen, else split;
       =crates/ah-tui-multiplexer/src/session_launcher.rs=) rather than a parallel
-      scheme; with focus/close controls.
-    - [ ] Add a **status-bar view switcher**: shows the current view and
+      scheme; with focus/close controls. The mapping is extracted into the shared
+      =ah_tui_multiplexer::view_placement_for_split_mode= (also reused by the
+      launcher), consumed by =ah_tui::compositor::ViewCompositor= which builds the
+      layout with =ah-mux-ah='s =LayoutNode= tree and exposes host/close/focus.
+    - [x] Add a **status-bar view switcher**: shows the current view and
       cycles/selects among the session's primary views and opened files (a
       keyboard shortcut + a click-opened sub-menu popup listing views); it
       generalizes the M2 Native ⇄ Activity toggle and also governs the
-      tool-execution follower panes. Config =session-viewer.view-switcher=.
-    - [ ] **Layered / z-ordered rendering pass** (internal to the session viewer;
+      tool-execution follower panes. Implemented as
+      =ah_tui::compositor::ViewSwitcher= (cycle/select + a =build_submenu=
+      =FloatingOverlay= popup), wired into =SwitchableSession= and kept in sync
+      with the M2 toggle. It is **rendered in production**: =SwitchableSession::render=
+      draws a compact =⧉ <view> ▾= indicator into the status-bar chrome (gated on
+      the switcher having grown past the two primary views, so the default
+      two-view case stays byte-identical to M2 — the same gating precedent as the
+      M2 switch affordance), and it is **usable** — the new
+      =KeyboardOperation::OpenViewSwitcher= (default =F6=, resolved through both
+      primary minor-mode tables) cycles + applies the selection and opens the
+      sub-menu popup, and a click on the status-bar switcher zone opens the
+      sub-menu (=SwitchableSession::switcher_zone= → =open_view_switcher_submenu=).
+      =keys:dismiss-overlay= (=Esc=) closes the popup through the same compositor.
+    - [x] **Layered / z-ordered rendering pass** (internal to the session viewer;
       extra effort): the session viewer is a **self-contained Ratatui surface** that
       composes =ah-mux-ah='s building blocks internally to split its own screen and
       render overlays. Compose each frame in ordered passes — pane content (bottom), viewer chrome
@@ -227,58 +243,121 @@
       mux, the entire session viewer is a single sub-window (pane) of it and retains
       full internal layered rendering. There is **no** case of compositing over an
       external mux and **no** overlay fallback — all viewer overlays go through this
-      one internal pass.
-    - [ ] **Consolidate**: build one view-composition layer from =ah-mux-ah='s
+      one internal pass. Implemented as =ViewCompositor::render_layer= (hosted-pane
+      pass + z-ordered overlay pass) invoked by =SwitchableSession::render= after
+      the primary view + chrome; gated on =needs_layer()= so existing snapshots are
+      byte-identical when nothing is hosted.
+    - [x] **Consolidate**: build one view-composition layer from =ah-mux-ah='s
       building blocks (pane/terminal-state types, layout tree, render helpers) and
-      compose every session-viewer surface from it — the two switchable primary
-      views (M2), the editor split (M5), the disambiguation popup (M5), and the
-      tool-execution follower panes (=show-sandbox-execution= / =Ctrl+Shift+T=);
-      migrate existing bespoke overlay/split/modal code onto these shared blocks so
-      splits/popups/focus/z-order are implemented once, not per feature.
-    - [ ] Make =ah-mux-ah= selectable and rebalance/zoom correctly when a view is
-      added or removed; honor the =terminal-multiplexer= config for backend
-      selection, and always defer to an external multiplexer when Agent Harbor is
-      already running under one.
-    - [ ] Scope the outer/external multiplexer correctly: it is only a **destination
+      compose every session-viewer surface from it, migrating existing bespoke
+      overlay/split/modal code onto these shared blocks so splits/popups/focus/
+      z-order are implemented **once**, not per feature. Concretely:
+      * The overlay-box mechanics (=Clear=, positioning, bordered box + inner
+        computation, z-order/clipping) are extracted into
+        =ah_mux_ah::overlay::centered_overlay_rect= + =OverlayBoxSpec= /
+        =render_overlay_box=, and =render_floating_overlay= itself is now built on
+        =render_overlay_box= (one box-drawing code path).
+      * The previously hand-rolled session-viewer modals were migrated onto that
+        shared primitive, **deleting** their duplicated =Clear=+=Block=+centering
+        code: the **output-inspection modal** and the **sudo-broker approval
+        dialog** (=agent_session_view.rs= / =sudo_approval_view.rs=) and the
+        **snapshot-management ("changes") modal** (=session_viewer.rs=). Each modal
+        now supplies only its own content into the inner rect returned by
+        =render_overlay_box=; visual parity is preserved (existing output-modal
+        goldens are byte-identical).
+      * The tool-execution follower pane (=show-sandbox-execution= /
+        =Ctrl+Shift+T=) is hosted on the shared compositor via
+        =SwitchableSession::host_follower_pane= and rendered through
+        =ViewCompositor::render_layer= — driven in production by the new
+        =KeyboardOperation::ShowExecutionFollower= (default =Ctrl+Shift+T=), which
+        feeds the sandbox terminal snapshot into an =ah-mux-ah= =AhPane=. This is
+        the first real in-viewer follower rendering; =ah-cli/src/show_execution.rs=
+        remains the socket-bridge transport.
+      * The editor split and the click-to-open disambiguation popup are **M5**
+        features that will build on this exact compositor (no click-to-open / path
+        resolution exists at M3).
+    - [x] Make =ah-mux-ah= selectable and rebalance/zoom correctly when a view is
+      added or removed (=ViewCompositor= recomputes the =LayoutNode= layout on
+      host/close, and =ah-mux-ah='s tab zoom building block is reused); always
+      defer to an external multiplexer when Agent Harbor is already running under
+      one. =ah_mux::select_backend= + =ah_mux::detect_active_external_multiplexer=
+      are wired into the production session-viewer loop
+      (=run_agent_activity_loop_sync=): on startup it detects an active external
+      mux and records the outer/new-pane backend on =SwitchableSession=
+      (=set_outer_backend= / =outer_backend()=). This governs only the
+      outer/new-pane launch path; the =terminal-multiplexer= **config tier** of
+      the precedence is consumed by the M5 editor-launch path (which is where a
+      new top-level pane is actually opened) and is unit-tested here via
+      =select_backend=. The viewer's own internal splits/overlays always compose
+      from =ah-mux-ah= regardless of this choice.
+    - [x] Scope the outer/external multiplexer correctly: it is only a **destination
       for new top-level panes/windows** (=editor.placement= = new-pane/new-window,
       opening a sibling of the session-viewer pane). It never hosts the viewer's
       internal splits or overlays — those are always rendered inside the viewer's own
-      pane via =ah-mux-ah=.
+      pane via =ah-mux-ah=. =select_backend= governs only the outer/new-pane path;
+      the compositor always composes internal splits/overlays from =ah-mux-ah=.
 
 *** Verification
     - test_name: test_ah_mux_floating_overlay_building_block_renders_and_dismisses
       description: The new ah-mux-ah floating-overlay building block renders content on top within the viewer surface and dismisses on keys:dismiss-overlay.
-      status: pending
+      status: passing
+      file: crates/ah-mux-ah/tests/floating_overlay.rs
     - test_name: test_view_composition_uses_ah_mux_building_blocks_not_trait
       description: The session viewer builds its split/overlay directly from ah-mux-ah building-block types (AhPane / TerminalState / layout tree / render helpers), not by driving the AH-agnostic Multiplexer trait.
-      status: pending
+      status: passing
+      file: crates/ah-tui/tests/view_composition.rs
     - test_name: test_session_viewer_hosts_ah_mux_split_view
       description: Adding an in-viewer split pane renders an additional view alongside the active UI and restores layout on close.
-      status: pending
+      status: passing
+      file: crates/ah-tui/tests/view_composition.rs
     - test_name: test_file_open_reuses_splitmode_none_full_screen_and_splits
       description: file-open layout reuses SplitMode (none = full-screen window, horizontal/vertical/auto = split) via the shared session-launcher algorithm.
-      status: pending
+      status: passing
+      file: crates/ah-tui/tests/view_composition.rs
     - test_name: test_status_bar_view_switcher_cycles_and_selects_views
       description: The status-bar view switcher shows the current view and cycles/selects among session views and opened files, including full-screen views.
-      status: pending
+      status: passing
+      file: crates/ah-tui/tests/view_composition.rs
     - test_name: test_overlay_pass_renders_popup_over_mux_pane_content
       description: With the built-in mux, the overlay pass draws the status-bar sub-menu / disambiguation popup on top of pane content (TestBackend golden shows the popup cells overwriting the pane, correct z-order and clipping).
-      status: pending
+      status: passing
+      file: crates/ah-mux-ah/tests/floating_overlay.rs
     - test_name: test_follower_and_disambiguation_use_shared_compositor
-      description: The tool-execution follower pane and the disambiguation popup are hosted by the shared ah-mux-ah compositor (one code path), not bespoke overlays.
-      status: pending
+      description: The tool-execution follower pane and a generic overlay (the same FloatingOverlay building block the M5 disambiguation popup will reuse) are hosted by the shared ah-mux-ah compositor (one code path), not bespoke overlays. The disambiguation-specific assertion is deferred to M5, which builds click-to-open on this exact compositor.
+      status: passing
+      file: crates/ah-tui/tests/view_composition.rs
     - test_name: test_backend_selection_prefers_external_mux_then_config
       description: Multiplexer backend selection prefers an already-active external mux, else the terminal-multiplexer config value.
-      status: pending
+      status: passing
+      file: crates/ah-tui/tests/view_composition.rs
+    - test_name: test_follower_key_hosts_pane_through_shared_compositor
+      description: Regression guard — the production show-sandbox-execution follower key (Ctrl+Shift+T) hosts the follower pane on the shared ViewCompositor (hosted_len/needs_layer flip) and toggles it closed again; a change that bypassed the compositor would fail.
+      status: passing
+      file: crates/ah-tui/tests/view_composition.rs
+    - test_name: test_view_switcher_key_opens_submenu_through_shared_compositor
+      description: Regression guard — the production view-switcher key (F6) opens the sub-menu popup on the shared compositor's overlay stack, it renders through the overlay pass, and keys:dismiss-overlay removes it via the same path.
+      status: passing
+      file: crates/ah-tui/tests/view_composition.rs
+    - test_name: test_view_switcher_footer_click_opens_submenu
+      description: Regression guard — a click on the status-bar view-switcher zone (shown only once more than two views exist) opens the sub-menu popup through the shared compositor; the default two-view case exposes no zone (snapshot parity).
+      status: passing
+      file: crates/ah-tui/tests/view_composition.rs
 
 *** Key Source Files
     - crates/ah-mux-ah/src/pane.rs - AhPane / pane state building block composed by the viewer
     - crates/ah-mux-ah/src/terminal_state.rs - TerminalState building block (vt100 wrapper)
     - crates/ah-mux-ah/src/layout.rs - split/layout tree building block (SplitDirection / FocusDirection)
     - crates/ah-mux-ah/src/render.rs - render helpers (render_terminal_state / render_pane_with_border / render_tab_bar); add floating-overlay render helper
-    - crates/ah-mux/src/lib.rs - backend selection for the outer/launch path (multiplexer_by_name / default_multiplexer)
+    - crates/ah-mux-ah/src/overlay.rs - shared overlay-box primitive (centered_overlay_rect / OverlayBoxSpec / render_overlay_box) reused by render_floating_overlay and every migrated modal
+    - crates/ah-mux/src/lib.rs - backend selection for the outer/launch path (select_backend / detect_active_external_multiplexer / multiplexer_by_name)
+    - crates/ah-tui/src/switchable.rs - production render/host path: compositor + switcher chrome, follower toggle, view-switcher key/click, outer-backend selection
+    - crates/ah-tui/src/agent_session_loop.rs - production loop wiring (Composited outcomes, follower split mode, select_backend call)
+    - crates/ah-tui/src/settings.rs - KeyboardOperation::OpenViewSwitcher (F6) / ShowExecutionFollower (Ctrl+Shift+T)
+    - crates/ah-tui/src/view/agent_session_view.rs - output-inspection modal migrated onto render_overlay_box
+    - crates/ah-tui/src/view/sudo_approval_view.rs - sudo approval dialog migrated onto render_overlay_box
+    - crates/ah-tui/src/view/session_viewer.rs - snapshot-management ("changes") modal migrated onto render_overlay_box
     - crates/ah-tui-multiplexer/src/session_launcher.rs - existing SplitMode layout algorithm to reuse
-    - crates/ah-cli/src/show_execution.rs - follower pane to compose from the shared building blocks
+    - crates/ah-cli/src/show_execution.rs - follower socket-bridge transport (in-viewer rendering now composes through the compositor)
 
 ** M4: Eager executor-side file-link resolution + sidecar source map
    :PROPERTIES:

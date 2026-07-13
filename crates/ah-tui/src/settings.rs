@@ -195,6 +195,18 @@ pub enum KeyboardOperation {
     /// the session.
     ToggleAgentActivityUi,
 
+    /// Open the status-bar view switcher sub-menu popup listing every session
+    /// view + opened file (Session-Viewer-UI-Extensions M3). Generalizes the M2
+    /// Native ⇄ Activity toggle; default binding F6, resolved through both
+    /// primary minor-mode tables.
+    OpenViewSwitcher,
+
+    /// Toggle the in-viewer tool-execution follower pane
+    /// (`show-sandbox-execution`; Session-Viewer-UI-Extensions M3). Hosts the
+    /// sandbox terminal as an `ah-mux-ah` pane on the shared compositor. Default
+    /// binding Ctrl+Shift+T.
+    ShowExecutionFollower,
+
     // AH Multiplexer - Pane Operations
     MuxSplitHorizontal,
     MuxSplitVertical,
@@ -317,6 +329,8 @@ impl KeyboardOperation {
             KeyboardOperation::OpenBranchSwitcher => "shortcut-open-branch-switcher",
             KeyboardOperation::ToggleContextSidebar => "shortcut-toggle-context-sidebar",
             KeyboardOperation::ToggleAgentActivityUi => "shortcut-toggle-agent-activity-ui",
+            KeyboardOperation::OpenViewSwitcher => "shortcut-open-view-switcher",
+            KeyboardOperation::ShowExecutionFollower => "shortcut-show-execution-follower",
             // AH Multiplexer - Pane Operations
             KeyboardOperation::MuxSplitHorizontal => "shortcut-mux-split-horizontal",
             KeyboardOperation::MuxSplitVertical => "shortcut-mux-split-vertical",
@@ -434,6 +448,8 @@ impl KeyboardOperation {
             KeyboardOperation::ToggleAgentActivityUi => {
                 "Switch between native and Agent Activity UI"
             }
+            KeyboardOperation::OpenViewSwitcher => "Open the view switcher sub-menu",
+            KeyboardOperation::ShowExecutionFollower => "Show sandbox execution follower pane",
             // AH Multiplexer - Pane Operations
             KeyboardOperation::MuxSplitHorizontal => "Split pane horizontally",
             KeyboardOperation::MuxSplitVertical => "Split pane vertically",
@@ -909,6 +925,9 @@ pub struct KeymapConfig {
     pub toggle_context_sidebar: Option<Vec<KeyMatcher>>,
     // Runtime native <-> Agent Activity UI switch (Session-Viewer-UI-Extensions M2)
     pub toggle_agent_activity_ui: Option<Vec<KeyMatcher>>,
+    // Status-bar view switcher sub-menu + tool-execution follower (M3)
+    pub open_view_switcher: Option<Vec<KeyMatcher>>,
+    pub show_execution_follower: Option<Vec<KeyMatcher>>,
     // AH Multiplexer - Pane Operations
     pub mux_split_horizontal: Option<Vec<KeyMatcher>>,
     pub mux_split_vertical: Option<Vec<KeyMatcher>>,
@@ -1329,6 +1348,14 @@ impl KeymapConfig {
                 KeyboardOperation::ToggleAgentActivityUi,
                 vec!["F4".to_string()],
             ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::OpenViewSwitcher,
+                vec!["F6".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::ShowExecutionFollower,
+                vec!["Ctrl+Shift+T".to_string()],
+            ),
             // Session Viewer Task Entry
             KeyboardOperationDefinition::new(
                 KeyboardOperation::MoveToNextSnapshot,
@@ -1527,6 +1554,8 @@ impl KeymapConfig {
             KeyboardOperation::OpenBranchSwitcher => &self.open_branch_switcher,
             KeyboardOperation::ToggleContextSidebar => &self.toggle_context_sidebar,
             KeyboardOperation::ToggleAgentActivityUi => &self.toggle_agent_activity_ui,
+            KeyboardOperation::OpenViewSwitcher => &self.open_view_switcher,
+            KeyboardOperation::ShowExecutionFollower => &self.show_execution_follower,
             // AH Multiplexer - Pane Operations
             KeyboardOperation::MuxSplitHorizontal => &self.mux_split_horizontal,
             KeyboardOperation::MuxSplitVertical => &self.mux_split_vertical,
@@ -1748,6 +1777,12 @@ impl KeymapConfig {
             KeyboardOperation::ToggleAgentActivityUi => {
                 self.toggle_agent_activity_ui.clone().unwrap_or_default()
             }
+            KeyboardOperation::OpenViewSwitcher => {
+                self.open_view_switcher.clone().unwrap_or_default()
+            }
+            KeyboardOperation::ShowExecutionFollower => {
+                self.show_execution_follower.clone().unwrap_or_default()
+            }
             // AH Multiplexer - Pane Operations
             KeyboardOperation::MuxSplitHorizontal => {
                 self.mux_split_horizontal.clone().unwrap_or_default()
@@ -1905,6 +1940,8 @@ impl Default for KeymapConfig {
             open_branch_switcher: None,
             toggle_context_sidebar: None,
             toggle_agent_activity_ui: None,
+            open_view_switcher: None,
+            show_execution_follower: None,
             // AH Multiplexer - Pane Operations
             mux_split_horizontal: None,
             mux_split_vertical: None,
@@ -2124,6 +2161,12 @@ impl Default for KeymapConfig {
                     }
                     KeyboardOperation::ToggleAgentActivityUi => {
                         config.toggle_agent_activity_ui = Some(matchers)
+                    }
+                    KeyboardOperation::OpenViewSwitcher => {
+                        config.open_view_switcher = Some(matchers)
+                    }
+                    KeyboardOperation::ShowExecutionFollower => {
+                        config.show_execution_follower = Some(matchers)
                     }
                     // AH Multiplexer - Pane Operations
                     KeyboardOperation::MuxSplitHorizontal => {

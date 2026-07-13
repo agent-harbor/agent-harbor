@@ -24,11 +24,15 @@
 
 use std::io;
 
-use ah_domain_types::AgentUiStyle;
+use ah_domain_types::{AgentUiStyle, SplitMode};
+use ah_mux_ah::overlay::FloatingOverlay;
+use ah_mux_ah::pane::AhPane;
 use ratatui::Terminal;
 use ratatui::backend::Backend;
 use ratatui::crossterm::event::KeyEvent;
+use ratatui::layout::Rect;
 
+use crate::compositor::{ViewCompositor, ViewRef, ViewSwitcher};
 use crate::settings::{KeyboardOperation, Settings};
 use crate::terminal::TerminalConfig;
 use crate::theme::Theme;
@@ -216,6 +220,9 @@ pub enum SwitchKeyOutcome {
     Activity(AgentSessionMsg),
     /// The native SessionViewer handled the key with the given result.
     Native(NativeKeyOutcome),
+    /// The key drove the M3 view-composition layer (view switcher / follower
+    /// pane / overlay dismissal); the outer loop should just redraw.
+    Composited,
     /// No handler consumed the key.
     Ignored,
 }
@@ -235,6 +242,9 @@ pub enum SwitchMouseOutcome {
     Toggled,
     Activity(Option<AgentSessionMsg>),
     Native,
+    /// A click on the status-bar view-switcher zone opened its sub-menu popup
+    /// (M3); the outer loop should redraw.
+    Composited,
     Ignored,
 }
 
@@ -255,6 +265,68 @@ pub struct SwitchableSession {
     theme: Theme,
     native_reg: HitTestRegistry<SessionViewerMouseAction>,
     activity_reg: HitTestRegistry<AgentSessionMouseAction>,
+    /// The consolidated view-composition layer (M3): hosts in-viewer splits,
+    /// full-screen views, follower panes, and floating overlays, all composed
+    /// from `ah-mux-ah` building blocks.
+    compositor: ViewCompositor,
+    /// The status-bar view switcher (M3) — generalizes the Native ⇄ Activity
+    /// toggle into a cycle/select over all session views and opened files.
+    switcher: ViewSwitcher,
+    /// The frame area from the most recent [`render`](Self::render), used to
+    /// anchor the switcher sub-menu popup.
+    last_area: Rect,
+    /// The clickable status-bar view-switcher zone from the most recent render
+    /// (only present when the switcher has grown past the two primary views).
+    switcher_zone: Option<Rect>,
+    /// The id of the currently-hosted tool-execution follower pane, if any
+    /// (`show-sandbox-execution`); `None` when no follower is open.
+    follower_view_id: Option<String>,
+    /// Monotonic counter so successive follower panes get distinct ids.
+    follower_seq: u32,
+    /// Split mode used when hosting the follower pane (from config).
+    follower_split_mode: SplitMode,
+    /// The outer/new-pane multiplexer backend chosen by
+    /// [`ah_mux::select_backend`] (M3): an already-active external mux, else the
+    /// configured `terminal-multiplexer`, else the built-in `ah`. Governs only
+    /// where **new top-level panes/windows** would be launched; the viewer's own
+    /// internal splits/overlays always compose from `ah-mux-ah`.
+    outer_backend: String,
+}
+
+/// Overlay id of the status-bar view-switcher sub-menu popup.
+const VIEW_SWITCHER_OVERLAY_ID: &str = "__ah_view_switcher__";
+
+/// Draw the status-bar view-switcher chrome (a compact `⧉ <view> ▾` indicator)
+/// at the far-left of the bottom status row and return its clickable rect. Only
+/// called when the switcher has more than the two primary views, so the default
+/// case never draws this and keeps snapshot parity with M2.
+fn draw_switcher_chrome(
+    buf: &mut ratatui::buffer::Buffer,
+    area: Rect,
+    label: &str,
+    theme: &Theme,
+) -> Rect {
+    use ratatui::style::Style;
+    let width = (label.chars().count() as u16).min(area.width);
+    let y = area.y + area.height.saturating_sub(1);
+    let style = Style::default().fg(theme.accent).bg(theme.bg);
+    let mut x = area.x;
+    for ch in label.chars() {
+        if x >= area.x + width {
+            break;
+        }
+        if let Some(cell) = buf.cell_mut((x, y)) {
+            cell.set_symbol(&ch.to_string());
+            cell.set_style(style);
+        }
+        x += 1;
+    }
+    Rect {
+        x: area.x,
+        y,
+        width,
+        height: 1,
+    }
 }
 
 impl SwitchableSession {
@@ -279,6 +351,7 @@ impl SwitchableSession {
             ActiveUi::Native => &native_config,
             ActiveUi::Activity => &activity_config,
         });
+        let switcher = ViewSwitcher::primary(active.is_activity());
         Self {
             active,
             native,
@@ -290,7 +363,37 @@ impl SwitchableSession {
             theme,
             native_reg: HitTestRegistry::new(),
             activity_reg: HitTestRegistry::new(),
+            compositor: ViewCompositor::new(),
+            switcher,
+            last_area: Rect::default(),
+            switcher_zone: None,
+            follower_view_id: None,
+            follower_seq: 0,
+            follower_split_mode: SplitMode::Auto,
+            outer_backend: "ah".to_string(),
         }
+    }
+
+    /// Configure the split mode used when hosting the tool-execution follower
+    /// pane (from `session-viewer.file-open-split-mode` / `default-split-mode`).
+    pub fn set_follower_split_mode(&mut self, mode: SplitMode) {
+        self.follower_split_mode = mode;
+    }
+
+    /// Record the outer/new-pane multiplexer backend for this session (M3). The
+    /// caller computes it via [`ah_mux::select_backend`] on the launch path.
+    pub fn set_outer_backend(&mut self, backend: impl Into<String>) {
+        self.outer_backend = backend.into();
+    }
+
+    /// The outer/new-pane multiplexer backend chosen for this session.
+    pub fn outer_backend(&self) -> &str {
+        &self.outer_backend
+    }
+
+    /// Whether a tool-execution follower pane is currently hosted.
+    pub fn has_follower_pane(&self) -> bool {
+        self.follower_view_id.is_some()
     }
 
     pub fn active(&self) -> ActiveUi {
@@ -354,31 +457,183 @@ impl SwitchableSession {
     /// modes. Neither model is torn down; the previously-active one simply stops
     /// rendering while it keeps ingesting its source.
     pub fn toggle<S: TerminalModeSwitch>(&mut self, switch: &mut S) -> io::Result<()> {
-        self.active = self.active.toggled();
-        let target = self.target_modes();
-        reconfigure_terminal(switch, &mut self.modes, &target)
+        self.set_active(self.active.toggled(), switch)
+    }
+
+    /// Make `target` the active primary UI and reconfigure the terminal to its
+    /// modes. A no-op reconfiguration when `target` is already active. Used by
+    /// both the M2 toggle and the M3 view switcher (which can jump to either
+    /// primary view directly).
+    pub fn set_active<S: TerminalModeSwitch>(
+        &mut self,
+        target: ActiveUi,
+        switch: &mut S,
+    ) -> io::Result<()> {
+        self.active = target;
+        // Keep the status-bar switcher's current entry in sync.
+        self.switcher.set_active_primary(self.active.is_activity());
+        let target_modes = self.target_modes();
+        reconfigure_terminal(switch, &mut self.modes, &target_modes)
+    }
+
+    // ── M3: status-bar view switcher input ───────────────────────────────
+
+    /// Advance the status-bar view switcher to the next entry and apply the
+    /// selection (switch primary view / focus the hosted view), refreshing the
+    /// open sub-menu popup so it reflects the new current entry. This is the
+    /// production path bound to `keys:open-view-switcher` and generalizes the
+    /// M2 Native ⇄ Activity toggle across every session view + opened file.
+    pub fn cycle_view_switcher<S: TerminalModeSwitch>(&mut self, switch: &mut S) -> io::Result<()> {
+        self.switcher.cycle_next();
+        self.apply_switcher_selection(switch)?;
+        // Keep (or open) the sub-menu popup so the user sees the live selection.
+        self.refresh_view_switcher_submenu();
+        Ok(())
+    }
+
+    /// Apply the switcher's currently-selected view: flip to the selected
+    /// primary UI, or focus the selected hosted view.
+    fn apply_switcher_selection<S: TerminalModeSwitch>(
+        &mut self,
+        switch: &mut S,
+    ) -> io::Result<()> {
+        match self.switcher.current_view().cloned() {
+            Some(ViewRef::PrimaryNative) => {
+                if !self.active.is_native() {
+                    self.set_active(ActiveUi::Native, switch)?;
+                }
+            }
+            Some(ViewRef::PrimaryActivity) => {
+                if !self.active.is_activity() {
+                    self.set_active(ActiveUi::Activity, switch)?;
+                }
+            }
+            Some(ViewRef::Hosted(id)) => {
+                self.compositor.focus_view(&id);
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// Remove any stale switcher sub-menu overlay and push a fresh one reflecting
+    /// the current selection, anchored to expand upward from the status bar.
+    fn refresh_view_switcher_submenu(&mut self) {
+        self.compositor.remove_overlay(VIEW_SWITCHER_OVERLAY_ID);
+        let area = if self.last_area.width == 0 {
+            Rect::new(0, 0, 80, 24)
+        } else {
+            self.last_area
+        };
+        let overlay = self.switcher.build_submenu(area);
+        self.compositor.push_overlay(overlay);
+    }
+
+    // ── M3: tool-execution follower pane ─────────────────────────────────
+
+    /// Toggle the in-viewer tool-execution follower pane
+    /// (`show-sandbox-execution` / `Ctrl+Shift+T`). Opening hosts the sandbox
+    /// terminal snapshot as an `ah-mux-ah` pane on the shared compositor;
+    /// pressing again closes it. Returns `true` when a follower is now open.
+    pub fn toggle_follower_pane(&mut self) -> bool {
+        if let Some(id) = self.follower_view_id.take() {
+            self.close_hosted_view(&id);
+            false
+        } else {
+            let bytes = self.native_terminal_snapshot_bytes();
+            self.follower_seq += 1;
+            let exec_id = format!("exec-{}", self.follower_seq);
+            let id = self.host_follower_pane(&exec_id, &bytes, self.follower_split_mode);
+            self.follower_view_id = Some(id);
+            true
+        }
+    }
+
+    /// Snapshot the native SessionViewer's recorded vt100 terminal into a byte
+    /// stream that recreates the same visible grid when replayed into the
+    /// follower pane's fresh parser (the sandbox's live TTY content).
+    fn native_terminal_snapshot_bytes(&self) -> Vec<u8> {
+        let ts = self.native.recording_terminal_state.borrow();
+        let total = ts.total_output_lines_in_memory();
+        let mut out: Vec<u8> = Vec::new();
+        for i in 0..total {
+            if i > 0 {
+                out.extend_from_slice(b"\r\n");
+            }
+            out.extend_from_slice(&ts.line_content_formatted(ah_recorder::InMemoryLineIndex(i)));
+        }
+        out
     }
 
     /// Render the active UI, repopulating its hit-test registry (which now
     /// carries the footer switch zone).
     pub fn render<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> io::Result<()> {
-        match self.active {
+        // Split the field borrows so the primary view model, its hit registry,
+        // the compositor, and `last_area` can all be used inside the single
+        // `draw` closure (they are disjoint fields of `self`).
+        let active = self.active;
+        let compositor = &self.compositor;
+        let theme = &self.theme;
+        let last_area = &mut self.last_area;
+        // Status-bar view-switcher chrome (M3): only drawn once the switcher has
+        // grown past the two primary views (an opened file / follower pane), so
+        // the default two-view case renders byte-identically to M2 (parity via
+        // the same gating precedent as the M2 switch affordance).
+        let switcher_label = if self.switcher.len() > 2 {
+            Some(format!(
+                " \u{29c9} {} \u{25be} ",
+                self.switcher.current_label()
+            ))
+        } else {
+            None
+        };
+        let switcher_zone = &mut self.switcher_zone;
+        *switcher_zone = None;
+        match active {
             ActiveUi::Activity => {
                 self.activity_reg.clear();
                 let reg = &mut self.activity_reg;
                 let vm = &self.activity;
-                let theme = &self.theme;
-                terminal.draw(|f| render_agent_session(f, vm, theme, Some(reg)))?;
+                terminal.draw(|f| {
+                    let area = f.area();
+                    *last_area = area;
+                    // Pass 1+2: primary pane content + viewer chrome.
+                    render_agent_session(f, vm, theme, Some(reg));
+                    if let Some(label) = &switcher_label {
+                        *switcher_zone =
+                            Some(draw_switcher_chrome(f.buffer_mut(), area, label, theme));
+                    }
+                    // Pass 3: hosted panes + overlay pass, z-topmost.
+                    if compositor.needs_layer() {
+                        compositor.render_layer(area, f.buffer_mut(), true);
+                    }
+                })?;
             }
             ActiveUi::Native => {
                 self.native_reg.clear();
                 let reg = &mut self.native_reg;
                 let vm = &mut self.native;
-                let theme = &self.theme;
-                terminal.draw(|f| render_session_viewer(f, vm, reg, theme))?;
+                terminal.draw(|f| {
+                    let area = f.area();
+                    *last_area = area;
+                    render_session_viewer(f, vm, reg, theme);
+                    if let Some(label) = &switcher_label {
+                        *switcher_zone =
+                            Some(draw_switcher_chrome(f.buffer_mut(), area, label, theme));
+                    }
+                    if compositor.needs_layer() {
+                        compositor.render_layer(area, f.buffer_mut(), true);
+                    }
+                })?;
             }
         }
         Ok(())
+    }
+
+    /// The clickable status-bar view-switcher zone from the most recent render
+    /// (for tests / mouse routing); `None` when the switcher chrome is hidden.
+    pub fn switcher_zone(&self) -> Option<Rect> {
+        self.switcher_zone
     }
 
     /// The centre cell of the footer switch affordance in the active UI, as
@@ -403,6 +658,102 @@ impl SwitchableSession {
         }
     }
 
+    // ── M3: consolidated view composition ────────────────────────────────
+
+    /// The consolidated view-composition layer.
+    pub fn compositor(&self) -> &ViewCompositor {
+        &self.compositor
+    }
+
+    /// Mutable access to the view-composition layer.
+    pub fn compositor_mut(&mut self) -> &mut ViewCompositor {
+        &mut self.compositor
+    }
+
+    /// The status-bar view switcher.
+    pub fn switcher(&self) -> &ViewSwitcher {
+        &self.switcher
+    }
+
+    /// Mutable access to the status-bar view switcher.
+    pub fn switcher_mut(&mut self) -> &mut ViewSwitcher {
+        &mut self.switcher
+    }
+
+    /// Host an in-viewer view laid out per `split_mode` (the shared
+    /// session-launcher algorithm: `none` = full-screen, else split), and add it
+    /// to the status-bar switcher. Returns the hosted view id.
+    pub fn host_view(
+        &mut self,
+        id: impl Into<String>,
+        title: impl Into<String>,
+        pane: AhPane,
+        split_mode: SplitMode,
+    ) -> String {
+        let title = title.into();
+        let id = self.compositor.host_view(id, title.clone(), pane, split_mode);
+        self.switcher.add_view(title, ViewRef::Hosted(id.clone()));
+        id
+    }
+
+    /// Host a tool-execution follower pane (`show-sandbox-execution` /
+    /// `Ctrl+Shift+T`) — an `ah-mux-ah` pane fed with the recorded follower TTY
+    /// bytes — through the **same** compositor as every other view. Splits or
+    /// full-screens it per `split_mode`.
+    pub fn host_follower_pane(
+        &mut self,
+        execution_id: &str,
+        follower_bytes: &[u8],
+        split_mode: SplitMode,
+    ) -> String {
+        let (cols, rows) = self.follower_pane_dims();
+        let mut pane = AhPane::new(format!("follower:{execution_id}"), cols, rows);
+        pane.terminal_state_mut().process_data(follower_bytes);
+        let title = format!("follower {execution_id}");
+        self.host_view(format!("follower:{execution_id}"), title, pane, split_mode)
+    }
+
+    fn follower_pane_dims(&self) -> (u16, u16) {
+        let w = self.last_area.width.max(20);
+        let h = self.last_area.height.saturating_sub(1).max(4);
+        (w, h)
+    }
+
+    /// Close a hosted view and drop it from the switcher; layout restores.
+    pub fn close_hosted_view(&mut self, id: &str) -> bool {
+        let removed = self.compositor.close_view(id);
+        if removed {
+            self.switcher.remove_view(&ViewRef::Hosted(id.to_string()));
+        }
+        removed
+    }
+
+    /// Push a floating overlay (popup / sub-menu) onto the compositor's overlay
+    /// stack; it is drawn in the overlay pass on top of the pane content.
+    pub fn push_overlay(&mut self, overlay: FloatingOverlay) {
+        self.compositor.push_overlay(overlay);
+    }
+
+    /// Dismiss the top-most visible overlay — `keys:dismiss-overlay`.
+    pub fn dismiss_top_overlay(&mut self) -> bool {
+        self.compositor.dismiss_top_overlay()
+    }
+
+    /// Open the status-bar view-switcher sub-menu popup (an `ah-mux-ah` floating
+    /// overlay) listing every session view, anchored to expand upward from the
+    /// status bar.
+    pub fn open_view_switcher_submenu(&mut self) {
+        self.refresh_view_switcher_submenu();
+    }
+
+    /// Whether the status-bar view-switcher sub-menu popup is currently shown.
+    pub fn view_switcher_submenu_open(&self) -> bool {
+        self.compositor
+            .overlays()
+            .iter()
+            .any(|o| o.id == VIEW_SWITCHER_OVERLAY_ID && o.is_visible())
+    }
+
     /// Whether `key` resolves to [`KeyboardOperation::ToggleAgentActivityUi`]
     /// through the **active** model's minor-mode table. Public so the outer loop
     /// and tests can check the binding directly.
@@ -419,17 +770,45 @@ impl SwitchableSession {
         }
     }
 
+    /// Resolve `key` to a [`KeyboardOperation`] through the **active** primary
+    /// view's minor-mode table.
+    fn resolve_key_operation(&self, key: KeyEvent) -> Option<KeyboardOperation> {
+        match self.active {
+            ActiveUi::Native => SESSION_VIEWER_MODE.resolve_key_to_operation(&key, &self.settings),
+            ActiveUi::Activity => ACTIVITY_NAV_MODE.resolve_key_to_operation(&key, &self.settings),
+        }
+    }
+
     /// Dispatch a key event. The toggle binding — resolved through the active
     /// model's minor-mode table — flips the UI and reconfigures the terminal;
-    /// otherwise the key is forwarded to the active model.
+    /// the M3 view-switcher / follower / overlay-dismiss bindings drive the
+    /// composition layer; otherwise the key is forwarded to the active model.
     pub fn handle_key<S: TerminalModeSwitch>(
         &mut self,
         key: KeyEvent,
         switch: &mut S,
     ) -> io::Result<SwitchKeyOutcome> {
-        if self.key_resolves_toggle(key) {
-            self.toggle(switch)?;
-            return Ok(SwitchKeyOutcome::Toggled);
+        match self.resolve_key_operation(key) {
+            Some(KeyboardOperation::ToggleAgentActivityUi) => {
+                self.toggle(switch)?;
+                return Ok(SwitchKeyOutcome::Toggled);
+            }
+            Some(KeyboardOperation::OpenViewSwitcher) => {
+                self.cycle_view_switcher(switch)?;
+                return Ok(SwitchKeyOutcome::Composited);
+            }
+            Some(KeyboardOperation::ShowExecutionFollower) => {
+                self.toggle_follower_pane();
+                return Ok(SwitchKeyOutcome::Composited);
+            }
+            Some(KeyboardOperation::DismissOverlay) if self.compositor.has_visible_overlay() => {
+                // A visible composition overlay (e.g. the view-switcher sub-menu)
+                // is dismissed before the key reaches the primary view.
+                self.compositor.dismiss_top_overlay();
+                self.compositor.prune_overlays();
+                return Ok(SwitchKeyOutcome::Composited);
+            }
+            _ => {}
         }
         match self.active {
             ActiveUi::Activity => {
@@ -485,6 +864,18 @@ impl SwitchableSession {
         row: u16,
         switch: &mut S,
     ) -> io::Result<SwitchMouseOutcome> {
+        // A click on the status-bar view-switcher zone (shown only when the
+        // switcher has grown past the two primary views) opens its sub-menu.
+        if let Some(zone) = self.switcher_zone {
+            if col >= zone.x
+                && col < zone.x + zone.width
+                && row >= zone.y
+                && row < zone.y + zone.height
+            {
+                self.open_view_switcher_submenu();
+                return Ok(SwitchMouseOutcome::Composited);
+            }
+        }
         match self.active {
             ActiveUi::Activity => {
                 if let Some(hit) = self.activity_reg.hit_test(col, row) {

@@ -443,3 +443,67 @@ pub fn available_multiplexers() -> Vec<(String, Box<dyn Multiplexer + Send + Syn
 
     multiplexers
 }
+
+/// Detect an already-active **external** multiplexer from the environment.
+///
+/// When Agent Harbor is launched from inside tmux/zellij/GNU screen, that
+/// multiplexer is the one that should host new top-level panes/windows
+/// (`editor.placement` new-pane/new-window). Returns its backend name, or
+/// `None` when not running under a recognised external multiplexer.
+pub fn detect_active_external_multiplexer() -> Option<String> {
+    if detection::is_in_tmux() {
+        Some("tmux".to_string())
+    } else if detection::is_in_zellij() {
+        Some("zellij".to_string())
+    } else if detection::is_in_screen() {
+        Some("screen".to_string())
+    } else {
+        None
+    }
+}
+
+/// Select the multiplexer backend name for the outer/launch path.
+///
+/// Precedence (Session-Viewer-UI-Extensions M3, ah-agent-record §6.0.4):
+/// 1. an already-active **external** multiplexer (`external_active`) — when
+///    Agent Harbor already runs under one, always defer to it;
+/// 2. otherwise the configured `terminal-multiplexer` value (`config`);
+/// 3. otherwise the built-in `ah` multiplexer.
+///
+/// This governs only where **new top-level panes/windows** are opened; the
+/// session viewer's own internal splits and overlays are always composed from
+/// `ah-mux-ah` building blocks inside the viewer's pane regardless of this
+/// choice.
+pub fn select_backend(external_active: Option<&str>, config: Option<&str>) -> String {
+    if let Some(ext) = external_active {
+        let ext = ext.trim();
+        if !ext.is_empty() {
+            return ext.to_string();
+        }
+    }
+    if let Some(cfg) = config {
+        let cfg = cfg.trim();
+        if !cfg.is_empty() {
+            return cfg.to_string();
+        }
+    }
+    "ah".to_string()
+}
+
+#[cfg(test)]
+mod backend_selection_tests {
+    use super::select_backend;
+
+    #[test]
+    fn prefers_external_over_config() {
+        assert_eq!(select_backend(Some("tmux"), Some("ah")), "tmux");
+    }
+
+    #[test]
+    fn falls_back_to_config_then_ah() {
+        assert_eq!(select_backend(None, Some("zellij")), "zellij");
+        assert_eq!(select_backend(None, None), "ah");
+        assert_eq!(select_backend(None, Some("  ")), "ah");
+        assert_eq!(select_backend(Some(""), Some("kitty")), "kitty");
+    }
+}

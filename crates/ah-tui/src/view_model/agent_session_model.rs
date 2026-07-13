@@ -249,6 +249,10 @@ pub static ACTIVITY_NAV_MODE: crate::view_model::input::InputMinorMode =
         KeyboardOperation::ToggleContextSidebar,
         // Runtime switch to the native SessionViewer TUI (M2).
         KeyboardOperation::ToggleAgentActivityUi,
+        // Status-bar view switcher sub-menu + tool-execution follower pane
+        // (Session-Viewer-UI-Extensions M3), resolved in the Agent Activity UI.
+        KeyboardOperation::OpenViewSwitcher,
+        KeyboardOperation::ShowExecutionFollower,
     ]);
 
 impl AgentSessionViewModel {

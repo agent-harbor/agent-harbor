@@ -261,6 +261,9 @@ fn run_agent_activity_loop_sync(
     // Configure task entry visibility based on show_task_entry flag
     activity_model.set_show_task_entry(show_task_entry);
 
+    // Follower-pane split mode from config (Session-Viewer-UI-Extensions M3).
+    let follower_split_mode = settings.default_split_mode();
+
     let mut session = SwitchableSession::new(
         initial_active,
         native_model,
@@ -270,6 +273,21 @@ fn run_agent_activity_loop_sync(
         settings,
         theme.clone(),
     );
+    session.set_follower_split_mode(follower_split_mode);
+
+    // Outer/new-pane multiplexer backend selection (Session-Viewer-UI-Extensions
+    // M3, ah-agent-record §6.0.4): prefer an already-active external multiplexer
+    // (so new top-level panes/windows are launched there), else the built-in
+    // `ah`. This governs only the outer/new-pane launch path; the session
+    // viewer's own internal splits/overlays always compose from `ah-mux-ah`.
+    let external_mux = ah_mux::detect_active_external_multiplexer();
+    let outer_backend = ah_mux::select_backend(external_mux.as_deref(), None);
+    tracing::debug!(
+        %outer_backend,
+        external = ?external_mux,
+        "session-viewer(M3): selected outer multiplexer backend for new top-level panes"
+    );
+    session.set_outer_backend(outer_backend);
 
     // Use crossbeam channels for the main loop (like the dashboard).
     let (tx_input, rx_input) = chan::unbounded::<Event>();
@@ -450,6 +468,7 @@ fn run_agent_activity_loop_sync(
 
                         match session.handle_key(key, &mut switch)? {
                             SwitchKeyOutcome::Toggled => needs_redraw = true,
+                            SwitchKeyOutcome::Composited => needs_redraw = true,
                             SwitchKeyOutcome::Activity(msg) => {
                                 tracing::debug!(?msg, "agent_session_loop: received message");
                                 if handle_activity_msg!(msg) {
@@ -484,6 +503,7 @@ fn run_agent_activity_loop_sync(
                                 }
                                 SwitchMouseOutcome::Activity(None)
                                 | SwitchMouseOutcome::Native
+                                | SwitchMouseOutcome::Composited
                                 | SwitchMouseOutcome::Ignored => needs_redraw = true,
                             }
                         }

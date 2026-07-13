@@ -1945,12 +1945,8 @@ pub fn render_agent_session(
 
         let modal_w = area.width.saturating_sub(area.width / 3).max(20);
         let modal_h = area.height.saturating_sub(area.height / 3).max(8);
-        let modal_area = Rect {
-            x: area.x + (area.width.saturating_sub(modal_w)) / 2,
-            y: area.y + (area.height.saturating_sub(modal_h)) / 2,
-            width: modal_w,
-            height: modal_h,
-        };
+        // Positioning shared with every other centered modal (M3 consolidation).
+        let modal_area = ah_mux_ah::overlay::centered_overlay_rect(area, modal_w, modal_h);
 
         let header = match modal.kind {
             OutputModalKind::Text => "OUTPUT",
@@ -1982,12 +1978,16 @@ pub fn render_agent_session(
             )]));
         }
 
-        let modal_block = Block::default()
-            .borders(Borders::ALL)
-            .style(Style::default().bg(theme.bg).fg(theme.text));
-
-        frame.render_widget(Clear, modal_area);
-        frame.render_widget(modal_block, modal_area);
+        // Draw the modal box (Clear + bordered block) through the shared
+        // overlay-box primitive so the overlay mechanics live once (M3). The
+        // border inherits the block background/fg, matching the historical look;
+        // the content is drawn into `modal_area` as before for visual parity.
+        let box_spec = ah_mux_ah::overlay::OverlayBoxSpec {
+            borders: Borders::ALL,
+            background: Style::default().bg(theme.bg).fg(theme.text),
+            ..ah_mux_ah::overlay::OverlayBoxSpec::new(modal_area)
+        };
+        ah_mux_ah::overlay::render_overlay_box(&box_spec, frame.buffer_mut());
         frame.render_widget(Paragraph::new(lines).style(body_style), modal_area);
     }
 

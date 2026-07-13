@@ -247,16 +247,8 @@ fn render_changes_modal(
 ) {
     let width = area.width.saturating_sub(8).clamp(20, 84);
     let height = (modal.rows.len() as u16 + 6).min(area.height.saturating_sub(2)).max(6);
-    let x = area.x + (area.width.saturating_sub(width)) / 2;
-    let y = area.y + (area.height.saturating_sub(height)) / 2;
-    let modal_area = Rect {
-        x,
-        y,
-        width,
-        height,
-    };
-
-    frame.render_widget(Clear, modal_area);
+    // Positioning shared with every other centered modal (M3 consolidation).
+    let modal_area = ah_mux_ah::overlay::centered_overlay_rect(area, width, height);
 
     let total_mb = modal.total_bytes() / (1024 * 1024);
     let reclaimable_mb = modal.total_reclaimable_bytes() / (1024 * 1024);
@@ -264,13 +256,16 @@ fn render_changes_modal(
     let title = format!(
         " Snapshots — {snap_count} snaps · {total_mb} MB   reclaimable: {reclaimable_mb} MB "
     );
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .title(title)
-        .style(Style::default().bg(theme.bg));
-    let inner = block.inner(modal_area);
-    frame.render_widget(block, modal_area);
+    // Draw the modal box (Clear + bordered titled block) through the shared
+    // overlay-box primitive so the overlay mechanics live once (M3); the
+    // snapshot rows are drawn into the returned inner rect as before.
+    let box_spec = ah_mux_ah::overlay::OverlayBoxSpec {
+        border_style: Some(Style::default().fg(theme.border)),
+        background: Style::default().bg(theme.bg),
+        title: Some(Line::from(title)),
+        ..ah_mux_ah::overlay::OverlayBoxSpec::new(modal_area)
+    };
+    let inner = ah_mux_ah::overlay::render_overlay_box(&box_spec, frame.buffer_mut());
 
     let mut lines: Vec<Line> = Vec::new();
     for (idx, row) in modal.rows.iter().enumerate() {
