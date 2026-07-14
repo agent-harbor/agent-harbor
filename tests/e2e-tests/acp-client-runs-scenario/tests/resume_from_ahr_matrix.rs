@@ -438,6 +438,26 @@ impl TestServerHandle {
     fn url(&self) -> String {
         format!("http://{}", self.addr)
     }
+
+    /// Abort the server and executor, then wait until both have released the
+    /// app state that owns their SQLite pools. A capture retry must not start a
+    /// replacement server while the prior attempt is still shutting down.
+    async fn shutdown(mut self) -> Result<()> {
+        for handle in &self.abort_handles {
+            handle.abort();
+        }
+
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while self.abort_handles.iter().any(|handle| !handle.is_finished()) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("timed out waiting for AHR capture server tasks to stop")?;
+
+        self.abort_handles.clear();
+        Ok(())
+    }
 }
 
 impl Drop for TestServerHandle {
@@ -662,9 +682,55 @@ async fn record_ahr_session(
         "AHR should contain at least one event"
     );
 
-    drop(server);
+    // An incomplete recording can still have a live mock-agent behind it. Stop
+    // that process before releasing the server so a fresh retry never overlaps
+    // the previous attempt's executor or database pool.
+    if ahr_capture_deficit(&ahr_events).is_some() {
+        client
+            .cancel_session(&session_id)
+            .await
+            .context("cancel incomplete AHR capture before retry")?;
+    }
+    server.shutdown().await?;
 
     Ok((ahr_events, temp_dir))
+}
+
+#[tokio::test]
+async fn test_server_shutdown_waits_for_aborted_background_tasks() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct CompletionFlag(Arc<AtomicBool>);
+
+    impl Drop for CompletionFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    write_resume_test_log(
+        "test-server-shutdown",
+        "verifying capture server shutdown waits for background task release\n",
+    );
+    let completed = Arc::new(AtomicBool::new(false));
+    let completion_flag = CompletionFlag(Arc::clone(&completed));
+    let task = tokio::spawn(async move {
+        let _completion_flag = completion_flag;
+        std::future::pending::<()>().await;
+    });
+    let server = TestServerHandle {
+        addr: "127.0.0.1:1".parse().expect("test socket address"),
+        abort_handles: vec![task.abort_handle()],
+    };
+    drop(task);
+
+    server.shutdown().await.expect("shutdown test server");
+
+    assert!(
+        completed.load(Ordering::SeqCst),
+        "shutdown returned before the aborted background task released its state"
+    );
 }
 
 // ---------------------------------------------------------------------------
