@@ -472,24 +472,14 @@ async fn probe_local_daemon_sessions_ready(
     auth: &AuthConfig,
 ) -> Result<()> {
     let url = base
-        .join("/api/v1/sessions?perPage=1")
-        .context("building local daemon session readiness URL")?;
+        .join("/api/v1/readyz")
+        .context("building local daemon session schema readiness URL")?;
     let response = client
         .get(url.clone())
         .headers(auth.headers().map_err(|e| anyhow::anyhow!("{e}"))?)
         .send()
         .await
-        .map_err(|err| {
-            warn!(
-                url = %url,
-                error = %err,
-                "local daemon session readiness probe transport failed after health check"
-            );
-            err
-        });
-    let Ok(response) = response else {
-        return Ok(());
-    };
+        .with_context(|| format!("probing local daemon session schema readiness at {url}"))?;
     let status = response.status();
     if status.is_success() || status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN
     {
@@ -497,12 +487,14 @@ async fn probe_local_daemon_sessions_ready(
     }
 
     let body = response.text().await.unwrap_or_default();
-    bail!("local daemon session readiness probe failed with HTTP {status}: {body}");
+    bail!("local daemon session schema readiness probe failed with HTTP {status}: {body}");
 }
 
 fn local_daemon_session_probe_failure_is_restartable(error: &anyhow::Error) -> bool {
     let message = format!("{error:#}");
-    message.contains("no such table: sessions")
+    message.contains(
+        "local daemon session schema readiness probe failed with HTTP 503 Service Unavailable",
+    )
 }
 
 async fn restart_local_daemon_from_pid_file(pid_file_path: &Path) -> Result<()> {
@@ -793,6 +785,39 @@ fn env_nonempty(name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+
+    struct TestLog {
+        path: PathBuf,
+        file: std::fs::File,
+    }
+
+    impl TestLog {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join("ah-cli-rest-readiness-test-logs");
+            std::fs::create_dir_all(&dir).expect("create REST readiness test log directory");
+            let path = dir.join(format!("{name}-{}.log", uuid::Uuid::new_v4()));
+            let file = std::fs::File::create(&path).expect("create REST readiness test log");
+            Self { path, file }
+        }
+
+        fn record(&mut self, message: impl AsRef<str>) {
+            writeln!(self.file, "{}", message.as_ref()).expect("write REST readiness test log");
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let size = self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.path.display()
+                );
+            }
+        }
+    }
 
     fn empty_config() -> Config {
         serde_json::from_value(serde_json::json!({})).expect("empty CLI config should deserialize")
@@ -800,8 +825,8 @@ mod tests {
 
     async fn spawn_readiness_probe_server(
         health_status: axum::http::StatusCode,
-        sessions_status: axum::http::StatusCode,
-        sessions_body: serde_json::Value,
+        readiness_status: axum::http::StatusCode,
+        readiness_body: serde_json::Value,
     ) -> String {
         let app = axum::Router::new()
             .route(
@@ -814,10 +839,10 @@ mod tests {
                 }),
             )
             .route(
-                "/api/v1/sessions",
-                axum::routing::get(
-                    move || async move { (sessions_status, axum::Json(sessions_body)) },
-                ),
+                "/api/v1/readyz",
+                axum::routing::get(move || async move {
+                    (readiness_status, axum::Json(readiness_body))
+                }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -866,7 +891,7 @@ mod tests {
     async fn local_daemon_session_probe_reports_schema_bootstrap_error() {
         let base_url = spawn_readiness_probe_server(
             axum::http::StatusCode::OK,
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
             serde_json::json!({
                 "title": "Internal Server Error",
                 "detail": "Database error: no such table: sessions"
@@ -885,10 +910,76 @@ mod tests {
         assert!(local_daemon_session_probe_failure_is_restartable(&err));
     }
 
+    #[tokio::test]
+    async fn local_daemon_session_probe_treats_any_schema_readiness_failure_as_restartable() {
+        let mut log = TestLog::new("schema-probe-restarts-for-stale-column");
+        let base_url = spawn_readiness_probe_server(
+            axum::http::StatusCode::OK,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({
+                "title": "Service Unavailable",
+                "detail": "Database session schema is not ready: no such column: tenant_id"
+            }),
+        )
+        .await;
+        log.record(format!("probing stale-column fixture at {base_url}"));
+
+        let error = probe_local_daemon_ready(&base_url, &AuthConfig::default())
+            .await
+            .expect_err("stale list column must mark the local daemon unhealthy");
+        assert!(
+            local_daemon_session_probe_failure_is_restartable(&error),
+            "all 503 responses from the schema-specific readiness endpoint must trigger one restart: {error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_daemon_schema_probe_does_not_wait_for_session_listing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut log = TestLog::new("schema-probe-does-not-call-session-list");
+        let list_requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let observed_list_requests = std::sync::Arc::clone(&list_requests);
+        let app = axum::Router::new()
+            .route("/api/v1/healthz", axum::routing::get(|| async { "ok" }))
+            .route("/api/v1/readyz", axum::routing::get(|| async { "ready" }))
+            .route(
+                "/api/v1/sessions",
+                axum::routing::get(move || {
+                    let list_requests = std::sync::Arc::clone(&list_requests);
+                    async move {
+                        list_requests.fetch_add(1, Ordering::SeqCst);
+                        (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            "session list must not be used for readiness",
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind readiness isolation test server");
+        let addr = listener.local_addr().expect("readiness server local_addr");
+        log.record(format!("readiness fixture listening at http://{addr}"));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        probe_local_daemon_ready(&format!("http://{addr}"), &AuthConfig::default())
+            .await
+            .expect("health and schema readiness should pass without calling session listing");
+        assert_eq!(
+            observed_list_requests.load(Ordering::SeqCst),
+            0,
+            "daemon readiness must not call the ordinary session list endpoint"
+        );
+        log.record("schema readiness completed with zero session-list requests");
+    }
+
     #[test]
     fn session_probe_schema_bootstrap_failure_is_restartable() {
         let err = anyhow::anyhow!(
-            "local daemon session readiness probe failed with HTTP 500 Internal Server Error: \
+            "local daemon session schema readiness probe failed with HTTP 503 Service Unavailable: \
              {{\"detail\":\"Database error: no such table: sessions\"}}"
         );
 

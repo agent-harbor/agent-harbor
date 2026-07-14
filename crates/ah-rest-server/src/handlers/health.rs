@@ -3,8 +3,10 @@
 
 //! Health check endpoints
 
-use crate::ServerResult;
-use axum::Json;
+use crate::{ServerResult, error::ServerError, state::AppState};
+use ah_local_db::SessionStore as DbSessionStore;
+use ah_rest_api_contract::ProblemDetails;
+use axum::{Json, extract::State};
 use serde::Serialize;
 use utoipa::ToSchema;
 
@@ -61,18 +63,22 @@ pub async fn health_check() -> ServerResult<Json<HealthResponse>> {
     Ok(Json(response))
 }
 
-/// Readiness check endpoint
+/// Readiness check endpoint.
+///
+/// Unlike the liveness endpoint, readiness is stateful: it verifies that the
+/// database schema needed by the production session-list path is available.
 #[utoipa::path(
     get,
     path = "/api/v1/readyz",
     responses(
         (status = 200, description = "Server is ready to accept requests", body = HealthResponse),
-        (status = 503, description = "Server is not ready", body = HealthResponse)
+        (status = 503, description = "Required database schema is not ready", body = ProblemDetails)
     )
 )]
-pub async fn readiness_check() -> ServerResult<Json<HealthResponse>> {
-    // In a real implementation, this would check database connectivity,
-    // external service dependencies, etc.
+pub async fn readiness_check(State(state): State<AppState>) -> ServerResult<Json<HealthResponse>> {
+    DbSessionStore::validate_list_schema(state.db.pool()).await.map_err(|error| {
+        ServerError::ServiceUnavailable(format!("Database session schema is not ready: {error}"))
+    })?;
     let response = HealthResponse {
         status: "ready".to_string(),
         timestamp: chrono::Utc::now().to_rfc3339(),

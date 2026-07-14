@@ -16,8 +16,8 @@
 //! database. The loop driver manages its own state in files (e.g., `.ah/loop-state.json`).
 
 use serde::{Deserialize, Serialize};
-use sqlx::{AnyPool, Row};
-use std::collections::{BTreeMap, HashMap};
+use sqlx::{Any, AnyPool, QueryBuilder, Row};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 
 use crate::dialect::portable;
@@ -979,6 +979,54 @@ pub struct SessionStore {
     team: Option<crate::tenant::TeamId>,
 }
 
+/// Database-native filters for the bounded session-list monitoring path.
+///
+/// The REST contract owns pagination, while this type keeps the persistence
+/// crate independent from HTTP types and lets SQLite/PostgreSQL apply the
+/// filters before decoding session records.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionListFilter {
+    pub status: Option<String>,
+    pub project_id: Option<String>,
+    pub task_id: Option<String>,
+}
+
+/// A newest-first prefix of matching session rows and the full filtered count.
+#[derive(Debug, Clone)]
+pub struct SessionListPage {
+    pub records: Vec<SessionRecord>,
+    pub total: usize,
+}
+
+fn push_session_list_filters<'args>(
+    query: &mut QueryBuilder<'args, Any>,
+    filter: &'args SessionListFilter,
+) {
+    if let Some(status) = &filter.status {
+        query.push(" AND status = ").push_bind(status.to_ascii_lowercase());
+    }
+    if let Some(project_id) = &filter.project_id {
+        query.push(" AND project_id = ").push_bind(project_id);
+    }
+    if let Some(task_id) = &filter.task_id {
+        query.push(" AND task_id = ").push_bind(task_id);
+    }
+}
+
+fn push_session_list_scope<'args>(
+    query: &mut QueryBuilder<'args, Any>,
+    org_id: &'args str,
+    team: Option<&'args crate::tenant::TeamId>,
+) {
+    query.push("CAST(org_id AS TEXT) = ").push_bind(org_id);
+    if let Some(team) = team {
+        query
+            .push(" AND (CAST(team_id AS TEXT) = ")
+            .push_bind(team.as_str())
+            .push(" OR team_id IS NULL)");
+    }
+}
+
 impl SessionStore {
     /// Create a new SessionStore with the given database pool and tenant context.
     ///
@@ -995,6 +1043,127 @@ impl SessionStore {
     pub fn with_team(mut self, team: Option<crate::tenant::TeamId>) -> Self {
         self.team = team;
         self
+    }
+
+    /// Validate the columns required by the production session-list path.
+    ///
+    /// `LIMIT 0` forces the database to prepare and validate both statements
+    /// without scanning historical rows. This is suitable for daemon readiness:
+    /// it detects a stale or partially migrated schema without invoking the
+    /// comparatively expensive listing and reconciliation machinery.
+    pub async fn validate_list_schema(pool: &AnyPool) -> crate::Result<()> {
+        sqlx::query(
+            r#"
+            SELECT id, org_id, team_id, task_id, role, project_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
+                   mux_session, mux_window, pane_left, pane_right, pid_agent, status,
+                   log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
+                   parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
+                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
+                   starting_point_selection_kind, starting_point_artifact_identity,
+                   starting_point_fallback_reason
+            FROM sessions
+            LIMIT 0
+            "#,
+        )
+        .fetch_all(pool)
+        .await?;
+        sqlx::query(
+            r#"
+            SELECT id, org_id, session_id, prompt, repo_url, branch, "commit", delivery, instances,
+                   labels, browser_automation, browser_profile, chatgpt_username, codex_workspace
+            FROM task_launch_params
+            LIMIT 0
+            "#,
+        )
+        .fetch_all(pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Return the newest persisted prefix after org- and team-scoped SQL filtering.
+    ///
+    /// The count and row queries are deliberately separate: callers need the
+    /// full total for HTTP pagination, but only the requested prefix is decoded
+    /// and joined to task launch parameters.
+    pub async fn list_filtered_prefix(
+        &self,
+        filter: &SessionListFilter,
+        limit: Option<usize>,
+    ) -> crate::Result<SessionListPage> {
+        let mut count_query = QueryBuilder::<Any>::new("SELECT COUNT(*) FROM sessions WHERE ");
+        push_session_list_scope(
+            &mut count_query,
+            self.tenant.org_id().as_str(),
+            self.team.as_ref(),
+        );
+        push_session_list_filters(&mut count_query, filter);
+        let total_i64: i64 = count_query.build_query_scalar().fetch_one(&self.pool).await?;
+        let total = usize::try_from(total_i64).map_err(|_| {
+            crate::Error::Generic(format!("invalid negative session count: {total_i64}"))
+        })?;
+
+        let mut rows_query = QueryBuilder::<Any>::new(
+            r#"
+            SELECT id, task_id, role, project_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
+                   mux_session, mux_window, pane_left, pane_right, pid_agent, status,
+                   log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
+                   parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
+                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
+                   starting_point_selection_kind, starting_point_artifact_identity,
+                   starting_point_fallback_reason
+            FROM sessions WHERE
+            "#,
+        );
+        push_session_list_scope(
+            &mut rows_query,
+            self.tenant.org_id().as_str(),
+            self.team.as_ref(),
+        );
+        push_session_list_filters(&mut rows_query, filter);
+        rows_query.push(" ORDER BY started_at DESC, id DESC");
+        if let Some(limit) = limit {
+            let limit = i64::try_from(limit).map_err(|_| {
+                crate::Error::Generic(format!("session list limit is too large: {limit}"))
+            })?;
+            rows_query.push(" LIMIT ").push_bind(limit);
+        }
+
+        let rows = rows_query.build().fetch_all(&self.pool).await?;
+        let records = rows.iter().map(Self::map_row).collect::<crate::Result<Vec<_>>>()?;
+        Ok(SessionListPage { records, total })
+    }
+
+    /// Return which candidate IDs already have authoritative persisted rows.
+    ///
+    /// The bounded REST path uses this to avoid replaying legacy AHR files for
+    /// sessions that SQLite already represents, and to distinguish cache-only
+    /// create-race entries from stale cached copies of persisted sessions.
+    pub async fn existing_ids(&self, session_ids: &[String]) -> crate::Result<HashSet<String>> {
+        const CHUNK_SIZE: usize = 500;
+
+        let mut existing = HashSet::new();
+        for chunk in session_ids.chunks(CHUNK_SIZE) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let mut query = QueryBuilder::<Any>::new("SELECT id FROM sessions WHERE ");
+            push_session_list_scope(
+                &mut query,
+                self.tenant.org_id().as_str(),
+                self.team.as_ref(),
+            );
+            query.push(" AND id IN (");
+            let mut separated = query.separated(", ");
+            for session_id in chunk {
+                separated.push_bind(session_id);
+            }
+            separated.push_unseparated(")");
+
+            for row in query.build().fetch_all(&self.pool).await? {
+                existing.insert(row.try_get("id")?);
+            }
+        }
+        Ok(existing)
     }
 
     /// Look up the tenant that owns a session ID without returning session data.
@@ -3778,7 +3947,7 @@ impl<'a> AuditEventStore<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Database, TenantContext, TenantId};
+    use crate::{Database, TeamId, TenantContext, TenantId};
     use std::io::Write;
     use std::path::PathBuf;
 
@@ -4134,6 +4303,146 @@ mod tests {
         assert_eq!(
             tenant_b_running.iter().map(|record| record.id.as_str()).collect::<Vec<_>>(),
             vec!["tenant-b-running"]
+        );
+    }
+
+    #[tokio::test]
+    async fn session_store_filtered_prefix_pushes_pagination_into_sql() {
+        let mut log = TestLog::new("session-store-filtered-prefix-pagination");
+        let db = setup_test_db().await;
+        let tenant = TenantContext::default();
+        let store = SessionStore::new(db.pool(), &tenant);
+
+        for index in 0..120u32 {
+            let session_id = format!("bounded-session-{index:03}");
+            test_insert_minimal_session_row(db.pool(), &session_id, tenant.org_id().as_str())
+                .await
+                .expect("insert bounded-list session");
+            let mut record = store
+                .get(&session_id)
+                .await
+                .expect("load inserted session")
+                .expect("inserted session exists");
+            record.project_id = Some("project-bounded".to_string());
+            record.status = "completed".to_string();
+            record.started_at = format!("2026-07-14T10:{:02}:00Z", index % 60);
+            store.update(&record).await.expect("update bounded-list session");
+        }
+        log.record("inserted 120 matching persisted sessions");
+
+        let page = store
+            .list_filtered_prefix(
+                &SessionListFilter {
+                    status: Some("completed".to_string()),
+                    project_id: Some("project-bounded".to_string()),
+                    task_id: None,
+                },
+                Some(3),
+            )
+            .await
+            .expect("query bounded persisted prefix");
+
+        assert_eq!(page.total, 120, "count must describe every matching row");
+        assert_eq!(
+            page.records.len(),
+            3,
+            "SQL LIMIT must bound decoded rows independently of total"
+        );
+        assert_eq!(
+            page.records.iter().map(|record| record.id.as_str()).collect::<Vec<_>>(),
+            vec![
+                "bounded-session-119",
+                "bounded-session-059",
+                "bounded-session-118"
+            ],
+            "the bounded prefix must retain deterministic newest-first ordering"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_store_filtered_prefix_and_existing_ids_preserve_team_scope() {
+        let mut log = TestLog::new("session-store-filtered-prefix-team-scope");
+        let db = setup_test_db().await;
+        let tenant = TenantContext::default();
+        let team_a = TeamId::new("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap();
+        let team_b = TeamId::new("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap();
+
+        for session_id in ["org-session", "team-a-session", "team-b-session"] {
+            test_insert_minimal_session_row(db.pool(), session_id, tenant.org_id().as_str())
+                .await
+                .expect("insert scoped session");
+        }
+        for (session_id, team_id) in [
+            ("team-a-session", team_a.as_str()),
+            ("team-b-session", team_b.as_str()),
+        ] {
+            sqlx::query("UPDATE sessions SET team_id = ? WHERE id = ?")
+                .bind(team_id)
+                .bind(session_id)
+                .execute(db.pool())
+                .await
+                .expect("assign session team");
+        }
+        log.record("inserted org-level and two team-scoped sessions");
+
+        let store = SessionStore::new(db.pool(), &tenant).with_team(Some(team_a));
+        let page = store
+            .list_filtered_prefix(&SessionListFilter::default(), None)
+            .await
+            .expect("list active-team prefix");
+        let visible = page.records.iter().map(|record| record.id.as_str()).collect::<HashSet<_>>();
+        assert_eq!(page.total, 2);
+        assert_eq!(visible, HashSet::from(["org-session", "team-a-session"]));
+
+        let candidates =
+            ["org-session", "team-a-session", "team-b-session"].map(ToString::to_string);
+        let existing = store.existing_ids(&candidates).await.expect("find active-team ids");
+        assert_eq!(
+            existing,
+            HashSet::from(["org-session".to_string(), "team-a-session".to_string()]),
+            "bounded existence checks must not expose another team's rows"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_list_schema_validation_detects_missing_sessions_table_without_scanning() {
+        let mut log = TestLog::new("session-list-schema-validation");
+        let db = setup_test_db().await;
+        SessionStore::validate_list_schema(db.pool())
+            .await
+            .expect("migrated schema should be list-compatible");
+        log.record("validated migrated session-list schema");
+
+        sqlx::query("DROP TABLE sessions")
+            .execute(db.pool())
+            .await
+            .expect("drop sessions table for stale-schema fixture");
+        let error = SessionStore::validate_list_schema(db.pool())
+            .await
+            .expect_err("missing sessions table must fail readiness validation");
+        assert!(
+            error.to_string().contains("no such table: sessions"),
+            "schema validation must preserve the restartable SQLite diagnostic: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_list_schema_validation_detects_missing_org_predicate_column() {
+        let mut log = TestLog::new("session-list-schema-validation-org-column");
+        let db = setup_test_db().await;
+
+        sqlx::query("ALTER TABLE task_launch_params RENAME COLUMN org_id TO legacy_org_id")
+            .execute(db.pool())
+            .await
+            .expect("rename required task launch org column");
+        log.record("renamed task_launch_params.org_id in stale-schema fixture");
+
+        let error = SessionStore::validate_list_schema(db.pool())
+            .await
+            .expect_err("missing org predicate column must fail readiness validation");
+        assert!(
+            error.to_string().contains("org_id"),
+            "schema validation must identify the missing list predicate column: {error}"
         );
     }
 

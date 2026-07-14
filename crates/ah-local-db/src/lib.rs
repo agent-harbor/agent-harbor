@@ -416,6 +416,8 @@ pub use models::{
     RepositoryMetadataRecord,
     RuntimeRecord,
     RuntimeStore,
+    SessionListFilter,
+    SessionListPage,
     SessionRecord,
     SessionStore,
     StartingPointFilter,

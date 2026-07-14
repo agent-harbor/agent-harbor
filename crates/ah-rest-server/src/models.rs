@@ -8,14 +8,14 @@ use crate::auto_snapshot;
 use ah_core::{EventStoragePolicy, observed_events::ObservedEventTimeline};
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild, LogLevel};
 use ah_local_db::{
-    Database, RecordingsIndexStore, SessionEventStore, SessionRecord,
+    Database, RecordingsIndexStore, SessionEventStore, SessionListFilter, SessionRecord,
     SessionStore as DbSessionStore, TaskLaunchParamsRecord, TaskLaunchParamsStore as DbTaskStore,
     TenantContext, TenantId,
 };
 use ah_rest_api_contract::*;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tracing::{debug, warn};
@@ -388,6 +388,21 @@ fn session_role_from_labels(labels: &HashMap<String, String>) -> Option<String> 
 }
 
 /// Session store interface
+#[derive(Debug, Clone)]
+pub struct SessionListSnapshot {
+    /// Newest-first candidate prefix. The handler may merge legacy recordings
+    /// before applying the final HTTP page window.
+    pub sessions: Vec<Session>,
+    /// Count of all store-backed sessions matching the requested filters.
+    pub total: usize,
+}
+
+pub(crate) fn sort_sessions_newest_first(sessions: &mut [Session]) {
+    sessions.sort_by(|left, right| {
+        right.started_at.cmp(&left.started_at).then_with(|| right.id.cmp(&left.id))
+    });
+}
+
 #[async_trait::async_trait]
 pub trait SessionStore: Send + Sync {
     async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>>;
@@ -477,6 +492,52 @@ pub trait SessionStore: Send + Sync {
     ) -> anyhow::Result<Vec<Session>> {
         let _ = team;
         self.list_sessions_for_tenant(filters, org_id, allow_unscoped).await
+    }
+
+    /// Return a newest-first prefix and full count for the REST list endpoint.
+    ///
+    /// Non-database stores retain their existing full-list behavior. The
+    /// database implementation overrides this to push filtering and the
+    /// persisted prefix into SQL.
+    async fn list_session_prefix_for_team(
+        &self,
+        filters: &FilterQuery,
+        org_id: &str,
+        team: Option<&str>,
+        allow_unscoped: bool,
+        prefix_limit: Option<usize>,
+    ) -> anyhow::Result<SessionListSnapshot> {
+        let mut sessions =
+            self.list_sessions_for_team(filters, org_id, team, allow_unscoped).await?;
+        sort_sessions_newest_first(&mut sessions);
+        let total = sessions.len();
+        if let Some(prefix_limit) = prefix_limit {
+            sessions.truncate(prefix_limit);
+        }
+        Ok(SessionListSnapshot { sessions, total })
+    }
+    /// Identify candidate session IDs already represented by the store.
+    ///
+    /// This default is intended for in-memory and test stores. Persistent
+    /// stores should override it with a batched existence query.
+    async fn existing_session_ids_for_team(
+        &self,
+        session_ids: &[String],
+        org_id: &str,
+        team: Option<&str>,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<HashSet<String>> {
+        if session_ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let candidates = session_ids.iter().map(String::as_str).collect::<HashSet<_>>();
+        let sessions = self
+            .list_sessions_for_team(&FilterQuery::default(), org_id, team, allow_unscoped)
+            .await?;
+        Ok(sessions
+            .into_iter()
+            .filter_map(|session| candidates.contains(session.id.as_str()).then_some(session.id))
+            .collect())
     }
     async fn add_session_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()>;
     async fn add_session_log(&self, session_id: &str, log: LogEntry) -> anyhow::Result<()>;
@@ -805,7 +866,7 @@ impl SessionStore for InMemorySessionStore {
             .values()
             .filter(|session| {
                 if let Some(status_filter) = &filters.status {
-                    if &session.session.status.to_string().to_lowercase() != status_filter {
+                    if !session.session.status.to_string().eq_ignore_ascii_case(status_filter) {
                         return false;
                     }
                 }
@@ -816,6 +877,12 @@ impl SessionStore for InMemorySessionStore {
                 }
                 if let Some(org_id) = &filters.org_id {
                     if session.session.org_id.as_ref() != Some(org_id) {
+                        return false;
+                    }
+                }
+                if let Some(agent) = &filters.agent {
+                    if !session.session.agent.agent.software.to_string().eq_ignore_ascii_case(agent)
+                    {
                         return false;
                     }
                 }
@@ -1135,6 +1202,13 @@ pub struct DatabaseSessionStore {
     /// This cache preserves the original values from session creation so that get_session returns
     /// the correct configuration rather than hardcoded defaults.
     sessions: tokio::sync::RwLock<HashMap<String, InternalSession>>,
+    /// Task identity retained before the corresponding SQL row becomes visible.
+    ///
+    /// `insert_session` deliberately populates the live cache first. Keeping
+    /// this small side index lets task-filtered monitoring preserve that
+    /// create-race guarantee without adding task identity to the public
+    /// `Session` contract.
+    session_task_ids: tokio::sync::RwLock<HashMap<String, String>>,
     /// Maps child_session_id -> parent_session_ids for event fan-out.
     parent_registry: tokio::sync::RwLock<HashMap<String, BTreeSet<String>>>,
     /// Optional AHR event writer for persisting events to AHR files.
@@ -1152,6 +1226,7 @@ impl DatabaseSessionStore {
             broadcasters: tokio::sync::RwLock::new(HashMap::new()),
             observed_timelines: tokio::sync::RwLock::new(HashMap::new()),
             sessions: tokio::sync::RwLock::new(HashMap::new()),
+            session_task_ids: tokio::sync::RwLock::new(HashMap::new()),
             parent_registry: tokio::sync::RwLock::new(HashMap::new()),
             ahr_event_writers: None,
             event_storage_policy: EventStoragePolicy::default(),
@@ -1171,6 +1246,7 @@ impl DatabaseSessionStore {
             broadcasters: tokio::sync::RwLock::new(HashMap::new()),
             observed_timelines: tokio::sync::RwLock::new(HashMap::new()),
             sessions: tokio::sync::RwLock::new(HashMap::new()),
+            session_task_ids: tokio::sync::RwLock::new(HashMap::new()),
             parent_registry: tokio::sync::RwLock::new(HashMap::new()),
             ahr_event_writers: Some(ahr_event_writers),
             event_storage_policy,
@@ -1580,13 +1656,19 @@ impl DatabaseSessionStore {
 
     fn apply_session_filters(sessions: &mut Vec<Session>, filters: &FilterQuery) {
         if let Some(status_filter) = &filters.status {
-            sessions.retain(|session| session.status.to_string().to_lowercase() == *status_filter);
+            sessions
+                .retain(|session| session.status.to_string().eq_ignore_ascii_case(status_filter));
         }
         if let Some(project_id) = &filters.project_id {
             sessions.retain(|session| session.project_id.as_ref() == Some(project_id));
         }
         if let Some(org_id) = &filters.org_id {
             sessions.retain(|session| session.org_id.as_ref() == Some(org_id));
+        }
+        if let Some(agent) = &filters.agent {
+            sessions.retain(|session| {
+                session.agent.agent.software.to_string().eq_ignore_ascii_case(agent)
+            });
         }
     }
 
@@ -2043,6 +2125,9 @@ impl SessionStore for DatabaseSessionStore {
         launch_params: Option<TaskLaunchParamsRecord>,
     ) -> anyhow::Result<()> {
         let session_id = session.session.id.clone();
+        if let Some(task_id) = task_id.as_ref() {
+            self.session_task_ids.write().await.insert(session_id.clone(), task_id.clone());
+        }
         self.sessions.write().await.insert(session_id.clone(), session.clone());
 
         let (tx, _) = broadcast::channel(128);
@@ -2074,9 +2159,12 @@ impl SessionStore for DatabaseSessionStore {
     async fn cache_persisted_session(
         &self,
         session: InternalSession,
-        _task_id: Option<String>,
+        task_id: Option<String>,
     ) -> anyhow::Result<()> {
         let session_id = session.session.id.clone();
+        if let Some(task_id) = task_id {
+            self.session_task_ids.write().await.insert(session_id.clone(), task_id);
+        }
         self.sessions.write().await.insert(session_id.clone(), session.clone());
 
         let (tx, _) = broadcast::channel(128);
@@ -2087,6 +2175,18 @@ impl SessionStore for DatabaseSessionStore {
         }
         self.broadcasters.write().await.insert(session_id.clone(), tx);
         self.events.write().await.insert(session_id, session.events.clone());
+        Ok(())
+    }
+
+    async fn associate_session_with_task(
+        &self,
+        session_id: &str,
+        task_id: &str,
+    ) -> anyhow::Result<()> {
+        self.session_task_ids
+            .write()
+            .await
+            .insert(session_id.to_string(), task_id.to_string());
         Ok(())
     }
 
@@ -2258,6 +2358,7 @@ impl SessionStore for DatabaseSessionStore {
 
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
         let removed_session = self.sessions.write().await.remove(session_id);
+        self.session_task_ids.write().await.remove(session_id);
         self.broadcasters.write().await.remove(session_id);
         self.events.write().await.remove(session_id);
         self.observed_timelines.write().await.remove(session_id);
@@ -2374,6 +2475,116 @@ impl SessionStore for DatabaseSessionStore {
         let mut sessions: Vec<Session> = sessions_map.into_values().collect();
         Self::apply_session_filters(&mut sessions, filters);
         Ok(sessions)
+    }
+
+    async fn list_session_prefix_for_team(
+        &self,
+        filters: &FilterQuery,
+        org_id: &str,
+        team: Option<&str>,
+        allow_unscoped: bool,
+        prefix_limit: Option<usize>,
+    ) -> anyhow::Result<SessionListSnapshot> {
+        if filters.org_id.as_deref().is_some_and(|filter_org_id| filter_org_id != org_id) {
+            return Ok(SessionListSnapshot {
+                sessions: Vec::new(),
+                total: 0,
+            });
+        }
+        let tenant = Self::tenant_context(org_id)?;
+        let active_team = team.and_then(|team| ah_local_db::TeamId::new(team).ok());
+        let session_store = DbSessionStore::new(self.db.pool(), &tenant).with_team(active_team);
+        let task_store = DbTaskStore::new(self.db.pool(), &tenant);
+        let cached_sessions = self.cached_sessions_by_id().await;
+        let cached_ids = cached_sessions.keys().cloned().collect::<Vec<_>>();
+        let persisted_cached_ids = session_store.existing_ids(&cached_ids).await?;
+        let cache_only_sessions = cached_sessions
+            .into_iter()
+            .filter(|(session_id, _)| !persisted_cached_ids.contains(session_id))
+            .collect::<HashMap<_, _>>();
+        let cache_only_task_ids = self.session_task_ids.read().await;
+        let cache_only_sessions = if let Some(task_id) = filters.task_id.as_deref() {
+            cache_only_sessions
+                .into_iter()
+                .filter(|(session_id, _)| {
+                    cache_only_task_ids.get(session_id).is_some_and(|cached| cached == task_id)
+                })
+                .collect()
+        } else {
+            cache_only_sessions
+        };
+        drop(cache_only_task_ids);
+
+        // Agent software lives in serialized agent_config, so that uncommon
+        // filter retains full decoding. Status/project/task are native columns
+        // and remain eligible for the bounded production path.
+        let db_filter = SessionListFilter {
+            status: filters.status.clone(),
+            project_id: filters.project_id.clone(),
+            task_id: filters.task_id.clone(),
+        };
+        let persisted_limit = filters.agent.is_none().then_some(prefix_limit).flatten();
+        let page = session_store.list_filtered_prefix(&db_filter, persisted_limit).await?;
+        let mut sessions_map = self
+            .merge_persisted_records_over_cache(page.records, &task_store, Some(org_id))
+            .await?;
+        Self::add_cached_sessions_not_in_db(
+            &mut sessions_map,
+            cache_only_sessions,
+            None,
+            Some(org_id),
+            allow_unscoped,
+        );
+
+        let cached_id_set = cached_ids.iter().map(String::as_str).collect::<HashSet<_>>();
+        let mut sessions = sessions_map.into_values().collect::<Vec<_>>();
+        Self::apply_session_filters(&mut sessions, filters);
+        sort_sessions_newest_first(&mut sessions);
+
+        let cache_only_count = sessions
+            .iter()
+            .filter(|session| {
+                cached_id_set.contains(session.id.as_str())
+                    && !persisted_cached_ids.contains(&session.id)
+            })
+            .count();
+        let total = if filters.agent.is_some() {
+            sessions.len()
+        } else {
+            page.total.saturating_add(cache_only_count)
+        };
+        if let Some(prefix_limit) = prefix_limit {
+            sessions.truncate(prefix_limit);
+        }
+
+        Ok(SessionListSnapshot { sessions, total })
+    }
+
+    async fn existing_session_ids_for_team(
+        &self,
+        session_ids: &[String],
+        org_id: &str,
+        team: Option<&str>,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<HashSet<String>> {
+        if session_ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let tenant = Self::tenant_context(org_id)?;
+        let active_team = team.and_then(|team| ah_local_db::TeamId::new(team).ok());
+        let mut existing = DbSessionStore::new(self.db.pool(), &tenant)
+            .with_team(active_team)
+            .existing_ids(session_ids)
+            .await?;
+        let candidates = session_ids.iter().map(String::as_str).collect::<HashSet<_>>();
+        for (session_id, internal) in self.sessions.read().await.iter() {
+            if candidates.contains(session_id.as_str())
+                && session_matches_tenant(&internal.session, org_id, allow_unscoped)
+            {
+                existing.insert(session_id.clone());
+            }
+        }
+        Ok(existing)
     }
 
     async fn add_session_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
@@ -2540,7 +2751,7 @@ impl SessionStore for DatabaseSessionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ah_local_db::Database;
+    use ah_local_db::{CreateTaskParams, Database, TaskId, TaskStore};
     use std::{
         fs::{File, metadata},
         io::Write,
@@ -3103,6 +3314,204 @@ mod tests {
         assert_eq!(completed[0].status, SessionStatus::Completed);
         assert_eq!(completed[0].ended_at, Some(ended_at));
 
+        let bounded_running = store
+            .list_session_prefix_for_team(
+                &running_filter,
+                tenant.org_id().as_str(),
+                None,
+                true,
+                Some(1),
+            )
+            .await?;
+        assert_eq!(bounded_running.total, 0);
+        assert!(
+            bounded_running.sessions.is_empty(),
+            "SQL-excluded persisted rows must not be re-added from stale warm cache"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn database_store_session_prefix_decodes_only_requested_persisted_rows()
+    -> anyhow::Result<()> {
+        let mut log = TestLog::new("database-session-prefix-bounds-decoding")?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let writer = DatabaseSessionStore::new(Arc::clone(&db));
+        for index in 0..120u32 {
+            let mut request = test_request(None);
+            request.prompt = format!("historical session {index:03}");
+            writer.create_session(&request).await?;
+        }
+        log.record("persisted 120 sessions through the production store")?;
+
+        let fresh_store = DatabaseSessionStore::new(Arc::clone(&db));
+        let tenant = TenantContext::default();
+        let snapshot = fresh_store
+            .list_session_prefix_for_team(
+                &FilterQuery::default(),
+                tenant.org_id().as_str(),
+                None,
+                false,
+                Some(3),
+            )
+            .await?;
+
+        assert_eq!(snapshot.total, 120);
+        assert_eq!(snapshot.sessions.len(), 3);
+        let cached = fresh_store.sessions.read().await;
+        assert_eq!(
+            cached.len(),
+            3,
+            "off-page persisted rows must not be decoded into the live cache"
+        );
+        assert_eq!(
+            cached.keys().collect::<HashSet<_>>(),
+            snapshot.sessions.iter().map(|session| &session.id).collect::<HashSet<_>>(),
+            "only the SQL-bounded prefix should be merged into cache"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn database_store_session_prefix_preserves_cache_only_create_race() -> anyhow::Result<()>
+    {
+        let mut log = TestLog::new("database-session-prefix-cache-only-race")?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        let tenant = TenantContext::default();
+        DbSessionStore::new(db.pool(), &tenant).delete(&session_id).await?;
+        log.record(format!(
+            "removed persisted row for cached session {session_id}"
+        ))?;
+
+        let snapshot = store
+            .list_session_prefix_for_team(
+                &FilterQuery::default(),
+                tenant.org_id().as_str(),
+                None,
+                true,
+                Some(1),
+            )
+            .await?;
+        assert_eq!(snapshot.total, 1);
+        assert_eq!(snapshot.sessions.len(), 1);
+        assert_eq!(snapshot.sessions[0].id, session_id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn database_store_session_prefix_preserves_task_filtered_cache_only_create_race()
+    -> anyhow::Result<()> {
+        let mut log = TestLog::new("database-session-prefix-task-cache-only-race")?;
+        let source_db = Arc::new(Database::open_in_memory().await?);
+        let source = DatabaseSessionStore::new(Arc::clone(&source_db));
+        let session_id =
+            source.create_session(&test_request(None)).await?.pop().expect("session id");
+        let internal =
+            source.get_session(&session_id).await?.expect("source session should be cached");
+
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let task_id = "task-cache-only-race";
+        let tenant = TenantContext::default();
+        TaskStore::new(db.pool(), &tenant)
+            .create(&CreateTaskParams {
+                id: Some(TaskId(task_id.to_string())),
+                prompt: "cache-only task filter regression".to_string(),
+                workspace_path: None,
+                created_by_user_id: None,
+            })
+            .await?;
+        store.insert_session(internal, Some(task_id.to_string()), None).await?;
+        DbSessionStore::new(db.pool(), &tenant).delete(&session_id).await?;
+        log.record(format!(
+            "removed persisted row for task-bound cached session {session_id}"
+        ))?;
+
+        let matching = store
+            .list_session_prefix_for_team(
+                &FilterQuery {
+                    task_id: Some(task_id.to_string()),
+                    ..FilterQuery::default()
+                },
+                tenant.org_id().as_str(),
+                None,
+                true,
+                Some(1),
+            )
+            .await?;
+        assert_eq!(matching.total, 1);
+        assert_eq!(matching.sessions.len(), 1);
+        assert_eq!(matching.sessions[0].id, session_id);
+
+        let nonmatching = store
+            .list_session_prefix_for_team(
+                &FilterQuery {
+                    task_id: Some("different-task".to_string()),
+                    ..FilterQuery::default()
+                },
+                tenant.org_id().as_str(),
+                None,
+                true,
+                Some(1),
+            )
+            .await?;
+        assert_eq!(nonmatching.total, 0);
+        assert!(nonmatching.sessions.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn database_store_session_prefix_rejects_mismatched_org_filter() -> anyhow::Result<()> {
+        let mut log = TestLog::new("database-session-prefix-org-filter")?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        store.create_session(&test_request(None)).await?;
+        let tenant = TenantContext::default();
+        log.record(format!("authorized org is {}", tenant.org_id().as_str()))?;
+
+        let snapshot = store
+            .list_session_prefix_for_team(
+                &FilterQuery {
+                    org_id: Some("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string()),
+                    ..FilterQuery::default()
+                },
+                tenant.org_id().as_str(),
+                None,
+                true,
+                Some(1),
+            )
+            .await?;
+        assert_eq!(snapshot.total, 0);
+        assert!(snapshot.sessions.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_prefix_sort_is_stable_for_equal_timestamps() -> anyhow::Result<()> {
+        let mut log = TestLog::new("session-prefix-stable-equal-timestamps")?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(db);
+        let mut sessions = Vec::new();
+        for id in ["session-a", "session-c", "session-b"] {
+            let session_id =
+                store.create_session(&test_request(None)).await?.pop().expect("session id");
+            let mut session =
+                store.get_session(&session_id).await?.expect("created session").session;
+            session.id = id.to_string();
+            session.started_at = None;
+            sessions.push(session);
+        }
+        log.record("constructed three equal-timestamp candidates")?;
+
+        sort_sessions_newest_first(&mut sessions);
+        assert_eq!(
+            sessions.iter().map(|session| session.id.as_str()).collect::<Vec<_>>(),
+            vec!["session-c", "session-b", "session-a"]
+        );
         Ok(())
     }
 

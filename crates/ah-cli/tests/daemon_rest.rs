@@ -235,19 +235,19 @@ async fn rest_session_list(rest: &ah_cli::daemon::RestEndpoint, status: &str) ->
 }
 
 async fn spawn_unhealthy_sessions_rest() -> Result<(RestEndpoint, tokio::task::JoinHandle<()>)> {
-    async fn unhealthy_sessions() -> (StatusCode, Json<Value>) {
+    async fn unhealthy_session_schema() -> (StatusCode, Json<Value>) {
         (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({
-                "title": "Internal Server Error",
-                "detail": "Database error: no such table: sessions"
+                "title": "Service Unavailable",
+                "detail": "Database session schema is not ready: no such table: sessions"
             })),
         )
     }
 
     let app = Router::new()
         .route("/api/v1/healthz", get(|| async { "ok" }))
-        .route("/api/v1/sessions", get(unhealthy_sessions));
+        .route("/api/v1/readyz", get(unhealthy_session_schema));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .context("bind unhealthy REST server")?;

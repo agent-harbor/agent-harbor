@@ -22,7 +22,7 @@ use crate::error::ServerError;
 use crate::handlers::agentfs::{require_agentfs_branch_access, require_agentfs_snapshot_access};
 use crate::handlers::file_content::raw_file_response;
 use crate::handlers::tasks::validate_workspace_path;
-use crate::models::InternalSession;
+use crate::models::{InternalSession, sort_sessions_newest_first};
 use crate::state::AppState;
 use ah_core::AgentType as CoreAgentType;
 use ah_core::task_manager_wire::TaskManagerMessage;
@@ -2610,37 +2610,75 @@ pub async fn list_sessions(
     State(state): State<AppState>,
     Query(filters): Query<FilterQuery>,
 ) -> ServerResult<Json<SessionListResponse>> {
-    // Org-Team OT4: scope the session list to the active team (org-level rows
-    // stay visible). `team = None` preserves org-level behavior.
-    let sessions = state
+    let live_recorder_session_ids = live_agent_record_session_ids();
+    let org_id = tenant_id_string(&tenant_ctx);
+    let team = team_ctx.team().map(|team| team.as_str());
+    let allow_unscoped = allow_unscoped_sessions(&state);
+    let status_requires_recording_reconciliation = session_list_status_requires_reconciliation(
+        &filters,
+        !live_recorder_session_ids.is_empty(),
+        allow_unscoped && state.config.recordings_dir.is_some(),
+    );
+    let prefix_limit =
+        session_list_prefix_limit(&filters, status_requires_recording_reconciliation)?;
+    let legacy_candidates = legacy_recording_candidates_for_list(&state, &tenant_ctx, &filters);
+    let mut store_filters = filters.clone();
+    if status_requires_recording_reconciliation {
+        // A recording can move a persisted row both into and out of the
+        // requested status. Fetching only SQL matches would make that
+        // reconciliation one-directional and corrupt totals.
+        store_filters.status = None;
+    }
+    let persisted_legacy_ids = state
         .session_store
-        .list_sessions_for_team(
-            &filters,
-            &tenant_id_string(&tenant_ctx),
-            team_ctx.team().map(|t| t.as_str()),
-            allow_unscoped_sessions(&state),
-        )
+        .existing_session_ids_for_team(&legacy_candidates, &org_id, team, allow_unscoped)
+        .await?;
+    let snapshot = state
+        .session_store
+        .list_session_prefix_for_team(&store_filters, &org_id, team, allow_unscoped, prefix_limit)
         .await?;
 
     // Sessions are already filtered by the session store. In single-user local
     // mode, also surface daemon-recorded foreground sessions that only have
     // durable events. This keeps direct launcher sessions inspectable while
     // preserving tenant-scoped hosted deployments.
-    let mut filtered_sessions = sessions;
-    let full_reconciliation = session_list_requests_full_reconciliation(&filters);
+    let mut filtered_sessions = snapshot.sessions;
+    let store_candidate_count = filtered_sessions.len();
+    let full_reconciliation = session_list_requests_full_reconciliation(&filters)
+        || status_requires_recording_reconciliation;
     if full_reconciliation {
         reconcile_listed_sessions_with_legacy_recordings(&state, &mut filtered_sessions);
     } else {
-        reconcile_listed_sessions_with_live_recorder_processes(&mut filtered_sessions);
+        reconcile_listed_sessions_with_live_recorder_processes(
+            &mut filtered_sessions,
+            &live_recorder_session_ids,
+        );
     }
     if let Some(status) = filters.status.as_deref() {
         filtered_sessions
             .retain(|session| status.eq_ignore_ascii_case(&session.status.to_string()));
     }
-    append_legacy_recording_sessions(&state, &tenant_ctx, &filters, &mut filtered_sessions);
-    filtered_sessions.sort_by(|left, right| right.started_at.cmp(&left.started_at));
+    let reconciled_store_candidate_count = filtered_sessions.len();
+    let appended_legacy = append_legacy_recording_sessions(
+        &state,
+        &tenant_ctx,
+        &filters,
+        &legacy_candidates,
+        &persisted_legacy_ids,
+        &mut filtered_sessions,
+    );
+    sort_sessions_newest_first(&mut filtered_sessions);
 
-    let total = filtered_sessions.len();
+    let removed_store_candidates =
+        store_candidate_count.saturating_sub(reconciled_store_candidate_count);
+    let total = if status_requires_recording_reconciliation {
+        filtered_sessions.len()
+    } else {
+        snapshot
+            .total
+            .saturating_sub(removed_store_candidates)
+            .saturating_add(appended_legacy)
+    };
     let (start, end, next_page) = session_list_page_window(&filters, total)?;
     filtered_sessions = filtered_sessions[start..end].to_vec();
     if !full_reconciliation {
@@ -2651,15 +2689,57 @@ pub async fn list_sessions(
         }
     }
 
+    let response_total = session_list_response_total(total)?;
     Ok(Json(SessionListResponse {
         items: filtered_sessions,
         next_page,
-        total: Some(total as u32),
+        total: Some(response_total),
     }))
 }
 
 fn session_list_requests_full_reconciliation(filters: &FilterQuery) -> bool {
     filters.per_page == Some(0)
+}
+
+fn session_list_status_requires_reconciliation(
+    filters: &FilterQuery,
+    has_live_recorder: bool,
+    has_recording_store: bool,
+) -> bool {
+    filters.status.is_some() && (has_live_recorder || has_recording_store)
+}
+
+fn session_list_response_total(total: usize) -> ServerResult<u32> {
+    u32::try_from(total).map_err(|_| {
+        ServerError::Internal(format!(
+            "session list total {total} exceeds the REST response capacity"
+        ))
+    })
+}
+
+fn session_list_prefix_limit(
+    filters: &FilterQuery,
+    status_requires_recording_reconciliation: bool,
+) -> ServerResult<Option<usize>> {
+    let page = filters.page.unwrap_or(DEFAULT_SESSION_LIST_PAGE);
+    let per_page = filters.per_page.unwrap_or(DEFAULT_SESSION_LIST_PER_PAGE);
+    if page == 0 {
+        return Err(ServerError::BadRequest(
+            "page must be at least 1".to_string(),
+        ));
+    }
+    if per_page > MAX_SESSION_LIST_PER_PAGE {
+        return Err(ServerError::BadRequest(format!(
+            "perPage must be between 0 and {MAX_SESSION_LIST_PER_PAGE}"
+        )));
+    }
+    // Recording state can move persisted rows both into and out of a status
+    // filter, so that path must reconcile the full store-backed set. The
+    // common unfiltered monitoring path stays bounded.
+    if per_page == 0 || status_requires_recording_reconciliation {
+        return Ok(None);
+    }
+    Ok(Some((page as usize).saturating_mul(per_page as usize)))
 }
 
 fn session_list_page_window(
@@ -2720,8 +2800,10 @@ fn session_list_page_window(
     ))
 }
 
-fn reconcile_listed_sessions_with_live_recorder_processes(sessions: &mut [Session]) {
-    let live_recorder_session_ids = live_agent_record_session_ids();
+fn reconcile_listed_sessions_with_live_recorder_processes(
+    sessions: &mut [Session],
+    live_recorder_session_ids: &HashSet<String>,
+) {
     for session in sessions {
         reconcile_session_with_live_recorder_flag(
             session,
@@ -2750,34 +2832,36 @@ fn append_legacy_recording_sessions(
     state: &AppState,
     tenant_ctx: &TenantContext,
     filters: &FilterQuery,
+    candidates: &[String],
+    persisted_ids: &HashSet<String>,
     sessions: &mut Vec<Session>,
-) {
+) -> usize {
     if !allow_unscoped_sessions(state) {
-        return;
+        return 0;
     }
     if filters.project_id.is_some() || filters.task_id.is_some() || filters.agent.is_some() {
-        return;
+        return 0;
     }
     let org_id = tenant_id_string(tenant_ctx);
     if filters.org_id.as_deref().is_some_and(|filter_tenant| filter_tenant != org_id) {
-        return;
+        return 0;
     }
-
     let Some(recordings_dir) = state.config.recordings_dir.as_ref() else {
-        return;
+        return 0;
     };
     let mut existing_ids =
         sessions.iter().map(|session| session.id.clone()).collect::<HashSet<_>>();
-    let candidates = legacy_recording_candidates(recordings_dir, filters);
+    existing_ids.extend(persisted_ids.iter().cloned());
+    let initial_len = sessions.len();
 
     for session_id in candidates {
-        if existing_ids.contains(&session_id) {
+        if existing_ids.contains(session_id) {
             continue;
         }
-        let Some(summary) = legacy_recording_summary(recordings_dir, &session_id) else {
+        let Some(summary) = legacy_recording_summary(recordings_dir, session_id) else {
             continue;
         };
-        let legacy = legacy_internal_session_from_summary(tenant_ctx, &session_id, summary).session;
+        let legacy = legacy_internal_session_from_summary(tenant_ctx, session_id, summary).session;
         if filters
             .status
             .as_deref()
@@ -2788,6 +2872,31 @@ fn append_legacy_recording_sessions(
         existing_ids.insert(session_id.clone());
         sessions.push(legacy);
     }
+    sessions.len().saturating_sub(initial_len)
+}
+
+fn legacy_recording_candidates_for_list(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    filters: &FilterQuery,
+) -> Vec<String> {
+    if !allow_unscoped_sessions(state)
+        || filters.project_id.is_some()
+        || filters.task_id.is_some()
+        || filters.agent.is_some()
+    {
+        return Vec::new();
+    }
+    let org_id = tenant_id_string(tenant_ctx);
+    if filters.org_id.as_deref().is_some_and(|filter_org| filter_org != org_id) {
+        return Vec::new();
+    }
+    state
+        .config
+        .recordings_dir
+        .as_ref()
+        .map(|recordings_dir| legacy_recording_candidates(recordings_dir, filters))
+        .unwrap_or_default()
 }
 
 #[derive(Debug)]
@@ -9173,6 +9282,63 @@ mod tests {
         assert_eq!(
             next_page.as_deref(),
             Some("/api/v1/sessions?page=2&perPage=50")
+        );
+    }
+
+    #[test]
+    fn session_list_status_filter_uses_full_prefix_while_recorder_is_live() {
+        let log_path = create_test_log("session-list-status-filter-live-recorder-prefix");
+        let status_filter = FilterQuery {
+            status: Some("completed".to_string()),
+            per_page: Some(1),
+            ..FilterQuery::default()
+        };
+
+        assert_eq!(
+            session_list_prefix_limit(&status_filter, true).unwrap(),
+            None,
+            "status reconciliation must account for off-page live sessions; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            session_list_prefix_limit(&status_filter, false).unwrap(),
+            Some(1),
+            "inactive recorders must retain pagination pushdown; log={}",
+            log_path.display()
+        );
+        let unfiltered = FilterQuery::default();
+        let unfiltered_requires_reconciliation =
+            session_list_status_requires_reconciliation(&unfiltered, true, true);
+        assert_eq!(
+            session_list_prefix_limit(&unfiltered, unfiltered_requires_reconciliation).unwrap(),
+            Some(DEFAULT_SESSION_LIST_PER_PAGE as usize),
+            "unfiltered monitoring must remain bounded; log={}",
+            log_path.display()
+        );
+        assert!(session_list_status_requires_reconciliation(
+            &status_filter,
+            false,
+            true
+        ));
+        assert!(!session_list_status_requires_reconciliation(
+            &status_filter,
+            false,
+            false
+        ));
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn session_list_total_rejects_rest_contract_overflow() {
+        let log_path = create_test_log("session-list-total-overflow");
+        let overflow = (u32::MAX as usize) + 1;
+        assert!(
+            matches!(
+                session_list_response_total(overflow),
+                Err(ServerError::Internal(_))
+            ),
+            "session totals that cannot fit the public u32 contract must fail instead of wrapping; log={}",
+            log_path.display()
         );
     }
 
