@@ -2318,6 +2318,17 @@ impl FsSnapshotProvider for AgentFsProvider {
 
             match session {
                 Some(MacOsSession::Fuse(_)) => Ok(()),
+                // Interpose branches are daemon-backed and cross-process
+                // handoff-able: the returned cleanup token encodes the daemon
+                // token (`interpose_cleanup_token_for_daemon_token`), and a later
+                // process's `cleanup(token)` tears the branch down via the daemon
+                // (`cleanup_interpose_branch_from_env`) even with no in-memory
+                // session. Removing the session from the map above already
+                // disarms provider-drop teardown, so returning Ok leaves the
+                // daemon branch alive for the token-based owner — exactly the
+                // FUSE handoff contract. Without this, `ah branch create
+                // --fs-snapshots agentfs-interpose` fails to hand off.
+                Some(MacOsSession::Interpose(_)) => Ok(()),
                 #[cfg(target_os = "macos")]
                 Some(MacOsSession::FSKit(session)) if !session.owns_mount => Ok(()),
                 Some(session) => {
