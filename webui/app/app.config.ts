@@ -6,11 +6,11 @@
 import { defineConfig } from '@solidjs/start/config';
 import tailwindcss from '@tailwindcss/vite';
 import { dirname, resolve } from 'node:path';
-import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import solidSvg from 'vite-plugin-solid-svg';
 import { checker } from 'vite-plugin-checker';
 import { resolveServerApiTarget } from './src/lib/api-target';
+import { createPlatformContractAliases } from './platform-contract-aliases';
 
 const configDir = dirname(fileURLToPath(import.meta.url));
 const sharedSourceRoot = resolve(configDir, '../shared/src');
@@ -42,107 +42,11 @@ const sharedSourceRoot = resolve(configDir, '../shared/src');
 // -----------------------------------------------------------------------------
 const platformSubmoduleRoot = resolve(configDir, '../../platform');
 const platformSubmoduleSrc = resolve(platformSubmoduleRoot, 'src');
-// The submodule is considered "present" only when its source tree is actually
-// checked out (an empty submodule directory is treated as absent).
-const platformSubmodulePresent = existsSync(resolve(platformSubmoduleSrc, 'viewmodel/auth-vm.ts'));
-
-// Viewmodel contract subpaths exposed by `@agent-harbor/platform-contract`.
-// When the submodule is present, each is aliased to the matching commercial
-// implementation in `platform/src/viewmodel/<name>-vm.ts`.
-const PLATFORM_CONTRACT_VIEWMODELS = [
-  'auth-vm',
-  'team-vm',
-  'billing-vm',
-  'subscription-vm',
-  'marketplace-vm',
-  'onboarding-vm',
-  'executors-vm',
-  'org-settings-vm',
-  'usage-vm',
-  'admin-customers-vm',
-  'admin-revenue-vm',
-  'device-verification-vm',
-  'security-vm',
-] as const;
-
-const platformContractAliases = platformSubmodulePresent
-  ? [
-      // Commercial auth page components (M2). The route shells import
-      // `@agent-harbor/platform-contract/auth` and inject router + apiClient.
-      {
-        find: '@agent-harbor/platform-contract/auth',
-        replacement: resolve(platformSubmoduleSrc, 'auth/index.ts'),
-      },
-      // Commercial onboarding wizard (M3). The onboarding route shell imports
-      // `@agent-harbor/platform-contract/onboarding` and injects router +
-      // apiClient.
-      {
-        find: '@agent-harbor/platform-contract/onboarding',
-        replacement: resolve(platformSubmoduleSrc, 'onboarding/index.ts'),
-      },
-      // Commercial Team Management page (M5). The team route shell imports
-      // `@agent-harbor/platform-contract/team` and injects apiClient + the
-      // resolved org context.
-      {
-        find: '@agent-harbor/platform-contract/team',
-        replacement: resolve(platformSubmoduleSrc, 'team/index.ts'),
-      },
-      // Commercial Subscription & Plan page (M7). The subscription route shell
-      // imports `@agent-harbor/platform-contract/subscription` and injects
-      // apiClient + the resolved org context + the Stripe loader.
-      {
-        find: '@agent-harbor/platform-contract/subscription',
-        replacement: resolve(platformSubmoduleSrc, 'subscription/index.ts'),
-      },
-      // Commercial Marketplace feature-slot (PM2). The marketplace route shell
-      // imports `@agent-harbor/platform-contract/marketplace` and injects
-      // apiClient + the resolved org id (no Stripe loader — checkout is a redirect).
-      {
-        find: '@agent-harbor/platform-contract/marketplace',
-        replacement: resolve(platformSubmoduleSrc, 'marketplace/index.ts'),
-      },
-      // Commercial Billing & Invoices page (M8). The billing route shell imports
-      // `@agent-harbor/platform-contract/billing` and injects apiClient + the
-      // resolved org context + the Stripe loader.
-      {
-        find: '@agent-harbor/platform-contract/billing',
-        replacement: resolve(platformSubmoduleSrc, 'billing/index.ts'),
-      },
-      // Commercial Enhanced Usage Dashboard (M9). The usage route shell imports
-      // `@agent-harbor/platform-contract/usage` and injects apiClient + the
-      // resolved org context.
-      {
-        find: '@agent-harbor/platform-contract/usage',
-        replacement: resolve(platformSubmoduleSrc, 'usage/index.ts'),
-      },
-      // Commercial Managed Executors page (M11). The executors route shell
-      // imports `@agent-harbor/platform-contract/executors` and injects
-      // apiClient + the resolved org context.
-      {
-        find: '@agent-harbor/platform-contract/executors',
-        replacement: resolve(platformSubmoduleSrc, 'executors/index.ts'),
-      },
-      // Commercial Organization Settings page (M13). The settings route shell
-      // imports `@agent-harbor/platform-contract/settings` and injects apiClient
-      // + the resolved org id; the deletion saga + danger zone live here.
-      {
-        find: '@agent-harbor/platform-contract/settings',
-        replacement: resolve(platformSubmoduleSrc, 'settings/index.ts'),
-      },
-      // Commercial Admin pages (M12). The thin `/admin/*` route shells import
-      // `@agent-harbor/platform-contract/admin` and inject the admin apiClient
-      // slice + the resolved org id. In production these pages also back the
-      // SEPARATE admin build artifact (see scripts/webui-admin-build.sh).
-      {
-        find: '@agent-harbor/platform-contract/admin',
-        replacement: resolve(platformSubmoduleSrc, 'admin/index.ts'),
-      },
-      ...PLATFORM_CONTRACT_VIEWMODELS.map(name => ({
-        find: `@agent-harbor/platform-contract/viewmodel/${name}`,
-        replacement: resolve(platformSubmoduleSrc, `viewmodel/${name}.ts`),
-      })),
-    ]
-  : [];
+// Resolve each commercial implementation independently. A published platform
+// revision can lag a newly added product shell; missing feature files must keep
+// using the always-present contract fallback instead of creating a dangling
+// Vite alias.
+const platformContractAliases = createPlatformContractAliases(platformSubmoduleSrc);
 
 // Suppress specific SolidJS Start warnings in quiet mode
 if (process.env['QUIET_MODE'] === 'true') {
