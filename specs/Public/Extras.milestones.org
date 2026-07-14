@@ -904,18 +904,30 @@
    overrides, in both the CLI and the GUI/web app.
 
    EX5a landed the CLI + REST core with both unit verifications passing.
-   EX5b (this pass) landed the higher-layer real-agent e2e
+   EX5b landed the higher-layer real-agent e2e
    `e2e_ah_extras_add_from_file_then_real_session_via_proxy` (all three
    matrix cells ran and PASSED), proving the real `ah extras add --from`
    CLI shares the one integration-tested add-from-file → live-session
-   path. The GUI/web panel remains the sole *Outstanding* deliverable —
-   deferred honestly (it is NOT covered by EX5's automated tests): the
-   WebUI's TypeScript REST client (`js-libs/rest-client`) carries no
-   extras methods yet, and `webui/app` has no installed `node_modules`
-   here, so a real, tested SolidJS panel would span three packages plus a
-   dependency install — not a clean minimal change. The Marketplace
-   browse/install half of that panel depends on EX6 regardless. EX5 stays
-   `partially_completed` until the default-Extras panel lands.
+   path. **D9 (this pass) landed the default-Extras GUI/web panel:** the
+   WebUI TypeScript REST client (`js-libs/rest-client`) now carries
+   `listExtras`/`getExtra`/`addExtra`/`removeExtra` (plus the mirrored
+   contract types `ExtraInfo`, `ExtrasListResponse`, `AddExtraRequest`,
+   `ExtrasMutationResponse`, camelCase) matching the Rust
+   `/api/v1/extras` surface, the Effect `ApiClient` service in
+   `webui/shared` gained the same methods, and `webui/app`'s Settings page
+   gained a minimal but real "Extras" panel
+   (`webui/app/src/routes/(app)/settings.tsx`, `ExtrasSettings`) that
+   lists the effective default set with installed/clamped badges and
+   supports add/remove. It is covered by REAL Vitest tests
+   (`js-libs/rest-client/tests/extras.test.ts` — 5 client-method tests;
+   `webui/app/src/routes/(app)/__tests__/settings.extras.test.tsx` — 4
+   panel tests: list render, add, remove, error surface — all pass), and
+   the `webui type-check` (build-libs + sidecar tsc) is green. EX5 stays
+   `partially_completed` because the GUI deliverable ALSO lists the
+   Marketplace browse/install UI, which is genuinely EX6/D10 territory (no
+   Marketplace-catalog browse REST endpoint exists yet) — matching the
+   repo standard where an unbuilt-but-listed GUI half keeps a milestone
+   `partially_completed` even with all automated tests green.
 
 *** Deliverables
     - [X] `ah extras list | info <name> | add <name> [--from <path>] |
@@ -939,13 +951,25 @@
       `AddExtraRequest`, `ExtrasMutationResponse`, …) registered in the
       OpenAPI components (golden regenerated + green), handlers wired in
       `ah-rest-server`, delegating to the SAME shared service the CLI uses.
-    - [ ] GUI/web surface: view/edit default Extras per workspace/repo,
-      toggle per-task Extras, and browse/install from the Marketplace.
-      *Outstanding* — the real-agent e2e (EX5b) landed, but the SolidJS
-      panel is deferred honestly: it is prerequisite-blocked (the WebUI
-      TypeScript REST client has no extras methods; `webui/app` has no
-      installed `node_modules` in this environment) and the
-      Marketplace-browse half depends on EX6.
+    - [X] GUI/web surface — view/edit the default Extras set. **RESOLVED
+      (D9).** The WebUI TypeScript REST client gained
+      `listExtras`/`getExtra`/`addExtra`/`removeExtra` + the mirrored
+      camelCase contract types (`ExtraInfo`, `ExtrasListResponse`,
+      `AddExtraRequest`, `ExtrasMutationResponse`) in
+      `js-libs/rest-client`; the Effect `ApiClient` service in
+      `webui/shared` gained the same methods; and a minimal SolidJS
+      "Extras" panel (`ExtrasSettings` in
+      `webui/app/src/routes/(app)/settings.tsx`) lists the effective
+      default set (installed/clamped badges from the list endpoint) and
+      supports add/remove wired to `/api/v1/extras`. Covered by real
+      Vitest tests (`js-libs/rest-client/tests/extras.test.ts`;
+      `webui/app/src/routes/(app)/__tests__/settings.extras.test.tsx`),
+      both green; `webui type-check` green.
+    - [ ] GUI/web surface — toggle per-task Extras and browse/install from
+      the Marketplace. *Outstanding* — the Marketplace-browse half depends
+      on EX6/D10 (no Marketplace-catalog browse REST endpoint exists yet),
+      so it is genuinely out of scope for the default-Extras panel (D9)
+      and keeps EX5 `partially_completed`.
 
 *** Verification
     - test_name: verify_ah_extras_subcommands
@@ -1048,26 +1072,37 @@
       through the LLM API Proxy on the same isolated AH_HOME, reusing
       EX4b's `extras_live_launch.rs` harness. All 3 matrix cells ran and
       passed (`status: passing` above).
-    - **GUI/web panel** — *Outstanding* (the sole remaining EX5
-      deliverable; NOT covered by EX5's automated tests). A minimal
-      SolidJS settings panel to view/edit the default Extras set via the
-      `/api/v1/extras` endpoints (anchor:
-      `webui/app/src/routes/(app)/settings.tsx`, client:
-      `webui/app/src/services/api-client.ts`). Deferred honestly because it
-      is prerequisite-blocked, not merely un-wired:
-      1. The WebUI TypeScript REST client (`js-libs/rest-client/src/{types,client}.ts`,
-         the hand-maintained `createApiClient`) exposes **no** extras
-         methods (`listExtras`/`addExtra`/`removeExtra`) or contract types
-         — a real panel must first thread them through that client AND the
-         Effect `ApiClient` service in `webui/shared/src/services/api-client.ts`.
-      2. `webui/app` has **no installed `node_modules`** in this
-         environment, so the Vitest could not be built/run to prove the
-         panel — shipping an untested panel would violate the no-fake-panel
-         rule.
-      A real+tested panel therefore spans three packages plus a dependency
-      install; it is a clean standalone follow-up. The Marketplace
-      browse/install UI on top of it depends on EX6 and is deferred with
-      it.
+    - **GUI/web default-Extras panel (D9)** — DONE. A minimal SolidJS
+      settings panel to view/edit the default Extras set via the
+      `/api/v1/extras` endpoints. Landed across three packages:
+      1. `js-libs/rest-client/src/{types,client,index}.ts` — the
+         hand-maintained `createApiClient`/`ApiClient` gained
+         `listExtras`/`getExtra`/`addExtra`/`removeExtra` (GET `/extras`,
+         GET `/extras/{name}`, POST `/extras`, DELETE `/extras/{name}` with
+         `scope`/`purge` query), plus the mirrored camelCase contract types
+         (`ExtraInfo`, `ExtraMcpServerInfo`, `ExtraCredentialInfo`,
+         `ExtrasListResponse`, `AddExtraRequest`, `ExtrasMutationResponse`)
+         re-exported from `index.ts`.
+      2. `webui/shared/src/services/api-client.ts` — the Effect `ApiClient`
+         service gained the same four methods (interface + impl).
+      3. `webui/app/src/routes/(app)/settings.tsx` — a new "Extras" tab +
+         `ExtrasSettings` component: `createResource(listExtras)` lists the
+         effective `default` set with `installed`/`clamped` badges, an add
+         form calls `addExtra({ name })`, and each row's Remove button calls
+         `removeExtra(name)`, refetching after each mutation and surfacing
+         errors.
+      Covered by REAL Vitest tests, both green:
+      `js-libs/rest-client/tests/extras.test.ts` (5 tests — list/add/remove
+      endpoints + name encoding, fetch-mock asserted) and
+      `webui/app/src/routes/(app)/__tests__/settings.extras.test.tsx` (4
+      tests — list render + badges, add, remove, error surface, apiClient
+      mocked). `webui type-check` (build-libs + sidecar `tsc`) is green;
+      the existing `settings.test.tsx` (12 tests) still passes. The
+      regenerated `js-libs/rest-client/dist` (tracked build output) carries
+      the new methods/types.
+    - **GUI/web Marketplace browse/install UI + per-task toggle** —
+      *Outstanding* — depends on EX6/D10 (no Marketplace-catalog browse
+      REST endpoint exists yet); keeps EX5 `partially_completed`.
     - **`install` Marketplace fetch** + **`publish`**: both reduce to the
       EX6 Marketplace (fetch→verify→add-from-file; `publication.approve`
       gate). EX5a implements the add-from-file half and returns honest

@@ -78,6 +78,10 @@ import type {
   DraftUpdate,
   ExecutorSummaryResponse,
   ExecutorUsageData,
+  ExtraInfo,
+  ExtrasListResponse,
+  AddExtraRequest,
+  ExtrasMutationResponse,
   EditorWindowFocusResponse,
   EditorWindowInfo,
   EditorWindowListResponse,
@@ -4207,6 +4211,73 @@ export class ApiClient {
     return this.request('/user/preferences', {
       method: 'PUT',
       body: JSON.stringify(prefs),
+    });
+  }
+
+  // ===========================================================================
+  // Extras Management (EX5 — `/api/v1/extras`)
+  // ===========================================================================
+
+  /**
+   * Lists the effective default Extra set plus the installed store.
+   *
+   * Backed by `GET /api/v1/extras`. The `default` list is the layered set after
+   * the monotonic policy floor; `installed` is the local store; `clamped` names
+   * privileged grants the policy floor clamped.
+   *
+   * @returns The effective default set and installed store
+   */
+  async listExtras(): Promise<ExtrasListResponse> {
+    return this.request('/extras');
+  }
+
+  /**
+   * Gets an Extra's parsed manifest summary (capability audit surface).
+   *
+   * Backed by `GET /api/v1/extras/{name}`.
+   *
+   * @param name - The Extra name
+   * @returns The Extra's manifest summary
+   */
+  async getExtra(name: string): Promise<ExtraInfo> {
+    return this.request(`/extras/${encodeURIComponent(name)}`);
+  }
+
+  /**
+   * Adds an Extra to the `[extras] default` set at the chosen scope.
+   *
+   * Backed by `POST /api/v1/extras`. The scope defaults to `user` server-side.
+   *
+   * @param request - The Extra reference plus optional scope/source
+   * @returns The mutation result, including any policy-floor warning
+   */
+  async addExtra(request: AddExtraRequest): Promise<ExtrasMutationResponse> {
+    return this.request('/extras', {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
+  }
+
+  /**
+   * Removes an Extra from the `[extras] default` set at the chosen scope.
+   *
+   * Backed by `DELETE /api/v1/extras/{name}`. Pass `purge` to also delete the
+   * Extra's files from the local store.
+   *
+   * @param name - The Extra name to remove
+   * @param options - Optional scope (`user` default) and purge flag
+   * @returns The mutation result
+   */
+  async removeExtra(
+    name: string,
+    options?: { scope?: string; purge?: boolean },
+  ): Promise<ExtrasMutationResponse> {
+    const searchParams = new URLSearchParams();
+    if (options?.scope) searchParams.set('scope', options.scope);
+    if (options?.purge) searchParams.set('purge', 'true');
+    const query = searchParams.toString();
+    return this.request(`/extras/${encodeURIComponent(name)}${query ? `?${query}` : ''}`, {
+      method: 'DELETE',
     });
   }
 
