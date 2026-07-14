@@ -848,6 +848,9 @@ impl TaskCommands {
 }
 
 impl TaskCreateArgs {
+    const BROWSER_AUTOMATION_DISABLED_ERROR: &'static str =
+        "Browser automation is disabled for this release; this path is intentionally blocked";
+
     /// The execution engine this task submission defaults to.
     ///
     /// `ah task` defaults its execution engine to `agent-harbor` (the
@@ -1080,6 +1083,12 @@ impl TaskCreateArgs {
             );
         }
 
+        // Validate the explicit flag before scheduled-task dispatch, daemon
+        // discovery, or repository resolution. A false value must continue so
+        // it can override a true value from a lower-precedence config layer.
+        let explicit_browser_automation = self.explicit_browser_automation()?;
+        Self::reject_enabled_browser_automation(explicit_browser_automation)?;
+
         // Phase S.8: if --schedule was supplied, treat this as a
         // scheduled-task creation: build the wire body + POST to
         // /api/v1/scheduled-tasks and return.  We deliberately skip the
@@ -1135,15 +1144,9 @@ impl TaskCreateArgs {
         let agent_selections = self.resolve_agents(&resolved_config.json)?;
 
         // Browser automation is explicitly out-of-scope for this release; guard early.
-        let browser_enabled = match &self.browser_automation {
-            Some(v) => Some(parse_bool_flag(v).context("Invalid --browser-automation value")?),
-            None => resolved_config.json.get("browser-automation").and_then(|v| v.as_bool()),
-        };
-        if browser_enabled.unwrap_or(false) {
-            anyhow::bail!(
-                "Browser automation is disabled for this release; this path is intentionally blocked"
-            );
-        }
+        let browser_enabled =
+            Self::resolve_browser_automation(explicit_browser_automation, &resolved_config.json);
+        Self::reject_enabled_browser_automation(browser_enabled)?;
 
         // Guard cloud-only options and disallow browser-affiliated flags for this release.
         self.guard_cloud_and_browser_paths(&agent_selections, &resolved_config.json)?;
@@ -1666,6 +1669,30 @@ impl TaskCreateArgs {
             repo.checkout_branch(&orig_branch)?;
         }
 
+        Ok(())
+    }
+
+    /// Parse only the explicit CLI setting, before any runtime side effects.
+    fn explicit_browser_automation(&self) -> Result<Option<bool>> {
+        self.browser_automation
+            .as_deref()
+            .map(parse_bool_flag)
+            .transpose()
+            .context("Invalid --browser-automation value")
+    }
+
+    fn resolve_browser_automation(
+        explicit: Option<bool>,
+        resolved_config: &serde_json::Value,
+    ) -> Option<bool> {
+        explicit
+            .or_else(|| resolved_config.get("browser-automation").and_then(|value| value.as_bool()))
+    }
+
+    fn reject_enabled_browser_automation(browser_enabled: Option<bool>) -> Result<()> {
+        if browser_enabled.unwrap_or(false) {
+            anyhow::bail!(Self::BROWSER_AUTOMATION_DISABLED_ERROR);
+        }
         Ok(())
     }
 
@@ -3949,6 +3976,60 @@ kind = "fixture"
             .guard_cloud_and_browser_paths(&cloud_sel, &serde_json::json!({}))
             .expect_err("cloud agents disabled");
         assert!(err.to_string().contains("Cloud agents and browser automation are disabled"));
+    }
+
+    #[test]
+    fn explicit_browser_automation_is_validated_without_runtime_state() {
+        for enabled in ["yes", "true", "1", "YES", "True"] {
+            let args = TaskCreateArgs {
+                browser_automation: Some(enabled.to_owned()),
+                ..base_task_args()
+            };
+            let parsed = args.explicit_browser_automation().expect("valid boolean");
+            let error = TaskCreateArgs::reject_enabled_browser_automation(parsed)
+                .expect_err("enabled browser automation must be rejected");
+            assert_eq!(
+                error.to_string(),
+                TaskCreateArgs::BROWSER_AUTOMATION_DISABLED_ERROR
+            );
+        }
+
+        let args = TaskCreateArgs {
+            browser_automation: Some("sometimes".to_owned()),
+            ..base_task_args()
+        };
+        let error = args
+            .explicit_browser_automation()
+            .expect_err("malformed explicit value must be rejected");
+        assert!(error.to_string().contains("Invalid --browser-automation value"));
+    }
+
+    #[test]
+    fn browser_automation_resolution_preserves_cli_precedence() {
+        for disabled in ["no", "false", "0", "NO", "False"] {
+            let args = TaskCreateArgs {
+                browser_automation: Some(disabled.to_owned()),
+                ..base_task_args()
+            };
+            let explicit = args.explicit_browser_automation().expect("valid boolean");
+            let resolved = TaskCreateArgs::resolve_browser_automation(
+                explicit,
+                &serde_json::json!({ "browser-automation": true }),
+            );
+            TaskCreateArgs::reject_enabled_browser_automation(resolved)
+                .expect("explicit false must override config true");
+        }
+
+        let config_only = TaskCreateArgs::resolve_browser_automation(
+            None,
+            &serde_json::json!({ "browser-automation": true }),
+        );
+        let error = TaskCreateArgs::reject_enabled_browser_automation(config_only)
+            .expect_err("config-only true must remain disabled");
+        assert_eq!(
+            error.to_string(),
+            TaskCreateArgs::BROWSER_AUTOMATION_DISABLED_ERROR
+        );
     }
 
     fn assert_snapshot_provider_used_if_possible(output: &str) {
