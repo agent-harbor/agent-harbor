@@ -1492,6 +1492,8 @@ fn test_scenario_format_exhaustive_coverage() {
                 channel_outbound: None,
                 delivered: None,
                 redacted: None,
+                roster: None,
+                audit: None,
             },
         },
         TimelineEvent::Complete { complete: true },

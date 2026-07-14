@@ -1558,7 +1558,15 @@ fn push_actions_for_event(
         // read-only viewer connections in the viewer harness, not the ACP mock
         // reference agent — no-op here.
         | TimelineEvent::ViewerAttach { .. }
-        | TimelineEvent::ViewerDetach { .. } => {}
+        | TimelineEvent::ViewerDetach { .. }
+        // Share Control (Session-Sharing M7): share mint/revoke and roster
+        // control (join / remove / downgrade) drive real grant + roster changes
+        // through the REST share/participant endpoints in the share harness, not
+        // the ACP mock reference agent — no-op here.
+        | TimelineEvent::ShareCreate { .. }
+        | TimelineEvent::ShareRevoke { .. }
+        | TimelineEvent::ParticipantJoin { .. }
+        | TimelineEvent::ParticipantControl { .. } => {}
     }
 }
 

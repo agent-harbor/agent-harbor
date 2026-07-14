@@ -160,5 +160,9 @@ fn describe_event(event: &TimelineEvent) -> String {
         TimelineEvent::HumanReply { .. } => "humanReply".to_string(),
         TimelineEvent::ViewerAttach { .. } => "viewerAttach".to_string(),
         TimelineEvent::ViewerDetach { .. } => "viewerDetach".to_string(),
+        TimelineEvent::ShareCreate { .. } => "shareCreate".to_string(),
+        TimelineEvent::ShareRevoke { .. } => "shareRevoke".to_string(),
+        TimelineEvent::ParticipantJoin { .. } => "participantJoin".to_string(),
+        TimelineEvent::ParticipantControl { .. } => "participantControl".to_string(),
     }
 }

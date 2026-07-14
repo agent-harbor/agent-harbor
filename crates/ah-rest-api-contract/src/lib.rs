@@ -106,6 +106,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             RosterEntry,
             SessionRoster,
             SessionParticipantsResponse,
+            DowngradeParticipantRequest,
             SessionParticipantEvent,
             ContextInjectionTag,
             SessionContextInjectionEvent,

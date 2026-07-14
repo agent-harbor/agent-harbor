@@ -2453,6 +2453,19 @@
           }
         }
       },
+      "DowngradeParticipantRequest": {
+        "type": "object",
+        "description": "Request body for `PATCH /api/v1/sessions/{id}/participants/{participant_id}`\n— **downgrade** a participant's authority from the Share Control Manage panel\n(Session-Sharing M7). The durable roster projection carries a trust posture,\nnot a share mode, so a downgrade lowers the participant's trust to\n`untrusted` (their text becomes data-only, matching a downgrade to\nsuggest/view). `to_mode` records the operator's intent (`view` | `suggest`)\nfor provenance.",
+        "properties": {
+          "toMode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The mode the participant is downgraded to (`view` | `suggest`), for\nprovenance. `None` = a bare trust downgrade."
+          }
+        }
+      },
       "EditorChangeKind": {
         "type": "string",
         "description": "File-level change kind returned by editor-support manifest endpoints.",

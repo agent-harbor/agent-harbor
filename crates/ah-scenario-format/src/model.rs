@@ -533,6 +533,10 @@ pub struct ScenarioParticipant {
     /// Trust posture: `trusted | untrusted` (defaults follow the kind).
     #[serde(default)]
     pub trust: Option<String>,
+    /// Session-Sharing M7: the share grant an invited collaborator/viewer holds
+    /// (`view | suggest | drive`), governing what they may do once they join.
+    #[serde(default)]
+    pub grant: Option<ShareGrantMode>,
     /// The AH user id this participant maps to, when known.
     #[serde(default)]
     pub ah_user_id: Option<String>,
@@ -904,9 +908,147 @@ pub enum TimelineEvent {
         #[serde(rename = "viewerDetach")]
         viewer_detach: ViewerDetachData,
     },
+    /// Share Control (Session-Sharing M7): the owner mints a capability grant
+    /// (`POST /api/v1/sessions/{id}/shares`). Drives a real grant so later
+    /// `participantJoin` / `viewerAttach` events can reference it and
+    /// `assert.audit` can validate the mint record.
+    ShareCreate {
+        #[serde(rename = "shareCreate")]
+        share_create: ShareCreateData,
+    },
+    /// Share Control (Session-Sharing M7): the owner revokes a grant
+    /// (`DELETE /api/v1/sessions/{id}/shares/{grant_id}`), invalidating its
+    /// token without touching the session.
+    ShareRevoke {
+        #[serde(rename = "shareRevoke")]
+        share_revoke: ShareRevokeData,
+    },
+    /// Share Control (Session-Sharing M7): a grantee opens a link and joins the
+    /// session roster (emits the join announcement). The roster change is real
+    /// so `assert.roster` reflects it.
+    ParticipantJoin {
+        #[serde(rename = "participantJoin")]
+        participant_join: ParticipantJoinData,
+    },
+    /// Share Control (Session-Sharing M7): the owner acts on the roster —
+    /// removing a participant or downgrading their authority (the participant
+    /// DELETE/PATCH endpoint). Drives a real roster change validated by
+    /// `assert.roster`.
+    ParticipantControl {
+        #[serde(rename = "participantControl")]
+        participant_control: ParticipantControlData,
+    },
     Complete {
         complete: bool,
     },
+}
+
+/// The capability mode a `shareCreate` grant confers (Session-Sharing M7).
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ShareGrantMode {
+    /// Read-only projection of the session stream.
+    #[default]
+    View,
+    /// May propose messages into an approval queue (moderated driving).
+    Suggest,
+    /// May steer the agent directly (collaborative driving).
+    Drive,
+}
+
+/// The audience scope a `shareCreate` grant is gated to (Session-Sharing M7).
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareGrantScope {
+    /// People in the owning organization (never redacted).
+    #[default]
+    OrgMembers,
+    /// Any signed-in user with the link (external, redacted).
+    SignedIn,
+    /// Anyone with the link, including anonymous viewers (external, redacted).
+    AnyoneWithLink,
+}
+
+/// `shareCreate` event data (Session-Sharing M7, Scenario-Format §"Sharing and
+/// roster events"). Maps to `POST /api/v1/sessions/{id}/shares`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareCreateData {
+    /// The minter participant id. Defaults to the owner.
+    #[serde(default, rename = "as")]
+    pub as_actor: Option<String>,
+    /// The capability mode to grant (`view` | `suggest` | `drive`).
+    #[serde(default)]
+    pub mode: ShareGrantMode,
+    /// The audience scope to grant.
+    #[serde(default)]
+    pub scope: ShareGrantScope,
+    /// Optional time-to-live (e.g. `24h`, `7d`, `1h`); omitted = no expiry.
+    #[serde(default)]
+    pub ttl: Option<String>,
+    /// Optional stable handle later events (`shareRevoke.grant`,
+    /// `participantJoin.via`) reference.
+    #[serde(default)]
+    pub id: Option<String>,
+}
+
+/// `shareRevoke` event data (Session-Sharing M7). Maps to
+/// `DELETE /api/v1/sessions/{id}/shares/{grant_id}`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareRevokeData {
+    /// The revoking participant id. Defaults to the owner.
+    #[serde(default, rename = "as")]
+    pub as_actor: Option<String>,
+    /// The `shareCreate` handle whose grant is revoked.
+    pub grant: String,
+}
+
+/// `participantJoin` event data (Session-Sharing M7). A grantee opens a link
+/// and joins the roster; the runner emits the join announcement.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ParticipantJoinData {
+    /// The joining participant id.
+    #[serde(default, rename = "as")]
+    pub as_actor: Option<String>,
+    /// The `shareCreate` handle the join opens through.
+    #[serde(default)]
+    pub via: Option<String>,
+    /// An explicit grant id, when the join does not reference a `shareCreate`
+    /// handle (`via`).
+    #[serde(default)]
+    pub grant: Option<String>,
+}
+
+/// The action an owner takes on a roster participant (Session-Sharing M7).
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ParticipantControlAction {
+    /// Remove the participant from the session (roster transition → `left`).
+    #[default]
+    Remove,
+    /// Downgrade the participant's authority (e.g. drive → suggest/view).
+    Downgrade,
+}
+
+/// `participantControl` event data (Session-Sharing M7). An owner removes or
+/// downgrades a participant via the participant DELETE/PATCH endpoint.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ParticipantControlData {
+    /// The acting owner participant id. Defaults to the owner.
+    #[serde(default, rename = "as")]
+    pub as_actor: Option<String>,
+    /// The target participant id being controlled.
+    pub participant: String,
+    /// Remove or downgrade.
+    #[serde(default)]
+    pub action: ParticipantControlAction,
+    /// For `downgrade`: the mode the participant is downgraded to
+    /// (`suggest` | `view`).
+    #[serde(default)]
+    pub to_mode: Option<ShareGrantMode>,
 }
 
 /// `agentMessageSend` event data (Cross-Agent-Messaging M3, Scenario-Format
@@ -1261,6 +1403,45 @@ pub struct AssertionData {
     /// Read-Only Viewer (Session-Sharing M4): assert that a grantee/viewer's
     /// stream omits secrets/fields it must not contain.
     pub redacted: Option<RedactedAssertion>,
+    /// Share Control (Session-Sharing M7): assert the live participant roster
+    /// (the Manage panel surface) after share/roster events.
+    pub roster: Option<Vec<RosterAssertion>>,
+    /// Share Control (Session-Sharing M7): assert the audit trail contains the
+    /// expected share lifecycle records (mint / revoke / open).
+    pub audit: Option<Vec<AuditAssertion>>,
+}
+
+/// One expected roster entry (Session-Sharing M7). Drives the `assert.roster`
+/// check against `GET /api/v1/sessions/{id}/participants` (the Manage panel).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RosterAssertion {
+    /// The participant id expected on the roster.
+    pub id: String,
+    /// The expected participant kind (`owner` | `collaborator` | ...), when checked.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// The expected roster state (`active` | `idle` | `left`), when checked.
+    #[serde(default)]
+    pub state: Option<String>,
+    /// The expected granted mode (`view` | `suggest` | `drive`), when checked.
+    #[serde(default)]
+    pub grant: Option<ShareGrantMode>,
+}
+
+/// One expected audit record (Session-Sharing M7). Drives the `assert.audit`
+/// check against the recorded share lifecycle audit trail.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditAssertion {
+    /// The expected audit action (`mint` | `revoke` | `open` | `view`).
+    pub action: String,
+    /// The expected actor, when checked.
+    #[serde(default)]
+    pub actor: Option<String>,
+    /// The `shareCreate` handle the audited record refers to, when checked.
+    #[serde(default)]
+    pub grant: Option<String>,
 }
 
 /// Assertion that a message was delivered into the session attributed to a

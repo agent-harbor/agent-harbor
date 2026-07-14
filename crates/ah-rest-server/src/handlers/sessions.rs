@@ -5789,6 +5789,84 @@ pub async fn get_session_participants(
     }))
 }
 
+/// Remove a participant from the live roster
+/// (`DELETE /api/v1/sessions/{id}/participants/{participant_id}`,
+/// Session-Sharing M7 — the Manage panel's per-participant **Remove**).
+///
+/// Appends a `Left` roster transition for the participant so the reconstructed
+/// roster (and `GET /participants`) reflects the removal on the next read. The
+/// participant's identity is carried over from the current roster entry so the
+/// transition names a real participant; removing an unknown participant is a
+/// 404.
+pub async fn remove_session_participant(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path((session_id, participant_id)): Path<(String, String)>,
+) -> ServerResult<StatusCode> {
+    let _session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let events = load_session_events(&state, &session_id).await;
+    let roster = SessionRoster::from_events(&events);
+    let entry = roster
+        .get(&participant_id)
+        .ok_or_else(|| ServerError::NotFound(format!("participant {participant_id}")))?;
+
+    state
+        .session_store
+        .add_session_event(
+            &session_id,
+            SessionEvent::participant(
+                &entry.participant,
+                ParticipantTransition::Left,
+                chrono::Utc::now().timestamp_millis() as u64,
+            ),
+        )
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Downgrade a participant's authority
+/// (`PATCH /api/v1/sessions/{id}/participants/{participant_id}`, Session-Sharing
+/// M7 — the Manage panel's per-participant **Downgrade to suggest / view**).
+///
+/// The durable roster projection carries a trust posture, not a share mode, so a
+/// downgrade re-emits the participant with `Untrusted` trust (their text becomes
+/// data-only, matching a downgrade to suggest/view) while keeping them on the
+/// roster (`Active`). Returns the updated roster entry.
+pub async fn downgrade_session_participant(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path((session_id, participant_id)): Path<(String, String)>,
+    body: Option<Json<DowngradeParticipantRequest>>,
+) -> ServerResult<Json<RosterEntry>> {
+    let _req = body.map(|Json(b)| b).unwrap_or_default();
+    let _session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let events = load_session_events(&state, &session_id).await;
+    let roster = SessionRoster::from_events(&events);
+    let entry = roster
+        .get(&participant_id)
+        .ok_or_else(|| ServerError::NotFound(format!("participant {participant_id}")))?;
+
+    let mut downgraded = entry.participant.clone();
+    downgraded.trust = ParticipantTrust::Untrusted;
+
+    state
+        .session_store
+        .add_session_event(
+            &session_id,
+            SessionEvent::participant(
+                &downgraded,
+                ParticipantTransition::Active,
+                chrono::Utc::now().timestamp_millis() as u64,
+            ),
+        )
+        .await?;
+
+    Ok(Json(RosterEntry {
+        participant: downgraded,
+        state: ParticipantState::Active,
+    }))
+}
+
 /// Get session logs
 pub async fn get_session_logs(
     Extension(tenant_ctx): Extension<TenantContext>,

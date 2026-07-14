@@ -2545,6 +2545,65 @@ export class ApiClient {
     async getSessionTimeline(id) {
         return this.request(`/sessions/${encodeURIComponent(id)}/timeline`);
     }
+    // ===========================================================================
+    // Session Sharing (Session-Sharing M6/M7)
+    // ===========================================================================
+    /**
+     * Mints a capability grant for a session and returns the permalink
+     * (`POST /api/v1/sessions/{id}/shares`, Session-Sharing M6). Used by the
+     * Share Control's Copy link action.
+     *
+     * @param id - Session ID
+     * @param request - Mode / scope / expiry to grant
+     * @returns The persisted grant, its opaque token, the permalink, and the
+     *   visibility preview.
+     */
+    async mintShare(id, request) {
+        return this.request(`/sessions/${encodeURIComponent(id)}/shares`, {
+            method: 'POST',
+            body: JSON.stringify(request),
+        });
+    }
+    /**
+     * Lists the active grants for a session (`GET /api/v1/sessions/{id}/shares`).
+     * Powers the Share Control's Manage panel (active links list).
+     */
+    async listShares(id) {
+        return this.request(`/sessions/${encodeURIComponent(id)}/shares`);
+    }
+    /**
+     * Revokes a grant (`DELETE /api/v1/sessions/{id}/shares/{grantId}`),
+     * invalidating its token without touching the session or other links.
+     */
+    async revokeShare(id, grantId) {
+        await this.request(`/sessions/${encodeURIComponent(id)}/shares/${encodeURIComponent(grantId)}`, { method: 'DELETE' });
+    }
+    /**
+     * Lists the live participant roster for a session
+     * (`GET /api/v1/sessions/{id}/participants`, Multi-Participant-Sessions M0).
+     * Powers the Share Control Manage panel's participant list.
+     */
+    async listParticipants(id) {
+        return this.request(`/sessions/${encodeURIComponent(id)}/participants`);
+    }
+    /**
+     * Removes a participant from the roster
+     * (`DELETE /api/v1/sessions/{id}/participants/{participantId}`,
+     * Session-Sharing M7 — the Manage panel's per-participant Remove).
+     */
+    async removeParticipant(id, participantId) {
+        await this.request(`/sessions/${encodeURIComponent(id)}/participants/${encodeURIComponent(participantId)}`, { method: 'DELETE' });
+    }
+    /**
+     * Downgrades a participant's authority
+     * (`PATCH /api/v1/sessions/{id}/participants/{participantId}`,
+     * Session-Sharing M7 — the Manage panel's per-participant Downgrade).
+     *
+     * @returns The updated roster entry.
+     */
+    async downgradeParticipant(id, participantId, request = {}) {
+        return this.request(`/sessions/${encodeURIComponent(id)}/participants/${encodeURIComponent(participantId)}`, { method: 'PATCH', body: JSON.stringify(request) });
+    }
     /**
      * Lists filesystem snapshots on a session timeline.
      */

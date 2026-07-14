@@ -310,6 +310,14 @@ impl TimelineBuilder {
             // real read-only SSE/AHR-replay connections in the viewer harness,
             // not the mock-agent playback stream. No-op here.
             TimelineEvent::ViewerAttach { .. } | TimelineEvent::ViewerDetach { .. } => {}
+            // Share Control (Session-Sharing M7): share mint/revoke and roster
+            // control drive real grant + roster changes through the REST
+            // share/participant endpoints in the share harness, not the
+            // mock-agent playback stream. No-op here.
+            TimelineEvent::ShareCreate { .. }
+            | TimelineEvent::ShareRevoke { .. }
+            | TimelineEvent::ParticipantJoin { .. }
+            | TimelineEvent::ParticipantControl { .. } => {}
         }
         Ok(())
     }

@@ -64,6 +64,7 @@ import { FeedbackResponse } from '../../../components/task-details/FeedbackRespo
 import { SemanticSearchPanel } from '../../../components/task-details/SemanticSearchPanel';
 import { ContextFilesPanel } from '../../../components/task-details/ContextFilesPanel';
 import { SessionBreadcrumbs } from '../../../components/task-details/SessionBreadcrumbs';
+import { ShareControl } from '../../../components/task-details/ShareControl';
 import { ManagerPopupHeader } from '../../../components/task-details/ManagerPopupHeader';
 import { SessionTimelineScrubber } from '../../../components/task-details/SessionTimelineScrubber';
 import { OpenInIdeButton } from '../../../components/task-details/OpenInIdeButton';
@@ -191,6 +192,16 @@ function toTaskHistoryStatus(status: string | undefined): TaskHistoryStatus {
     default:
       return 'queued';
   }
+}
+
+/**
+ * Whether a session is in a terminal state (Session-Sharing M7: a completed
+ * session may only be shared View-only, with the run-ended note).
+ */
+function isSessionCompleted(status: string | undefined): boolean {
+  return (
+    status === 'completed' || status === 'failed' || status === 'cancelled' || status === 'stopped'
+  );
 }
 
 function toSessionMomentId(cardId: string | undefined): string | undefined {
@@ -1751,6 +1762,16 @@ export default function TaskDetailsPage() {
               <span class="flex-shrink-0 text-xs text-muted" data-testid="semantic-index-badge">
                 {semanticIndexStatus()!.documentCount ?? 0} docs
               </span>
+            </Show>
+
+            {/* Session-Sharing M7: Share control (mode/scope/TTL + Manage). */}
+            <Show when={focusedSessionId()}>
+              <ShareControl
+                sessionId={focusedSessionId()!}
+                sessionCompleted={isSessionCompleted(task()?.status)}
+                policy={{ defaultScope: 'org_members', maxScope: 'anyone_with_link' }}
+                client={apiClient}
+              />
             </Show>
 
             <div class="hidden sm:contents" data-testid="open-ide-desktop-actions">

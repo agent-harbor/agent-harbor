@@ -1036,6 +1036,23 @@ pub struct SessionParticipantsResponse {
     pub participants: Vec<RosterEntry>,
 }
 
+/// Request body for `PATCH /api/v1/sessions/{id}/participants/{participant_id}`
+/// — **downgrade** a participant's authority from the Share Control Manage panel
+/// (Session-Sharing M7). The durable roster projection carries a trust posture,
+/// not a share mode, so a downgrade lowers the participant's trust to
+/// `untrusted` (their text becomes data-only, matching a downgrade to
+/// suggest/view). `to_mode` records the operator's intent (`view` | `suggest`)
+/// for provenance.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct DowngradeParticipantRequest {
+    /// The mode the participant is downgraded to (`view` | `suggest`), for
+    /// provenance. `None` = a bare trust downgrade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_mode: Option<String>,
+}
+
 /// The additive, optional `from` object on the session delivery surface
 /// (`POST /sessions/{id}/prompt` and `/input`) — the sender identity a caller
 /// asserts. Omitting it attributes the delivery to the authenticated caller
