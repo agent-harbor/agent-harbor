@@ -144,6 +144,7 @@ test.describe('Toast Visual Appearance', () => {
 
     // Check toast positioning
     const toastContainer = page.getByRole('region', { name: 'Notifications' });
+    await expect(toastContainer).toHaveCount(1);
     await expect(toastContainer).toHaveClass(/fixed/);
     await expect(toastContainer).toHaveClass(/top-4/);
     await expect(toastContainer).toHaveClass(/right-4/);

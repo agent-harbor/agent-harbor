@@ -168,7 +168,7 @@ test.describe('Session-Analytics M4 — Snapshot Browser reclaim', () => {
 
       // The header chip updates live to the recomputed footprint.
       await expect(page.getByTestId('task-health-chip-changes-recorded')).toContainText(
-        '1 changes recorded · 100 MB',
+        '1 change recorded · 100 MB',
       );
     } finally {
       await context.cleanup();
