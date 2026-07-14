@@ -594,7 +594,7 @@ impl ImplementArgs {
             None
         };
 
-        let args = build_loop_driver_args(
+        let mut args = build_loop_driver_args(
             driver_dir,
             milestones_path,
             selected_milestones,
@@ -611,6 +611,18 @@ impl ImplementArgs {
             milestone_complexity,
             self.loop_mode,
         );
+
+        // Manager consent boundary: hand the resolved `--auto-answer` categories to
+        // the loop driver so its Manager knows which kinds of blocked questions,
+        // async feedback, and product decisions it may answer on the user's behalf
+        // vs. escalate to a human. `ah implement` runs the agent-harbor engine, so
+        // the resolver defaults this to `all` unless the user narrows it.
+        let auto_answer = self.resolved_auto_answer();
+        if !auto_answer.is_empty() {
+            let joined = auto_answer.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(",");
+            args.push("--auto-answer".to_string());
+            args.push(joined);
+        }
 
         // args[0] is the cli.js path; the rest are the loop-driver arguments.
         let mut cmd = std::process::Command::new("node");
