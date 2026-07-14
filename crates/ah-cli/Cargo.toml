@@ -328,6 +328,7 @@ keyring-core = "1.0"
 # SSZ serialization (matching agentfs-proto)
 ethereum_ssz = { workspace = true }
 ethereum_ssz_derive = { workspace = true }
+fs2 = { workspace = true }
 futures-util = "0.3"
 gethostname = { workspace = true }
 glob = { workspace = true }
@@ -371,6 +372,7 @@ sqlx = { version = "0.8", default-features = false, features = [
   "sqlite",
   "any",
 ] }
+syn = { workspace = true }
 sysinfo = { workspace = true }
 tar = { workspace = true }
 tempfile = { workspace = true }

@@ -317,10 +317,25 @@ childProcess.execFileSync = function patchedExecFileSync(file, args, options) {
         // cursor's shouldBlockShellCommand self-approves and no dialog renders.
         // The default (ACP / --print marker) path keeps unrestricted + Shell(*)
         // so those non-interactive flows auto-run as before.
+        //
+        // The gating value MUST be `"allowlist"` (with an empty `permissions.allow`,
+        // set below), NOT `"default"`. Verified first-hand from the cursor-cli
+        // 2026.04.08 bundle: the CLI config zod schema constrains `approvalMode` to
+        // `["allowlist","unrestricted"]`. A value of `"default"` FAILS schema
+        // validation, so cursor's config loader silently DISCARDS the whole seeded
+        // file and regenerates it from its built-in DEFAULT template — which sets
+        // `network.useHttp1ForAgent: false`, flipping the `agent.v1.AgentService/
+        // RunSSE` turn stream to HTTP/2. Under the HTTP/1.1-pinned request-capture
+        // MITM that wedges the streaming RunSSE, so the turn never opens and cursor
+        // loops on "Connection lost. Retry attempted." (observed first-hand: 60
+        // bootstrap POSTs, ZERO agent.v1 in the capture ndjson). `"allowlist"` with
+        // an empty allow list gates exactly the same (cursor's shouldBlockShellCommand
+        // raises needsApproval when the command is not allow-listed) AND keeps the
+        // seeded `useHttp1ForAgent: true`, so the RunSSE turn opens over HTTP/1.1.
         let gating = Self::env_flag("AH_CURSOR_TYPED_PROMPT");
         config.insert(
             "approvalMode".to_string(),
-            serde_json::json!(if gating { "default" } else { "unrestricted" }),
+            serde_json::json!(if gating { "allowlist" } else { "unrestricted" }),
         );
 
         let mut permissions = config
@@ -851,6 +866,24 @@ impl AgentExecutor for CursorAgent {
             && !config.output_config.non_interactive
             && config.output_config.output_format != OutputFormat::BasicText;
         let typed_prompt_mode = interactive_tui && Self::env_flag("AH_CURSOR_TYPED_PROMPT");
+
+        // Interactive typed-prompt mode REQUIRES cursor's fully-interactive Ink TUI
+        // so its on-screen "Run this command?" approval dialog renders (and AH's
+        // recorder pipe can answer it with a keystroke). cursor uses the `is-ci`
+        // package (bundle: `s=e=>e in env && "0"!==env[e] && "false"!==env[e];
+        // isCI = s("CI") || s("CONTINUOUS_INTEGRATION")`). When `CI`/`CONTINUOUS_
+        // INTEGRATION` is truthy, cursor's Ink renders NON-interactively and
+        // AUTO-APPROVES gated shell commands WITHOUT rendering the dialog — verified
+        // first-hand: with `CI=1` inherited from the test/CI shell, cursor's raw PTY
+        // output (dumped straight from the recorder) contained NO approval dialog and
+        // it ran the gated command anyway (a NON-consent, would-be-false pass). So in
+        // typed-prompt mode we must scrub `CI`/`CONTINUOUS_INTEGRATION` from the
+        // cursor child's env so it renders the real interactive gate. (The env is
+        // per-child; the parent process env is untouched.)
+        if typed_prompt_mode {
+            cmd.env_remove("CI");
+            cmd.env_remove("CONTINUOUS_INTEGRATION");
+        }
         // NOTE: cursor's `--trust` flag is REJECTED in interactive mode
         // ("Error: --trust can only be used with --print/headless mode", verified
         // first-hand by decoding the recorder .ahr), so the interactive typed-prompt

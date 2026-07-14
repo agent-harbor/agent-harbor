@@ -79,6 +79,13 @@ program
   .option('--task-id <id>', 'Root Agent Harbor task ID for task-bound sub-sessions')
   .option('--task-title <title>', 'Human-facing title for task-bound sub-sessions')
   .option('--parent-session-id <id>', 'Parent session ID for event fan-out')
+  .option(
+    '--auto-answer <set>',
+    'Manager consent boundary: comma-separated categories the Manager may answer ' +
+      'automatically instead of escalating to a human ' +
+      '(questions,permissions,feedback,product-decisions | all | none). ' +
+      'Omitted = legacy permissive behaviour.',
+  )
   // Curated-backlog overrides (test harnesses + advanced users)
   .option(
     '--curated-backlog-path <path>',
@@ -240,6 +247,7 @@ interface RunOptions {
   taskId?: string;
   taskTitle?: string;
   parentSessionId?: string;
+  autoAnswer?: string;
   curatedBacklogPath?: string;
   curatedBacklogPrompt?: string;
   outerMaxRestarts?: string;
@@ -387,6 +395,15 @@ async function runCommand(options: RunOptions): Promise<void> {
     // SMART strategy: enable Manager heartbeats
     managerHeartbeatEnabled: forceStrategy === 'SMART',
     managerAutonomyBias: 0.5,
+    // Manager consent boundary (see AutoAnswerCategory on the Rust side). Empty =
+    // unspecified → legacy permissive behaviour; a non-empty set (incl. `none`)
+    // is enforced against the Manager's chosen action.
+    autoAnswerCategories: options.autoAnswer
+      ? options.autoAnswer
+          .split(',')
+          .map(s => s.trim())
+          .filter(s => s.length > 0)
+      : [],
   };
 
   console.log('Loop Driver Configuration:');

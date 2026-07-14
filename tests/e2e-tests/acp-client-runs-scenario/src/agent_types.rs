@@ -305,8 +305,10 @@ impl AgentType {
             AgentType::Amp => Some((QuestionAgent::Amp, "0.0.1782120930")),
             // Cursor is ApprovalPromptOnly: no structured question tool, so its
             // consent is the on-screen Ink "Run this command?" dialog. Version-
-            // pinned to the tested cursor-cli build.
-            AgentType::Cursor => Some((QuestionAgent::Cursor, "2026.04.08")),
+            // pinned to the tested cursor-cli build (2026.06.19 is the first build
+            // that reliably completes the native-TUI approval round-trip; older
+            // builds stall the render / drop the answer keystroke).
+            AgentType::Cursor => Some((QuestionAgent::Cursor, "2026.06.19")),
             AgentType::MockAgent => None,
         }
     }

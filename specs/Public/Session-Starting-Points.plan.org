@@ -5176,7 +5176,42 @@
        test_type: package library gate plus focused image-backed E2E group
        mocks: mixed; the devcontainer test uses real local Docker, while QEMU/cloud/branch provider edges are deterministic mocks
        command: just test-rust-package ah-cli --lib; just test-rust-single e2e_image_backed_starting_points_
-       status: passed 1790/1790 selected tests in the first final-code ah-cli run (434.57s) with 6 pre-existing ignored tests not used as evidence; a second run passed 1789 and timed out only in the unrelated pre-existing task::tests::integration_test_dirty_repo_unstaged (527.67s total), which then passed alone in 0.68s and does not enter starting-point selection or materialization; image-backed group 4/4 passed in 10.77s, including real local Docker (7.37s) and the strengthened QEMU path (2.76s; also passed alone in 3.29s)
+       status: passed: final-code package gate passed 1806/1806 selected tests in 267.338s with 6 pre-existing ignored tests; all affected tests executed, including real local Docker devcontainer exact reuse (5.576s body) and QEMU exact no-carrier reuse (0.967s body), and no affected test used a graceful skip
+
+     - test_name: starting_point_git_bundle cache/corruption/collision/concurrency regressions
+       description: Canonical clean-source identities separate commits and submodule gitlinks; hashed carrier names separate colliding sanitized paths; path escapes and symlink/non-directory cache attacks fail closed; verified full SHA-1/SHA-256 bundles are host-independent; corrupt, missing, and thin host-prerequisite carriers are rebuilt; and concurrent callers cannot consume partial publication or leave temporary directories
+       test_type: package-scoped deterministic carrier-cache regressions
+       mocks: temporary Git repositories and filesystem cache only
+       command: just test-rust-single starting_point_git_
+       status: passed: final-code focused rerun passed 8/8 in 2.357s on 2026-07-13 with no skip-tracker entries; the final package bodies were 0.176s, 0.529s, 0.300s, 0.090s, 0.075s, 0.229s, 0.125s, and 0.018s
+
+     - test_name: test_qemu_image_exists_does_not_read_image_content
+       description: QEMU provider-image availability resolves an unreadable regular provider-owned alias without opening image content, rejects missing aliases, directories, and managed symlink aliases, omits non-regular aliases from image listing, and preserves explicit direct-image symlink resolution semantics; the unreadable fixture proves the old full-digest operation would fail
+       test_type: package-scoped deterministic QEMU image-store regression
+       mocks: temporary QEMU image store only; real filesystem permissions and path resolution
+       command: just test-rust-single test_qemu_image_exists_does_not_read_image_content
+       status: passed: final-code focused run passed 1/1 on 2026-07-13 in 0.528s; the skip tracker reported no skipped-tests directory
+
+     - test_name: starting-point exact-hit availability, lineage invalidation, and dirty delta regressions
+       description: Default provider availability lists images without requesting a digest; exact clean reuse rejects changed current base digests and changed Layer-3 host files; malformed/missing/cyclic/mismatched Layer-3 lineage fails closed; exact clean QEMU mock reuse needs no carrier regeneration; and dirty Linux VM materialization still runs its delta stage
+       test_type: focused deterministic cache-safety and compatibility regressions
+       mocks: ah-vm/ah-vm-recipe orchestrator fixtures, temporary Git repositories, SQLite artifact store, and real carrier filesystem logic
+       command: just test-rust-single default_image_exists_uses_provider_image_listing_without_a_digest; just test-rust-single run_vm_starting_point_exact_clean_hit_rejects_; just test-rust-single layer3_lineage_identity_rejects_missing_records_cycles_and_selector_mismatches; just test-rust-single e2e_image_backed_starting_points_qemu; just test-rust-single run_vm_starting_point_dirty_linux_vm_recipe_runs_delta_stage
+       status: passed: final-code runs passed 1/1 (0.530s focused summary), 2/2 (1.082s and 0.974s package bodies), 1/1 (0.019s package body), 1/1 (0.967s package body), and 1/1 (0.135s package body), respectively; no affected regression used a graceful skip
+
+     - test_name: run_vm_starting_point_artifact_store_query_failure_fails_closed
+       description: A failed Layer-4 artifact-store query preserves its database-open context and exits before any Layer-3 or Layer-4 VM creation instead of converting unknown cache state into an empty candidate set
+       test_type: focused deterministic local-state failure regression
+       mocks: ah-vm-recipe MockOrchestrator plus an explicit SQLite URL whose parent is a regular file
+       command: just test-rust-single run_vm_starting_point_artifact_store_query_failure_fails_closed
+       status: passed: final-code package run passed 1/1 on 2026-07-13 (0.073s test body); the earlier focused run also passed with no skip-tracker entries
+
+     - test_name: layer3_cache_key_uses_stable_ah_source_identity_across_rebuilds
+       description: Layer-3 identity ignores differing development executable bytes when source/build inputs are identical, changes for production source, manifest, lockfile, or compile-time feature changes, parser-verifies the first real terminal test-only module across all 18 embedded implementation sources, rejects raw-string markers, production-enabled cfg predicates, and non-terminal modules, preserves complete attribute runs and interleaved production code, and leaves the public raw-binary self digest semantics unchanged
+       test_type: package-scoped deterministic source-identity regression
+       mocks: synthetic executable bytes and embedded compile-time source/manifests only
+       command: just test-rust-single layer3_cache_key_uses_stable_ah_source_identity_across_rebuilds; just test-rust-package ah-cli --lib
+       status: passed: audit final-code run passed 1/1 in 1.636s with no skip-tracker entries and passed within the 1808/1808 ah-cli library gate in 406.244s; the package has 6 pre-existing ignored tests
 
      - test_name: docker_image_inspect_accepts_nullable_config_fields
        description: Docker inspect parsing tolerates nullable Config/RootFS fields observed in real Docker output
@@ -5281,19 +5316,26 @@
        command: just test-rust-single run_vm_gc_reconciles_backend_owned_image_store_residue; just test-rust-single run_vm_gc_rejects_invalid_age_before_reconciling_image_store; just test-rust-single run_vm_gc
        status: passed individually and as part of the 6/6 matching CLI GC group on 2026-07-13
 
+     - test_name: VM recipe share-context lifecycle, watchdog, and durable reconciliation regressions
+       description: Per-build share contexts exist through active VM creation, are removed after normal success, setup failure, and panic unwind, remain only with an intentionally retained failed or non-finalizing output VM, use authenticated OS-random ownership markers and no-follow reads, are deleted by the generic detached watchdog after parent death or later retained-VM deletion, stop detached watchdogs after authenticated normal completion without deleting retained output VMs, reject forged/path-escape markers without blocking VM deletion, and are durably reconciled for absent owners while preserving active, reappeared, uncertain, foreign, symlinked, and legacy-unmarked contexts
+       test_type: package-scoped deterministic cross-backend lifecycle and filesystem-safety regressions
+       mocks: ah-vm-recipe and ah-cli non-QEMU orchestrator mocks plus temporary owned-context roots; QEMU persistence is covered separately as defense in depth
+       command: just test-rust-single share_context; just test-rust-single cleanup_watchdog_; just test-rust-package ah-vm-recipe; just test-rust-package ah-vm; just test-rust-package ah-cli --lib
+       status: passed: audit final-code gates passed 13/13 focused watchdog tests in 0.829s with no skip-tracker entries, 148/148 ah-vm-recipe tests in 11.505s with 0 skips, 177/177 ah-vm tests in 1.261s with 0 skips, and 1808/1808 ah-cli tests in 418.347s with 6 pre-existing ignored tests; coverage includes authenticated normal completion while the parent remains live, finalized deletion, non-finalizing output preservation, retained failure, crash cleanup, forged/path-escape rejection, and durable context reconciliation
+
      - test_name: ah-vm backend compatibility after image-store reconciliation hook
-       description: The default-compatible VmOrchestrator reconciliation hook and QEMU implementation preserve all existing backend behavior
+       description: The default-compatible VmOrchestrator availability/reconciliation hooks and hardened QEMU implementation preserve all existing backend behavior
        test_type: package suite
        mocks: mixed existing backend unit/integration fixtures; no graceful skip is used as evidence for this cleanup fix
        command: just test-rust-package ah-vm
-       status: passed 173/173 on 2026-07-13
+       status: passed: final-code rerun passed 177/177 selected tests on 2026-07-13 (1.221s nextest summary, 0 skipped by nextest); affected QEMU availability and owned-context cleanup tests executed, while existing platform/environment-gated tests continued to print their own informational SKIP messages as passing tests
 
-     - test_name: production_qemu_gc_detects_real_host_crash_residue
-       description: The built production CLI scans the real QEMU image store and reports the retained 2026-07-09 host-crash artifact as exactly one stale interrupted image-operation candidate with no deletion and no reconciliation failure
-       test_type: live production-path dry-run
+     - test_name: production_qemu_exact_repeat_and_cleanup
+       description: After one required current-lineage materialization, the built production CLI reuses the exact clean Layer-4 QEMU artifact without launching a VM, running a stage, reading provider image content, or regenerating Git carriers; production VM listing and GC dry-run report no live VM, stale candidate, image-store residue, deletion, or failure after both invocations
+       test_type: live production-path measurement and cleanup verification
        mocks: none
-       command: target/debug/ah vm gc --orchestrator qemu --dry-run --json
-       status: passed on 2026-07-13; candidate_count=1, image_store_residue_candidate_count=1, deleted_count=0, failure_count=0, and the 22 GiB allocated artifact remained unchanged
+       command: TIMEFMT='elapsed=%E maxrss_kb=%M'; time target/debug/ah vm starting-point --from-recipe .ah/vm-recipe-linux.toml --orchestrator qemu --backend qemu --clean --json; target/debug/ah vm list --orchestrator qemu --json; target/debug/ah vm gc --orchestrator qemu --dry-run --json
+       status: passed on final source-frozen code: the required cold materialization built Layer 3 and Layer 4 in 3902.89s with maxrss_kb=505404; the identical exact repeat completed in 3.55s with maxrss_kb=449524, build.status=cache-hit, layer3.status=skipped, and stages=[]; a forced unchanged-source ah-cli clean rebuild completed in 62.12s and preserved executable SHA-256 a2c9923fc027ebe96e02ca252c75876a85b6b7ce3278bd3bd5ab891c8f4b4eba, after which the same production command remained an exact no-stage hit in 2.80s with maxrss_kb=491372. Both hits retained materialization key ba2928bb1e53 and artifact sp-artifact-sha256-2ae63126cb145b3d9cd4d94d1fecd788b5a06c70e6c5d452636fe6dd8ea5f2f4, launched no VM, and left the normalized 32-directory/130-file carrier metadata snapshot unchanged at SHA-256 6c95f00f23e6a46e3b6589fa1f8b02ea5e7626ba7ff720c40cc55fa45d4a0c74. Final VM listing was empty, GC dry-run reported zero candidates/residue/deletions/failures, and the new marked build context was removed; five known legacy unmarked contexts (2.3 GiB) were reported and intentionally preserved for separate cleanup
 
 *** Key Source Files
      - tests/integration/starting_points_devcontainer.rs
@@ -5307,6 +5349,7 @@
      - tests/mock-cloud/
      - crates/ah-cli/src/browser.rs
      - crates/ah-cli/src/browser_playwright_runtime.js
+     - crates/ah-cli/src/vm/recipe.rs
      - crates/ah-vm/src/orchestrator.rs
      - crates/ah-vm/src/backends/qemu_kvm.rs
      - crates/ah-vm/src/mock.rs
@@ -5350,6 +5393,53 @@
        longer become the rebuild parent; the build falls back to the Layer-3
        parent path so a stale Layer-4 image cannot pin changed helper or recipe
        behavior.
+     - Final production verification at commit
+       =592fcb3f409bb9b24880658e7002d944492ee58d= used the source-frozen
+       binary. The required cold current-lineage materialization built Layer 3
+       and Layer 4 in 3902.89s with =maxrss_kb=505404=; stage durations were
+       2282087ms and 1202175ms, and both QEMU VMs finalized and were deleted.
+       The identical exact-clean repeat completed in 3.55s with
+       =maxrss_kb=449524=, about 37x/40x faster than the earlier
+       130.62s/140.91s baselines. Its JSON reported
+       =build.status=cache-hit=, =layer3.status=skipped=, =stages=[]=,
+       materialization key =ba2928bb1e53=, artifact
+       =sp-artifact-sha256-2ae63126cb145b3d9cd4d94d1fecd788b5a06c70e6c5d452636fe6dd8ea5f2f4=,
+       and no retention failure. A forced unchanged-source =ah-cli= clean
+       rebuild took 62.12s and preserved executable SHA-256
+       =a2c9923fc027ebe96e02ca252c75876a85b6b7ce3278bd3bd5ab891c8f4b4eba=;
+       the subsequent production invocation retained the same key and artifact
+       and remained a no-VM/no-stage exact hit in 2.80s with
+       =maxrss_kb=491372=. Normalized carrier names, types, sizes, and mtimes
+       remained unchanged at
+       =6c95f00f23e6a46e3b6589fa1f8b02ea5e7626ba7ff720c40cc55fa45d4a0c74=
+       across 32 carrier directories and 130 files. Final VM listing was empty;
+       production GC dry-run reported zero candidates, image-store residue,
+       deletions, stopped-executor failures, and failures; and the newly marked
+       build context was removed. Five known legacy unmarked contexts totaling
+       2.3 GiB were reported and intentionally preserved for separate cleanup.
+     - Exact clean reuse plans deterministic Git carrier names/identity without
+       exporting bundles and still requires the selected Layer-4 record to
+       resolve through a complete, selector-compatible lineage to the current
+       Layer-3 cache key. QEMU availability resolves only regular managed
+       aliases without reading image contents, rejects managed symlinks and
+       directories, and preserves explicit direct-image resolution. Carrier
+       publication uses per-identity locks, no-follow metadata validation,
+       same-directory atomic rename, post-publication validation, and corrupt
+       cache replacement. Bundle verification uses an empty bare repository
+       whose object format is derived from the expected OID, so full SHA-1 and
+       SHA-256 carriers verify independently of host objects while thin bundles
+       with host-only prerequisites are rejected.
+     - Starting-point artifact queries fail closed: an unavailable or contended
+       local-state database is no longer treated as an empty Layer-4 or Layer-3
+       candidate set that authorizes an expensive VM rebuild. The observed
+       contention originates in =ah-local-db::Database::open=: every helper
+       opens a fresh migration/runtime pool, and each SQLite connection executes
+       =PRAGMA journal_mode = WAL=, with the runtime hook doing so before its
+       per-connection =busy_timeout=. The shared database layer should arm the
+       timeout before any lock-taking PRAGMA and avoid re-arming persistent WAL
+       mode on every connection; retrying the whole starting-point operation
+       would amplify the current 60-second waits, so this scoped change instead
+       propagates the original query error without launching a VM.
      - The devcontainer fixture now creates the `agent` user expected by the
        Layer-4 starting-point stage before the derived Dockerfile switches to
        `USER agent`.

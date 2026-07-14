@@ -167,7 +167,7 @@ jobs:
           # `<slug> = [ "x" "y" ];`. Parse from there so all channels (env-backed
           # claude/codex AND nix-only goose/opencode/gemini/qwen/copilot) are
           # reported uniformly. Keys are the `just record-agent-archive` slugs.
-          AGENTS = ["claude-code", "codex", "goose", "opencode", "gemini", "qwen", "copilot"]
+          AGENTS = ["claude-code", "codex", "goose", "opencode", "gemini", "qwen", "copilot", "cursor"]
 
           def parse_nix_list(text: str, slug: str) -> set[str]:
               m = re.search(rf'^\s*{re.escape(slug)}\s*=\s*\[(.*?)\]\s*;', text,

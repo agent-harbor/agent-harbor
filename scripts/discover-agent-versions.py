@@ -78,16 +78,26 @@ if _HERE not in sys.path:
 # The discover script's filename keeps its hyphenated shape for backwards
 # compatibility; the import name is underscore so plain Python import works.
 from agent_versions_common import (  # noqa: E402  # type: ignore[import-not-found]
+    CURSOR_NIX_DEFAULT_KEY,
+    CURSOR_NIX_LIST_KEY,
     DEFAULT_ENV_FILE,
+    DEFAULT_NIX_FILE,
     REPO_ROOT,
     TOOLS,
     WINDOW_DAYS,
+    cursor_version_key,
+    discover_cursor_versions,
     discover_recent_versions,
     ensure_env_key,
+    fetch_cursor_latest_version,
+    load_cached_cursor_latest,
     load_releases,
     parse_iso8601,
+    parse_nix_string_list,
     parse_versions_list,
     read_env_file,
+    rewrite_nix_string_list,
+    rewrite_nix_string_scalar,
     union_sorted,
     update_env_lines,
 )
@@ -118,11 +128,49 @@ def build_diff(
     return "".join(diff)
 
 
+def cursor_diff(nix_path: Path, cache: Path | None) -> str:
+    """Propose a cursor version-list update as a unified diff of agent-versions.nix.
+
+    Cursor is the odd one out: it has no public release feed (vendor CDN /
+    install script), is unix-only, and its version list lives ONLY in
+    nix/agent-versions.nix (never the Windows env file). Its latest lab build id
+    comes from the public install page — only the latest build is discoverable,
+    so this is add-only (window pruning is the update script's job). Returns "" on
+    no change.
+    """
+    nix_text = nix_path.read_text(encoding="utf-8")
+    existing = parse_nix_string_list(nix_text, CURSOR_NIX_LIST_KEY)
+    latest = (
+        load_cached_cursor_latest(cache) if cache is not None else fetch_cursor_latest_version()
+    )
+    proposed = discover_cursor_versions(latest, existing)
+    if proposed == existing:
+        return ""
+
+    updated = rewrite_nix_string_list(nix_text, CURSOR_NIX_LIST_KEY, proposed)
+    if proposed:
+        newest = sorted(proposed, key=cursor_version_key)[-1]
+        updated = rewrite_nix_string_scalar(updated, CURSOR_NIX_DEFAULT_KEY, newest)
+
+    try:
+        rel = nix_path.relative_to(REPO_ROOT).as_posix()
+    except ValueError:
+        rel = str(nix_path)
+    return "".join(
+        difflib.unified_diff(
+            nix_text.splitlines(keepends=True),
+            updated.splitlines(keepends=True),
+            fromfile=f"a/{rel}",
+            tofile=f"b/{rel}",
+        )
+    )
+
+
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Discover third-party agent releases across all tracked tools "
-            "(claude-code, codex, goose, opencode, gemini, qwen, copilot) "
+            "(claude-code, codex, goose, opencode, gemini, qwen, copilot, cursor) "
             "and propose an env-file update."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -134,12 +182,23 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         help=f"Path to toolchain-versions.env (default: {DEFAULT_ENV_FILE}).",
     )
     parser.add_argument(
+        "--nix-file",
+        type=Path,
+        default=DEFAULT_NIX_FILE,
+        help=(
+            f"Path to nix/agent-versions.nix (default: {DEFAULT_NIX_FILE}). Used for "
+            "the cursor version list, which lives only in the Nix file (cursor is "
+            "unix-only and has no Windows toolchain env entry)."
+        ),
+    )
+    parser.add_argument(
         "--cache",
         type=Path,
         default=None,
         help=(
-            "Read <cache>/<tool>-releases.json (one snapshot per tool) "
-            "instead of the network. Missing snapshots are silently skipped."
+            "Read <cache>/<tool>-releases.json (one snapshot per tool) and "
+            "<cache>/cursor-install.txt instead of the network. Missing snapshots "
+            "are silently skipped."
         ),
     )
     parser.add_argument(
@@ -177,17 +236,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         if proposed != existing:
             updates.append((env_key, proposed))
 
-    if not updates:
+    cursor_update = cursor_diff(args.nix_file, args.cache)
+
+    if not updates and not cursor_update:
         print(
             "# No new agent releases in the last "
-            f"{args.window_days} days; toolchain-versions.env is already current."
+            f"{args.window_days} days; toolchain-versions.env and "
+            "agent-versions.nix are already current."
         )
         return 0
 
-    diff = build_diff(args.env_file, env_lines, updates)
-    sys.stdout.write(diff)
-    if not diff.endswith("\n"):
-        sys.stdout.write("\n")
+    if updates:
+        diff = build_diff(args.env_file, env_lines, updates)
+        sys.stdout.write(diff)
+        if not diff.endswith("\n"):
+            sys.stdout.write("\n")
+    if cursor_update:
+        sys.stdout.write(cursor_update)
+        if not cursor_update.endswith("\n"):
+            sys.stdout.write("\n")
     return 0
 
 

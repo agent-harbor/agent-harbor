@@ -284,7 +284,20 @@ pub fn drive(recognized: &RecognizedQuestion, question: &QuestionSpec) -> Vec<Ke
                 multi_select,
             },
             _,
-        ) => drive_choice(options, *multi_select, question),
+        ) => {
+            // Cursor's shell-approval dialog is answered by the SINGLE-KEY shortcut
+            // shown inline on each row (`Run (once)` → `y`, `Skip` → `n`), NOT by
+            // arrow+Enter: its Ink prompt consumes the shortcut key directly and
+            // does NOT treat Enter on the focused row as a selection (verified
+            // first-hand — an injected Enter leaves the dialog open, so cursor never
+            // execs the gated command). Map the target option to its shortcut key.
+            if !multi_select && recognized.agent == QuestionAgent::Cursor {
+                if let Some(keys) = cursor_approval_keystrokes(options, question) {
+                    return keys;
+                }
+            }
+            drive_choice(options, *multi_select, question)
+        }
         // A confirmation asked as a choice list (allow/reject), or a free-form
         // asked via a choice screen — resolve against the recognized options.
         (RecognizedKind::FreeForm, QuestionKind::Confirmation) => {
@@ -296,6 +309,29 @@ pub fn drive(recognized: &RecognizedQuestion, question: &QuestionSpec) -> Vec<Ke
         }
         _ => Vec::new(),
     }
+}
+
+/// Cursor's shell-approval dialog accepts single-key shortcuts (shown inline as
+/// `Run (once) (y)`, `Skip (esc or n)`, etc.). Map the recognized target option
+/// to its shortcut keystroke. Returns `None` when the target isn't one of the
+/// shortcut-answerable options (allowlist / auto-run use `tab`/`shift+tab`, which
+/// this test path doesn't drive), so the caller falls back to arrow+Enter.
+fn cursor_approval_keystrokes(
+    options: &[RecognizedOption],
+    question: &QuestionSpec,
+) -> Option<Vec<Keystroke>> {
+    let target = target_labels(question).into_iter().next()?;
+    // Only answer when the target is genuinely one of the recognized on-screen
+    // options (never fabricate a keystroke for an option cursor isn't offering).
+    if !options.iter().any(|o| labels_match(&o.label, &target)) {
+        return None;
+    }
+    let key = match target.trim() {
+        label if label.starts_with("Run (once)") => "y",
+        label if label.starts_with("Skip") => "n",
+        _ => return None,
+    };
+    Some(vec![Keystroke::Type(key.into())])
 }
 
 /// Compute the arrow/enter (and space, for multi-select) keystrokes to select

@@ -110,6 +110,37 @@
             meta = pkgs.codex.meta;
           };
 
+      # Cursor CLI has no public release feed (vendor CDN); each version is a
+      # per-platform `agent-cli-package.tar.gz` under downloads.cursor.com/lab/.
+      # Override the base cursor-cli src per version (checksums in
+      # nix/agent-versions.nix). The download layout uses `linux/x64`, while
+      # agentPlatformKey is `linux-x64`, so map the dash to a slash.
+      mkCursorVersionEntry =
+        version:
+        let
+          checksum =
+            agentVersions.cursor-sha256.${version}.${agentPlatformKey} or (throw ''
+              cursor-cli ${version} has no ${agentPlatformKey} checksum in
+              nix/agent-versions.nix
+            '');
+          urlPath = lib.replaceStrings [ "-" ] [ "/" ] agentPlatformKey;
+        in
+        pkgs.cursor-cli.overrideAttrs (previous: {
+          inherit version;
+          src = pkgs.fetchurl {
+            url = "https://downloads.cursor.com/lab/${version}/${urlPath}/agent-cli-package.tar.gz";
+            sha256 = checksum;
+          };
+          # Newer cursor builds bundle extra prebuilt native node modules (e.g.
+          # `file_service.*.node` needs libz). Extend the base package's inputs so
+          # autoPatchelf can satisfy them across the version window.
+          buildInputs =
+            (previous.buildInputs or [ ]) ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.zlib ];
+          passthru = (previous.passthru or { }) // {
+            agentHarborVersionOverride = true;
+          };
+        });
+
       claude-code-versions = builtins.listToAttrs (
         map (version: {
           name = version;
@@ -130,6 +161,16 @@
       codex-default-package =
         assert builtins.elem agentVersions.codex-default agentVersions.codex;
         codex-versions.${agentVersions.codex-default};
+
+      cursor-versions = builtins.listToAttrs (
+        map (version: {
+          name = version;
+          value = mkCursorVersionEntry version;
+        }) agentVersions.cursor
+      );
+      cursor-default-package =
+        assert builtins.elem agentVersions.cursor-default agentVersions.cursor;
+        cursor-versions.${agentVersions.cursor-default};
 
       # ─────────────────────────────────────────────────────────────────────
       # Rolling multi-version support for additional third-party agents.
@@ -746,6 +787,7 @@
               geminiVersions = gemini-versions;
               qwenVersions = qwen-versions;
               copilotVersions = copilot-versions;
+              cursorVersions = cursor-versions;
             };
           }
           ''
@@ -757,6 +799,7 @@
             ${mkAgentVersionSymlinkBlock "gemini" gemini-versions}
             ${mkAgentVersionSymlinkBlock "qwen" qwen-versions}
             ${mkAgentVersionSymlinkBlock "copilot" copilot-versions}
+            ${mkAgentVersionSymlinkBlock "cursor-agent" cursor-versions}
           '';
 
       # Build-time regression check for the exact failure mode that otherwise
@@ -813,6 +856,7 @@
           gemini-versions
           qwen-versions
           copilot-versions
+          cursor-versions
           agentVersionSymlinks
           agentVersionMatrix
           ;
@@ -833,7 +877,7 @@
             opencode-package
             opencode-local
             pkgs.qwen-code
-            pkgs.cursor-cli
+            cursor-default-package
             codex-default-package
             claude-with-playwright
             pkgs.github-copilot-cli
