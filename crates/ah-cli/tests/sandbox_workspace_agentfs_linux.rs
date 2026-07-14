@@ -409,6 +409,65 @@ printf 'large-here-string-ok %s\n' "${#payload}"
 }
 
 #[test]
+fn linux_sandbox_agentfs_interpose_recreates_recursively_removed_directory() {
+    let daemon = ensure_agentfs_daemon();
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let source = workspace.path().join("source/test");
+    std::fs::create_dir_all(&source).expect("create recursive-copy source directory");
+    std::fs::write(source.join("payload.txt"), "recursive-copy-payload\n")
+        .expect("write recursive-copy source payload");
+    let _ = std::fs::remove_dir_all(test_interpose_runtime_dir());
+
+    // GNU cp opens an existing destination directory before creating its
+    // children. The second copy must observe the recursive rm's whiteout,
+    // recreate the destination root, and never reopen the stale lower entry.
+    let bash_cmd = r#"set -euo pipefail
+rm -rf copied
+cp -r source copied
+rm -rf copied
+cp -r source copied
+test "$(cat copied/test/payload.txt)" = recursive-copy-payload
+rm -rf copied
+printf 'recursive-directory-recreate-ok\n'
+"#;
+    let (rc, stdout, stderr) = run_sandbox(
+        &ah,
+        workspace.path(),
+        "agentfs-interpose",
+        bash_cmd,
+        daemon.socket_path(),
+    );
+    let log_path = write_sandbox_output_log(
+        "linux_sandbox_agentfs_interpose_recreates_recursively_removed_directory",
+        &stdout,
+        &stderr,
+    );
+
+    assert_eq!(
+        rc,
+        0,
+        "recursive remove-and-recreate exited non-zero ({rc}); log: {}",
+        log_path.display()
+    );
+    assert!(
+        stdout.contains("recursive-directory-recreate-ok"),
+        "recursive remove-and-recreate did not preserve the copied payload; log: {}",
+        log_path.display()
+    );
+    let leaked_payload = workspace.path().join("copied/test/payload.txt");
+    assert!(
+        !leaked_payload.exists(),
+        "recursive copy leaked its payload into the host workspace at {}; log: {}",
+        leaked_payload.display(),
+        log_path.display()
+    );
+
+    let _ = std::fs::remove_dir_all(workspace.path().join("copied"));
+    let _ = std::fs::remove_dir_all(test_interpose_runtime_dir());
+}
+
+#[test]
 fn linux_sandbox_agentfs_interpose_access_sees_overlay_git_config() {
     let daemon = ensure_agentfs_daemon();
     let ah = ah_binary_path();

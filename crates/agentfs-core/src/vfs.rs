@@ -801,27 +801,42 @@ impl FsCore {
         self.is_whiteout_in_branch(branch_id, path)
     }
 
+    /// Return the canonical VFS key used for branch whiteouts.
+    ///
+    /// Interpose operations can describe the same workspace entry either as
+    /// an absolute host path or as a VFS path. Storing those spellings
+    /// verbatim lets a removal recorded by `unlinkat` be missed by a later
+    /// `fd_open`, resurrecting the lower entry. Normalize at the whiteout
+    /// boundary so every consumer observes one path identity.
+    fn whiteout_key(&self, path: &Path) -> PathBuf {
+        self.effective_vfs_path(path)
+            .unwrap_or_else(|_| Self::lexically_normalize_path(path))
+    }
+
     /// Check if a path is whiteout in a specific branch.
     fn is_whiteout_in_branch(&self, branch_id: BranchId, path: &Path) -> bool {
+        let key = self.whiteout_key(path);
         let branches = self.branches.lock().unwrap();
-        branches.get(&branch_id).map(|b| b.whiteouts.contains(path)).unwrap_or(false)
+        branches.get(&branch_id).map(|b| b.whiteouts.contains(&key)).unwrap_or(false)
     }
 
     /// Record a whiteout for a path in the current branch.
     fn record_whiteout(&self, pid: &PID, path: &Path) {
         let branch_id = self.branch_for_process(pid);
+        let key = self.whiteout_key(path);
         let mut branches = self.branches.lock().unwrap();
         if let Some(branch) = branches.get_mut(&branch_id) {
-            branch.whiteouts.insert(path.to_path_buf());
+            branch.whiteouts.insert(key);
         }
     }
 
     /// Clear a whiteout for a path (e.g., when re-creating a previously deleted file).
     fn clear_whiteout(&self, pid: &PID, path: &Path) {
         let branch_id = self.branch_for_process(pid);
+        let key = self.whiteout_key(path);
         let mut branches = self.branches.lock().unwrap();
         if let Some(branch) = branches.get_mut(&branch_id) {
-            branch.whiteouts.remove(path);
+            branch.whiteouts.remove(&key);
         }
     }
 
@@ -6272,9 +6287,21 @@ impl FsCore {
 
         let pid_struct = PID(pid);
 
-        // Check if path exists in upper layer (use original path for resolve_path
-        // since it does its own path normalization)
-        match self.resolve_path(&pid_struct, path) {
+        // A whiteout dominates both upper VFS state and the lower layer. A
+        // stale upper node can survive long enough for resolve_path to succeed
+        // after a recursive removal; opening that node then falls back from a
+        // missing upper disk entry to the still-present lower directory. Force
+        // whiteouts through the not-found/create arm so plain opens return
+        // ENOENT and O_CREAT can recreate the entry and clear the whiteout.
+        let path_is_whiteout = self.is_whiteout(&pid_struct, path);
+        let resolved_path = if path_is_whiteout {
+            Err(FsError::NotFound)
+        } else {
+            // Use the original path because resolve_path performs its own
+            // interpose path normalization.
+            self.resolve_path(&pid_struct, path)
+        };
+        match resolved_path {
             Ok((node_id, _)) => {
                 // O_CREAT|O_EXCL: file must not already exist
                 if create && excl {
@@ -6435,7 +6462,20 @@ impl FsCore {
                     let vfs_path = vfs_path
                         .as_deref()
                         .ok_or("Path outside workspace unexpectedly resolved as not found")?;
-                    match lower_fs.stat(vfs_path) {
+                    // A whiteout is the upper layer's authoritative statement
+                    // that this lower entry no longer exists. Treat it exactly
+                    // like a failed lower probe so a plain open returns ENOENT
+                    // while O_CREAT continues through the recreation branch.
+                    // Reopening the stale host directory here makes callers such
+                    // as GNU cp use it as an existing destination, after which
+                    // mkdirat fails because the daemon's VFS correctly considers
+                    // the whiteouted parent absent.
+                    let lower_result = if path_is_whiteout {
+                        Err(FsError::NotFound)
+                    } else {
+                        lower_fs.stat(vfs_path)
+                    };
+                    match lower_result {
                         Ok(attrs) => {
                             // O_CREAT|O_EXCL: file must not already exist (even in lower layer)
                             if create && excl {
