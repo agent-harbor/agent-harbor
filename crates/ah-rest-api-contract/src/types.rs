@@ -4417,6 +4417,47 @@ pub struct AddExtraRequest {
     /// (the add-from-file primitive the Marketplace install reduces to).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
+    /// A signed registry root to fetch+verify from (an outward Marketplace
+    /// mirror or a `.ah/org/extras` directory). Used by `install`: the artifact
+    /// is signature-verified before it reduces to the add-from-file primitive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marketplace: Option<String>,
+}
+
+/// Request for `POST /api/v1/extras/publish` — sign + version + content-address
+/// an Extra and write it to a registry. Outward publish is gated by the
+/// `publication.approve` grant; `org_internal` targets the workspace's
+/// `.ah/org/extras` set without it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PublishExtraRequest {
+    /// The Extra source directory to publish.
+    pub path: String,
+    /// The requesting person id, resolved against `.ah/org/org.toml` for the
+    /// `publication.approve` gate.
+    pub requester: String,
+    /// Publish to the workspace's org-internal `.ah/org/extras` set (ungated)
+    /// instead of an outward Marketplace registry.
+    #[serde(default)]
+    pub org_internal: bool,
+    /// The outward registry root to publish into (required unless
+    /// `org_internal`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marketplace: Option<String>,
+}
+
+/// Response for `POST /api/v1/extras/publish`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PublishExtraResponse {
+    /// The publish target (`outward` | `org-internal`).
+    pub target: String,
+    /// The signed version identity (`name@version+blake3:hash`).
+    pub version_identity: String,
+    /// The `<root>/<name>/<version>/` directory the artifact was written to.
+    pub artifact_dir: String,
 }
 
 /// Response for a management mutation (`add` / `remove` / `install`).

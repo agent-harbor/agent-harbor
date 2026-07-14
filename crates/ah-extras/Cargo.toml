@@ -33,6 +33,24 @@ toml = { workspace = true }
 # blake3 content-addressing for provenance (same idiom as agentfs-cas).
 blake3 = { workspace = true }
 
+# Ed25519 signing/verification for the Marketplace publish path (reuses the
+# vault's provenance keypair primitive with an Extra-specific signing domain).
+ah-vault-crypto = { workspace = true }
+
+# Hex encoding for publisher public keys + signatures in on-disk artifacts.
+hex = { workspace = true }
+
+# Timestamps on audit records.
+chrono = { workspace = true }
+
+# Structured warning when an audit record fails to persist (the crate forbids
+# direct stdout/stderr writes).
+tracing = { workspace = true }
+
+# The Marketplace fetch stages a verified artifact into a temp dir before it
+# reduces to the add-from-file primitive.
+tempfile = { workspace = true }
+
 # Error helpers.
 thiserror = { workspace = true }
 

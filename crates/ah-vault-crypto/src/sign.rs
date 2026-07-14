@@ -26,6 +26,12 @@ use rand_core::OsRng;
 /// Domain-separation prefix for provenance signatures.
 const PROVENANCE_DOMAIN: &[u8] = b"AH/vault/provenance/v1";
 
+/// Domain-separation prefix for **Extra publish** signatures. Distinct from
+/// [`PROVENANCE_DOMAIN`] so an Extra-version signature can never be confused
+/// with a vault credential-provenance signature (or vice versa), even though
+/// both reuse the same Ed25519 keypair primitive.
+const EXTRA_PUBLISH_DOMAIN: &[u8] = b"AH/extra/publish/v1";
+
 /// An Ed25519 signing keypair. The signing key zeroizes on drop.
 pub struct ProvenanceSigner {
     signing: SigningKey,
@@ -44,6 +50,13 @@ impl ProvenanceSigner {
         Self {
             signing: SigningKey::from_bytes(&seed),
         }
+    }
+
+    /// The raw 32-byte Ed25519 seed, so a caller can persist a generated keypair
+    /// and reconstruct it later via [`ProvenanceSigner::from_seed`]. Handle as
+    /// secret material (it zeroizes on drop only inside this type).
+    pub fn to_seed(&self) -> [u8; 32] {
+        self.signing.to_bytes()
     }
 
     /// Produce an independent copy of this signer (same Ed25519 seed). Lets a
@@ -71,6 +84,15 @@ impl ProvenanceSigner {
         timestamp: i64,
     ) -> [u8; 64] {
         let msg = canonical_message(secret_id, version, ciphertext, timestamp);
+        self.signing.sign(&msg).to_bytes()
+    }
+
+    /// Sign an **Extra publish** version identity `(name, version, content_hash)`
+    /// under the [`EXTRA_PUBLISH_DOMAIN`] domain. This is the signature the
+    /// Extras Marketplace attaches to a published, content-addressed artifact so
+    /// an installer can verify *who* published it before trusting the payload.
+    pub fn sign_extra(&self, name: &str, version: &str, content_hash: &str) -> [u8; 64] {
+        let msg = canonical_extra_message(name, version, content_hash);
         self.signing.sign(&msg).to_bytes()
     }
 }
@@ -110,6 +132,23 @@ impl ProvenanceVerifier {
             .verify(&msg, &sig)
             .map_err(|_| CryptoError::SignatureVerification)
     }
+
+    /// Verify an **Extra publish** signature over `(name, version, content_hash)`.
+    /// Returns [`CryptoError::SignatureVerification`] on any mismatch or tamper
+    /// (a changed field, a wrong key, or a tampered signature).
+    pub fn verify_extra(
+        &self,
+        name: &str,
+        version: &str,
+        content_hash: &str,
+        signature: &[u8; 64],
+    ) -> Result<()> {
+        let msg = canonical_extra_message(name, version, content_hash);
+        let sig = Signature::from_bytes(signature);
+        self.verifying
+            .verify(&msg, &sig)
+            .map_err(|_| CryptoError::SignatureVerification)
+    }
 }
 
 /// Canonical, unambiguous serialization of the provenance tuple. Each
@@ -126,6 +165,22 @@ fn canonical_message(secret_id: &[u8], version: u64, ciphertext: &[u8], timestam
     m.extend_from_slice(&(ciphertext.len() as u64).to_be_bytes());
     m.extend_from_slice(ciphertext);
     m.extend_from_slice(&timestamp.to_be_bytes());
+    m
+}
+
+/// Canonical, unambiguous serialization of an Extra publish tuple
+/// `(name, version, content_hash)`. Each field is length-prefixed so field
+/// boundaries cannot be shifted, and the [`EXTRA_PUBLISH_DOMAIN`] prefix keeps
+/// the signature distinct from every other AH signature domain.
+fn canonical_extra_message(name: &str, version: &str, content_hash: &str) -> Vec<u8> {
+    let mut m = Vec::with_capacity(
+        EXTRA_PUBLISH_DOMAIN.len() + 24 + name.len() + version.len() + content_hash.len(),
+    );
+    m.extend_from_slice(EXTRA_PUBLISH_DOMAIN);
+    for field in [name, version, content_hash] {
+        m.extend_from_slice(&(field.len() as u64).to_be_bytes());
+        m.extend_from_slice(field.as_bytes());
+    }
     m
 }
 
@@ -173,5 +228,44 @@ mod tests {
         let mut bad = sig;
         bad[0] ^= 0x01;
         assert!(verifier.verify(secret_id, version, ciphertext, timestamp, &bad).is_err());
+    }
+
+    /// An Extra publish signature verifies against the publisher's public key and
+    /// fails on any tampered field, a wrong key, or a tampered signature. The
+    /// Extra domain is separated from the vault-provenance domain: a signature
+    /// produced by [`ProvenanceSigner::sign`] never verifies as an Extra
+    /// signature over the "same-looking" fields.
+    #[test]
+    fn test_extra_publish_sign_verify() {
+        let publisher = ProvenanceSigner::generate();
+        let verifier = publisher.verifying_key();
+
+        let (name, version, hash) = ("figma-wireframing", "1.0.0", "0123abcd");
+        let sig = publisher.sign_extra(name, version, hash);
+
+        // Valid tuple verifies, including after a public-key byte round-trip.
+        verifier.verify_extra(name, version, hash, &sig).unwrap();
+        let v2 = ProvenanceVerifier::from_bytes(verifier.to_bytes()).unwrap();
+        v2.verify_extra(name, version, hash, &sig).unwrap();
+
+        // Each tampered field is rejected.
+        assert!(verifier.verify_extra("other-extra", version, hash, &sig).is_err());
+        assert!(verifier.verify_extra(name, "2.0.0", hash, &sig).is_err());
+        assert!(verifier.verify_extra(name, version, "deadbeef", &sig).is_err());
+
+        // A signature from a different key is rejected.
+        let attacker = ProvenanceSigner::generate();
+        let forged = attacker.sign_extra(name, version, hash);
+        assert!(verifier.verify_extra(name, version, hash, &forged).is_err());
+
+        // A single tampered signature byte is rejected.
+        let mut bad = sig;
+        bad[0] ^= 0x01;
+        assert!(verifier.verify_extra(name, version, hash, &bad).is_err());
+
+        // Domain separation: a vault-provenance signature over the same bytes is
+        // NOT a valid Extra signature (and vice versa).
+        let cross = publisher.sign(name.as_bytes(), 0, version.as_bytes(), 0);
+        assert!(verifier.verify_extra(name, version, hash, &cross).is_err());
     }
 }

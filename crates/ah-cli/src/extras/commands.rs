@@ -14,6 +14,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use serde_json::json;
 
 use ah_extras::manage::{self, ExtrasScope, MutationOutcome};
+use ah_extras::{OrgContext, PublisherIdentity};
 
 use crate::config::ConfigResult;
 
@@ -86,25 +87,44 @@ pub enum ExtrasCommands {
         #[arg(long)]
         purge: bool,
     },
-    /// Fetch a signed Extra from the Marketplace, verify it, and add it
-    /// (reduces to add-from-file). The Marketplace source lands in EX6; for now
-    /// `--from <PATH>` installs from a local source over the same code path.
+    /// Fetch a signed Extra from a registry, verify its signature, and add it
+    /// (reduces to add-from-file). `--marketplace <DIR>` fetches+verifies from a
+    /// signed registry root; `--from <PATH>` installs from a local source over
+    /// the same code path.
     Install {
         /// The Extra reference: `NAME` or `NAME@VERSION`.
         spec: String,
-        /// Install from this local file/directory instead of the Marketplace
-        /// (the add-from-file path the Marketplace install reduces to).
+        /// Install from this local file/directory (the add-from-file path the
+        /// Marketplace install reduces to).
         #[arg(long)]
         from: Option<PathBuf>,
+        /// Fetch+verify from this signed registry root (a Marketplace mirror or
+        /// a `.ah/org/extras` directory). Overridable via `AH_EXTRAS_MARKETPLACE`.
+        #[arg(long)]
+        marketplace: Option<PathBuf>,
         /// The config scope to edit (default: user).
         #[arg(long, value_enum, default_value_t = ScopeArg::User)]
         scope: ScopeArg,
     },
-    /// Publish an Extra to the Marketplace (requires the `publication.approve`
-    /// grant). Delivered in EX6.
+    /// Publish an Extra: sign + version + content-address it and write the
+    /// artifact to a registry. An outward publish requires the
+    /// `publication.approve` grant; `--org-internal` publishes to the workspace's
+    /// `.ah/org/extras` set without it.
     Publish {
         /// The Extra directory to publish.
         path: PathBuf,
+        /// Publish to the workspace's org-internal `.ah/org/extras` set (ungated)
+        /// instead of an outward Marketplace registry.
+        #[arg(long)]
+        org_internal: bool,
+        /// The outward registry root to publish into (required unless
+        /// `--org-internal`).
+        #[arg(long)]
+        marketplace: Option<PathBuf>,
+        /// The requesting person id (resolved against `.ah/org/org.toml` for the
+        /// `publication.approve` gate). Defaults to the OS user.
+        #[arg(long = "as")]
+        requester: Option<String>,
     },
 }
 
@@ -135,15 +155,116 @@ impl ExtrasArgs {
                 );
                 Ok(())
             }
-            ExtrasCommands::Install { spec, from, scope } => {
-                let outcome =
-                    manage::install_extra(&config.paths, &spec, from.as_deref(), scope.into())?;
+            ExtrasCommands::Install {
+                spec,
+                from,
+                marketplace,
+                scope,
+            } => {
+                let marketplace = marketplace
+                    .or_else(|| std::env::var_os("AH_EXTRAS_MARKETPLACE").map(PathBuf::from));
+                let outcome = manage::install_extra(
+                    &config.paths,
+                    &spec,
+                    from.as_deref(),
+                    scope.into(),
+                    marketplace.as_deref(),
+                )?;
                 report_mutation(scope, &spec, "installed and added to", &outcome, json);
                 Ok(())
             }
-            ExtrasCommands::Publish { path } => manage::publish_extra(&path),
+            ExtrasCommands::Publish {
+                path,
+                org_internal,
+                marketplace,
+                requester,
+            } => publish(
+                config,
+                &path,
+                org_internal,
+                marketplace.as_deref(),
+                requester,
+                json,
+            ),
         }
     }
+}
+
+/// Resolve the workspace repo root (where `.ah/org/` lives) from the config
+/// paths, falling back to the current directory.
+fn repo_root(config: &ConfigResult) -> PathBuf {
+    config
+        .paths
+        .repo
+        .as_deref()
+        .and_then(|p| p.parent().and_then(|a| a.parent()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+fn publish(
+    config: &ConfigResult,
+    path: &std::path::Path,
+    org_internal: bool,
+    marketplace: Option<&std::path::Path>,
+    requester: Option<String>,
+    json: bool,
+) -> Result<()> {
+    let repo_root = repo_root(config);
+    let requester = requester
+        .unwrap_or_else(|| std::env::var("USER").unwrap_or_else(|_| "local-developer".to_string()));
+    let org = OrgContext::load(&repo_root)?;
+    let publisher = PublisherIdentity::load_or_create(&ah_extras::extras_store_root(), &requester)?;
+
+    let (target, registry_root) = if org_internal {
+        (
+            manage::PublishTarget::OrgInternal,
+            repo_root.join(".ah/org/extras"),
+        )
+    } else {
+        let root = marketplace.map(PathBuf::from).ok_or_else(|| {
+            anyhow::anyhow!(
+                "outward publish requires `--marketplace <dir>` (or use `--org-internal`)"
+            )
+        })?;
+        (manage::PublishTarget::Outward, root)
+    };
+
+    let audit = ah_extras::audit::JsonlAuditSink::new(
+        ah_extras::extras_store_root().join("publish-audit.jsonl"),
+    );
+    let outcome = manage::publish_extra(
+        manage::PublishRequest {
+            path,
+            registry_root: &registry_root,
+            target,
+            requester: &requester,
+            org: &org,
+            publisher: &publisher,
+        },
+        &audit,
+    )?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "target": outcome.target,
+                "versionIdentity": outcome.version_identity.to_string(),
+                "artifactDir": outcome.artifact_dir.display().to_string(),
+            }))?
+        );
+    } else {
+        println!(
+            "Published '{}' ({}) to the {} registry at {}",
+            outcome.version_identity,
+            outcome.target,
+            outcome.target,
+            registry_root.display()
+        );
+        println!("  artifact: {}", outcome.artifact_dir.display());
+    }
+    Ok(())
 }
 
 fn list_extras(config: &ConfigResult, json: bool) -> Result<()> {

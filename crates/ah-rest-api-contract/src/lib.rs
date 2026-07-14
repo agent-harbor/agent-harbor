@@ -156,6 +156,8 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             ExtrasListResponse,
             AddExtraRequest,
             ExtrasMutationResponse,
+            PublishExtraRequest,
+            PublishExtraResponse,
             ah_domain_types::AutoAnswerCategory,
             LoopType,
             TaskStatus,

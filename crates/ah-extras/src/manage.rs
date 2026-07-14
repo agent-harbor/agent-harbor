@@ -17,11 +17,19 @@ use anyhow::{Context, Result, bail};
 use config_core::paths::Paths;
 use config_core::provenance::Provenance;
 
+use crate::audit::{PublishAuditRecord, PublishAuditSink, PublishDecision};
 use crate::floor::{
     compose_layered_default_with_floor, layered_default_contributions, ref_identity,
 };
+use crate::market::{PublisherIdentity, Registry};
+use crate::org::OrgContext;
+use crate::schema::VersionIdentity;
 use crate::store::{DirExtraStore, ExtraStore, extras_store_root, extras_store_roots, ref_name};
 use crate::{Extra, ExtraRef, load_extra};
+
+/// The grant that gates an outward Marketplace publish
+/// (`specs/Public/Organizational-Context.md`).
+pub const PUBLICATION_GRANT: &str = "publication.approve";
 
 /// The config scope an `add`/`remove` edits (`user` | `repo` | `repo-user`).
 /// The workspace scopes (`repo`/`repo-user`) are untrusted and surface the EX3
@@ -393,30 +401,52 @@ pub fn remove_extra(
     Ok(default)
 }
 
-/// Install `spec` (`name[@version]`). For EX5a the Marketplace fetch is deferred
-/// to EX6, so a local `from` source is required; the pinned `name@version` (or
-/// bare `name`) is added to the default set over the same add-from-file path.
+/// Install `spec` (`name[@version]`). Three sources, in precedence order:
+///
+/// 1. `from` — a local source directory (the EX5 path); `install` reduces to the
+///    same add-from-file primitive as `add --from`.
+/// 2. `marketplace` — a signed registry root (an outward Marketplace mirror or a
+///    workspace's `.ah/org/extras`): the artifact is fetched into a temp dir and
+///    its Ed25519 signature verified against the registry trust anchor *before*
+///    it reduces to add-from-file. No separate download-and-apply code.
+/// 3. neither — an error explaining how to supply a source.
 pub fn install_extra(
     paths: &Paths,
     spec: &str,
     from: Option<&Path>,
     scope: ExtrasScope,
+    marketplace: Option<&Path>,
 ) -> Result<MutationOutcome> {
     let reference = spec
         .parse::<ExtraRef>()
         .map_err(|err| anyhow::anyhow!("invalid Extra reference '{spec}': {err}"))?;
     let name = reference.name.clone();
 
-    let Some(from) = from else {
+    let staged: Extra = if let Some(from) = from {
+        add_from_file(&name, from)?
+    } else if let Some(market_root) = marketplace {
+        // Fetch → verify → add-from-file. The fetched, signature-verified
+        // artifact is staged into a temp dir, then materialized into the store
+        // over the exact same add-from-file path a local `--from` uses.
+        let registry = Registry::new(market_root);
+        let version = registry.resolve_version(&name, reference.version.as_deref())?;
+        let temp = tempfile::tempdir().context("failed to create Marketplace staging dir")?;
+        registry.fetch_verified(&name, &version, temp.path()).with_context(|| {
+            format!(
+                "failed to fetch+verify '{name}@{version}' from {}",
+                market_root.display()
+            )
+        })?;
+        add_from_file(&name, temp.path())?
+    } else {
         bail!(
-            "Marketplace fetch is not yet available (delivered in EX6). Provide `--from <path>` to \
-             install '{spec}' from a local source — `install` reduces to the same add-from-file \
-             path as `ah extras add --from`."
+            "no install source: provide `--from <path>` to install '{spec}' from a local source, \
+             or `--marketplace <dir>` to fetch+verify a signed, versioned Extra from a registry \
+             (both reduce to the same add-from-file path)."
         );
     };
 
-    let privileged = add_from_file(&name, from)?.is_privileged();
-    let warning = floor_warning(scope, privileged, &name);
+    let warning = floor_warning(scope, staged.is_privileged(), &name);
     let default = write_extras_default(scope, paths, spec, true)?;
     Ok(MutationOutcome {
         default,
@@ -424,13 +454,148 @@ pub fn install_extra(
     })
 }
 
-/// Validate an Extra tree for publish, then report that the Marketplace publish
-/// path is delivered in EX6. Returns `Err` so callers surface it honestly.
-pub fn publish_extra(path: &Path) -> Result<()> {
-    let _ = load_extra(path)
-        .with_context(|| format!("failed to load Extra from {}", path.display()))?;
-    bail!(
-        "`ah extras publish` is not implemented in EX5: the Marketplace publish path — gated by the \
-         `publication.approve` grant — is delivered in EX6 (see specs/Public/Extras.milestones.org)"
-    )
+/// Where a publish lands, and whether the outward `publication.approve` gate
+/// applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishTarget {
+    /// The outward Extras Marketplace — gated by `publication.approve`.
+    Outward,
+    /// The org-internal `.ah/org/extras` set — no outward grant required
+    /// (per the spec, editing `.ah/org/` is `org.change`, not
+    /// `publication.approve`).
+    OrgInternal,
+}
+
+impl PublishTarget {
+    /// The audit label for this target.
+    fn label(self) -> &'static str {
+        match self {
+            PublishTarget::Outward => "outward",
+            PublishTarget::OrgInternal => "org-internal",
+        }
+    }
+}
+
+/// A denied publish — an authorization failure the caller can match on.
+#[derive(Debug, thiserror::Error)]
+pub enum PublishError {
+    /// The requester lacks `publication.approve` for an outward publish.
+    #[error(
+        "outward publish of Extra '{name}' denied: requester '{requester}' (roles: [{roles}]) \
+         lacks the `{PUBLICATION_GRANT}` grant"
+    )]
+    NotAuthorized {
+        /// The Extra name that was to be published.
+        name: String,
+        /// The requesting person id.
+        requester: String,
+        /// The requester's role ids, comma-joined.
+        roles: String,
+    },
+}
+
+/// A publish request: what to publish, where, who is asking, and with which
+/// grant source + signing key. The requester + grant source are explicit so a
+/// caller (or test) can drive authorized and unauthorized cases deterministically.
+pub struct PublishRequest<'a> {
+    /// The Extra source directory to publish.
+    pub path: &'a Path,
+    /// The registry root to publish into (a Marketplace mirror dir for
+    /// `Outward`, or a `.ah/org/extras` dir for `OrgInternal`).
+    pub registry_root: &'a Path,
+    /// Whether this is an outward (gated) or org-internal (ungated) publish.
+    pub target: PublishTarget,
+    /// The requesting person id (resolved against `org`).
+    pub requester: &'a str,
+    /// The grant source resolving the requester's grants.
+    pub org: &'a OrgContext,
+    /// The publisher signing identity.
+    pub publisher: &'a PublisherIdentity,
+}
+
+/// The result of a successful publish.
+#[derive(Debug, Clone)]
+pub struct PublishOutcome {
+    /// The signed version identity `(name, version, content_hash)`.
+    pub version_identity: VersionIdentity,
+    /// The `<root>/<name>/<version>/` directory the artifact was written to.
+    pub artifact_dir: PathBuf,
+    /// The publish target label (`outward` | `org-internal`).
+    pub target: &'static str,
+}
+
+/// Publish an Extra: validate it, enforce the `publication.approve` gate on an
+/// outward publish (org-internal publishes are ungated), sign its version
+/// identity, and write the signed, versioned, content-addressed artifact. Every
+/// decision — allowed or denied — is recorded to `audit`.
+pub fn publish_extra(req: PublishRequest, audit: &dyn PublishAuditSink) -> Result<PublishOutcome> {
+    // Validate the Extra up front so a malformed tree fails before any gate/audit.
+    let extra = load_extra(req.path)
+        .with_context(|| format!("failed to load Extra from {}", req.path.display()))?;
+    let name = extra.manifest.name.clone();
+    let roles = req.org.roles_of(req.requester);
+
+    // Enforce the outward gate. Org-internal publishes are not gated by
+    // `publication.approve` (they modify `.ah/org/`, which is `org.change`).
+    if req.target == PublishTarget::Outward && !req.org.has_grant(req.requester, PUBLICATION_GRANT)
+    {
+        audit.record(&audit_record(
+            PublishDecision::Denied,
+            req.requester,
+            &roles,
+            Some(PUBLICATION_GRANT),
+            req.target,
+            &name,
+        ));
+        return Err(PublishError::NotAuthorized {
+            name,
+            requester: req.requester.to_string(),
+            roles: roles.join(", "),
+        }
+        .into());
+    }
+
+    let registry = Registry::new(req.registry_root);
+    let artifact = registry
+        .publish(&extra, req.path, req.publisher)
+        .with_context(|| format!("failed to publish Extra '{name}'"))?;
+
+    let grant = match req.target {
+        PublishTarget::Outward => Some(PUBLICATION_GRANT),
+        PublishTarget::OrgInternal => None,
+    };
+    audit.record(&audit_record(
+        PublishDecision::Allowed,
+        req.requester,
+        &roles,
+        grant,
+        req.target,
+        &artifact.identity.to_string(),
+    ));
+
+    Ok(PublishOutcome {
+        version_identity: artifact.identity,
+        artifact_dir: artifact.artifact_dir,
+        target: req.target.label(),
+    })
+}
+
+/// Build a publish audit record with the current timestamp.
+fn audit_record(
+    decision: PublishDecision,
+    requester: &str,
+    roles: &[String],
+    grant: Option<&str>,
+    target: PublishTarget,
+    extra: &str,
+) -> PublishAuditRecord {
+    PublishAuditRecord {
+        timestamp: chrono::Utc::now().to_rfc3339(),
+        decision,
+        requester: requester.to_string(),
+        roles: roles.to_vec(),
+        grant: grant.map(|g| g.to_string()),
+        target: target.label().to_string(),
+        extra: extra.to_string(),
+    }
 }

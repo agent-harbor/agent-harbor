@@ -18,10 +18,12 @@ use axum::extract::{Path, Query};
 use serde::Deserialize;
 
 use crate::error::{ServerError, ServerResult};
-use ah_extras::manage::{self, ExtrasScope};
+use ah_extras::audit::JsonlAuditSink;
+use ah_extras::manage::{self, ExtrasScope, PublishRequest, PublishTarget};
+use ah_extras::{OrgContext, PublisherIdentity};
 use ah_rest_api_contract::{
     AddExtraRequest, ExtraCredentialInfo, ExtraInfo, ExtraMcpServerInfo, ExtrasListResponse,
-    ExtrasMutationResponse,
+    ExtrasMutationResponse, PublishExtraRequest, PublishExtraResponse,
 };
 use config_core::paths::Paths;
 use config_core::provenance::Provenance;
@@ -181,16 +183,17 @@ pub async fn remove_extra(
     }))
 }
 
-/// Install an Extra (`name[@version]`). For EX5a the Marketplace fetch is
-/// deferred to EX6, so a local `from` source is required; install then reduces
-/// to the same add-from-file path as `add`.
+/// Install an Extra (`name[@version]`). With `from`, install reduces to the
+/// add-from-file primitive; with `marketplace`, the signed, versioned artifact
+/// is fetched and its Ed25519 signature verified against the registry trust
+/// anchor before it reduces to the same add-from-file path.
 #[utoipa::path(
     post,
     path = "/api/v1/extras/install",
     request_body = AddExtraRequest,
     responses(
         (status = 200, description = "The Extra was installed and added to the default set", body = ExtrasMutationResponse),
-        (status = 400, description = "Invalid request; the Marketplace fetch is EX6 — provide `from`")
+        (status = 400, description = "Invalid request, verification failure, or no install source")
     ),
     tag = "extras"
 )]
@@ -200,8 +203,15 @@ pub async fn install_extra(
     let paths = host_paths();
     let scope = parse_scope(req.scope.as_deref())?;
     let from = req.from.as_ref().map(std::path::PathBuf::from);
-    let outcome = manage::install_extra(&paths, &req.name, from.as_deref(), scope)
-        .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+    let marketplace = req.marketplace.as_ref().map(std::path::PathBuf::from);
+    let outcome = manage::install_extra(
+        &paths,
+        &req.name,
+        from.as_deref(),
+        scope,
+        marketplace.as_deref(),
+    )
+    .map_err(|err| ServerError::BadRequest(err.to_string()))?;
     Ok(Json(ExtrasMutationResponse {
         scope: scope.as_str().to_string(),
         reference: req.name,
@@ -210,21 +220,74 @@ pub async fn install_extra(
     }))
 }
 
-/// Publish an Extra to the Marketplace — gated by `publication.approve` and
-/// delivered in EX6. Returns an honest `503 Service Unavailable` rather than
-/// faking a publish or its authorization.
+/// Publish an Extra: sign + version + content-address it and write the artifact
+/// to a registry. An outward publish is gated by the `publication.approve`
+/// grant (resolved from the workspace `.ah/org/org.toml`); `orgInternal`
+/// publishes to `.ah/org/extras` without it. A denied publish is audit-logged
+/// and returns `403`.
 #[utoipa::path(
     post,
     path = "/api/v1/extras/publish",
+    request_body = PublishExtraRequest,
     responses(
-        (status = 503, description = "Marketplace publish is delivered in EX6 (gated by publication.approve)")
+        (status = 200, description = "The Extra was published", body = PublishExtraResponse),
+        (status = 400, description = "Invalid request or publish failure"),
+        (status = 403, description = "Requester lacks the publication.approve grant")
     ),
     tag = "extras"
 )]
-pub async fn publish_extra() -> ServerResult<Json<ExtrasMutationResponse>> {
-    Err(ServerError::ServiceUnavailable(
-        "Marketplace publish (gated by the `publication.approve` grant) is not yet available; it is \
-         delivered in EX6. See specs/Public/Extras.milestones.org."
-            .to_string(),
-    ))
+pub async fn publish_extra(
+    Json(req): Json<PublishExtraRequest>,
+) -> ServerResult<Json<PublishExtraResponse>> {
+    let repo_root = std::env::current_dir()
+        .map_err(|err| ServerError::Internal(format!("failed to resolve workspace root: {err}")))?;
+    let org = OrgContext::load(&repo_root)
+        .map_err(|err| ServerError::Internal(format!("failed to load org context: {err}")))?;
+    let publisher =
+        PublisherIdentity::load_or_create(&ah_extras::extras_store_root(), req.requester.clone())
+            .map_err(|err| {
+            ServerError::Internal(format!("failed to load publisher identity: {err}"))
+        })?;
+
+    let (target, registry_root) = if req.org_internal {
+        (PublishTarget::OrgInternal, repo_root.join(".ah/org/extras"))
+    } else {
+        let root = req.marketplace.as_ref().map(std::path::PathBuf::from).ok_or_else(|| {
+            ServerError::BadRequest(
+                "outward publish requires `marketplace` (or set `orgInternal`)".to_string(),
+            )
+        })?;
+        (PublishTarget::Outward, root)
+    };
+
+    let path = std::path::PathBuf::from(&req.path);
+    let audit = JsonlAuditSink::new(ah_extras::extras_store_root().join("publish-audit.jsonl"));
+    let outcome = manage::publish_extra(
+        PublishRequest {
+            path: &path,
+            registry_root: &registry_root,
+            target,
+            requester: &req.requester,
+            org: &org,
+            publisher: &publisher,
+        },
+        &audit,
+    )
+    .map_err(publish_error_to_server)?;
+
+    Ok(Json(PublishExtraResponse {
+        target: outcome.target.to_string(),
+        version_identity: outcome.version_identity.to_string(),
+        artifact_dir: outcome.artifact_dir.display().to_string(),
+    }))
+}
+
+/// Map a publish failure to an HTTP error: an authorization denial becomes
+/// `403 Forbidden`; every other failure is a `400 Bad Request`.
+fn publish_error_to_server(err: anyhow::Error) -> ServerError {
+    if err.downcast_ref::<manage::PublishError>().is_some() {
+        ServerError::Forbidden(err.to_string())
+    } else {
+        ServerError::BadRequest(err.to_string())
+    }
 }
