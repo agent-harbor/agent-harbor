@@ -2011,12 +2011,17 @@
       documented not faked: (a) CDN IP rotation AFTER launch is not tracked
       (a rotated IP is blocked); (b) virtual hosts sharing an IP cannot be
       split; (c) in-namespace name resolution relies on the slirp resolver
-      (`10.0.2.3:53`, which the ruleset permits). The robust fix is D5 path 1 —
-      a brokered L7 proxy filtering by TLS SNI / CONNECT host (host-based,
-      rotation-proof), the Sandbox-Profiles "brokered egress only" design and the
-      realization of Inbound-Agent-Policies' `egress_policy`. EX8 ships the
+      (`10.0.2.3:53`, which the ruleset permits).
+      **RESOLVED BY EX8b (2026-07-14):** consequence (a) — CDN IP rotation — is
+      now tracked by the DNS-informed dynamic allowlist (an in-netns filtering
+      resolver populates an nftables timeout set on every re-resolution). The
+      residual domain-fronting / shared-CDN-edge / DoH-DoT gap is retained as the
+      SNI-proxy follow-up (D5 path 1 — a brokered L7 proxy filtering by TLS SNI /
+      CONNECT host, the Sandbox-Profiles "brokered egress only" design and the
+      realization of Inbound-Agent-Policies' `egress_policy`). EX8 shipped the
       genuine interim enforcement + the two-directional test the D5 note required
-      before the item could flip; the broker remains the tracked follow-up.
+      before the item could flip; EX8b upgraded it to be rotation-proof; the SNI
+      broker remains the tracked follow-up.
     - *Security-monotonic.* The posture can only ever NARROW the requested
       `--allow-network` (a per-host allowlist restricts an otherwise-open
       network to the declared hosts; it never widens a denied session).
@@ -2036,6 +2041,135 @@
       the launch seam, `resolve_extras_egress` / `resolve_egress_allowlist_ips`,
       and the `ProcessConfig.egress_allowlist_ips` threading (with the macOS
       coarse-collapse).
+
+** EX8b: DNS-Informed Dynamic Egress Allowlist (toFQDN)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: EX8
+   :complexity: medium
+   :END:
+
+   Upgrade EX8's STATIC per-host allowlist (declared MCP hostnames resolved to
+   IPs ONCE at launch) to the robust, production-grade **DNS-informed dynamic**
+   allowlist — the `toFQDN` / Cilium / Alibaba-OpenSandbox `dns+nft` pattern —
+   running ENTIRELY inside the sandbox netns, so the slirp4netns guest→host-
+   loopback restriction that blocked EX8's out-of-netns SNI broker does not
+   apply. This RESOLVES EX8's acknowledged CDN-IP-rotation limitation: every
+   re-resolution refreshes the firewall set with the current IPs. Deny-by-default
+   is preserved and setup is fail-closed. First-party / no-Extras sessions are
+   unchanged. The bar met: REAL enforcement proven by a REAL hermetic test that
+   ACTUALLY runs the mechanism — allow + deny + CDN-rotation — no theater.
+
+*** Deliverables
+    - [X] In-netns filtering DNS resolver
+      (`crates/sandbox-core/src/process/dns_filter.rs`). A minimal, self-
+      contained (no new deps), compression-aware DNS parser + a forwarding
+      resolver that binds a netns-local `127.0.0.1:53`. Per query it parses the
+      QNAME and checks it against the Extra's declared MCP-host allowlist
+      (`AllowlistMatcher`: exact + `*.suffix` wildcard / `matchPattern`, case-
+      insensitive, trailing-dot-normalized). **Allowed** → forward upstream over
+      a firewall-marked UDP socket, extract every A/AAAA answer, add its IP to the
+      nftables dynamic timeout set (timeout = `max(DNS TTL, min-TTL floor)`)
+      BEFORE relaying the answer (so the guest never races a connect ahead of the
+      firewall update), then relay. **Denied** → synthesize `NXDOMAIN` so the
+      guest cannot resolve. Unit-tested (7 tests): matcher exact/wildcard/star,
+      question parse round-trip, NXDOMAIN shape, A/AAAA extraction across
+      compression pointers, ruleset shape, truncated-message rejection.
+    - [X] Upgraded deny-by-default nftables ruleset
+      (`build_dynamic_egress_nft_ruleset`). The `inet ah_egress` table has two
+      dynamic sets — `allowed_egress { type ipv4_addr; flags timeout; }` and
+      `allowed_egress6` (ipv6) — and an `output` chain with `policy drop`
+      accepting only: `oifname "lo"` (guest↔resolver), the resolver's **marked**
+      (`meta mark 0x1`) upstream DNS (`SO_MARK` set via `setsockopt`, so the guest
+      cannot bypass the filter by querying the upstream directly — robust
+      regardless of UID mapping), and `ip daddr @allowed_egress` /
+      `ip6 daddr @allowed_egress6`. The resolver populates the sets with
+      `nft add element … timeout Ns` (re-adding refreshes the timeout — the
+      CDN-rotation tracking).
+    - [X] Guest DNS wiring + fail-closed launch integration
+      (`ProcessManager::setup_dynamic_egress_firewall`,
+      `wire_guest_resolv_conf`, `hide_nscd_socket`, `spawn_filtering_resolver`).
+      The grandchild (PID 1, `CAP_NET_ADMIN` over its own netns), after loopback
+      is up and BEFORE the guest execs: installs the dynamic ruleset; bind-mounts
+      a resolver `resolv.conf` (`nameserver 127.0.0.1`) and an `nsswitch.conf`
+      whose `hosts:` line is forced to `files dns` over `/etc`; shadows any host
+      `nscd` socket with a tmpfs (else glibc routes `getaddrinfo` through the
+      HOST's nscd, bypassing the in-netns resolver entirely — the load-bearing
+      integration fix discovered on this NixOS host); then forks the resolver and
+      waits on a readiness pipe so the guest execs only once it is listening. Any
+      failure aborts the session (fail-closed). The resolver runs as a child of
+      PID 1, so the PID-namespace teardown after the guest exits SIGKILLs it — no
+      explicit teardown.
+    - [X] Launch posture passes the HOST allowlist, not pre-resolved IPs.
+      `ProcessConfig` gains `egress_allowlist_hosts: Vec<String>`,
+      `dns_upstream: Option<SocketAddr>` (defaults to slirp's `10.0.2.3:53`), and
+      `dns_min_ttl_secs: Option<u32>` (default `DEFAULT_DNS_MIN_TTL_SECS = 30`).
+      `AgentStartArgs::resolve_extras_egress` now threads the posture's declared
+      HOSTS through (dropping the launch-time static-IP resolution;
+      `resolve_egress_allowlist_ips` removed) so the in-netns resolver resolves
+      dynamically. The EX8 static-IP path (`egress_allowlist_ips` +
+      `setup_egress_firewall`) is retained as the fallback used only when the host
+      allowlist is empty. First-party / hostless third-party / macOS behavior is
+      unchanged.
+
+*** Verification
+    - `verify_third_party_extra_dns_egress_allowlist_enforced`
+      (`crates/sandbox-core/tests/egress_allowlist_e2e.rs`): the REQUIRED
+      hermetic proof that ACTUALLY runs the mechanism (self-gates on Linux +
+      userns + `slirp4netns` + `nft` + `curl` + ≥ 2 host IPs; RUNS here — not a
+      vacuous skip). It binds two backends on two DISTINCT host IPs sharing one
+      port (so a single hostname's A answer can rotate between them), a
+      test-controlled **upstream DNS stub** (answers `allowed.test` → IP_A while
+      phase 0, → IP_B once flipped; NODATA for AAAA; NXDOMAIN otherwise), and a
+      **control endpoint** that flips the phase on demand. Then, from INSIDE a
+      real sandbox session (`ProcessConfig.egress_allowlist_hosts=["allowed.test"]`,
+      `dns_upstream=stub`), it proves all three: **(1) allow** — `allowed.test`
+      resolves through the in-netns resolver and the guest reaches IP_A; **(2)
+      deny** — `denied.test` returns `NXDOMAIN` (guest cannot resolve) AND a
+      direct connect to the non-allowlisted IP_B is dropped (deny-by-default);
+      **(3) CDN rotation** — after the control hit flips the upstream answer to
+      IP_B, re-resolution admits IP_B and the guest reaches the NEW IP, then after
+      a wait exceeding the element timeout the OLD IP_A falls out of the set and
+      becomes unreachable while the refreshed IP_B stays reachable. Cross-checked
+      by the backends' + control's in-sandbox hit counters. **Ran and PASSED
+      here** (~15 s; in-sandbox probe printed `EX8b-OK: allow + deny +
+      CDN-rotation proven`; stable across repeated runs). EX8's
+      `verify_third_party_extra_egress_allowlist_enforced` (static path) still
+      passes.
+    - `dns_filter` unit module (7 tests) — the parser/matcher/ruleset units.
+
+*** Implementation Details
+    - *Why fully in-netns.* Resolver + nftables + guest share the netns, so there
+      is no guest→host-loopback (the slirp restriction that blocked an out-of-
+      netns broker) and no TLS MITM. The resolver forks off the still-privileged
+      namespace root BEFORE the guest's capability drop, so it keeps
+      `CAP_NET_ADMIN` for `SO_MARK` + `nft add element`.
+    - *Guest cannot bypass the filter.* `hosts: files dns` + hidden nscd force
+      glibc through the in-netns resolver; the marked-only upstream rule stops a
+      guest from querying `10.0.2.3` directly; deny-by-default drops any hard-
+      coded IP not in the timeout set.
+    - *Honest residuals (retained, not faked).* DNS-based filtering authorizes
+      *IPs* keyed on the *name the guest asked for*; it does not verify the TLS
+      **SNI** actually sent — so domain-fronting, a shared-CDN edge IP reused by
+      an unintended origin (the "Underminr" class), or a guest doing its own
+      **DoH/DoT** resolution can still reach an origin the allowlist did not
+      intend. The transparent SNI-inspecting proxy in the netns (tier 3) is the
+      ultimate hardening step (D5 path 1 / Sandbox-Profiles brokered egress).
+
+*** Key Source Files
+    - `crates/sandbox-core/src/process/dns_filter.rs` — the filtering resolver,
+      DNS parser, `AllowlistMatcher`, dynamic-set population, and
+      `build_dynamic_egress_nft_ruleset`.
+    - `crates/sandbox-core/src/process/mod.rs` —
+      `ProcessConfig.{egress_allowlist_hosts,dns_upstream,dns_min_ttl_secs}`,
+      `setup_dynamic_egress_firewall`, `wire_guest_resolv_conf`,
+      `hide_nscd_socket`, `spawn_filtering_resolver`, and the grandchild
+      dynamic-vs-static branch.
+    - `crates/sandbox-core/tests/egress_allowlist_e2e.rs` —
+      `verify_third_party_extra_dns_egress_allowlist_enforced` (stub DNS +
+      control endpoint + three-way proof).
+    - `crates/ah-cli/src/agent/start.rs` — `resolve_extras_egress` now passes the
+      HOST allowlist into `ProcessConfig.egress_allowlist_hosts`.
 
 ** EX9: Paid Extras Install/Launch Entitlement Gate (Client-Side)
    :PROPERTIES:

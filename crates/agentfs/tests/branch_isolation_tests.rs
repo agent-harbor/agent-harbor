@@ -156,6 +156,9 @@ echo "SANDBOX_TEST_SUCCESS"
         allow_containers: false,
         init_files: vec![],
         egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
     };
 
     let mut sandbox =
@@ -295,6 +298,9 @@ fi
         allow_containers: false,
         init_files: vec![],
         egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
     };
 
     let mut sandbox =

@@ -145,6 +145,9 @@ async fn main() -> anyhow::Result<()> {
         allow_containers: false, // Container workloads disabled by default in sbx-helper
         init_files: vec![],
         egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
     };
 
     // Create filesystem configuration

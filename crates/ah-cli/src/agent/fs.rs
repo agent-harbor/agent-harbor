@@ -743,6 +743,9 @@ impl AgentFsCommands {
                 allow_containers: false, // Container workloads disabled by default
                 init_files: vec![],
                 egress_allowlist_ips: vec![],
+                egress_allowlist_hosts: vec![],
+                dns_upstream: None,
+                dns_min_ttl_secs: None,
             };
 
             // Create and execute the sandbox

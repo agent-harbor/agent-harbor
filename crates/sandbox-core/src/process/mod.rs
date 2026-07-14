@@ -36,6 +36,10 @@ use crate::Result;
 use crate::error::Error;
 use crate::namespaces::NamespaceConfig;
 
+/// DNS-informed dynamic egress allowlist (EX8b): the in-netns filtering
+/// resolver and the deny-by-default dynamic-set nftables ruleset.
+mod dns_filter;
+
 /// Parsed subordinate UID/GID range from /etc/subuid or /etc/subgid.
 ///
 /// Format in those files: `username:start:count` or `uid:start:count`
@@ -162,6 +166,40 @@ pub struct ProcessConfig {
     /// limitation of the interim mechanism; the brokered SNI proxy is the robust
     /// follow-up). Empty ⇒ no per-host filter is installed.
     pub egress_allowlist_ips: Vec<std::net::IpAddr>,
+    /// **EX8b — DNS-informed dynamic per-host egress allowlist.** The declared
+    /// MCP-host allowlist (exact hostnames and `*.suffix` wildcards). When
+    /// non-empty **and** [`allow_internet`](Self::allow_internet) is `true`, the
+    /// sandbox installs a **deny-by-default** nftables ruleset with *dynamic
+    /// timeout sets* and launches an in-netns filtering DNS resolver: the guest's
+    /// `/etc/resolv.conf` is pointed at it; it forwards only allowlisted queries
+    /// upstream and admits every A/AAAA answer's IP to the timeout set (so CDN
+    /// rotation is tracked on every re-resolution), and returns `NXDOMAIN` for a
+    /// denied host. This is the robust upgrade over the static
+    /// [`egress_allowlist_ips`](Self::egress_allowlist_ips) path (kept as the EX8
+    /// fallback used only when this host allowlist is empty).
+    ///
+    /// **Fail-closed:** if the resolver or the ruleset cannot be installed the
+    /// session is aborted rather than run with unrestricted network.
+    pub egress_allowlist_hosts: Vec<String>,
+    /// The upstream resolver the filtering resolver forwards *allowed* queries
+    /// to. `None` ⇒ the slirp4netns built-in resolver (`10.0.2.3:53`). Tests
+    /// point this at a controlled stub so the mechanism is exercised hermetically.
+    pub dns_upstream: Option<std::net::SocketAddr>,
+    /// The minimum nftables element-timeout floor (seconds) for a dynamically
+    /// admitted IP: the timeout is `max(DNS TTL, this floor)`, avoiding a gap
+    /// between a short upstream TTL expiring and the next re-resolution. `None`
+    /// ⇒ [`DEFAULT_DNS_MIN_TTL_SECS`].
+    pub dns_min_ttl_secs: Option<u32>,
+}
+
+/// Default minimum element-timeout floor (seconds) for dynamically admitted
+/// egress IPs when [`ProcessConfig::dns_min_ttl_secs`] is unset.
+pub const DEFAULT_DNS_MIN_TTL_SECS: u32 = 30;
+
+/// The default upstream resolver: the slirp4netns built-in DNS forwarder.
+fn default_dns_upstream() -> std::net::SocketAddr {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 2, 3)), 53)
 }
 
 /// The slirp4netns default DNS resolver address inside the sandbox netns.
@@ -253,6 +291,9 @@ impl Default for ProcessConfig {
             allow_containers: false,             // Container workloads disabled by default
             init_files: Vec::new(),              // No init files by default
             egress_allowlist_ips: Vec::new(),    // No per-host egress allowlist by default
+            egress_allowlist_hosts: Vec::new(),  // No DNS-informed allowlist by default (EX8b)
+            dns_upstream: None,                  // Default to slirp's 10.0.2.3:53
+            dns_min_ttl_secs: None,              // Default floor (DEFAULT_DNS_MIN_TTL_SECS)
         }
     }
 }
@@ -691,17 +732,31 @@ impl ProcessManager {
                                     // Continue - network isolation is a best-effort feature
                                 }
 
-                                // EX8: install the per-host egress allowlist
-                                // firewall inside this netns when internet is
-                                // enabled and an allowlist was requested. This is
-                                // deny-by-default and MUST fail closed: if the
-                                // ruleset cannot be installed we abort the
-                                // session rather than expose unrestricted network
-                                // to a third-party Extra.
-                                if self.config.allow_internet
-                                    && !self.config.egress_allowlist_ips.is_empty()
-                                {
-                                    if let Err(e) = self.setup_egress_firewall() {
+                                // EX8 / EX8b: install the per-host egress
+                                // allowlist firewall inside this netns when
+                                // internet is enabled and an allowlist was
+                                // requested. This is deny-by-default and MUST
+                                // fail closed: if the ruleset (or, for EX8b, the
+                                // filtering resolver) cannot be installed we
+                                // abort the session rather than expose
+                                // unrestricted network to a third-party Extra.
+                                //
+                                // EX8b (DNS-informed dynamic allowlist) is
+                                // preferred whenever a HOST allowlist is present;
+                                // the EX8 static-IP path remains as the fallback
+                                // for a launch that passed only pre-resolved IPs.
+                                if self.config.allow_internet {
+                                    let dynamic = !self.config.egress_allowlist_hosts.is_empty();
+                                    let static_ip =
+                                        !dynamic && !self.config.egress_allowlist_ips.is_empty();
+                                    let outcome = if dynamic {
+                                        self.setup_dynamic_egress_firewall()
+                                    } else if static_ip {
+                                        self.setup_egress_firewall()
+                                    } else {
+                                        Ok(())
+                                    };
+                                    if let Err(e) = outcome {
                                         error!(
                                             "Failed to install per-host egress allowlist \
                                              firewall: {} — aborting session rather than \
@@ -2464,6 +2519,276 @@ impl ProcessManager {
         Ok(())
     }
 
+    /// Install the **DNS-informed dynamic** per-host egress allowlist (EX8b)
+    /// inside the sandbox's network namespace: the deny-by-default nftables
+    /// ruleset with dynamic timeout sets, the guest `/etc/resolv.conf` wiring,
+    /// and the in-netns filtering DNS resolver that populates the sets.
+    ///
+    /// Called from the grandchild (PID 1) — which owns its private netns and
+    /// holds `CAP_NET_ADMIN` over it — after loopback is up and before the guest
+    /// command execs. Every step **fails closed**: the caller aborts the session
+    /// on any error rather than running with unrestricted (or unfiltered)
+    /// network.
+    ///
+    /// Order matters: the nftables table/sets must exist before the resolver
+    /// tries to add elements, and the resolver must be *listening* before the
+    /// guest execs (so its first lookup is served, not refused).
+    fn setup_dynamic_egress_firewall(&self) -> Result<()> {
+        let upstream = self.config.dns_upstream.unwrap_or_else(default_dns_upstream);
+        let min_ttl = self.config.dns_min_ttl_secs.unwrap_or(DEFAULT_DNS_MIN_TTL_SECS);
+
+        info!(
+            "Installing DNS-informed dynamic egress allowlist (EX8b): {} declared host(s), \
+             upstream {}",
+            self.config.egress_allowlist_hosts.len(),
+            upstream
+        );
+
+        // 1. Install the deny-by-default nftables ruleset with dynamic sets.
+        let ruleset =
+            dns_filter::build_dynamic_egress_nft_ruleset(upstream, dns_filter::RESOLVER_FW_MARK);
+        debug!("nftables dynamic egress ruleset:\n{}", ruleset);
+        self.load_nft_ruleset(&ruleset)?;
+
+        // 2. Point the guest's resolver at our in-netns filtering resolver.
+        self.wire_guest_resolv_conf()?;
+
+        // 3. Fork the filtering resolver and wait until it is listening.
+        let bind_addr: std::net::SocketAddr = "127.0.0.1:53".parse().expect("valid bind addr");
+        let resolver_cfg = dns_filter::ResolverConfig {
+            bind_addr,
+            upstream,
+            allow_hosts: self.config.egress_allowlist_hosts.clone(),
+            min_ttl_secs: min_ttl,
+        };
+        self.spawn_filtering_resolver(resolver_cfg)?;
+
+        debug!("DNS-informed dynamic egress allowlist active");
+        Ok(())
+    }
+
+    /// Load an nftables ruleset via `nft -f -`, mapping a non-zero exit to a
+    /// fail-closed error. Shared by the static (EX8) and dynamic (EX8b) paths.
+    fn load_nft_ruleset(&self, ruleset: &str) -> Result<()> {
+        let mut child = StdCommand::new("nft")
+            .args(["-f", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                Error::Execution(format!(
+                    "Failed to spawn 'nft' to install egress allowlist \
+                     (is nftables installed?): {e}"
+                ))
+            })?;
+        child
+            .stdin
+            .take()
+            .ok_or_else(|| Error::Execution("nft stdin unavailable".to_string()))?
+            .write_all(ruleset.as_bytes())
+            .map_err(|e| Error::Execution(format!("Failed to write nft ruleset: {e}")))?;
+        let output = child
+            .wait_with_output()
+            .map_err(|e| Error::Execution(format!("Failed to wait for nft: {e}")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(Error::Execution(format!(
+                "nft rejected egress allowlist ruleset (status {:?}): {}",
+                output.status.code(),
+                stderr.trim()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Point the guest's DNS resolution at the in-netns filtering resolver.
+    ///
+    /// Two bind-mounts inside the private mount namespace (so the host's `/etc`
+    /// is never touched):
+    ///
+    /// 1. `/etc/resolv.conf` → `nameserver 127.0.0.1`. `single-request` makes
+    ///    glibc issue the A then AAAA queries sequentially (rather than in
+    ///    parallel on one socket), which the single-threaded resolver serves
+    ///    cleanly; the short `timeout`/`attempts` keep a denied (`NXDOMAIN`)
+    ///    lookup snappy.
+    /// 2. `/etc/nsswitch.conf`'s `hosts:` line → `files dns`. Many hosts ship an
+    ///    NSS `hosts:` chain with `mdns_minimal [NOTFOUND=return]` /
+    ///    `mymachines` / `myhostname` modules ahead of `dns`; inside the sandbox
+    ///    those short-circuit resolution before the `dns` module ever queries our
+    ///    resolver (observed on NixOS). Forcing `files dns` (the container
+    ///    standard) guarantees `getaddrinfo` reaches the resolver while still
+    ///    honouring `/etc/hosts`. All other NSS databases are preserved verbatim.
+    fn wire_guest_resolv_conf(&self) -> Result<()> {
+        const RESOLV_SRC: &str = "/tmp/.ah-dns-resolv.conf";
+        let resolv = "nameserver 127.0.0.1\noptions timeout:2 attempts:2 single-request\n";
+        std::fs::write(RESOLV_SRC, resolv).map_err(|e| {
+            Error::Execution(format!(
+                "Failed to stage resolver resolv.conf at {RESOLV_SRC}: {e}"
+            ))
+        })?;
+        mount(
+            Some(RESOLV_SRC),
+            "/etc/resolv.conf",
+            None::<&str>,
+            MsFlags::MS_BIND,
+            None::<&str>,
+        )
+        .map_err(|e| {
+            Error::Execution(format!(
+                "Failed to bind-mount the filtering resolver's resolv.conf over \
+                 /etc/resolv.conf: {e} — refusing to run with the guest resolving \
+                 via an unfiltered upstream"
+            ))
+        })?;
+        debug!("Guest /etc/resolv.conf now points at the in-netns filtering resolver");
+
+        // Rewrite only the `hosts:` line, preserving every other database line
+        // from the host's nsswitch.conf (passwd/group/etc.). If the host file is
+        // unreadable, synthesize a minimal one.
+        const NSSWITCH_SRC: &str = "/tmp/.ah-dns-nsswitch.conf";
+        let nsswitch = match std::fs::read_to_string("/etc/nsswitch.conf") {
+            Ok(existing) => {
+                let mut out = String::with_capacity(existing.len() + 32);
+                let mut replaced = false;
+                for line in existing.lines() {
+                    if line.trim_start().starts_with("hosts:") {
+                        out.push_str("hosts: files dns\n");
+                        replaced = true;
+                    } else {
+                        out.push_str(line);
+                        out.push('\n');
+                    }
+                }
+                if !replaced {
+                    out.push_str("hosts: files dns\n");
+                }
+                out
+            }
+            Err(_) => "passwd: files\ngroup: files\nshadow: files\nhosts: files dns\n".to_string(),
+        };
+        std::fs::write(NSSWITCH_SRC, &nsswitch).map_err(|e| {
+            Error::Execution(format!(
+                "Failed to stage resolver nsswitch.conf at {NSSWITCH_SRC}: {e}"
+            ))
+        })?;
+        mount(
+            Some(NSSWITCH_SRC),
+            "/etc/nsswitch.conf",
+            None::<&str>,
+            MsFlags::MS_BIND,
+            None::<&str>,
+        )
+        .map_err(|e| {
+            Error::Execution(format!(
+                "Failed to bind-mount the resolver's nsswitch.conf over \
+                 /etc/nsswitch.conf: {e} — refusing to run with a host NSS chain that \
+                 may bypass the in-netns filtering resolver"
+            ))
+        })?;
+        debug!("Guest /etc/nsswitch.conf hosts line now forces 'files dns'");
+
+        // Hide any nscd socket from the guest. When the host runs nscd, glibc
+        // routes `getaddrinfo` hosts lookups through `/var/run/nscd/socket`
+        // (which is visible inside the sandbox's shared `/run`) — and nscd
+        // resolves on the HOST, entirely bypassing our in-netns filtering
+        // resolver (and its allowlist). Shadowing the nscd directory with an
+        // empty tmpfs makes the connect fail, so glibc falls back to the normal
+        // `files dns` NSS path and reaches our resolver. Fail-closed: if an nscd
+        // socket is present and cannot be hidden, abort rather than let the guest
+        // resolve names through an unfiltered host cache.
+        self.hide_nscd_socket()?;
+        Ok(())
+    }
+
+    /// Shadow the nscd runtime directory with an empty tmpfs so the guest cannot
+    /// reach the host's `nscd` (which would resolve names outside the in-netns
+    /// filtering resolver). No-op when nscd is not present; fail-closed if a
+    /// present socket cannot be hidden.
+    fn hide_nscd_socket(&self) -> Result<()> {
+        for dir in ["/run/nscd", "/var/run/nscd"] {
+            let socket = std::path::Path::new(dir).join("socket");
+            if !socket.exists() {
+                continue;
+            }
+            match mount(
+                Some("tmpfs"),
+                dir,
+                Some("tmpfs"),
+                MsFlags::empty(),
+                Some("mode=0755,size=64k"),
+            ) {
+                Ok(()) => debug!("Shadowed nscd directory {dir} to force in-netns DNS resolution"),
+                Err(e) => {
+                    return Err(Error::Execution(format!(
+                        "Failed to hide the host nscd socket at {}: {e} — refusing to run \
+                         with the guest able to resolve names through an unfiltered host cache",
+                        socket.display()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Fork the in-netns filtering DNS resolver as a sidecar of the sandbox
+    /// session and wait until it is listening.
+    ///
+    /// The resolver child inherits the netns and `CAP_NET_ADMIN` (it forks from
+    /// the still-privileged namespace root, before the guest's capability drop),
+    /// so it can stamp the firewall mark on its upstream sockets and run `nft add
+    /// element`. It runs as a child of PID 1, so the PID-namespace teardown that
+    /// follows the guest's exit `SIGKILL`s it — no explicit teardown needed.
+    ///
+    /// A readiness pipe makes this **fail-closed and race-free**: the parent
+    /// (grandchild) only returns `Ok` after the resolver signals it has bound its
+    /// listening socket; a bind failure is surfaced as an error so the caller
+    /// aborts the session.
+    fn spawn_filtering_resolver(&self, cfg: dns_filter::ResolverConfig) -> Result<()> {
+        let (ready_read, ready_write) = pipe().map_err(|e| {
+            Error::Execution(format!("Failed to create resolver readiness pipe: {e}"))
+        })?;
+
+        match unsafe { fork() } {
+            Ok(ForkResult::Parent { child }) => {
+                let _ = close(ready_write);
+                // Block until the resolver signals readiness (1 byte) or the
+                // pipe closes (child died before binding → EOF → fail-closed).
+                let mut buf = [0u8; 1];
+                let got = read(ready_read, &mut buf);
+                let _ = close(ready_read);
+                match got {
+                    Ok(1) if buf[0] == b'R' => {
+                        info!("In-netns filtering DNS resolver ready (pid {})", child);
+                        Ok(())
+                    }
+                    _ => Err(Error::Execution(
+                        "the in-netns filtering DNS resolver failed to start (did not signal \
+                         readiness) — aborting session rather than running with the guest \
+                         resolving via an unfiltered upstream"
+                            .to_string(),
+                    )),
+                }
+            }
+            Ok(ForkResult::Child) => {
+                // Resolver process: never returns to the caller.
+                let _ = close(ready_read);
+                match dns_filter::run_filtering_resolver(&cfg, ready_write) {
+                    Ok(()) => std::process::exit(0),
+                    Err(e) => {
+                        error!("In-netns filtering DNS resolver failed to bind: {e}");
+                        // The parent observes the pipe EOF (no readiness byte)
+                        // and fails the session closed.
+                        std::process::exit(1);
+                    }
+                }
+            }
+            Err(e) => Err(Error::Execution(format!(
+                "Failed to fork the in-netns filtering DNS resolver: {e}"
+            ))),
+        }
+    }
+
     /// Spawn slirp4netns to provide internet access for the sandboxed process.
     ///
     /// slirp4netns creates a user-mode TCP/IP stack that bridges the sandbox's
@@ -2673,6 +2998,9 @@ mod tests {
             allow_containers: false, // Test containers disabled
             init_files: vec![],
             egress_allowlist_ips: vec![],
+            egress_allowlist_hosts: vec![],
+            dns_upstream: None,
+            dns_min_ttl_secs: None,
         };
         let manager = ProcessManager::with_config(config.clone());
         assert_eq!(manager.config().command, config.command);
@@ -2703,6 +3031,9 @@ mod tests {
             agentfs_interpose_runtime_dir: None,
             init_files: vec![],
             egress_allowlist_ips: vec![],
+            egress_allowlist_hosts: vec![],
+            dns_upstream: None,
+            dns_min_ttl_secs: None,
         };
         let manager = ProcessManager::with_config(config);
         let overlay = manager.config().agentfs_overlay.as_ref().unwrap();
@@ -2729,6 +3060,9 @@ mod tests {
             agentfs_interpose_runtime_dir: None,
             init_files: vec![],
             egress_allowlist_ips: vec![],
+            egress_allowlist_hosts: vec![],
+            dns_upstream: None,
+            dns_min_ttl_secs: None,
         };
 
         assert!(
@@ -2755,6 +3089,9 @@ mod tests {
             agentfs_interpose_runtime_dir: None,
             init_files: vec![],
             egress_allowlist_ips: vec![],
+            egress_allowlist_hosts: vec![],
+            dns_upstream: None,
+            dns_min_ttl_secs: None,
         };
 
         assert!(

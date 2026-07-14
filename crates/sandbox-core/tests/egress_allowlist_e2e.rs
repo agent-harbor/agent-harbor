@@ -32,10 +32,10 @@
 #![cfg(target_os = "linux")]
 
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 use std::process::Command as StdCommand;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::thread;
 
 use ci_skip_tracker::skip_void;
@@ -247,8 +247,13 @@ exit 0
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
-        // EX8: the deny-by-default per-host allowlist — ONLY the allowed IP.
+        // EX8: the deny-by-default per-host allowlist — ONLY the allowed IP
+        // (the static-IP path; EX8b's dynamic host allowlist is exercised by
+        // `verify_third_party_extra_dns_egress_allowlist_enforced`).
         egress_allowlist_ips: vec![std::net::IpAddr::V4(allowed.ip)],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
     };
 
     let ns_config = NamespaceConfig {
@@ -288,5 +293,375 @@ exit 0
         denied.hits.load(Ordering::SeqCst),
         0,
         "non-allowlisted backend must NOT have been reached from inside the sandbox"
+    );
+}
+
+// ==========================================================================
+// EX8b: DNS-informed dynamic egress allowlist (toFQDN / dns+nft) acceptance.
+// ==========================================================================
+
+/// Bind an always-200 HTTP backend to a *specific* `ip:port` (so two backends
+/// on distinct IPs can share one port — the load-bearing property that lets a
+/// single hostname's IP rotate between them). Returns `None` if unbindable.
+fn spawn_backend_at(ip: Ipv4Addr, port: u16) -> Option<Backend> {
+    let listener = TcpListener::bind((ip, port)).ok()?;
+    let port = listener.local_addr().ok()?.port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_thread = Arc::clone(&hits);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let hits_conn = Arc::clone(&hits_thread);
+            thread::spawn(move || {
+                hits_conn.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                );
+                let _ = stream.flush();
+            });
+        }
+    });
+    Some(Backend { ip, port, hits })
+}
+
+/// A control HTTP listener whose first hit flips the shared rotation `phase`
+/// from 0 → 1 (so the in-guest script deterministically triggers the CDN
+/// rotation from the host side, with no timing race). Returns its port and a
+/// hit counter.
+fn spawn_control(ip: Ipv4Addr, phase: Arc<AtomicU8>) -> Option<(u16, Arc<AtomicUsize>)> {
+    let listener = TcpListener::bind((ip, 0)).ok()?;
+    let port = listener.local_addr().ok()?.port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_thread = Arc::clone(&hits);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            hits_thread.fetch_add(1, Ordering::SeqCst);
+            phase.store(1, Ordering::SeqCst);
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
+            let _ = stream.flush();
+        }
+    });
+    Some((port, hits))
+}
+
+/// Minimal DNS QNAME + QTYPE parser (independent of the resolver's own parser,
+/// so the test cross-checks it). Returns `(lowercased name without trailing
+/// dot, qtype, offset past the question)`.
+fn parse_query(msg: &[u8]) -> Option<(String, u16, usize)> {
+    if msg.len() < 12 {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut labels: Vec<String> = Vec::new();
+    loop {
+        let len = *msg.get(pos)? as usize;
+        if len == 0 {
+            pos += 1;
+            break;
+        }
+        if len & 0xc0 != 0 {
+            return None; // no compression in a question
+        }
+        let start = pos + 1;
+        let end = start + len;
+        labels.push(String::from_utf8_lossy(msg.get(start..end)?).into_owned());
+        pos = end;
+    }
+    let qtype = u16::from_be_bytes([*msg.get(pos)?, *msg.get(pos + 1)?]);
+    Some((labels.join(".").to_ascii_lowercase(), qtype, pos + 4))
+}
+
+/// Build a DNS response echoing the query header+question, with the given flags
+/// byte pair and answer records appended (already wire-encoded).
+fn build_response(
+    query: &[u8],
+    qend: usize,
+    flags: [u8; 2],
+    ancount: u16,
+    answers: &[u8],
+) -> Vec<u8> {
+    let mut resp = query[..qend].to_vec();
+    resp[2] = flags[0];
+    resp[3] = flags[1];
+    resp[6..8].copy_from_slice(&ancount.to_be_bytes());
+    resp[8..12].copy_from_slice(&[0, 0, 0, 0]); // NSCOUNT + ARCOUNT = 0
+    resp.extend_from_slice(answers);
+    resp
+}
+
+/// One A record pointing the question name (compression pointer to offset 12)
+/// at `ip` with the given TTL.
+fn a_record(ip: Ipv4Addr, ttl: u32) -> Vec<u8> {
+    let mut r = Vec::new();
+    r.extend_from_slice(&[0xc0, 0x0c]); // NAME → pointer to question at offset 12
+    r.extend_from_slice(&1u16.to_be_bytes()); // TYPE A
+    r.extend_from_slice(&1u16.to_be_bytes()); // CLASS IN
+    r.extend_from_slice(&ttl.to_be_bytes());
+    r.extend_from_slice(&4u16.to_be_bytes()); // RDLENGTH
+    r.extend_from_slice(&ip.octets());
+    r
+}
+
+/// A controlled upstream DNS stub bound to a host IP. It answers only
+/// `allowed.test` A-queries — returning `ip_a` while `phase == 0` and `ip_b`
+/// once `phase == 1` (the CDN rotation) — and NODATA for AAAA so the guest
+/// falls back to A. Everything else is NXDOMAIN. TTL is 1s so the nftables
+/// element timeout is governed by the resolver's min-TTL floor.
+fn spawn_stub_dns(
+    ip: Ipv4Addr,
+    phase: Arc<AtomicU8>,
+    ip_a: Ipv4Addr,
+    ip_b: Ipv4Addr,
+) -> Option<u16> {
+    let sock = UdpSocket::bind((ip, 0)).ok()?;
+    let port = sock.local_addr().ok()?.port();
+    thread::spawn(move || {
+        let mut buf = [0u8; 1500];
+        loop {
+            let Ok((n, src)) = sock.recv_from(&mut buf) else {
+                continue;
+            };
+            let query = &buf[..n];
+            let Some((name, qtype, qend)) = parse_query(query) else {
+                continue;
+            };
+            let name = name.trim_end_matches('.').to_string();
+            let resp = if qtype == 28 {
+                // AAAA → NODATA (QR|RD|RA, RCODE 0, no answers).
+                build_response(query, qend, [0x81, 0x80], 0, &[])
+            } else if qtype == 1 && name == "allowed.test" {
+                let ip = if phase.load(Ordering::SeqCst) == 0 {
+                    ip_a
+                } else {
+                    ip_b
+                };
+                build_response(query, qend, [0x81, 0x80], 1, &a_record(ip, 1))
+            } else {
+                // NXDOMAIN (QR|RD|RA + RCODE 3).
+                build_response(query, qend, [0x81, 0x83], 0, &[])
+            };
+            let _ = sock.send_to(&resp, src);
+        }
+    });
+    Some(port)
+}
+
+/// **EX8b acceptance:** the DNS-informed dynamic egress allowlist proves three
+/// things from inside a third-party Extra's sandboxed session:
+///
+/// 1. **Allow:** an allowlisted hostname resolves through the in-netns filtering
+///    resolver and the guest connects to the resolved IP.
+/// 2. **Deny:** a non-allowlisted hostname returns `NXDOMAIN` (guest cannot
+///    resolve) AND a direct connect to a non-allowlisted IP is dropped
+///    (deny-by-default).
+/// 3. **CDN rotation (the load-bearing improvement over static EX8):** the
+///    upstream answer for the allowlisted hostname changes to a NEW IP;
+///    re-resolution admits it dynamically and the guest reaches the NEW IP,
+///    while the OLD IP falls out of the timeout set and becomes unreachable.
+#[test]
+fn verify_third_party_extra_dns_egress_allowlist_enforced() {
+    // ---- Self-gate on the capabilities the genuine enforcement needs. ----
+    if !binary_on_path("slirp4netns") {
+        skip_void!("slirp4netns not available — cannot exercise the sandbox egress uplink");
+    }
+    if !binary_on_path("nft") {
+        skip_void!("nft (nftables) not available — cannot install the dynamic egress allowlist");
+    }
+    let Some(curl) = curl_path() else {
+        skip_void!("curl not available — cannot probe reachability inside the sandbox");
+    };
+    let host_ips = host_ipv4_addrs();
+    if host_ips.len() < 2 {
+        skip_void!(&format!(
+            "need >=2 distinct non-loopback host IPv4 addresses for the DNS-informed \
+             allow/deny/rotation proof, found {host_ips:?}"
+        ));
+    }
+    let ip_a = host_ips[0];
+    let ip_b = host_ips[1];
+
+    // ---- Two backends on DISTINCT IPs but the SAME port, so `allowed.test`
+    // can rotate its single A answer between them. ----
+    let Some(backend_a) = spawn_backend_at(ip_a, 0) else {
+        skip_void!("could not bind backend A");
+    };
+    let shared_port = backend_a.port;
+    let Some(backend_b) = spawn_backend_at(ip_b, shared_port) else {
+        skip_void!("could not bind backend B on the shared port");
+    };
+    assert_ne!(
+        backend_a.ip, backend_b.ip,
+        "backends must be on distinct IPs"
+    );
+
+    // ---- The controlled upstream DNS stub + the rotation control endpoint. ----
+    let phase = Arc::new(AtomicU8::new(0));
+    let Some(stub_port) = spawn_stub_dns(ip_a, Arc::clone(&phase), ip_a, ip_b) else {
+        skip_void!("could not bind the stub upstream DNS server");
+    };
+    let Some((ctrl_port, ctrl_hits)) = spawn_control(ip_a, Arc::clone(&phase)) else {
+        skip_void!("could not bind the rotation control endpoint");
+    };
+
+    // Sanity: both backends reachable from the HOST before enforcement, so an
+    // in-sandbox failure is attributable to the firewall, not a dead listener.
+    for (ip, port) in [(ip_a, shared_port), (ip_b, shared_port)] {
+        let ok = StdCommand::new(&curl)
+            .args([
+                "-s",
+                "-o",
+                "/dev/null",
+                "--connect-timeout",
+                "2",
+                &format!("http://{ip}:{port}/"),
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(
+            ok,
+            "control: backend {ip}:{port} must be reachable from host"
+        );
+    }
+    backend_a.hits.store(0, Ordering::SeqCst);
+    backend_b.hits.store(0, Ordering::SeqCst);
+
+    // Element timeout floor (seconds) and the phase-3 wait that must exceed it
+    // so the OLD IP genuinely falls out of the dynamic set.
+    let min_ttl: u32 = 6;
+    let expiry_wait: u32 = 9;
+
+    let script = format!(
+        r#"
+set -u
+CURL="{curl}"
+AH="http://allowed.test:{port}/"
+DEN="http://denied.test:{port}/"
+IPA="http://{ip_a}:{port}/"
+IPB="http://{ip_b}:{port}/"
+CTRL="http://{ip_a}:{ctrl_port}/rotate"
+
+# --- Phase 1: allow. Allowlisted host resolves via the in-netns resolver and
+# is reachable (tolerating slirp/tap0 warmup). ---
+ok=0; i=0
+while [ "$i" -lt 60 ]; do
+    if "$CURL" -s -o /dev/null --connect-timeout 2 "$AH"; then ok=1; break; fi
+    i=$((i+1)); sleep 0.5
+done
+if [ "$ok" != 1 ]; then echo "EX8b-FAIL: allowed.test unreachable (phase1)" >&2; exit 10; fi
+
+# --- Phase 1: deny. Non-allowlisted host must NXDOMAIN (curl resolve failure). ---
+if "$CURL" -s -o /dev/null --connect-timeout 3 "$DEN"; then
+    echo "EX8b-FAIL: denied.test resolved/reachable — DNS filter not enforced" >&2; exit 11
+fi
+
+# --- Phase 1: deny-by-default. Direct connect to non-allowlisted IP_B blocked. ---
+if "$CURL" -s -o /dev/null --connect-timeout 3 "$IPB"; then
+    echo "EX8b-FAIL: non-allowlisted IP {ip_b} reachable — deny-by-default broken" >&2; exit 12
+fi
+
+# --- Rotate the upstream answer (allowed.test -> IP_B) via the control hit. ---
+if ! "$CURL" -s -o /dev/null --connect-timeout 3 "$CTRL"; then
+    echo "EX8b-FAIL: could not reach control endpoint to rotate" >&2; exit 13
+fi
+
+# --- Phase 2: CDN rotation. Re-resolution admits the NEW IP; guest reaches it. ---
+ok=0; i=0
+while [ "$i" -lt 20 ]; do
+    if "$CURL" -s -o /dev/null --connect-timeout 2 "$AH"; then ok=1; break; fi
+    i=$((i+1)); sleep 0.5
+done
+if [ "$ok" != 1 ]; then echo "EX8b-FAIL: allowed.test unreachable after rotation" >&2; exit 14; fi
+if ! "$CURL" -s -o /dev/null --connect-timeout 3 "$IPB"; then
+    echo "EX8b-FAIL: rotated-in IP {ip_b} not admitted to the dynamic set" >&2; exit 15
+fi
+
+# --- Phase 3: the OLD IP falls out after the timeout. Wait > element timeout
+# without re-resolving IP_A, refresh IP_B, then assert IP_A blocked. ---
+sleep {expiry_wait}
+"$CURL" -s -o /dev/null --connect-timeout 2 "$AH" || true   # refresh IP_B
+if "$CURL" -s -o /dev/null --connect-timeout 3 "$IPA"; then
+    echo "EX8b-FAIL: stale IP {ip_a} still reachable after timeout — set did not expire" >&2; exit 16
+fi
+if ! "$CURL" -s -o /dev/null --connect-timeout 3 "$IPB"; then
+    echo "EX8b-FAIL: current IP {ip_b} unreachable (phase3)" >&2; exit 17
+fi
+
+echo "EX8b-OK: allow + deny + CDN-rotation proven"
+exit 0
+"#,
+        curl = curl,
+        port = shared_port,
+        ip_a = ip_a,
+        ip_b = ip_b,
+        ctrl_port = ctrl_port,
+        expiry_wait = expiry_wait,
+    );
+
+    let config = ProcessConfig {
+        command: vec!["sh".to_string(), "-c".to_string(), script],
+        working_dir: None,
+        env: vec![(
+            "PATH".to_string(),
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
+        )],
+        tmpfs_size: None,
+        net_isolation: true,
+        allow_internet: true,
+        agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
+        allow_containers: false,
+        init_files: vec![],
+        // EX8b: the DNS-informed dynamic allowlist — declared HOST, not IPs.
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec!["allowed.test".to_string()],
+        // Forward allowed queries to the controlled stub instead of slirp's
+        // 10.0.2.3, so the upstream answer (and its rotation) is test-driven.
+        dns_upstream: Some(std::net::SocketAddr::from((ip_a, stub_port))),
+        dns_min_ttl_secs: Some(min_ttl),
+    };
+
+    let ns_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: false,
+        ipc_ns: false,
+        net_ns: true,
+        time_ns: false,
+        uid_map: None,
+        gid_map: None,
+    };
+
+    let manager = ProcessManager::with_config(config).with_namespace_config(ns_config);
+    let result = manager.exec_as_pid1();
+
+    assert!(
+        result.is_ok(),
+        "EX8b DNS-informed egress proof failed: the sandboxed session did not confirm \
+         allow + deny + CDN-rotation (exit != 0). ip_a={ip_a} ip_b={ip_b} port={shared_port} \
+         stub_port={stub_port} err={:?}",
+        result.err()
+    );
+
+    // The allowlisted host was reached at IP_A (phase 1) and, after rotation, at
+    // IP_B (phase 2/3); the control endpoint flipped the rotation exactly once.
+    assert!(
+        backend_a.hits.load(Ordering::SeqCst) >= 1,
+        "backend A (initial allowed IP) should have served >=1 request from the sandbox"
+    );
+    assert!(
+        backend_b.hits.load(Ordering::SeqCst) >= 1,
+        "backend B (rotated-in allowed IP) should have served >=1 request from the sandbox"
+    );
+    assert!(
+        ctrl_hits.load(Ordering::SeqCst) >= 1,
+        "the rotation control endpoint should have been hit from the sandbox"
     );
 }

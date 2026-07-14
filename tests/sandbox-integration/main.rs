@@ -74,6 +74,9 @@ async fn test_sandbox_integration() {
         allow_containers: false,
         init_files: vec![],
         egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
     };
 
     // Create filesystem configuration
@@ -235,6 +238,9 @@ async fn test_cgroups_integration() {
         allow_containers: false,
         init_files: vec![],
         egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
     };
 
     let mut sandbox = Sandbox::with_namespace_config(namespace_config)
@@ -575,6 +581,9 @@ async fn test_filesystem_isolation_overlay() {
         allow_containers: false,
         init_files: vec![],
         egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
     };
 
     let fs_config = FilesystemConfig {
@@ -723,6 +732,9 @@ async fn test_filesystem_isolation_readonly_mount() {
         allow_containers: false,
         init_files: vec![],
         egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
     };
 
     let fs_config = FilesystemConfig {
@@ -896,6 +908,9 @@ async fn test_init_files_visible_in_sandbox() {
         allow_containers: false,
         init_files: vec![(context_path.to_string(), context_content.to_string())],
         egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
     };
 
     let mut sandbox =
@@ -1022,6 +1037,9 @@ async fn test_init_files_do_not_shadow_host_run() {
         allow_containers: false,
         init_files: vec![(context_path.to_string(), context_content.to_string())],
         egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
     };
 
     let mut sandbox =

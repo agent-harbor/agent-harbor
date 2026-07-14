@@ -1327,46 +1327,6 @@ fn default_allow_kvm() -> bool {
     Path::new("/dev/kvm").exists()
 }
 
-/// EX8: resolve declared MCP egress hostnames to IP addresses for the per-host
-/// sandbox egress allowlist. Each host is resolved on the HOST (via the system
-/// resolver); the resulting IPs seed the deny-by-default nftables `output`
-/// chain inside the session's network namespace.
-///
-/// **Honest limitation.** Resolution is IP-based and happens once at launch, so
-/// (a) CDN IP rotation after launch is not tracked and (b) if the sandbox's
-/// in-namespace slirp4netns resolver returns a different address than the host
-/// resolver, the allowlist may under-admit. A hostname that fails to resolve
-/// contributes no IP (and, when it is the ONLY declared host, the caller fails
-/// closed by clamping network off). Duplicates are removed.
-#[cfg(target_os = "linux")]
-fn resolve_egress_allowlist_ips(hosts: &[String]) -> Vec<std::net::IpAddr> {
-    use std::net::ToSocketAddrs;
-
-    let mut ips: Vec<std::net::IpAddr> = Vec::new();
-    for host in hosts {
-        // Port 443 is arbitrary — only the resolved IPs are used, not the port.
-        match (host.as_str(), 443u16).to_socket_addrs() {
-            Ok(addrs) => {
-                for addr in addrs {
-                    let ip = addr.ip();
-                    if !ips.contains(&ip) {
-                        ips.push(ip);
-                    }
-                }
-            }
-            Err(error) => {
-                tracing::warn!(
-                    target: "ah::agent::extras",
-                    host = %host,
-                    error = %error,
-                    "EX8: failed to resolve declared MCP egress host to an IP"
-                );
-            }
-        }
-    }
-    ips
-}
-
 // Used by the Linux-only sandbox execution path (and unit tests); dead in the
 // non-Linux lib build.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -3159,16 +3119,18 @@ impl AgentStartArgs {
         // A third-party Extra set narrows network egress; this can only ever
         // narrow, never widen, the requested `--allow-network`.
         //
-        // Linux realizes the EX8 per-host allowlist (deny-by-default nftables
-        // `output` chain in the session netns), so a third-party set with
-        // declared `http`/`sse` MCP hosts keeps network on but restricted;
-        // `resolve_extras_egress` resolves those hosts to IPs and fails closed
-        // (clamps network off) if none resolve. Platforms without a per-host
-        // egress primitive (macOS: SBPL `network-outbound` is IP-literal, no
-        // SNI) collapse any restricted posture to the coarse clamp instead of
-        // faking per-host enforcement.
+        // Linux realizes the EX8b DNS-informed dynamic per-host allowlist
+        // (deny-by-default nftables `output` chain with dynamic timeout sets +
+        // an in-netns filtering DNS resolver in the session netns), so a
+        // third-party set with declared `http`/`sse` MCP hosts keeps network on
+        // but restricted to those hosts. `resolve_extras_egress` passes the HOST
+        // allowlist through (the in-netns resolver resolves them dynamically and
+        // tracks CDN rotation), rather than pre-resolving to static IPs.
+        // Platforms without a per-host egress primitive (macOS: SBPL
+        // `network-outbound` is IP-literal, no SNI) collapse any restricted
+        // posture to the coarse clamp instead of faking per-host enforcement.
         #[cfg(target_os = "linux")]
-        let (extras_effective_allow_network, extras_egress_allowlist_ips) =
+        let (extras_effective_allow_network, extras_egress_allowlist_hosts) =
             self.resolve_extras_egress(&extras_sandbox_posture);
         #[cfg(not(target_os = "linux"))]
         let extras_effective_allow_network = extras_sandbox_posture
@@ -3610,11 +3572,19 @@ impl AgentStartArgs {
                     agentfs_interpose_runtime_dir: None,
                     allow_containers: false, // Container workloads not configured for agent start
                     init_files: vec![],
-                    // EX8: deny-by-default per-host egress allowlist. Empty
-                    // unless a third-party Extra declared reachable MCP hosts;
-                    // when set, the sandbox installs an nftables `output` chain
-                    // in the session netns admitting only these IPs.
-                    egress_allowlist_ips: extras_egress_allowlist_ips.clone(),
+                    // EX8 static-IP fallback: unused on the EX8b path (the
+                    // dynamic host allowlist below supersedes it). Kept empty so
+                    // the sandbox takes the DNS-informed dynamic path.
+                    egress_allowlist_ips: Vec::new(),
+                    // EX8b: deny-by-default DNS-informed dynamic per-host egress
+                    // allowlist. Empty unless a third-party Extra declared
+                    // reachable MCP hosts; when set, the sandbox installs the
+                    // dynamic-set nftables `output` chain + an in-netns filtering
+                    // DNS resolver that admits only these hosts' resolved IPs
+                    // (tracking CDN rotation on every re-resolution).
+                    egress_allowlist_hosts: extras_egress_allowlist_hosts.clone(),
+                    dns_upstream: None,
+                    dns_min_ttl_secs: None,
                 };
 
                 sandbox = sandbox.with_process_config(process_config);
@@ -4977,44 +4947,35 @@ impl AgentStartArgs {
         Ok((Some(ExtrasTeardownGuard::new(&materialized)), posture))
     }
 
-    /// EX8: compute the effective `allow_network` and the resolved per-host
-    /// egress allowlist IPs for a Linux launch from the trust-tier posture.
+    /// EX8b: compute the effective `allow_network` and the per-host egress
+    /// **host allowlist** for a Linux launch from the trust-tier posture.
     ///
     /// - No per-host allowlist ⇒ `(posture.effective_allow_network(requested), [])`
     ///   (first-party unrestricted; a hostless third-party set keeps the coarse
     ///   clamp inside the posture).
-    /// - A per-host allowlist ⇒ resolve the declared hosts to IPs. If at least
-    ///   one resolves, keep network on and return those IPs (the nftables
-    ///   `output` chain restricts egress to them). If NONE resolve, **fail
-    ///   closed**: clamp network off rather than run unrestricted.
+    /// - A per-host allowlist ⇒ keep network on and pass the declared HOSTS
+    ///   through. Unlike EX8, the launch does **not** pre-resolve them to static
+    ///   IPs: the in-netns filtering DNS resolver resolves them dynamically at
+    ///   session time and tracks CDN rotation on every re-resolution. Deny-by-
+    ///   default still holds — a host that never resolves is simply never
+    ///   reachable (no launch-time clamp needed).
     #[cfg(target_os = "linux")]
     fn resolve_extras_egress(
         &self,
         posture: &crate::agent::extras_launch::ExtrasSandboxPosture,
-    ) -> (bool, Vec<std::net::IpAddr>) {
+    ) -> (bool, Vec<String>) {
         let requested = self.allow_network.unwrap_or(false);
         let effective = posture.effective_allow_network(requested);
         if !effective || posture.egress_hosts.is_empty() {
             return (effective, Vec::new());
         }
-        let ips = resolve_egress_allowlist_ips(&posture.egress_hosts);
-        if ips.is_empty() {
-            tracing::warn!(
-                target: "ah::agent::extras",
-                hosts = ?posture.egress_hosts,
-                "EX8: no declared MCP egress host resolved to an IP; clamping \
-                 allow_network=false (deny-by-default) rather than running unrestricted"
-            );
-            (false, Vec::new())
-        } else {
-            tracing::info!(
-                target: "ah::agent::extras",
-                hosts = ?posture.egress_hosts,
-                allow_ips = ?ips,
-                "EX8: restricting session egress to the declared MCP host IP(s)"
-            );
-            (true, ips)
-        }
+        tracing::info!(
+            target: "ah::agent::extras",
+            hosts = ?posture.egress_hosts,
+            "EX8b: restricting session egress to the declared MCP host(s) via the \
+             in-netns filtering DNS resolver (dynamic allowlist, CDN-rotation aware)"
+        );
+        (true, posture.egress_hosts.clone())
     }
 
     /// Resolve every credential target the resolved Extras declare from the
