@@ -317,6 +317,13 @@ colored = "2.1"
 config-core = { workspace = true }
 crossterm = { workspace = true }
 dirs = { workspace = true }
+# EX4 D2: the launch-time Extras keychain injector stores `inject_as =
+# { keychain = … }` secrets in the OS keystore when a default store is reachable,
+# reusing the same pure `keyring-core` API `ah-vault` uses for its OS-keystore
+# unlock backend. Pinned to `ah-vault`'s existing version so no new lockfile
+# entry is introduced; without a store installed it falls back to a file-backed
+# session keystore under the isolated home.
+keyring-core = "1.0"
 
 # SSZ serialization (matching agentfs-proto)
 ethereum_ssz = { workspace = true }

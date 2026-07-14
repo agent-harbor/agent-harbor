@@ -422,6 +422,21 @@ impl ExtraManifest {
                     self.name, target
                 )));
             }
+            // A `file` inject target names a sandbox-relative path the launch-time
+            // injector writes the decrypted secret to (under the isolated home).
+            // Enforce the same path-traversal discipline as skill payloads so a
+            // manifest cannot declare a target that would escape the sandbox into
+            // the repo tree or an absolute location — rejected at parse time
+            // (fail-closed at the earliest point), not only at injection.
+            if let InjectTarget::File(path) = &credential.inject_as {
+                validate_relative_payload_path(
+                    &format!(
+                        "extra '{}': credential '{}' file inject_as path",
+                        self.name, credential.name
+                    ),
+                    path,
+                )?;
+            }
         }
 
         let mut plugin_names = HashSet::new();

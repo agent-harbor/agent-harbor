@@ -127,6 +127,39 @@ inject_as = {{ env = "TOKEN" }}
         );
         Extra::from_str(&good).unwrap_or_else(|e| panic!("kind {kind} must parse: {e}"));
     }
+
+    // --- Rejection path 3: a `file` inject target that escapes the sandbox. ---
+    // The launch-time File injector writes under the isolated home; a manifest
+    // must not declare a target that traverses out of the sandbox (a `..`
+    // component or an absolute path). These are rejected at parse time.
+    for bad_path in ["../../etc/evil", "/etc/passwd", "a/../../escape"] {
+        let escaping = format!(
+            "name = \"escaping-file-cred\"\nversion = \"1.0.0\"\n\
+             description = \"file inject target escaping the sandbox\"\n\n\
+             [[credentials]]\nname = \"leak\"\nkind = \"api_key\"\n\
+             inject_as = {{ file = \"{bad_path}\" }}\n"
+        );
+        let err = Extra::from_str(&escaping).expect_err(&format!(
+            "escaping file target '{bad_path}' must be rejected"
+        ));
+        assert!(
+            matches!(err, ExtraError::Validation(_)),
+            "escaping file target '{bad_path}' must be a validation error, got: {err}"
+        );
+    }
+
+    // Sanity: a well-formed sandbox-relative `file` target is accepted.
+    let ok_file = r#"
+name = "ok-file-cred"
+version = "1.0.0"
+description = "sandbox-relative file target"
+
+[[credentials]]
+name = "c"
+kind = "api_key"
+inject_as = { file = "secrets/token" }
+"#;
+    Extra::from_str(ok_file).expect("a sandbox-relative file target must parse");
 }
 
 /// `load_extra(path)` reads the fixture directory's `extra.toml` + payload into

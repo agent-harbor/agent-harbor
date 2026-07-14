@@ -36,7 +36,7 @@
 //! `specs/Public/Extras.milestones.org`.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use ah_agents::extras_translate::{
     self, EXTRA_CREDENTIAL_ENV_PLACEHOLDER_PREFIX, MaterializedArtifact, TranslationOutcome,
@@ -173,6 +173,11 @@ pub struct MaterializedLaunch {
     pub root: PathBuf,
     /// The native artifacts written to disk.
     pub artifacts: Vec<MaterializedArtifact>,
+    /// Secrets materialized at launch for `file` / `keychain` inject targets,
+    /// recorded so the session-lifetime teardown removes them on exit. Empty
+    /// after [`materialize_and_apply`] alone; populated by the injection step in
+    /// [`materialize_apply_and_inject`].
+    pub injected_secrets: Vec<InjectedSecret>,
     /// Honest diagnostics for pieces the target agent could not host.
     pub unsupported: Vec<String>,
 }
@@ -181,11 +186,13 @@ pub struct MaterializedLaunch {
 /// native artifacts under `root` (the local executor), and fold their skill /
 /// MCP / credential-placeholder contributions into `config`.
 ///
-/// Credential injection targets other than `env` (`keychain` / `file`) have no
-/// launch-time injector yet; rather than silently dropping the secret this
-/// **fails closed** with an honest diagnostic naming the Extra + target, so a
-/// launch never proceeds with a credential the agent was promised but did not
-/// receive.
+/// This step materializes only the non-secret native artifacts (skill files,
+/// MCP config) and folds the `inject_as = { env = … }` credential placeholders
+/// into `config`. The **secret material** for every credential target — env,
+/// `file`, and `keychain` — is resolved from the vault by the injection step
+/// ([`inject_credentials`], run via [`materialize_apply_and_inject`]), so no
+/// secret is touched here and a translation/confinement failure leaves a clean
+/// tree.
 pub fn materialize_and_apply(
     resolved: &[ResolvedExtra],
     agent: AgentSoftware,
@@ -197,35 +204,6 @@ pub fn materialize_and_apply(
         .iter()
         .map(|item| extras_translate::ExtraSource::new(&item.extra, &item.dir))
         .collect();
-
-    // Reject unsupported credential inject targets *before* materializing, so a
-    // fail-closed launch leaves nothing on disk.
-    let mut unsupported_targets: Vec<String> = Vec::new();
-    for item in resolved {
-        for credential in &item.extra.manifest.credentials {
-            match &credential.inject_as {
-                InjectTarget::Env(_) => {}
-                InjectTarget::Keychain(name) => unsupported_targets.push(format!(
-                    "extra '{}' credential '{}' requests keychain injection ('{}'), which the \
-                     launch-time injector does not yet support",
-                    item.reference, credential.name, name
-                )),
-                InjectTarget::File(path) => unsupported_targets.push(format!(
-                    "extra '{}' credential '{}' requests file injection ('{}'), which the \
-                     launch-time injector does not yet support",
-                    item.reference, credential.name, path
-                )),
-            }
-        }
-    }
-    if !unsupported_targets.is_empty() {
-        bail!(
-            "refusing to launch: {} credential injection target(s) are not supported at launch \
-             (fail-closed rather than silently dropped): {}",
-            unsupported_targets.len(),
-            unsupported_targets.join("; ")
-        );
-    }
 
     let outcome = extras_translate::translate(&sources, agent, version)
         .with_context(|| format!("translating {} Extra(s) for {agent:?}", resolved.len()))?;
@@ -247,6 +225,7 @@ pub fn materialize_and_apply(
         outcome,
         root: root.to_path_buf(),
         artifacts,
+        injected_secrets: Vec::new(),
         unsupported,
     })
 }
@@ -498,35 +477,44 @@ pub fn trust_tier_for_launch(
 /// [`MaterializedLaunch`] and arms the session-lifetime [`ExtrasTeardownGuard`].
 ///
 /// `inject` receives the launch config (with the folded-in
-/// `ah-extra-credential:<name>` env placeholders) and resolves them from the
-/// vault; it returns the number of placeholders injected, or fails closed.
+/// `ah-extra-credential:<name>` env placeholders) and resolves every credential
+/// target from the vault: it replaces the env placeholders, writes `file`
+/// targets, and stores `keychain` targets, returning the [`CredentialInjection`]
+/// (whose materialized secrets are recorded here for teardown), or fails closed.
+/// On its own failure the injector removes any secret it already materialized,
+/// so a fail-closed injection never leaves a secret behind.
 pub fn materialize_apply_and_inject(
     resolved: &[ResolvedExtra],
     agent: AgentSoftware,
     version: &str,
     root: &Path,
     config: &mut AgentLaunchConfig,
-    inject: impl FnOnce(&mut AgentLaunchConfig) -> Result<usize>,
+    inject: impl FnOnce(&mut AgentLaunchConfig) -> Result<CredentialInjection>,
 ) -> Result<MaterializedLaunch> {
-    let materialized = materialize_and_apply(resolved, agent, version, root, config)?;
+    let mut materialized = materialize_and_apply(resolved, agent, version, root, config)?;
 
-    if let Err(error) = inject(config) {
-        // Injection failed after materialization: remove the just-materialized
-        // artifacts before bubbling the error, so the fail-closed launch leaves
-        // a clean tree (no stale skill / MCP files persist to session teardown).
-        if let Err(teardown_error) =
-            extras_translate::teardown(&materialized.outcome, &materialized.root)
-        {
-            tracing::warn!(
-                target: "ah::agent::extras",
-                error = %teardown_error,
-                "Failed to tear down materialized artifacts after a credential-injection failure"
-            );
+    match inject(config) {
+        Ok(injection) => {
+            materialized.injected_secrets = injection.secrets;
+            Ok(materialized)
         }
-        return Err(error);
+        Err(error) => {
+            // Injection failed after materialization: remove the just-materialized
+            // artifacts before bubbling the error, so the fail-closed launch leaves
+            // a clean tree (no stale skill / MCP files persist to session teardown).
+            // The injector already removed any secret it partially materialized.
+            if let Err(teardown_error) =
+                extras_translate::teardown(&materialized.outcome, &materialized.root)
+            {
+                tracing::warn!(
+                    target: "ah::agent::extras",
+                    error = %teardown_error,
+                    "Failed to tear down materialized artifacts after a credential-injection failure"
+                );
+            }
+            Err(error)
+        }
     }
-
-    Ok(materialized)
 }
 
 /// Resolve every `ah-extra-credential:<name>` placeholder in `config.env_vars`
@@ -604,6 +592,348 @@ fn open_service_secret_by_name(vault: &mut Vault, name: &str) -> Result<String> 
     }
 }
 
+// --------------------------------------------------------------------------
+// File / keychain credential injection (D2)
+// --------------------------------------------------------------------------
+
+/// The `keyring` service name under which the launch-time keychain injector
+/// stores `inject_as = { keychain = … }` Extra secrets in the OS keystore.
+/// Distinct from `ah-vault`'s `agent-harbor-vault` service so Extra session
+/// secrets never collide with the vault's own RUK entries.
+const EXTRAS_KEYCHAIN_SERVICE: &str = "agent-harbor-extras-session";
+
+/// A secret materialized at launch for a `file` or `keychain` inject target,
+/// recorded so the session-lifetime teardown removes it on exit. The secret
+/// bytes live **only** in the isolated session home (a file, mode 0600) or the
+/// OS/session keystore — never in the repo working copy — and never persist past
+/// the session.
+#[derive(Debug, Clone)]
+pub enum InjectedSecret {
+    /// `inject_as = { file = … }`: the secret written to a sandbox-relative file
+    /// under the isolated home at mode 0600. Torn down by removing the file.
+    File {
+        /// The absolute path written under the isolated home.
+        path: PathBuf,
+    },
+    /// `inject_as = { keychain = … }`: the secret stored in the real OS keystore
+    /// via `keyring-core` under `(service, entry)`. Torn down by deleting the
+    /// keystore credential.
+    OsKeychain {
+        /// The keystore service name.
+        service: String,
+        /// The keystore entry (user) name.
+        entry: String,
+    },
+    /// `inject_as = { keychain = … }` fallback when no OS keystore is reachable:
+    /// the secret stored in a file-backed **session keystore** under the isolated
+    /// home at mode 0600. Torn down by removing the file.
+    SessionKeystore {
+        /// The declared keychain entry name.
+        entry: String,
+        /// The absolute path of the backing file under the isolated home.
+        path: PathBuf,
+    },
+}
+
+/// The outcome of the launch-time credential injection step.
+#[derive(Debug, Default)]
+pub struct CredentialInjection {
+    /// Number of `inject_as = { env = … }` placeholders resolved from the vault
+    /// into `config.env_vars`.
+    pub env_injected: usize,
+    /// Secrets materialized for `file` / `keychain` targets, recorded for the
+    /// session-lifetime teardown.
+    pub secrets: Vec<InjectedSecret>,
+}
+
+/// Resolve **every** credential target the resolved Extras declare from the
+/// (unlocked) vault, fail-closed:
+///
+/// - `inject_as = { env = NAME }` — replace the `ah-extra-credential:<name>`
+///   placeholder folded into `config.env_vars` with the decrypted secret
+///   ([`resolve_credential_placeholders`]).
+/// - `inject_as = { file = PATH }` — write the decrypted secret to a
+///   sandbox-relative file under the isolated home (`config.home_dir`) at mode
+///   0600. The path is validated to stay under the isolated home; a `..` /
+///   absolute path that would escape into the repo tree is refused.
+/// - `inject_as = { keychain = ENTRY }` — store the decrypted secret in the OS
+///   keystore when one is reachable, else a file-backed session keystore under
+///   the isolated home (mode 0600). Never a silent no-op.
+///
+/// Every `file` / `keychain` secret materialized is returned in
+/// [`CredentialInjection::secrets`] so the caller records it for teardown. If any
+/// target fails (missing/ambiguous vault secret, an unwritable path, …) the
+/// injector removes every secret it had already materialized in this call before
+/// returning the error, so a fail-closed injection leaves nothing behind.
+pub fn inject_credentials(
+    resolved: &[ResolvedExtra],
+    config: &mut AgentLaunchConfig,
+    vault: &mut Vault,
+) -> Result<CredentialInjection> {
+    // Env placeholders first (in-memory only; nothing to unwind on later error).
+    let env_injected = resolve_credential_placeholders(config, vault)?;
+
+    let home_dir = config.home_dir.clone();
+    let keychain = SessionKeychain::for_session(&home_dir);
+    let mut secrets: Vec<InjectedSecret> = Vec::new();
+
+    // Materialize file/keychain targets; on the first error, unwind everything
+    // we already wrote so a fail-closed injection persists no secret.
+    let result = (|| -> Result<()> {
+        for item in resolved {
+            for credential in &item.extra.manifest.credentials {
+                match &credential.inject_as {
+                    // Handled by resolve_credential_placeholders above.
+                    InjectTarget::Env(_) => {}
+                    InjectTarget::File(rel_path) => {
+                        let secret = open_service_secret_by_name(vault, &credential.name)?;
+                        let injected = inject_file_secret(&home_dir, rel_path, secret.as_bytes())
+                            .with_context(|| {
+                            format!(
+                                "injecting extra '{}' credential '{}' into sandbox file '{}'",
+                                item.reference, credential.name, rel_path
+                            )
+                        })?;
+                        secrets.push(injected);
+                    }
+                    InjectTarget::Keychain(entry) => {
+                        let secret = open_service_secret_by_name(vault, &credential.name)?;
+                        let injected =
+                            keychain.store(entry, secret.as_bytes()).with_context(|| {
+                                format!(
+                                    "injecting extra '{}' credential '{}' into keychain entry '{}'",
+                                    item.reference, credential.name, entry
+                                )
+                            })?;
+                        secrets.push(injected);
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(error) = result {
+        for secret in &secrets {
+            if let Err(teardown_error) = teardown_injected_secret(secret) {
+                tracing::warn!(
+                    target: "ah::agent::extras",
+                    error = %teardown_error,
+                    "Failed to remove a partially-injected secret while failing an injection closed"
+                );
+            }
+        }
+        return Err(error);
+    }
+
+    Ok(CredentialInjection {
+        env_injected,
+        secrets,
+    })
+}
+
+/// Write a decrypted secret to a sandbox-relative `file` inject target under the
+/// isolated home, at mode 0600, returning the recorded [`InjectedSecret`].
+///
+/// The target is resolved with the same path-traversal discipline as EX0's
+/// payload loader: a `..` component, an absolute path, or a Windows prefix is
+/// refused so the secret can never escape the isolated home into the repo tree.
+fn inject_file_secret(home_dir: &Path, rel_path: &str, secret: &[u8]) -> Result<InjectedSecret> {
+    let target = resolve_sandbox_relative_path(home_dir, rel_path)?;
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating sandbox secret directory {}", parent.display()))?;
+    }
+    write_secret_file(&target, secret)
+        .with_context(|| format!("writing sandbox secret file {}", target.display()))?;
+    Ok(InjectedSecret::File { path: target })
+}
+
+/// Resolve `rel_path` under `home_dir`, refusing any component that would escape
+/// the isolated home (absolute path, `..`, or a filesystem prefix). Mirrors
+/// `ah_extras`'s `validate_relative_payload_path` traversal discipline.
+fn resolve_sandbox_relative_path(home_dir: &Path, rel_path: &str) -> Result<PathBuf> {
+    if rel_path.trim().is_empty() {
+        bail!("file inject target must be a non-empty sandbox-relative path");
+    }
+    if rel_path.contains('\\') {
+        bail!(
+            "file inject target '{rel_path}' must use POSIX '/' separators and stay under the \
+             isolated home"
+        );
+    }
+    let mut has_normal = false;
+    for component in Path::new(rel_path).components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => bail!(
+                "refusing to inject: file inject target '{rel_path}' must stay under the isolated \
+                 home and must not contain absolute paths or '..' components (fail-closed, no \
+                 secret written)"
+            ),
+        }
+    }
+    if !has_normal {
+        bail!("file inject target '{rel_path}' must name a file under the isolated home");
+    }
+    Ok(home_dir.join(rel_path))
+}
+
+/// Write `secret` to `path`, creating/truncating it with owner-only (0600)
+/// permissions on Unix. On non-Unix the file is written without a POSIX mode
+/// (the platform ACL governs access); the isolated home already confines it.
+fn write_secret_file(path: &Path, secret: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(secret)?;
+        // A pre-existing file keeps its old mode through `.mode()` on open, so
+        // set it explicitly to guarantee 0600 regardless of prior state.
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, secret)?;
+        Ok(())
+    }
+}
+
+/// The session-scoped secret store backing `inject_as = { keychain = … }`.
+///
+/// Prefers the **real OS keystore** (`keyring-core`, the same API `ah-vault`
+/// uses) when a default store is installed and a round-trip probe succeeds;
+/// otherwise falls back to a **file-backed session keystore** under the isolated
+/// home. Both are session-scoped and torn down on exit — never a silent no-op.
+pub enum SessionKeychain {
+    /// A reachable OS keystore (macOS Keychain / Secret Service / Credential
+    /// Manager / kernel keyring) via `keyring-core`.
+    Os,
+    /// No OS keystore reachable: a file-backed keystore rooted at `dir`
+    /// (`<home>/.ah/session-keychain`).
+    File {
+        /// The directory session keystore entries are written under.
+        dir: PathBuf,
+    },
+}
+
+impl SessionKeychain {
+    /// Select the backend for this session: the OS keystore when reachable, else
+    /// a file-backed keystore under `home_dir`.
+    pub fn for_session(home_dir: &Path) -> Self {
+        if os_keystore_reachable() {
+            tracing::debug!(
+                target: "ah::agent::extras",
+                "Extras keychain injector using the OS keystore backend"
+            );
+            SessionKeychain::Os
+        } else {
+            let dir = home_dir.join(".ah").join("session-keychain");
+            tracing::debug!(
+                target: "ah::agent::extras",
+                dir = %dir.display(),
+                "No OS keystore reachable; Extras keychain injector using the file-backed session \
+                 keystore fallback under the isolated home"
+            );
+            SessionKeychain::File { dir }
+        }
+    }
+
+    /// Store `secret` under `entry`, returning the recorded [`InjectedSecret`].
+    pub fn store(&self, entry: &str, secret: &[u8]) -> Result<InjectedSecret> {
+        match self {
+            SessionKeychain::Os => {
+                let keyring_entry = keyring_core::Entry::new(EXTRAS_KEYCHAIN_SERVICE, entry)
+                    .map_err(|e| anyhow!("opening OS keystore entry '{entry}': {e}"))?;
+                keyring_entry
+                    .set_secret(secret)
+                    .map_err(|e| anyhow!("storing secret in OS keystore entry '{entry}': {e}"))?;
+                Ok(InjectedSecret::OsKeychain {
+                    service: EXTRAS_KEYCHAIN_SERVICE.to_string(),
+                    entry: entry.to_string(),
+                })
+            }
+            SessionKeychain::File { dir } => {
+                std::fs::create_dir_all(dir).with_context(|| {
+                    format!("creating session keystore directory {}", dir.display())
+                })?;
+                let path = dir.join(session_keystore_filename(entry));
+                write_secret_file(&path, secret).with_context(|| {
+                    format!("writing session keystore entry to {}", path.display())
+                })?;
+                Ok(InjectedSecret::SessionKeystore {
+                    entry: entry.to_string(),
+                    path,
+                })
+            }
+        }
+    }
+}
+
+/// A filesystem-safe, collision-free filename for a session-keystore entry: the
+/// lowercase hex encoding of the entry's UTF-8 bytes with a `.secret` suffix
+/// (the entry name may contain characters that are not valid path components).
+/// Hex is injective, so distinct entries never collide on one path.
+fn session_keystore_filename(entry: &str) -> String {
+    let mut name = String::with_capacity(entry.len() * 2 + 7);
+    for byte in entry.as_bytes() {
+        name.push_str(&format!("{byte:02x}"));
+    }
+    name.push_str(".secret");
+    name
+}
+
+/// Whether a usable OS keystore is currently reachable: a default `keyring-core`
+/// store must be installed and accept a throwaway round-trip. Mirrors
+/// `ah-vault`'s `os_keychain_available`, but on the Extras service so it never
+/// touches a vault entry. A misconfigured / absent store reports unavailable so
+/// the injector falls back to the file-backed session keystore rather than
+/// failing the launch.
+fn os_keystore_reachable() -> bool {
+    let probe_entry = match keyring_core::Entry::new(EXTRAS_KEYCHAIN_SERVICE, "ah-extras-probe") {
+        Ok(entry) => entry,
+        Err(_) => return false,
+    };
+    let probe = b"ah-extras-probe";
+    if probe_entry.set_secret(probe).is_err() {
+        return false;
+    }
+    let ok = probe_entry.get_secret().map(|value| value == probe).unwrap_or(false);
+    let _ = probe_entry.delete_credential();
+    ok
+}
+
+/// Remove a materialized [`InjectedSecret`] (a file, an OS keystore entry, or a
+/// session keystore file). Missing artifacts are ignored so teardown is safe to
+/// run twice.
+fn teardown_injected_secret(secret: &InjectedSecret) -> Result<()> {
+    match secret {
+        InjectedSecret::File { path } | InjectedSecret::SessionKeystore { path, .. } => {
+            if path.exists() {
+                std::fs::remove_file(path)
+                    .with_context(|| format!("removing injected secret file {}", path.display()))?;
+            }
+            Ok(())
+        }
+        InjectedSecret::OsKeychain { service, entry } => {
+            let keyring_entry = keyring_core::Entry::new(service, entry)
+                .map_err(|e| anyhow!("opening OS keystore entry '{entry}' for teardown: {e}"))?;
+            match keyring_entry.delete_credential() {
+                Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
+                Err(e) => Err(anyhow!("deleting OS keystore entry '{entry}': {e}")),
+            }
+        }
+    }
+}
+
 /// RAII guard that tears down materialized Extra artifacts when dropped
 /// (session end), mirroring the sudo-broker guard. Secret exposure ends when the
 /// child env exits; this removes the on-disk skill/MCP artifacts so no stale
@@ -623,6 +953,9 @@ fn open_service_secret_by_name(vault: &mut Vault, name: &str) -> Result<String> 
 pub struct ExtrasTeardownGuard {
     outcome: TranslationOutcome,
     root: PathBuf,
+    /// The `file` / `keychain` secrets injected at launch, removed alongside the
+    /// native artifacts so no secret persists past the session.
+    injected_secrets: Vec<InjectedSecret>,
     /// Set once the artifacts have been removed (by an explicit
     /// [`teardown_now`](Self::teardown_now) or a prior [`Drop`]), so teardown
     /// runs at most once.
@@ -635,11 +968,12 @@ impl ExtrasTeardownGuard {
         Self {
             outcome: materialized.outcome.clone(),
             root: materialized.root.clone(),
+            injected_secrets: materialized.injected_secrets.clone(),
             torn_down: false,
         }
     }
 
-    /// Remove the materialized artifacts now, idempotently.
+    /// Remove the materialized artifacts and injected secrets now, idempotently.
     ///
     /// Called explicitly before an `exec`/`std::process::exit()` that would
     /// otherwise bypass [`Drop`] on the foreground launch path. After this the
@@ -650,11 +984,11 @@ impl ExtrasTeardownGuard {
             return;
         }
         self.torn_down = true;
-        Self::run_teardown(&self.outcome, &self.root);
+        Self::run_teardown(&self.outcome, &self.root, &self.injected_secrets);
     }
 
     /// Shared teardown body for the explicit and `Drop` paths.
-    fn run_teardown(outcome: &TranslationOutcome, root: &Path) {
+    fn run_teardown(outcome: &TranslationOutcome, root: &Path, secrets: &[InjectedSecret]) {
         match extras_translate::teardown(outcome, root) {
             Ok(removed) => tracing::info!(
                 target: "ah::agent::extras",
@@ -667,6 +1001,27 @@ impl ExtrasTeardownGuard {
                 "Extras teardown failed to remove materialized artifacts"
             ),
         }
+        // Remove the injected file/keychain secrets so none persists past the
+        // session, even if the native-artifact teardown above hit an error.
+        let mut removed_secrets = 0usize;
+        for secret in secrets {
+            match teardown_injected_secret(secret) {
+                Ok(()) => removed_secrets += 1,
+                Err(error) => tracing::warn!(
+                    target: "ah::agent::extras",
+                    error = %error,
+                    "Extras teardown failed to remove an injected credential secret"
+                ),
+            }
+        }
+        if !secrets.is_empty() {
+            tracing::info!(
+                target: "ah::agent::extras",
+                removed = removed_secrets,
+                total = secrets.len(),
+                "Extras teardown removed injected credential secrets"
+            );
+        }
     }
 }
 
@@ -678,7 +1033,7 @@ impl Drop for ExtrasTeardownGuard {
             return;
         }
         self.torn_down = true;
-        Self::run_teardown(&self.outcome, &self.root);
+        Self::run_teardown(&self.outcome, &self.root, &self.injected_secrets);
     }
 }
 
@@ -1256,39 +1611,338 @@ mod tests {
         );
     }
 
-    /// A file/keychain injection target fails closed rather than silently
-    /// dropping the credential.
-    #[test]
-    fn test_unsupported_inject_target_fails_closed() {
-        let temp = tempfile::TempDir::new().unwrap();
-        let dir = temp.path().join("file-cred");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("extra.toml"),
-            "name = \"file-cred\"\nversion = \"1.0.0\"\ndescription = \"file target\"\n\n\
-             [[credentials]]\nname = \"file-pat\"\nkind = \"api_key\"\ninject_as = { file = \"secrets/token\" }\n",
-        )
+    /// Build a temp vault holding one sealed service credential whose payload
+    /// `name` matches `cred_name` and whose `secret` is `secret`. Returns the
+    /// vault directory (open + unlock with `passphrase` to read it).
+    fn temp_vault_with_secret(
+        root: &Path,
+        passphrase: &str,
+        cred_name: &str,
+        service: &str,
+        secret: &str,
+    ) -> PathBuf {
+        let vault_dir = root.join("vault");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        let mut vault = Vault::open(&vault_dir);
+        vault.create(passphrase).unwrap();
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "name": cred_name,
+            "service": service,
+            "kind": "bearer_token",
+            "secret": secret,
+        }))
         .unwrap();
+        vault.seal_service_credential(cred_name, service, &payload).unwrap();
+        vault_dir
+    }
+
+    /// A manifest declaring a single credential injected into `inject_as`.
+    fn single_credential_manifest(name: &str, cred: &str, inject_as: &str) -> String {
+        format!(
+            "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"single cred\"\n\n\
+             [[credentials]]\nname = \"{cred}\"\nkind = \"bearer_token\"\ninject_as = {inject_as}\n"
+        )
+    }
+
+    fn resolved_from_manifest(dir: PathBuf, reference: &str, manifest: &str) -> ResolvedExtra {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("extra.toml"), manifest).unwrap();
         let extra = load_extra(&dir).unwrap();
-        let resolved = vec![ResolvedExtra {
-            reference: "file-cred".to_string(),
+        ResolvedExtra {
+            reference: reference.to_string(),
             extra,
             dir,
-        }];
-        let root = temp.path().join("workdir");
-        std::fs::create_dir_all(&root).unwrap();
-        let mut config = AgentLaunchConfig::new(&root);
-        let err = materialize_and_apply(
+        }
+    }
+
+    /// The real File injector: an `inject_as = { file = … }` credential writes the
+    /// decrypted vault secret to the declared path resolved WITHIN the isolated
+    /// home (mode 0600), never into the repo tree; teardown removes it.
+    #[test]
+    fn test_file_inject_target_materializes_and_tears_down() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let secret = "figd_FILE-SECRET-do-not-leak-4242";
+        let vault_dir =
+            temp_vault_with_secret(temp.path(), "file-test-pass", "file-pat", "figma", secret);
+
+        let resolved = vec![resolved_from_manifest(
+            temp.path().join("extras").join("file-cred"),
+            "file-cred",
+            &single_credential_manifest(
+                "file-cred",
+                "file-pat",
+                "{ file = \"secrets/api-token\" }",
+            ),
+        )];
+
+        // Isolated home (secrets land here) is distinct from the repo working dir.
+        let isolated_home = temp.path().join("home");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&isolated_home).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let mut config = AgentLaunchConfig::new(&isolated_home);
+        config.working_dir = repo.clone();
+
+        let mut vault = Vault::open(&vault_dir);
+        vault.unlock("file-test-pass").unwrap();
+
+        let materialized = materialize_apply_and_inject(
             &resolved,
             AgentSoftware::Claude,
             "Claude Code 2.1.137",
-            &root,
+            &repo,
             &mut config,
+            |config| inject_credentials(&resolved, config, &mut vault),
         )
-        .expect_err("file inject target must fail closed");
-        assert!(format!("{err:#}").contains("file injection"));
-        // Nothing was materialized on the fail-closed path.
-        assert!(!root.join(".mcp.json").exists());
+        .unwrap();
+
+        // The secret was written UNDER the isolated home at the declared path.
+        let secret_path = isolated_home.join("secrets").join("api-token");
+        assert!(secret_path.is_file(), "file inject target materialized");
+        assert_eq!(
+            std::fs::read_to_string(&secret_path).unwrap(),
+            secret,
+            "the injected file holds the real decrypted secret bytes"
+        );
+        assert_eq!(
+            materialized.injected_secrets.len(),
+            1,
+            "the injected file secret is recorded for teardown"
+        );
+
+        // Mode 0600 on Unix (owner-only).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&secret_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "the injected secret file is owner-only (0600)");
+        }
+
+        // The secret is NOT in the repo tree: the repo working copy stays clean,
+        // and no `secrets/api-token` was written under it.
+        assert!(
+            !repo.join("secrets").join("api-token").exists(),
+            "the secret never lands in the repo working copy"
+        );
+        let repo_entries: Vec<_> =
+            std::fs::read_dir(&repo).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert!(
+            repo_entries.is_empty(),
+            "repo tree is clean: {repo_entries:?}"
+        );
+
+        // Teardown removes the injected secret.
+        {
+            let _guard = ExtrasTeardownGuard::new(&materialized);
+        }
+        assert!(
+            !secret_path.exists(),
+            "teardown removed the injected secret file"
+        );
+    }
+
+    /// A `file` inject target that would traverse OUT of the isolated home is
+    /// refused fail-closed, and no secret is written.
+    #[test]
+    fn test_file_inject_target_rejects_traversal() {
+        // `resolve_sandbox_relative_path` is the security boundary; parse-time
+        // validation also rejects these, so exercise the injector helper directly.
+        let temp = tempfile::TempDir::new().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        for bad in ["../escape", "/etc/passwd", "a/../../escape"] {
+            let err = inject_file_secret(&home, bad, b"SECRET")
+                .expect_err("a traversing file target must be refused");
+            assert!(
+                format!("{err:#}").contains("stay under the isolated home")
+                    || format!("{err:#}").contains("sandbox-relative"),
+                "traversal '{bad}' refused with an honest diagnostic: {err:#}"
+            );
+        }
+        // Nothing escaped: no file was created outside the isolated home.
+        assert!(!temp.path().join("escape").exists());
+    }
+
+    /// The real keychain injector end-to-end through `inject_credentials`: a
+    /// `inject_as = { keychain = … }` credential stores the decrypted vault
+    /// secret in the session keystore (OS keystore when reachable, else the
+    /// file-backed fallback under the isolated home); the stored value matches
+    /// and teardown deletes it. Backend-agnostic so it is deterministic
+    /// regardless of whether an OS keystore is installed in the test process.
+    #[test]
+    fn test_keychain_inject_target_materializes_and_tears_down() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let secret = "kc_SECRET-do-not-leak-9999";
+        let vault_dir =
+            temp_vault_with_secret(temp.path(), "kc-test-pass", "kc-pat", "svc", secret);
+
+        let resolved = vec![resolved_from_manifest(
+            temp.path().join("extras").join("kc-cred"),
+            "kc-cred",
+            &single_credential_manifest(
+                "kc-cred",
+                "kc-pat",
+                "{ keychain = \"AH_EXTRAS_KC_ENTRY\" }",
+            ),
+        )];
+
+        let isolated_home = temp.path().join("home");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&isolated_home).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let mut config = AgentLaunchConfig::new(&isolated_home);
+        config.working_dir = repo.clone();
+
+        let mut vault = Vault::open(&vault_dir);
+        vault.unlock("kc-test-pass").unwrap();
+
+        let injection = inject_credentials(&resolved, &mut config, &mut vault).unwrap();
+        assert_eq!(injection.secrets.len(), 1, "one keychain secret recorded");
+
+        // Read the stored secret back through whichever backend was chosen.
+        let stored = read_injected_secret_for_test(&injection.secrets[0]);
+        assert_eq!(
+            stored,
+            secret.as_bytes(),
+            "stored keychain value matches the vault secret"
+        );
+
+        // The secret never lands in the repo working copy.
+        let repo_entries: Vec<_> =
+            std::fs::read_dir(&repo).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert!(
+            repo_entries.is_empty(),
+            "repo tree is clean: {repo_entries:?}"
+        );
+
+        // Teardown deletes the keychain entry / session keystore file.
+        teardown_injected_secret(&injection.secrets[0]).unwrap();
+        assert!(
+            read_injected_secret_opt_for_test(&injection.secrets[0]).is_none(),
+            "teardown removed the keychain secret"
+        );
+    }
+
+    /// The file-backed session keystore backend end-to-end: store → retrievable
+    /// value matches → teardown deletes, at mode 0600 under the isolated home.
+    #[test]
+    fn test_session_keystore_file_backend_roundtrip() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let keychain = SessionKeychain::File {
+            dir: home.join(".ah").join("session-keychain"),
+        };
+        let secret = b"session-keystore-secret-abc";
+        let injected = keychain.store("SOME/entry:with weird chars", secret).unwrap();
+
+        let path = match &injected {
+            InjectedSecret::SessionKeystore { path, .. } => path.clone(),
+            other => panic!("file backend must yield a SessionKeystore secret, got {other:?}"),
+        };
+        assert!(path.is_file());
+        assert_eq!(std::fs::read(&path).unwrap(), secret);
+        // Under the isolated home, not the repo.
+        assert!(path.starts_with(&home));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "session keystore entry is owner-only (0600)");
+        }
+
+        teardown_injected_secret(&injected).unwrap();
+        assert!(
+            !path.exists(),
+            "teardown removed the session keystore entry"
+        );
+    }
+
+    /// The real OS keystore backend via `keyring-core`'s in-process mock store:
+    /// store → `get_secret` matches → teardown `delete_credential` leaves no
+    /// entry. Proves the OS-keychain path is genuinely exercised (not just the
+    /// file fallback), using the same crate `ah-vault` uses.
+    #[test]
+    fn test_session_keystore_os_backend_roundtrip() {
+        // Install the in-process mock store so `keyring-core` has a reachable
+        // default store (no Secret Service / Keychain needed).
+        if let Ok(store) = keyring_core::mock::Store::new() {
+            keyring_core::set_default_store(store);
+        }
+        // With a store installed the probe reports the OS backend reachable.
+        assert!(
+            os_keystore_reachable(),
+            "the mock keystore makes the OS backend reachable"
+        );
+        let keychain = SessionKeychain::Os;
+        let secret = b"os-keystore-secret-xyz";
+        let injected = keychain.store("AH_EXTRAS_OS_ENTRY", secret).unwrap();
+
+        let (service, entry) = match &injected {
+            InjectedSecret::OsKeychain { service, entry } => (service.clone(), entry.clone()),
+            other => panic!("OS backend must yield an OsKeychain secret, got {other:?}"),
+        };
+        // The value is retrievable from the OS keystore.
+        let read = keyring_core::Entry::new(&service, &entry).unwrap().get_secret().unwrap();
+        assert_eq!(read, secret, "OS keystore round-trips the stored secret");
+
+        // Teardown deletes the entry.
+        teardown_injected_secret(&injected).unwrap();
+        assert!(
+            matches!(
+                keyring_core::Entry::new(&service, &entry).unwrap().get_secret(),
+                Err(keyring_core::Error::NoEntry)
+            ),
+            "teardown deleted the OS keystore entry"
+        );
+    }
+
+    /// Read the stored value of an injected secret regardless of backend (test
+    /// helper). Panics if the secret is absent.
+    fn read_injected_secret_for_test(secret: &InjectedSecret) -> Vec<u8> {
+        read_injected_secret_opt_for_test(secret).expect("injected secret present")
+    }
+
+    /// Read the stored value of an injected secret if present, else `None`.
+    fn read_injected_secret_opt_for_test(secret: &InjectedSecret) -> Option<Vec<u8>> {
+        match secret {
+            InjectedSecret::File { path } | InjectedSecret::SessionKeystore { path, .. } => {
+                std::fs::read(path).ok()
+            }
+            InjectedSecret::OsKeychain { service, entry } => {
+                keyring_core::Entry::new(service, entry).ok()?.get_secret().ok()
+            }
+        }
+    }
+
+    /// A missing vault secret fails the whole injection closed and leaves no
+    /// partially-materialized file/keychain secret behind.
+    #[test]
+    fn test_file_inject_missing_secret_fails_closed_no_leak() {
+        let temp = tempfile::TempDir::new().unwrap();
+        // Vault has a DIFFERENT credential than the one the Extra declares.
+        let vault_dir = temp_vault_with_secret(temp.path(), "miss-pass", "present-pat", "svc", "S");
+
+        let resolved = vec![resolved_from_manifest(
+            temp.path().join("extras").join("miss-cred"),
+            "miss-cred",
+            &single_credential_manifest("miss-cred", "absent-pat", "{ file = \"secrets/tok\" }"),
+        )];
+
+        let isolated_home = temp.path().join("home");
+        std::fs::create_dir_all(&isolated_home).unwrap();
+        let mut config = AgentLaunchConfig::new(&isolated_home);
+
+        let mut vault = Vault::open(&vault_dir);
+        vault.unlock("miss-pass").unwrap();
+
+        let err = inject_credentials(&resolved, &mut config, &mut vault)
+            .expect_err("a missing vault secret must fail the injection closed");
+        assert!(format!("{err:#}").contains("not present in the vault"));
+        assert!(
+            !isolated_home.join("secrets").join("tok").exists(),
+            "no secret file persists on the fail-closed injection path"
+        );
     }
 
     /// EX7 verification: an Extra whose materialization/injection would introduce

@@ -4756,7 +4756,7 @@ impl AgentStartArgs {
             version,
             &root,
             config,
-            |config| self.inject_launch_credentials(config),
+            |config| self.inject_launch_credentials(config, &resolved),
         )?;
 
         for diagnostic in &materialized.unsupported {
@@ -4787,18 +4787,26 @@ impl AgentStartArgs {
         Ok((Some(ExtrasTeardownGuard::new(&materialized)), posture))
     }
 
-    /// Resolve every `ah-extra-credential:<name>` env placeholder folded into the
-    /// launch config to the real secret from the vault. A **no-op** (opening no
-    /// vault) when the effective set injected no placeholders — a skills-only set
-    /// never touches the vault. Fails closed on an un-enrolled/locked vault or a
+    /// Resolve every credential target the resolved Extras declare from the
+    /// vault: `env` placeholders folded into `config.env_vars`, `file` targets
+    /// written under the isolated home (0600), and `keychain` targets stored in
+    /// the OS/session keystore. A **no-op** (opening no vault) when the effective
+    /// set declared no credential of any kind — a skills-only set never touches
+    /// the vault. Fails closed on an un-enrolled/locked vault or a
     /// missing/ambiguous secret; the caller ([`materialize_apply_and_inject`])
-    /// tears down the materialized artifacts on any such failure.
-    fn inject_launch_credentials(&self, config: &mut AgentLaunchConfig) -> anyhow::Result<usize> {
-        let has_placeholders = config.env_vars.iter().any(|(_, value)| {
-            value.starts_with(ah_agents::extras_translate::EXTRA_CREDENTIAL_ENV_PLACEHOLDER_PREFIX)
-        });
-        if !has_placeholders {
-            return Ok(0);
+    /// tears down the materialized artifacts on any such failure, and the
+    /// injector removes any secret it partially materialized.
+    fn inject_launch_credentials(
+        &self,
+        config: &mut AgentLaunchConfig,
+        resolved: &[crate::agent::extras_launch::ResolvedExtra],
+    ) -> anyhow::Result<crate::agent::extras_launch::CredentialInjection> {
+        // A credential of ANY target kind (env/file/keychain) requires the vault;
+        // a skills-only / MCP-only effective set declares none and stays a no-op.
+        let has_credentials =
+            resolved.iter().any(|item| !item.extra.manifest.credentials.is_empty());
+        if !has_credentials {
+            return Ok(crate::agent::extras_launch::CredentialInjection::default());
         }
 
         let credentials_config = self.load_credentials_config()?;
@@ -4814,14 +4822,15 @@ impl AgentStartArgs {
         }
         let passphrase = crate::credentials::commands::resolve_vault_passphrase(None)?;
         vault.unlock(&passphrase)?;
-        let injected =
-            crate::agent::extras_launch::resolve_credential_placeholders(config, &mut vault)?;
+        let injection =
+            crate::agent::extras_launch::inject_credentials(resolved, config, &mut vault)?;
         tracing::info!(
             target: "ah::agent::extras",
-            injected,
-            "Injected Extra credentials from the vault into the launch config"
+            env_injected = injection.env_injected,
+            secrets = injection.secrets.len(),
+            "Injected Extra credentials from the vault (env placeholders + file/keychain secrets)"
         );
-        Ok(injected)
+        Ok(injection)
     }
 
     /// Directories searched for Extra source trees (`<root>/<name>/extra.toml`),

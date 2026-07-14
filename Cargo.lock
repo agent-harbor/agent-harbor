@@ -1198,6 +1198,7 @@ dependencies = [
  "http-body 1.0.1",
  "http-body-util",
  "hyper-util",
+ "keyring-core",
  "libc",
  "llm-api-proxy",
  "nix 0.30.1",
