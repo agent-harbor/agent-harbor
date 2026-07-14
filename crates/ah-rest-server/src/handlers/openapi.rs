@@ -71,6 +71,7 @@ use utoipa::OpenApi;
         crate::handlers::extras::remove_extra,
         crate::handlers::extras::install_extra,
         crate::handlers::extras::publish_extra,
+        crate::handlers::extras::browse_marketplace,
     ),
     components(
         schemas(
@@ -84,6 +85,8 @@ use utoipa::OpenApi;
             ah_rest_api_contract::ExtrasListResponse,
             ah_rest_api_contract::AddExtraRequest,
             ah_rest_api_contract::ExtrasMutationResponse,
+            ah_rest_api_contract::MarketplaceExtraSummary,
+            ah_rest_api_contract::MarketplaceBrowseResponse,
             ErrorResponse,
             UnauthorizedError,
             ForbiddenError,

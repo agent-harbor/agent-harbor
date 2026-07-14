@@ -581,6 +581,12 @@ impl Server {
             )
             .route("/extras/install", post(handlers::extras::install_extra))
             .route("/extras/publish", post(handlers::extras::publish_extra))
+            // Marketplace catalog browse (D10) — enumerate a registry's
+            // published Extras + their declared-capability audit surface.
+            .route(
+                "/marketplace/extras",
+                get(handlers::extras::browse_marketplace),
+            )
             // POST /tasks - create a simple task (single session) or long-horizon task (with loop_type)
             .route("/tasks", post(handlers::tasks::create_task))
             // GET /tasks - list tasks with optional filtering

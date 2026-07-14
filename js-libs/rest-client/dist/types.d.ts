@@ -1576,6 +1576,46 @@ export interface ExtrasMutationResponse {
     floorWarning?: string;
 }
 /**
+ * A single published Extra in a Marketplace registry, summarized for the
+ * browse/catalog surface: its name, versions, publisher, and the declared
+ * capability-audit surface (MCP hosts, credential scopes, plugins) a reviewer
+ * inspects before install.
+ */
+export interface MarketplaceExtraSummary {
+    /** The Extra name. */
+    name: string;
+    /** Every published version, sorted ascending (lexical). */
+    versions?: string[];
+    /** The highest published version (the one the capability summary describes). */
+    latestVersion: string;
+    /** The publisher id recorded for the latest version (advisory display/audit). */
+    publisherId: string;
+    /** One-line human-readable description (from the latest manifest). */
+    description: string;
+    /** Whether the Extra is security-critical (obeys the monotonic policy floor). */
+    privileged: boolean;
+    /** The latest version's content address (blake3 over the manifest + payload). */
+    contentAddress: string;
+    /** Skill payload paths (relative to the Extra root). */
+    skills?: string[];
+    /** MCP servers the Extra contributes — the network-egress audit surface. */
+    mcpServers?: ExtraMcpServerInfo[];
+    /** Credentials the Extra requires, with declared scopes — the secret-access audit surface. */
+    credentials?: ExtraCredentialInfo[];
+    /** Plugin names the Extra installs. */
+    plugins?: string[];
+}
+/**
+ * Response for `GET /api/v1/marketplace/extras`: the registry that was browsed
+ * plus the published-Extra catalog (already filtered by any `q` search term).
+ */
+export interface MarketplaceBrowseResponse {
+    /** The registry root that was enumerated. */
+    registry: string;
+    /** The published Extras, sorted by name (matching `q` when provided). */
+    extras?: MarketplaceExtraSummary[];
+}
+/**
  * Request body for creating a draft task.
  *
  * Drafts allow users to save task configurations before execution.

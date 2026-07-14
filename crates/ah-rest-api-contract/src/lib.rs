@@ -158,6 +158,8 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             ExtrasMutationResponse,
             PublishExtraRequest,
             PublishExtraResponse,
+            MarketplaceExtraSummary,
+            MarketplaceBrowseResponse,
             ah_domain_types::AutoAnswerCategory,
             LoopType,
             TaskStatus,

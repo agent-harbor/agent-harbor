@@ -43,6 +43,7 @@ use ah_vault_crypto::sign::{ProvenanceSigner, ProvenanceVerifier};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::manage::ExtraInfoData;
 use crate::revocation::RevocationList;
 use crate::schema::VersionIdentity;
 use crate::{Extra, load_extra};
@@ -217,6 +218,28 @@ pub struct VerifiedFetch {
     pub publisher_id: String,
 }
 
+/// A published Extra enumerated from a registry root for the Marketplace
+/// browse/catalog surface: its name, every available version, the publisher id
+/// that signed the latest version, and the capability-audit summary (MCP hosts,
+/// credential scopes, plugins) parsed from the latest version's manifest. This
+/// is the audit surface a reviewer inspects **before** an install; the browse
+/// endpoint ([`crate::market::Registry::list_published`]) maps it into the REST
+/// contract without re-reading the registry.
+#[derive(Debug, Clone)]
+pub struct PublishedExtra {
+    /// The Extra name (the registry `<root>/<name>` directory).
+    pub name: String,
+    /// Every published version, sorted ascending (lexical).
+    pub versions: Vec<String>,
+    /// The highest published version (the one summarized in `info`).
+    pub latest_version: String,
+    /// The publisher id recorded in the latest version's sidecar (advisory, for
+    /// display/audit — verification always re-derives trust from the anchor).
+    pub publisher_id: String,
+    /// The capability-audit summary parsed from the latest version's manifest.
+    pub info: ExtraInfoData,
+}
+
 /// A published artifact's on-disk location + its verified version identity.
 #[derive(Debug, Clone)]
 pub struct PublishedArtifact {
@@ -362,6 +385,54 @@ impl Registry {
         versions
     }
 
+    /// Enumerate every published Extra in this registry root for the Marketplace
+    /// browse/catalog surface. For each `<root>/<name>/` directory that holds at
+    /// least one published version, returns the name, all versions, the
+    /// publisher id from the latest version's sidecar, and the capability-audit
+    /// summary parsed from the latest version's manifest (MCP hosts, credential
+    /// scopes, plugins). Directories with no published version (no
+    /// `<version>/extra.toml`) — including the `publishers.toml` /
+    /// `revocations.toml` trust files — are skipped. The result is sorted by
+    /// name. A missing/empty registry root yields an empty catalog (not an
+    /// error), so a browse of an unpopulated registry succeeds.
+    pub fn list_published(&self) -> Result<Vec<PublishedExtra>> {
+        let mut published = Vec::new();
+        let entries = match std::fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(published),
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("failed to read registry root {}", self.root.display())
+                });
+            }
+        };
+        for entry in entries.flatten() {
+            if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let versions = self.versions(&name);
+            let Some(latest_version) = versions.last().cloned() else {
+                continue;
+            };
+            let artifact_dir = self.artifact_dir(&name, &latest_version);
+            let extra = load_extra(&artifact_dir).with_context(|| {
+                format!("failed to load published Extra '{name}@{latest_version}'")
+            })?;
+            published.push(PublishedExtra {
+                name,
+                versions,
+                latest_version,
+                publisher_id: read_sidecar_publisher(&artifact_dir).unwrap_or_default(),
+                info: ExtraInfoData::from_extra(&extra),
+            });
+        }
+        published.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(published)
+    }
+
     /// Resolve `version` (or the highest available when `None`) for `name`.
     pub fn resolve_version(&self, name: &str, version: Option<&str>) -> Result<String> {
         match version {
@@ -485,6 +556,16 @@ impl Registry {
     ) -> Result<RevocationList> {
         RevocationList::revoke_and_save(&self.root, name, version, content_hash, reason)
     }
+}
+
+/// Read the advisory publisher id from an artifact's `publisher.toml` sidecar,
+/// for display in the browse catalog. Returns `None` when the sidecar is
+/// missing or malformed — the catalog surfaces an empty publisher rather than
+/// failing the whole enumeration (trust is never derived from this value).
+fn read_sidecar_publisher(artifact_dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(artifact_dir.join(PUBLISHER_SIDECAR)).ok()?;
+    let sidecar: ArtifactSidecar = toml::from_str(&text).ok()?;
+    Some(sidecar.publisher_id)
 }
 
 /// Recursively copy a directory tree.
@@ -650,6 +731,85 @@ mod tests {
             err.to_string().contains("REVOKED") && err.to_string().contains("compromised"),
             "expected a revocation refusal, got: {err}"
         );
+    }
+
+    /// Write a fixture Extra whose manifest declares an MCP host + a credential
+    /// with capability scopes + a plugin, so the browse catalog's audit summary
+    /// has something to surface.
+    fn write_privileged_fixture(dir: &Path, name: &str, version: &str) {
+        std::fs::create_dir_all(dir.join("skills")).unwrap();
+        std::fs::write(
+            dir.join("extra.toml"),
+            format!(
+                "name = \"{name}\"\nversion = \"{version}\"\ndescription = \"design bridge\"\n\n\
+                 [[skills]]\npath = \"skills/s.md\"\n\n\
+                 [[mcp_servers]]\nname = \"figma\"\ntype = \"http\"\nurl = \"https://mcp.figma.com\"\n\n\
+                 [[credentials]]\nname = \"figma-key\"\nkind = \"api_key\"\nscopes = [\"figma:read\"]\ninject_as = {{ env = \"FIGMA_API_KEY\" }}\n\n\
+                 [[plugins]]\nname = \"figma-plugin\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("skills/s.md"), "# skill\n").unwrap();
+    }
+
+    #[test]
+    fn list_published_enumerates_names_versions_publisher_and_capabilities() {
+        let tmp = tempfile::tempdir().unwrap();
+        let market = tmp.path().join("market");
+        let registry = Registry::new(&market);
+        let publisher = PublisherIdentity::generate("metacraft");
+
+        // Publish two versions of a privileged Extra + a second plain Extra.
+        for version in ["1.0.0", "1.2.0"] {
+            let src = tmp.path().join(format!("figma-{version}"));
+            write_privileged_fixture(&src, "figma-wireframing", version);
+            registry.publish(&load_extra(&src).unwrap(), &src, &publisher).unwrap();
+        }
+        let plain = tmp.path().join("plain-src");
+        write_fixture(&plain, "spec-review");
+        registry.publish(&load_extra(&plain).unwrap(), &plain, &publisher).unwrap();
+
+        let catalog = registry.list_published().unwrap();
+        // Sorted by name; only the two published Extras (not publishers.toml).
+        assert_eq!(catalog.len(), 2, "catalog: {catalog:?}");
+        assert_eq!(catalog[0].name, "figma-wireframing");
+        assert_eq!(catalog[1].name, "spec-review");
+
+        let figma = &catalog[0];
+        assert_eq!(
+            figma.versions,
+            vec!["1.0.0".to_string(), "1.2.0".to_string()]
+        );
+        assert_eq!(figma.latest_version, "1.2.0");
+        assert_eq!(figma.publisher_id, "metacraft");
+        // The audit summary comes from the LATEST manifest.
+        assert_eq!(figma.info.version, "1.2.0");
+        assert!(
+            figma.info.privileged,
+            "figma declares MCP + credential + plugin"
+        );
+        assert_eq!(figma.info.mcp_servers.len(), 1);
+        assert_eq!(
+            figma.info.mcp_servers[0].url.as_deref(),
+            Some("https://mcp.figma.com")
+        );
+        assert_eq!(figma.info.credentials.len(), 1);
+        assert_eq!(
+            figma.info.credentials[0].scopes,
+            vec!["figma:read".to_string()]
+        );
+        assert_eq!(figma.info.plugins, vec!["figma-plugin".to_string()]);
+
+        // The plain Extra surfaces no privileged capabilities.
+        assert!(!catalog[1].info.privileged);
+        assert!(catalog[1].info.mcp_servers.is_empty());
+    }
+
+    #[test]
+    fn list_published_on_empty_registry_is_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = Registry::new(tmp.path().join("nonexistent-market"));
+        assert!(registry.list_published().unwrap().is_empty());
     }
 
     #[test]

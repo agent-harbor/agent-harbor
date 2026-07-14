@@ -4334,6 +4334,99 @@
           }
         }
       },
+      "MarketplaceBrowseResponse": {
+        "type": "object",
+        "description": "Response for `GET /api/v1/marketplace/extras`: the registry that was browsed\nplus the published-Extra catalog (already filtered by any `q` search term).",
+        "required": [
+          "registry"
+        ],
+        "properties": {
+          "extras": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MarketplaceExtraSummary"
+            },
+            "description": "The published Extras, sorted by name (matching `q` when provided)."
+          },
+          "registry": {
+            "type": "string",
+            "description": "The registry root that was enumerated."
+          }
+        }
+      },
+      "MarketplaceExtraSummary": {
+        "type": "object",
+        "description": "A single published Extra in a Marketplace registry, summarized for the\nbrowse/catalog surface: its name, available versions, the publisher id that\nsigned the latest version, and the capability-audit summary (MCP hosts,\ncredential scopes, plugins) parsed from the latest version's manifest — the\naudit surface a reviewer inspects before install.",
+        "required": [
+          "name",
+          "latestVersion",
+          "publisherId",
+          "description",
+          "privileged",
+          "contentAddress"
+        ],
+        "properties": {
+          "contentAddress": {
+            "type": "string",
+            "description": "The latest version's content address (blake3 over the manifest + payload)."
+          },
+          "credentials": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExtraCredentialInfo"
+            },
+            "description": "Credentials the Extra requires, with their declared capability scopes —\nthe secret-access audit surface."
+          },
+          "description": {
+            "type": "string",
+            "description": "One-line human-readable description (from the latest manifest)."
+          },
+          "latestVersion": {
+            "type": "string",
+            "description": "The highest published version (the one the capability summary describes)."
+          },
+          "mcpServers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExtraMcpServerInfo"
+            },
+            "description": "MCP servers the Extra contributes — the network-egress audit surface."
+          },
+          "name": {
+            "type": "string",
+            "description": "The Extra name."
+          },
+          "plugins": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Plugin names the Extra installs."
+          },
+          "privileged": {
+            "type": "boolean",
+            "description": "Whether the Extra is security-critical (grants secret/MCP/plugin access →\nobeys the monotonic policy floor)."
+          },
+          "publisherId": {
+            "type": "string",
+            "description": "The publisher id recorded for the latest version (advisory display/audit;\ninstall-time trust is re-derived from the registry trust anchor)."
+          },
+          "skills": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Skill payload paths (relative to the Extra root)."
+          },
+          "versions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Every published version, sorted ascending (lexical)."
+          }
+        }
+      },
       "MilestoneFileProgress": {
         "type": "object",
         "description": "Parsed progress from a single `.milestones.org` file.",

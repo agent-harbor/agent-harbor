@@ -145,7 +145,10 @@ pub struct ExtraInfoData {
 }
 
 impl ExtraInfoData {
-    fn from_extra(extra: &Extra) -> Self {
+    /// Summarize an already-loaded Extra's manifest into the capability-audit
+    /// surface. Shared by the installed-Extra `info` path and the Marketplace
+    /// browse catalog ([`crate::market::Registry::list_published`]).
+    pub fn from_extra(extra: &Extra) -> Self {
         let manifest = &extra.manifest;
         ExtraInfoData {
             name: manifest.name.clone(),

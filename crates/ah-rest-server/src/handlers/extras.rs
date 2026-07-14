@@ -20,10 +20,12 @@ use serde::Deserialize;
 use crate::error::{ServerError, ServerResult};
 use ah_extras::audit::JsonlAuditSink;
 use ah_extras::manage::{self, ExtrasScope, PublishRequest, PublishTarget, TrustPolicy};
-use ah_extras::{OrgContext, PublisherIdentity};
+use ah_extras::market::PublishedExtra;
+use ah_extras::{OrgContext, PublisherIdentity, Registry};
 use ah_rest_api_contract::{
     AddExtraRequest, ExtraCredentialInfo, ExtraInfo, ExtraMcpServerInfo, ExtrasListResponse,
-    ExtrasMutationResponse, PublishExtraRequest, PublishExtraResponse,
+    ExtrasMutationResponse, MarketplaceBrowseResponse, MarketplaceExtraSummary,
+    PublishExtraRequest, PublishExtraResponse,
 };
 use config_core::paths::Paths;
 use config_core::provenance::Provenance;
@@ -96,6 +98,117 @@ fn to_contract_info(info: manage::ExtraInfoData) -> ExtraInfo {
             .collect(),
         plugins: info.plugins,
     }
+}
+
+/// Convert one enumerated published Extra into the browse contract summary,
+/// carrying the latest version's capability-audit surface (MCP hosts, credential
+/// scopes, plugins) so a reviewer can inspect it before install.
+fn to_marketplace_summary(published: PublishedExtra) -> MarketplaceExtraSummary {
+    let PublishedExtra {
+        name,
+        versions,
+        latest_version,
+        publisher_id,
+        info,
+    } = published;
+    MarketplaceExtraSummary {
+        name,
+        versions,
+        latest_version,
+        publisher_id,
+        description: info.description,
+        privileged: info.privileged,
+        content_address: info.content_address,
+        skills: info.skills,
+        mcp_servers: info
+            .mcp_servers
+            .into_iter()
+            .map(|m| ExtraMcpServerInfo {
+                name: m.name,
+                transport: m.transport,
+                url: m.url,
+                command: m.command,
+            })
+            .collect(),
+        credentials: info
+            .credentials
+            .into_iter()
+            .map(|c| ExtraCredentialInfo {
+                name: c.name,
+                kind: c.kind,
+                scopes: c.scopes,
+                inject_as: Some(c.inject_as),
+            })
+            .collect(),
+        plugins: info.plugins,
+    }
+}
+
+/// Query parameters for `GET /api/v1/marketplace/extras`.
+#[derive(Debug, Default, Deserialize)]
+pub struct MarketplaceBrowseQuery {
+    /// The registry root to browse (an outward Marketplace mirror or a
+    /// `.ah/org/extras` directory). When omitted, the workspace's org-internal
+    /// `.ah/org/extras` set (relative to the server's working directory) is used.
+    pub registry: Option<String>,
+    /// An optional case-insensitive search term matched against each Extra's
+    /// name and description.
+    pub q: Option<String>,
+}
+
+/// Browse the Extras PUBLISHED in a Marketplace registry — the registry-catalog
+/// counterpart to `GET /api/v1/extras` (which lists the local store). Enumerates
+/// each published Extra with its versions, publisher id, and the latest
+/// version's declared-capability audit surface (MCP hosts, credential scopes,
+/// plugins) so the surface can be reviewed before install. Filters by `q`
+/// (matched against name + description) when provided.
+#[utoipa::path(
+    get,
+    path = "/api/v1/marketplace/extras",
+    params(
+        ("registry" = Option<String>, Query, description = "Registry root to browse; defaults to the workspace .ah/org/extras"),
+        ("q" = Option<String>, Query, description = "Case-insensitive search over name + description")
+    ),
+    responses(
+        (status = 200, description = "The published-Extra catalog", body = MarketplaceBrowseResponse),
+        (status = 400, description = "The registry root could not be enumerated")
+    ),
+    tag = "extras"
+)]
+pub async fn browse_marketplace(
+    Query(query): Query<MarketplaceBrowseQuery>,
+) -> ServerResult<Json<MarketplaceBrowseResponse>> {
+    let root = match query.registry.clone() {
+        Some(root) => std::path::PathBuf::from(root),
+        None => {
+            let cwd = std::env::current_dir().map_err(|err| {
+                ServerError::Internal(format!("failed to resolve workspace root: {err}"))
+            })?;
+            cwd.join(".ah/org/extras")
+        }
+    };
+    let registry = Registry::new(&root);
+    let published = registry
+        .list_published()
+        .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+
+    let needle = query.q.as_deref().map(str::to_lowercase);
+    let extras = published
+        .into_iter()
+        .filter(|p| match &needle {
+            Some(needle) => {
+                p.name.to_lowercase().contains(needle)
+                    || p.info.description.to_lowercase().contains(needle)
+            }
+            None => true,
+        })
+        .map(to_marketplace_summary)
+        .collect();
+
+    Ok(Json(MarketplaceBrowseResponse {
+        registry: root.display().to_string(),
+        extras,
+    }))
 }
 
 /// List Extras: the effective default set (after the policy floor) and the

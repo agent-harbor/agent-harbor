@@ -4493,6 +4493,69 @@ pub struct ExtrasMutationResponse {
 }
 
 // =============================================================================
+// Marketplace catalog browse surface (D10) — `/api/v1/marketplace/extras`
+// =============================================================================
+// The registry-browse counterpart to the local-store `/api/v1/extras` surface:
+// enumerates the Extras PUBLISHED in a signed Marketplace registry (an outward
+// mirror or a workspace's `.ah/org/extras` set) so a reviewer can inspect each
+// Extra's declared capabilities + credential scopes BEFORE installing. See
+// `specs/Public/Extras.md` §"Extras Marketplace".
+
+/// A single published Extra in a Marketplace registry, summarized for the
+/// browse/catalog surface: its name, available versions, the publisher id that
+/// signed the latest version, and the capability-audit summary (MCP hosts,
+/// credential scopes, plugins) parsed from the latest version's manifest — the
+/// audit surface a reviewer inspects before install.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct MarketplaceExtraSummary {
+    /// The Extra name.
+    pub name: String,
+    /// Every published version, sorted ascending (lexical).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub versions: Vec<String>,
+    /// The highest published version (the one the capability summary describes).
+    pub latest_version: String,
+    /// The publisher id recorded for the latest version (advisory display/audit;
+    /// install-time trust is re-derived from the registry trust anchor).
+    pub publisher_id: String,
+    /// One-line human-readable description (from the latest manifest).
+    pub description: String,
+    /// Whether the Extra is security-critical (grants secret/MCP/plugin access →
+    /// obeys the monotonic policy floor).
+    pub privileged: bool,
+    /// The latest version's content address (blake3 over the manifest + payload).
+    pub content_address: String,
+    /// Skill payload paths (relative to the Extra root).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    /// MCP servers the Extra contributes — the network-egress audit surface.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<ExtraMcpServerInfo>,
+    /// Credentials the Extra requires, with their declared capability scopes —
+    /// the secret-access audit surface.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credentials: Vec<ExtraCredentialInfo>,
+    /// Plugin names the Extra installs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<String>,
+}
+
+/// Response for `GET /api/v1/marketplace/extras`: the registry that was browsed
+/// plus the published-Extra catalog (already filtered by any `q` search term).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct MarketplaceBrowseResponse {
+    /// The registry root that was enumerated.
+    pub registry: String,
+    /// The published Extras, sorted by name (matching `q` when provided).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extras: Vec<MarketplaceExtraSummary>,
+}
+
+// =============================================================================
 // Task API Types (Long-Horizon Task Execution)
 // =============================================================================
 // These types support the long-horizon loop driver's Task management endpoints.

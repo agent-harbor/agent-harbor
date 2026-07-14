@@ -82,6 +82,7 @@ import type {
   ExtrasListResponse,
   AddExtraRequest,
   ExtrasMutationResponse,
+  MarketplaceBrowseResponse,
   EditorWindowFocusResponse,
   EditorWindowInfo,
   EditorWindowListResponse,
@@ -4279,6 +4280,35 @@ export class ApiClient {
     return this.request(`/extras/${encodeURIComponent(name)}${query ? `?${query}` : ''}`, {
       method: 'DELETE',
     });
+  }
+
+  // ===========================================================================
+  // Marketplace Catalog Browse (D10 — `/api/v1/marketplace/extras`)
+  // ===========================================================================
+
+  /**
+   * Browses the Extras PUBLISHED in a Marketplace registry — the registry
+   * catalog counterpart to {@link listExtras} (which lists the local store).
+   *
+   * Backed by `GET /api/v1/marketplace/extras`. Each returned Extra carries its
+   * available versions, publisher id, and the latest version's declared
+   * capability-audit surface (MCP hosts, credential scopes, plugins) so the
+   * surface can be reviewed before install.
+   *
+   * @param options - Optional `registry` root to browse (defaults to the
+   *   server's workspace `.ah/org/extras`) and a `q` search term matched against
+   *   each Extra's name + description.
+   * @returns The published-Extra catalog for the browsed registry
+   */
+  async browseMarketplace(options?: {
+    registry?: string;
+    q?: string;
+  }): Promise<MarketplaceBrowseResponse> {
+    const searchParams = new URLSearchParams();
+    if (options?.registry) searchParams.set('registry', options.registry);
+    if (options?.q) searchParams.set('q', options.q);
+    const query = searchParams.toString();
+    return this.request(`/marketplace/extras${query ? `?${query}` : ''}`);
   }
 
   // ===========================================================================
