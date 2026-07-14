@@ -62,7 +62,7 @@
 //! | Create disk overlay | `qemu-img create -f qcow2 -b <base> -F qcow2 <disk>` |
 //! | Resize disk | `qemu-img resize <disk> <size>G` |
 //! | Start VM | `qemu-system-{arch} -enable-kvm -m <mem> -smp <cpus> ...` |
-//! | Stop VM (graceful) | `kill -TERM <pid>` (sends ACPI shutdown via QEMU monitor) |
+//! | Stop VM (graceful) | QEMU monitor `system_powerdown`, then SSH recovery if needed |
 //! | Stop VM (force) | `kill -KILL <pid>` after VM PID validation |
 //! | Check alive | `/proc/<pid>/cmdline` ownership check plus `kill -0 <pid>` |
 //!
@@ -132,7 +132,7 @@ const DEFAULT_SSH_READY_TIMEOUT: Duration = Duration::from_secs(300);
 /// Interval between SSH readiness probe attempts.
 const SSH_PROBE_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Timeout for graceful VM shutdown (SIGTERM + ACPI powerdown).
+/// Default budget for ACPI powerdown, SSH recovery, and process exit.
 ///
 /// If the guest does not shut down within this period, the caller can
 /// retry with `force=true` to send SIGKILL. Recipe image captures need a
@@ -140,9 +140,16 @@ const SSH_PROBE_INTERVAL: Duration = Duration::from_secs(2);
 /// package-manager state before the disk image is safe to finalize.
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Timeout for sending an in-guest poweroff request over SSH before falling
-/// back to QEMU monitor/host signals.
+/// Time to let a guest respond to QEMU's ACPI power-button event before using
+/// the provisioned SSH channel as a recovery mechanism.
+const ACPI_SHUTDOWN_RESPONSE_WINDOW: Duration = Duration::from_secs(5);
+
+/// Maximum time for the SSH recovery request. The effective timeout is also
+/// capped by the caller's remaining graceful-shutdown budget.
 const SSH_SHUTDOWN_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Poll interval while waiting for QEMU to exit and release its disk.
+const GRACEFUL_SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Timeout for waiting after SIGKILL before treating a force stop as failed.
 ///
@@ -1040,10 +1047,10 @@ impl QemuKvmOrchestrator {
     /// Send a command to the QEMU monitor via the Unix socket.
     ///
     /// This is used for graceful shutdown (`system_powerdown`) and other
-    /// monitor commands. The monitor socket speaks the QMP (QEMU Machine
-    /// Protocol) text protocol.
+    /// monitor commands. The `-monitor` socket speaks QEMU's human monitor
+    /// protocol, where each command is terminated by a newline.
     ///
-    /// See <https://www.qemu.org/docs/master/interop/qemu-qmp-ref.html>
+    /// See <https://www.qemu.org/docs/master/system/monitor.html>
     fn send_monitor_command(&self, vm_id: &str, command: &str) -> Result<(), VmError> {
         let socket_path = self.monitor_socket_path(vm_id);
 
@@ -1619,12 +1626,6 @@ impl VmOrchestrator for QemuKvmOrchestrator {
         } else {
             let graceful_timeout = graceful_timeout.unwrap_or(GRACEFUL_SHUTDOWN_TIMEOUT);
 
-            // Graceful shutdown: first ask the guest to power off through the
-            // SSH channel used for provisioning. Some cloud images boot and
-            // serve SSH correctly while ignoring ACPI system_powerdown events.
-            let ssh_requested = request_guest_shutdown_via_ssh(self, vm, &config);
-
-            // Then try QEMU monitor ACPI powerdown as a backend-level signal.
             info!(
                 vm_id = %vm,
                 pid = pid,
@@ -1632,31 +1633,13 @@ impl VmOrchestrator for QemuKvmOrchestrator {
                 "gracefully stopping VM"
             );
 
-            // Try to send ACPI powerdown via the monitor socket.
-            // This asks the guest OS to shut down cleanly.
-            let monitor_worked = self.send_monitor_command(vm, "system_powerdown").is_ok();
-
-            if !ssh_requested && !monitor_worked && process_may_still_hold_disk(pid) {
-                // Fallback: send SIGTERM to the QEMU process.
-                // QEMU handles SIGTERM by performing a clean shutdown.
-                debug!(vm_id = %vm, "monitor command failed, sending SIGTERM");
-                send_signal(pid, 15)?; // SIGTERM
-            }
-
-            // Wait for the process to exit.
-            let deadline = Instant::now() + graceful_timeout;
-            while Instant::now() < deadline {
-                if !process_may_still_hold_disk(pid) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(500));
-            }
-
-            // If the process is still alive after the timeout, return an error.
-            // The caller can retry with force=true.
-            if process_may_still_hold_disk(pid) {
-                return Err(VmError::Timeout);
-            }
+            let mut shutdown = QemuGracefulShutdownOps {
+                orchestrator: self,
+                vm,
+                config: &config,
+                pid,
+            };
+            run_qemu_graceful_shutdown(&mut shutdown, graceful_timeout)?;
         }
 
         // Clear the SSH port and save.
@@ -2267,11 +2250,142 @@ fn guest_shutdown_remote_command() -> &'static str {
      exit 127"
 }
 
+/// Operations used by the QEMU graceful-shutdown state machine.
+///
+/// Keeping time and side effects behind this private interface lets unit tests
+/// prove ordering and budget behavior without launching a guest or depending
+/// on scheduler timing.
+trait QemuGracefulShutdown {
+    fn now(&self) -> Instant;
+    fn send_acpi_powerdown(&mut self) -> bool;
+    fn request_ssh_poweroff(&mut self, timeout: Duration) -> bool;
+    fn process_may_still_hold_disk(&mut self) -> bool;
+    fn send_host_sigterm(&mut self) -> Result<(), VmError>;
+    fn sleep(&mut self, duration: Duration);
+}
+
+struct QemuGracefulShutdownOps<'a> {
+    orchestrator: &'a QemuKvmOrchestrator,
+    vm: &'a str,
+    config: &'a QemuVmConfig,
+    pid: u32,
+}
+
+impl QemuGracefulShutdown for QemuGracefulShutdownOps<'_> {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn send_acpi_powerdown(&mut self) -> bool {
+        self.orchestrator.send_monitor_command(self.vm, "system_powerdown").is_ok()
+    }
+
+    fn request_ssh_poweroff(&mut self, timeout: Duration) -> bool {
+        request_guest_shutdown_via_ssh(self.orchestrator, self.vm, self.config, timeout)
+    }
+
+    fn process_may_still_hold_disk(&mut self) -> bool {
+        process_may_still_hold_disk(self.pid)
+    }
+
+    fn send_host_sigterm(&mut self) -> Result<(), VmError> {
+        // SIGTERM is a last-resort host-side request when neither the monitor
+        // nor SSH accepted a guest shutdown request. It asks the QEMU process
+        // to terminate and flush its disk; it is not another guest ACPI event.
+        // Callers still verify that the process released the disk.
+        debug!(vm_id = %self.vm, "ACPI and SSH shutdown requests failed, sending SIGTERM");
+        send_signal(self.pid, 15)
+    }
+
+    fn sleep(&mut self, duration: Duration) {
+        thread::sleep(duration);
+    }
+}
+
+fn graceful_shutdown_remaining(started: Instant, budget: Duration, now: Instant) -> Duration {
+    budget.saturating_sub(now.saturating_duration_since(started))
+}
+
+fn wait_for_graceful_disk_release<T: QemuGracefulShutdown>(
+    shutdown: &mut T,
+    started: Instant,
+    total_budget: Duration,
+    stage_budget: Duration,
+) -> bool {
+    let stage_started = shutdown.now();
+
+    loop {
+        if !shutdown.process_may_still_hold_disk() {
+            return true;
+        }
+
+        let total_remaining = graceful_shutdown_remaining(started, total_budget, shutdown.now());
+        let stage_remaining =
+            stage_budget.saturating_sub(shutdown.now().saturating_duration_since(stage_started));
+        let sleep_for = GRACEFUL_SHUTDOWN_POLL_INTERVAL.min(total_remaining).min(stage_remaining);
+        if sleep_for.is_zero() {
+            return false;
+        }
+        shutdown.sleep(sleep_for);
+    }
+}
+
+fn run_qemu_graceful_shutdown<T: QemuGracefulShutdown>(
+    shutdown: &mut T,
+    total_budget: Duration,
+) -> Result<(), VmError> {
+    let started = shutdown.now();
+
+    // Linux guests receive the specified ACPI power-button event first. Image
+    // capture intentionally removes transient SSH credentials, so a guest that
+    // honors ACPI must never depend on the provisioning channel to stop.
+    let acpi_requested = shutdown.send_acpi_powerdown();
+    if acpi_requested {
+        let response_budget = ACPI_SHUTDOWN_RESPONSE_WINDOW.min(graceful_shutdown_remaining(
+            started,
+            total_budget,
+            shutdown.now(),
+        ));
+        if wait_for_graceful_disk_release(shutdown, started, total_budget, response_budget) {
+            return Ok(());
+        }
+    } else if !shutdown.process_may_still_hold_disk() {
+        return Ok(());
+    }
+
+    // Some images ignore the virtual ACPI button. Recover through SSH only
+    // after that response window, and never let the command exceed the
+    // caller's total timeout budget.
+    let ssh_budget = SSH_SHUTDOWN_REQUEST_TIMEOUT.min(graceful_shutdown_remaining(
+        started,
+        total_budget,
+        shutdown.now(),
+    ));
+    let ssh_requested = !ssh_budget.is_zero() && shutdown.request_ssh_poweroff(ssh_budget);
+
+    if !shutdown.process_may_still_hold_disk() {
+        return Ok(());
+    }
+
+    if !acpi_requested && !ssh_requested {
+        shutdown.send_host_sigterm()?;
+    }
+
+    let remaining = graceful_shutdown_remaining(started, total_budget, shutdown.now());
+    if wait_for_graceful_disk_release(shutdown, started, total_budget, remaining) {
+        Ok(())
+    } else {
+        Err(VmError::Timeout)
+    }
+}
+
 fn request_guest_shutdown_via_ssh(
     orchestrator: &QemuKvmOrchestrator,
     vm: &str,
     config: &QemuVmConfig,
+    timeout: Duration,
 ) -> bool {
+    let started = Instant::now();
     let base_args = match orchestrator.ssh_base_args(vm, config) {
         Ok(args) => args,
         Err(error) => {
@@ -2286,7 +2400,13 @@ fn request_guest_shutdown_via_ssh(
     }
     ssh_cmd.arg(guest_shutdown_remote_command());
 
-    match run_command_with_optional_timeout(&mut ssh_cmd, Some(SSH_SHUTDOWN_REQUEST_TIMEOUT)) {
+    let remaining = timeout.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        debug!(vm_id = %vm, "SSH guest shutdown budget expired before launch");
+        return false;
+    }
+
+    match run_command_with_optional_timeout(&mut ssh_cmd, Some(remaining)) {
         Ok(output) if output.status.success() => {
             debug!(vm_id = %vm, "requested guest shutdown over SSH");
             true
@@ -2321,6 +2441,10 @@ fn run_command_with_optional_timeout(
         return Err(VmError::Timeout);
     }
 
+    // Include output-capture setup and process launch in the command budget.
+    // In particular, a short graceful-shutdown deadline must not acquire a
+    // fresh timeout after SSH has already spent time preparing to run.
+    let started = Instant::now();
     let (stdout_capture, stdout_file) = TempOutputCapture::create("stdout")?;
     let (stderr_capture, stderr_file) = TempOutputCapture::create("stderr")?;
     let mut child = command
@@ -2328,9 +2452,17 @@ fn run_command_with_optional_timeout(
         .stderr(Stdio::from(stderr_file))
         .spawn()
         .map_err(|error| VmError::SshFailed(format!("failed to execute SSH command: {error}")))?;
-    let started = Instant::now();
 
     loop {
+        // A completion first observed after the deadline cannot be credited to
+        // this request: doing so would let a late SSH poweroff escape the
+        // caller's graceful-shutdown budget.
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(VmError::Timeout);
+        }
+
         match child.try_wait().map_err(VmError::Io)? {
             Some(status) => {
                 let stdout = stdout_capture.read()?;
@@ -2341,12 +2473,10 @@ fn run_command_with_optional_timeout(
                     stderr,
                 });
             }
-            None if started.elapsed() >= timeout => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(VmError::Timeout);
+            None => {
+                let remaining = timeout.saturating_sub(started.elapsed());
+                thread::sleep(Duration::from_millis(50).min(remaining));
             }
-            None => thread::sleep(Duration::from_millis(50)),
         }
     }
 }
@@ -3238,9 +3368,21 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("system clock before epoch")
             .as_nanos();
-        let path = dir.join(format!("{name}-{}-{nanos}.log", std::process::id()));
-        fs::write(&path, "test started\n").expect("create QEMU test log");
-        path
+        for attempt in 0..100u32 {
+            let path = dir.join(format!(
+                "{name}-{}-{nanos}-{attempt}.log",
+                std::process::id()
+            ));
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut log) => {
+                    writeln!(log, "test started").expect("initialize QEMU test log");
+                    return path;
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create QEMU test log {}: {error}", path.display()),
+            }
+        }
+        panic!("could not allocate a unique QEMU test log for {name}");
     }
 
     fn append_qemu_test_log(path: &Path, body: impl AsRef<str>) {
@@ -3274,11 +3416,448 @@ mod tests {
         }
     }
 
+    struct FakeGracefulShutdown {
+        now: Instant,
+        process_holds_disk: bool,
+        monitor_delivered: bool,
+        ssh_delivered: bool,
+        release_after_sleep: Option<usize>,
+        release_on_ssh: bool,
+        release_on_sigterm: bool,
+        monitor_duration: Duration,
+        ssh_duration: Duration,
+        sigterm_fails: bool,
+        sleep_count: usize,
+        total_slept: Duration,
+        total_elapsed: Duration,
+        ssh_timeouts: Vec<Duration>,
+        events: Vec<String>,
+    }
+
+    impl FakeGracefulShutdown {
+        fn new(monitor_delivered: bool) -> Self {
+            Self {
+                now: Instant::now(),
+                process_holds_disk: true,
+                monitor_delivered,
+                ssh_delivered: true,
+                release_after_sleep: None,
+                release_on_ssh: false,
+                release_on_sigterm: false,
+                monitor_duration: Duration::ZERO,
+                ssh_duration: Duration::ZERO,
+                sigterm_fails: false,
+                sleep_count: 0,
+                total_slept: Duration::ZERO,
+                total_elapsed: Duration::ZERO,
+                ssh_timeouts: Vec::new(),
+                events: Vec::new(),
+            }
+        }
+
+        fn advance(&mut self, duration: Duration) {
+            self.total_elapsed += duration;
+            self.now = self.now.checked_add(duration).expect("fake clock overflow");
+        }
+    }
+
+    impl QemuGracefulShutdown for FakeGracefulShutdown {
+        fn now(&self) -> Instant {
+            self.now
+        }
+
+        fn send_acpi_powerdown(&mut self) -> bool {
+            self.events.push("monitor:system_powerdown".to_owned());
+            self.advance(self.monitor_duration);
+            self.monitor_delivered
+        }
+
+        fn request_ssh_poweroff(&mut self, timeout: Duration) -> bool {
+            self.events.push(format!("ssh:{timeout:?}"));
+            self.ssh_timeouts.push(timeout);
+            let elapsed = self.ssh_duration.min(timeout);
+            self.advance(elapsed);
+            if self.ssh_duration > timeout {
+                self.events.push("ssh:timeout".to_owned());
+                return false;
+            }
+            if self.release_on_ssh {
+                self.process_holds_disk = false;
+            }
+            self.ssh_delivered
+        }
+
+        fn process_may_still_hold_disk(&mut self) -> bool {
+            self.events.push("probe".to_owned());
+            self.process_holds_disk
+        }
+
+        fn send_host_sigterm(&mut self) -> Result<(), VmError> {
+            self.events.push("sigterm".to_owned());
+            if self.sigterm_fails {
+                return Err(VmError::OperationFailed(
+                    "injected SIGTERM failure".to_owned(),
+                ));
+            }
+            if self.release_on_sigterm {
+                self.process_holds_disk = false;
+            }
+            Ok(())
+        }
+
+        fn sleep(&mut self, duration: Duration) {
+            self.events.push(format!("sleep:{duration:?}"));
+            self.sleep_count += 1;
+            self.total_slept += duration;
+            self.advance(duration);
+            if self.release_after_sleep == Some(self.sleep_count) {
+                self.process_holds_disk = false;
+            }
+        }
+    }
+
     #[test]
     fn graceful_shutdown_timeout_allows_recipe_image_capture_cleanup() {
         assert!(
             GRACEFUL_SHUTDOWN_TIMEOUT >= Duration::from_secs(300),
             "QEMU graceful shutdown must allow NixOS recipe images to flush before capture"
+        );
+    }
+
+    #[test]
+    fn graceful_shutdown_acpi_responsive_guest_never_invokes_ssh() {
+        let log_path =
+            qemu_test_log_path("graceful_shutdown_acpi_responsive_guest_never_invokes_ssh");
+        let mut shutdown = FakeGracefulShutdown::new(true);
+        shutdown.release_after_sleep = Some(1);
+
+        let result = run_qemu_graceful_shutdown(&mut shutdown, Duration::from_secs(30));
+        append_qemu_test_log(
+            &log_path,
+            format!("result={result:?}\nevents={:#?}", shutdown.events),
+        );
+
+        assert!(
+            result.is_ok(),
+            "monitor-responsive shutdown should succeed; log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            shutdown.events.first().map(String::as_str),
+            Some("monitor:system_powerdown"),
+            "ACPI must be the first shutdown action; log: {}",
+            log_path.display()
+        );
+        assert!(
+            !shutdown.events.iter().any(|event| event.starts_with("ssh:")),
+            "a monitor-responsive guest must not depend on scrubbed SSH credentials; log: {}",
+            log_path.display()
+        );
+        assert!(
+            !shutdown.events.iter().any(|event| event == "sigterm"),
+            "host signals are unnecessary after ACPI shutdown; log: {}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn graceful_shutdown_uses_ssh_recovery_after_acpi_response_window() {
+        let log_path =
+            qemu_test_log_path("graceful_shutdown_uses_ssh_recovery_after_acpi_response_window");
+        let mut shutdown = FakeGracefulShutdown::new(true);
+        shutdown.release_on_ssh = true;
+
+        let result = run_qemu_graceful_shutdown(&mut shutdown, Duration::from_secs(30));
+        append_qemu_test_log(
+            &log_path,
+            format!(
+                "result={result:?}\ntotal_slept={:?}\nevents={:#?}",
+                shutdown.total_slept, shutdown.events
+            ),
+        );
+
+        let ssh_index = shutdown.events.iter().position(|event| event.starts_with("ssh:"));
+        assert!(
+            result.is_ok(),
+            "SSH recovery shutdown should succeed; log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            shutdown.events.first().map(String::as_str),
+            Some("monitor:system_powerdown"),
+            "ACPI must precede SSH recovery; log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            shutdown.total_slept,
+            ACPI_SHUTDOWN_RESPONSE_WINDOW,
+            "SSH must wait for the complete bounded ACPI response window; log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            shutdown.ssh_timeouts,
+            [SSH_SHUTDOWN_REQUEST_TIMEOUT],
+            "SSH recovery must receive only its bounded request budget; log: {}",
+            log_path.display()
+        );
+        assert!(
+            ssh_index.is_some(),
+            "an ACPI-unresponsive guest must receive SSH recovery; log: {}",
+            log_path.display()
+        );
+        assert!(
+            !shutdown.events.iter().any(|event| event == "sigterm"),
+            "successful SSH recovery must not send a host signal; log: {}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn graceful_shutdown_monitor_failure_tries_ssh_without_waiting() {
+        let log_path =
+            qemu_test_log_path("graceful_shutdown_monitor_failure_tries_ssh_without_waiting");
+        let mut shutdown = FakeGracefulShutdown::new(false);
+        shutdown.release_on_ssh = true;
+
+        let result = run_qemu_graceful_shutdown(&mut shutdown, Duration::from_secs(30));
+        append_qemu_test_log(
+            &log_path,
+            format!(
+                "result={result:?}\ntotal_slept={:?}\nevents={:#?}",
+                shutdown.total_slept, shutdown.events
+            ),
+        );
+
+        let monitor_index = shutdown
+            .events
+            .iter()
+            .position(|event| event == "monitor:system_powerdown")
+            .expect("monitor event");
+        let ssh_index = shutdown
+            .events
+            .iter()
+            .position(|event| event.starts_with("ssh:"))
+            .expect("SSH event");
+        assert!(
+            result.is_ok(),
+            "SSH recovery after monitor failure should succeed; log: {}",
+            log_path.display()
+        );
+        assert!(
+            monitor_index < ssh_index,
+            "the monitor attempt must precede SSH recovery; log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            shutdown.total_slept,
+            Duration::ZERO,
+            "monitor delivery failure must not consume the ACPI response window; log: {}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn graceful_shutdown_uses_sigterm_only_when_acpi_and_ssh_fail() {
+        let log_path =
+            qemu_test_log_path("graceful_shutdown_uses_sigterm_only_when_acpi_and_ssh_fail");
+        let mut shutdown = FakeGracefulShutdown::new(false);
+        shutdown.ssh_delivered = false;
+        shutdown.release_on_sigterm = true;
+
+        let result = run_qemu_graceful_shutdown(&mut shutdown, Duration::from_secs(30));
+        append_qemu_test_log(
+            &log_path,
+            format!("result={result:?}\nevents={:#?}", shutdown.events),
+        );
+
+        let monitor_index = shutdown
+            .events
+            .iter()
+            .position(|event| event == "monitor:system_powerdown")
+            .expect("monitor event");
+        let ssh_index = shutdown
+            .events
+            .iter()
+            .position(|event| event.starts_with("ssh:"))
+            .expect("SSH event");
+        let sigterm_index = shutdown
+            .events
+            .iter()
+            .position(|event| event == "sigterm")
+            .expect("SIGTERM event");
+        assert!(
+            result.is_ok(),
+            "host-signal recovery should wait for disk release; log: {}",
+            log_path.display()
+        );
+        assert!(
+            monitor_index < ssh_index && ssh_index < sigterm_index,
+            "SIGTERM must follow failed ACPI and SSH requests; log: {}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn graceful_shutdown_does_not_exceed_short_caller_budget() {
+        let log_path = qemu_test_log_path("graceful_shutdown_does_not_exceed_short_caller_budget");
+        let mut shutdown = FakeGracefulShutdown::new(true);
+        let caller_budget = Duration::from_millis(75);
+
+        let result = run_qemu_graceful_shutdown(&mut shutdown, caller_budget);
+        append_qemu_test_log(
+            &log_path,
+            format!(
+                "result={result:?}\ntotal_slept={:?}\nevents={:#?}",
+                shutdown.total_slept, shutdown.events
+            ),
+        );
+
+        assert!(
+            matches!(result, Err(VmError::Timeout)),
+            "an unresponsive guest must time out; log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            shutdown.total_slept,
+            caller_budget,
+            "polling must not sleep past a short caller timeout; log: {}",
+            log_path.display()
+        );
+        assert!(
+            !shutdown.events.iter().any(|event| event.starts_with("ssh:")),
+            "SSH must not begin after the caller budget is exhausted; log: {}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn graceful_shutdown_caps_ssh_recovery_to_total_caller_budget() {
+        let log_path =
+            qemu_test_log_path("graceful_shutdown_caps_ssh_recovery_to_total_caller_budget");
+        let mut shutdown = FakeGracefulShutdown::new(true);
+        shutdown.monitor_duration = Duration::from_secs(2);
+        shutdown.ssh_duration = Duration::from_secs(30);
+        let caller_budget = Duration::from_secs(12);
+
+        let result = run_qemu_graceful_shutdown(&mut shutdown, caller_budget);
+        append_qemu_test_log(
+            &log_path,
+            format!(
+                "result={result:?}\ntotal_elapsed={:?}\nssh_timeouts={:?}\nevents={:#?}",
+                shutdown.total_elapsed, shutdown.ssh_timeouts, shutdown.events
+            ),
+        );
+
+        assert!(
+            matches!(result, Err(VmError::Timeout)),
+            "a guest still holding its disk at the deadline must time out; log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            shutdown.ssh_timeouts,
+            [Duration::from_secs(5)],
+            "monitor delivery and the ACPI response window must reduce the SSH budget; log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            shutdown.total_elapsed,
+            caller_budget,
+            "ACPI waiting and SSH recovery must share one caller deadline; log: {}",
+            log_path.display()
+        );
+        assert!(
+            shutdown.events.iter().any(|event| event == "ssh:timeout"),
+            "the fake SSH operation must exercise its bounded timeout; log: {}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn graceful_shutdown_zero_budget_does_not_wait_or_launch_ssh() {
+        let log_path =
+            qemu_test_log_path("graceful_shutdown_zero_budget_does_not_wait_or_launch_ssh");
+        let mut shutdown = FakeGracefulShutdown::new(false);
+        shutdown.ssh_delivered = false;
+
+        let result = run_qemu_graceful_shutdown(&mut shutdown, Duration::ZERO);
+        append_qemu_test_log(
+            &log_path,
+            format!(
+                "result={result:?}\ntotal_elapsed={:?}\nevents={:#?}",
+                shutdown.total_elapsed, shutdown.events
+            ),
+        );
+
+        assert!(
+            matches!(result, Err(VmError::Timeout)),
+            "a running guest must not be reported stopped at a zero deadline; log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            shutdown.events.first().map(String::as_str),
+            Some("monitor:system_powerdown"),
+            "the monitor remains the first graceful request; log: {}",
+            log_path.display()
+        );
+        assert!(
+            shutdown.ssh_timeouts.is_empty(),
+            "zero remaining budget must prevent an SSH process launch; log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            shutdown.total_elapsed,
+            Duration::ZERO,
+            "a zero caller budget must not sleep; log: {}",
+            log_path.display()
+        );
+        assert!(
+            shutdown.events.iter().any(|event| event == "sigterm"),
+            "failed monitor delivery with no SSH budget must retain the host fallback; log: {}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn graceful_shutdown_propagates_host_sigterm_failure() {
+        let log_path = qemu_test_log_path("graceful_shutdown_propagates_host_sigterm_failure");
+        let mut shutdown = FakeGracefulShutdown::new(false);
+        shutdown.ssh_delivered = false;
+        shutdown.sigterm_fails = true;
+
+        let result = run_qemu_graceful_shutdown(&mut shutdown, Duration::from_secs(30));
+        append_qemu_test_log(
+            &log_path,
+            format!("result={result:?}\nevents={:#?}", shutdown.events),
+        );
+
+        assert!(
+            matches!(
+                result,
+                Err(VmError::OperationFailed(ref message))
+                    if message == "injected SIGTERM failure"
+            ),
+            "a failed host signal must not be converted to shutdown success; log: {}",
+            log_path.display()
+        );
+        let monitor_index = shutdown
+            .events
+            .iter()
+            .position(|event| event == "monitor:system_powerdown")
+            .expect("monitor event");
+        let ssh_index = shutdown
+            .events
+            .iter()
+            .position(|event| event.starts_with("ssh:"))
+            .expect("SSH event");
+        let sigterm_index = shutdown
+            .events
+            .iter()
+            .position(|event| event == "sigterm")
+            .expect("SIGTERM event");
+        assert!(
+            monitor_index < ssh_index && ssh_index < sigterm_index,
+            "the propagated failure must occur after both graceful requests; log: {}",
+            log_path.display()
         );
     }
 
@@ -3335,7 +3914,12 @@ exit 0
         };
 
         assert!(
-            request_guest_shutdown_via_ssh(&orchestrator, &config.id, &config),
+            request_guest_shutdown_via_ssh(
+                &orchestrator,
+                &config.id,
+                &config,
+                SSH_SHUTDOWN_REQUEST_TIMEOUT,
+            ),
             "successful SSH command should count as a guest shutdown request"
         );
 
