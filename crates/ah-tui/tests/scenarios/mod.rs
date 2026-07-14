@@ -16,6 +16,7 @@
 //! - `user_input`: User input card scenarios
 
 pub mod command_execution;
+pub mod dual_ui_parity;
 pub mod file_operations;
 pub mod plan_card;
 pub mod thought_card;
