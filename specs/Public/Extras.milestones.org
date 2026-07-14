@@ -1027,12 +1027,25 @@
       Vitest tests (`js-libs/rest-client/tests/extras.test.ts`;
       `webui/app/src/routes/(app)/__tests__/settings.extras.test.tsx`),
       both green; `webui type-check` green.
-    - [ ] GUI/web surface — toggle per-task Extras and browse/install from
-      the Marketplace. *Outstanding* — the browse-catalog REST endpoint
-      prerequisite now EXISTS (D10 landed `GET /api/v1/marketplace/extras`,
-      surfaced in a `apps/agent-harbor.com` browse page), but the SolidJS
-      `webui/app` per-task/default-Extras panel itself is still out of scope
-      for D9 and keeps EX5 `partially_completed`.
+    - [X] GUI/web surface — browse the Marketplace + purchase paid Extras.
+      **RESOLVED by PM2** (`platform/specs/Platform-Commercial.milestones.org`
+      M24): the AUTHENTICATED, in-product Marketplace feature-slot — a SolidJS
+      platform component (`platform/src/marketplace/MarketplacePage.tsx` +
+      `viewmodel/marketplace-vm.ts`) mounted by the product app via the
+      thin-shell/contract-seam pattern (`webui/app/src/routes/portal/
+      marketplace.tsx`, `@agent-harbor/platform-contract/marketplace`). It lists
+      the per-Extra SKU catalog (PM1 `GET /api/v1/catalog/extras`) with each
+      paid Extra's live entitlement state (PM1
+      `GET /api/v1/orgs/:org/entitlements/:sku`) and an Entitled/Purchase/
+      Contact-Sales CTA, browses the free/community registry (D10
+      `GET /api/v1/marketplace/extras`), and drives paid purchase via a Stripe
+      Checkout redirect (`POST /api/v1/orgs/:org/extras/:sku/checkout`). Proven
+      by a Vitest viewmodel test + a rest-client method test + a Rust checkout-
+      forward PG test; the LIVE-Stripe redirect assertion is deferred honestly
+      (localstripe lacks `/v1/checkout/sessions`) — the purchase flow is proven
+      against an in-process BillingClient/API double. The remaining EX5 GUI gap
+      is only the per-task Extras toggle inside a task-launch surface (not the
+      Marketplace), so EX5 stays `partially_completed` on that one item.
 
 *** Verification
     - test_name: verify_ah_extras_subcommands
@@ -1163,12 +1176,19 @@
       the existing `settings.test.tsx` (12 tests) still passes. The
       regenerated `js-libs/rest-client/dist` (tracked build output) carries
       the new methods/types.
-    - **GUI/web Marketplace browse/install UI + per-task toggle** —
-      *Outstanding* — the Marketplace-catalog browse REST endpoint
-      prerequisite now EXISTS (D10: `GET /api/v1/marketplace/extras` + a
-      `apps/agent-harbor.com` browse page), but the SolidJS `webui/app`
-      per-task/default panel is still unbuilt; keeps EX5
-      `partially_completed`.
+    - **In-product Marketplace browse + paid purchase UI** — **DONE (PM2)**.
+      The AUTHENTICATED, in-product Marketplace feature-slot landed as a SolidJS
+      platform component + webui thin-shell (`platform/src/marketplace/` +
+      `webui/app/src/routes/portal/marketplace.tsx` over
+      `@agent-harbor/platform-contract/marketplace`): it browses the per-Extra
+      SKU catalog (PM1) with live entitlement state, browses the free/community
+      registry (D10), and purchases paid Extras via a Stripe Checkout redirect
+      (`POST /api/v1/orgs/:org/extras/:sku/checkout`, a new per-SKU route).
+      Vitest viewmodel test + rest-client method test + a Rust checkout-forward
+      PG test all pass; the live-Stripe redirect assertion is deferred honestly
+      (localstripe gap) and proven with an in-process double. See
+      `platform/specs/Platform-Commercial.milestones.org` M24. The only EX5 GUI
+      item still open is the per-task Extras toggle inside a task-launch surface.
     - **`install` Marketplace fetch** + **`publish`**: both reduce to the
       EX6 Marketplace (fetch→verify→add-from-file; `publication.approve`
       gate). EX5a implements the add-from-file half and returns honest
@@ -1240,6 +1260,23 @@
    static marketing browse page (install remains the CLI/GUI path), and the
    EX5 WebUI default-Extras panel is deferred for its own prerequisite
    reasons.
+
+   PM2 (`platform/specs/Platform-Commercial.milestones.org` M24) then BUILT the
+   *authenticated, in-product* counterpart to D10's public marketing browse:
+   the in-app Marketplace feature-slot (a SolidJS platform component +
+   `webui/app` thin-shell over `@agent-harbor/platform-contract/marketplace`).
+   Where D10 is a read-only public catalog, PM2 adds the entitlement-aware,
+   purchasable surface — it consumes PM1's per-Extra SKU catalog + entitlement
+   check to show each paid Extra's Entitled/Purchase/Contact-Sales state, and
+   drives paid purchase through a NEW per-SKU Stripe Checkout route (`POST
+   /api/v1/orgs/:org/extras/:sku/checkout`). This closes the "optional paid
+   Extras" cross-repo gap on the CLIENT/UI side (the PM1 entitlement backend +
+   the EX9 client gate landed earlier); the LIVE-Stripe checkout assertion is
+   deferred honestly because localstripe lacks `/v1/checkout/sessions` — the
+   purchase flow is proven with an in-process viewmodel/API double + a Rust
+   checkout-forward PG test against a recording BillingClient. EX6 still tracks
+   the broader paid-Extras productization as ongoing, but the in-product browse
+   + purchase UI is delivered.
 
 *** Deliverables
     - [X] Website Marketplace surface: browse/search Extras, view a

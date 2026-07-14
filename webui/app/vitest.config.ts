@@ -24,6 +24,7 @@ const PLATFORM_CONTRACT_VIEWMODELS = [
   'team-vm',
   'billing-vm',
   'subscription-vm',
+  'marketplace-vm',
   'onboarding-vm',
   'executors-vm',
   'org-settings-vm',
@@ -54,6 +55,11 @@ const platformContractAliases = platformSubmodulePresent
       {
         find: '@agent-harbor/platform-contract/subscription',
         replacement: resolve(platformSubmoduleSrc, 'subscription/index.ts'),
+      },
+      // Commercial Marketplace feature-slot (PM2) — mirrors app.config.ts.
+      {
+        find: '@agent-harbor/platform-contract/marketplace',
+        replacement: resolve(platformSubmoduleSrc, 'marketplace/index.ts'),
       },
       // Commercial Billing & Invoices page (M8) — mirrors app.config.ts.
       {

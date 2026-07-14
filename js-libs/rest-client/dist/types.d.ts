@@ -1616,6 +1616,40 @@ export interface MarketplaceBrowseResponse {
     extras?: MarketplaceExtraSummary[];
 }
 /**
+ * A per-Extra SKU catalog entry — the price-book row a PAID Extra entitles
+ * against. `id` is the stable `extra-*` SKU carried in the entitlement check URL
+ * and the checkout body. Served (unauthenticated) by `GET /api/v1/catalog/extras`.
+ */
+export interface ExtraSku {
+    /** The stable price-catalog SKU (e.g. `extra-figma-pro`). */
+    id: string;
+    /** Human-readable Extra name for the catalog UI. */
+    name: string;
+    /** A short description of what the paid Extra provides. */
+    description: string;
+    /** The billing unit for the price (e.g. `seat/month`, `org/month`). */
+    unit: string;
+    /** The recurring price in whole US cents per `unit` (always > 0 for a paid Extra). */
+    priceCents: number;
+    /** Whether a customer can self-serve subscribe to the Extra (vs contact-sales). */
+    selfServe: boolean;
+}
+/**
+ * The per-SKU entitlement check response — the payload of
+ * `GET /api/v1/orgs/:org/entitlements/:sku`. Fail-safe: a stale, non-active, or
+ * absent entitlement ⇒ `entitled: false` carrying a `reason`.
+ */
+export interface EntitlementCheck {
+    /** The queried SKU, echoed back. */
+    sku: string;
+    /** Whether the org is entitled to the Extra right now (fail-safe). */
+    entitled: boolean;
+    /** The underlying state (`active`/`revoked`/`expired`/`suspended`/`none`/`unknown`). */
+    state: string;
+    /** A denial reason, present only when `entitled === false`. */
+    reason?: string;
+}
+/**
  * Request body for creating a draft task.
  *
  * Drafts allow users to save task configurations before execution.

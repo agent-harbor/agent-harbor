@@ -82,6 +82,8 @@ import type {
   ExtrasListResponse,
   AddExtraRequest,
   ExtrasMutationResponse,
+  ExtraSku,
+  EntitlementCheck,
   MarketplaceBrowseResponse,
   EditorWindowFocusResponse,
   EditorWindowInfo,
@@ -4309,6 +4311,58 @@ export class ApiClient {
     if (options?.q) searchParams.set('q', options.q);
     const query = searchParams.toString();
     return this.request(`/marketplace/extras${query ? `?${query}` : ''}`);
+  }
+
+  // ===========================================================================
+  // Per-Extra SKU catalog + entitlement + checkout (PM1/PM2)
+  // ===========================================================================
+
+  /**
+   * Lists the paid Extra SKU catalog — the price-book rows a paid Extra entitles
+   * against. Backed by `GET /api/v1/catalog/extras` (unauthenticated static
+   * registry, mirroring `catalog/machine-classes`). Each entry carries its
+   * `id` (`extra-*` SKU), display copy, billing `unit`, `priceCents`, and whether
+   * it is `selfServe`. Consumed by the in-product Marketplace feature-slot (PM2).
+   *
+   * @returns The paid Extra SKU catalog
+   */
+  async listExtraCatalog(): Promise<ExtraSku[]> {
+    return this.request('/catalog/extras');
+  }
+
+  /**
+   * Checks an organization's entitlement for a paid Extra SKU. Backed by
+   * `GET /api/v1/orgs/:org/entitlements/:sku` (cookie-session; a non-member is
+   * denied `403`). Fail-safe: a stale, non-active, or absent entitlement yields
+   * `entitled: false` with a `reason`. This is the same endpoint the agent-harbor
+   * client gate (EX9) consumes at Extra launch.
+   *
+   * @param orgId - Organization ID
+   * @param sku - The `extra-*` SKU to check
+   * @returns The entitlement decision
+   */
+  async getEntitlement(orgId: string, sku: string): Promise<EntitlementCheck> {
+    return this.requestWithCookies(
+      `/orgs/${encodeURIComponent(orgId)}/entitlements/${encodeURIComponent(sku)}`,
+    );
+  }
+
+  /**
+   * Creates a Stripe Checkout session for purchasing a paid Extra. Backed by
+   * `POST /api/v1/orgs/:org/extras/:sku/checkout` (cookie-session + CSRF;
+   * requires `ManageBilling`). The caller redirects the browser to the returned
+   * URL; on completion the platform reconciles the per-SKU entitlement via the
+   * signed-projection inbox (a client can never self-assign an entitlement).
+   *
+   * @param orgId - Organization ID
+   * @param sku - The self-serve `extra-*` SKU to purchase
+   * @returns Checkout session URL and ID
+   */
+  async createExtraCheckout(orgId: string, sku: string): Promise<CheckoutSessionResponse> {
+    return this.requestWithCookies(
+      `/orgs/${encodeURIComponent(orgId)}/extras/${encodeURIComponent(sku)}/checkout`,
+      { method: 'POST' },
+    );
   }
 
   // ===========================================================================
