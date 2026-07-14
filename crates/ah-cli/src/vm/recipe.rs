@@ -2854,8 +2854,9 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
     let provider = artifact_provider_for_recipe(&recipe, orch.id());
     let execution_environment = execution_environment_for_recipe(&recipe, orch.id());
     let architecture = architecture_for_recipe(&recipe, std::env::consts::ARCH);
+    let artifact_store_enabled = layer4_artifact_store_enabled();
 
-    let layer4_candidates = if args.rebuild || !layer4_artifact_store_enabled() {
+    let layer4_candidates = if args.rebuild || !artifact_store_enabled {
         Vec::new()
     } else {
         find_layer4_candidates_blocking(
@@ -2866,17 +2867,49 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
         )
         .context("query Layer-4 starting-point artifacts before cache selection")?
     };
+    // A Layer-4 image inherits every Layer-3 input from its recorded ancestry.
+    // Qualify that ancestry before selecting either an exact image or an
+    // incremental parent; otherwise the derived image is stale at creation.
+    let current_layer3_cache_key = if mode == "clean" && artifact_store_enabled && !args.rebuild {
+        Some(
+            layer3_project_cache_key(
+                orch.as_ref(),
+                &recipe,
+                &recipe_bytes,
+                &recipe_root,
+                &ah_digest,
+            )
+            .context("compute current Layer-3 project image cache key before cache selection")?,
+        )
+    } else {
+        None
+    };
+    let reusable_clean_layer4_candidates = layer4_candidates
+        .iter()
+        .filter(|candidate| candidate.record_kind == "clean-build")
+        .filter(|candidate| {
+            mode != "clean"
+                || candidate
+                    .layer3_lineage_identity
+                    .as_ref()
+                    .zip(current_layer3_cache_key.as_ref())
+                    .is_some_and(|(lineage, current)| {
+                        lineage.recipe_cache_key.as_str() == current.as_str()
+                    })
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let same_commit_clean_artifact_exists = mode == "clean"
+        && layer4_candidates.iter().any(|candidate| {
+            candidate.record_kind == "clean-build"
+                && candidate.resolved_source_commit == resolved_commit
+        });
 
     let clean_preflight_candidate = (mode == "clean")
         .then(|| {
-            let clean_candidates = layer4_candidates
-                .iter()
-                .filter(|candidate| candidate.record_kind == "clean-build")
-                .cloned()
-                .collect::<Vec<_>>();
             select_best_layer4_ancestor(
                 &resolved_commit,
-                &clean_candidates,
+                &reusable_clean_layer4_candidates,
                 |ancestor, descendant| git_ancestor_distance(&workdir, ancestor, descendant),
             )
         })
@@ -2929,30 +2962,6 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
         "dirty"
     } else {
         "clean-build"
-    };
-    let current_layer3_cache_key = if mode == "clean"
-        && clean_preflight_candidate.as_ref().is_some_and(|candidate| {
-            candidate.resolved_source_commit == resolved_commit
-                && known_available_layer4_artifacts.contains(&candidate.artifact_identity)
-        }) {
-        match layer3_project_cache_key(
-            orch.as_ref(),
-            &recipe,
-            &recipe_bytes,
-            &recipe_root,
-            &ah_digest,
-        ) {
-            Ok(cache_key) => Some(cache_key),
-            Err(error) => {
-                tracing::warn!(
-                    error = %error,
-                    "cannot prove current Layer-3 inputs for exact Layer-4 reuse; rebuilding"
-                );
-                None
-            }
-        }
-    } else {
-        None
     };
     let exact_candidate_pool = if mode == "clean" {
         clean_preflight_candidate
@@ -3080,16 +3089,12 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
         starting_point_host_files = materialize_starting_point_git_bundles(&git_bundle_plan)?;
     }
 
-    let clean_layer4_candidates = layer4_candidates
+    let clean_layer4_candidates = reusable_clean_layer4_candidates
         .iter()
-        .filter(|candidate| candidate.record_kind == "clean-build")
         .filter(|candidate| !stale_layer4_artifacts.contains(&candidate.artifact_identity))
         .cloned()
         .collect::<Vec<_>>();
-    let same_commit_clean_artifact_unusable = mode == "clean"
-        && clean_preflight_candidate
-            .as_ref()
-            .is_some_and(|candidate| candidate.resolved_source_commit == resolved_commit);
+    let same_commit_clean_artifact_unusable = same_commit_clean_artifact_exists;
     let mut layer4_parent = if same_commit_clean_artifact_unusable {
         None
     } else {
@@ -3125,18 +3130,20 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
 
     let reusable_layer3_parent = if layer4_parent.is_some()
         || args.rebuild
-        || !layer4_artifact_store_enabled()
+        || !artifact_store_enabled
     {
         None
     } else {
-        let layer3_cache_key = layer3_project_cache_key(
-            orch.as_ref(),
-            &recipe,
-            &recipe_bytes,
-            &recipe_root,
-            &ah_digest,
-        )
-        .context("compute current Layer-3 project image cache key before cache selection")?;
+        let layer3_cache_key = current_layer3_cache_key.clone().map(Ok).unwrap_or_else(|| {
+            layer3_project_cache_key(
+                orch.as_ref(),
+                &recipe,
+                &recipe_bytes,
+                &recipe_root,
+                &ah_digest,
+            )
+            .context("compute current Layer-3 project image cache key before cache selection")
+        })?;
         match find_layer3_parent_blocking(
             repo_url_aliases.clone(),
             resolved_commit.clone(),
@@ -3217,7 +3224,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
                 .or_else(|| layer3_build["image"].as_str())
                 .unwrap_or(&layer3_image)
                 .to_string();
-            let recorded_parent = if layer4_artifact_store_enabled() {
+            let recorded_parent = if artifact_store_enabled {
                 find_layer3_parent_blocking(
                     repo_url_aliases.clone(),
                     resolved_commit.clone(),
@@ -3315,7 +3322,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
     let sp_build_duration = sp_build_started.elapsed();
     let sp_image = sp_outcome.image_name.clone();
     let sp_cache_key = sp_outcome.cache_key.clone();
-    let layer4_record = if layer4_artifact_store_enabled() {
+    let layer4_record = if artifact_store_enabled {
         let size_bytes = sp_outcome
             .image_size
             .and_then(|size| size.logical_bytes.or(size.actual_bytes))
@@ -7632,7 +7639,8 @@ tags = ["latest"]
 
     #[tokio::test]
     #[serial_test::serial(env)]
-    async fn run_vm_starting_point_exact_clean_hit_rejects_changed_layer3_host_file() {
+    async fn run_vm_starting_point_descendant_rebuilds_changed_layer3_before_layer4_and_exact_hits()
+    {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let ah_home = tempfile::tempdir().unwrap();
@@ -7655,13 +7663,13 @@ optional = false
 
 [output]"#,
         );
-        let commit =
-            prepare_image_backed_starting_point_project(root, ".ah/vm-recipe-linux.toml", &recipe);
         write_file(&root.join("layer3-tool"), "tool-v1\n");
+        let parent_commit =
+            prepare_image_backed_starting_point_project(root, ".ah/vm-recipe-linux.toml", &recipe);
         let log_path = write_m66_log(
-            "run_vm_starting_point_exact_clean_hit_rejects_changed_layer3_host_file",
+            "run_vm_starting_point_descendant_rebuilds_changed_layer3_before_layer4_and_exact_hits",
             format!(
-                "root={}\nah_home={}\ncommit={commit}\n",
+                "root={}\nah_home={}\nparent_commit={parent_commit}\n",
                 root.display(),
                 ah_home.path().display()
             ),
@@ -7681,17 +7689,32 @@ optional = false
             .expect("first host-file-keyed starting point");
         append_m66_log(&log_path, format!("first_json={first}"));
         let first: serde_json::Value = serde_json::from_str(&first).expect("valid first JSON");
-        let first_key = first["materialization_key"].as_str().unwrap().to_string();
+        assert_eq!(first["resolved_ref"], parent_commit);
+        let first_artifact = first["artifact"]["artifact_identity"]
+            .as_str()
+            .expect("first Layer-4 artifact identity")
+            .to_string();
+        let first_layer3_artifact = first["parent_layer"]["artifact_identity"]
+            .as_str()
+            .expect("first Layer-3 artifact identity")
+            .to_string();
         let first_create_count =
             mock.calls().iter().filter(|call| call.as_str() == "create_vm").count();
         assert_eq!(first_create_count, 2, "{}", m66_log_context(&log_path));
 
         write_file(&root.join("layer3-tool"), "tool-v2\n");
+        write_file(&root.join("README.md"), "descendant\n");
+        run_git_for_test(root, &["add", "layer3-tool", "README.md"]);
+        run_git_for_test(root, &["commit", "--quiet", "-m", "change Layer-3 input"]);
+        let descendant_commit = run_git_for_test(root, &["rev-parse", "HEAD"]);
+        append_m66_log(&log_path, format!("descendant_commit={descendant_commit}"));
+
         let changed = run_vm_starting_point(mock.clone(), &args, Some(root), true)
-            .expect("changed Layer-3 host file must rebuild");
+            .expect("descendant with changed Layer-3 host file must rebuild from Layer 3");
         append_m66_log(&log_path, format!("changed_json={changed}"));
         let changed: serde_json::Value =
             serde_json::from_str(&changed).expect("valid changed JSON");
+        assert_eq!(changed["resolved_ref"], descendant_commit);
         assert_eq!(
             changed["build"]["status"],
             "built",
@@ -7704,17 +7727,111 @@ optional = false
             "changed Layer-3 host-file content must rebuild Layer 3; {}",
             m66_log_context(&log_path)
         );
+        assert_eq!(
+            changed["parent_layer"]["kind"],
+            "layer3-project-image",
+            "a stale-lineage Layer-4 ancestor must not become the descendant build parent; {}",
+            m66_log_context(&log_path)
+        );
         assert_ne!(
-            changed["materialization_key"],
-            first_key,
-            "changed Layer-3 lineage must produce a distinct Layer-4 identity; {}",
+            changed["parent_layer"]["artifact_identity"],
+            first_layer3_artifact,
+            "the descendant must use a newly keyed Layer-3 artifact; {}",
+            m66_log_context(&log_path)
+        );
+        assert_ne!(
+            changed["artifact"]["artifact_identity"],
+            first_artifact,
+            "the descendant must record a fresh Layer-4 artifact; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            changed["artifact"]["parent_artifact_identity"],
+            changed["parent_layer"]["artifact_identity"],
+            "the descendant Layer-4 artifact must record its current Layer-3 lineage; {}",
+            m66_log_context(&log_path)
+        );
+        let calls_after_descendant = mock.calls();
+        assert_eq!(
+            calls_after_descendant
+                .iter()
+                .filter(|call| call.as_str() == "create_vm")
+                .count(),
+            first_create_count + 2,
+            "changed Layer-3 host file must execute Layer-3 and Layer-4 builds; calls={:?}; {}",
+            calls_after_descendant,
+            m66_log_context(&log_path)
+        );
+
+        let descendant_artifact = changed["artifact"]["artifact_identity"]
+            .as_str()
+            .expect("descendant Layer-4 artifact identity")
+            .to_string();
+        let descendant_materialization_key = changed["materialization_key"]
+            .as_str()
+            .expect("descendant materialization key")
+            .to_string();
+        let carrier_plan = plan_starting_point_git_bundles(root, &descendant_commit)
+            .expect("plan descendant carrier identity");
+        std::fs::remove_dir_all(carrier_plan.bundle_root())
+            .expect("remove descendant carriers before exact-hit assertion");
+        let create_count_before_repeat = calls_after_descendant
+            .iter()
+            .filter(|call| call.as_str() == "create_vm")
+            .count();
+        let exec_count_before_repeat =
+            calls_after_descendant.iter().filter(|call| call.as_str() == "exec").count();
+        let finalize_count_before_repeat = calls_after_descendant
+            .iter()
+            .filter(|call| call.starts_with("finalize_as_image:"))
+            .count();
+
+        let repeated = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("immediate descendant repeat must exact-hit");
+        append_m66_log(&log_path, format!("repeated_json={repeated}"));
+        let repeated: serde_json::Value =
+            serde_json::from_str(&repeated).expect("valid repeated JSON");
+        assert_eq!(repeated["build"]["status"], "cache-hit");
+        assert_eq!(repeated["build"]["cache_hit"], true);
+        assert_eq!(repeated["layer3"]["status"], "skipped");
+        assert_eq!(
+            repeated["artifact"]["artifact_identity"],
+            descendant_artifact
+        );
+        assert_eq!(
+            repeated["materialization_key"],
+            descendant_materialization_key
+        );
+        assert!(
+            repeated["build"]["stages"].as_array().expect("cache-hit stages").is_empty(),
+            "an exact descendant hit must execute no stages; {}",
             m66_log_context(&log_path)
         );
         assert!(
-            mock.calls().iter().filter(|call| call.as_str() == "create_vm").count()
-                >= first_create_count + 2,
-            "changed Layer-3 host file must execute Layer-3 and Layer-4 builds; calls={:?}; {}",
-            mock.calls(),
+            !carrier_plan.bundle_root().exists(),
+            "an exact descendant hit must not materialize or validate carriers; {}",
+            m66_log_context(&log_path)
+        );
+        let calls_after_repeat = mock.calls();
+        assert_eq!(
+            calls_after_repeat.iter().filter(|call| call.as_str() == "create_vm").count(),
+            create_count_before_repeat,
+            "an exact descendant hit must create no VM; calls={calls_after_repeat:?}; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            calls_after_repeat.iter().filter(|call| call.as_str() == "exec").count(),
+            exec_count_before_repeat,
+            "an exact descendant hit must execute no provider command; calls={calls_after_repeat:?}; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            calls_after_repeat
+                .iter()
+                .filter(|call| call.starts_with("finalize_as_image:"))
+                .count(),
+            finalize_count_before_repeat,
+            "an exact descendant hit must finalize no image; calls={calls_after_repeat:?}; {}",
             m66_log_context(&log_path)
         );
     }
@@ -8040,10 +8157,61 @@ optional = false
                 ah_home.path().display()
             ),
         );
+        let recipe_path = root.join(".ah").join("vm-recipe-linux.toml");
+        let recipe_bytes = std::fs::read(&recipe_path).expect("read fixture recipe");
+        let recipe = Recipe::from_str(std::str::from_utf8(&recipe_bytes).unwrap())
+            .expect("parse fixture recipe");
+        let layer3_cache_key = layer3_project_cache_key_with_base_digest(
+            &recipe,
+            &recipe_bytes,
+            root,
+            &ah_recipe_cache_identity(),
+            "mock",
+            "sha256:mock-base-image",
+        )
+        .expect("compute current fixture Layer-3 key");
+        let environment = StartingPointExecutionEnvironment {
+            kind: StartingPointExecutionEnvironmentKind::LocalVm,
+            name: "mock".to_string(),
+        };
+        let architecture = StartingPointArchitecture {
+            os: "linux".to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            variant: None,
+        };
 
         let db = ah_local_db::Database::open_default().await.expect("open isolated AH database");
         let tenant = ah_local_db::TenantContext::default();
         let store = ah_local_db::StartingPointStore::new(db.pool(), &tenant);
+        let layer3_record = store
+            .record_layer3_project_image_artifact(
+                &ah_local_db::RecordLayer3ProjectImageArtifactParams {
+                    repo_url: root.canonicalize().unwrap().display().to_string(),
+                    resolved_source_commit: parent_commit.clone(),
+                    source_ref: Some("refs/heads/master".to_string()),
+                    recipe_cache_key: layer3_cache_key,
+                    recipe_name: "demo".to_string(),
+                    parent_base_image: recipe.base.image.clone(),
+                    parent_base_image_digest: "sha256:mock-base-image".to_string(),
+                    artifact_kind: StartingPointArtifactKind::LocalVmImage,
+                    provider: "mock".to_string(),
+                    provider_reference: "seeded-layer3-for-stale-ancestor".to_string(),
+                    execution_environment: environment.clone(),
+                    architecture: architecture.clone(),
+                    size_bytes: 8192,
+                    actual_size_bytes: Some(4096),
+                    logical_size_bytes: Some(8192),
+                    build_duration: Duration::from_millis(100),
+                    created_at: chrono::Utc::now(),
+                },
+            )
+            .await
+            .expect("seed valid Layer-3 lineage for stale Layer-4 ancestor");
+        let layer3_artifact_identity = layer3_record
+            .artifact_identity
+            .as_deref()
+            .expect("seeded Layer-3 artifact identity")
+            .to_string();
         let stale_record = store
             .record_layer4_branch_starting_point_artifact(
                 &ah_local_db::RecordLayer4BranchStartingPointArtifactParams {
@@ -8053,20 +8221,13 @@ optional = false
                     recipe_cache_key: "stale-parent-cache-key".to_string(),
                     recipe_name: "demo".to_string(),
                     mode: "clean".to_string(),
-                    parent_artifact_identity: "sp-artifact-sha256-layer3-stale".to_string(),
+                    parent_artifact_identity: layer3_artifact_identity,
                     artifact_kind: StartingPointArtifactKind::LocalVmImage,
                     provider: "mock".to_string(),
                     provider_reference: "stale-layer4-ancestor-image".to_string(),
                     provider_metadata: Default::default(),
-                    execution_environment: StartingPointExecutionEnvironment {
-                        kind: StartingPointExecutionEnvironmentKind::LocalVm,
-                        name: "mock".to_string(),
-                    },
-                    architecture: StartingPointArchitecture {
-                        os: "linux".to_string(),
-                        arch: std::env::consts::ARCH.to_string(),
-                        variant: None,
-                    },
+                    execution_environment: environment,
+                    architecture,
                     size_bytes: 8192,
                     actual_size_bytes: Some(4096),
                     logical_size_bytes: Some(8192),
@@ -8176,6 +8337,48 @@ optional = false
             arch: std::env::consts::ARCH.to_string(),
             variant: None,
         };
+        let recipe_path = root.join(".ah").join("vm-recipe-linux.toml");
+        let recipe_bytes = std::fs::read(&recipe_path).expect("read fixture recipe");
+        let recipe = Recipe::from_str(std::str::from_utf8(&recipe_bytes).unwrap())
+            .expect("parse fixture recipe");
+        let layer3_cache_key = layer3_project_cache_key_with_base_digest(
+            &recipe,
+            &recipe_bytes,
+            root,
+            &ah_recipe_cache_identity(),
+            "mock",
+            "sha256:mock-base-image",
+        )
+        .expect("compute current fixture Layer-3 key");
+        let layer3_record = store
+            .record_layer3_project_image_artifact(
+                &ah_local_db::RecordLayer3ProjectImageArtifactParams {
+                    repo_url: canonical_repo.clone(),
+                    resolved_source_commit: parent_commit.clone(),
+                    source_ref: Some("refs/heads/master".to_string()),
+                    recipe_cache_key: layer3_cache_key,
+                    recipe_name: "demo".to_string(),
+                    parent_base_image: recipe.base.image.clone(),
+                    parent_base_image_digest: "sha256:mock-base-image".to_string(),
+                    artifact_kind: StartingPointArtifactKind::LocalVmImage,
+                    provider: "mock".to_string(),
+                    provider_reference: "shared-current-layer3-image".to_string(),
+                    execution_environment: environment.clone(),
+                    architecture: architecture.clone(),
+                    size_bytes: 8192,
+                    actual_size_bytes: Some(4096),
+                    logical_size_bytes: Some(8192),
+                    build_duration: Duration::from_millis(100),
+                    created_at: chrono::Utc::now() - chrono::Duration::minutes(10),
+                },
+            )
+            .await
+            .expect("seed current Layer-3 lineage for both repo aliases");
+        let layer3_artifact_identity = layer3_record
+            .artifact_identity
+            .as_deref()
+            .expect("seeded Layer-3 artifact identity")
+            .to_string();
         store
             .record_layer4_branch_starting_point_artifact(
                 &ah_local_db::RecordLayer4BranchStartingPointArtifactParams {
@@ -8185,7 +8388,7 @@ optional = false
                     recipe_cache_key: "legacy-dot-parent".to_string(),
                     recipe_name: "demo".to_string(),
                     mode: "clean".to_string(),
-                    parent_artifact_identity: "sp-artifact-sha256-layer3-legacy".to_string(),
+                    parent_artifact_identity: layer3_artifact_identity.clone(),
                     artifact_kind: StartingPointArtifactKind::LocalVmImage,
                     provider: "mock".to_string(),
                     provider_reference: "legacy-dot-layer4-image".to_string(),
@@ -8210,7 +8413,7 @@ optional = false
                     recipe_cache_key: "canonical-parent".to_string(),
                     recipe_name: "demo".to_string(),
                     mode: "clean".to_string(),
-                    parent_artifact_identity: "sp-artifact-sha256-layer3-canonical".to_string(),
+                    parent_artifact_identity: layer3_artifact_identity,
                     artifact_kind: StartingPointArtifactKind::LocalVmImage,
                     provider: "mock".to_string(),
                     provider_reference: "canonical-layer4-image".to_string(),
@@ -8506,6 +8709,57 @@ optional = false
         let db = ah_local_db::Database::open_default().await.expect("open isolated AH database");
         let tenant = ah_local_db::TenantContext::default();
         let store = ah_local_db::StartingPointStore::new(db.pool(), &tenant);
+        let recipe_path = root.join(".ah").join("vm-recipe-linux.toml");
+        let recipe_bytes = std::fs::read(&recipe_path).expect("read fixture recipe");
+        let recipe = Recipe::from_str(std::str::from_utf8(&recipe_bytes).unwrap())
+            .expect("parse fixture recipe");
+        let layer3_cache_key = layer3_project_cache_key_with_base_digest(
+            &recipe,
+            &recipe_bytes,
+            root,
+            &ah_recipe_cache_identity(),
+            "mock",
+            "sha256:mock-base-image",
+        )
+        .expect("compute current fixture Layer-3 key");
+        let environment = StartingPointExecutionEnvironment {
+            kind: StartingPointExecutionEnvironmentKind::LocalVm,
+            name: "mock".to_string(),
+        };
+        let architecture = StartingPointArchitecture {
+            os: "linux".to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            variant: None,
+        };
+        let layer3_record = store
+            .record_layer3_project_image_artifact(
+                &ah_local_db::RecordLayer3ProjectImageArtifactParams {
+                    repo_url: root.display().to_string(),
+                    resolved_source_commit: parent_commit.clone(),
+                    source_ref: Some("refs/heads/master".to_string()),
+                    recipe_cache_key: layer3_cache_key,
+                    recipe_name: "demo".to_string(),
+                    parent_base_image: recipe.base.image.clone(),
+                    parent_base_image_digest: "sha256:mock-base-image".to_string(),
+                    artifact_kind: StartingPointArtifactKind::LocalVmImage,
+                    provider: "mock".to_string(),
+                    provider_reference: "ah-parent-layer3-image".to_string(),
+                    execution_environment: environment.clone(),
+                    architecture: architecture.clone(),
+                    size_bytes: 8192,
+                    actual_size_bytes: Some(4096),
+                    logical_size_bytes: Some(8192),
+                    build_duration: Duration::from_millis(100),
+                    created_at: chrono::Utc::now(),
+                },
+            )
+            .await
+            .expect("seed current Layer-3 lineage for incremental parent");
+        let layer3_artifact_identity = layer3_record
+            .artifact_identity
+            .as_deref()
+            .expect("seeded Layer-3 artifact identity")
+            .to_string();
         let parent_record = store
             .record_layer4_branch_starting_point_artifact(
                 &ah_local_db::RecordLayer4BranchStartingPointArtifactParams {
@@ -8515,20 +8769,13 @@ optional = false
                     recipe_cache_key: "parent-layer4-materialization".to_string(),
                     recipe_name: "demo".to_string(),
                     mode: "clean".to_string(),
-                    parent_artifact_identity: "sp-artifact-sha256-layer3-parent".to_string(),
+                    parent_artifact_identity: layer3_artifact_identity,
                     artifact_kind: StartingPointArtifactKind::LocalVmImage,
                     provider: "mock".to_string(),
                     provider_reference: "ah-parent-layer4-image".to_string(),
                     provider_metadata: Default::default(),
-                    execution_environment: StartingPointExecutionEnvironment {
-                        kind: StartingPointExecutionEnvironmentKind::LocalVm,
-                        name: "mock".to_string(),
-                    },
-                    architecture: StartingPointArchitecture {
-                        os: "linux".to_string(),
-                        arch: std::env::consts::ARCH.to_string(),
-                        variant: None,
-                    },
+                    execution_environment: environment,
+                    architecture,
                     size_bytes: 8192,
                     actual_size_bytes: Some(4096),
                     logical_size_bytes: Some(8192),
@@ -8595,9 +8842,13 @@ optional = false
             "derived build must start from the cached Layer-4 ancestor; calls={calls:?}; log={}",
             log_path.display()
         );
-        assert!(
-            !calls.iter().any(|call| call == "image_digest:ah-linux-nixos-base"),
-            "Layer-3 base image should not be rebuilt when a Layer-4 ancestor is reusable; calls={calls:?}; log={}",
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.as_str() == "image_digest:ah-linux-nixos-base")
+                .count(),
+            1,
+            "ancestor selection must validate the current Layer-3 base digest exactly once without rebuilding Layer 3; calls={calls:?}; log={}",
             log_path.display()
         );
     }
