@@ -1439,6 +1439,81 @@
       the (unimplemented) Sandbox-Profiles egress machinery + wiring
       Inbound-Agent-Policies' `egress_policy` into the local sandbox; the
       coarse clamp is the honest interim posture.
+      **D5 investigation (2026-07-14): remains OPEN — a genuine per-host egress
+      allowlist is NOT feasible on the in-repo primitives, and the
+      nearest-looking scaffold is NOT an egress allowlist.** Findings:
+      - *The Extras enforcement path is the coarse `allow_network` boolean
+        only.* `ExtrasSandboxPosture::apply_to_sandbox`
+        (`crates/ah-cli/src/agent/extras_launch.rs`) sets
+        `SandboxConfig.allow_network = Some(false)` (ah-config-types), consumed
+        in `crates/ah-cli/src/sandbox.rs::create_sandbox` (~L3044) and
+        `crates/ah-cli/src/agent/start.rs` (~L3546, `allow_internet:
+        allow_network`). `false` ⇒ a net namespace with loopback only and NO
+        slirp4netns uplink — a genuine, honest FULL cutoff; `true` ⇒
+        slirp4netns with UNFILTERED internet. slirp4netns is invoked
+        (`crates/sandbox-net/src/lib.rs`) with
+        `--configure --mtu --enable-sandbox --enable-seccomp <pid> tap0`
+        (+ optional `--disable-ipv6`/`--cidr`) — it passes NO outbound-host
+        restriction and exposes none; it is an all-or-nothing NAT uplink.
+      - *The `SandboxPolicy.network_egress_allowlist` field in
+        `crates/ah-sandbox-linux/src/lib.rs` (~L144) is NOT a per-host egress
+        allowlist and is NOT on the Extras path.* It is wired only into the
+        SEPARATE Delegated-Agent Layer (`crates/ah-delegated-agent-session/
+        src/sandbox.rs`, the `mastodon-egress`/`default-tight` profiles), never
+        into the ah-cli Extras launch. What it actually does: run bwrap under
+        `--unshare-net` (⇒ zero external connectivity) PLUS a synthesized
+        `/etc/hosts` mapping every allowlisted name to `127.0.0.1`. That is a
+        NAME-RESOLUTION gate (`getaddrinfo()` succeeds only for allowlisted
+        names — exactly what its integration test
+        `sandbox_network_egress_allowlist_enforced` asserts, via `getent`), NOT
+        an outbound-packet allowlist. Under `--unshare-net` an allowlisted host
+        is NOT reachable at its real address (its name resolves to loopback);
+        the module doc concedes this ("intentionally weaker than packet-level
+        firewalling"). Wiring THIS into the Extras path would be security
+        theater: it fails the "allowlisted MCP host IS reachable" direction (the
+        MCP would connect to loopback, not the host) and is an
+        SSRF-to-loopback footgun — strictly WORSE than the honest coarse clamp,
+        so it was deliberately NOT reused.
+      - *No general packet-level egress-filtering primitive exists in-repo.* No
+        nftables/eBPF/Landlock-network/pasta(passt) egress filter is
+        implemented for the sandbox network (`landlock` appears only as a
+        string enum value in `ah-ampa-manifest`; `nftables` only in the
+        unrelated `ah-m8-faults-check` DB-partition fault harness). The ONE
+        per-destination primitive is `scripts/install-imds-firewall.sh` (an
+        `iptables`/`ip6tables` OWNER-match chain), but it is single-purpose
+        (guards ONLY the cloud metadata IP `169.254.169.254`/`fd00:ec2::254`),
+        UID-keyed, and host-provisioned at boot — NOT a session-driven,
+        per-MCP-host egress allowlist and not reusable as one. There is no
+        existing mechanism that would allow the resolved allowlist IPs while
+        dropping the rest.
+      **Concrete implementation path (pick one; both are real work, neither is
+      a small wiring change):**
+      1. *Brokered L7 egress proxy (the spec's actual design; preferred).*
+         Realize the Sandbox-Profiles "brokered egress only" routing
+         (Sandbox-Profiles.md §`third_party_native_minimal_v1`): confine the
+         session to a net namespace whose ONLY uplink is a local egress proxy
+         that terminates/inspects TLS SNI (or the CONNECT host) and permits only
+         the hostnames parsed from the resolved Extras' declared `http`/`sse`
+         `McpServer.url`s (`ah-extras` `ExtraManifest.mcp_servers[].url`),
+         refusing all other hosts plus loopback/link-local. Host-based (not
+         IP-based) ⇒ robust to CDN IP rotation. Replace `clamp_network` on
+         `ExtrasSandboxPosture` with an `egress_hosts: Vec<String>` for the
+         third-party tier and enforce it at the ah-cli local-exec sandbox site.
+         This is also the realization of Inbound-Agent-Policies' `egress_policy`.
+      2. *L3 nftables allowlist inside the netns (weaker interim).* Add an
+         nftables (or iptables) egress ruleset to `crates/sandbox-net` that,
+         inside the sandbox's own net namespace (CAP_NET_ADMIN over the private
+         netns is held under the user-ns), keeps the slirp4netns uplink but
+         DROPs all outbound except the freshly-resolved A/AAAA IPs of the
+         allowlist hosts. Weaker than (1): brittle against CDN/rotating IPs and
+         unable to distinguish virtual hosts sharing an IP, so it can both over-
+         and under-block; acceptable only as a documented interim. Wire the host
+         set from `ExtrasSandboxPosture` as in (1).
+      Either path MUST ship a REAL two-directional enforcement test (a
+      non-allowlisted local listener is UNREACHABLE from inside the session
+      while an allowlisted one IS reachable) before this item may flip to
+      `[X]`. The coarse `allow_network=false` clamp remains the honest interim
+      posture until then.
     - [X] Track Marketplace-publisher provenance through the on-disk store so
       the launch trust tier can distinguish a known-publisher install from an
       unknown one (today the tier signal is the introducing config scope).
