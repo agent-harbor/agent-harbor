@@ -29,6 +29,25 @@ import { ModifiedFiles } from './ModifiedFiles';
 import { FileDiff } from './FileDiff';
 import type { ModifiedFile } from '@agent-harbor/webui-shared/components/task-details/file-types';
 
+/**
+ * A roster entry for the shared **presence strip** (Session-Sharing M8): who is
+ * here, who is typing / driving. Derived from `GET /participants`.
+ */
+export interface PresenceParticipant {
+  /** Roster participant id. */
+  id: string;
+  /** Display name shown in the strip. */
+  name: string;
+  /** Role label (`owner` | `collaborator` | `channel` | `agent` | …). */
+  role?: string;
+  /** Roster liveness (`active` | `idle` | `left`). */
+  state?: 'active' | 'idle' | 'left';
+  /** Whether this participant is currently composing (soft, optimistic). */
+  typing?: boolean;
+  /** Whether this participant holds a live drive grant. */
+  driving?: boolean;
+}
+
 export interface SharedSessionViewProps {
   /** The shared session being viewed. */
   sessionId: string;
@@ -47,11 +66,90 @@ export interface SharedSessionViewProps {
   modifiedFiles?: ModifiedFile[];
   /** Resolve the unified diff text for a file path. */
   diffFor?: (path: string) => string;
+
+  // -- Session-Sharing M8: Collaborative Driving --
+  /**
+   * The link is a **drive** grant: render the co-driver InstructionsCard so the
+   * grantee can steer the agent. When false/omitted the shell stays read-only
+   * (Session-Sharing M4), rendering none of the interactive composer.
+   */
+  driveMode?: boolean;
+  /** Roster for the shared presence strip (who is here / typing / driving). */
+  participants?: PresenceParticipant[];
+  /** Submit a co-driver message (posts to `POST /shared/{id}/drive`). */
+  onDriveSubmit?: (text: string) => void;
+  /** Notify that this co-driver started/stopped composing (soft coordination). */
+  onComposingChange?: (composing: boolean) => void;
+  /**
+   * Someone else is composing right now — shows the soft coordination hint
+   * (optimistic, not a hard lock).
+   */
+  someoneElseComposing?: boolean;
+}
+
+/**
+ * The shared presence strip (Session-Sharing M8): who is here, who is
+ * typing/driving, derived from the roster. Read-only and shown to every
+ * participant (viewers, suggesters, drivers).
+ */
+function PresenceStrip(props: { participants: PresenceParticipant[] }) {
+  const here = () => props.participants.filter(p => p.state !== 'left');
+  return (
+    <div
+      class="flex flex-wrap items-center gap-1.5 border-b border-bdr bg-surface px-4 py-1.5 text-[11px]"
+      data-testid="presence-strip"
+      role="status"
+      aria-label="Session participants"
+    >
+      <span class="font-semibold text-muted">Here:</span>
+      <Show when={here().length > 0} fallback={<span class="text-muted">just you</span>}>
+        <For each={here()}>
+          {p => (
+            <span
+              class="inline-flex items-center gap-1 rounded-full border border-bdr bg-surface-muted px-2 py-0.5"
+              data-testid="presence-participant"
+              data-participant-id={p.id}
+              data-driving={p.driving ? 'true' : 'false'}
+              data-typing={p.typing ? 'true' : 'false'}
+              data-state={p.state ?? 'active'}
+            >
+              <span
+                class={`h-1.5 w-1.5 rounded-full ${
+                  p.state === 'idle' ? 'bg-yellow-400' : 'bg-green-400'
+                }`}
+                aria-hidden="true"
+              />
+              <span class="text-heading">{p.name}</span>
+              <Show when={p.driving}>
+                <span class="text-cyan-400" data-testid="presence-driving">
+                  driving
+                </span>
+              </Show>
+              <Show when={p.typing}>
+                <span class="text-muted italic" data-testid="presence-typing">
+                  typing…
+                </span>
+              </Show>
+            </span>
+          )}
+        </For>
+      </Show>
+    </div>
+  );
 }
 
 export function SharedSessionView(props: SharedSessionViewProps) {
   const [searchQuery, setSearchQuery] = createSignal('');
   const [statusFilter, setStatusFilter] = createSignal('all');
+  const [draft, setDraft] = createSignal('');
+
+  const handleDriveSubmit = () => {
+    const text = draft().trim();
+    if (text.length === 0) return;
+    props.onDriveSubmit?.(text);
+    setDraft('');
+    props.onComposingChange?.(false);
+  };
 
   const files = () => props.modifiedFiles ?? [];
   const visibleFiles = () => {
@@ -80,8 +178,13 @@ export function SharedSessionView(props: SharedSessionViewProps) {
           <span data-testid="shared-session-scope">{props.shareScope}</span>
         </Show>
         <span aria-hidden="true">·</span>
-        <span>read-only</span>
+        <span>{props.driveMode ? 'co-driving' : 'read-only'}</span>
       </div>
+
+      {/* Shared presence strip (who is here / typing / driving). */}
+      <Show when={props.participants && props.participants.length > 0}>
+        <PresenceStrip participants={props.participants!} />
+      </Show>
 
       <div class="flex min-h-0 flex-1 flex-row">
         {/* Reused owner timeline, mounted read-only (no branch / stop / answer). */}
@@ -95,6 +198,60 @@ export function SharedSessionView(props: SharedSessionViewProps) {
               ? { subscribeToSessionEvents: props.subscribeToSessionEvents }
               : {})}
           />
+
+          {/* Co-driver InstructionsCard (Session-Sharing M8) — only when the
+              link is a drive grant. In view mode the shell stays read-only and
+              renders NO composer (Session-Sharing M4). */}
+          <Show when={props.driveMode}>
+            <div
+              class="border-t border-bdr bg-surface-overlay p-3"
+              data-testid="co-driver-instructions-card"
+            >
+              {/* Soft coordination hint: optimistic, not a hard lock. */}
+              <Show when={props.someoneElseComposing}>
+                <div
+                  class="mb-2 rounded border border-yellow-500/30 bg-yellow-500/10 px-2 py-1 text-[11px] text-yellow-500"
+                  data-testid="coordination-hint"
+                  role="status"
+                >
+                  Someone else is composing — coordinate to avoid contradictory instructions.
+                </div>
+              </Show>
+              <textarea
+                value={draft()}
+                onInput={e => {
+                  setDraft(e.currentTarget.value);
+                  props.onComposingChange?.(e.currentTarget.value.trim().length > 0);
+                }}
+                onKeyDown={e => {
+                  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                    e.preventDefault();
+                    handleDriveSubmit();
+                  }
+                }}
+                placeholder="Steer the agent as a co-driver…"
+                rows={2}
+                class="w-full resize-none rounded border border-bdr bg-transparent p-2 text-[12px] text-primary outline-none placeholder-muted focus:border-cyan-500/40"
+                data-testid="co-driver-input"
+                aria-label="Co-driver message"
+              />
+              <div class="mt-1.5 flex items-center justify-between">
+                <span class="text-[10px] text-muted">
+                  Your messages reach the agent as{' '}
+                  <span class="font-mono">[from: you (guest)]</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={handleDriveSubmit}
+                  disabled={draft().trim().length === 0}
+                  class="rounded border border-green-900/50 bg-green-900/10 px-3 py-1 text-[11px] font-bold text-green-400 transition-colors hover:bg-green-900/20 disabled:cursor-not-allowed disabled:opacity-50"
+                  data-testid="co-driver-submit"
+                >
+                  Send
+                </button>
+              </div>
+            </div>
+          </Show>
         </div>
 
         {/* Reused owner diff components, read-only. */}

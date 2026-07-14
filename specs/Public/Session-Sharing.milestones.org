@@ -558,7 +558,7 @@
 
 ** M8: Collaborative Driving
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M7 M1
    :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"Collaborative Driving"]]
    :END:
@@ -569,26 +569,38 @@
     control (M7) grants drive; the attribution model (M1) delivers the messages.
 
 *** Deliverables
-    - [ ] Opening a drive link (authenticated) adds the grantee to the roster as a =Collaborator= and emits a join announcement; drive requires the grantee's org-context =task.steer= grant (else capped at suggest, per M9).
-    - [ ] Co-driver InstructionsCard; submissions go through =Session::deliver(_, from: Collaborator)= with attribution.
-    - [ ] Shared presence strip (who is here / typing / driving) from the roster.
-    - [ ] Ordered delivery via the durable inbox; optional =max_drivers= cap; soft coordination hint on concurrent composing.
-    - [ ] Owner authority: pause driving, remove a driver, revoke; a grant never exceeds the owner's access and ends with it.
-    - [ ] Scenario coverage: a =participantJoin= (grant drive) + interleaved =userInputs { as: owner }= / =userInputs { as: bob }= scenario asserts ordered, attributed delivery and owner downgrade (reuses M0/M7 events; no new event types).
+    - [X] Opening a drive link (authenticated) adds the grantee to the roster as a =Collaborator= and emits a join announcement; drive requires the grantee's org-context =task.steer= grant (else capped at suggest, per M9). Realized by =POST /api/v1/shared/{id}/join?st== (=join_shared_drive= in =crates/ah-rest-server/src/handlers/sharing.rs=): it resolves the drive token via the M6 =resolve_token=/=authorize_token=, intersects the grant mode with the grantee's org-context authority (the M6 header seams → =effective_capability=), records the =Collaborator= =Joined= roster transition + the M1 =render_join_announcement= as a =ContextInjection=, and refuses drive with a clear "capped at suggest / task.steer" error when the grantee lacks =task.steer= (the suggestion queue itself is deferred to M9).
+    - [X] Co-driver InstructionsCard; submissions go through =Session::deliver_as(_, from: Collaborator)= with attribution. =POST /api/v1/shared/{id}/drive?st== (=drive_shared=) delivers via the M0 =deliver_to_session_as= → =Session::deliver_as= path so the message reaches the agent framed =[from: Bob (guest)]= and is recorded; the WebUI drive-mode =co-driver-instructions-card= composer lives in =webui/app/src/components/task-details/SharedSessionView.tsx=.
+    - [X] Shared presence strip (who is here / typing / driving) from the roster. =PresenceStrip= in =SharedSessionView.tsx=, derived from =GET /participants= roster entries.
+    - [X] Ordered delivery via the durable inbox; optional =max_drivers= cap; soft coordination hint on concurrent composing. Delivery rides the same durable-inbox =deliver_as= path (ordered, attributed); =enforce_max_drivers= caps new drivers against the grant's =max_drivers=; the WebUI =coordination-hint= is optimistic (not a hard lock).
+    - [X] Owner authority: pause driving, remove a driver, revoke; a grant never exceeds the owner's access and ends with it. =drive_shared= reads the durable roster and refuses drive input from a participant the owner downgraded (=Untrusted=) or removed (=Left=) via the M7 participant PATCH/DELETE endpoints; revoke/expiry are enforced by =resolve_token=; the grant is tenant-scoped to the owner's session.
+    - [X] Scenario coverage: a =participantJoin= (grant drive) + interleaved =userInputs { as: owner }= / =userInputs { as: bob }= scenario asserts ordered, attributed delivery and owner downgrade (reuses M0/M7 events; no new event types). Implemented by =e2e_scenario_collab_driving_attributed_ordered= (=crates/ah-running-agent/tests/scenario_collab_driving_m8.rs=), driving =shareCreate= / =participantJoin= / =userInputs {as}= / =participantControl= through the real =Session::deliver_as= path.
 
 *** Verification
     - test_name: e2e_co_driver_message_reaches_agent_attributed
       description: A collaborator's message is delivered to the live agent with a [from: Bob (guest)] header and recorded in the session.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_collab_m8.rs
     - test_name: test_co_driver_messages_delivered_in_order
       description: Concurrent owner and collaborator messages are queued and delivered in order, each attributed.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_collab_m8.rs
     - test_name: test_drive_requires_task_steer_grant
       description: A drive-link grantee lacking org-context task.steer cannot steer directly; a grantee holding it can.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_collab_m8.rs
     - test_name: test_owner_downgrade_removes_drive_capability
       description: After the owner downgrades a driver, that participant's further messages are rejected as drive input.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_collab_m8.rs
+    - test_name: e2e_scenario_collab_driving_attributed_ordered
+      description: A scenario grants drive (participantJoin) and interleaves userInputs {as owner}/{as bob}, asserting ordered attributed delivery and that the owner's downgrade removes the collaborator's drive capability.
+      status: passing
+      file: crates/ah-running-agent/tests/scenario_collab_driving_m8.rs
+    - test_name: test_co_driver_view_shows_drive_affordances
+      description: The shared viewer in drive mode renders the presence strip, the co-driver InstructionsCard, and the soft coordination hint; submitting a message invokes the drive handler (WebUI).
+      status: passing
+      file: webui/app/src/components/task-details/__tests__/SharedSessionView.test.tsx
 
 ** M9: Moderated Driving (Suggest-and-Approve)
    :PROPERTIES:

@@ -50,19 +50,26 @@ use ah_rest_api_contract::sharing::{
     TokenClaims, TokenRejection, WorkspaceRole, authorize_token, check_mint, effective_capability,
     resolve_origins, visibility_preview,
 };
+use ah_rest_api_contract::{
+    ContextInjectionTag, Participant, ParticipantKind, ParticipantOrigin, ParticipantState,
+    ParticipantTransition, ParticipantTrust, SessionEvent, SessionRoster, render_join_announcement,
+};
+use ah_running_agent::SessionDeliverer;
 use axum::{
     Extension, Json,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::sse::Sse,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use crate::error::{ServerError, ServerResult};
 use crate::handlers::sessions::{
-    SessionSseStream, build_session_event_sse, require_tenant_session,
+    SessionSseStream, build_session_event_sse, load_session_events, require_tenant_session,
 };
 use crate::models::InternalSession;
+use crate::session_delivery::deliver_to_session_as;
 use crate::state::AppState;
 
 // ── Header seams (stand in for unbuilt RBAC / org-context identity) ──────────
@@ -147,6 +154,12 @@ fn scope_tag(scope: ShareScope) -> &'static str {
 
 fn now_secs() -> i64 {
     chrono::Utc::now().timestamp()
+}
+
+/// Current wall-clock time in Unix milliseconds — the timestamp encoding used by
+/// the recorded [`SessionEvent`] stream (roster transitions, join announcements).
+fn now_millis() -> u64 {
+    chrono::Utc::now().timestamp_millis().max(0) as u64
 }
 
 /// Whether a session is still live (not in a terminal status).
@@ -551,4 +564,374 @@ pub async fn stream_permalink(
     .await;
 
     build_session_event_sse(&state, &session_id, after, redact).await
+}
+
+// ── Collaborative Driving (M8) ───────────────────────────────────────────────
+//
+// A **Drive** grant turns each authenticated grantee into an attributed
+// co-driving participant (`Session-Sharing.md` §"Collaborative Driving"):
+//
+// - Opening a drive link (`POST /shared/{id}/join?st=`) adds the grantee to the
+//   roster as a `Collaborator` and emits the join announcement (M1). Drive is
+//   never anonymous and requires the grantee's org-context `task.steer` grant
+//   (via the M6 header seams); a grantee lacking it is **capped at suggest** —
+//   for M8 we refuse drive input with a clear error and defer the suggestion
+//   queue itself to M9.
+// - A co-driver's message (`POST /shared/{id}/drive?st=`) is delivered through
+//   the M0 [`Session::deliver_as`] path (via [`deliver_to_session_as`]) so it
+//   reaches the agent framed `[from: Bob (guest)]` and is recorded — ordered
+//   through the same durable inbox, with an optional `max_drivers` cap.
+// - Owner authority: a driver the owner **downgraded** (Untrusted) or
+//   **removed** (Left) via the M7 participant PATCH/DELETE endpoints can no
+//   longer steer — their drive input is refused. A grant never exceeds the
+//   owner's access and ends with it (revoke / expiry via [`resolve_token`]).
+
+/// Request body for `POST /api/v1/shared/{session_id}/drive?st=<token>`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct DriveMessageRequest {
+    /// The co-driver's message to steer the agent with.
+    pub message: String,
+    /// Optional display-name override for the attribution header. Defaults to
+    /// the grantee's id.
+    #[serde(default, rename = "displayName", alias = "display_name")]
+    pub display_name: Option<String>,
+}
+
+/// Response body for a successful co-driver drive submission.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveMessageResponse {
+    /// The session the message was delivered into.
+    pub session_id: String,
+    /// Whether the message was accepted for delivery.
+    pub accepted: bool,
+    /// The roster participant id the delivery is attributed to.
+    pub participant_id: String,
+    /// The host-generated attribution header the agent sees (`[from: Bob (guest)]`).
+    pub attribution: String,
+    /// The effective capability exercised (`drive`).
+    pub mode: ShareMode,
+}
+
+/// Response body for `POST /api/v1/shared/{session_id}/join?st=<token>`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveJoinResponse {
+    /// The session joined.
+    pub session_id: String,
+    /// The roster participant id assigned to the grantee.
+    pub participant_id: String,
+    /// The effective capability the grantee holds (`drive`).
+    pub mode: ShareMode,
+    /// `true` if this open added the grantee to the roster (first join), `false`
+    /// if they were already present.
+    pub joined: bool,
+    /// The system-authored join announcement emitted into the session.
+    pub announcement: String,
+}
+
+/// Build the `Collaborator` participant for a drive grantee.
+fn collaborator_participant(grantee_id: &str, display_name: Option<&str>) -> Participant {
+    Participant {
+        participant_id: grantee_id.to_string(),
+        kind: ParticipantKind::Collaborator,
+        display_name: display_name.map(str::to_string).unwrap_or_else(|| grantee_id.to_string()),
+        ah_user_id: Some(grantee_id.to_string()),
+        trust: ParticipantTrust::Trusted,
+        origin: ParticipantOrigin::default(),
+    }
+}
+
+/// Resolve a drive token and authorize the grantee to steer directly.
+///
+/// Fail-closed order: the token must grant **drive** (a lower-mode token is
+/// rejected by [`resolve_token`] with `InsufficientMode`); the grantee must be
+/// authenticated (drive is never anonymous — an authenticated id is required);
+/// and the org-context intersection ([`effective_capability`]) must yield
+/// `drive` (i.e. the grantee's role holds `task.steer`). A grantee capped at
+/// `suggest` is refused here — the suggestion queue itself lands with M9.
+async fn authorize_drive(
+    state: &AppState,
+    session_id: &str,
+    headers: &HeaderMap,
+    params: &HashMap<String, String>,
+) -> ServerResult<(ShareGrantRecord, String, TenantContext)> {
+    let token = params
+        .get("st")
+        .map(String::as_str)
+        .ok_or_else(|| ServerError::Forbidden("missing share token (st)".to_string()))?;
+
+    // Fail-closed: a view/suggest token cannot reach drive.
+    let rec = resolve_token(state, session_id, token, ShareMode::Drive).await?;
+    let grant_tenant = tenant_ctx_for(&rec.tenant_id);
+
+    // Drive is never anonymous: an authenticated grantee identity is required.
+    let grantee_id = header_str(headers, HDR_USER_ID).map(str::to_string).ok_or_else(|| {
+        ServerError::Forbidden(
+            "drive requires an authenticated grantee (no bound identity on the request)"
+                .to_string(),
+        )
+    })?;
+
+    // Intersect the grant mode with the grantee's org-context authority. Drive
+    // requires a bound identity holding `task.steer`; otherwise it caps at
+    // suggest and drive input is refused (M9 owns the suggestion queue).
+    let granted_mode = ShareMode::parse(&rec.mode).unwrap_or(ShareMode::View);
+    let authority = grantee_authority(headers);
+    let effective = effective_capability(granted_mode, authority);
+    if effective != ShareMode::Drive {
+        audit_share(
+            state,
+            &grant_tenant,
+            "drive",
+            session_id,
+            &rec.id,
+            Some(&grantee_id),
+            None,
+            false,
+            Some("grantee lacks org-context task.steer; capped at suggest".to_string()),
+        )
+        .await;
+        return Err(ServerError::Forbidden(
+            "drive requires the grantee's org-context task.steer grant; this grantee is capped at \
+             suggest (their input would be recorded as a suggestion — the suggestion queue lands \
+             with M9)"
+                .to_string(),
+        ));
+    }
+
+    Ok((rec, grantee_id, grant_tenant))
+}
+
+/// Enforce the grant's optional `max_drivers` cap when a *new* driver joins.
+/// Existing drivers (already on the roster) are unaffected.
+fn enforce_max_drivers(
+    roster: &SessionRoster,
+    rec: &ShareGrantRecord,
+    grantee_id: &str,
+) -> ServerResult<()> {
+    if let Some(cap) = rec.max_drivers {
+        let active = roster
+            .participants
+            .iter()
+            .filter(|e| {
+                e.participant.kind == ParticipantKind::Collaborator
+                    && e.state != ParticipantState::Left
+                    && e.participant.trust == ParticipantTrust::Trusted
+                    && e.participant.participant_id != grantee_id
+            })
+            .count() as i64;
+        if active >= cap {
+            return Err(ServerError::Forbidden(format!(
+                "drive link is at its concurrency cap (max_drivers = {cap})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `POST /api/v1/shared/{session_id}/join?st=<token>` — open a **drive** link.
+///
+/// Adds the authenticated grantee to the roster as a `Collaborator` and emits
+/// the join announcement (M1) so the agent knows a new co-driver can now send
+/// messages. Idempotent: re-opening a link the grantee already joined does not
+/// re-announce.
+pub async fn join_shared_drive(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> ServerResult<Json<DriveJoinResponse>> {
+    let (rec, grantee_id, grant_tenant) =
+        authorize_drive(&state, &session_id, &headers, &params).await?;
+    require_tenant_session(&state, &grant_tenant, &session_id).await?;
+
+    let participant =
+        collaborator_participant(&grantee_id, params.get("displayName").map(String::as_str));
+
+    // Is the grantee already actively on the roster?
+    let events = load_session_events(&state, &session_id).await;
+    let roster = SessionRoster::from_events(&events);
+    let already = roster
+        .get(&grantee_id)
+        .map(|e| e.state != ParticipantState::Left)
+        .unwrap_or(false);
+
+    let announcement = render_join_announcement(&participant);
+    if !already {
+        // Owner authority + concurrency cap apply to a *new* driver.
+        enforce_max_drivers(&roster, &rec, &grantee_id)?;
+        let ts = now_millis();
+        state
+            .session_store
+            .add_session_event(
+                &session_id,
+                SessionEvent::participant(&participant, ParticipantTransition::Joined, ts),
+            )
+            .await?;
+        state
+            .session_store
+            .add_session_event(
+                &session_id,
+                SessionEvent::context_injection(
+                    ContextInjectionTag::ParticipantJoined,
+                    Some(&grantee_id),
+                    announcement.clone(),
+                    ts,
+                ),
+            )
+            .await?;
+    }
+
+    audit_share(
+        &state,
+        &grant_tenant,
+        "open",
+        &session_id,
+        &rec.id,
+        Some(&grantee_id),
+        None,
+        true,
+        None,
+    )
+    .await;
+
+    Ok(Json(DriveJoinResponse {
+        session_id,
+        participant_id: grantee_id,
+        mode: ShareMode::Drive,
+        joined: !already,
+        announcement,
+    }))
+}
+
+/// `POST /api/v1/shared/{session_id}/drive?st=<token>` — a co-driver steers the
+/// agent.
+///
+/// The message is delivered through the M0 [`Session::deliver_as`] path (via
+/// [`deliver_to_session_as`]) with a `Collaborator` sender, so it reaches the
+/// agent framed `[from: Bob (guest)]`, is recorded on the session, and is
+/// ordered through the same durable inbox. Owner authority is enforced: a driver
+/// the owner downgraded (Untrusted) or removed (Left) can no longer steer.
+pub async fn drive_shared(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    Json(req): Json<DriveMessageRequest>,
+) -> ServerResult<Json<DriveMessageResponse>> {
+    let message = req.message.trim().to_string();
+    if message.is_empty() {
+        return Err(ServerError::BadRequest(
+            "drive message cannot be empty".to_string(),
+        ));
+    }
+
+    let (rec, grantee_id, grant_tenant) =
+        authorize_drive(&state, &session_id, &headers, &params).await?;
+    let internal = require_tenant_session(&state, &grant_tenant, &session_id).await?;
+
+    let participant = collaborator_participant(&grantee_id, req.display_name.as_deref());
+
+    // Owner authority: a downgraded / removed driver may not steer (M7 Manage
+    // panel Remove/Downgrade are the durable roster edits this reads).
+    let events = load_session_events(&state, &session_id).await;
+    let roster = SessionRoster::from_events(&events);
+    let first_appearance = match roster.get(&grantee_id) {
+        Some(entry) => {
+            if entry.state == ParticipantState::Left {
+                audit_share(
+                    &state,
+                    &grant_tenant,
+                    "drive",
+                    &session_id,
+                    &rec.id,
+                    Some(&grantee_id),
+                    None,
+                    false,
+                    Some("driver was removed by the owner".to_string()),
+                )
+                .await;
+                return Err(ServerError::Forbidden(
+                    "drive capability was removed by the owner".to_string(),
+                ));
+            }
+            if entry.participant.trust == ParticipantTrust::Untrusted {
+                audit_share(
+                    &state,
+                    &grant_tenant,
+                    "drive",
+                    &session_id,
+                    &rec.id,
+                    Some(&grantee_id),
+                    None,
+                    false,
+                    Some("driver was downgraded by the owner".to_string()),
+                )
+                .await;
+                return Err(ServerError::Forbidden(
+                    "drive capability was downgraded by the owner; this participant may no longer \
+                     steer directly"
+                        .to_string(),
+                ));
+            }
+            false
+        }
+        None => {
+            enforce_max_drivers(&roster, &rec, &grantee_id)?;
+            true
+        }
+    };
+
+    // On the grantee's first appearance, emit the system join announcement so
+    // the agent's context reflects the new co-driver before their first message
+    // (the roster `Joined` transition itself rides the deliver_as path below).
+    if first_appearance {
+        state
+            .session_store
+            .add_session_event(
+                &session_id,
+                SessionEvent::context_injection(
+                    ContextInjectionTag::ParticipantJoined,
+                    Some(&grantee_id),
+                    render_join_announcement(&participant),
+                    now_millis(),
+                ),
+            )
+            .await?;
+    }
+
+    // Ordered, attributed delivery through the durable inbox / deliver_as.
+    deliver_to_session_as(
+        state.session_store.clone(),
+        state.task_controller.clone(),
+        None,
+        &session_id,
+        internal.session.status,
+        &message,
+        SessionDeliverer::Human,
+        Some(participant.clone()),
+    )
+    .await?;
+
+    audit_share(
+        &state,
+        &grant_tenant,
+        "drive",
+        &session_id,
+        &rec.id,
+        Some(&grantee_id),
+        None,
+        true,
+        None,
+    )
+    .await;
+
+    Ok(Json(DriveMessageResponse {
+        session_id,
+        accepted: true,
+        attribution: participant.attribution_header(),
+        participant_id: participant.participant_id,
+        mode: ShareMode::Drive,
+    }))
 }

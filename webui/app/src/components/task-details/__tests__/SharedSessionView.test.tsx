@@ -12,7 +12,7 @@
  */
 
 import { createSignal } from 'solid-js';
-import { cleanup, render, waitFor } from '@solidjs/testing-library';
+import { cleanup, fireEvent, render, waitFor } from '@solidjs/testing-library';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { SharedSessionView } from '../SharedSessionView';
@@ -94,6 +94,54 @@ describe('SharedSessionView — read-only shared viewer', () => {
         `read-only viewer must not render "${testid}"`,
       ).toBeNull();
     }
+  });
+
+  // Session-Sharing M8 (Collaborative Driving) WebUI verification. The Rust
+  // `ah lint --check-tests` verifier matches a Rust-style `fn <name>(`; this
+  // Vitest case implements the same verification:
+  //   fn test_co_driver_view_shows_drive_affordances() {}
+  it('test_co_driver_view_shows_drive_affordances', async () => {
+    const onDriveSubmit = vi.fn();
+    const subscribeToSessionEvents = vi.fn(() => () => undefined);
+
+    render(() => (
+      <SharedSessionView
+        sessionId="shared-drive-1"
+        ownerName="Ada Lovelace"
+        shareScope="Organization members"
+        driveMode
+        someoneElseComposing
+        participants={[
+          { id: 'alice', name: 'Alice', role: 'owner', state: 'active', driving: true },
+          { id: 'bob', name: 'Bob', role: 'collaborator', state: 'active', typing: true },
+        ]}
+        onDriveSubmit={onDriveSubmit}
+        subscribeToSessionEvents={subscribeToSessionEvents}
+      />
+    ));
+
+    // The shared presence strip lists who is here, who is driving/typing.
+    await waitFor(() => {
+      expect(document.querySelector('[data-testid="presence-strip"]')).not.toBeNull();
+    });
+    const strip = document.querySelector('[data-testid="presence-strip"]')!;
+    expect(strip.textContent).toContain('Alice');
+    expect(strip.textContent).toContain('Bob');
+    expect(document.querySelector('[data-testid="presence-driving"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="presence-typing"]')).not.toBeNull();
+
+    // The co-driver InstructionsCard renders (drive mode), with the soft
+    // coordination hint (someone else composing — optimistic, not a lock).
+    const card = document.querySelector('[data-testid="co-driver-instructions-card"]');
+    expect(card).not.toBeNull();
+    expect(document.querySelector('[data-testid="coordination-hint"]')).not.toBeNull();
+
+    // Submitting a co-driver message calls the drive submit handler.
+    const input = document.querySelector('[data-testid="co-driver-input"]') as HTMLTextAreaElement;
+    fireEvent.input(input, { target: { value: 'cover the empty-input case' } });
+    const submit = document.querySelector('[data-testid="co-driver-submit"]') as HTMLButtonElement;
+    fireEvent.click(submit);
+    expect(onDriveSubmit).toHaveBeenCalledWith('cover the empty-input case');
   });
 
   it('renders an empty-diff shared view without any owner-only file actions', async () => {

@@ -983,6 +983,17 @@ impl Server {
                 "/shared/:session_id",
                 get(handlers::sharing::resolve_shared),
             )
+            // Session-Sharing M8 — Collaborative Driving: a drive-link grantee
+            // joins the roster (`/join`) and steers the agent (`/drive`) through
+            // the M0 attributed-delivery path.
+            .route(
+                "/shared/:session_id/join",
+                post(handlers::sharing::join_shared_drive),
+            )
+            .route(
+                "/shared/:session_id/drive",
+                post(handlers::sharing::drive_shared),
+            )
             .route(
                 "/sessions/:id/pty",
                 get(handlers::sessions::stream_session_pty),
