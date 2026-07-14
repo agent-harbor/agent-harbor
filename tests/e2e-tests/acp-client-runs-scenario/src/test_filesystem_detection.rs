@@ -982,6 +982,27 @@ impl TestFilesystemCapabilities {
         }
     }
 
+    /// Select the most specific REST working-copy mode that provides CoW
+    /// isolation on this host.
+    ///
+    /// The REST executor distinguishes the legacy AgentFS `overlay` alias
+    /// from the explicit native `cow-overlay` path. Prefer an available
+    /// AgentFS transport first, then fall back to ZFS/Btrfs rather than
+    /// reporting overlay support as unavailable on a native-CoW host.
+    pub fn preferred_rest_overlay_mode(&self) -> Option<&'static str> {
+        if self.is_mode_available("overlay") {
+            Some("overlay")
+        } else if self.fskit_ready {
+            Some("overlay_fskit")
+        } else if self.interpose_ready {
+            Some("overlay_interpose")
+        } else if self.zfs_ready || self.btrfs_ready {
+            Some("cow-overlay")
+        } else {
+            None
+        }
+    }
+
     /// Check if a specific fs-snapshots provider is available.
     ///
     /// Provider types (--fs-snapshots flag):
@@ -1467,6 +1488,11 @@ mod tests {
             "native snapshot providers still make cow-overlay available"
         );
         assert_eq!(
+            caps.preferred_rest_overlay_mode(),
+            Some("cow-overlay"),
+            "REST overlay tests should use a ready native CoW provider when AgentFS is unavailable"
+        );
+        assert_eq!(
             caps.available_working_copy_modes(),
             vec!["in_place", "git_worktree"]
         );
@@ -1535,6 +1561,11 @@ mod tests {
         assert!(
             caps.is_mode_available("cow-overlay"),
             "AgentFS should make cow-overlay available once branch cwd launch is ready"
+        );
+        assert_eq!(
+            caps.preferred_rest_overlay_mode(),
+            Some("overlay"),
+            "the AgentFS REST alias should take precedence when its branch cwd is usable"
         );
     }
 

@@ -1667,6 +1667,170 @@ fn ide_saturation_matrix_has_explicit_serial_budget() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn xvfb_cleanup_only_stops_wezterm_mux_servers_on_its_private_socket() {
+    const FAKE_WEZTERM_MUX_SERVER: &str = r#"
+import ctypes
+import time
+
+libc = ctypes.CDLL(None)
+if libc.prctl(15, b"wezterm-mux-ser", 0, 0, 0) != 0:
+    raise OSError(ctypes.get_errno(), "prctl(PR_SET_NAME) failed")
+time.sleep(60)
+"#;
+
+    let root = workspace_root();
+    let temp = tempfile::tempdir().expect("create xvfb cleanup temp root");
+    let protected_runtime = temp.path().join("protected-runtime");
+    fs::create_dir(&protected_runtime).expect("create protected WezTerm runtime");
+    let protected_socket = protected_runtime.join("srv.sock");
+    let owned_pid_file = temp.path().join("owned-wezterm.pid");
+
+    // This process represents a WezTerm server owned by a sibling test. Its
+    // process name deliberately matches Linux's 15-byte comm truncation for
+    // `wezterm-mux-server`, but its socket is outside the wrapper.
+    let mut protected = Command::new("python3")
+        .args(["-c", FAKE_WEZTERM_MUX_SERVER])
+        .env("WEZTERM_UNIX_SOCKET", &protected_socket)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn protected fake WezTerm mux server");
+    if !wait_for_linux_process_name(protected.id(), "wezterm-mux-ser") {
+        let _ = protected.kill();
+        let _ = protected.wait();
+        panic!("protected fake WezTerm mux server did not initialize");
+    }
+
+    // The wrapper command starts an identically named detached process. It
+    // waits for PR_SET_NAME before returning so the wrapper's EXIT trap cannot
+    // race the fake daemon initialization.
+    let wrapper_output = Command::new(root.join("scripts/xvfb-run-test.sh"))
+        .args([
+            "bash",
+            "-c",
+            r#"
+python3 -c "$AH_FAKE_WEZTERM_MUX_SERVER" >/dev/null 2>&1 &
+owned_pid=$!
+printf '%s\n' "$owned_pid" >"$1"
+for _ in {1..100}; do
+  if [[ "$(cat "/proc/$owned_pid/comm" 2>/dev/null)" == "wezterm-mux-ser" ]]; then
+    exit 0
+  fi
+  sleep 0.01
+done
+exit 1
+"#,
+            "bash",
+        ])
+        .arg(&owned_pid_file)
+        .env("AH_FAKE_WEZTERM_MUX_SERVER", FAKE_WEZTERM_MUX_SERVER)
+        .output();
+    let log = write_xvfb_cleanup_log(&root, &wrapper_output);
+
+    let owned_pid = fs::read_to_string(&owned_pid_file)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u32>().ok());
+    let owned_process_stopped = owned_pid.map(wait_for_linux_process_exit).unwrap_or(false);
+    let protected_process_survived = matches!(protected.try_wait(), Ok(None));
+
+    // Always clean up both fixtures before evaluating assertions. This keeps a
+    // failing regression test from leaving a fake daemon behind on the host.
+    if let Some(pid) = owned_pid.filter(|pid| linux_process_is_running(*pid)) {
+        let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+    }
+    let _ = protected.kill();
+    let _ = protected.wait();
+
+    let output = wrapper_output.unwrap_or_else(|err| {
+        panic_with_log(&format!("failed to execute xvfb-run-test.sh: {err}"), &log)
+    });
+    if !output.status.success() {
+        panic_with_log(
+            &format!("xvfb-run-test.sh failed with status {}", output.status),
+            &log,
+        );
+    }
+    assert!(
+        owned_process_stopped,
+        "wrapper-owned WezTerm mux server should be stopped; log={}",
+        log.display()
+    );
+    assert!(
+        protected_process_survived,
+        "WezTerm mux server on another socket must survive; log={}",
+        log.display()
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_linux_process_name(pid: u32, expected: &str) -> bool {
+    for _ in 0..200 {
+        if fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|name| name.trim() == expected)
+        {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_linux_process_exit(pid: u32) -> bool {
+    for _ in 0..200 {
+        if !linux_process_is_running(pid) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_is_running(pid: u32) -> bool {
+    let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return false;
+    };
+    !status.lines().any(|line| line.starts_with("State:") && line.contains('Z'))
+}
+
+fn write_xvfb_cleanup_log(root: &Path, output: &io::Result<Output>) -> PathBuf {
+    let dir = target_dir(root).join("test-logs").join("nextest-resource-config");
+    fs::create_dir_all(&dir)
+        .unwrap_or_else(|err| panic!("failed to create {}: {err}", dir.display()));
+    let log = dir.join(format!("xvfb-runtime-cleanup-{}.log", std::process::id()));
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&log)
+        .unwrap_or_else(|err| panic!("failed to create {}: {err}", log.display()));
+
+    writeln!(
+        file,
+        "command: scripts/xvfb-run-test.sh bash -c <spawn fake wezterm-mux-server>"
+    )
+    .unwrap_or_else(|err| panic!("failed to write {}: {err}", log.display()));
+    match output {
+        Ok(output) => {
+            writeln!(file, "status: {}", output.status)
+                .unwrap_or_else(|err| panic!("failed to write {}: {err}", log.display()));
+            file.write_all(b"\n--- stdout ---\n")
+                .and_then(|()| file.write_all(&output.stdout))
+                .and_then(|()| file.write_all(b"\n--- stderr ---\n"))
+                .and_then(|()| file.write_all(&output.stderr))
+                .unwrap_or_else(|err| panic!("failed to write {}: {err}", log.display()));
+        }
+        Err(err) => {
+            writeln!(file, "failed to execute command: {err}").unwrap_or_else(|write_err| {
+                panic!("failed to write {}: {write_err}", log.display())
+            });
+        }
+    }
+    log
+}
+
 // The cleanup script under test is a bash shell script
 // (`scripts/cleanup-agent-harbor-test-tempdirs.sh`).  Windows cannot
 // execute `.sh` files via `Command::new` directly — the OS responds
