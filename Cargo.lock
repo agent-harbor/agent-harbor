@@ -1230,6 +1230,7 @@ dependencies = [
  "signal-hook",
  "spiffe",
  "sqlx",
+ "syn 2.0.117",
  "sysinfo",
  "tempdir",
  "tempfile",

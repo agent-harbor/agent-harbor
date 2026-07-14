@@ -582,30 +582,113 @@ fn ah_recipe_enabled_features() -> Vec<&'static str> {
 }
 
 fn ah_rust_production_source(source: &[u8]) -> &[u8] {
-    // Select the first real, line-level test module. Forward scanning avoids
-    // marker-like text in test fixtures after the actual module declaration.
-    // Interleaved cfg(test) functions are retained because only an adjacent
-    // cfg attribute followed by a `mod tests` declaration forms a boundary.
+    // Candidate discovery remains intentionally narrow. The parser check then
+    // proves that the candidate starts at a syntax boundary and that the whole
+    // suffix is one module which cannot compile when `test` is false. Any
+    // ambiguity keeps the complete source in the production identity.
     let mut offset = 0;
+    let mut attribute_run_boundary = None;
     let mut test_cfg_boundary = None;
     for raw_line in source.split_inclusive(|byte| *byte == b'\n') {
         let line = raw_line.trim_ascii();
-        if line.starts_with(b"#[cfg(")
-            && line.ends_with(b")]")
-            && line.windows(b"test".len()).any(|window| window == b"test")
-        {
-            test_cfg_boundary = Some(offset);
+        if line.starts_with(b"#[") {
+            let run_boundary = *attribute_run_boundary.get_or_insert(offset);
+            if line.starts_with(b"#[cfg(")
+                && line.ends_with(b")]")
+                && line.windows(b"test".len()).any(|window| window == b"test")
+            {
+                test_cfg_boundary = Some(run_boundary);
+            }
         } else if line.starts_with(b"mod tests {") || line == b"mod tests;" {
             if let Some(boundary) = test_cfg_boundary {
-                return &source[..boundary];
+                if ah_rust_terminal_test_module(source, boundary) {
+                    return &source[..boundary];
+                }
             }
+            attribute_run_boundary = None;
             test_cfg_boundary = None;
-        } else if !line.starts_with(b"#[") {
+        } else {
+            attribute_run_boundary = None;
             test_cfg_boundary = None;
         }
         offset += raw_line.len();
     }
     source
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProductionCfgValue {
+    Enabled,
+    Disabled,
+    Conditional,
+}
+
+fn ah_rust_terminal_test_module(source: &[u8], boundary: usize) -> bool {
+    let Ok(prefix) = std::str::from_utf8(&source[..boundary]) else {
+        return false;
+    };
+    let Ok(tail) = std::str::from_utf8(&source[boundary..]) else {
+        return false;
+    };
+    if syn::parse_file(prefix).is_err() {
+        return false;
+    }
+    let Ok(file) = syn::parse_file(tail) else {
+        return false;
+    };
+    let [syn::Item::Mod(module)] = file.items.as_slice() else {
+        return false;
+    };
+    module.ident == "tests"
+        && module.attrs.iter().any(|attribute| {
+            attribute.path().is_ident("cfg")
+                && attribute.parse_args::<syn::Meta>().is_ok_and(|predicate| {
+                    ah_rust_cfg_for_production(&predicate) == ProductionCfgValue::Disabled
+                })
+        })
+}
+
+fn ah_rust_cfg_for_production(predicate: &syn::Meta) -> ProductionCfgValue {
+    use syn::parse::Parser as _;
+
+    match predicate {
+        syn::Meta::Path(path) if path.is_ident("test") => ProductionCfgValue::Disabled,
+        syn::Meta::Path(_) | syn::Meta::NameValue(_) => ProductionCfgValue::Conditional,
+        syn::Meta::List(list) => {
+            let Ok(children) =
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated
+                    .parse2(list.tokens.clone())
+            else {
+                return ProductionCfgValue::Conditional;
+            };
+            let values = children.iter().map(ah_rust_cfg_for_production).collect::<Vec<_>>();
+            if list.path.is_ident("all") {
+                if values.contains(&ProductionCfgValue::Disabled) {
+                    ProductionCfgValue::Disabled
+                } else if values.iter().all(|value| *value == ProductionCfgValue::Enabled) {
+                    ProductionCfgValue::Enabled
+                } else {
+                    ProductionCfgValue::Conditional
+                }
+            } else if list.path.is_ident("any") {
+                if values.contains(&ProductionCfgValue::Enabled) {
+                    ProductionCfgValue::Enabled
+                } else if values.iter().all(|value| *value == ProductionCfgValue::Disabled) {
+                    ProductionCfgValue::Disabled
+                } else {
+                    ProductionCfgValue::Conditional
+                }
+            } else if list.path.is_ident("not") && values.len() == 1 {
+                match values[0] {
+                    ProductionCfgValue::Enabled => ProductionCfgValue::Disabled,
+                    ProductionCfgValue::Disabled => ProductionCfgValue::Enabled,
+                    ProductionCfgValue::Conditional => ProductionCfgValue::Conditional,
+                }
+            } else {
+                ProductionCfgValue::Conditional
+            }
+        }
+    }
 }
 
 pub(super) fn vm_recipe_work_dir(name: &str) -> PathBuf {
@@ -8751,9 +8834,40 @@ optional = false
             String::from_utf8_lossy(trimmed_a).contains("interleaved_hook"),
             "interleaved cfg(test) code before the tail is conservatively included"
         );
+        let raw_string_marker = br###"const FIXTURE: &str = r#"
+#[cfg(test)]
+mod tests {
+"#;
+fn behavior() { stable(); }
+#[cfg(test)]
+mod tests { fn actual_test() {} }
+"###;
+        let raw_string_trimmed = ah_rust_production_source(raw_string_marker);
+        assert!(
+            String::from_utf8_lossy(raw_string_trimmed).contains("fn behavior()"),
+            "marker-like raw-string contents must not hide later production code"
+        );
+        assert!(
+            !String::from_utf8_lossy(raw_string_trimmed).contains("actual_test"),
+            "the real terminal test module should still be excluded"
+        );
+        for production_module in [
+            b"fn before() {}\n#[cfg(not(test))]\nmod tests { fn production() {} }\n".as_slice(),
+            b"fn before() {}\n#[cfg(any(test, target_os = \"linux\"))]\nmod tests { fn production() {} }\n"
+                .as_slice(),
+            b"fn before() {}\n#[cfg(test)]\nmod tests {}\nfn after() {}\n".as_slice(),
+        ] {
+            assert_eq!(
+                ah_rust_production_source(production_module),
+                production_module,
+                "modules that may compile in production or precede production code must remain hashed"
+            );
+        }
         const STANDARD_TEST_MODULE: &[u8] = b"\n#[cfg(test)]\nmod tests {";
         const RECIPE_TEST_MODULE: &[u8] =
             b"\n#[cfg(all(test, any(target_os = \"linux\", target_os = \"macos\")))]\nmod tests {";
+        const ALLOWED_TEST_MODULE: &[u8] =
+            b"\n#[allow(clippy::disallowed_methods)]\n#[cfg(test)]\nmod tests {";
         for (path, source, marker) in [
             (
                 "ah-cli/src/vm/mod.rs",
@@ -8818,7 +8932,7 @@ optional = false
             (
                 "ah-vm/src/backends/hyperv.rs",
                 include_bytes!("../../../ah-vm/src/backends/hyperv.rs").as_slice(),
-                STANDARD_TEST_MODULE,
+                ALLOWED_TEST_MODULE,
             ),
             (
                 "ah-vm/src/backends/lima.rs",
@@ -8828,7 +8942,7 @@ optional = false
             (
                 "ah-vm/src/backends/qemu_kvm.rs",
                 include_bytes!("../../../ah-vm/src/backends/qemu_kvm.rs").as_slice(),
-                STANDARD_TEST_MODULE,
+                ALLOWED_TEST_MODULE,
             ),
             (
                 "ah-vm/src/backends/tart.rs",
@@ -8858,7 +8972,7 @@ optional = false
                 "production identity did not stop at the known test boundary in {path}"
             );
             let mut changed_tail = source.to_vec();
-            *changed_tail.last_mut().expect("nonempty Rust source") ^= 1;
+            changed_tail.extend_from_slice(b"\n// test-only identity mutation\n");
             assert_eq!(
                 ah_rust_production_source(&changed_tail),
                 actual_prefix,

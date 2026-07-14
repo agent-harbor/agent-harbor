@@ -5207,11 +5207,11 @@
        status: passed: final-code package run passed 1/1 on 2026-07-13 (0.073s test body); the earlier focused run also passed with no skip-tracker entries
 
      - test_name: layer3_cache_key_uses_stable_ah_source_identity_across_rebuilds
-       description: Layer-3 identity ignores differing development executable bytes when source/build inputs are identical, changes for production source, manifest, lockfile, or compile-time feature changes, trims only the first real terminal cfg(test) module from all 18 embedded implementation sources, preserves interleaved production code, and leaves the public raw-binary self digest semantics unchanged
+       description: Layer-3 identity ignores differing development executable bytes when source/build inputs are identical, changes for production source, manifest, lockfile, or compile-time feature changes, parser-verifies the first real terminal test-only module across all 18 embedded implementation sources, rejects raw-string markers, production-enabled cfg predicates, and non-terminal modules, preserves complete attribute runs and interleaved production code, and leaves the public raw-binary self digest semantics unchanged
        test_type: package-scoped deterministic source-identity regression
        mocks: synthetic executable bytes and embedded compile-time source/manifests only
        command: just test-rust-single layer3_cache_key_uses_stable_ah_source_identity_across_rebuilds; just test-rust-package ah-cli --lib
-       status: passed: final-code package run passed 1/1 on 2026-07-13 (0.033s test body) within the 1806/1806 ah-cli library gate
+       status: passed: audit final-code run passed 1/1 in 1.636s with no skip-tracker entries and passed within the 1808/1808 ah-cli library gate in 406.244s; the package has 6 pre-existing ignored tests
 
      - test_name: docker_image_inspect_accepts_nullable_config_fields
        description: Docker inspect parsing tolerates nullable Config/RootFS fields observed in real Docker output
