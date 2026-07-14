@@ -189,8 +189,27 @@ jobs:
     continue-on-error: true
 
     steps:
+      # Cargo loads the complete workspace before selecting mock_server, so
+      # ah-rest-server's private platform/ah-auth path must exist here too.
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -202,7 +221,7 @@ jobs:
           devshell: default
 
       - name: Install JS deps
-        run: YARN_ENABLE_IMMUTABLE_INSTALLS=false yarn install
+        run: yarn install --immutable
 
       - name: Build WebUI
         run: just webui-build
@@ -269,8 +288,25 @@ jobs:
     continue-on-error: true
 
     steps:
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -282,7 +318,7 @@ jobs:
           devshell: default
 
       - name: Install JS deps
-        run: YARN_ENABLE_IMMUTABLE_INSTALLS=false yarn install
+        run: yarn install --immutable
 
       - name: Build WebUI
         run: just webui-build
