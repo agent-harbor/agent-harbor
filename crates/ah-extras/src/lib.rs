@@ -35,6 +35,7 @@ pub mod floor;
 pub mod manage;
 pub mod market;
 pub mod org;
+pub mod provenance;
 pub mod resolver;
 pub mod revocation;
 pub mod schema;
@@ -42,6 +43,7 @@ pub mod store;
 
 pub use market::{PublishedArtifact, PublisherDesignation, PublisherIdentity, Registry};
 pub use org::OrgContext;
+pub use provenance::{ExtraProvenance, InstallSource, TrustClass};
 pub use resolver::{EffectiveExtraSet, ExtraRef, resolve};
 pub use revocation::{Revocation, RevocationList};
 pub use schema::{

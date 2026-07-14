@@ -1389,9 +1389,53 @@
       the (unimplemented) Sandbox-Profiles egress machinery + wiring
       Inbound-Agent-Policies' `egress_policy` into the local sandbox; the
       coarse clamp is the honest interim posture.
-    - [ ] Track Marketplace-publisher provenance through the on-disk store so
+    - [X] Track Marketplace-publisher provenance through the on-disk store so
       the launch trust tier can distinguish a known-publisher install from an
       unknown one (today the tier signal is the introducing config scope).
+      RESOLVED (D3). Install now records a per-Extra publisher-provenance
+      SIDECAR in the store at ~$AH_HOME/extras/<name>/.provenance.toml~
+      (`ah_extras::provenance::ExtraProvenance`, written by
+      `manage::install_extra` / `manage::add_extra` AFTER the tree is
+      materialized). Fields: ~source~ (`marketplace` | `org-internal`
+      [reserved] | `local-file`), ~trust~ (`known-publisher` | `unsigned`),
+      ~publisher_id~ (the trust-anchored id whose Ed25519 key verified the
+      signature — present for a known-publisher install), and
+      ~version_identity~ (the verified `name@version+blake3:<hex>`). The
+      marketplace path surfaces the verified publisher id via
+      `Registry::fetch_verified`, which now returns a
+      `VerifiedFetch { identity, publisher_id }` (the id whose authorized trust
+      anchor key verified the signature — never a claimed id). The sidecar is
+      INERT to the content address (`load_extra` folds only `extra.toml` + the
+      declared payload, so `.provenance.toml` never perturbs the identity, and
+      the store `extra_dir` / `installed_extras` scans key off `extra.toml`).
+      `trust_tier_for_launch` (`crates/ah-cli/src/agent/extras_launch.rs`) now
+      READS the sidecar for each effective Extra and factors it in
+      SECURITY-MONOTONICALLY (a signal can only RAISE suspicion). Truth table
+      (config scope × store provenance → tier contribution):
+      | config scope        | provenance sidecar         | tier       |
+      | untrusted (repo*)   | any / known / unsigned / — | ThirdParty |
+      | trusted (user/sys)  | known-publisher            | FirstParty |
+      | trusted             | unsigned                   | ThirdParty |
+      | trusted             | missing (—)                | FirstParty |
+      So an UNSIGNED / unknown-publisher Extra (a local `--from` add) is
+      third-party even at a TRUSTED scope, while a signature-verified
+      known-publisher Extra from a trusted scope stays first-party; an
+      untrusted-scope Extra stays third-party regardless of provenance
+      (known-publisher never rescues it → monotonic). SECURE DEFAULT for
+      MISSING provenance (a pre-existing / hand-placed Extra with no sidecar):
+      preserve the EX7 config-scope signal — it does NOT independently raise
+      suspicion (a trusted-scope hand-placed Extra stays first-party, unchanged
+      from EX7) and does NOT rescue an untrusted-scope Extra; only a POSITIVELY
+      recorded known-publisher install keeps a trusted-scope Extra first-party,
+      so missing provenance is never silently upgraded to known-publisher.
+      Tests: `crates/ah-extras/tests/provenance.rs`
+      (`install_records_publisher_provenance_in_the_store` — marketplace →
+      known-publisher + publisher id + identity; local `--from` → unsigned;
+      sidecar inert to the content address) and
+      `test_trust_tier_factors_publisher_provenance` in `extras_launch.rs`
+      (unsigned-in-trusted-scope → third-party; known-publisher-in-trusted →
+      first-party; missing → first-party; known-publisher-in-untrusted →
+      third-party monotonic), plus `provenance.rs`'s unit round-trips.
     - [X] Propagate a registry `revocations.toml` to the local launch
       revocation list on install, so a Marketplace-side revocation is
       enforced at launch without a separate local `ah extras revoke`.

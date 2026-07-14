@@ -23,6 +23,7 @@ use crate::floor::{
 };
 use crate::market::{PublisherIdentity, Registry};
 use crate::org::OrgContext;
+use crate::provenance::{ExtraProvenance, InstallSource};
 use crate::revocation::RevocationList;
 use crate::schema::VersionIdentity;
 use crate::store::{DirExtraStore, ExtraStore, extras_store_root, extras_store_roots, ref_name};
@@ -407,6 +408,16 @@ fn add_from_file(name: &str, from: &Path) -> Result<Extra> {
     Ok(extra)
 }
 
+/// Record the D3 publisher-provenance sidecar (`.provenance.toml`) for a
+/// just-installed Extra in the store, so the launch trust tier can later tell a
+/// known-publisher install from an unsigned/hand-placed one. Written AFTER the
+/// tree is materialized (materialization clears the store dir first).
+fn record_provenance(name: &str, provenance: &ExtraProvenance) -> Result<()> {
+    provenance
+        .write_to_store_dir(&extras_store_root().join(name))
+        .with_context(|| format!("failed to record install provenance for Extra '{name}'"))
+}
+
 /// Build the honest floor warning for a privileged Extra added at an untrusted
 /// scope, or `None` when it does not apply.
 fn floor_warning(scope: ExtrasScope, privileged: bool, name: &str) -> Option<String> {
@@ -511,7 +522,10 @@ pub fn add_extra(
     // already in the store introduces no new source, so no trust decision.
     let (privileged, trust_warning) = if let Some(from) = from {
         let trust_warning = policy.enforce(false, name)?;
-        (add_from_file(name, from)?.is_privileged(), trust_warning)
+        let extra = add_from_file(name, from)?;
+        // A local `--from` source is UNSIGNED: record unsigned provenance (D3).
+        record_provenance(name, &ExtraProvenance::local_unsigned())?;
+        (extra.is_privileged(), trust_warning)
     } else {
         let privileged = match store_dir_for(name) {
             Some(dir) => load_extra(&dir)
@@ -577,7 +591,10 @@ pub fn install_extra(
     let (staged, trust_warning): (Extra, Option<String>) = if let Some(from) = from {
         // A local `--from` directory is an UNSIGNED source: enforce trust first.
         let trust_warning = policy.enforce(false, &name)?;
-        (add_from_file(&name, from)?, trust_warning)
+        let staged = add_from_file(&name, from)?;
+        // Record unsigned local-file provenance in the store (D3).
+        record_provenance(&name, &ExtraProvenance::local_unsigned())?;
+        (staged, trust_warning)
     } else if let Some(market_root) = marketplace {
         // Fetch → verify → add-from-file. `fetch_verified` verifies the Ed25519
         // signature against the registry trust anchor AND refuses a revoked
@@ -589,14 +606,29 @@ pub fn install_extra(
         let registry = Registry::new(market_root);
         let version = registry.resolve_version(&name, reference.version.as_deref())?;
         let temp = tempfile::tempdir().context("failed to create Marketplace staging dir")?;
-        registry.fetch_verified(&name, &version, temp.path()).with_context(|| {
-            format!(
-                "failed to fetch+verify '{name}@{version}' from {}",
-                market_root.display()
-            )
-        })?;
+        let verified =
+            registry.fetch_verified(&name, &version, temp.path()).with_context(|| {
+                format!(
+                    "failed to fetch+verify '{name}@{version}' from {}",
+                    market_root.display()
+                )
+            })?;
         let trust_warning = policy.enforce(true, &name)?;
         let staged = add_from_file(&name, temp.path())?;
+
+        // D3: record KNOWN-PUBLISHER provenance — the artifact's Ed25519 signature
+        // verified against the registry trust anchor for `publisher_id`, binding
+        // the exact installed bytes. The launch trust tier reads this to keep a
+        // signature-verified Extra first-party even in a trusted scope, and to
+        // distinguish it from an unsigned local install.
+        record_provenance(
+            &name,
+            &ExtraProvenance::known_publisher(
+                InstallSource::Marketplace,
+                verified.publisher_id.clone(),
+                verified.identity.to_string(),
+            ),
+        )?;
 
         // D4: propagate the source registry's revocations FOR THIS EXTRA NAME
         // into the LOCAL launch revocation list (`$AH_HOME/extras/revocations.toml`,

@@ -202,6 +202,21 @@ struct ArtifactSidecar {
     content_hash: String,
 }
 
+/// The result of a verified Marketplace fetch: the recomputed, signature-checked
+/// [`VersionIdentity`] plus the **trust-anchored publisher id** whose Ed25519 key
+/// verified the artifact. The install path records the publisher id in the
+/// on-disk store's provenance sidecar (D3) so the launch trust tier can
+/// distinguish a known-publisher install from an unsigned one.
+#[derive(Debug, Clone)]
+pub struct VerifiedFetch {
+    /// The version identity recomputed from the fetched bytes and verified
+    /// against the trust anchor.
+    pub identity: VersionIdentity,
+    /// The publisher id from the registry trust anchor whose key verified the
+    /// signature over `identity`.
+    pub publisher_id: String,
+}
+
 /// A published artifact's on-disk location + its verified version identity.
 #[derive(Debug, Clone)]
 pub struct PublishedArtifact {
@@ -376,12 +391,16 @@ impl Registry {
     /// or manifest, or a signature from a non-authorized key, fails. On success
     /// the manifest + payload are copied to `dst_dir` (a ready add-from-file
     /// source); the sidecar/signature metadata are not copied.
+    ///
+    /// Returns the verified [`VersionIdentity`] together with the trust-anchored
+    /// publisher id (the id whose authorized key verified the signature), so the
+    /// install path can record known-publisher provenance in the local store.
     pub fn fetch_verified(
         &self,
         name: &str,
         version: &str,
         dst_dir: &Path,
-    ) -> Result<VersionIdentity> {
+    ) -> Result<VerifiedFetch> {
         let artifact_dir = self.artifact_dir(name, version);
         if !artifact_dir.join("extra.toml").is_file() {
             bail!(
@@ -443,7 +462,10 @@ impl Registry {
 
         // Verified: stage the manifest + payload (only) into dst_dir.
         copy_extra_payload(&extra, &artifact_dir, dst_dir)?;
-        Ok(identity)
+        Ok(VerifiedFetch {
+            identity,
+            publisher_id: sidecar.publisher_id,
+        })
     }
 
     /// Load the registry's revocation list (`<root>/revocations.toml`).
@@ -538,8 +560,9 @@ mod tests {
 
         // Fetch verifies and stages the payload.
         let dst = tmp.path().join("dst");
-        let identity = registry.fetch_verified("demo", "1.0.0", &dst).unwrap();
-        assert_eq!(identity, artifact.identity);
+        let fetched = registry.fetch_verified("demo", "1.0.0", &dst).unwrap();
+        assert_eq!(fetched.identity, artifact.identity);
+        assert_eq!(fetched.publisher_id, "acme");
         assert!(dst.join("extra.toml").is_file());
         assert!(dst.join("skills/s.md").is_file());
         // Metadata is not staged into the add-from-file source.

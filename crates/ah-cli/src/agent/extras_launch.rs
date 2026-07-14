@@ -433,18 +433,47 @@ impl ExtrasSandboxPosture {
 }
 
 /// Determine the effective trust tier for a launch from the per-scope
-/// `[extras] default` history and the resolved effective set.
+/// `[extras] default` history, the resolved effective set, and each Extra's
+/// on-disk **publisher provenance** (D3).
 ///
-/// An effective Extra is **third-party** when it was introduced by an untrusted
-/// workspace scope (`repo`/`repo-user`) — the concrete provenance available at
-/// launch. (Marketplace-publisher provenance is not yet tracked through the
-/// on-disk store; wiring that finer signal is an Outstanding Task.) If ANY
-/// effective Extra is third-party, the whole session takes the third-party
-/// posture (fail-safe: the stricter posture wins).
+/// Two independent signals classify an Extra as third-party; the tier is the
+/// **more suspicious** of the two (security-monotonic — a signal can only ever
+/// RAISE suspicion, never downgrade a third-party Extra to first-party):
+///
+/// 1. **Config scope** (EX7): an Extra introduced by an untrusted workspace scope
+///    (`repo`/`repo-user`) is third-party.
+/// 2. **Store provenance** (D3): an Extra whose `.provenance.toml` sidecar records
+///    an UNSIGNED / unknown-publisher install (a local `--from` add) is
+///    third-party *even in a trusted scope* — a user can add an unsigned Extra at
+///    the user scope, and its declared capabilities are vouched for by no
+///    publisher key. A signature-verified **known-publisher** install stays
+///    first-party when a trusted scope introduced it.
+///
+/// Truth table (per Extra → tier contribution):
+///
+/// | config scope        | provenance sidecar        | tier        |
+/// |---------------------|---------------------------|-------------|
+/// | untrusted (repo*)   | any / known / unsigned / — | ThirdParty  |
+/// | trusted (user/sys)  | known-publisher            | FirstParty  |
+/// | trusted             | unsigned                  | ThirdParty  |
+/// | trusted             | missing (—)               | FirstParty  |
+///
+/// **Secure default for MISSING provenance.** A pre-existing / hand-placed Extra
+/// with no sidecar preserves the EX7 config-scope signal: it does *not*
+/// independently raise suspicion (so a trusted-scope hand-placed Extra stays
+/// first-party, unchanged from EX7), but it also does *not* rescue an
+/// untrusted-scope Extra to first-party. Only a *positively recorded*
+/// known-publisher install keeps a trusted-scope Extra first-party; missing
+/// provenance is treated as unknown and never silently upgraded to
+/// known-publisher.
+///
+/// If ANY effective Extra is third-party, the whole session takes the
+/// third-party posture (fail-safe: the stricter posture wins).
 pub fn trust_tier_for_launch(
     per_scope: &[(Scope, Vec<String>)],
     resolved: &[ResolvedExtra],
 ) -> TrustTier {
+    use ah_extras::provenance::ExtraProvenance;
     use ah_extras::store::ref_name;
 
     // Names any UNTRUSTED (workspace) scope introduced.
@@ -454,8 +483,20 @@ pub fn trust_tier_for_launch(
         .flat_map(|(_, refs)| refs.iter().map(|r| ref_name(r)))
         .collect();
 
-    let any_third_party =
-        resolved.iter().any(|item| untrusted_names.contains(&ref_name(&item.reference)));
+    let any_third_party = resolved.iter().any(|item| {
+        // Signal 1: an untrusted config scope introduced this Extra.
+        if untrusted_names.contains(&ref_name(&item.reference)) {
+            return true;
+        }
+        // Signal 2: the store provenance records an UNSIGNED / unknown-publisher
+        // install (raises suspicion even from a trusted scope). Missing
+        // provenance (no sidecar) preserves the EX7 config-scope signal and does
+        // not, on its own, raise suspicion.
+        match ExtraProvenance::load_from_store_dir(&item.dir) {
+            Some(provenance) => !provenance.is_known_publisher(),
+            None => false,
+        }
+    });
 
     if any_third_party {
         TrustTier::ThirdParty
@@ -2100,6 +2141,85 @@ mod tests {
         assert_eq!(
             trust_tier_for_launch(&per_scope, &resolved),
             TrustTier::ThirdParty
+        );
+    }
+
+    /// D3: publisher provenance recorded in the on-disk store factors into the
+    /// launch trust tier, security-monotonically:
+    ///
+    /// - an UNSIGNED / unknown-publisher Extra (a local `--from` install) is
+    ///   third-party even when a TRUSTED (user) scope introduced it;
+    /// - a signature-verified KNOWN-PUBLISHER Extra from a trusted scope stays
+    ///   first-party;
+    /// - an untrusted-scope Extra stays third-party regardless of provenance
+    ///   (a known-publisher sidecar never rescues it — monotonic);
+    /// - a hand-placed Extra with NO sidecar preserves the EX7 config-scope
+    ///   signal (trusted scope ⇒ first-party).
+    #[test]
+    fn test_trust_tier_factors_publisher_provenance() {
+        use ah_extras::provenance::{ExtraProvenance, InstallSource};
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut store = TempStore::new(temp.path().to_path_buf());
+        store.add("known-extra", &skills_only_manifest("known-extra"));
+        store.add("unsigned-extra", &skills_only_manifest("unsigned-extra"));
+        store.add("nosidecar-extra", &skills_only_manifest("nosidecar-extra"));
+
+        // Record provenance sidecars into the store dirs (as install would).
+        ExtraProvenance::known_publisher(
+            InstallSource::Marketplace,
+            "acme",
+            "known-extra@1.0.0+blake3:abc",
+        )
+        .write_to_store_dir(&temp.path().join("known-extra"))
+        .unwrap();
+        ExtraProvenance::local_unsigned()
+            .write_to_store_dir(&temp.path().join("unsigned-extra"))
+            .unwrap();
+        // `nosidecar-extra` intentionally gets no `.provenance.toml`.
+
+        // A known-publisher Extra in the TRUSTED user scope stays first-party.
+        let per_scope = vec![(Scope::User, v(&["known-extra"]))];
+        let resolved =
+            resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
+        assert_eq!(
+            trust_tier_for_launch(&per_scope, &resolved),
+            TrustTier::FirstParty,
+            "a signature-verified known-publisher Extra in a trusted scope is first-party"
+        );
+
+        // An UNSIGNED Extra in the TRUSTED user scope is third-party (D3: provenance
+        // raises suspicion even from a trusted scope).
+        let per_scope = vec![(Scope::User, v(&["unsigned-extra"]))];
+        let resolved =
+            resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
+        assert_eq!(
+            trust_tier_for_launch(&per_scope, &resolved),
+            TrustTier::ThirdParty,
+            "an unsigned Extra is third-party even in a trusted scope"
+        );
+
+        // A hand-placed Extra with NO sidecar in the trusted scope preserves the
+        // EX7 config-scope signal ⇒ first-party (missing ≠ unsigned).
+        let per_scope = vec![(Scope::User, v(&["nosidecar-extra"]))];
+        let resolved =
+            resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
+        assert_eq!(
+            trust_tier_for_launch(&per_scope, &resolved),
+            TrustTier::FirstParty,
+            "missing provenance preserves the EX7 config-scope signal (trusted ⇒ first-party)"
+        );
+
+        // MONOTONIC: a known-publisher Extra introduced by an UNTRUSTED (repo)
+        // scope stays third-party — provenance never downgrades an untrusted-scope
+        // Extra to first-party.
+        let per_scope = vec![(Scope::Repo, v(&["known-extra"]))];
+        let resolved =
+            resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
+        assert_eq!(
+            trust_tier_for_launch(&per_scope, &resolved),
+            TrustTier::ThirdParty,
+            "an untrusted-scope Extra stays third-party even with a known-publisher sidecar"
         );
     }
 
