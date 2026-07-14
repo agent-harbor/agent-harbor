@@ -77,6 +77,11 @@ path = "tests/extras_cli_add_from_file.rs"
 harness = true
 
 [[test]]
+name = "extras_marketplace_roundtrip"
+path = "tests/extras_marketplace_roundtrip.rs"
+harness = true
+
+[[test]]
 name = "live_api_styles"
 path = "tests/live_api_styles.rs"
 harness = true
