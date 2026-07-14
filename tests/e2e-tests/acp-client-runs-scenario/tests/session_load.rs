@@ -471,5 +471,7 @@ fn event_type_name(event: &ah_scenario_format::TimelineEvent) -> &'static str {
         TimelineEvent::PresenceChange { .. } => "PresenceChange",
         TimelineEvent::AgentMessageSend { .. } => "AgentMessageSend",
         TimelineEvent::HumanReply { .. } => "HumanReply",
+        TimelineEvent::ViewerAttach { .. } => "ViewerAttach",
+        TimelineEvent::ViewerDetach { .. } => "ViewerDetach",
     }
 }

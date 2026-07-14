@@ -1553,7 +1553,12 @@ fn push_actions_for_event(
         // Cross-Agent and Human Messaging (M3): driven by the E2E cross-agent
         // harness, not the ACP mock reference agent — no-op here.
         | TimelineEvent::AgentMessageSend { .. }
-        | TimelineEvent::HumanReply { .. } => {}
+        | TimelineEvent::HumanReply { .. }
+        // Read-Only Viewer (Session-Sharing M4): viewer attach/detach drive
+        // read-only viewer connections in the viewer harness, not the ACP mock
+        // reference agent — no-op here.
+        | TimelineEvent::ViewerAttach { .. }
+        | TimelineEvent::ViewerDetach { .. } => {}
     }
 }
 

@@ -11,6 +11,7 @@ pub mod cross_agent_messaging;
 pub mod error;
 pub mod fleet;
 pub mod recording;
+pub mod redaction;
 pub mod sudo;
 pub mod types;
 pub mod validation;

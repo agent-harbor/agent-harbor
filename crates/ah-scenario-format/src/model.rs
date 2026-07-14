@@ -891,6 +891,19 @@ pub enum TimelineEvent {
         #[serde(rename = "humanReply")]
         human_reply: HumanReplyData,
     },
+    /// Read-Only Viewer (Session-Sharing M4): a viewer opens a shared read-only
+    /// view of the session — either `live` (SSE replay-from-cursor then tail) or
+    /// `completed` (AHR replay). Drives a real viewer connection in the harness;
+    /// used to assert presence, replay-from-cursor, and redaction.
+    ViewerAttach {
+        #[serde(rename = "viewerAttach")]
+        viewer_attach: ViewerAttachData,
+    },
+    /// Read-Only Viewer (Session-Sharing M4): a viewer closes its shared view.
+    ViewerDetach {
+        #[serde(rename = "viewerDetach")]
+        viewer_detach: ViewerDetachData,
+    },
     Complete {
         complete: bool,
     },
@@ -934,6 +947,49 @@ pub struct HumanReplyData {
     pub reply_to: String,
     /// The reply body.
     pub input: String,
+}
+
+/// The mode a viewer attaches in (Read-Only Viewer, Session-Sharing M4).
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ViewerMode {
+    /// Live SSE view: replay from the durable cursor, then tail live.
+    #[default]
+    Live,
+    /// Completed replay: the AHR recording plus conversation/diff/snapshots.
+    Completed,
+}
+
+/// `viewerAttach` event data (Read-Only Viewer, Session-Sharing M4,
+/// Scenario-Format §"Sharing and roster events").
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewerAttachData {
+    /// The viewer participant id opening the shared view.
+    #[serde(default, rename = "as")]
+    pub as_actor: Option<String>,
+    /// Whether the viewer joins a `live` session or replays a `completed` one.
+    #[serde(default)]
+    pub mode: ViewerMode,
+    /// The `shareCreate` handle (or an anonymous token) the view is opened
+    /// through. Optional until the M6 permalink/token model lands.
+    #[serde(default)]
+    pub via: Option<String>,
+    /// Optional stable handle a later `viewerDetach` references.
+    #[serde(default)]
+    pub id: Option<String>,
+}
+
+/// `viewerDetach` event data (Read-Only Viewer, Session-Sharing M4).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewerDetachData {
+    /// The viewer participant id whose shared view is closing.
+    #[serde(default, rename = "as")]
+    pub as_actor: Option<String>,
+    /// The `viewerAttach` handle this detach closes, when the attach named one.
+    #[serde(default)]
+    pub viewer: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1202,6 +1258,9 @@ pub struct AssertionData {
     /// Multi-Participant-Sessions M0: assert that a message was delivered to the
     /// agent under a specific participant attribution.
     pub delivered: Option<DeliveredAssertion>,
+    /// Read-Only Viewer (Session-Sharing M4): assert that a grantee/viewer's
+    /// stream omits secrets/fields it must not contain.
+    pub redacted: Option<RedactedAssertion>,
 }
 
 /// Assertion that a message was delivered into the session attributed to a
@@ -1215,6 +1274,24 @@ pub struct DeliveredAssertion {
     /// A substring the delivered message must contain (optional).
     #[serde(default)]
     pub contains: Option<String>,
+}
+
+/// Assertion that a viewer/grantee's stream is content-filtered
+/// (Read-Only Viewer, Session-Sharing M4). Drives the `assert.redacted` check:
+/// the named viewer's shared stream MUST NOT contain any of the listed
+/// substrings (secret values) or field paths.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RedactedAssertion {
+    /// The viewer participant whose stream is checked (a `viewerAttach` actor).
+    #[serde(default, rename = "as")]
+    pub as_actor: Option<String>,
+    /// Substrings (secret values) the viewer's stream MUST NOT contain.
+    #[serde(default)]
+    pub not_contains: Vec<String>,
+    /// Field names/paths that MUST be absent or scrubbed from the viewer's view.
+    #[serde(default)]
+    pub fields: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -311,7 +311,7 @@
 
 ** M4: Read-Only Viewer Runtime
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on:
    :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"Read-Only Viewer"]]
    :END:
@@ -322,22 +322,47 @@
     independent of the messaging track.
 
 *** Deliverables
-    - [ ] Viewer shell: reuses the owner's timeline/diff components with all interactive affordances hidden and a "viewing a shared session" banner.
-    - [ ] Live view over =GET /api/v1/sessions/{id}/events?after== with start-of-history replay for late joiners.
-    - [ ] Completed view over AHR replay + =/conversation=, =/diff=, =/snapshots=.
-    - [ ] Content-redaction filter (secrets/credentials, optional tool-output/path redaction) applied for grantee callers without affecting the owner's view.
-    - [ ] Scenario-format events: =viewerAttach= / =viewerDetach= (mode live|completed) drive real viewer connections; =assert.redacted= asserts a grantee stream omits secrets.
+    - [X] Viewer shell: reuses the owner's timeline/diff components with all interactive affordances hidden and a "viewing a shared session" banner. The connected =ActivityTimeline= wrapper gained a =readOnly= mode that suppresses branch-insertion points and the hero "stop" control (no =onBranch= / =onHeroStop= reach the shared timeline view); =SharedSessionView= composes it with the reused =ModifiedFiles= / =FileDiff= diff components and the banner, and never mounts =InstructionsCard= or the Manager popup. (=webui/app/src/components/task-details/SharedSessionView.tsx=, =ActivityTimeline.tsx=; route =webui/app/src/routes/(app)/shared/[id].tsx=.)
+    - [X] Live view over =GET /api/v1/sessions/{id}/events?after== with start-of-history replay for late joiners. The server SSE handler already replays history filtered by the durable 1-based cursor then chains the live broadcast (tail); the viewer subscribes through the existing SSE manager. Proven e2e over the real event stream. (=crates/ah-rest-server/src/handlers/sessions.rs= =stream_session_events=.)
+    - [ ] Completed view over AHR replay + =/conversation=, =/diff=, =/snapshots=. A terminated session replays its full recorded history through the *same* reused timeline components over the SSE stream (redaction-filtered), but wiring the content-redaction filter into the =/conversation= / =/diff= / =/snapshots= payloads and adding a dedicated scrub/seek replay control beyond the existing timeline scrubber is an Outstanding Task.
+    - [X] Content-redaction filter (secrets/credentials, optional tool-output/path redaction) applied for grantee callers without affecting the owner's view. Implemented at the server layer so it is enforced regardless of client: a shared/grantee request (=?view=shared=) has every string leaf of each public event payload scrubbed by the reusable filter; the owner's stream (no param) is untouched. Consolidates the platform's canonical secret patterns. (=crates/ah-rest-api-contract/src/redaction.rs=; wired in =sessions.rs= =public_session_event_json_scoped= / =viewer_scope_redacts= on the SSE stream and events history.)
+    - [X] Scenario-format events: =viewerAttach= / =viewerDetach= (mode live|completed) drive real viewer connections; =assert.redacted= asserts a grantee stream omits secrets. Added as new =TimelineEvent= variants + =ViewerMode= + =RedactedAssertion=, with the four exhaustive playback/translation matches updated. (=crates/ah-scenario-format/src/model.rs=, =playback.rs=; =crates/mock-agent/src/executor.rs=.)
 
 *** Verification
     - test_name: test_viewer_hides_interactive_affordances
       description: The shared viewer renders no InstructionsCard, fork/branch, or Manager popup controls.
-      status: pending
+      status: passing
+      file: webui/app/src/components/task-details/__tests__/SharedSessionView.test.tsx
     - test_name: e2e_late_joiner_replays_then_tails_live
       description: A viewer joining mid-run replays the full history from the durable cursor then follows live updates.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_viewer_m4.rs
     - test_name: test_shared_view_redacts_secrets
       description: Secret/credential values are scrubbed from a grantee's view while remaining visible to the owner.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_viewer_m4.rs
+
+*** Outstanding Tasks
+    The viewer shell, the live replay-then-tail view, the server-side
+    content-redaction filter, and the scenario-format wire surface are all
+    implemented with real, green tests. What remains:
+
+    - **Completed-view AHR endpoints redaction + scrub/seek.** The redaction
+      filter is wired into the SSE event stream and the =events/history=
+      endpoint, so a completed session's timeline replay is already scrubbed for
+      a grantee. Extending the same filter to the =/sessions/{id}/conversation=,
+      =/diff=, and =/snapshots= payloads, and adding a dedicated scrubbable /
+      seekable completed-replay control beyond the existing timeline scrubber,
+      is follow-up work.
+    - **Capability-token gating of the shared scope.** For M4 the redaction
+      scope is selected by an explicit =?view=shared= request parameter so the
+      filter is exercisable with an authenticated caller. The M6 permalink /
+      capability-token model (=Session-Sharing.md= §"Permalink and Token Model")
+      is what *forces* the shared scope server-side for a grantee — so a grantee
+      can never downgrade to the owner's unredacted view — and resolves the
+      owner name / share scope the banner currently reads from the link query.
+      There is no owner-vs-grantee identity in the server yet (=TenantContext=
+      is tenant-only); that identity lands with M6.
 
 ** M5: Base-URL and Custom-Domain Configuration
    :PROPERTIES:

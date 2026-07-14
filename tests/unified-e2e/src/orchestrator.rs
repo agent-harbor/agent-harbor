@@ -158,5 +158,7 @@ fn describe_event(event: &TimelineEvent) -> String {
         TimelineEvent::AgentQuestion { .. } => "agentQuestion".to_string(),
         TimelineEvent::AgentMessageSend { .. } => "agentMessageSend".to_string(),
         TimelineEvent::HumanReply { .. } => "humanReply".to_string(),
+        TimelineEvent::ViewerAttach { .. } => "viewerAttach".to_string(),
+        TimelineEvent::ViewerDetach { .. } => "viewerDetach".to_string(),
     }
 }

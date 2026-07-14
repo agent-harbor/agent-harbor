@@ -7136,13 +7136,19 @@ pub async fn stream_session_events(
     } = load_session_events_with_ahr(&state, &session_id).await;
 
     let after = query.get("after").and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
+    // Session-Sharing M4: a shared/grantee view (`?view=shared`) has its content
+    // scrubbed by the redaction filter; the owner view (no param) is untouched.
+    // The capability-token that *forces* this scope for a grantee lands with M6;
+    // for now the scope is selected explicitly so the redaction path is
+    // exercisable with an authenticated caller.
+    let redact = viewer_scope_redacts(&query);
     let replay_filter = live_receiver.as_ref().map(|_| history_replay_filter(&history));
     let history_is_terminal = history_has_terminal_status(&history);
 
     let history_stream = stream::iter(history.into_iter().enumerate().filter_map(
         move |(idx, event)| {
             let cursor = idx + 1;
-            (cursor > after).then_some(session_event_to_sse_with_id(cursor, event))
+            (cursor > after).then_some(session_event_to_sse_with_id(cursor, event, redact))
         },
     ));
 
@@ -7163,7 +7169,7 @@ pub async fn stream_session_events(
                         None
                     } else {
                         tracing::debug!("SSE: broadcasting live event: {:?}", event);
-                        Some(session_event_to_sse(event))
+                        Some(session_event_to_sse(event, redact))
                     }
                 }
                 Err(_) => None,
@@ -7177,8 +7183,12 @@ pub async fn stream_session_events(
                 session_id = %session_id,
                 "SSE: no live broadcaster, tailing recording-backed AHR events"
             );
-            let tail_stream =
-                legacy_ahr_tail_stream(ahr_events_path, session_id.clone(), ahr_event_count);
+            let tail_stream = legacy_ahr_tail_stream(
+                ahr_events_path,
+                session_id.clone(),
+                ahr_event_count,
+                redact,
+            );
             Box::pin(history_stream.chain(tail_stream))
         } else {
             tracing::info!(
@@ -7274,10 +7284,11 @@ fn legacy_ahr_tail_stream(
     events_path: PathBuf,
     session_id: String,
     next_cursor: usize,
+    redact: bool,
 ) -> SessionSseStream {
     Box::pin(stream::unfold(
         (events_path, session_id, next_cursor, false),
-        |(events_path, session_id, mut next_cursor, terminal_seen)| async move {
+        move |(events_path, session_id, mut next_cursor, terminal_seen)| async move {
             if terminal_seen {
                 return None;
             }
@@ -7291,7 +7302,7 @@ fn legacy_ahr_tail_stream(
                         next_cursor += 1;
                         let terminal_seen = session_event_is_terminal(&event);
                         return Some((
-                            session_event_to_sse_with_id(cursor, event),
+                            session_event_to_sse_with_id(cursor, event, redact),
                             (events_path, session_id, next_cursor, terminal_seen),
                         ));
                     }
@@ -7328,27 +7339,59 @@ fn session_event_is_terminal(event: &SessionEvent) -> bool {
     }
 }
 
-fn session_event_to_sse(event: SessionEvent) -> Result<Event, Infallible> {
-    session_event_to_sse_inner(None, event)
+fn session_event_to_sse(event: SessionEvent, redact: bool) -> Result<Event, Infallible> {
+    session_event_to_sse_inner(None, event, redact)
 }
 
 pub(crate) fn session_event_to_sse_with_id(
     cursor: usize,
     event: SessionEvent,
+    redact: bool,
 ) -> Result<Event, Infallible> {
-    session_event_to_sse_inner(Some(cursor), event)
+    session_event_to_sse_inner(Some(cursor), event, redact)
 }
 
 fn session_event_to_sse_inner(
     cursor: Option<usize>,
     event: SessionEvent,
+    redact: bool,
 ) -> Result<Event, Infallible> {
-    let payload = public_session_event_json(&event).to_string();
+    let payload = public_session_event_json_scoped(&event, redact).to_string();
     let event = Event::default().event("session").data(payload);
     Ok(match cursor {
         Some(cursor) => event.id(cursor.to_string()),
         None => event,
     })
+}
+
+/// Session-Sharing M4: decide whether a session-events request is a shared
+/// (grantee) view whose content must be redaction-filtered. A request opts into
+/// the shared scope with `?view=shared` (or the explicit `?redact=secrets`);
+/// the owner's own timeline sends neither and sees the unredacted stream. The
+/// M6 capability-token resolution will set this scope server-side for a grantee
+/// so it can never be downgraded by the client.
+fn viewer_scope_redacts(query: &HashMap<String, String>) -> bool {
+    let view_shared = query.get("view").is_some_and(|v| v.eq_ignore_ascii_case("shared"));
+    let redact_secrets = query
+        .get("redact")
+        .is_some_and(|v| v.eq_ignore_ascii_case("secrets") || v.eq_ignore_ascii_case("true"));
+    view_shared || redact_secrets
+}
+
+/// Session-Sharing M4: render the public event JSON for a viewer scope. When
+/// `redact` is set (a shared/grantee view), secrets and credential values are
+/// scrubbed from every string leaf via the shared content-redaction filter so
+/// the grantee stream omits them; the owner's view (`redact = false`) is
+/// untouched. See `ah_rest_api_contract::redaction`.
+pub(crate) fn public_session_event_json_scoped(
+    event: &SessionEvent,
+    redact: bool,
+) -> serde_json::Value {
+    let mut value = public_session_event_json(event);
+    if redact {
+        ah_rest_api_contract::redaction::redact_json_in_place(&mut value);
+    }
+    value
 }
 
 pub(crate) fn public_session_event_json(event: &SessionEvent) -> serde_json::Value {
@@ -7422,6 +7465,14 @@ pub struct EventHistoryQuery {
     pub limit: usize,
     /// Only return events before this timestamp (milliseconds since epoch)
     pub before: Option<u64>,
+    /// Session-Sharing M4: viewer scope. `Some("shared")` applies the
+    /// content-redaction filter to a grantee's paginated history; the owner's
+    /// view omits it. Mirrors the `?view=` param on the SSE stream.
+    #[serde(default)]
+    pub view: Option<String>,
+    /// Session-Sharing M4: explicit `redact=secrets` alias for the shared scope.
+    #[serde(default)]
+    pub redact: Option<String>,
 }
 
 fn default_history_limit() -> usize {
@@ -7461,9 +7512,16 @@ pub async fn get_session_events_history(
 
     let oldest_timestamp = page.first().map(|e| e.timestamp()).unwrap_or(0);
 
+    // Session-Sharing M4: a shared/grantee history view is redaction-filtered.
+    let redact = query.view.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("shared"))
+        || query
+            .redact
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("secrets") || v.eq_ignore_ascii_case("true"));
+
     // Serialize events in reverse chronological order (newest first)
     let events_json: Vec<serde_json::Value> =
-        page.iter().rev().map(public_session_event_json).collect();
+        page.iter().rev().map(|e| public_session_event_json_scoped(e, redact)).collect();
 
     Ok(Json(json!({
         "events": events_json,
@@ -8155,7 +8213,7 @@ mod tests {
         registry.write_event(session_id, &running, 0).expect("seed initial AHR event");
 
         let events_path = crate::ahr_events::events_ahr_path(tmp.path(), session_id);
-        let mut tail = legacy_ahr_tail_stream(events_path, session_id.to_string(), 1);
+        let mut tail = legacy_ahr_tail_stream(events_path, session_id.to_string(), 1, false);
         let appended = SessionEvent::log(
             SessionLogLevel::Info,
             "recording-backed live event".to_string(),

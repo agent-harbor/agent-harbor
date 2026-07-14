@@ -306,6 +306,10 @@ impl TimelineBuilder {
             // Notification-Routing path in the E2E harness, not the mock-agent
             // playback stream. No-op here.
             TimelineEvent::AgentMessageSend { .. } | TimelineEvent::HumanReply { .. } => {}
+            // Read-Only Viewer (Session-Sharing M4): viewer attach/detach drive
+            // real read-only SSE/AHR-replay connections in the viewer harness,
+            // not the mock-agent playback stream. No-op here.
+            TimelineEvent::ViewerAttach { .. } | TimelineEvent::ViewerDetach { .. } => {}
         }
         Ok(())
     }

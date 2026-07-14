@@ -1491,6 +1491,7 @@ fn test_scenario_format_exhaustive_coverage() {
                 acp: None,
                 channel_outbound: None,
                 delivered: None,
+                redacted: None,
             },
         },
         TimelineEvent::Complete { complete: true },
