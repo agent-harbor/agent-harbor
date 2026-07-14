@@ -35,15 +35,35 @@ jobs:
         platform: [present, absent]
 
     steps:
+      # The platform and public-source workspaces are private cross-repository
+      # submodules. The default repository-scoped GITHUB_TOKEN cannot clone
+      # them, so mint a short-lived, read-only installation token only for the
+      # PRESENT leg. Keep it out of the later PR-controlled build steps.
+      - name: Generate token for internal submodules
+        if: matrix.platform == 'present'
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
       - name: Checkout code (with platform submodule)
         if: matrix.platform == 'present'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
 
       - name: Checkout code (without platform submodule)
         if: matrix.platform == 'absent'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           submodules: false
 
@@ -56,8 +76,16 @@ jobs:
           substituters: ${{ vars.SUBSTITUTERS }}
           devshell: default
 
-      - name: Install JS deps
-        run: yarn install
+      - name: Install JS deps (platform present)
+        if: matrix.platform == 'present'
+        run: yarn install --immutable
+
+      # yarn.lock contains the optional platform workspace. In the ABSENT
+      # matrix leg Yarn must remove that one workspace entry in-memory/on the
+      # ephemeral runner, matching scripts/webui-build-matrix.sh.
+      - name: Install JS deps (platform absent)
+        if: matrix.platform == 'absent'
+        run: YARN_ENABLE_IMMUTABLE_INSTALLS=false yarn install
 
       # The script's "absent" pass relocates the submodule itself, so on the
       # `present` runner we exercise the PRESENT config and on the `absent`
@@ -74,10 +102,25 @@ jobs:
     timeout-minutes: 5
 
     steps:
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -89,7 +132,7 @@ jobs:
           devshell: default
 
       - name: Install JS deps
-        run: yarn install
+        run: yarn install --immutable
 
       - name: Run unit tests
         run: just webui-test-unit
@@ -124,7 +167,7 @@ jobs:
           devshell: default
 
       - name: Install JS deps
-        run: yarn install
+        run: YARN_ENABLE_IMMUTABLE_INSTALLS=false yarn install
 
       - name: Run scenario tests
         run: just webui-test-scenario
@@ -159,7 +202,7 @@ jobs:
           devshell: default
 
       - name: Install JS deps
-        run: yarn install
+        run: YARN_ENABLE_IMMUTABLE_INSTALLS=false yarn install
 
       - name: Build WebUI
         run: just webui-build
@@ -239,7 +282,7 @@ jobs:
           devshell: default
 
       - name: Install JS deps
-        run: yarn install
+        run: YARN_ENABLE_IMMUTABLE_INSTALLS=false yarn install
 
       - name: Build WebUI
         run: just webui-build
