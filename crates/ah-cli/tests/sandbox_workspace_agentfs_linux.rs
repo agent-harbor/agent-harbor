@@ -297,6 +297,75 @@ fn write_sandbox_output_log(test_name: &str, stdout: &str, stderr: &str) -> Path
     path
 }
 
+/// The interpose library may be loaded into helper processes before an
+/// AgentFS socket is configured. In that state every hook must degrade to the
+/// native syscall; otherwise an unrelated metadata probe can break process
+/// startup even though AgentFS isolation was never requested for that process.
+#[test]
+fn linux_agentfs_interpose_statx_falls_back_without_configured_socket() {
+    let shim = ah_binary_path()
+        .parent()
+        .expect("ah binary should have a target dir")
+        .join("libagentfs_interpose_shim.so");
+    assert!(
+        shim.exists(),
+        "interpose shim not found at {}",
+        shim.display()
+    );
+
+    let native_root = ah_binary_path()
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or_else(|| Path::new("target"))
+        .join("test-logs")
+        .join("ah-cli");
+    std::fs::create_dir_all(&native_root).expect("create native statx test root");
+    let native_dir = tempfile::Builder::new()
+        .prefix("agentfs-no-socket-statx-")
+        .tempdir_in(&native_root)
+        .expect("create native statx test directory");
+    let native_file = native_dir.path().join("native.txt");
+    let payload = b"native-statx-fallback\n";
+    std::fs::write(&native_file, payload).expect("write native statx test file");
+
+    let output = Command::new("stat")
+        .arg("--format=%s")
+        .arg(&native_file)
+        .env("LD_PRELOAD", &shim)
+        .env("AGENTFS_INTERPOSE_LOG", "1")
+        .env_remove("AGENTFS_INTERPOSE_SOCKET")
+        .env_remove("AGENTFS_INTERPOSE_EXE")
+        .env_remove("AGENTFS_INTERPOSE_FAIL_FAST")
+        .env_remove("AGENTFS_INTERPOSE_REMOTE")
+        .output()
+        .expect("run stat with unconfigured interpose shim");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let log_path = write_sandbox_output_log(
+        "linux_agentfs_interpose_statx_falls_back_without_configured_socket",
+        &stdout,
+        &stderr,
+    );
+
+    assert!(
+        output.status.success(),
+        "native statx fallback exited with {}; log: {}",
+        output.status,
+        log_path.display()
+    );
+    assert_eq!(
+        stdout.trim(),
+        payload.len().to_string(),
+        "stat reported the wrong native file size; log: {}",
+        log_path.display()
+    );
+    assert!(
+        stderr.contains("statx: socket not configured, falling back to native syscall"),
+        "the statx fallback path was not exercised; log: {}",
+        log_path.display()
+    );
+}
+
 /// The core file-isolation assertion. Mirrors the Windows variant in
 /// `sandbox_workspace_agentfs_windows.rs::assert_sandbox_does_not_leak`.
 fn assert_sandbox_does_not_leak(provider: &str) {

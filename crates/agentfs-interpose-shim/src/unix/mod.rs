@@ -6371,13 +6371,21 @@ mod interpose {
         }
     }
 
-    /// Send fstatat request and receive file status relative to directory fd
-    fn send_fstatat_request(dirfd: c_int, path: &CStr, flags: c_int) -> Result<StatData, String> {
+    /// Send fstatat request and receive file status relative to directory fd.
+    ///
+    /// This is a path-based operation, so daemon-reported failures must remain
+    /// fail-closed. A process that loaded the shim without configuring a socket,
+    /// however, must be able to degrade to the native syscall as documented.
+    fn send_fstatat_request_typed(
+        dirfd: c_int,
+        path: &CStr,
+        flags: c_int,
+    ) -> Result<StatData, InterposeError> {
         let resolved_path = resolve_at_path(dirfd, path);
         let path_str = resolved_path.to_string_lossy().into_owned();
         let request = Request::fstatat(path_str.clone(), flags as u32);
 
-        send_request(request, |response| match response {
+        match send_request(request, |response| match response {
             Response::Fstatat(fstatat_response) => {
                 log_message(&format!(
                     "received fstatat response for resolved path {}",
@@ -6391,7 +6399,11 @@ mod interpose {
                 Some(Err(error_msg))
             }
             _ => None,
-        })?
+        }) {
+            Ok(Ok(stat)) => Ok(stat),
+            Ok(Err(daemon_err)) => Err(InterposeError::DaemonError(daemon_err)),
+            Err(connection_err) => Err(connection_error(connection_err)),
+        }
     }
 
     fn valid_access_mode(mode: c_int) -> bool {
@@ -6969,8 +6981,7 @@ mod interpose {
                 return stackable_hooks::call_next!(dirfd, path, mode, flags);
             }
 
-            let stat_result = send_fstatat_request(dirfd, c_path, stat_flags)
-                .map_err(InterposeError::DaemonError);
+            let stat_result = send_fstatat_request_typed(dirfd, c_path, stat_flags);
             let result = finish_access_check(
                 stat_result,
                 mode,
@@ -7251,7 +7262,7 @@ mod interpose {
                 return stackable_hooks::call_next!(dirfd, path, buf, flags);
             }
 
-            match send_fstatat_request(dirfd, c_path, flags) {
+            match send_fstatat_request_typed(dirfd, c_path, flags) {
                 Ok(stat_data) => {
                     // Convert StatData to libc::stat
                     let libc_stat = stat_data_to_libc_stat(&stat_data, None);
@@ -7261,11 +7272,19 @@ mod interpose {
                     unsafe { clear_errno_after_interpose_success() };
                     0 // Success
                 }
-                Err(err) => {
-                    // CRITICAL: Do NOT fall back - propagate error
+                Err(InterposeError::DaemonError(err)) => {
+                    // CRITICAL: Do NOT fall back - propagate daemon errors.
                     log_message(&format!("fstatat failed: {} - failing with errno (no fallback)", err));
-                    let errno = daemon_error_to_errno(&err);
-                    unsafe { set_errno(errno) };
+                    unsafe { set_errno(daemon_error_to_errno(&err)) };
+                    -1
+                }
+                Err(InterposeError::NeverConnected(_)) => {
+                    log_message("fstatat: socket not configured, falling back to native syscall");
+                    stackable_hooks::call_next!(dirfd, path, buf, flags)
+                }
+                Err(InterposeError::ConnectionFailed(_))
+                | Err(InterposeError::InheritedFd(_)) => {
+                    unsafe { set_errno(libc::EIO) };
                     -1
                 }
             }
@@ -7305,16 +7324,25 @@ mod interpose {
                 return stackable_hooks::call_next!(dirfd, path, flags, mask, buf);
             }
 
-            match send_fstatat_request(dirfd, c_path, statx_flags_for_fstatat(flags)) {
+            match send_fstatat_request_typed(dirfd, c_path, statx_flags_for_fstatat(flags)) {
                 Ok(stat_data) => {
                     unsafe { *buf = stat_data_to_libc_statx(&stat_data, mask) };
                     log_message("statx succeeded");
                     unsafe { clear_errno_after_interpose_success() };
                     0
                 }
-                Err(err) => {
+                Err(InterposeError::DaemonError(err)) => {
                     log_message(&format!("statx failed: {} - failing with errno (no fallback)", err));
                     unsafe { set_errno(daemon_error_to_errno(&err)) };
+                    -1
+                }
+                Err(InterposeError::NeverConnected(_)) => {
+                    log_message("statx: socket not configured, falling back to native syscall");
+                    stackable_hooks::call_next!(dirfd, path, flags, mask, buf)
+                }
+                Err(InterposeError::ConnectionFailed(_))
+                | Err(InterposeError::InheritedFd(_)) => {
+                    unsafe { set_errno(libc::EIO) };
                     -1
                 }
             }
@@ -7495,15 +7523,24 @@ mod interpose {
                 log_message("fstatat64: sandbox temp path routed to native syscall");
                 return stackable_hooks::call_next!(dirfd, path, buf, flags);
             }
-            match send_fstatat_request(dirfd, c_path, flags) {
+            match send_fstatat_request_typed(dirfd, c_path, flags) {
                 Ok(stat_data) => {
                     let libc_stat = stat_data_to_libc_stat(&stat_data, None);
                     unsafe { *(buf as *mut libc::stat) = libc_stat };
                     unsafe { clear_errno_after_interpose_success() };
                     0
                 }
-                Err(err) => {
+                Err(InterposeError::DaemonError(err)) => {
                     unsafe { set_errno(daemon_error_to_errno(&err)) };
+                    -1
+                }
+                Err(InterposeError::NeverConnected(_)) => {
+                    log_message("fstatat64: socket not configured, falling back to native syscall");
+                    stackable_hooks::call_next!(dirfd, path, buf, flags)
+                }
+                Err(InterposeError::ConnectionFailed(_))
+                | Err(InterposeError::InheritedFd(_)) => {
+                    unsafe { set_errno(libc::EIO) };
                     -1
                 }
             }
@@ -7645,14 +7682,23 @@ mod interpose {
                 log_message("__fxstatat: sandbox temp path routed to native syscall");
                 return stackable_hooks::call_next!(version, dirfd, path, buf, flags);
             }
-            match send_fstatat_request(dirfd, c_path, flags) {
+            match send_fstatat_request_typed(dirfd, c_path, flags) {
                 Ok(stat_data) => {
                     unsafe { *buf = stat_data_to_libc_stat(&stat_data, None) };
                     unsafe { clear_errno_after_interpose_success() };
                     0
                 }
-                Err(err) => {
+                Err(InterposeError::DaemonError(err)) => {
                     unsafe { set_errno(daemon_error_to_errno(&err)) };
+                    -1
+                }
+                Err(InterposeError::NeverConnected(_)) => {
+                    log_message("__fxstatat: socket not configured, falling back to native syscall");
+                    stackable_hooks::call_next!(version, dirfd, path, buf, flags)
+                }
+                Err(InterposeError::ConnectionFailed(_))
+                | Err(InterposeError::InheritedFd(_)) => {
+                    unsafe { set_errno(libc::EIO) };
                     -1
                 }
             }

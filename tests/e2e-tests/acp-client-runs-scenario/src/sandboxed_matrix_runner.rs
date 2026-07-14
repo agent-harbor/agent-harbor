@@ -77,11 +77,92 @@ use crate::config_gen;
 use crate::fs_verification::{FsVerificationResult, FsVerifier};
 use crate::native_tui_harness::NativeTuiHarnessBuilder;
 use crate::orchestrator::TestOrchestrator;
-use crate::rest_task_harness::RestTaskHarnessBuilder;
+use crate::rest_task_harness::{CapturedFilesystemEvidence, RestTaskHarnessBuilder};
 use crate::sandbox_verification::{SandboxVerificationResult, SandboxVerifier};
 use crate::test_filesystem_detection::{SandboxProfile, TestFilesystemCapabilities};
 use crate::test_harness::{TestEvent, TestHarness};
+
 use ah_rest_api_contract::{LlmApiStyle, LlmProviderConfig};
+
+fn verify_captured_filesystem_evidence(
+    verifier: &FsVerifier,
+    events: &[TestEvent],
+    evidence: &CapturedFilesystemEvidence,
+) -> FsVerificationResult {
+    const MARKER: &str = ".fs_test_marker";
+    const SEED: &str = ".seed_file";
+    const EXPECTED_SEED_CONTENT: &[u8] = b"seeded_content=test";
+
+    let mut result = FsVerificationResult::new();
+    result.cleanup_ok = true;
+
+    let expected_marker_edit = events.iter().any(|event| {
+        matches!(
+            event,
+            TestEvent::FileEdit { path, .. }
+                if path == MARKER || Path::new(path).file_name().is_some_and(|name| name == MARKER)
+        )
+    });
+
+    match evidence.marker_content.as_deref() {
+        Some(content) => {
+            result.messages.push(format!(
+                "Marker '{MARKER}' was captured from the live overlay workspace ({} bytes)",
+                content.len()
+            ));
+            let source_marker = verifier.source_path().join(MARKER);
+            if source_marker.exists() {
+                result.errors.push(format!(
+                    "ISOLATION VIOLATION: Marker '{MARKER}' leaked to source at {}",
+                    source_marker.display()
+                ));
+            } else {
+                result.write_isolation_ok = true;
+                result.messages.push(format!(
+                    "Marker '{MARKER}' correctly absent from source: {}",
+                    source_marker.display()
+                ));
+            }
+        }
+        None if expected_marker_edit => result.errors.push(format!(
+            "Marker '{MARKER}' was reported as edited but was not captured from the overlay workspace"
+        )),
+        None => {
+            result.write_isolation_ok = true;
+            result
+                .messages
+                .push("Read-only scenario: write isolation not applicable".to_string());
+        }
+    }
+
+    if evidence.seed_content == EXPECTED_SEED_CONTENT {
+        match std::fs::read(verifier.source_path().join(SEED)) {
+            Ok(source_content) if source_content == EXPECTED_SEED_CONTENT => {
+                result.read_through_ok = true;
+                result.messages.push(format!(
+                    "Seed '{SEED}' retained its expected bytes in both source and captured overlay workspace"
+                ));
+            }
+            Ok(source_content) => result.errors.push(format!(
+                "Source seed '{SEED}' changed: expected {} bytes, found {} bytes",
+                EXPECTED_SEED_CONTENT.len(),
+                source_content.len()
+            )),
+            Err(error) => {
+                result.errors.push(format!("Source seed '{SEED}' is not readable: {error}"))
+            }
+        }
+    } else {
+        result.errors.push(format!(
+            "Captured overlay seed '{SEED}' has unexpected content: expected {} bytes, found {} bytes",
+            EXPECTED_SEED_CONTENT.len(),
+            evidence.seed_content.len()
+        ));
+    }
+
+    info!("Captured filesystem verification: {}", result.summary());
+    result
+}
 
 fn matrix_acp_agent_command(agent: AgentType, opencode_config_path: Option<&Path>) -> String {
     if agent == AgentType::OpenCode {
@@ -1049,6 +1130,7 @@ async fn run_matrix_cell(
                 agent,
             )
             .await
+            .map(|(events, workspace)| (events, workspace, None))
         }
         ExecutionMode::RestApi => {
             // REST API mode: pass source path and let server provision workspace
@@ -1067,12 +1149,14 @@ async fn run_matrix_cell(
         }
         ExecutionMode::NativeTui => {
             // Native TUI mode: spawn agent in PTY with LLM API Proxy
-            run_scenario_via_native_tui(scenario_path, &actual_workspace_path, timeout, agent).await
+            run_scenario_via_native_tui(scenario_path, &actual_workspace_path, timeout, agent)
+                .await
+                .map(|(events, workspace)| (events, workspace, None))
         }
     };
 
-    let (events, actual_workspace, harness_error) = match harness_result {
-        Ok((events, workspace)) => {
+    let (events, actual_workspace, captured_fs_evidence, harness_error) = match harness_result {
+        Ok((events, workspace, captured_fs_evidence)) => {
             debug!(
                 "Harness completed: events={}, workspace={}",
                 events.len(),
@@ -1093,15 +1177,20 @@ async fn run_matrix_cell(
 
             if task_failed {
                 warn!("Task failed (detected from events)");
-                (events, Some(workspace), Some("Task failed".to_string()))
+                (
+                    events,
+                    Some(workspace),
+                    captured_fs_evidence,
+                    Some("Task failed".to_string()),
+                )
             } else {
-                (events, Some(workspace), None)
+                (events, Some(workspace), captured_fs_evidence, None)
             }
         }
         Err(e) => {
             // Log detailed error for debugging
             warn!("Harness failed: {:?}", e);
-            (Vec::new(), None, Some(format!("{:#}", e)))
+            (Vec::new(), None, None, Some(format!("{:#}", e)))
         }
     };
 
@@ -1160,6 +1249,15 @@ async fn run_matrix_cell(
                     ],
                     errors: vec![],
                 })
+            } else if let Some(ref evidence) = captured_fs_evidence {
+                // `ah agent start` owns and cleans the live AgentFS branch. REST
+                // harnesses capture the marker and read-through seed when the
+                // file-edit event arrives so completed tasks remain verifiable.
+                Some(verify_captured_filesystem_evidence(
+                    &fs_verifier,
+                    &events,
+                    evidence,
+                ))
             } else {
                 // Neither marker nor seed file exists - likely a scenario issue
                 warn!(
@@ -1792,7 +1890,7 @@ async fn run_scenario_via_rest_api(
     commit_hash: Option<&str>,
     snapshot_preference: &[String],
     log_dir: Option<&Path>,
-) -> Result<(Vec<TestEvent>, PathBuf)> {
+) -> Result<(Vec<TestEvent>, PathBuf, Option<CapturedFilesystemEvidence>)> {
     // Load the scenario to get the initial prompt
     let scenario = ah_scenario_format::Scenario::from_file(scenario_path)
         .context("Failed to load scenario")?;
@@ -1959,6 +2057,8 @@ async fn run_scenario_via_rest_api(
     // Get the effective working directory where the agent actually wrote files
     let effective_workspace = harness.effective_working_dir().to_path_buf();
 
+    let captured_fs_evidence = harness.captured_overlay_evidence().cloned();
+
     // Stop the REST server and child agent process before the next matrix cell
     // starts, while leaving the workspace in place for filesystem assertions.
     // Full workspace cleanup still happens in run_matrix_cell after verification.
@@ -1967,7 +2067,7 @@ async fn run_scenario_via_rest_api(
         .await
         .context("Failed to shut down REST harness runtime")?;
 
-    Ok((events, effective_workspace))
+    Ok((events, effective_workspace, captured_fs_evidence))
 }
 
 /// Run a scenario via Native TUI mode.
