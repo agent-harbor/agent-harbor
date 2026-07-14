@@ -72,6 +72,11 @@ path = "tests/extras_live_launch.rs"
 harness = true
 
 [[test]]
+name = "extras_cli_add_from_file"
+path = "tests/extras_cli_add_from_file.rs"
+harness = true
+
+[[test]]
 name = "live_api_styles"
 path = "tests/live_api_styles.rs"
 harness = true
@@ -447,6 +452,9 @@ stuck-binaries = { workspace = true }
 mock-agent = { workspace = true }
 # Additional test dependencies if needed
 serial_test = { workspace = true }
+# EX5b (`extras_cli_add_from_file`): parse the user-scope `[extras] default`
+# array to assert `ah extras add --from` appended the Extra.
+toml = { workspace = true }
 
 # Stuck command scenario tests (M33)
 [[test]]
