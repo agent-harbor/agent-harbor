@@ -48,12 +48,82 @@ pub struct ExtrasConfig {
     /// Extra it tries to add that the user/org floor does not permit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<Vec<String>>,
+
+    /// The install-time trust policy for signature verification (`[extras.trust]`).
+    ///
+    /// Governs how `ah extras install|add` treats an **unsigned / untrusted**
+    /// source (a local `--from` directory, or a Marketplace artifact lacking a
+    /// valid trust-anchored signature). See [`ExtrasTrustConfig`]. The raw
+    /// declaration is carried here; `ah-extras` classifies it into a runtime
+    /// `TrustPolicy` (this crate deliberately does not depend on `ah-extras`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<ExtrasTrustConfig>,
 }
 
 impl ExtrasConfig {
     /// The declared default Extra references, or an empty slice when unset.
     pub fn default_refs(&self) -> &[String] {
         self.default.as_deref().unwrap_or(&[])
+    }
+
+    /// The declared trust policy for this scope, if any layer set it.
+    pub fn trust(&self) -> Option<&ExtrasTrustConfig> {
+        self.trust.as_ref()
+    }
+}
+
+/// The install-time trust policy (`[extras.trust]`).
+///
+/// Because third-party Extras run code, request credentials, and reach the
+/// network, installing an unsigned/untrusted one is a security decision. This
+/// section declares how the installer treats such a source
+/// (`specs/Public/Extras.md` §"Extras Marketplace").
+///
+/// ```toml
+/// [extras.trust]
+/// unsigned = "warn"          # "refuse" | "warn" | "allow"
+/// require-signature = false  # when true, every install must be trust-anchored
+/// ```
+///
+/// A signed Extra fetched from a Marketplace registry is verified against the
+/// registry's `publishers.toml` trust anchor regardless of this policy — the
+/// policy only relaxes/tightens what happens for an **unsigned** source.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub struct ExtrasTrustConfig {
+    /// How to treat an unsigned/untrusted source: refuse (error), warn (install
+    /// with a surfaced warning), or allow (install silently). Unset ⇒ the
+    /// engine default (`warn`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsigned: Option<UnsignedTrustPolicy>,
+
+    /// Require every install to carry a trust-anchored signature. When `true`,
+    /// an unsigned source is refused regardless of the `unsigned` disposition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_signature: Option<bool>,
+}
+
+/// Disposition for an unsigned/untrusted Extra source under `[extras.trust]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnsignedTrustPolicy {
+    /// Refuse to install an unsigned/untrusted Extra (fail closed).
+    Refuse,
+    /// Install, but surface an honest warning that the source is unsigned.
+    Warn,
+    /// Install an unsigned/untrusted Extra silently (opt-in relaxation).
+    Allow,
+}
+
+impl UnsignedTrustPolicy {
+    /// The config token (`refuse` | `warn` | `allow`), so downstream crates can
+    /// classify without depending on this type.
+    pub fn as_token(self) -> &'static str {
+        match self {
+            UnsignedTrustPolicy::Refuse => "refuse",
+            UnsignedTrustPolicy::Warn => "warn",
+            UnsignedTrustPolicy::Allow => "allow",
+        }
     }
 }
 
@@ -82,6 +152,27 @@ default = ["figma-wireframing", "spec-review@1.2.0"]
         let config = ExtrasConfig::default();
         assert!(config.default.is_none());
         assert!(config.default_refs().is_empty());
+    }
+
+    #[test]
+    fn test_extras_trust_deserialization() {
+        let toml = r#"
+default = ["figma-wireframing"]
+
+[trust]
+unsigned = "refuse"
+require-signature = true
+"#;
+        let config: ExtrasConfig = toml::from_str(toml).unwrap();
+        let trust = config.trust().expect("trust section present");
+        assert_eq!(trust.unsigned, Some(UnsignedTrustPolicy::Refuse));
+        assert_eq!(trust.require_signature, Some(true));
+    }
+
+    #[test]
+    fn test_extras_trust_absent_by_default() {
+        let config = ExtrasConfig::default();
+        assert!(config.trust().is_none());
     }
 
     #[test]

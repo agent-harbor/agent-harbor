@@ -85,7 +85,39 @@ impl ExtrasScope {
     }
 }
 
-/// A parsed Extra manifest summary (the `info` payload).
+/// One MCP server the Extra declares — the network-egress / command-execution
+/// audit surface (EX7). An `http`/`sse` server reaches `url`; a `stdio`/`local`
+/// server executes `command`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerAudit {
+    /// The MCP server name.
+    pub name: String,
+    /// The transport (`stdio` | `local` | `http` | `sse`).
+    pub transport: String,
+    /// The egress endpoint for `http`/`sse` transports (the network the Extra
+    /// reaches), if declared.
+    pub url: Option<String>,
+    /// The executed command for `stdio`/`local` transports, if declared.
+    pub command: Option<String>,
+}
+
+/// One credential the Extra requires — the secret-access audit surface (EX7),
+/// including the declared capability `scopes` the secret is limited to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialAudit {
+    /// The credential name (vault lookup key).
+    pub name: String,
+    /// The credential class (`api_key` | `oauth_subscription` | `bearer_token`).
+    pub kind: String,
+    /// The declared capability scopes the credential is limited to.
+    pub scopes: Vec<String>,
+    /// Where the resolved secret is injected (`env:FIGMA_API_KEY`, `file:…`,
+    /// `keychain:…`).
+    pub inject_as: String,
+}
+
+/// A parsed Extra manifest summary (the `info` payload) — the capability-audit
+/// surface presented before install and recorded for review.
 #[derive(Debug, Clone)]
 pub struct ExtraInfoData {
     /// The Extra name.
@@ -100,10 +132,12 @@ pub struct ExtraInfoData {
     pub content_address: String,
     /// Skill payload paths.
     pub skills: Vec<String>,
-    /// MCP servers as `(name, transport)`.
-    pub mcp_servers: Vec<(String, String)>,
-    /// Required credentials as `(name, kind)`.
-    pub credentials: Vec<(String, String)>,
+    /// Declared MCP servers (name, transport, and egress `url` / executed
+    /// `command`) — the network-egress audit surface.
+    pub mcp_servers: Vec<McpServerAudit>,
+    /// Required credentials (name, kind, and declared `scopes`) — the
+    /// secret-access audit surface.
+    pub credentials: Vec<CredentialAudit>,
     /// Plugin names.
     pub plugins: Vec<String>,
 }
@@ -121,17 +155,22 @@ impl ExtraInfoData {
             mcp_servers: manifest
                 .mcp_servers
                 .iter()
-                .map(|m| {
-                    (
-                        m.name.clone(),
-                        format!("{:?}", m.transport_type).to_lowercase(),
-                    )
+                .map(|m| McpServerAudit {
+                    name: m.name.clone(),
+                    transport: format!("{:?}", m.transport_type).to_lowercase(),
+                    url: m.url.clone(),
+                    command: m.command.clone(),
                 })
                 .collect(),
             credentials: manifest
                 .credentials
                 .iter()
-                .map(|c| (c.name.clone(), format!("{:?}", c.kind).to_lowercase()))
+                .map(|c| CredentialAudit {
+                    name: c.name.clone(),
+                    kind: format!("{:?}", c.kind).to_lowercase(),
+                    scopes: c.scopes.clone(),
+                    inject_as: c.inject_as.target_key(),
+                })
                 .collect(),
             plugins: manifest.plugins.iter().map(|p| p.name.clone()).collect(),
         }
@@ -155,6 +194,110 @@ pub struct MutationOutcome {
     /// An honest warning when a privileged Extra is added at an untrusted scope
     /// (the EX3 monotonic policy floor may clamp it at launch).
     pub floor_warning: Option<String>,
+    /// An honest warning when an UNSIGNED/untrusted source was installed under
+    /// the `warn` trust policy (EX7). `None` when the source was signed +
+    /// trust-anchored or the policy allowed it silently.
+    pub trust_warning: Option<String>,
+}
+
+/// Disposition for an unsigned/untrusted Extra source under the trust policy —
+/// the runtime classification of `[extras.trust] unsigned`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsignedDisposition {
+    /// Refuse to install (fail closed).
+    Refuse,
+    /// Install with a surfaced warning.
+    Warn,
+    /// Install silently.
+    Allow,
+}
+
+/// The install-time trust policy (EX7): how to treat an unsigned/untrusted
+/// source, plus a hard `require_signature` switch. Classified downstream from
+/// the raw `[extras.trust]` config (`ah-config-types`) so this crate carries no
+/// config dependency.
+///
+/// A **signed** source (a Marketplace artifact whose Ed25519 signature verifies
+/// against the registry trust anchor — see [`crate::market::Registry`]) always
+/// installs cleanly; the policy governs only the **unsigned** path (a local
+/// `--from` directory, or an artifact lacking a valid trust-anchored signature).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrustPolicy {
+    /// How to treat an unsigned/untrusted source.
+    pub unsigned: UnsignedDisposition,
+    /// When `true`, every install must be trust-anchored: an unsigned source is
+    /// refused regardless of `unsigned`.
+    pub require_signature: bool,
+}
+
+impl Default for TrustPolicy {
+    /// The engine default: an unsigned source installs but is **warned** about;
+    /// signatures are not required. This preserves the local `--from` developer
+    /// workflow while making the unsigned posture honest, and never weakens the
+    /// always-verify Marketplace path (a signed source is unaffected).
+    fn default() -> Self {
+        Self {
+            unsigned: UnsignedDisposition::Warn,
+            require_signature: false,
+        }
+    }
+}
+
+impl TrustPolicy {
+    /// Build a policy from raw config tokens (`[extras.trust]`), classifying the
+    /// `unsigned` disposition string (`refuse` | `warn` | `allow`) downstream so
+    /// this crate carries no `ah-config-types` dependency. An unrecognized /
+    /// absent token falls back to the engine default (`warn`).
+    pub fn from_tokens(unsigned: Option<&str>, require_signature: Option<bool>) -> Self {
+        let default = Self::default();
+        let unsigned = match unsigned {
+            Some("refuse") => UnsignedDisposition::Refuse,
+            Some("warn") => UnsignedDisposition::Warn,
+            Some("allow") => UnsignedDisposition::Allow,
+            _ => default.unsigned,
+        };
+        Self {
+            unsigned,
+            require_signature: require_signature.unwrap_or(default.require_signature),
+        }
+    }
+
+    /// The effective disposition for an unsigned source: `require_signature`
+    /// forces [`UnsignedDisposition::Refuse`].
+    fn unsigned_disposition(&self) -> UnsignedDisposition {
+        if self.require_signature {
+            UnsignedDisposition::Refuse
+        } else {
+            self.unsigned
+        }
+    }
+
+    /// Enforce the policy for a source. `signed` is `true` when the source
+    /// carried a trust-anchored signature (a verified Marketplace fetch).
+    ///
+    /// - Signed ⇒ `Ok(None)` (installs cleanly under any policy).
+    /// - Unsigned + `allow` ⇒ `Ok(None)`.
+    /// - Unsigned + `warn` ⇒ `Ok(Some(warning))` (install, surface the warning).
+    /// - Unsigned + `refuse` (or `require_signature`) ⇒ `Err` (fail closed).
+    pub fn enforce(&self, signed: bool, name: &str) -> Result<Option<String>> {
+        if signed {
+            return Ok(None);
+        }
+        match self.unsigned_disposition() {
+            UnsignedDisposition::Allow => Ok(None),
+            UnsignedDisposition::Warn => Ok(Some(format!(
+                "Extra '{name}' is being installed from an UNSIGNED / untrusted source (no \
+                 trust-anchored signature). Its declared capabilities are not vouched for by a \
+                 publisher key. Review `ah extras info {name}` before enabling it. \
+                 (`[extras.trust] unsigned = \"refuse\"` to fail closed.)"
+            ))),
+            UnsignedDisposition::Refuse => bail!(
+                "refusing to install Extra '{name}': the source is UNSIGNED / untrusted and the \
+                 trust policy is `refuse` (or `require-signature = true`). Install a signed Extra \
+                 from a Marketplace registry, or relax `[extras.trust]`."
+            ),
+        }
+    }
 }
 
 /// Compose the floor-clamped effective layered default from the resolved
@@ -360,11 +503,16 @@ pub fn add_extra(
     name: &str,
     from: Option<&Path>,
     scope: ExtrasScope,
+    policy: &TrustPolicy,
 ) -> Result<MutationOutcome> {
-    let privileged = if let Some(from) = from {
-        add_from_file(name, from)?.is_privileged()
+    // A local `--from` directory is an UNSIGNED source; enforce the trust policy
+    // BEFORE it lands in the store (fail closed under `refuse`). Adding a name
+    // already in the store introduces no new source, so no trust decision.
+    let (privileged, trust_warning) = if let Some(from) = from {
+        let trust_warning = policy.enforce(false, name)?;
+        (add_from_file(name, from)?.is_privileged(), trust_warning)
     } else {
-        match store_dir_for(name) {
+        let privileged = match store_dir_for(name) {
             Some(dir) => load_extra(&dir)
                 .with_context(|| format!("failed to load Extra '{name}' from {}", dir.display()))?
                 .is_privileged(),
@@ -372,7 +520,8 @@ pub fn add_extra(
                 "Extra '{name}' is not installed in the local store; pass `--from <path>` to add \
                  it from a local source, or `ah extras install {name}` (Marketplace — EX6)"
             ),
-        }
+        };
+        (privileged, None)
     };
 
     let warning = floor_warning(scope, privileged, name);
@@ -380,6 +529,7 @@ pub fn add_extra(
     Ok(MutationOutcome {
         default,
         floor_warning: warning,
+        trust_warning,
     })
 }
 
@@ -416,18 +566,25 @@ pub fn install_extra(
     from: Option<&Path>,
     scope: ExtrasScope,
     marketplace: Option<&Path>,
+    policy: &TrustPolicy,
 ) -> Result<MutationOutcome> {
     let reference = spec
         .parse::<ExtraRef>()
         .map_err(|err| anyhow::anyhow!("invalid Extra reference '{spec}': {err}"))?;
     let name = reference.name.clone();
 
-    let staged: Extra = if let Some(from) = from {
-        add_from_file(&name, from)?
+    let (staged, trust_warning): (Extra, Option<String>) = if let Some(from) = from {
+        // A local `--from` directory is an UNSIGNED source: enforce trust first.
+        let trust_warning = policy.enforce(false, &name)?;
+        (add_from_file(&name, from)?, trust_warning)
     } else if let Some(market_root) = marketplace {
-        // Fetch → verify → add-from-file. The fetched, signature-verified
-        // artifact is staged into a temp dir, then materialized into the store
-        // over the exact same add-from-file path a local `--from` uses.
+        // Fetch → verify → add-from-file. `fetch_verified` verifies the Ed25519
+        // signature against the registry trust anchor AND refuses a revoked
+        // artifact, so this is a SIGNED, trust-anchored source: the trust policy
+        // installs it cleanly (the always-verify Marketplace path is never
+        // weakened). The fetched artifact is staged into a temp dir, then
+        // materialized into the store over the exact same add-from-file path a
+        // local `--from` uses.
         let registry = Registry::new(market_root);
         let version = registry.resolve_version(&name, reference.version.as_deref())?;
         let temp = tempfile::tempdir().context("failed to create Marketplace staging dir")?;
@@ -437,7 +594,8 @@ pub fn install_extra(
                 market_root.display()
             )
         })?;
-        add_from_file(&name, temp.path())?
+        let trust_warning = policy.enforce(true, &name)?;
+        (add_from_file(&name, temp.path())?, trust_warning)
     } else {
         bail!(
             "no install source: provide `--from <path>` to install '{spec}' from a local source, \
@@ -451,6 +609,7 @@ pub fn install_extra(
     Ok(MutationOutcome {
         default,
         floor_warning: warning,
+        trust_warning,
     })
 }
 

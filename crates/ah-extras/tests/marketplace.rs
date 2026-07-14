@@ -250,6 +250,7 @@ fn test_install_verifies_signature_before_add() {
         None,
         manage::ExtrasScope::User,
         Some(&market),
+        &manage::TrustPolicy::default(),
     )
     .expect("marketplace install fetches, verifies, and adds");
     assert!(outcome.default.contains(&"installable".to_string()));
@@ -273,6 +274,7 @@ fn test_install_verifies_signature_before_add() {
         None,
         manage::ExtrasScope::User,
         Some(&market),
+        &manage::TrustPolicy::default(),
     )
     .expect_err("a tampered artifact must not install");
     let chain = format!("{err:#}");

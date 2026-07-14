@@ -19,7 +19,7 @@ use serde::Deserialize;
 
 use crate::error::{ServerError, ServerResult};
 use ah_extras::audit::JsonlAuditSink;
-use ah_extras::manage::{self, ExtrasScope, PublishRequest, PublishTarget};
+use ah_extras::manage::{self, ExtrasScope, PublishRequest, PublishTarget, TrustPolicy};
 use ah_extras::{OrgContext, PublisherIdentity};
 use ah_rest_api_contract::{
     AddExtraRequest, ExtraCredentialInfo, ExtraInfo, ExtraMcpServerInfo, ExtrasListResponse,
@@ -39,6 +39,20 @@ fn host_provenance(paths: &Paths) -> ServerResult<Provenance> {
     Ok(config_core::load_all(paths, None)
         .map_err(|err| ServerError::Internal(format!("failed to load configuration: {err}")))?
         .provenance)
+}
+
+/// Resolve the host's install-time trust policy from the merged
+/// `[extras.trust]` config (EX7). A load hiccup falls back to the engine
+/// default (`warn` on unsigned, no signature requirement).
+fn host_trust_policy(paths: &Paths) -> TrustPolicy {
+    let json = config_core::load_all(paths, None)
+        .map(|r| r.json)
+        .unwrap_or(serde_json::Value::Null);
+    let trust = json.get("extras").and_then(|e| e.get("trust"));
+    let unsigned = trust.and_then(|t| t.get("unsigned")).and_then(|v| v.as_str());
+    let require_signature =
+        trust.and_then(|t| t.get("require-signature")).and_then(|v| v.as_bool());
+    TrustPolicy::from_tokens(unsigned, require_signature)
 }
 
 /// Map a scope token from the request into the typed [`ExtrasScope`].
@@ -63,12 +77,22 @@ fn to_contract_info(info: manage::ExtraInfoData) -> ExtraInfo {
         mcp_servers: info
             .mcp_servers
             .into_iter()
-            .map(|(name, transport)| ExtraMcpServerInfo { name, transport })
+            .map(|m| ExtraMcpServerInfo {
+                name: m.name,
+                transport: m.transport,
+                url: m.url,
+                command: m.command,
+            })
             .collect(),
         credentials: info
             .credentials
             .into_iter()
-            .map(|(name, kind)| ExtraCredentialInfo { name, kind })
+            .map(|c| ExtraCredentialInfo {
+                name: c.name,
+                kind: c.kind,
+                scopes: c.scopes,
+                inject_as: Some(c.inject_as),
+            })
             .collect(),
         plugins: info.plugins,
     }
@@ -132,7 +156,8 @@ pub async fn add_extra(
     let paths = host_paths();
     let scope = parse_scope(req.scope.as_deref())?;
     let from = req.from.as_ref().map(std::path::PathBuf::from);
-    let outcome = manage::add_extra(&paths, &req.name, from.as_deref(), scope)
+    let policy = host_trust_policy(&paths);
+    let outcome = manage::add_extra(&paths, &req.name, from.as_deref(), scope, &policy)
         .map_err(|err| ServerError::BadRequest(err.to_string()))?;
     Ok(Json(ExtrasMutationResponse {
         scope: scope.as_str().to_string(),
@@ -204,12 +229,14 @@ pub async fn install_extra(
     let scope = parse_scope(req.scope.as_deref())?;
     let from = req.from.as_ref().map(std::path::PathBuf::from);
     let marketplace = req.marketplace.as_ref().map(std::path::PathBuf::from);
+    let policy = host_trust_policy(&paths);
     let outcome = manage::install_extra(
         &paths,
         &req.name,
         from.as_deref(),
         scope,
         marketplace.as_deref(),
+        &policy,
     )
     .map_err(|err| ServerError::BadRequest(err.to_string()))?;
     Ok(Json(ExtrasMutationResponse {

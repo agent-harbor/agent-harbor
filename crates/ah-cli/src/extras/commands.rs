@@ -7,16 +7,109 @@
 //! shared (CLI + REST) logic.
 #![allow(clippy::disallowed_methods)] // CLI is allowed to print to stdout/stderr
 
-use std::path::PathBuf;
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::json;
 
-use ah_extras::manage::{self, ExtrasScope, MutationOutcome};
-use ah_extras::{OrgContext, PublisherIdentity};
+use ah_extras::manage::{self, ExtrasScope, MutationOutcome, TrustPolicy};
+use ah_extras::{ExtraRef, OrgContext, PublisherIdentity, RevocationList, load_extra};
 
 use crate::config::ConfigResult;
+
+/// Resolve the install-time trust policy from the merged `[extras.trust]`
+/// config (EX7), falling back to the engine default (`warn` on unsigned).
+fn trust_policy(config: &ConfigResult) -> TrustPolicy {
+    let trust = config.config.extras().and_then(|e| e.trust());
+    TrustPolicy::from_tokens(
+        trust.and_then(|t| t.unsigned).map(|u| u.as_token()),
+        trust.and_then(|t| t.require_signature),
+    )
+}
+
+/// Confirm-before-install gate (EX7). A local `--from` source is UNSIGNED; when
+/// it is also **privileged** (grants secret/MCP/plugin access) and the trust
+/// policy would `warn`, require explicit approval: `--yes`, or an interactive
+/// "yes". A `refuse` policy is left to fail closed in the service; an `allow`
+/// policy installs silently. Non-interactive contexts without `--yes` defer to
+/// the policy (the deterministic path), never blocking on a prompt.
+fn confirm_unsigned_install(
+    name: &str,
+    from: &Path,
+    policy: &TrustPolicy,
+    yes: bool,
+) -> Result<()> {
+    if yes {
+        return Ok(());
+    }
+    // Unknown/unloadable source is treated as privileged (fail-safe).
+    let privileged = load_extra(from).map(|e| e.is_privileged()).unwrap_or(true);
+    if !privileged {
+        return Ok(());
+    }
+    match policy.enforce(false, name) {
+        // `allow` installs silently; `refuse` is failed closed downstream with a
+        // clear error — neither needs a confirmation prompt.
+        Ok(None) | Err(_) => Ok(()),
+        // `warn`: confirm interactively; defer to the policy otherwise.
+        Ok(Some(_)) => {
+            if std::io::stdin().is_terminal() {
+                eprint!(
+                    "Extra '{name}' is PRIVILEGED (grants secret/MCP/plugin access) and is being \
+                     installed from an UNSIGNED source. Install anyway? [y/N] "
+                );
+                std::io::stderr().flush().ok();
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                    bail!("aborted: install of unsigned privileged Extra '{name}' not confirmed");
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// `ah extras revoke <NAME@VERSION>` — record a revocation so the version is
+/// refused at install (registry `revocations.toml`) and at launch (the local
+/// store's `revocations.toml`).
+fn revoke(
+    spec: &str,
+    marketplace: Option<&Path>,
+    reason: Option<String>,
+    json: bool,
+) -> Result<()> {
+    let reference: ExtraRef = spec
+        .parse()
+        .map_err(|err| anyhow::anyhow!("invalid Extra reference '{spec}': {err}"))?;
+    let version = reference.version.clone().ok_or_else(|| {
+        anyhow::anyhow!("revoke requires a pinned version: `ah extras revoke <NAME@VERSION>`")
+    })?;
+    let dir = marketplace.map(PathBuf::from).unwrap_or_else(ah_extras::extras_store_root);
+    let list = RevocationList::revoke_and_save(&dir, &reference.name, &version, None, reason)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "revoked": format!("{}@{}", reference.name, version),
+                "revocationsFile": dir.join(ah_extras::revocation::REVOCATIONS_FILE).display().to_string(),
+                "total": list.revocations.len(),
+            }))?
+        );
+    } else {
+        println!(
+            "Revoked '{}@{}'. It will be refused at install and at launch.",
+            reference.name, version
+        );
+        println!(
+            "  recorded in: {}",
+            dir.join(ah_extras::revocation::REVOCATIONS_FILE).display()
+        );
+    }
+    Ok(())
+}
 
 /// The config scope an `add`/`remove` edits, as a clap `ValueEnum`. Maps to the
 /// crate-shared [`ExtrasScope`]; the workspace scopes (`repo`/`repo-user`) are
@@ -75,6 +168,10 @@ pub enum ExtrasCommands {
         /// The config scope to edit (default: user).
         #[arg(long, value_enum, default_value_t = ScopeArg::User)]
         scope: ScopeArg,
+        /// Skip the interactive confirm-before-install prompt for a privileged /
+        /// unsigned Extra (required in non-interactive contexts to auto-approve).
+        #[arg(long)]
+        yes: bool,
     },
     /// Remove an Extra from the default set at the chosen scope.
     Remove {
@@ -105,6 +202,26 @@ pub enum ExtrasCommands {
         /// The config scope to edit (default: user).
         #[arg(long, value_enum, default_value_t = ScopeArg::User)]
         scope: ScopeArg,
+        /// Skip the interactive confirm-before-install prompt for a privileged /
+        /// unsigned Extra (required in non-interactive contexts to auto-approve).
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Revoke an Extra version in a registry: a compromised/withdrawn
+    /// `name@version` is recorded in the registry's `revocations.toml` and is
+    /// refused at install AND at launch. Also writes the local store's
+    /// `revocations.toml` (consulted at launch) unless `--marketplace` is given.
+    Revoke {
+        /// The Extra reference to revoke: `NAME@VERSION` (a bare `NAME` revokes
+        /// every version).
+        spec: String,
+        /// The registry root whose `revocations.toml` to edit. When omitted, the
+        /// local store root (`$AH_HOME/extras`) is edited (launch enforcement).
+        #[arg(long)]
+        marketplace: Option<PathBuf>,
+        /// A human-readable reason for the revocation (surfaced in the refusal).
+        #[arg(long)]
+        reason: Option<String>,
     },
     /// Publish an Extra: sign + version + content-address it and write the
     /// artifact to a registry. An outward publish requires the
@@ -135,9 +252,24 @@ impl ExtrasArgs {
         match self.command {
             ExtrasCommands::List => list_extras(config, json),
             ExtrasCommands::Info { name } => info_extra(&name, json),
-            ExtrasCommands::Add { name, from, scope } => {
-                let outcome =
-                    manage::add_extra(&config.paths, &name, from.as_deref(), scope.into())?;
+            ExtrasCommands::Add {
+                name,
+                from,
+                scope,
+                yes,
+            } => {
+                let policy = trust_policy(config);
+                // Confirm-before-install gate for a privileged / unsigned source.
+                if let Some(from) = from.as_deref() {
+                    confirm_unsigned_install(&name, from, &policy, yes)?;
+                }
+                let outcome = manage::add_extra(
+                    &config.paths,
+                    &name,
+                    from.as_deref(),
+                    scope.into(),
+                    &policy,
+                )?;
                 report_mutation(scope, &name, "added to", &outcome, json);
                 Ok(())
             }
@@ -150,6 +282,7 @@ impl ExtrasArgs {
                     &MutationOutcome {
                         default,
                         floor_warning: None,
+                        trust_warning: None,
                     },
                     json,
                 );
@@ -160,19 +293,34 @@ impl ExtrasArgs {
                 from,
                 marketplace,
                 scope,
+                yes,
             } => {
                 let marketplace = marketplace
                     .or_else(|| std::env::var_os("AH_EXTRAS_MARKETPLACE").map(PathBuf::from));
+                let policy = trust_policy(config);
+                // A local `--from` source is unsigned: gate it. A `--marketplace`
+                // source is signature-verified before install (trusted), so no
+                // confirm gate is needed there.
+                if let Some(from) = from.as_deref() {
+                    let name = ah_extras::store::ref_name(&spec);
+                    confirm_unsigned_install(&name, from, &policy, yes)?;
+                }
                 let outcome = manage::install_extra(
                     &config.paths,
                     &spec,
                     from.as_deref(),
                     scope.into(),
                     marketplace.as_deref(),
+                    &policy,
                 )?;
                 report_mutation(scope, &spec, "installed and added to", &outcome, json);
                 Ok(())
             }
+            ExtrasCommands::Revoke {
+                spec,
+                marketplace,
+                reason,
+            } => revoke(&spec, marketplace.as_deref(), reason, json),
             ExtrasCommands::Publish {
                 path,
                 org_internal,
@@ -323,8 +471,8 @@ fn info_extra(name: &str, json: bool) -> Result<()> {
                 "privileged": info.privileged,
                 "content_address": info.content_address,
                 "skills": info.skills,
-                "mcp_servers": info.mcp_servers.iter().map(|(n, t)| json!({"name": n, "transport": t})).collect::<Vec<_>>(),
-                "credentials": info.credentials.iter().map(|(n, k)| json!({"name": n, "kind": k})).collect::<Vec<_>>(),
+                "mcp_servers": info.mcp_servers.iter().map(|m| json!({"name": m.name, "transport": m.transport, "url": m.url, "command": m.command})).collect::<Vec<_>>(),
+                "credentials": info.credentials.iter().map(|c| json!({"name": c.name, "kind": c.kind, "scopes": c.scopes, "inject_as": c.inject_as})).collect::<Vec<_>>(),
                 "plugins": info.plugins,
             }))?
         );
@@ -344,15 +492,28 @@ fn info_extra(name: &str, json: bool) -> Result<()> {
         }
     }
     if !info.mcp_servers.is_empty() {
-        println!("  mcp servers:");
-        for (name, transport) in &info.mcp_servers {
-            println!("    - {name} ({transport})");
+        println!("  mcp servers (network egress / command surface):");
+        for server in &info.mcp_servers {
+            let detail = match (&server.url, &server.command) {
+                (Some(url), _) => format!(" → egress {url}"),
+                (None, Some(cmd)) => format!(" → runs `{cmd}`"),
+                (None, None) => String::new(),
+            };
+            println!("    - {} ({}){detail}", server.name, server.transport);
         }
     }
     if !info.credentials.is_empty() {
-        println!("  required credentials:");
-        for (name, kind) in &info.credentials {
-            println!("    - {name} ({kind})");
+        println!("  required credentials (secret access):");
+        for cred in &info.credentials {
+            let scopes = if cred.scopes.is_empty() {
+                String::new()
+            } else {
+                format!(" scopes=[{}]", cred.scopes.join(", "))
+            };
+            println!(
+                "    - {} ({}) → {}{scopes}",
+                cred.name, cred.kind, cred.inject_as
+            );
         }
     }
     if !info.plugins.is_empty() {
@@ -372,6 +533,9 @@ fn report_mutation(
     json: bool,
 ) {
     let scope: ExtrasScope = scope.into();
+    if let Some(warning) = &outcome.trust_warning {
+        eprintln!("warning: {warning}");
+    }
     if let Some(warning) = &outcome.floor_warning {
         eprintln!("warning: {warning}");
     }
@@ -383,6 +547,7 @@ fn report_mutation(
                 "reference": reference,
                 "default": outcome.default,
                 "floorWarning": outcome.floor_warning,
+                "trustWarning": outcome.trust_warning,
             }))
             .unwrap_or_default()
         );

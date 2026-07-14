@@ -4346,6 +4346,13 @@ pub struct ExtraMcpServerInfo {
     pub name: String,
     /// The transport: `stdio`, `local`, `http`, or `sse`.
     pub transport: String,
+    /// The egress endpoint for `http`/`sse` transports (the network the Extra
+    /// reaches) — part of the capability-audit surface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// The executed command for `stdio`/`local` transports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
 }
 
 /// A single credential an Extra requires, summarized for `ExtraInfo`.
@@ -4357,6 +4364,14 @@ pub struct ExtraCredentialInfo {
     pub name: String,
     /// The credential kind (e.g. `bearer_token`, `api_key`).
     pub kind: String,
+    /// The declared capability scopes the credential is limited to — part of the
+    /// capability-audit surface presented before install.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    /// Where the resolved secret is injected (`env:FIGMA_API_KEY`, `file:…`,
+    /// `keychain:…`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inject_as: Option<String>,
 }
 
 /// An Extra's parsed manifest summary — the payload of `GET /api/v1/extras/{name}`.

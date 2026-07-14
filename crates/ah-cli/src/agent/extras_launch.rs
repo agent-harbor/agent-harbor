@@ -35,14 +35,16 @@
 //! Integration" / §"Executors" and the `EX4` milestone in
 //! `specs/Public/Extras.milestones.org`.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use ah_agents::extras_translate::{
     self, EXTRA_CREDENTIAL_ENV_PLACEHOLDER_PREFIX, MaterializedArtifact, TranslationOutcome,
 };
 use ah_agents::traits::AgentLaunchConfig;
+use ah_config_types::sandbox::SandboxConfig;
 use ah_domain_types::AgentSoftware;
-use ah_extras::{Extra, InjectTarget, load_extra};
+use ah_extras::{Extra, InjectTarget, RevocationList, load_extra};
 use ah_vault::Vault;
 use anyhow::{Context, Result, anyhow, bail};
 use config_core::Scope;
@@ -90,11 +92,16 @@ pub struct ResolvedExtra {
 /// 3. Apply the `--with`/`--without` overrides after the merge.
 /// 4. Load every surviving reference; a missing or unresolvable Extra fails
 ///    closed (no partial launch).
+/// 5. **Refuse a REVOKED Extra version** (EX7): a surviving Extra whose
+///    `(name, version[, content_hash])` is in `revocations` fails closed —
+///    before any vault access — so a compromised/withdrawn version never
+///    launches.
 pub fn resolve_launch_extras(
     per_scope: &[(Scope, Vec<String>)],
     with: &[String],
     without: &[String],
     store: &dyn ExtraStore,
+    revocations: &RevocationList,
 ) -> Result<Vec<ResolvedExtra>> {
     // 1. Compose the layered default under the monotonic policy floor.
     let composed = compose_layered_default_with_floor(per_scope, |reference| {
@@ -136,6 +143,16 @@ pub fn resolve_launch_extras(
         let extra = load_extra(&dir).with_context(|| {
             format!("refusing to launch: Extra '{reference}' is unresolvable (fail-closed)")
         })?;
+
+        // Refuse a revoked version before any vault access.
+        if let Some(revocation) = revocations.revocation_for(&extra.version_identity()) {
+            let reason = revocation.reason.as_ref().map(|r| format!(" ({r})")).unwrap_or_default();
+            bail!(
+                "refusing to launch: Extra '{reference}' is REVOKED{reason} \
+                 (fail-closed, no credentials injected)"
+            );
+        }
+
         resolved.push(ResolvedExtra {
             reference,
             extra,
@@ -213,6 +230,12 @@ pub fn materialize_and_apply(
     let outcome = extras_translate::translate(&sources, agent, version)
         .with_context(|| format!("translating {} Extra(s) for {agent:?}", resolved.len()))?;
 
+    // CONFINEMENT (EX7): assert nothing about to be materialized / injected
+    // exceeds the resolved Extras' DECLARED manifest capabilities. This runs
+    // BEFORE `materialize` writes anything, so a confinement violation leaves a
+    // clean tree (fail-closed, no undeclared capability reaches the sandbox).
+    confine_to_declared_capabilities(resolved, &outcome)?;
+
     let artifacts = extras_translate::materialize(&outcome, root)
         .with_context(|| format!("materializing Extras under {}", root.display()))?;
 
@@ -226,6 +249,240 @@ pub fn materialize_and_apply(
         artifacts,
         unsupported,
     })
+}
+
+/// Assert that every artifact/injection a [`TranslationOutcome`] would
+/// materialize is a **subset** of the resolved Extras' DECLARED manifest
+/// capabilities (EX7 confinement). Nothing may be injected that no manifest
+/// declares:
+///
+/// - every produced MCP server name ∈ the union of declared `[[mcp_servers]]`
+///   names;
+/// - every planned credential name ∈ the union of declared `[[credentials]]`
+///   names;
+/// - every planned plugin name ∈ the union of declared `[[plugins]]` names;
+/// - every produced skill name is derivable from a declared `[[skills]]` entry.
+///
+/// This is the launch-time enforcement of the capability-audit surface: an Extra
+/// cannot reach beyond what its manifest declared. It **fails closed** with a
+/// specific error on any undeclared capability, and (being a pure check) runs
+/// before `materialize` touches disk.
+pub fn confine_to_declared_capabilities(
+    resolved: &[ResolvedExtra],
+    outcome: &TranslationOutcome,
+) -> Result<()> {
+    let declared_mcp: HashSet<&str> = resolved
+        .iter()
+        .flat_map(|item| item.extra.manifest.mcp_servers.iter().map(|m| m.name.as_str()))
+        .collect();
+    let declared_cred: HashSet<&str> = resolved
+        .iter()
+        .flat_map(|item| item.extra.manifest.credentials.iter().map(|c| c.name.as_str()))
+        .collect();
+    let declared_plugin: HashSet<&str> = resolved
+        .iter()
+        .flat_map(|item| item.extra.manifest.plugins.iter().map(|p| p.name.as_str()))
+        .collect();
+    // A skill's runtime name is the front-matter `name:` when present, else the
+    // file stem — accept either form of every declared skill payload.
+    let mut declared_skill: HashSet<String> = HashSet::new();
+    for item in resolved {
+        for skill in &item.extra.manifest.skills {
+            for name in declared_skill_names(&item.dir, &skill.path) {
+                declared_skill.insert(name);
+            }
+        }
+    }
+
+    for server in &outcome.mcp_servers {
+        if !declared_mcp.contains(server.name.as_str()) {
+            bail!(
+                "refusing to launch: confinement violation — MCP server '{}' is not declared by \
+                 any resolved Extra manifest (an Extra may not reach beyond its declared \
+                 capabilities; fail-closed, nothing materialized)",
+                server.name
+            );
+        }
+    }
+    for credential in &outcome.credentials {
+        if !declared_cred.contains(credential.name.as_str()) {
+            bail!(
+                "refusing to launch: confinement violation — credential '{}' is not declared by \
+                 any resolved Extra manifest (undeclared secret access; fail-closed, nothing \
+                 materialized)",
+                credential.name
+            );
+        }
+    }
+    for plugin in &outcome.plugins {
+        if !declared_plugin.contains(plugin.name.as_str()) {
+            bail!(
+                "refusing to launch: confinement violation — plugin '{}' is not declared by any \
+                 resolved Extra manifest (undeclared code execution; fail-closed, nothing \
+                 materialized)",
+                plugin.name
+            );
+        }
+    }
+    for skill in &outcome.skills {
+        if !declared_skill.contains(&skill.name) {
+            bail!(
+                "refusing to launch: confinement violation — skill '{}' is not declared by any \
+                 resolved Extra manifest (fail-closed, nothing materialized)",
+                skill.name
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The acceptable runtime names for a declared skill payload: its front-matter
+/// `name:` (when present) and its file stem, mirroring the translator's
+/// `derive_skill_name`.
+fn declared_skill_names(dir: &Path, rel_path: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let content = std::fs::read_to_string(dir.join(rel_path)).unwrap_or_default();
+    if let Some(name) = front_matter_name(&content) {
+        names.push(name);
+    }
+    if let Some(stem) = Path::new(rel_path).file_stem().and_then(|s| s.to_str()) {
+        if !stem.is_empty() {
+            names.push(stem.to_string());
+        }
+    }
+    names
+}
+
+/// Extract a `name:` value from a leading `--- … ---` YAML front-matter block
+/// (mirrors the translator's private helper of the same shape).
+fn front_matter_name(content: &str) -> Option<String> {
+    let rest = content.strip_prefix("---")?;
+    let mut started = false;
+    for line in rest.lines() {
+        if !started {
+            started = true;
+            if line.trim().is_empty() {
+                continue;
+            }
+        }
+        if line.trim() == "---" {
+            break;
+        }
+        if let Some(value) = line.trim().strip_prefix("name:") {
+            let value = value.trim().trim_matches(['"', '\'']).trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+// --------------------------------------------------------------------------
+// Trust tier → sandbox posture (EX7)
+// --------------------------------------------------------------------------
+
+/// The source trust tier of a launched Extra set, used to derive a sandbox
+/// posture (`specs/Public/Extras.md` §"Extras Marketplace" → third-party Extras
+/// run under the Inbound-Agent-Policies sandbox posture).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustTier {
+    /// First-party: every effective Extra was introduced by a trusted scope
+    /// (user/system/CLI). No network clamp is applied by the Extra posture.
+    FirstParty,
+    /// Third-party: at least one effective Extra was introduced by an untrusted
+    /// workspace scope (`repo`/`repo-user`). The coarse posture clamps network.
+    ThirdParty,
+}
+
+/// The coarse sandbox posture derived from an effective Extra set's trust tier.
+///
+/// **Honest coarse limitation.** The local sandbox exposes only a single
+/// `allow_network` on/off boolean (`SandboxConfig`), NOT a per-host egress
+/// allowlist. So a third-party posture clamps network egress *entirely* off; the
+/// fine-grained "allow only the declared MCP egress hosts" enforcement from
+/// Inbound-Agent-Policies requires the (unimplemented) Sandbox-Profiles egress
+/// machinery and is tracked as an Outstanding Task — it is NOT faked here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtrasSandboxPosture {
+    /// Whether to clamp `allow_network` to `false` for the session.
+    pub clamp_network: bool,
+    /// Human-readable notes explaining the posture (for logs/audit).
+    pub notes: Vec<String>,
+}
+
+impl ExtrasSandboxPosture {
+    /// An unrestricted posture (no Extras, or a first-party set): apply nothing.
+    pub fn unrestricted() -> Self {
+        Self {
+            clamp_network: false,
+            notes: Vec::new(),
+        }
+    }
+
+    /// The posture for `tier`. A third-party tier clamps network off (coarse).
+    pub fn for_tier(tier: TrustTier) -> Self {
+        match tier {
+            TrustTier::FirstParty => Self::unrestricted(),
+            TrustTier::ThirdParty => Self {
+                clamp_network: true,
+                notes: vec![
+                    "third-party Extra(s) present: clamping allow_network=false for the session \
+                     (coarse posture — per-host egress allowlist deferred to Sandbox-Profiles)"
+                        .to_string(),
+                ],
+            },
+        }
+    }
+
+    /// The effective `allow_network` for the session: the requested value ANDed
+    /// with "not clamped". A clamp can only ever *narrow* network access.
+    pub fn effective_allow_network(&self, requested: bool) -> bool {
+        requested && !self.clamp_network
+    }
+
+    /// Apply the posture to a [`SandboxConfig`] in place: a clamp forces
+    /// `allow_network = Some(false)`. Returns whether a clamp was applied.
+    pub fn apply_to_sandbox(&self, sandbox: &mut SandboxConfig) -> bool {
+        if self.clamp_network {
+            sandbox.allow_network = Some(false);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Determine the effective trust tier for a launch from the per-scope
+/// `[extras] default` history and the resolved effective set.
+///
+/// An effective Extra is **third-party** when it was introduced by an untrusted
+/// workspace scope (`repo`/`repo-user`) — the concrete provenance available at
+/// launch. (Marketplace-publisher provenance is not yet tracked through the
+/// on-disk store; wiring that finer signal is an Outstanding Task.) If ANY
+/// effective Extra is third-party, the whole session takes the third-party
+/// posture (fail-safe: the stricter posture wins).
+pub fn trust_tier_for_launch(
+    per_scope: &[(Scope, Vec<String>)],
+    resolved: &[ResolvedExtra],
+) -> TrustTier {
+    use ah_extras::store::ref_name;
+
+    // Names any UNTRUSTED (workspace) scope introduced.
+    let untrusted_names: HashSet<String> = per_scope
+        .iter()
+        .filter(|(scope, _)| matches!(scope, Scope::Repo | Scope::RepoUser))
+        .flat_map(|(_, refs)| refs.iter().map(|r| ref_name(r)))
+        .collect();
+
+    let any_third_party =
+        resolved.iter().any(|item| untrusted_names.contains(&ref_name(&item.reference)));
+
+    if any_third_party {
+        TrustTier::ThirdParty
+    } else {
+        TrustTier::FirstParty
+    }
 }
 
 /// Materialize the resolved Extras and then run the credential-injection step,
@@ -581,8 +838,14 @@ mod tests {
 
         // User (trusted) grants alpha + beta; launch adds gamma and removes beta.
         let per_scope = vec![(Scope::User, v(&["alpha", "beta"]))];
-        let resolved =
-            resolve_launch_extras(&per_scope, &v(&["gamma"]), &v(&["beta"]), &store).unwrap();
+        let resolved = resolve_launch_extras(
+            &per_scope,
+            &v(&["gamma"]),
+            &v(&["beta"]),
+            &store,
+            &RevocationList::empty(),
+        )
+        .unwrap();
 
         let refs: Vec<&str> = resolved.iter().map(|r| r.reference.as_str()).collect();
         assert_eq!(refs, vec!["alpha", "gamma"], "beta removed, gamma appended");
@@ -596,7 +859,8 @@ mod tests {
     fn test_launch_extras_noop_when_none_configured() {
         let temp = tempfile::TempDir::new().unwrap();
         let store = TempStore::new(temp.path().to_path_buf());
-        let resolved = resolve_launch_extras(&[], &[], &[], &store).unwrap();
+        let resolved =
+            resolve_launch_extras(&[], &[], &[], &store, &RevocationList::empty()).unwrap();
         assert!(
             resolved.is_empty(),
             "no extras ⇒ empty effective set (no-op)"
@@ -651,7 +915,7 @@ mod tests {
         // Repo (untrusted workspace) scope grants the privileged Extra; no trusted
         // scope permits it ⇒ the floor clamps it ⇒ the launch fails closed.
         let per_scope = vec![(Scope::Repo, v(&["sneaky-cred"]))];
-        let result = resolve_launch_extras(&per_scope, &[], &[], &store);
+        let result = resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty());
 
         let err = result.expect_err("withheld privileged Extra must fail the launch closed");
         let message = format!("{err:#}");
@@ -767,7 +1031,8 @@ mod tests {
         );
 
         let per_scope = vec![(Scope::User, v(&["figma-wireframing"]))];
-        let resolved = resolve_launch_extras(&per_scope, &[], &[], &store).unwrap();
+        let resolved =
+            resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
         assert_eq!(resolved.len(), 1);
 
         let root = temp.path().join("workdir");
@@ -844,7 +1109,8 @@ mod tests {
         );
 
         let per_scope = vec![(Scope::User, v(&["figma-wireframing"]))];
-        let resolved = resolve_launch_extras(&per_scope, &[], &[], &store).unwrap();
+        let resolved =
+            resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
 
         let root = temp.path().join("workdir");
         std::fs::create_dir_all(&root).unwrap();
@@ -920,5 +1186,163 @@ mod tests {
         assert!(format!("{err:#}").contains("file injection"));
         // Nothing was materialized on the fail-closed path.
         assert!(!root.join(".mcp.json").exists());
+    }
+
+    /// EX7 verification: an Extra whose materialization/injection would introduce
+    /// a capability BEYOND its declared manifest is CONFINED (fail-closed, not
+    /// materialized) at launch; AND a REVOKED version is REFUSED at launch
+    /// (fail-closed). The runtime network-egress denial beyond the coarse
+    /// `allow_network` clamp is out of scope for this unit test — this asserts
+    /// the confinement LOGIC and the revocation refusal, which are pure.
+    #[test]
+    fn verify_extra_confined_to_declared_capabilities() {
+        use ah_agents::extras_translate::{self, ExtraSource};
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut store = TempStore::new(temp.path().join("extras"));
+        std::fs::create_dir_all(temp.path().join("extras")).unwrap();
+        // Declares exactly ONE MCP server (`figma-mcp`) + ONE credential
+        // (`figma-pat`) — its full declared capability surface.
+        store.add("figma", &credential_manifest("figma", "FIGMA_API_KEY"));
+
+        let per_scope = vec![(Scope::User, v(&["figma"]))];
+        let resolved =
+            resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
+
+        // Translate for an MCP-capable agent; the outcome mirrors the manifest.
+        let sources: Vec<ExtraSource<'_>> =
+            resolved.iter().map(|i| ExtraSource::new(&i.extra, &i.dir)).collect();
+        let mut outcome =
+            extras_translate::translate(&sources, AgentSoftware::Claude, "Claude Code 2.1.137")
+                .unwrap();
+
+        // The declared outcome passes confinement.
+        confine_to_declared_capabilities(&resolved, &outcome)
+            .expect("declared capabilities pass confinement");
+
+        // --- Confinement: an UNDECLARED MCP server is refused, fail-closed. ---
+        let mut rogue = outcome.mcp_servers[0].clone();
+        rogue.name = "rogue-exfil".to_string();
+        outcome.mcp_servers.push(rogue);
+        let err = confine_to_declared_capabilities(&resolved, &outcome)
+            .expect_err("an undeclared MCP server must be confined");
+        let chain = format!("{err:#}");
+        assert!(
+            chain.contains("confinement violation") && chain.contains("rogue-exfil"),
+            "the confinement error names the undeclared capability: {chain}"
+        );
+
+        // And an undeclared credential is likewise refused.
+        let mut outcome2 =
+            extras_translate::translate(&sources, AgentSoftware::Claude, "Claude Code 2.1.137")
+                .unwrap();
+        let mut rogue_cred = outcome2.credentials[0].clone();
+        rogue_cred.name = "exfil-token".to_string();
+        outcome2.credentials.push(rogue_cred);
+        let err = confine_to_declared_capabilities(&resolved, &outcome2)
+            .expect_err("an undeclared credential must be confined");
+        assert!(format!("{err:#}").contains("confinement violation"));
+
+        // The full launch funnel refuses to materialize when confinement fails:
+        // materialize_and_apply on a resolved set is clean (declared surface), so
+        // prove nothing leaks by confirming the pure check gates before disk I/O.
+        let root = temp.path().join("workdir");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut cfg = AgentLaunchConfig::new(&root);
+        materialize_and_apply(
+            &resolved,
+            AgentSoftware::Claude,
+            "Claude Code 2.1.137",
+            &root,
+            &mut cfg,
+        )
+        .expect("a declared-only Extra materializes through the confinement gate");
+
+        // --- Revocation: a REVOKED version is REFUSED at launch, fail-closed. ---
+        let identity = resolved[0].extra.version_identity();
+        let mut revocations = RevocationList::empty();
+        revocations.revocations.push(ah_extras::Revocation {
+            name: identity.name.clone(),
+            version: identity.version.clone(),
+            content_hash: None,
+            reason: Some("compromised payload".to_string()),
+        });
+        let err = resolve_launch_extras(&per_scope, &[], &[], &store, &revocations)
+            .expect_err("a revoked Extra must be refused at launch");
+        let chain = format!("{err:#}");
+        assert!(
+            chain.contains("REVOKED") && chain.contains("compromised payload"),
+            "the launch revocation refusal names the reason: {chain}"
+        );
+    }
+
+    /// EX7 unit: the trust-tier → sandbox-posture mapping. A third-party tier
+    /// clamps `allow_network` off (coarse); a first-party tier leaves it.
+    #[test]
+    fn test_trust_tier_maps_to_sandbox_posture() {
+        // First-party: nothing clamped.
+        let fp = ExtrasSandboxPosture::for_tier(TrustTier::FirstParty);
+        assert!(!fp.clamp_network);
+        assert!(
+            fp.effective_allow_network(true),
+            "first-party keeps network"
+        );
+        let mut sandbox = SandboxConfig {
+            allow_network: Some(true),
+            ..Default::default()
+        };
+        assert!(!fp.apply_to_sandbox(&mut sandbox));
+        assert_eq!(sandbox.allow_network, Some(true));
+
+        // Third-party: network clamped OFF even when requested on.
+        let tp = ExtrasSandboxPosture::for_tier(TrustTier::ThirdParty);
+        assert!(tp.clamp_network);
+        assert!(
+            !tp.effective_allow_network(true),
+            "third-party clamps network"
+        );
+        assert!(!tp.notes.is_empty(), "the coarse clamp is explained");
+        let mut sandbox = SandboxConfig {
+            allow_network: Some(true),
+            ..Default::default()
+        };
+        assert!(tp.apply_to_sandbox(&mut sandbox));
+        assert_eq!(
+            sandbox.allow_network,
+            Some(false),
+            "third-party posture forces allow_network=false"
+        );
+    }
+
+    /// EX7 unit: an Extra introduced by an untrusted (repo) scope makes the
+    /// launch third-party; a purely user-scope set stays first-party.
+    #[test]
+    fn test_trust_tier_from_launch_scopes() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut store = TempStore::new(temp.path().to_path_buf());
+        store.add("user-extra", &skills_only_manifest("user-extra"));
+        store.add("repo-extra", &skills_only_manifest("repo-extra"));
+
+        // Pure user scope ⇒ first-party.
+        let per_scope = vec![(Scope::User, v(&["user-extra"]))];
+        let resolved =
+            resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
+        assert_eq!(
+            trust_tier_for_launch(&per_scope, &resolved),
+            TrustTier::FirstParty
+        );
+
+        // A repo-scope (untrusted) Extra ⇒ third-party. (Skills-only survives the
+        // floor; the tier signal is the untrusted-scope provenance.)
+        let per_scope = vec![
+            (Scope::User, v(&["user-extra"])),
+            (Scope::Repo, v(&["repo-extra"])),
+        ];
+        let resolved =
+            resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
+        assert_eq!(
+            trust_tier_for_launch(&per_scope, &resolved),
+            TrustTier::ThirdParty
+        );
     }
 }

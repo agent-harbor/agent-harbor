@@ -426,6 +426,12 @@ const SECURITY_CRITICAL_KEYS: &[&str] = &[
     // floor (a lower-trust scope may remove/narrow freely but may only add a
     // privileged Extra within the user/org floor). See `crate::extras_resolve`.
     "extras.default",
+    // EX7: the install-time trust policy governs whether an unsigned/untrusted
+    // Extra may be installed (signature verification). Relaxing it (e.g. to
+    // `allow`) weakens the trust posture, so it is security-critical and a
+    // lower-trust scope may only tighten it.
+    "extras.trust.unsigned",
+    "extras.trust.require-signature",
 ];
 
 /// Whether the winning scope is an untrusted workspace scope (repo/repo-user)

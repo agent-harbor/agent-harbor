@@ -2759,6 +2759,13 @@
           "kind"
         ],
         "properties": {
+          "injectAs": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where the resolved secret is injected (`env:FIGMA_API_KEY`, `file:…`,\n`keychain:…`)."
+          },
           "kind": {
             "type": "string",
             "description": "The credential kind (e.g. `bearer_token`, `api_key`)."
@@ -2766,6 +2773,13 @@
           "name": {
             "type": "string",
             "description": "The credential name (the vault key it is looked up under)."
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The declared capability scopes the credential is limited to — part of the\ncapability-audit surface presented before install."
           }
         }
       },
@@ -2838,6 +2852,13 @@
           "transport"
         ],
         "properties": {
+          "command": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The executed command for `stdio`/`local` transports."
+          },
           "name": {
             "type": "string",
             "description": "The MCP server name (the key the translator materializes it under)."
@@ -2845,6 +2866,13 @@
           "transport": {
             "type": "string",
             "description": "The transport: `stdio`, `local`, `http`, or `sse`."
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The egress endpoint for `http`/`sse` transports (the network the Extra\nreaches) — part of the capability-audit surface."
           }
         }
       },

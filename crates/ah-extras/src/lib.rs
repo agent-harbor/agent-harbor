@@ -36,12 +36,14 @@ pub mod manage;
 pub mod market;
 pub mod org;
 pub mod resolver;
+pub mod revocation;
 pub mod schema;
 pub mod store;
 
 pub use market::{PublishedArtifact, PublisherDesignation, PublisherIdentity, Registry};
 pub use org::OrgContext;
 pub use resolver::{EffectiveExtraSet, ExtraRef, resolve};
+pub use revocation::{Revocation, RevocationList};
 pub use schema::{
     Credential, CredentialKind, Extra, ExtraError, ExtraManifest, InjectTarget, McpServer, Plugin,
     Requires, Skill, VersionIdentity, load_extra,

@@ -43,6 +43,7 @@ use ah_vault_crypto::sign::{ProvenanceSigner, ProvenanceVerifier};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::revocation::RevocationList;
 use crate::schema::VersionIdentity;
 use crate::{Extra, load_extra};
 
@@ -431,9 +432,36 @@ impl Registry {
         })?;
         designation.verify(&identity, &signature)?;
 
+        // Refuse a revoked artifact even when its signature verifies: a
+        // compromised/withdrawn version must not install. Fail closed.
+        if let Some(revocation) = self.revocations()?.revocation_for(&identity) {
+            bail!(
+                "artifact '{name}@{version}' is REVOKED{} and refuses to install",
+                revocation.reason.as_ref().map(|r| format!(" ({r})")).unwrap_or_default()
+            );
+        }
+
         // Verified: stage the manifest + payload (only) into dst_dir.
         copy_extra_payload(&extra, &artifact_dir, dst_dir)?;
         Ok(identity)
+    }
+
+    /// Load the registry's revocation list (`<root>/revocations.toml`).
+    pub fn revocations(&self) -> Result<RevocationList> {
+        RevocationList::load_from_root(&self.root)
+    }
+
+    /// Revoke `name@version` (optionally pinned to `content_hash`) by recording
+    /// it in the registry's `revocations.toml`, so a subsequent
+    /// [`Registry::fetch_verified`] refuses it. Returns the updated list.
+    pub fn revoke(
+        &self,
+        name: &str,
+        version: &str,
+        content_hash: Option<String>,
+        reason: Option<String>,
+    ) -> Result<RevocationList> {
+        RevocationList::revoke_and_save(&self.root, name, version, content_hash, reason)
     }
 }
 
@@ -565,6 +593,39 @@ mod tests {
         assert!(
             err.to_string().contains("signature verification failed"),
             "expected wrong-key failure, got: {err}"
+        );
+    }
+
+    #[test]
+    fn fetch_rejects_revoked_artifact() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        write_fixture(&src, "demo");
+        let extra = load_extra(&src).unwrap();
+        let registry = Registry::new(tmp.path().join("market"));
+        let publisher = PublisherIdentity::generate("acme");
+        let artifact = registry.publish(&extra, &src, &publisher).unwrap();
+
+        // Before revocation the signed artifact verifies.
+        let dst_ok = tmp.path().join("ok");
+        registry
+            .fetch_verified("demo", "1.0.0", &dst_ok)
+            .expect("verifies before revocation");
+
+        // Revoke the exact build and confirm install now fails closed.
+        registry
+            .revoke(
+                "demo",
+                "1.0.0",
+                Some(artifact.identity.content_hash.clone()),
+                Some("compromised".into()),
+            )
+            .unwrap();
+        let dst = tmp.path().join("dst");
+        let err = registry.fetch_verified("demo", "1.0.0", &dst).unwrap_err();
+        assert!(
+            err.to_string().contains("REVOKED") && err.to_string().contains("compromised"),
+            "expected a revocation refusal, got: {err}"
         );
     }
 

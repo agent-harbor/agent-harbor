@@ -3072,7 +3072,14 @@ impl AgentStartArgs {
         // vault open — on a withheld or unresolvable Extra, so a launch never
         // partially injects. The returned guard removes materialized artifacts
         // on drop (session end), mirroring the sudo-broker guard above.
-        let _extras_teardown_guard = self.apply_launch_extras(agent_software, &mut config)?;
+        let (extras_teardown_guard, extras_sandbox_posture) =
+            self.apply_launch_extras(agent_software, &mut config)?;
+        let _extras_teardown_guard = extras_teardown_guard;
+        // EX7: the effective `allow_network` after the trust-tier posture clamp.
+        // A third-party Extra set narrows network egress to off (coarse); this
+        // can only ever narrow, never widen, the requested `--allow-network`.
+        let extras_effective_allow_network =
+            extras_sandbox_posture.effective_allow_network(self.allow_network.unwrap_or(false));
 
         // If --with-desktop is set, generate MCP config and inject env vars
         #[cfg(target_os = "linux")]
@@ -3364,7 +3371,7 @@ impl AgentStartArgs {
 
                 let launcher_config = crate::sandbox::configure_macos_launcher(
                     full_cmd,
-                    self.allow_network.unwrap_or(false),
+                    extras_effective_allow_network,
                     Some(&config.working_dir),
                     None,
                     &self.mount_rw,
@@ -3439,7 +3446,7 @@ impl AgentStartArgs {
 
                 #[allow(deprecated)]
                 let mut sandbox = crate::sandbox::create_sandbox_from_args(
-                    self.allow_network.unwrap_or(false),
+                    extras_effective_allow_network,
                     self.allow_containers.unwrap_or(true),
                     allow_kvm,
                     self.seccomp.unwrap_or(false),
@@ -3498,7 +3505,7 @@ impl AgentStartArgs {
                     env_vars.push(("AH_SESSION_ID".to_string(), session_id.clone()));
                 }
 
-                let allow_network = self.allow_network.unwrap_or(false);
+                let allow_network = extras_effective_allow_network;
                 let process_config = ProcessConfig {
                     command: full_cmd,
                     working_dir: Some(config.working_dir.to_string_lossy().to_string()),
@@ -4620,10 +4627,17 @@ impl AgentStartArgs {
         &self,
         agent_software: AgentSoftware,
         config: &mut AgentLaunchConfig,
-    ) -> anyhow::Result<Option<crate::agent::extras_launch::ExtrasTeardownGuard>> {
+    ) -> anyhow::Result<(
+        Option<crate::agent::extras_launch::ExtrasTeardownGuard>,
+        crate::agent::extras_launch::ExtrasSandboxPosture,
+    )> {
         use crate::agent::extras_launch::{
-            self, DirExtraStore, ExtrasProvenance, ExtrasTeardownGuard,
+            self, DirExtraStore, ExtrasProvenance, ExtrasSandboxPosture, ExtrasTeardownGuard,
+            trust_tier_for_launch,
         };
+        use ah_extras::RevocationList;
+
+        let unrestricted = || (None, ExtrasSandboxPosture::unrestricted());
 
         // Layered `[extras] default` contributions from the resolved config
         // provenance (per-scope, since arrays merge wholesale), feeding the
@@ -4639,7 +4653,7 @@ impl AgentStartArgs {
                         error = %error,
                         "Config load failed while resolving Extras; no --with requested, continuing without Extras"
                     );
-                    return Ok(None);
+                    return Ok(unrestricted());
                 }
                 return Err(error).context("loading config to resolve launch Extras");
             }
@@ -4649,19 +4663,39 @@ impl AgentStartArgs {
 
         // No `[extras] default` at any scope and no `--with` ⇒ strict no-op.
         if per_scope.is_empty() && self.with_extras.is_empty() {
-            return Ok(None);
+            return Ok(unrestricted());
         }
 
-        let store = DirExtraStore::new(self.extras_store_roots());
+        let store_roots = self.extras_store_roots();
+        // The launch-time revocation list (`$AH_HOME/extras/revocations.toml`):
+        // a compromised/withdrawn version is refused before any vault access.
+        let revocations = store_roots
+            .first()
+            .map(|root| RevocationList::load_from_root(root))
+            .transpose()
+            .context("loading Extra revocation list")?
+            .unwrap_or_default();
+        let store = DirExtraStore::new(store_roots);
         let resolved = extras_launch::resolve_launch_extras(
             &per_scope,
             &self.with_extras,
             &self.without_extras,
             &store,
+            &revocations,
         )?;
 
         if resolved.is_empty() {
-            return Ok(None);
+            return Ok(unrestricted());
+        }
+
+        // EX7: derive the coarse sandbox posture from the effective set's trust
+        // tier. A third-party Extra (introduced by an untrusted workspace scope)
+        // clamps `allow_network` off for the session; the fine-grained per-host
+        // egress allowlist is deferred (Sandbox-Profiles). Applied by the caller
+        // before sandbox setup.
+        let posture = ExtrasSandboxPosture::for_tier(trust_tier_for_launch(&per_scope, &resolved));
+        for note in &posture.notes {
+            tracing::info!(target: "ah::agent::extras", "{note}");
         }
 
         let caps = agent_software.extra_translation_capability();
@@ -4707,7 +4741,7 @@ impl AgentStartArgs {
             "Resolved effective Extra set for launch"
         );
 
-        Ok(Some(ExtrasTeardownGuard::new(&materialized)))
+        Ok((Some(ExtrasTeardownGuard::new(&materialized)), posture))
     }
 
     /// Resolve every `ah-extra-credential:<name>` env placeholder folded into the
