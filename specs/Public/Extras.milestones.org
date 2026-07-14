@@ -1442,8 +1442,22 @@
     - **Paid Extras / price catalog** — entitlement through the platform
       versioned price catalog (cross-repo `platform/` submodule,
       `Platform-Commercial.md`); optional (spec: "Paid Extras **(if any)**"),
-      untested by EX6's tests. This is the SOLE reason EX6 remains
-      `partially_completed`.
+      untested by EX6's tests.
+      **UPDATE (2026-07-14): the CLIENT-SIDE entitlement gate LANDED in EX9.**
+      The in-repo half — the manifest `[pricing] sku`, the injectable
+      `EntitlementSource` trait + fail-closed launch gate, the production
+      `PlatformEntitlementSource` wired to the documented platform endpoint
+      `GET /api/v1/orgs/:org/entitlements/:sku`, and the real two-directional
+      `verify_paid_extra_refused_without_entitlement` test — is DONE and tested
+      (see `** EX9`). The remaining work is the SERVER side (the SKU
+      price-catalog entry + per-SKU entitlement query + that endpoint), which
+      lives in the cross-repo `platform/` submodule and is tracked as **PM1**
+      (access-gated). EX9 built the seam so its production deny path is the
+      DEFAULT and genuinely reachable (no platform ⇒ paid Extras refused), so it
+      is not the theater the D11 investigation warned against; it flips from
+      "refuse (no backend)" to "ask the backend" once PM1 serves the endpoint,
+      with no client change. This remaining PM1 server work is the SOLE reason
+      EX6 stays `partially_completed`.
       **D11 investigation (2026-07-14): remains OPEN — CROSS-REPO (`platform/`).
       A genuine in-repo entitlement gate is NOT warranted today: the platform
       does not model per-Extra entitlement, so an in-repo `EntitlementSource`
@@ -1515,9 +1529,20 @@
          path (which already `path`-depends on `ah-platform-api`, hence
          transitively `ah-billing::entitlement`). Ship a REAL two-directional
          test: a fake `EntitlementSource` that DENIES a paid Extra's SKU ⇒
-         install refused; an entitled one ⇒ installs. This item may flip to
-         `[X]` only when (1) is landed in `platform/` AND that real
-         deny/allow test passes — until then it is honestly DEFERRED, not faked.
+         install refused; an entitled one ⇒ installs.
+      **RESOLUTION (2026-07-14): the in-repo side (2) SHIPPED as EX9** — the
+      `[pricing] sku`, the injectable `EntitlementSource` trait + fail-closed
+      gate, the production `PlatformEntitlementSource`, and the REAL
+      two-directional `verify_paid_extra_refused_without_entitlement` test. Two
+      refinements over the sketch above: the load-bearing refusal is at LAUNCH
+      (matching EX7 revocation) rather than install, and the seam sidesteps the
+      "unreachable deny path" concern by making the production DEFAULT the deny
+      path (no configured platform ⇒ paid Extras refused) — so it is genuine
+      today with the mock exercising enforcement, not a check that always
+      passes. Only the platform side (1) — the Extra SKU catalog + per-SKU
+      entitlement endpoint — remains, tracked as **PM1** (cross-repo
+      `platform/`, access-gated); when it lands the live wiring flips on with no
+      client change.
 
 ** EX7: Trust, Sandboxing & Capability Auditing
    :PROPERTIES:
@@ -1974,6 +1999,141 @@
       the launch seam, `resolve_extras_egress` / `resolve_egress_allowlist_ips`,
       and the `ProcessConfig.egress_allowlist_ips` threading (with the macOS
       coarse-collapse).
+
+** EX9: Paid Extras Install/Launch Entitlement Gate (Client-Side)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: EX4 EX6 EX7
+   :complexity: medium
+   :END:
+
+   The client-side half of paid Extras: a paid Extra declares a `[pricing]`
+   `sku` in its manifest, and the launch path REFUSES it fail-closed unless the
+   requesting org is entitled to that SKU — enforced through an **injectable**
+   `EntitlementSource`, exactly the EX6a `OrgContext` / EX7 `TrustPolicy`
+   injectable-gate pattern. A free / skills-only Extra (no `[pricing]`) is
+   unaffected. This lands as REAL enforcement with a REAL two-directional test:
+   an UNENTITLED paid Extra is genuinely refused (nothing materialized, no
+   credential injected) and an ENTITLED one proceeds and materializes — no
+   `#[ignore]`, no always-allow production default.
+
+   The **server** side — the platform SKU price-catalog + per-SKU entitlement
+   query + the REST endpoint the production source calls — is cross-repo in
+   `platform/` and is tracked as **PM1** (see the EX6 paid-Extras Outstanding
+   Task). EX9 is deliberately built to be landable INDEPENDENT of PM1: the
+   trait + gate + mock-tested enforcement are complete now, and the production
+   HTTP client is wired to the documented PM1 endpoint shape
+   (`GET /api/v1/orgs/:org/entitlements/:sku`). Until PM1's endpoint is served,
+   a deployment with no configured/served platform backend resolves a paid
+   Extra to fail-closed and REFUSES it (free Extras keep working) — an honest
+   posture, not a fake pass. The live platform wiring flips on with no client
+   change once PM1 answers.
+
+*** Deliverables
+    - [X] Manifest paid declaration. `ExtraManifest` gains an optional
+      `[pricing]` table (`Pricing { sku: String }`,
+      `crates/ah-extras/src/schema.rs`), `#[serde(deny_unknown_fields)]`,
+      validated non-empty at parse time. `Extra::paid_sku()` /
+      `ExtraManifest::paid_sku()` return `Some(sku)` for a paid Extra, `None`
+      for a free one. Content addresses are unchanged for existing (free)
+      manifests (the field is absent → not serialized). Documented in
+      `Extras.md` §"The Extra Model".
+    - [X] Injectable `EntitlementSource` trait (`crates/ah-extras/src/
+      entitlement.rs`): `fn is_entitled(&self, org: &str, sku: &str) ->
+      Result<EntitlementDecision>` with `EntitlementDecision =
+      Entitled | NotEntitled{reason} | Unknown{reason}`. The fail-closed gate
+      `enforce_entitlement(source, org: Option<&str>, extra_name, sku)` maps
+      `Entitled ⇒ Ok`; `NotEntitled`, `Unknown`, a transport `Err`, AND a
+      missing `org` ⇒ REFUSE with a SKU-naming error. `InMemoryEntitlementSource`
+      is the deterministic test/dev source (grant / with_unknown / deny-all) —
+      test-only, NOT a production always-allow.
+    - [X] The launch gate (`crates/ah-cli/src/agent/extras_launch.rs`
+      `gate_paid_extras`): for each resolved Extra that declares a `sku`,
+      consult the injected `EntitlementSource`; refuse fail-closed on anything
+      but `Entitled`. Wired at the SINGLE production chokepoint
+      `AgentStartArgs::resolve_effective_extras` (`start.rs`) — shared by the
+      LOCAL-executor materialization and the REMOTE-executor delivery — so the
+      gate runs BEFORE any materialization, credential injection, or remote
+      bundling for BOTH executor paths. Free Extras never consult the source.
+    - [X] Production `EntitlementSource` (`crates/ah-cli/src/agent/
+      extras_entitlement.rs` `PlatformEntitlementSource`): a thin `ureq` client
+      for `GET {service-base-url}/api/v1/orgs/:org/entitlements/:sku` (org from
+      `AH_PLATFORM_ORG`, optional bearer from `AH_PLATFORM_TOKEN`). The
+      status/body → decision mapping (`parse_entitlement_response`) is
+      deterministic and unit-tested; a `200 {entitled:true}` ⇒ `Entitled`,
+      `200 {entitled:false}`/`403`/`404` ⇒ `NotEntitled`, and any other status /
+      transport error / unparseable body ⇒ `Unknown` (fail-closed). No platform
+      configured ⇒ `Unknown` ⇒ paid Extras refused.
+
+*** Verification
+    - `verify_paid_extra_refused_without_entitlement`
+      (`crates/ah-cli/src/agent/extras_launch.rs`): the REQUIRED
+      two-directional proof. A PAID, credential-bearing Extra + a FREE Extra
+      resolve; running the production order (gate → `materialize_and_apply`)
+      with a DENY-ALL `InMemoryEntitlementSource` REFUSES fail-closed — the
+      error names the SKU and "not entitled", NOTHING is written under the work
+      root (no `.mcp.json`, no partial materialization) and NO credential
+      placeholder is folded into the config (mirrors the EX4
+      `verify_launch_fails_closed_on_withheld_extra` no-partial-injection
+      assertion). Unknown and missing-org also refuse. Then an ENTITLED source
+      passes the gate and the paid Extra materializes its MCP artifact + folds
+      its credential placeholder. A FREE Extra passes even a deny-all/no-org
+      source.
+    - `verify_paid_manifest_sku_parses_and_validates`,
+      `verify_entitlement_decision_mapping_fail_closed`
+      (`crates/ah-extras/tests/entitlement.rs`): `[pricing] sku` parse (paid vs
+      free), empty-sku validation, unknown-`[pricing]`-field rejection; and the
+      decision mapping (Entitled proceeds; NotEntitled/Unknown/no-org refuse).
+    - Unit tests (`entitlement.rs` inline; `extras_entitlement.rs` inline): the
+      decision mapping incl. transport-error fail-closed; the HTTP
+      status/body → decision mapping; the unconfigured (no base URL) source
+      resolving to fail-closed `Unknown`.
+    - Regression: the pre-existing extras_launch + ah-extras suites stay green
+      (`cargo nextest run -p ah-extras` = 39 passed; the ah-cli
+      extras/entitlement/paid selection = 29 passed).
+
+*** Implementation Details
+    - *Launch-gate, not install-gate (the load-bearing refusal is at launch).*
+      Like EX7 revocation/confinement, the security-critical refusal is at
+      LAUNCH — the single point every executor path funnels through — so a
+      paid Extra that slipped into the effective set (added while entitled,
+      copied between machines, or entitlement later lapsed) is still refused at
+      the moment it would be materialized. Install may later annotate the paid
+      SKU, but never carries the enforcement.
+    - *Fail-closed, absence-of-evidence-is-not-entitlement.* `Unknown` (stale
+      snapshot / transport error / unconfigured backend) is treated identically
+      to a positive `NotEntitled`, and a missing org refuses without consulting
+      the source. The mock is test-only; production selects
+      `PlatformEntitlementSource`, so there is NO test-only branch and NO
+      always-allow path in production.
+    - *Wired to the PM1 endpoint; what is stubbed.* The production client is
+      real code calling the documented endpoint shape; only the SERVER
+      (the SKU catalog + per-SKU entitlement + the endpoint itself) is pending
+      in `platform/` as PM1. This resolves the EX6 D11 concern (an in-repo gate
+      would be "a fake check that always passes") in the RIGHT direction: the
+      seam's deny path is the DEFAULT and is genuinely reachable in production
+      (no platform ⇒ paid refused), so nothing is faked — the gate simply flips
+      from "refuse (no backend)" to "ask the backend" once PM1 serves the
+      endpoint, with no client change.
+    - *No REST-contract change.* The entitlement request/response is a thin
+      local shape in `ah-cli` (not added to `ah-rest-api-contract`), so the
+      contract goldens are untouched; the endpoint is a platform (PM1) surface,
+      not part of the agent-harbor REST contract.
+
+*** Key Source Files
+    - `crates/ah-extras/src/schema.rs` — `Pricing`, `ExtraManifest.pricing`,
+      `paid_sku()`, the empty-sku validation.
+    - `crates/ah-extras/src/entitlement.rs` — `EntitlementSource`,
+      `EntitlementDecision`, `enforce_entitlement`, `InMemoryEntitlementSource`.
+    - `crates/ah-cli/src/agent/extras_launch.rs` — `gate_paid_extras` and the
+      `verify_paid_extra_refused_without_entitlement` launch-gate test.
+    - `crates/ah-cli/src/agent/extras_entitlement.rs` —
+      `PlatformEntitlementSource` (the PM1 endpoint client) +
+      `parse_entitlement_response`.
+    - `crates/ah-cli/src/agent/start.rs` — the gate wired into
+      `resolve_effective_extras` (the shared local+remote chokepoint).
+    - `crates/ah-extras/tests/entitlement.rs` — the manifest-sku +
+      decision-mapping verification.
 
 * References
   - [[file:Extras.md][Extras — Design]] — the design this plan implements.

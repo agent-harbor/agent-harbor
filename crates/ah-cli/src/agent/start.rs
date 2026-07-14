@@ -4751,6 +4751,7 @@ impl AgentStartArgs {
             Vec<crate::agent::extras_launch::ResolvedExtra>,
         )>,
     > {
+        use crate::agent::extras_entitlement;
         use crate::agent::extras_launch::{self, DirExtraStore};
         use ah_extras::RevocationList;
 
@@ -4802,6 +4803,22 @@ impl AgentStartArgs {
         if resolved.is_empty() {
             return Ok(None);
         }
+
+        // EX9: gate PAID Extras (those declaring a `[pricing]` sku) on platform
+        // entitlement — fail-closed BEFORE any materialization / credential
+        // injection (local) or remote bundling. This is the single production
+        // chokepoint feeding both executor paths, so an UNENTITLED paid Extra is
+        // refused for either. Free Extras (no sku) never consult the source.
+        // The production source is the platform entitlement endpoint client
+        // (`GET /api/v1/orgs/:org/entitlements/:sku`, PM1), built from `[network]
+        // service-base-url` + `AH_PLATFORM_ORG` / `AH_PLATFORM_TOKEN`; with no
+        // platform configured a paid Extra resolves fail-closed and is refused.
+        let entitlement_source = extras_entitlement::PlatformEntitlementSource::new(
+            config_result.config.network().service_base_url.clone(),
+            extras_entitlement::platform_token_from_env(),
+        );
+        let org = extras_entitlement::platform_org_from_env();
+        extras_launch::gate_paid_extras(&resolved, &entitlement_source, org.as_deref())?;
 
         Ok(Some((per_scope, resolved)))
     }

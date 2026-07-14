@@ -90,7 +90,17 @@ inject_as = { env = "FIGMA_API_KEY" }
 [requires]                     # capability facets the Extra needs
 mcp = true
 skills = true
+
+[pricing]                      # OPTIONAL — present only for a PAID Extra
+sku = "extra-figma-pro"        # platform price-catalog SKU; gates install/launch
 ```
+
+- **Paid Extras** declare a `[pricing]` table with a `sku`. A free /
+  skills-only Extra omits it. At launch the `sku` is checked against the
+  platform entitlement (`GET /api/v1/orgs/:org/entitlements/:sku`) through an
+  injectable `EntitlementSource`; an org that is **not entitled** to the SKU is
+  **refused fail-closed** — no materialization, no credential injection —
+  exactly like a revoked version. See the EX9 milestone.
 
 - **Resolution** produces an _effective Extra set_ for a task (see
   Layering). **Translation** (per agent) emits the native artifacts.
@@ -236,7 +246,11 @@ install Extras. Design borrows the deferred adapter-marketplace framing
   under the sandbox posture of
   [Inbound-Agent-Policies](./Inbound-Agent-Policies.md).
 - **Paid Extras** (if any) entitle through the platform versioned price
-  catalog (`platform/specs/Platform-Commercial.md`).
+  catalog (`platform/specs/Platform-Commercial.md`). A paid Extra declares
+  `[pricing] sku`; the CLIENT-SIDE entitlement gate (EX9) consults an
+  injectable `EntitlementSource` at launch and refuses an unentitled SKU
+  fail-closed. The platform SKU catalog + per-SKU entitlement endpoint is the
+  server side, tracked as PM1 (cross-repo `platform/`).
 
 ## CLI / GUI Surface
 

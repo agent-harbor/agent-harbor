@@ -163,6 +163,40 @@ pub fn resolve_launch_extras(
     Ok(resolved)
 }
 
+/// **EX9 — the paid-Extra entitlement gate.** Refuse, fail-closed, any resolved
+/// Extra that declares a `[pricing]` `sku` the requesting org is not entitled to.
+///
+/// This is the load-bearing enforcement point for paid Extras: like the EX7
+/// revocation refusal, it runs at LAUNCH (the single production chokepoint
+/// [`crate::agent::start::AgentStartArgs::resolve_effective_extras`], shared by
+/// the local-executor materialization and the remote-executor delivery) and
+/// **before** any materialization, credential injection, or remote bundling —
+/// so an UNENTITLED paid Extra never reaches the sandbox and no secret is
+/// touched on its behalf.
+///
+/// - A **free** Extra (no `[pricing]` sku) is never checked and always passes.
+/// - A **paid** Extra consults the injectable [`EntitlementSource`]:
+///   [`Entitled`](ah_extras::EntitlementDecision::Entitled) proceeds;
+///   `NotEntitled` / `Unknown` / a transport error / a missing `org` all REFUSE
+///   (see [`ah_extras::enforce_entitlement`]).
+///
+/// The `source` is injected by the caller (production selects
+/// [`crate::agent::extras_entitlement::PlatformEntitlementSource`]; tests inject
+/// [`ah_extras::InMemoryEntitlementSource`]), so there is no test-only branch in
+/// the production path.
+pub fn gate_paid_extras(
+    resolved: &[ResolvedExtra],
+    source: &dyn ah_extras::EntitlementSource,
+    org: Option<&str>,
+) -> Result<()> {
+    for item in resolved {
+        if let Some(sku) = item.extra.paid_sku() {
+            ah_extras::enforce_entitlement(source, org, item.extra.name(), sku)?;
+        }
+    }
+    Ok(())
+}
+
 /// The launch-time materialization result: the translation outcome and the
 /// files written, so the caller can hold a teardown guard for the session.
 #[derive(Debug)]
@@ -1469,6 +1503,145 @@ mod tests {
             !config.env_vars.iter().any(|(_, val)| val.contains("SUPER-SECRET-DO-NOT-LEAK")),
             "no secret was materialized into the launch config"
         );
+    }
+
+    /// A PAID credential-bearing manifest that declares a `[pricing]` sku, so its
+    /// launch would (if entitled) inject a secret — used to prove the entitlement
+    /// gate refuses BEFORE any materialization/injection.
+    fn paid_credential_manifest(name: &str, env: &str, sku: &str) -> String {
+        format!(
+            "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"paid privileged\"\n\n\
+             [pricing]\nsku = \"{sku}\"\n\n\
+             [[mcp_servers]]\nname = \"{name}-mcp\"\ntype = \"http\"\nurl = \"https://example.test/mcp\"\n\n\
+             [[credentials]]\nname = \"{name}-pat\"\nkind = \"bearer_token\"\ninject_as = {{ env = \"{env}\" }}\n"
+        )
+    }
+
+    /// EX9 — a paid Extra (declares a `[pricing]` sku) is REFUSED fail-closed
+    /// when the injected `EntitlementSource` is not entitled (or Unknown / no
+    /// org), and — crucially, mirroring the EX4 no-partial-injection guarantee —
+    /// NOTHING is materialized when the gate refuses (the production launch order
+    /// runs the gate before `materialize_and_apply`). An ENTITLED paid Extra
+    /// proceeds and materializes; a FREE Extra is unaffected regardless of source.
+    #[test]
+    fn verify_paid_extra_refused_without_entitlement() {
+        use ah_extras::InMemoryEntitlementSource;
+
+        const VERSION: &str = "Claude Code 2.1.137";
+        const SKU: &str = "extra-figma-pro";
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut store = TempStore::new(temp.path().join("extras"));
+        std::fs::create_dir_all(temp.path().join("extras")).unwrap();
+        // A PAID, credential-bearing Extra plus a FREE skills-only Extra.
+        store.add(
+            "figma-pro",
+            &paid_credential_manifest("figma-pro", "FIGMA_API_KEY", SKU),
+        );
+        store.add("free-notes", &skills_only_manifest("free-notes"));
+
+        let per_scope = vec![(Scope::User, v(&["figma-pro", "free-notes"]))];
+        let resolved =
+            resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
+        assert_eq!(resolved.len(), 2, "paid + free both resolve");
+        assert_eq!(
+            resolved.iter().find(|r| r.reference == "figma-pro").unwrap().extra.paid_sku(),
+            Some(SKU),
+            "the paid Extra carries its price SKU"
+        );
+
+        let root = temp.path().join("workdir");
+        std::fs::create_dir_all(&root).unwrap();
+
+        // --- UNENTITLED: production order is gate → materialize. The gate
+        // refuses, so `materialize_and_apply` is never reached and NOTHING is
+        // written under the work root (no partial injection). ---
+        let deny = InMemoryEntitlementSource::new();
+        let mut config = AgentLaunchConfig::new(&root);
+        let result = gate_paid_extras(&resolved, &deny, Some("acme")).and_then(|()| {
+            materialize_and_apply(
+                &resolved,
+                AgentSoftware::Claude,
+                VERSION,
+                &root,
+                &mut config,
+            )
+            .map(|_| ())
+        });
+        let err = result.expect_err("an unentitled paid Extra must fail the launch closed");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains(SKU),
+            "error names the required SKU: {message}"
+        );
+        assert!(
+            message.contains("not entitled"),
+            "error explains the org is not entitled: {message}"
+        );
+        assert!(
+            !root.join(".mcp.json").exists(),
+            "no MCP artifact was materialized for the refused paid Extra"
+        );
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            0,
+            "the gate refused before writing anything (no partial materialization/injection)"
+        );
+        assert!(
+            !config.env_vars.iter().any(|(k, _)| k == "FIGMA_API_KEY"),
+            "no credential placeholder was folded into the config"
+        );
+
+        // Unknown (undetermined entitlement) also fails closed.
+        let unknown = InMemoryEntitlementSource::new().with_unknown("acme", SKU, "snapshot stale");
+        assert!(
+            gate_paid_extras(&resolved, &unknown, Some("acme")).is_err(),
+            "an Unknown entitlement decision fails closed"
+        );
+        // No configured org fails closed too (cannot establish entitlement).
+        assert!(
+            gate_paid_extras(&resolved, &deny, None).is_err(),
+            "a paid Extra with no org to check against fails closed"
+        );
+
+        // --- ENTITLED: the gate passes and the paid Extra materializes. ---
+        let entitled = InMemoryEntitlementSource::new().grant("acme", SKU);
+        let mut config = AgentLaunchConfig::new(&root);
+        gate_paid_extras(&resolved, &entitled, Some("acme"))
+            .expect("an entitled paid Extra passes the gate");
+        let materialized = materialize_and_apply(
+            &resolved,
+            AgentSoftware::Claude,
+            VERSION,
+            &root,
+            &mut config,
+        )
+        .unwrap();
+        assert!(
+            root.join(".mcp.json").is_file(),
+            "the entitled paid Extra materialized its MCP artifact"
+        );
+        assert!(
+            config
+                .env_vars
+                .iter()
+                .any(|(k, val)| k == "FIGMA_API_KEY" && val == "ah-extra-credential:figma-pro-pat"),
+            "the entitled paid Extra folded its credential placeholder into the config"
+        );
+        drop(ExtrasTeardownGuard::new(&materialized));
+
+        // --- FREE Extra unaffected regardless of source: a deny-all source with
+        // no org still lets a free-only effective set through the gate. ---
+        let free_only = resolve_launch_extras(
+            &[(Scope::User, v(&["free-notes"]))],
+            &[],
+            &[],
+            &store,
+            &RevocationList::empty(),
+        )
+        .unwrap();
+        gate_paid_extras(&free_only, &deny, None)
+            .expect("a free Extra (no sku) is never gated on entitlement");
     }
 
     /// The credential placeholder injector replaces `ah-extra-credential:<name>`
