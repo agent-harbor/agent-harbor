@@ -703,6 +703,133 @@ impl TuiTestRunner {
         Ok(())
     }
 
+    // ── Mouse motion / hover / drag (M5 — Session-Viewer-UI-Extensions) ─────
+    //
+    // SGR motion is encoded by adding the motion flag (32) to the button code.
+    // A move with no button held is button 35 (32 + 3, "no button"); a drag with
+    // the left button held is button 32 (32 + 0). crossterm decodes these as
+    // `MouseEventKind::Moved` and `MouseEventKind::Drag(Left)` respectively.
+
+    /// Send an SGR mouse **move / hover** event (no button held) at the given
+    /// **0-based** column and row. Drives hover affordances such as the
+    /// click-to-open link underline.
+    pub async fn send_mouse_move(&mut self, col: u16, row: u16) -> Result<()> {
+        use futures_lite::AsyncWriteExt;
+        // 35 = motion flag (32) + "no button" (3).
+        let seq = format!("\x1b[<35;{};{}M", col + 1, row + 1);
+        self.session.send(&seq).await?;
+        self.session.flush().await?;
+        Ok(())
+    }
+
+    /// Perform a button-held **drag** with the left button from `(from_col,
+    /// from_row)` to `(to_col, to_row)` (all **0-based**): a left press at the
+    /// start, a motion-with-button-held event at the destination, then a
+    /// release. Used to exercise text-selection / drag affordances.
+    pub async fn send_mouse_drag(
+        &mut self,
+        from_col: u16,
+        from_row: u16,
+        to_col: u16,
+        to_row: u16,
+    ) -> Result<()> {
+        use futures_lite::AsyncWriteExt;
+        // Left press at the start.
+        let press = format!("\x1b[<0;{};{}M", from_col + 1, from_row + 1);
+        // 32 = motion flag (32) + left button (0): drag with the button held.
+        let drag = format!("\x1b[<32;{};{}M", to_col + 1, to_row + 1);
+        // Left release at the destination.
+        let release = format!("\x1b[<0;{};{}m", to_col + 1, to_row + 1);
+        self.session.send(&press).await?;
+        self.session.send(&drag).await?;
+        self.session.send(&release).await?;
+        self.session.flush().await?;
+        Ok(())
+    }
+
+    // ── Content-addressed clicking (M5) ────────────────────────────────────
+
+    /// Build one plain-text string per visible screen row (wide-char
+    /// continuations collapsed) so a substring can be located by content.
+    fn screen_rows(&self) -> Vec<String> {
+        let screen = self.vt100_parser.screen();
+        let (rows, cols) = screen.size();
+        let mut out = Vec::with_capacity(rows as usize);
+        for row in 0..rows {
+            let mut line = String::new();
+            for col in 0..cols {
+                match screen.cell(row, col) {
+                    Some(cell) if cell.is_wide_continuation() => {}
+                    Some(cell) => {
+                        let c = cell.contents();
+                        if c.is_empty() {
+                            line.push(' ');
+                        } else {
+                            line.push_str(c);
+                        }
+                    }
+                    None => line.push(' '),
+                }
+            }
+            out.push(line);
+        }
+        out
+    }
+
+    /// Locate every occurrence of `substr` on the current screen, returning the
+    /// **0-based** `(col, row)` of each occurrence's first character, in
+    /// row-major order.
+    pub fn find_all_text(&self, substr: &str) -> Vec<(u16, u16)> {
+        let mut hits = Vec::new();
+        if substr.is_empty() {
+            return hits;
+        }
+        for (row, line) in self.screen_rows().iter().enumerate() {
+            let mut search_from = 0usize;
+            while let Some(byte_idx) = line[search_from..].find(substr) {
+                let abs_byte = search_from + byte_idx;
+                // Convert the byte offset to a column (char) index.
+                let col = line[..abs_byte].chars().count();
+                hits.push((col as u16, row as u16));
+                search_from = abs_byte + substr.len();
+            }
+        }
+        hits
+    }
+
+    /// Locate the **first** occurrence of `substr` on the current screen,
+    /// returning the **0-based** `(col, row)` of its first character.
+    pub fn find_text(&self, substr: &str) -> Option<(u16, u16)> {
+        self.find_all_text(substr).into_iter().next()
+    }
+
+    /// Click the `occurrence`-th (**0-based**) on-screen occurrence of `substr`,
+    /// at the horizontal middle of the matched text, without hard-coding
+    /// coordinates. Returns an error when the requested occurrence is absent.
+    pub async fn click_text(&mut self, substr: &str, occurrence: usize) -> Result<(u16, u16)> {
+        let hits = self.find_all_text(substr);
+        let (start_col, row) = *hits.get(occurrence).ok_or_else(|| {
+            anyhow::anyhow!(
+                "text {substr:?} occurrence {occurrence} not found on screen (found {} occurrence(s))",
+                hits.len()
+            )
+        })?;
+        let mid = start_col + (substr.chars().count() as u16) / 2;
+        self.send_mouse_click(mid, row).await?;
+        Ok((mid, row))
+    }
+
+    /// Move the mouse to hover the middle of the first on-screen occurrence of
+    /// `substr`. Returns the hovered cell, or an error when the text is absent.
+    pub async fn hover_text(&mut self, substr: &str) -> Result<(u16, u16)> {
+        let (start_col, row) = self
+            .find_text(substr)
+            .ok_or_else(|| anyhow::anyhow!("text {substr:?} not found on screen"))?;
+        let mid = start_col + (substr.chars().count() as u16) / 2;
+        self.send_mouse_move(mid, row).await?;
+        Ok((mid, row))
+    }
+
     // ── Screen content helpers ───────────────────────────────────────
 
     /// Return the current screen as plain text (no ANSI escapes).

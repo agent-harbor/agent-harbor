@@ -59,6 +59,25 @@ pub struct HostedView {
     pub pane: AhPane,
     /// Where the view is laid out, from the shared `SplitMode` algorithm.
     pub placement: ViewPlacement,
+    /// Whether the pane hosts a **live process in its own PTY** (the M5
+    /// click-to-open editor) that must be pumped (`read_and_process`) and driven
+    /// by keystrokes, versus a **read-only** byte-fed snapshot (the M3
+    /// tool-execution follower / a static file preview). Only interactive views
+    /// participate in the production loop's PTY pump + input/resize routing; the
+    /// read-only case renders exactly as before (snapshot parity).
+    pub interactive: bool,
+}
+
+/// Result of pumping the interactive hosted panes' PTYs one round
+/// ([`ViewCompositor::pump_interactive_panes`]).
+#[derive(Debug, Default)]
+pub struct InteractivePumpOutcome {
+    /// At least one pane produced output that was folded into its terminal state
+    /// (the caller should redraw).
+    pub had_output: bool,
+    /// Ids of interactive views whose child process has exited (the caller should
+    /// close them and return focus to the session view).
+    pub exited: Vec<String>,
 }
 
 /// Resolved rectangles for one composed frame.
@@ -115,6 +134,32 @@ impl ViewCompositor {
         pane: AhPane,
         split_mode: SplitMode,
     ) -> String {
+        self.host_view_inner(id, title, pane, split_mode, false)
+    }
+
+    /// Host an **interactive** view — a pane running a live process in its own
+    /// PTY (the M5 click-to-open editor). Unlike [`Self::host_view`] (read-only,
+    /// byte-fed), an interactive view is pumped by
+    /// [`Self::pump_interactive_panes`] and receives keystrokes/resizes while
+    /// focused. Returns the view id.
+    pub fn host_interactive_view(
+        &mut self,
+        id: impl Into<String>,
+        title: impl Into<String>,
+        pane: AhPane,
+        split_mode: SplitMode,
+    ) -> String {
+        self.host_view_inner(id, title, pane, split_mode, true)
+    }
+
+    fn host_view_inner(
+        &mut self,
+        id: impl Into<String>,
+        title: impl Into<String>,
+        pane: AhPane,
+        split_mode: SplitMode,
+        interactive: bool,
+    ) -> String {
         let placement = view_placement_for_split_mode(split_mode);
         let id = id.into();
         self.hosted.push(HostedView {
@@ -122,6 +167,7 @@ impl ViewCompositor {
             title: title.into(),
             pane,
             placement,
+            interactive,
         });
         // Newly hosted view takes focus.
         self.focused_hosted = Some(self.hosted.len() - 1);
@@ -191,6 +237,86 @@ impl ViewCompositor {
             true
         } else {
             false
+        }
+    }
+
+    // ── Interactive (live-PTY) hosted panes ───────────────────────────────
+
+    /// Whether the currently-focused hosted view is an interactive editor pane
+    /// whose child is still running — the gate for routing keystrokes to it
+    /// instead of the session viewer.
+    pub fn has_interactive_focus(&self) -> bool {
+        self.focused_hosted
+            .and_then(|i| self.hosted.get(i))
+            .map(|h| h.interactive && h.pane.is_running())
+            .unwrap_or(false)
+    }
+
+    /// The focused hosted view's pane when it is a live interactive editor
+    /// (for `pane.write` input routing); `None` otherwise.
+    pub fn focused_interactive_pane_mut(&mut self) -> Option<&mut AhPane> {
+        let idx = self.focused_hosted?;
+        let h = self.hosted.get_mut(idx)?;
+        if h.interactive && h.pane.is_running() {
+            Some(&mut h.pane)
+        } else {
+            None
+        }
+    }
+
+    /// Non-blockingly drain every interactive hosted pane's PTY into its terminal
+    /// state, reap exited children, and report which views ended. Read-only
+    /// (follower / preview) views are untouched, so this is a cheap no-op when no
+    /// editor pane is open. Does **not** remove exited views — the caller closes
+    /// them (so it can also drop the switcher entry / restore focus).
+    pub fn pump_interactive_panes(&mut self) -> InteractivePumpOutcome {
+        let mut outcome = InteractivePumpOutcome::default();
+        for h in &mut self.hosted {
+            if !h.interactive {
+                continue;
+            }
+            if h.pane.is_running() {
+                // Drain all currently-available output non-blockingly.
+                loop {
+                    match h.pane.read_and_process() {
+                        Ok(n) if n > 0 => outcome.had_output = true,
+                        _ => break,
+                    }
+                }
+                h.pane.check_child_status();
+            }
+            if !h.pane.is_running() {
+                outcome.exited.push(h.id.clone());
+            }
+        }
+        outcome
+    }
+
+    /// Propagate a terminal resize to the interactive hosted panes so the live
+    /// editor's PTY tracks the on-screen geometry. Full-screen views take the
+    /// whole area; split views take the bordered inner area.
+    pub fn resize_interactive_panes(&mut self, area: Rect) {
+        let layout = self.compute_layout(area);
+        for h in self.hosted.iter_mut().filter(|h| h.interactive) {
+            let rect =
+                if layout.full_screen_front.as_ref().map(|(id, _)| id == &h.id).unwrap_or(false) {
+                    layout.full_screen_front.as_ref().map(|(_, r)| *r)
+                } else {
+                    layout.splits.iter().find(|(id, _)| id == &h.id).map(|(_, r)| *r)
+                };
+            if let Some(rect) = rect {
+                // Full-screen renders with no border; splits inset a 1-cell border
+                // (see `render_pane_with_border` / `render_layer`).
+                let (cols, rows) = if h.placement.is_full_screen() {
+                    (rect.width, rect.height)
+                } else {
+                    (
+                        rect.width.saturating_sub(2).max(1),
+                        rect.height.saturating_sub(2).max(1),
+                    )
+                };
+                let _ = h.pane.resize(cols, rows);
+            }
         }
     }
 
@@ -284,6 +410,12 @@ impl ViewCompositor {
     /// All overlays (including dismissed ones still on the stack).
     pub fn overlays(&self) -> &[FloatingOverlay] {
         &self.overlays
+    }
+
+    /// Mutable access to the overlay with the given id (e.g. to move the
+    /// selection in a disambiguation popup).
+    pub fn overlay_mut(&mut self, id: &str) -> Option<&mut FloatingOverlay> {
+        self.overlays.iter_mut().find(|o| o.id == id)
     }
 
     /// Whether any overlay is currently visible.

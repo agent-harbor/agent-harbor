@@ -471,7 +471,7 @@ fn render_terminal_content(
     frame: &mut Frame<'_>,
     area: Rect,
     view_model: &mut SessionViewerViewModel,
-    _hit_registry: &mut HitTestRegistry<SessionViewerMouseAction>,
+    hit_registry: &mut HitTestRegistry<SessionViewerMouseAction>,
     theme: &Theme,
 ) {
     let recorded_cols = view_model.display_cols();
@@ -628,6 +628,86 @@ fn render_terminal_content(
         selected_snapshot_line,
         theme,
     );
+
+    // M5 click-to-open: record the terminal geometry so a mouse cell can be
+    // mapped back to an absolute vt100 line/column, then draw the clickable
+    // file-path overlay (hover underline) and register hit zones. Gated on
+    // `click_to_open_enabled`, so when the feature is off this pass is a no-op
+    // and renders byte-identically to before.
+    let scroll_top = if !display_structure.before_task_entry.is_empty() {
+        display_structure.before_task_entry.first_line.as_usize()
+    } else {
+        display_structure.after_task_entry.first_line.as_usize()
+    };
+    view_model.last_terminal_area = terminal_area;
+    view_model.last_scroll_top = scroll_top;
+    if view_model.click_to_open_enabled && !view_model.link_spans.is_empty() {
+        register_link_overlay(
+            frame,
+            terminal_area,
+            scroll_top,
+            view_model,
+            hit_registry,
+            theme,
+        );
+    }
+}
+
+/// Draw the click-to-open file-path overlay (M5) and register hit zones.
+///
+/// For each terminal `LinkSpan` on a currently-visible line, this underlines the
+/// path token (brightening the hovered one) and registers a
+/// [`SessionViewerMouseAction::OpenFileLink`] hit zone (a screen-cell `Rect`
+/// carrying the span index) in the [`HitTestRegistry`]. A click is resolved by
+/// the registry's rect hit-test to the `OpenFileLink(idx)` action; the span's
+/// geometry here is derived the same way the shared `hit_test_terminal` maps a
+/// (line, col) to a span, so the two agree.
+fn register_link_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    scroll_top: usize,
+    view_model: &SessionViewerViewModel,
+    hit_registry: &mut HitTestRegistry<SessionViewerMouseAction>,
+    theme: &Theme,
+) {
+    use ratatui::style::Modifier;
+    let top = scroll_top as u32;
+    let bottom = top + area.height as u32;
+    let max_x = area.x.saturating_add(area.width);
+    let hover = view_model.hover_cell;
+    for (idx, span) in view_model.link_spans.iter().enumerate() {
+        if span.kind != ah_rest_api_contract::link_map::SPAN_TERMINAL {
+            continue;
+        }
+        if span.line < top || span.line >= bottom {
+            continue;
+        }
+        let row = area.y + (span.line - top) as u16;
+        let x = area.x.saturating_add(span.start as u16).min(max_x);
+        let x_end = area.x.saturating_add(span.end as u16).min(max_x);
+        if x_end <= x {
+            continue;
+        }
+        let rect = Rect {
+            x,
+            y: row,
+            width: x_end - x,
+            height: 1,
+        };
+        hit_registry.register(rect, SessionViewerMouseAction::OpenFileLink(idx));
+
+        let hovered = hover.map(|(hc, hr)| hr == row && hc >= x && hc < x_end).unwrap_or(false);
+        let buf = frame.buffer_mut();
+        for cx in x..x_end {
+            if let Some(cell) = buf.cell_mut((cx, row)) {
+                let mut style = cell.style().add_modifier(Modifier::UNDERLINED);
+                if hovered {
+                    style = style.fg(theme.accent).add_modifier(Modifier::BOLD);
+                }
+                cell.set_style(style);
+            }
+        }
+    }
 }
 
 /// Render gutter content for a terminal line with optional snapshot suppression

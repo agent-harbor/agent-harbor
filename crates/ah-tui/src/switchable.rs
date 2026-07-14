@@ -23,15 +23,18 @@
 //!   hit-zone click.
 
 use std::io;
+use std::path::PathBuf;
 
 use ah_domain_types::{AgentUiStyle, SplitMode};
-use ah_mux_ah::overlay::FloatingOverlay;
+use ah_mux_ah::overlay::{FloatingOverlay, centered_overlay_rect};
 use ah_mux_ah::pane::AhPane;
+use ah_rest_api_contract::{LinkSpan, LinkTarget};
 use ratatui::Terminal;
 use ratatui::backend::Backend;
 use ratatui::crossterm::event::KeyEvent;
 use ratatui::layout::Rect;
 
+use crate::click_to_open::{self, EditorPlacement, OpenAction, OpenContext};
 use crate::compositor::{ViewCompositor, ViewRef, ViewSwitcher};
 use crate::settings::{KeyboardOperation, Settings};
 use crate::terminal::TerminalConfig;
@@ -291,7 +294,71 @@ pub struct SwitchableSession {
     /// where **new top-level panes/windows** would be launched; the viewer's own
     /// internal splits/overlays always compose from `ah-mux-ah`.
     outer_backend: String,
+
+    // ── M5: click-to-open-file ───────────────────────────────────────────
+    /// Master toggle (`session-viewer.click-to-open`).
+    click_to_open: bool,
+    /// In-viewer layout for opened files (`session-viewer.file-open-split-mode`).
+    file_open_split_mode: SplitMode,
+    /// Editor placement under an external multiplexer (`editor.placement`).
+    editor_placement: EditorPlacement,
+    /// Editor command template (`editor.open-command`; empty ⇒ derive from
+    /// `editor_program`).
+    editor_open_command: String,
+    /// Editor program (`editor`).
+    editor_program: String,
+    /// Workspace root, used to read opened files for the in-viewer view.
+    workspace_root: Option<PathBuf>,
+    /// Active disambiguation popup state, when one is shown.
+    disambig: Option<DisambigState>,
+    /// Monotonic counter so successive opened-file views get distinct ids.
+    file_open_seq: u32,
+    /// The most recent open action taken (for tests / diagnostics).
+    last_open: Option<LastOpen>,
+    /// A pending external-mux editor launch the outer loop should dispatch (kept
+    /// out of this struct so it stays side-effect free and unit-testable).
+    pending_external_open: Option<ExternalOpen>,
 }
+
+/// State for an active click-to-open disambiguation popup.
+struct DisambigState {
+    /// The ranked candidate targets, in overlay item order.
+    targets: Vec<LinkTarget>,
+}
+
+/// A record of the most recent click-to-open action (for tests / diagnostics).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LastOpen {
+    /// Opened through an external multiplexer.
+    External {
+        backend: String,
+        placement: EditorPlacement,
+        command: Vec<String>,
+        path: String,
+    },
+    /// Opened as an in-viewer `ah-mux-ah` view.
+    InViewer {
+        id: String,
+        path: String,
+        split_mode: SplitMode,
+    },
+}
+
+/// A pending external-mux editor launch for the outer loop to dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalOpen {
+    /// Multiplexer backend name (`tmux`, `zellij`, …).
+    pub backend: String,
+    /// Requested placement.
+    pub placement: EditorPlacement,
+    /// The assembled editor command (argv).
+    pub command: Vec<String>,
+    /// Working directory for the launch (workspace root).
+    pub cwd: Option<PathBuf>,
+}
+
+/// Overlay id of the click-to-open disambiguation popup.
+const DISAMBIG_OVERLAY_ID: &str = "__ah_click_to_open_disambig__";
 
 /// Overlay id of the status-bar view-switcher sub-menu popup.
 const VIEW_SWITCHER_OVERLAY_ID: &str = "__ah_view_switcher__";
@@ -371,6 +438,351 @@ impl SwitchableSession {
             follower_seq: 0,
             follower_split_mode: SplitMode::Auto,
             outer_backend: "ah".to_string(),
+            click_to_open: false,
+            file_open_split_mode: SplitMode::None,
+            editor_placement: EditorPlacement::default(),
+            editor_open_command: String::new(),
+            editor_program: String::new(),
+            workspace_root: None,
+            disambig: None,
+            file_open_seq: 0,
+            last_open: None,
+            pending_external_open: None,
+        }
+    }
+
+    // ── M5: click-to-open configuration ──────────────────────────────────
+
+    /// Enable/disable click-to-open (`session-viewer.click-to-open`). Also
+    /// toggles the overlay/hit-zone pass on the native view model.
+    pub fn set_click_to_open(&mut self, enabled: bool) {
+        self.click_to_open = enabled;
+        self.native.click_to_open_enabled = enabled;
+    }
+
+    /// Whether click-to-open is enabled.
+    pub fn click_to_open_enabled(&self) -> bool {
+        self.click_to_open
+    }
+
+    /// Set the in-viewer file-open layout (`session-viewer.file-open-split-mode`).
+    pub fn set_file_open_split_mode(&mut self, mode: SplitMode) {
+        self.file_open_split_mode = mode;
+    }
+
+    /// Set the external-mux editor placement (`editor.placement`).
+    pub fn set_editor_placement(&mut self, placement: EditorPlacement) {
+        self.editor_placement = placement;
+    }
+
+    /// Set the editor command template (`editor.open-command`).
+    pub fn set_editor_open_command(&mut self, template: impl Into<String>) {
+        self.editor_open_command = template.into();
+    }
+
+    /// Set the editor program name (`editor`).
+    pub fn set_editor_program(&mut self, program: impl Into<String>) {
+        self.editor_program = program.into();
+    }
+
+    /// Set the workspace root used to read opened files for the in-viewer view.
+    pub fn set_workspace_root(&mut self, root: impl Into<PathBuf>) {
+        self.workspace_root = Some(root.into());
+    }
+
+    /// Install the terminal file-link source map (M4 spans) into the native
+    /// view model so clicks can be hit-tested against it.
+    pub fn set_terminal_link_spans(&mut self, spans: Vec<LinkSpan>) {
+        self.native.set_link_spans(spans);
+    }
+
+    /// The number of terminal link spans currently loaded (for tests).
+    pub fn link_span_count(&self) -> usize {
+        self.native.link_spans.len()
+    }
+
+    /// The most recent click-to-open action (for tests / diagnostics).
+    pub fn last_open(&self) -> Option<&LastOpen> {
+        self.last_open.as_ref()
+    }
+
+    /// Take any pending external-mux editor launch the outer loop should
+    /// dispatch. Called by the production loop after a click.
+    pub fn take_pending_external_open(&mut self) -> Option<ExternalOpen> {
+        self.pending_external_open.take()
+    }
+
+    /// Whether a click-to-open disambiguation popup is currently shown.
+    pub fn disambiguation_open(&self) -> bool {
+        self.disambig.is_some()
+            && self
+                .compositor
+                .overlays()
+                .iter()
+                .any(|o| o.id == DISAMBIG_OVERLAY_ID && o.is_visible())
+    }
+
+    /// The [`OpenContext`] assembled from the current click-to-open config.
+    fn open_context(&self) -> OpenContext {
+        OpenContext {
+            backend: self.outer_backend.clone(),
+            placement: self.editor_placement,
+            split_mode: self.file_open_split_mode,
+            open_command: self.editor_open_command.clone(),
+            editor: self.editor_program.clone(),
+        }
+    }
+
+    /// Open the terminal link span at `idx` (into the native model's spans) per
+    /// the configured placement. Returns `true` when an action was taken.
+    pub fn open_link_span(&mut self, idx: usize) -> bool {
+        let span = match self.native.link_spans.get(idx) {
+            Some(s) => s.clone(),
+            None => return false,
+        };
+        let action = click_to_open::resolve_open(&self.open_context(), &span);
+        self.apply_open_action(action)
+    }
+
+    /// Open a single resolved target (used after a disambiguation selection).
+    fn open_target(&mut self, target: &LinkTarget) -> bool {
+        let action = click_to_open::open_action_for_target(&self.open_context(), target);
+        self.apply_open_action(action)
+    }
+
+    /// Apply a decided [`OpenAction`]: dispatch to the external mux (recorded as
+    /// a pending launch for the outer loop), host an in-viewer view, or raise the
+    /// disambiguation popup.
+    fn apply_open_action(&mut self, action: OpenAction) -> bool {
+        match action {
+            OpenAction::ExternalMux {
+                backend,
+                placement,
+                command,
+                path,
+            } => {
+                self.pending_external_open = Some(ExternalOpen {
+                    backend: backend.clone(),
+                    placement,
+                    command: command.clone(),
+                    cwd: self.workspace_root.clone(),
+                });
+                self.last_open = Some(LastOpen::External {
+                    backend,
+                    placement,
+                    command,
+                    path,
+                });
+                true
+            }
+            OpenAction::InViewer {
+                path,
+                line,
+                col,
+                split_mode,
+            } => {
+                let id = self.open_in_viewer(&path, line, col, split_mode);
+                self.last_open = Some(LastOpen::InViewer {
+                    id,
+                    path,
+                    split_mode,
+                });
+                true
+            }
+            OpenAction::Disambiguate { targets } => {
+                if targets.is_empty() {
+                    return false;
+                }
+                self.open_disambiguation(targets);
+                true
+            }
+        }
+    }
+
+    /// Host an opened file as an in-viewer `ah-mux-ah` view laid out per
+    /// `split_mode` (`none` = full-screen, else split), reachable via the
+    /// status-bar view switcher.
+    ///
+    /// Per the spec (Click-To-Open-File §"Editor launching and placement"), the
+    /// in-viewer case **hosts the editor itself**, "running the editor command in
+    /// a new pane's PTY". We assemble the editor command from
+    /// `editor.open-command` / `editor` / `$EDITOR` (with `{file}`/`{line}`/`{col}`
+    /// substitution — the same shared [`click_to_open`] builder the external-mux
+    /// path uses) and [`AhPane::spawn`] it in the pane's PTY, so a real editor
+    /// process runs inside the view. The production loop pumps this pane's PTY and
+    /// routes keystrokes to it while focused. If the spawn fails (or on a platform
+    /// without PTY support) we fall back to a read-only file preview so the view is
+    /// never empty.
+    fn open_in_viewer(
+        &mut self,
+        path: &str,
+        line: Option<u32>,
+        col: Option<u32>,
+        split_mode: SplitMode,
+    ) -> String {
+        self.file_open_seq += 1;
+        let id = format!("file:{}:{}", self.file_open_seq, path);
+        let (cols, rows) = self.file_pane_dims();
+        let mut pane = AhPane::new(id.clone(), cols, rows);
+        let title = match (line, col) {
+            (Some(l), Some(c)) => format!("{path}:{l}:{c}"),
+            (Some(l), None) => format!("{path}:{l}"),
+            _ => path.to_string(),
+        };
+
+        // Assemble the editor command (argv) via the shared builder and run it in
+        // the pane's PTY, mirroring the external-mux command assembly.
+        let template = self.open_context().effective_template();
+        let argv = click_to_open::build_open_command(&template, path, line, col);
+        let cwd = self.workspace_root.clone();
+        let spawned = if argv.is_empty() {
+            false
+        } else {
+            let command = argv.join(" ");
+            pane.spawn(Some(&command), cwd.as_deref(), None).is_ok()
+        };
+
+        if spawned {
+            self.host_interactive_view(id.clone(), title, pane, split_mode)
+        } else {
+            // Fallback: no editor process — show the file content read-only so the
+            // view is never empty (e.g. spawn unsupported / failed).
+            let content = self.file_view_content(path, line, col);
+            pane.terminal_state_mut().process_data(content.as_bytes());
+            self.host_view(id.clone(), title, pane, split_mode)
+        }
+    }
+
+    fn file_pane_dims(&self) -> (u16, u16) {
+        let w = self.last_area.width.max(20);
+        let h = self.last_area.height.saturating_sub(1).max(4);
+        (w, h)
+    }
+
+    /// Build the byte stream shown in the in-viewer file pane. Reads the file
+    /// from the workspace root when available; otherwise shows a header line so
+    /// the view is never empty.
+    fn file_view_content(&self, path: &str, line: Option<u32>, col: Option<u32>) -> String {
+        let loc = match (line, col) {
+            (Some(l), Some(c)) => format!(" :{l}:{c}"),
+            (Some(l), None) => format!(" :{l}"),
+            _ => String::new(),
+        };
+        let mut out = format!("── {path}{loc} ──\r\n");
+        if let Some(root) = &self.workspace_root {
+            if let Ok(text) = std::fs::read_to_string(root.join(path)) {
+                for l in text.lines() {
+                    out.push_str(l);
+                    out.push_str("\r\n");
+                }
+                return out;
+            }
+        }
+        out.push_str("(file content unavailable)\r\n");
+        out
+    }
+
+    /// Raise the disambiguation popup (an `ah-mux-ah` floating overlay) listing
+    /// the candidate targets, expanding from the centre of the surface.
+    fn open_disambiguation(&mut self, targets: Vec<LinkTarget>) {
+        let area = if self.last_area.width == 0 {
+            Rect::new(0, 0, 80, 24)
+        } else {
+            self.last_area
+        };
+        let labels: Vec<String> = targets.iter().map(|t| t.path_str()).collect();
+        let width = labels
+            .iter()
+            .map(|l| l.chars().count() as u16)
+            .max()
+            .unwrap_or(12)
+            .saturating_add(4)
+            .clamp(12, area.width.max(12));
+        let height = (labels.len() as u16 + 2).min(area.height.max(3));
+        let rect = centered_overlay_rect(area, width, height);
+        let overlay =
+            FloatingOverlay::menu(DISAMBIG_OVERLAY_ID, rect, " Open which file? ", labels, 0);
+        self.compositor.remove_overlay(DISAMBIG_OVERLAY_ID);
+        self.compositor.push_overlay(overlay);
+        self.disambig = Some(DisambigState { targets });
+    }
+
+    /// Dismiss the disambiguation popup without opening anything.
+    fn cancel_disambiguation(&mut self) {
+        self.compositor.remove_overlay(DISAMBIG_OVERLAY_ID);
+        self.disambig = None;
+    }
+
+    /// Handle a key while the disambiguation popup is open. Returns `Some` when
+    /// the key was consumed by the popup.
+    fn handle_disambiguation_key(&mut self, key: KeyEvent) -> Option<SwitchKeyOutcome> {
+        use ratatui::crossterm::event::KeyCode;
+        self.disambig.as_ref()?;
+        let op = self.resolve_key_operation(key);
+        match (key.code, op) {
+            (KeyCode::Up, _) | (_, Some(KeyboardOperation::NavigateUp)) => {
+                if let Some(o) = self.compositor.overlay_mut(DISAMBIG_OVERLAY_ID) {
+                    o.select_prev();
+                }
+                Some(SwitchKeyOutcome::Composited)
+            }
+            (KeyCode::Down, _) | (_, Some(KeyboardOperation::NavigateDown)) => {
+                if let Some(o) = self.compositor.overlay_mut(DISAMBIG_OVERLAY_ID) {
+                    o.select_next();
+                }
+                Some(SwitchKeyOutcome::Composited)
+            }
+            (KeyCode::Esc, _) | (_, Some(KeyboardOperation::DismissOverlay)) => {
+                self.cancel_disambiguation();
+                Some(SwitchKeyOutcome::Composited)
+            }
+            (KeyCode::Enter, _) | (_, Some(KeyboardOperation::ActivateCurrentItem)) => {
+                self.activate_disambiguation_selection();
+                Some(SwitchKeyOutcome::Composited)
+            }
+            _ => None,
+        }
+    }
+
+    /// Open the currently-highlighted disambiguation candidate and close the
+    /// popup.
+    fn activate_disambiguation_selection(&mut self) {
+        let selected = self
+            .compositor
+            .overlay_mut(DISAMBIG_OVERLAY_ID)
+            .and_then(|o| o.selected_index())
+            .unwrap_or(0);
+        let target = self.disambig.as_ref().and_then(|d| d.targets.get(selected)).cloned();
+        self.cancel_disambiguation();
+        if let Some(target) = target {
+            self.open_target(&target);
+        }
+    }
+
+    /// Track the mouse position so the hovered file-path link is underlined.
+    /// Returns `true` when a redraw is warranted.
+    pub fn handle_mouse_move(&mut self, col: u16, row: u16) -> bool {
+        if !self.click_to_open || !self.active.is_native() {
+            return false;
+        }
+        let changed = self.native.hover_cell != Some((col, row));
+        self.native.hover_cell = Some((col, row));
+        changed
+    }
+
+    /// Open the first visible terminal file-path link, if any — keyboard parity
+    /// for `keys:activate-current-item` (spec §Keyboard parity). Returns `true`
+    /// when a link was activated.
+    fn activate_current_link(&mut self) -> bool {
+        if !self.click_to_open {
+            return false;
+        }
+        let top = self.native.last_scroll_top as u32;
+        let bottom = top + self.native.last_terminal_area.height as u32;
+        let idx = self.native.link_spans.iter().position(|s| s.line >= top && s.line < bottom);
+        match idx {
+            Some(idx) => self.open_link_span(idx),
+            None => false,
         }
     }
 
@@ -696,6 +1108,61 @@ impl SwitchableSession {
         id
     }
 
+    /// Host an **interactive** in-viewer view (a live editor pane running in its
+    /// own PTY — M5 click-to-open) and add it to the status-bar switcher. The
+    /// production loop pumps the pane's PTY and routes keystrokes/resizes to it
+    /// while focused. Returns the hosted view id.
+    pub fn host_interactive_view(
+        &mut self,
+        id: impl Into<String>,
+        title: impl Into<String>,
+        pane: AhPane,
+        split_mode: SplitMode,
+    ) -> String {
+        let title = title.into();
+        let id = self.compositor.host_interactive_view(id, title.clone(), pane, split_mode);
+        self.switcher.add_view(title, ViewRef::Hosted(id.clone()));
+        id
+    }
+
+    /// Whether a live interactive editor pane currently has focus — the gate the
+    /// production loop uses to route keystrokes to the editor rather than the
+    /// session viewer.
+    pub fn has_interactive_focus(&self) -> bool {
+        self.compositor.has_interactive_focus()
+    }
+
+    /// Non-blockingly drain the interactive hosted panes' PTYs (the M5 editor)
+    /// into their terminal state and reap exited children. Returns the raw
+    /// [`InteractivePumpOutcome`]; the caller decides how to react (the production
+    /// loop redraws on output and closes exited views). A cheap no-op when no
+    /// interactive pane is open, so the read-only follower / no-hosted-view cases
+    /// behave exactly as before.
+    pub fn pump_interactive_panes(&mut self) -> crate::compositor::InteractivePumpOutcome {
+        self.compositor.pump_interactive_panes()
+    }
+
+    /// Pump the interactive editor panes and close any whose child has exited
+    /// (restoring focus to the session view). Returns `true` when a redraw is
+    /// warranted (output was produced or a view closed). This is the convenience
+    /// the production loop calls each PTY-pump tick.
+    pub fn pump_and_reap_editors(&mut self) -> bool {
+        let outcome = self.compositor.pump_interactive_panes();
+        let mut redraw = outcome.had_output;
+        for id in outcome.exited {
+            self.close_hosted_view(&id);
+            redraw = true;
+        }
+        redraw
+    }
+
+    /// Propagate a terminal resize to any live interactive editor panes so their
+    /// PTY tracks the on-screen geometry (`SIGWINCH`). No-op when none are open.
+    pub fn resize_interactive_panes(&mut self, cols: u16, rows: u16) {
+        let area = Rect::new(0, 0, cols, rows);
+        self.compositor.resize_interactive_panes(area);
+    }
+
     /// Host a tool-execution follower pane (`show-sandbox-execution` /
     /// `Ctrl+Shift+T`) — an `ah-mux-ah` pane fed with the recorded follower TTY
     /// bytes — through the **same** compositor as every other view. Splits or
@@ -788,10 +1255,32 @@ impl SwitchableSession {
         key: KeyEvent,
         switch: &mut S,
     ) -> io::Result<SwitchKeyOutcome> {
+        // M5: a click-to-open disambiguation popup captures keys first (arrow
+        // navigation, activate, dismiss) before they reach the primary view.
+        if self.disambig.is_some() {
+            if let Some(outcome) = self.handle_disambiguation_key(key) {
+                return Ok(outcome);
+            }
+        }
+        // M5: when a live interactive editor pane is focused (an in-viewer
+        // click-to-open editor), keystrokes drive the editor's PTY instead of the
+        // session viewer. The user leaves it by quitting the editor (the child
+        // exits, and the loop's PTY pump closes the view and restores focus).
+        if self.compositor.has_interactive_focus() {
+            if let Some(pane) = self.compositor.focused_interactive_pane_mut() {
+                let _ = pane.send_key(&key);
+                return Ok(SwitchKeyOutcome::Composited);
+            }
+        }
         match self.resolve_key_operation(key) {
             Some(KeyboardOperation::ToggleAgentActivityUi) => {
                 self.toggle(switch)?;
                 return Ok(SwitchKeyOutcome::Toggled);
+            }
+            Some(KeyboardOperation::ActivateCurrentItem) if self.active.is_native() => {
+                // Keyboard parity for click-to-open: open the current file link.
+                self.activate_current_link();
+                return Ok(SwitchKeyOutcome::Composited);
             }
             Some(KeyboardOperation::OpenViewSwitcher) => {
                 self.cycle_view_switcher(switch)?;
@@ -864,6 +1353,36 @@ impl SwitchableSession {
         row: u16,
         switch: &mut S,
     ) -> io::Result<SwitchMouseOutcome> {
+        // M5: a click inside an open disambiguation popup selects + opens that
+        // candidate (or dismisses when clicking outside it).
+        if self.disambig.is_some() {
+            if let Some(rect) = self
+                .compositor
+                .overlays()
+                .iter()
+                .find(|o| o.id == DISAMBIG_OVERLAY_ID && o.is_visible())
+                .map(|o| o.area)
+            {
+                // Items begin one row below the top border.
+                let inner_top = rect.y + 1;
+                if col >= rect.x
+                    && col < rect.x + rect.width
+                    && row >= inner_top
+                    && row < rect.y + rect.height.saturating_sub(1)
+                {
+                    let idx = (row - inner_top) as usize;
+                    if let Some(o) = self.compositor.overlay_mut(DISAMBIG_OVERLAY_ID) {
+                        if idx < o.items.len() {
+                            o.select(idx);
+                        }
+                    }
+                    self.activate_disambiguation_selection();
+                } else {
+                    self.cancel_disambiguation();
+                }
+                return Ok(SwitchMouseOutcome::Composited);
+            }
+        }
         // A click on the status-bar view-switcher zone (shown only when the
         // switcher has grown past the two primary views) opens its sub-menu.
         if let Some(zone) = self.switcher_zone {
@@ -890,9 +1409,18 @@ impl SwitchableSession {
             }
             ActiveUi::Native => {
                 if let Some(hit) = self.native_reg.hit_test(col, row) {
-                    if matches!(hit.action, SessionViewerMouseAction::SwitchUi) {
-                        self.toggle(switch)?;
-                        return Ok(SwitchMouseOutcome::Toggled);
+                    match hit.action {
+                        SessionViewerMouseAction::SwitchUi => {
+                            self.toggle(switch)?;
+                            return Ok(SwitchMouseOutcome::Toggled);
+                        }
+                        SessionViewerMouseAction::OpenFileLink(idx) => {
+                            // M5: click on a detected file-path link opens the
+                            // target(s) per the configured placement.
+                            self.open_link_span(idx);
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
+                        _ => {}
                     }
                 }
                 Ok(SwitchMouseOutcome::Native)

@@ -150,6 +150,16 @@ impl FloatingOverlay {
         self.move_selection(-1);
     }
 
+    /// Select the item at `index` (no-op when out of range).
+    pub fn select(&mut self, index: usize) {
+        if index >= self.items.len() {
+            return;
+        }
+        for (i, item) in self.items.iter_mut().enumerate() {
+            item.selected = i == index;
+        }
+    }
+
     fn move_selection(&mut self, delta: isize) {
         if self.items.is_empty() {
             return;

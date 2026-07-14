@@ -101,8 +101,55 @@ pub async fn run_session_viewer(deps: AgentSessionDependencies) -> anyhow::Resul
         deps.show_task_entry,
         Some(native_seed),
         initial_active,
+        deps.terminal_link_spans,
+        deps.workspace_root,
     )
     .await
+}
+
+/// Dispatch an external-multiplexer editor launch decided by a click-to-open
+/// click (Session-Viewer-UI-Extensions M5). New-window placements open a window;
+/// pane/split placements split the current pane. Best-effort — failures (e.g. no
+/// mux server) are logged, not fatal.
+fn dispatch_external_editor_open(open: &crate::switchable::ExternalOpen) {
+    use ah_mux_core::{CommandOptions, Multiplexer, SplitDirection, WindowOptions};
+
+    if open.command.is_empty() {
+        return;
+    }
+    let command_line = open.command.join(" ");
+    let cwd = open.cwd.as_deref();
+    let mux = match ah_mux::multiplexer_by_name(&open.backend) {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!(backend = %open.backend, error = %e, "click-to-open: no mux backend");
+            return;
+        }
+    };
+    let result = if open.placement.is_new_window() {
+        mux.open_window(&WindowOptions {
+            title: Some("editor"),
+            cwd,
+            init_command: Some(&command_line),
+            focus: true,
+            ..WindowOptions::default()
+        })
+        .map(|_| ())
+    } else {
+        let dir = open.placement.split_direction().unwrap_or(SplitDirection::Auto);
+        mux.split_pane(
+            None,
+            None,
+            dir,
+            None,
+            &CommandOptions { cwd, env: None },
+            Some(&command_line),
+        )
+        .map(|_| ())
+    };
+    if let Err(e) = result {
+        tracing::warn!(backend = %open.backend, error = %e, "click-to-open: editor launch failed");
+    }
 }
 
 /// Parameters for running the Agent Activity loop on a separate thread.
@@ -137,6 +184,12 @@ pub struct AgentActivityParams {
     /// Which view is active when the loop starts. Both remain reachable at
     /// runtime via the F4 toggle / footer switch affordance.
     pub initial_active: ActiveUi,
+    /// Terminal file-link source map (Session-Viewer-UI-Extensions M5): the
+    /// `SPAN_TERMINAL` link spans (M4) consumed by the native viewer's
+    /// click-to-open. Empty when no spans are available.
+    pub terminal_link_spans: Vec<ah_rest_api_contract::LinkSpan>,
+    /// Workspace root, used to read files opened in-viewer via click-to-open.
+    pub workspace_root: Option<std::path::PathBuf>,
 }
 
 /// Run the Agent Activity loop. This function is designed to be called from a separate thread.
@@ -158,6 +211,8 @@ pub fn run_agent_activity_on_thread(params: AgentActivityParams) -> anyhow::Resu
         params.sudo_registry,
         params.native_terminal_seed,
         params.initial_active,
+        params.terminal_link_spans,
+        params.workspace_root,
     )
 }
 
@@ -203,6 +258,8 @@ fn run_agent_activity_loop_sync(
     // runtime via the F4 toggle / footer switch affordance.
     native_terminal_seed: Option<Vec<u8>>,
     initial_active: crate::switchable::ActiveUi,
+    terminal_link_spans: Vec<ah_rest_api_contract::LinkSpan>,
+    workspace_root: Option<std::path::PathBuf>,
 ) -> anyhow::Result<()> {
     use crate::switchable::{
         ActiveUi, CrosstermModeSwitch, NativeKeyOutcome, SwitchKeyOutcome, SwitchMouseOutcome,
@@ -263,6 +320,9 @@ fn run_agent_activity_loop_sync(
 
     // Follower-pane split mode from config (Session-Viewer-UI-Extensions M3).
     let follower_split_mode = settings.default_split_mode();
+    // Snapshot the settings for the M5 click-to-open configuration below, before
+    // `settings` is moved into the switchable session.
+    let session_settings = settings.clone();
 
     let mut session = SwitchableSession::new(
         initial_active,
@@ -288,6 +348,25 @@ fn run_agent_activity_loop_sync(
         "session-viewer(M3): selected outer multiplexer backend for new top-level panes"
     );
     session.set_outer_backend(outer_backend);
+
+    // Click-to-open-file configuration (Session-Viewer-UI-Extensions M5).
+    // The native viewer draws the clickable file-path overlay and hit-tests
+    // clicks against the M4 source map; opened files land in the editor (under
+    // an external mux) or as an in-viewer view (built-in `ah`).
+    {
+        let settings = session_settings.clone();
+        session.set_click_to_open(settings.click_to_open());
+        session.set_file_open_split_mode(settings.file_open_split_mode());
+        session.set_editor_placement(settings.editor_placement());
+        session.set_editor_open_command(settings.editor_open_command());
+        session.set_editor_program(settings.editor_program());
+        if let Some(root) = workspace_root.clone() {
+            session.set_workspace_root(root);
+        }
+        if !terminal_link_spans.is_empty() {
+            session.set_terminal_link_spans(terminal_link_spans);
+        }
+    }
 
     // Use crossbeam channels for the main loop (like the dashboard).
     let (tx_input, rx_input) = chan::unbounded::<Event>();
@@ -364,6 +443,25 @@ fn run_agent_activity_loop_sync(
     // Keep the original sender alive (so the receiver never disconnects) even
     // when no ticker thread runs; dropping it here would close the channel.
     let _sudo_tick_keepalive = tx_sudo_tick;
+
+    // Live-PTY pump (Session-Viewer-UI-Extensions M5): an in-viewer click-to-open
+    // opens a real `$EDITOR` process in a hosted pane's PTY. The blocking
+    // `chan::select_biased!` below would never notice the editor's output without
+    // a wakeup, so a lightweight ticker feeds a periodic signal into the select;
+    // on each tick we non-blockingly drain the interactive hosted pane(s) and
+    // close any whose child has exited. The pump is a cheap no-op when no editor
+    // pane is open (the read-only follower / no-hosted-view cases are untouched,
+    // preserving snapshot parity), so it is safe to run unconditionally.
+    let (tx_pty_tick, rx_pty_tick) = chan::unbounded::<()>();
+    {
+        let tx_pty_tick = tx_pty_tick.clone();
+        thread::spawn(move || {
+            while tx_pty_tick.send(()).is_ok() {
+                thread::sleep(Duration::from_millis(16));
+            }
+        });
+    }
+    let _pty_tick_keepalive = tx_pty_tick;
 
     // Handle an Agent Activity message surfaced while the Activity UI is active.
     // Returns `true` when the loop should quit. Kept as a closure-free helper via
@@ -506,10 +604,24 @@ fn run_agent_activity_loop_sync(
                                 | SwitchMouseOutcome::Composited
                                 | SwitchMouseOutcome::Ignored => needs_redraw = true,
                             }
+                            // M5: dispatch any external-mux editor launch decided
+                            // by the click (kept off the switchable session so it
+                            // stays side-effect free / unit-testable).
+                            if let Some(open) = session.take_pending_external_open() {
+                                dispatch_external_editor_open(&open);
+                            }
+                        } else if matches!(mouse.kind, MouseEventKind::Moved) {
+                            // M5: hover-underline the file-path link under the mouse.
+                            if session.handle_mouse_move(mouse.column, mouse.row) {
+                                needs_redraw = true;
+                            }
                         }
                     }
-                    Event::Resize(_width, _height) => {
+                    Event::Resize(width, height) => {
                         let _ = terminal.autoresize();
+                        // M5: keep any live editor pane's PTY in step with the new
+                        // terminal geometry (SIGWINCH).
+                        session.resize_interactive_panes(width, height);
                         needs_redraw = true;
                     }
                     _ => {}
@@ -538,6 +650,15 @@ fn run_agent_activity_loop_sync(
                     if maybe_open_pending_sudo(session.activity_mut(), registry) {
                         needs_redraw = true;
                     }
+                }
+            }
+
+            recv(rx_pty_tick) -> _ => {
+                // M5 live-PTY pump: drain any hosted click-to-open editor pane and
+                // close it (returning focus to the session view) when its child
+                // exits. No-op when no editor pane is open.
+                if session.pump_and_reap_editors() {
+                    needs_redraw = true;
                 }
             }
         }
@@ -594,6 +715,8 @@ async fn run_agent_activity_loop(
     show_task_entry: bool,
     native_terminal_seed: Option<Vec<u8>>,
     initial_active: ActiveUi,
+    terminal_link_spans: Vec<ah_rest_api_contract::LinkSpan>,
+    workspace_root: Option<std::path::PathBuf>,
 ) -> anyhow::Result<()> {
     // Convert tokio mpsc to crossbeam channel via a bridge thread if needed
     let crossbeam_rx = if let Some(rx_live) = live_activity_rx {
@@ -634,6 +757,8 @@ async fn run_agent_activity_loop(
             None, // No sudo broker bridge for the async wrapper
             native_terminal_seed,
             initial_active,
+            terminal_link_spans,
+            workspace_root,
         )
     })
     .await?

@@ -2370,6 +2370,9 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
             // still remains reachable at runtime via the F4 toggle (M2).
             native_terminal_seed: None,
             initial_active: crate::switchable::ActiveUi::Activity,
+            // The ACP interactive path has no workspace-scanned link spans.
+            terminal_link_spans: Vec::new(),
+            workspace_root: None,
         })
     } else {
         None

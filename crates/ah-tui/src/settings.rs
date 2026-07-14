@@ -2223,6 +2223,19 @@ impl Default for KeymapConfig {
     }
 }
 
+/// Parse an `on`/`off` (or boolean) config value into `Option<bool>`.
+fn parse_on_off(value: &serde_json::Value) -> Option<bool> {
+    match value {
+        serde_json::Value::Bool(b) => Some(*b),
+        serde_json::Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "on" | "true" | "yes" | "enabled" => Some(true),
+            "off" | "false" | "no" | "disabled" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Main settings configuration structure
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
@@ -2323,6 +2336,25 @@ pub struct Settings {
 
     /// Record agent session output (default: false)
     pub record_output: Option<bool>,
+
+    // ── Click-to-open-file (Session-Viewer-UI-Extensions M5) ─────────────
+    /// `session-viewer.click-to-open` — master toggle for click-to-open in the
+    /// terminal viewer (default: `on`).
+    pub click_to_open: Option<bool>,
+
+    /// `session-viewer.file-open-split-mode` — in-viewer layout for opened files
+    /// (`none` = full-screen, else split). When unset, inherits
+    /// `default-split-mode`.
+    pub file_open_split_mode: Option<SplitMode>,
+
+    /// `editor.open-command` — command template (`{file}`/`{line}`/`{col}`).
+    pub editor_open_command: Option<String>,
+
+    /// `editor.placement` — where the editor opens under an external mux.
+    pub editor_placement: Option<String>,
+
+    /// `editor` — the editor program name/path.
+    pub editor: Option<String>,
 }
 
 impl Default for Settings {
@@ -2356,6 +2388,12 @@ impl Default for Settings {
             // Sandbox and recording settings default to false for safety
             allow_network: Some(DEFAULT_ALLOW_NETWORK),
             record_output: Some(DEFAULT_RECORD_OUTPUT),
+            // Click-to-open defaults (M5): feature on; layout/editor derived.
+            click_to_open: None,
+            file_open_split_mode: None,
+            editor_open_command: None,
+            editor_placement: None,
+            editor: None,
         }
     }
 }
@@ -2418,6 +2456,42 @@ impl Settings {
             {
                 settings.default_split_mode = Some(split_mode);
             }
+        }
+
+        // Click-to-open-file (Session-Viewer-UI-Extensions M5).
+        // `[session-viewer]` keys: click-to-open / file-open-split-mode.
+        if let Some(sv) = config.json.get("session-viewer").and_then(|v| v.as_object()) {
+            if let Some(v) = sv.get("click-to-open") {
+                settings.click_to_open = parse_on_off(v);
+            }
+            if let Some(v) = sv.get("file-open-split-mode") {
+                if let Ok(mode) = serde_json::from_value::<SplitMode>(v.clone()) {
+                    settings.file_open_split_mode = Some(mode);
+                }
+            }
+        }
+        // `[editor]` keys: the `editor` value may be a plain program string or a
+        // table carrying `open-command` / `placement`.
+        match config.json.get("editor") {
+            Some(serde_json::Value::String(prog)) => settings.editor = Some(prog.clone()),
+            Some(serde_json::Value::Object(ed)) => {
+                if let Some(v) = ed.get("program").and_then(|v| v.as_str()) {
+                    settings.editor = Some(v.to_string());
+                }
+                if let Some(v) = ed.get("open-command").and_then(|v| v.as_str()) {
+                    settings.editor_open_command = Some(v.to_string());
+                }
+                if let Some(v) = ed.get("placement").and_then(|v| v.as_str()) {
+                    settings.editor_placement = Some(v.to_string());
+                }
+            }
+            _ => {}
+        }
+        if let Some(v) = config.json.get("editor.open-command").and_then(|v| v.as_str()) {
+            settings.editor_open_command = Some(v.to_string());
+        }
+        if let Some(v) = config.json.get("editor.placement").and_then(|v| v.as_str()) {
+            settings.editor_placement = Some(v.to_string());
         }
 
         // Extract agent execution defaults from [agent] section if configured
@@ -2544,6 +2618,42 @@ impl Settings {
     /// Get the default split mode, with fallback to None
     pub fn default_split_mode(&self) -> SplitMode {
         self.default_split_mode.unwrap_or(SplitMode::None)
+    }
+
+    /// Whether click-to-open is enabled (`session-viewer.click-to-open`,
+    /// default `on`).
+    pub fn click_to_open(&self) -> bool {
+        self.click_to_open.unwrap_or(true)
+    }
+
+    /// The in-viewer file-open split mode (`session-viewer.file-open-split-mode`),
+    /// inheriting `default-split-mode` when unset.
+    pub fn file_open_split_mode(&self) -> SplitMode {
+        self.file_open_split_mode.unwrap_or_else(|| self.default_split_mode())
+    }
+
+    /// The editor program (`editor`), defaulting to `$EDITOR`/`$VISUAL` then
+    /// `nvim`.
+    pub fn editor_program(&self) -> String {
+        self.editor
+            .clone()
+            .or_else(|| std::env::var("VISUAL").ok())
+            .or_else(|| std::env::var("EDITOR").ok())
+            .unwrap_or_else(|| "nvim".to_string())
+    }
+
+    /// The editor open-command template (`editor.open-command`); empty ⇒ derive
+    /// from [`Self::editor_program`].
+    pub fn editor_open_command(&self) -> String {
+        self.editor_open_command.clone().unwrap_or_default()
+    }
+
+    /// The editor placement (`editor.placement`), defaulting to `new-pane`.
+    pub fn editor_placement(&self) -> crate::click_to_open::EditorPlacement {
+        self.editor_placement
+            .as_deref()
+            .and_then(crate::click_to_open::EditorPlacement::parse)
+            .unwrap_or_default()
     }
 
     /// Get the keymap configuration, with default fallback

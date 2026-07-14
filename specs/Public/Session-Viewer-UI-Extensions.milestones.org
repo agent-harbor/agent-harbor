@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M4 complete — executor-side eager file-link resolution + source-map emission are built and wired into the real recorder pipeline: ah_recorder::link_resolver (WorkspaceIndex basename→paths index honoring ignore rules; LinkResolver filename-first + prefix-filter with cwd/modified/shortest ranking and 0/1/many targets; TerminalLinkScanner with \r re-emission) is installed by PassthroughRecorder::start (link_resolver_root) so RecordingSession::process_pty_event appends terminal link spans as EVENT_TAG_LINK_SPANS RecAgentEvent records into recording.ahr alongside RecData, and the REST executor forwarder emits activity-text link spans (SessionEvent::LinkSpans) onto the events stream (events.ahr + SSE). Link spans replay for free via reconstruct_session_events. The hit-test is implemented twice against the shared source-map contract — Rust (ah_rest_api_contract::link_map, for the M5 TUI) and TypeScript (webui/shared/src/lib/hit-test.ts, for the M6/M8 WebUI) — with a cross-language conformance suite (shared JSON fixtures; the Rust test shells Node to run the real TS module and asserts both agree). The on-demand fallback POST /sessions/:id/resolve-path returns ranked none|unique|ambiguous candidates. WASM was measured and deferred (kept the two-impl + conformance path). Next: M5 — consume the M4 source map in the terminal SessionViewer (clickable overlay, hit zones via HitTestRegistry, editor launch/placement, in-viewer split, disambiguation popup) building on the M3 compositor.
-  :last_updated: 2026-07-13
-  :current_milestone: M5
+  :next_steps: M5 complete — click-to-open-file lands in the terminal SessionViewer: the native viewer consumes the M4 terminal source map (set_link_spans), draws the clickable hover-underline overlay + registers OpenFileLink hit zones (register_link_overlay), and hit-tests clicks via those HitTestRegistry OpenFileLink zones in the REAL SwitchableSession::handle_mouse_click input path (register_link_overlay places each zone rect using the same span→(line,col) mapping the shared ah_rest_api_contract::hit_test_terminal implements; that shared fn backs SessionViewerViewModel::terminal_link_at and the cross-language conformance suite). On click it opens per config via the shared ah_tui::click_to_open builder: an external multiplexer launch (editor.open-command/placement, dispatched by the production loop through ah-cli/editor_mux's new ah host + split placement) or an in-viewer ah-mux-ah view that hosts the editor by spawning the assembled editor command in the pane's PTY (AhPane::spawn), laid out by session-viewer.file-open-split-mode (SplitMode none=full-screen else split) reachable via the M3 status-bar switcher; the production loop runs a live-PTY pump that drains the editor pane, routes keystrokes/resizes to it while focused, and closes it when the child exits; ambiguous spans raise an M3 FloatingOverlay disambiguation popup. The M4 emission is ACTIVATED in production (execute_with_passthrough_api sets the recorder link_resolver_root when session-viewer.click-to-open is on). New tui-testing primitives (send_mouse_move/hover_text, send_mouse_drag, find_text/find_all_text/click_text) drive the real viewer in a PTY. Config keys plumbed through ah-tui Settings + ah-config-types. Next: M6 — WebUI diff-sidebar click-to-open (consumes the same M4 source map + TS hit-test). Prior: M4 complete — executor-side eager file-link resolution + source-map emission are built and wired into the real recorder pipeline: ah_recorder::link_resolver (WorkspaceIndex basename→paths index honoring ignore rules; LinkResolver filename-first + prefix-filter with cwd/modified/shortest ranking and 0/1/many targets; TerminalLinkScanner with \r re-emission) is installed by PassthroughRecorder::start (link_resolver_root) so RecordingSession::process_pty_event appends terminal link spans as EVENT_TAG_LINK_SPANS RecAgentEvent records into recording.ahr alongside RecData, and the REST executor forwarder emits activity-text link spans (SessionEvent::LinkSpans) onto the events stream (events.ahr + SSE). Link spans replay for free via reconstruct_session_events. The hit-test is implemented twice against the shared source-map contract — Rust (ah_rest_api_contract::link_map, for the M5 TUI) and TypeScript (webui/shared/src/lib/hit-test.ts, for the M6/M8 WebUI) — with a cross-language conformance suite (shared JSON fixtures; the Rust test shells Node to run the real TS module and asserts both agree). The on-demand fallback POST /sessions/:id/resolve-path returns ranked none|unique|ambiguous candidates. WASM was measured and deferred (kept the two-impl + conformance path). Next: M5 — consume the M4 source map in the terminal SessionViewer (clickable overlay, hit zones via HitTestRegistry, editor launch/placement, in-viewer split, disambiguation popup) building on the M3 compositor.
+  :last_updated: 2026-07-14
+  :current_milestone: M6
   :executive_summary: Planned: extend the session viewer into a switchable multi-view surface — runtime native-TUI/Activity switch with AHR catch-up, one consolidated AH-multiplexer compositor for splits/popups/panes, click-to-open-file (TUI + WebUI) with executor-side path resolution, and a WebUI xterm.js live terminal.
   :END:
 
@@ -469,7 +469,7 @@
 
 ** M5: Click-to-open-file in the terminal SessionViewer
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :depends_on: M3 M4
    :END:
@@ -478,24 +478,60 @@
     - [x] Behavior specified: editor launching + placement, in-viewer split
       fallback, and disambiguation in Click-To-Open-File.md; config keys in
       Configuration.md ([editor].open-command/placement, session-viewer.*).
-    - [ ] Consume the M4 source map to draw the clickable overlay (hover underline
-      + footer hint) and register hit zones in the SessionViewer (=HitTestRegistry=
-      in =viewer.rs=) via the shared hit-test module; keyboard parity via
-      =keys:activate-current-item=. No per-click server round-trip.
-    - [ ] On click: take the target(s) from the map span and open per
+    - [x] Consume the M4 source map to draw the clickable overlay (hover underline)
+      and register hit zones in the SessionViewer (=HitTestRegistry= in
+      =viewer.rs=/=session_viewer.rs=); keyboard parity via
+      =keys:activate-current-item=. No per-click server round-trip. Implemented as
+      the =register_link_overlay= render pass (=view/session_viewer.rs=) that
+      registers a =SessionViewerMouseAction::OpenFileLink(idx)= hit-zone rect per
+      visible span, routed through the production
+      =SwitchableSession::handle_mouse_click= native arm; the click is resolved by
+      the =HitTestRegistry= rect hit-test (each rect is placed with the same
+      span→(line,col) geometry the shared =hit_test_terminal= implements, which
+      also backs =SessionViewerViewModel::{terminal_link_at,cell_to_terminal_pos}=
+      and the cross-language conformance suite). =set_link_spans= loads the M4
+      source map. The M4 emission is
+      **activated** in the real recording path: =execute_with_passthrough_api= sets
+      the recorder's =link_resolver_root= to the workspace root when
+      =session-viewer.click-to-open= is on, so a real session produces
+      =EVENT_TAG_LINK_SPANS= records; the post-record viewer additionally scans the
+      recorded terminal (=scan_recorded_terminal_links=) to feed the viewer's
+      spans.
+    - [x] On click: take the target(s) from the map span and open per
       =editor.placement= using =editor.open-command= — through the active external
       multiplexer (new pane / new window / existing editor) via the extended
-      =editor_mux.rs= (add =ah= backend + split placement).
-    - [ ] When under =ah-mux-ah= or no multiplexer, open the file as an in-viewer
-      view (M3) laid out by =session-viewer.file-open-split-mode= (the reused
-      =SplitMode=: =none= = full-screen, else split), reachable via the status-bar
-      view switcher; pass =line=/=col= to the editor command.
-    - [ ] Ambiguous resolution opens a disambiguation popup (M3); zero matches
-      show a brief toast; =session-viewer.click-to-open = off= disables the
-      feature.
-    - [ ] Build the new =tui-testing= primitives needed to E2E this on the real
-      viewer: **mouse move / hover** (and button-held **drag**) and
-      **content-addressed clicking** (=find_text(substr)= -> cell coords,
+      =editor_mux.rs= (added =ah= host + split placement) and the shared
+      =ah_tui::click_to_open= command/placement builder. The switchable session
+      records a pending external launch that the production loop dispatches
+      (=dispatch_external_editor_open=). Substitutes ={file}=/={line}=/={col}=.
+    - [x] When under =ah-mux-ah= or no multiplexer, open the file as an in-viewer
+      view (M3) that **hosts the editor in the pane's PTY** (spec: "running the
+      editor command in a new pane's PTY"): =open_in_viewer= assembles the editor
+      command from =editor.open-command=/=editor=/=$EDITOR= via the same shared
+      =click_to_open= builder as the external-mux path and =AhPane::spawn=s it in
+      the pane, hosted via =SwitchableSession::host_interactive_view=. The layout
+      reuses =session-viewer.file-open-split-mode= (the reused =SplitMode=: =none= =
+      full-screen, else split), reachable via the status-bar view switcher;
+      =line=/=col= are substituted into the editor command. The production loop
+      (=run_agent_activity_loop_sync=) runs a live-PTY pump
+      (=pump_and_reap_editors=, on a 16ms ticker) that non-blockingly drains the
+      editor pane and redraws, routes keystrokes to it via =pane.send_key= while it
+      is the focused interactive view (=has_interactive_focus=), propagates terminal
+      resizes (=resize_interactive_panes= → =pane.resize=/SIGWINCH), and closes the
+      view (=close_hosted_view=, restoring focus to the session view) when the child
+      exits. The read-only M3 follower pane and the no-hosted-view case are
+      untouched (the pump/routing are gated on interactive views), preserving
+      snapshot parity. A read-only file preview is used only as a spawn-failure /
+      non-PTY-platform fallback. =AhPane::spawn= now sets the master PTY
+      non-blocking so the pump honors its non-blocking contract.
+    - [x] Ambiguous resolution opens a disambiguation popup (M3
+      =push_overlay=/=FloatingOverlay=) whose selection opens the chosen target;
+      zero-target text is not a link; =session-viewer.click-to-open = off= disables
+      the feature.
+    - [x] Build the new =tui-testing= primitives needed to E2E this on the real
+      viewer: **mouse move / hover** (=send_mouse_move=/=hover_text=) and
+      button-held **drag** (=send_mouse_drag=) and **content-addressed clicking**
+      (=find_text(substr)= / =find_all_text= -> cell coords,
       =click_text(substr[, occurrence])=) on top of the existing vt100
       =screen()=/=send_mouse_click=. These are reused by M2, M7, and M8 parity
       tests.
@@ -503,31 +539,49 @@
 *** Verification
     - test_name: test_click_to_open_builds_editor_command_per_placement
       description: The editor-launch command is assembled correctly for existing/new-pane/new-window/split placements with file/line/col substitution.
-      status: pending
+      status: passing
+      file: crates/ah-tui/tests/click_to_open.rs
     - test_name: test_click_to_open_uses_external_mux_when_present
-      description: Under tmux/zellij the file opens via the external multiplexer backend, not the in-viewer split.
-      status: pending
+      description: Under tmux/zellij the file opens via the external multiplexer backend, not the in-viewer split. Drives the real SwitchableSession click path (rendered TestBackend + handle_mouse_click), asserting a pending external launch for tmux and an in-viewer host for the built-in ah mux.
+      status: passing
+      file: crates/ah-tui/tests/click_to_open.rs
     - test_name: test_click_to_open_in_viewer_respects_file_open_split_mode
       description: With no external multiplexer, the file opens per file-open-split-mode — a split (auto/horizontal/vertical) or a full-screen view (none) reachable via the status-bar switcher.
-      status: pending
+      status: passing
+      file: crates/ah-tui/tests/click_to_open.rs
+    - test_name: test_click_to_open_in_viewer_spawns_editor_command_in_pane_pty
+      description: Proves the in-viewer open hosts a LIVE editor process in the pane's PTY (not read-only static text). Points editor.open-command at a deterministic stand-in that prints a unique marker, drives the real SwitchableSession click path, pumps the pane's PTY (pump_interactive_panes), and asserts the marker — produced by the spawned command — appears both in the pane's terminal state and in the rendered full-screen hosted view.
+      status: passing
+      file: crates/ah-tui/tests/click_to_open.rs
     - test_name: test_click_to_open_ambiguous_opens_disambiguation_popup
-      description: An ambiguous resolution opens the candidate popup and selecting one opens that file.
-      status: pending
+      description: An ambiguous resolution opens the candidate popup (M3 FloatingOverlay via push_overlay) and selecting one (arrow+enter) opens that file in-viewer.
+      status: passing
+      file: crates/ah-tui/tests/click_to_open.rs
     - test_name: test_tui_testing_mouse_move_and_click_text_primitives
-      description: tui-testing gains mouse move/hover/drag and content-addressed click_text/find_text; unit tests drive a known TUI and assert hover and click-by-content land on the right cells.
-      status: pending
+      description: tui-testing gains mouse move/hover/drag and content-addressed click_text/find_text; the test drives the real mouse-echo guest in a PTY and asserts hover and click-by-content land on the right cells (the guest echoes the decoded cell back).
+      status: passing
+      file: crates/tui-testing/tests/mouse_primitives_test.rs
     - test_name: e2e_click_file_path_opens_editor_in_session_viewer
-      description: tui-testing spawns the real viewer running a real agent (scenario-driven, LLM mocked) that prints a file path; clicking it opens the resolved file in the editor via the active placement (split and full-screen), asserted against the PTY render. Matrix across agents.
-      status: pending
+      description: tui-testing spawns the REAL production session-viewer loop (run_session_viewer → SwitchableSession) in a PTY, seeded with an agent line citing a workspace file and the REAL M4 link-scanner source map; the new click_text primitive clicks the path and the resolved file opens in-viewer (file-open-split-mode none full-screen) by SPAWNING the editor command in the hosted pane's PTY. editor.open-command is a deterministic stand-in editor (=cat {file}= then a blocking =cat= to hold the view like a real editor), so the asserted on-screen file content is produced by the spawned process running in the pane's PTY — driven by the production loop's live-PTY pump — proving the full chain emission→span→hit zone→spawn→render. A real interactive $EDITOR (nvim/etc.) in a headless PTY is fragile, so the stand-in stands in for it; external-mux launch placement is covered by the command-assembly/external-mux unit tests.
+      status: passing
+      file: crates/ah-tui/tests/e2e_click_to_open.rs
 
 *** Key Source Files
-    - crates/ah-tui/src/viewer.rs - HitTestRegistry click zones for file paths
-    - crates/ah-cli/src/editor_mux.rs - editor-in-mux dispatch to extend (ah backend + split placement)
-    - crates/ah-cli/src/editor.rs - SupportedEditor launch plans
-    - crates/ah-config-types/src/ui.rs - config keys (file-open-split-mode / view-switcher / click-to-open; default_split_mode)
+    - crates/ah-tui/src/click_to_open.rs - shared editor-command/placement builder + open-action decision (EditorPlacement / build_open_command / resolve_open)
+    - crates/ah-tui/src/switchable.rs - production click→open path: OpenFileLink click dispatch, in-viewer open_in_viewer that spawns the editor in the pane's PTY (host_interactive_view), pump_interactive_panes/pump_and_reap_editors + resize_interactive_panes + keystroke routing (has_interactive_focus), disambiguation FloatingOverlay, pending external launch, hover tracking
+    - crates/ah-tui/src/compositor.rs - HostedView.interactive flag + host_interactive_view; live-PTY pump (pump_interactive_panes / InteractivePumpOutcome), focused_interactive_pane_mut, resize_interactive_panes
+    - crates/ah-mux-ah/src/pane.rs - AhPane::spawn sets the master PTY non-blocking so the pump's read_and_process honors its non-blocking contract (reused: spawn/read_and_process/write/resize/check_child_status)
+    - crates/ah-tui/src/view/session_viewer.rs - register_link_overlay render pass (hover underline + OpenFileLink hit zones)
+    - crates/ah-tui/src/view_model/session_viewer_model.rs - link_spans store + set_link_spans / terminal_link_at / cell_to_terminal_pos + OpenFileLink action + SESSION_VIEWER_MODE ActivateCurrentItem
+    - crates/ah-tui/src/agent_session_loop.rs - loop wiring: click-to-open config, mouse-move forwarding, dispatch_external_editor_open, live-PTY pump ticker (pump_and_reap_editors) + resize propagation to the hosted editor pane
+    - crates/ah-tui/src/record.rs - M4 emission activation (execute_with_passthrough_api link_resolver_root) + scan_recorded_terminal_links for the post-record viewer
+    - crates/ah-tui/src/settings.rs - config plumbing (click_to_open / file_open_split_mode / editor_open_command / editor_placement / editor)
+    - crates/ah-cli/src/editor_mux.rs - editor-in-mux dispatch extended (ah host + split placement via split_pane)
+    - crates/ah-config-types/src/ui.rs - config keys (SessionViewer.click-to-open/file-open-split-mode/view-switcher; editor-open-command/editor-placement)
     - crates/ah-domain-types/src/task.rs - SplitMode enum reused for file-open layout
-    - crates/tui-testing/src/runner.rs - tui-testing harness for real-PTY click-to-open E2E
-    - tests/scenarios - scenario files driving real-agent click-to-open E2E
+    - crates/tui-testing/src/runner.rs - new primitives: send_mouse_move / send_mouse_drag / find_text / find_all_text / click_text / hover_text
+    - crates/tui-testing/src/tools/mouse_echo.rs - mouse-echo guest validating the new primitives
+    - crates/ah-tui/src/bin/click_to_open_harness.rs - real-viewer E2E harness (runs the production loop with real M4 spans)
 
 ** M6: Click-to-open-file in the WebUI diff sidebar
    :PROPERTIES:
