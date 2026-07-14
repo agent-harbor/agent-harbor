@@ -215,10 +215,11 @@ XVFB_PID=$!
 # Set the display for child processes
 export DISPLAY=":$DISPLAY_NUM"
 
-# WezTerm honors WEZTERM_UNIX_SOCKET for its mux-server endpoint. Give every
-# wrapper invocation a private socket without changing XDG_RUNTIME_DIR, which
-# is also the discovery namespace for unrelated services such as AgentFS.
-# This removes the need for a destructive, user-wide startup cleanup.
+# WezTerm honors WEZTERM_UNIX_SOCKET for its mux-server endpoint, but still
+# takes a singleton pid-file lock below XDG_RUNTIME_DIR. Give WezTerm both a
+# private socket and a private child-only runtime namespace without changing
+# the wrapper's XDG_RUNTIME_DIR, which is also the discovery namespace for
+# unrelated services such as AgentFS.
 _runtime_parent="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}"
 if [[ ! -d "$_runtime_parent" ]] || [[ ! -w "$_runtime_parent" ]]; then
   _runtime_parent="${TMPDIR:-/tmp}"
@@ -227,13 +228,14 @@ XVFB_WEZTERM_RUNTIME_DIR=$(mktemp -d "${_runtime_parent%/}/agent-harbor-xvfb-wez
 chmod 700 "$XVFB_WEZTERM_RUNTIME_DIR"
 XVFB_WEZTERM_UNIX_SOCKET="$XVFB_WEZTERM_RUNTIME_DIR/srv.sock"
 export WEZTERM_UNIX_SOCKET="$XVFB_WEZTERM_UNIX_SOCKET"
+export WEZTERM_TEST_RUNTIME_ROOT="$XVFB_WEZTERM_RUNTIME_DIR"
 
 # Detached wezterm-mux-server processes outlive the command that spawned them.
 # On Linux, /proc preserves the environment with which each process started,
 # so the private socket is a reliable ownership boundary. Never use a global
 # pkill here: nested wrappers run concurrently with ah-mux tests.
 cleanup_owned_wezterm_mux_servers() {
-  local pid process_socket
+  local pid process_socket process_runtime_root
   local -a owned_pids=()
 
   while read -r pid; do
@@ -241,7 +243,10 @@ cleanup_owned_wezterm_mux_servers() {
     [[ -r "/proc/$pid/environ" ]] || continue
     process_socket=$(tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null |
       sed -n 's/^WEZTERM_UNIX_SOCKET=//p' | tail -n 1)
-    if [[ "$process_socket" == "$XVFB_WEZTERM_UNIX_SOCKET" ]]; then
+    process_runtime_root=$(tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null |
+      sed -n 's/^WEZTERM_TEST_RUNTIME_ROOT=//p' | tail -n 1)
+    if [[ "$process_socket" == "$XVFB_WEZTERM_UNIX_SOCKET" ||
+      "$process_runtime_root" == "$XVFB_WEZTERM_RUNTIME_DIR" ]]; then
       owned_pids+=("$pid")
     fi
   done < <(pgrep -x wezterm-mux-ser 2>/dev/null || true)

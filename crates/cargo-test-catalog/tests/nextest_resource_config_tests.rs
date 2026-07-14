@@ -1686,6 +1686,7 @@ time.sleep(60)
     fs::create_dir(&protected_runtime).expect("create protected WezTerm runtime");
     let protected_socket = protected_runtime.join("srv.sock");
     let owned_pid_file = temp.path().join("owned-wezterm.pid");
+    let runtime_evidence_file = temp.path().join("wezterm-runtime.txt");
 
     // This process represents a WezTerm server owned by a sibling test. Its
     // process name deliberately matches Linux's 15-byte comm truncation for
@@ -1714,6 +1715,10 @@ time.sleep(60)
 python3 -c "$AH_FAKE_WEZTERM_MUX_SERVER" >/dev/null 2>&1 &
 owned_pid=$!
 printf '%s\n' "$owned_pid" >"$1"
+printf '%s\n' "$WEZTERM_TEST_RUNTIME_ROOT" >"$2"
+printf 'wezterm-test-runtime-root=%s xdg-runtime=%s\n' "$WEZTERM_TEST_RUNTIME_ROOT" "${XDG_RUNTIME_DIR:-}"
+test -d "$WEZTERM_TEST_RUNTIME_ROOT"
+test "$WEZTERM_TEST_RUNTIME_ROOT" != "${XDG_RUNTIME_DIR:-}"
 for _ in {1..100}; do
   if [[ "$(cat "/proc/$owned_pid/comm" 2>/dev/null)" == "wezterm-mux-ser" ]]; then
     exit 0
@@ -1725,6 +1730,7 @@ exit 1
             "bash",
         ])
         .arg(&owned_pid_file)
+        .arg(&runtime_evidence_file)
         .env("AH_FAKE_WEZTERM_MUX_SERVER", FAKE_WEZTERM_MUX_SERVER)
         .output();
     let log = write_xvfb_cleanup_log(&root, &wrapper_output);
@@ -1734,6 +1740,10 @@ exit 1
         .and_then(|raw| raw.trim().parse::<u32>().ok());
     let owned_process_stopped = owned_pid.map(wait_for_linux_process_exit).unwrap_or(false);
     let protected_process_survived = matches!(protected.try_wait(), Ok(None));
+    let wezterm_runtime_root = fs::read_to_string(&runtime_evidence_file)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
 
     // Always clean up both fixtures before evaluating assertions. This keeps a
     // failing regression test from leaving a fake daemon behind on the host.
@@ -1760,6 +1770,17 @@ exit 1
     assert!(
         protected_process_survived,
         "WezTerm mux server on another socket must survive; log={}",
+        log.display()
+    );
+    assert!(
+        !wezterm_runtime_root.is_empty(),
+        "wrapper must export a child-only WezTerm runtime root; log={}",
+        log.display()
+    );
+    assert_ne!(
+        std::env::var("XDG_RUNTIME_DIR").unwrap_or_default(),
+        wezterm_runtime_root,
+        "wrapper must preserve the parent XDG runtime namespace; log={}",
         log.display()
     );
 }
