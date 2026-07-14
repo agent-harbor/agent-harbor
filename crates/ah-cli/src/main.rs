@@ -413,6 +413,7 @@ async fn main() -> Result<()> {
             },
             AgentCommands::Command { ref subcommand } => match subcommand {
                 ah_cli::agent::command::CommandCommands::SwitchOs(args) => args.clone().run().await,
+                ah_cli::agent::command::CommandCommands::Message(args) => args.clone().run().await,
             },
             AgentCommands::Status(ref args) => args.clone().run().await,
             AgentCommands::StaticSupervise(ref args) => args.clone().run(),

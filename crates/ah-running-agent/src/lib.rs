@@ -28,10 +28,12 @@
 //! See `specs/Public/RunningAgent.md` for the design rationale and SC32 in
 //! `specs/Public/AH-Server-Consolidation.plan.org` for the rollout plan.
 
+pub mod cross_agent;
 pub mod mock;
 pub mod remote;
 pub mod session;
 
+pub use cross_agent::{CrossAgentReply, ReplyOutcome, deliver_to_agent, park_and_await_reply};
 pub use session::{
     Session, SessionDeliveryOutcome, SessionIdentity, SessionInbox, SessionLifecycleSink,
     SessionRegistry, SessionResumer,

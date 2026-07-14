@@ -216,7 +216,7 @@
 
 ** M3: Cross-Agent and Human Messaging
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M2
    :related_spec: [[file:Cross-Agent-Messaging.md][Cross-Agent and Human Messaging]]
    :END:
@@ -244,32 +244,70 @@
       paraphrase is Manager-invocation work, consumed outside this milestone.
 
 *** Deliverables
-    - [ ] =ah agent command message <recipient> --message <TEXT> [--await] [--category <cat>]= CLI command (agents are prompted to run it, per the CLI-first convention; program-writing/Manager modes use the Task-Orchestration-SDK equivalent — no bespoke function-call tool). =<recipient>= is a directory descriptor (capability / responsibility / role / id).
-    - [ ] Recipient directory resolving descriptors through existing sources: task session DAG, executor capability advertisement (Executor-Enrollment §6.8), org-context roles/responsibilities, and registered standing/service agents — no parallel registry of truth.
-    - [ ] Agent-recipient delivery via =Session::deliver(from: kind:"agent")= (resume dormant, or start a standing service); human-recipient delivery via Notification Routing with the reply routed back as an attributed participant.
-    - [ ] Request/response: =--await= parks the sender on the outstanding request (Session-Lifecycle Dormant-awaiting-input) with a correlation id and timeout/autonomy fallback.
-    - [ ] Policy: messaging scoped to org-context request categories; under-granted sends recorded + routed to an approver/Manager; human / production-owning recipients default to the approval (advisory) gate; per-session budget + depth/fan-out cap; cross-boundary senders framed untrusted; full audit on both sides.
-    - [ ] Scenario-format events: =agentMessageSend= (agent → recipient, with =to=/=await=/=category=/=advisory=) and =humanReply= (recipient reply returns attributed); drive real delivery + Notification Routing under test.
+    - [X] =ah agent command message <recipient> --message <TEXT> [--await] [--category <cat>] [--advisory]= CLI command in the =ah agent command= namespace (no bespoke function-call tool). Parses the descriptor (capability / responsibility / role / id), resolves the active session from the environment, builds a correlated request, and dispatches through a =MessageDispatcher= seam (production =HttpMessageDispatcher= POSTs to the per-session cross-agent endpoint). (=crates/ah-cli/src/agent/command.rs=; wired into =crates/ah-cli/src/main.rs=.) The server-side =POST /api/v1/sessions/{id}/messages= handler is an Outstanding Task.
+    - [X] Recipient directory + addressing as a pure, unit-testable resolver over the *existing* source vocabularies — no parallel registry: =by_capability= matches =ah_domain_types::executor_features::FeatureDescriptor= (the executor capability-advertisement vocabulary, Executor-Enrollment §6.8); =by_responsibility= / =by_role= / =by_id= match standing/service agents, task-DAG peers, and org members. (=parse_recipient= / =Directory::resolve= in =crates/ah-rest-api-contract/src/cross_agent_messaging.rs=.) *Populating* the =Directory= from the live systems (querying =GET /tasks/{id}/sessions=, the executor-features store, and an org-context source) is an Outstanding Task.
+    - [X] Agent-recipient delivery via =Session::deliver_as(from: kind:"agent")= — the =PeerAgent= seam M2 flagged, realized in =deliver_to_agent= (=crates/ah-running-agent/src/cross_agent.rs=; =peer_agent_sender= in the contract). Human-recipient delivery via Notification Routing: =human_message_request= builds the real =NewNotification= dispatched through a real =ah-notification-routing= =Sink=, and the reply returns as an attributed =ChannelParticipant= via =Session::deliver_as= (=crates/ah-rest-server/src/cross_agent_human.rs=). Wiring the DB-backed =BasicNotificationRouter.publish_and_await= into the server handler is an Outstanding Task.
+    - [X] Request/response: =--await= parks the sender on the outstanding request (Session-Lifecycle Dormant-awaiting-input) keyed by a =correlation_id=, resumed by the correlated reply; a timeout runs the autonomy fallback rather than hanging. (=park_and_await_reply= / =resolve_await_timeout=.)
+    - [X] Policy: messaging scoped to org-context request categories; under-granted sends held + routed to an approver/Manager; human / production-owning recipients default to the approval gate; per-session budget + depth/fan-out caps reject runaways; cross-boundary senders framed untrusted; audit records on both sides. (=evaluate_message_policy= / =CrossAgentAuditRecord= in the contract.) Consuming a real =.ah/org/= grant set (the org-context parser does not yet exist) is an Outstanding Task — the policy takes the granted-category set as an input.
+    - [X] Scenario-format events =agentMessageSend= (=to= / =await= / =category= / =advisory=) and =humanReply= (=replyTo=), added as new =TimelineEvent= variants; driven through the real resolver + policy + attributed delivery + park/resume in an E2E harness. (=crates/ah-scenario-format/src/model.rs=.)
 
 *** Verification
     - test_name: e2e_scenario_agent_messages_resource_agent_and_gets_reply
-      description: A scenario where the agent runs `agentMessageSend to: os=windows --await` and a peer agent replies; the reply returns to the requester attributed, exercised end-to-end via the scenario harness.
-      status: pending
+      description: A scenario where the agent runs `agentMessageSend to: os=windows --await` and a peer agent replies; the reply returns to the requester attributed, exercised end-to-end (real directory resolution, policy, attributed delivery, and park/resume).
+      status: passing
+      file: crates/ah-running-agent/tests/scenario_cross_agent_messaging.rs
     - test_name: test_message_delivered_attributed_to_agent_recipient
-      description: A message to a resource agent reaches it with a [from: <sender> (agent)] header (resuming/starting it) and is recorded on both sessions.
-      status: pending
+      description: A message to a resource agent reaches it with a [from: <sender> (agent)] header (via the real Session::deliver_as PeerAgent path) and is recorded on both sessions (recipient roster + requester audit).
+      status: passing
+      file: crates/ah-running-agent/tests/cross_agent_messaging.rs
     - test_name: test_recipient_resolved_by_capability_and_responsibility
-      description: `os=windows` resolves to an agent on an executor advertising that feature; a responsibility label resolves to the owning agent; unreachable or unauthorized recipients are absent from the resolved list.
-      status: pending
+      description: `os=windows` resolves to reachable agents on executors advertising that feature; a responsibility label resolves to the owning standing agent; a role resolves to the person; unreachable or non-matching recipients are absent from the resolved list.
+      status: passing
+      file: crates/ah-rest-api-contract/tests/cross_agent_messaging_m3.rs
     - test_name: test_message_to_human_routes_via_notification_and_reply_returns
-      description: A policy-permitted message to a person is delivered via Notification Routing and their reply returns to the sender as an attributed participant.
-      status: pending
+      description: A policy-permitted message to a person is delivered via a real Notification-Routing Sink and their reply returns to the sender as an attributed ChannelParticipant through Session::deliver_as.
+      status: passing
+      file: crates/ah-rest-server/tests/cross_agent_human_m3.rs
     - test_name: test_message_policy_and_approval_gate_enforced
-      description: An under-granted category send is held and routed to an approver/Manager; a human/production recipient's message enters the approval queue; budget/loop caps reject runaway chains.
-      status: pending
+      description: An under-granted category send is held and routed to the Manager; a human/production recipient's message enters the approval gate; budget/loop caps reject runaway chains; a cross-boundary send is framed untrusted.
+      status: passing
+      file: crates/ah-rest-api-contract/tests/cross_agent_messaging_m3.rs
     - test_name: test_await_parks_sender_until_reply_or_timeout
       description: With --await the sender parks and resumes on the correlated reply; a timeout triggers the autonomy fallback rather than hanging.
-      status: pending
+      status: passing
+      file: crates/ah-running-agent/tests/cross_agent_messaging.rs
+
+*** Outstanding Tasks
+    The pure directory/addressing/policy layer, the runtime delivery + await seams,
+    the human Notification-Routing bridge, the CLI command, and the scenario events
+    are all implemented with real, green tests. What remains is the **server
+    integration** that binds these to live data — the pieces that need running-server
+    / DB access the pure, unit-testable layers deliberately do not embed:
+
+    - **Server-side cross-agent endpoint.** =POST /api/v1/sessions/{id}/messages= — the
+      handler that receives the CLI's =CrossAgentRequest=, populates the =Directory=
+      from live sources, runs =evaluate_message_policy=, and dispatches. The CLI client
+      (=HttpMessageDispatcher=) is complete and POSTs to it; the handler itself is not
+      built (mirrors how =switch-os= stops at a documented server seam).
+    - **Directory population from live systems.** =Directory::resolve= is real and
+      tested, but nothing yet snapshots it from =GET /tasks/{id}/sessions= (task-DAG
+      peers), the =ah-local-db= executor-features store (=find_executors_by_feature=),
+      and an org-context source. The resolver consumes those snapshots; the population
+      glue is the seam.
+    - **Org-context grant source.** =evaluate_message_policy= takes the granted
+      request-category set as an input. The =.ah/org/= parser (=org.toml= roles,
+      grants, request categories, escalation chains — [[file:Organizational-Context.md][Organizational Context]]) does **not exist yet** (spec-only), so the grant
+      set is supplied by the caller. Building that parser + wiring it as the grant
+      source is deferred to the Organizational-Context track.
+    - **DB-backed notification dispatch + await.** The human bridge builds the real
+      =NewNotification= and the tests dispatch it through a real =Sink=; wiring the
+      persistent =BasicNotificationRouter.publish_and_await= (which needs the
+      notification store's Postgres) into the server handler, and driving the parked
+      requester's resume from the notification response, is the remaining glue.
+    - **Under-granted / advisory approval routing to the real queue.** The policy
+      *decides* HoldForApproval and names the approver/Manager route; delivering the
+      held proposal into the moderated-driving approval queue is M9 work
+      (=Session-Sharing.md= §"Moderated Driving"), consumed there.
 
 ** M4: Read-Only Viewer Runtime
    :PROPERTIES:

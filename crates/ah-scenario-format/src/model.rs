@@ -536,6 +536,15 @@ pub struct ScenarioParticipant {
     /// The AH user id this participant maps to, when known.
     #[serde(default)]
     pub ah_user_id: Option<String>,
+    /// Cross-Agent-Messaging M3: a resource/capability or responsibility this
+    /// participant owns (e.g. `os=windows`, `staging-deploy`), used to resolve
+    /// it as a cross-agent recipient.
+    #[serde(default)]
+    pub responsibility: Option<String>,
+    /// Cross-Agent-Messaging M3: the org-context role this participant holds
+    /// (governs authority and `role:` resolution).
+    #[serde(default, rename = "orgRole")]
+    pub org_role: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -868,9 +877,63 @@ pub enum TimelineEvent {
         #[serde(rename = "presenceChange")]
         presence_change: PresenceChangeData,
     },
+    /// Cross-Agent and Human Messaging (M3): an agent sends a message to a
+    /// recipient (the outbound `ah agent command message` path). When `as` names
+    /// a peer/resource agent and `to` is the session under test, this simulates
+    /// an inbound cross-agent message delivered `[from: <sender> (agent)]`.
+    AgentMessageSend {
+        #[serde(rename = "agentMessageSend")]
+        agent_message_send: AgentMessageSendData,
+    },
+    /// Cross-Agent and Human Messaging (M3): a human recipient replies to an
+    /// agent's message; the reply returns attributed as a `ChannelParticipant`.
+    HumanReply {
+        #[serde(rename = "humanReply")]
+        human_reply: HumanReplyData,
+    },
     Complete {
         complete: bool,
     },
+}
+
+/// `agentMessageSend` event data (Cross-Agent-Messaging M3, Scenario-Format
+/// §"Cross-agent and human messaging").
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentMessageSendData {
+    /// The sending agent participant id. Defaults to the session's agent.
+    #[serde(default, rename = "as")]
+    pub as_actor: Option<String>,
+    /// The recipient descriptor (`os=windows` / `staging-deploy` / `role:sre` /
+    /// `id:...`), or a declared participant id.
+    pub to: String,
+    /// The message body.
+    pub input: String,
+    /// `await`: park for a reply.
+    #[serde(default, rename = "await")]
+    pub await_reply: bool,
+    /// The org-context request category, if named.
+    #[serde(default)]
+    pub category: Option<String>,
+    /// `--advisory`: force the recipient-side approval gate.
+    #[serde(default)]
+    pub advisory: bool,
+    /// Optional stable handle other events (`humanReply.replyTo`) reference.
+    #[serde(default)]
+    pub id: Option<String>,
+}
+
+/// `humanReply` event data (Cross-Agent-Messaging M3).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HumanReplyData {
+    /// The replying human participant id.
+    #[serde(default, rename = "as")]
+    pub as_actor: Option<String>,
+    /// The `agentMessageSend` handle this reply answers.
+    pub reply_to: String,
+    /// The reply body.
+    pub input: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]

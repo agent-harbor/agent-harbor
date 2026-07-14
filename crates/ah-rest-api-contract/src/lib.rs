@@ -7,6 +7,7 @@
 //! as specified in REST-Service.md. These types are shared between
 //! the mock server, production server, and REST client implementations.
 
+pub mod cross_agent_messaging;
 pub mod error;
 pub mod fleet;
 pub mod recording;
@@ -15,6 +16,7 @@ pub mod types;
 pub mod validation;
 
 pub use ah_domain_types::{AcpLaunchCommand, AgentCatalog, AgentChoice, AgentMetadata, LogLevel};
+pub use cross_agent_messaging::*;
 pub use error::*;
 pub use fleet::*;
 pub use recording::*;

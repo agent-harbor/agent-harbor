@@ -1549,7 +1549,11 @@ fn push_actions_for_event(
         | TimelineEvent::Assert { .. }
         | TimelineEvent::Screenshot { .. }
         | TimelineEvent::ChannelInbound { .. }
-        | TimelineEvent::PresenceChange { .. } => {}
+        | TimelineEvent::PresenceChange { .. }
+        // Cross-Agent and Human Messaging (M3): driven by the E2E cross-agent
+        // harness, not the ACP mock reference agent — no-op here.
+        | TimelineEvent::AgentMessageSend { .. }
+        | TimelineEvent::HumanReply { .. } => {}
     }
 }
 

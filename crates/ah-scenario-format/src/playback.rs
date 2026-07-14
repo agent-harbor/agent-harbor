@@ -301,6 +301,11 @@ impl TimelineBuilder {
                     data: presence_change.clone(),
                 });
             }
+            // Cross-Agent and Human Messaging (M3): these are not ACP
+            // agent-output events — they drive the real cross-agent delivery /
+            // Notification-Routing path in the E2E harness, not the mock-agent
+            // playback stream. No-op here.
+            TimelineEvent::AgentMessageSend { .. } | TimelineEvent::HumanReply { .. } => {}
         }
         Ok(())
     }

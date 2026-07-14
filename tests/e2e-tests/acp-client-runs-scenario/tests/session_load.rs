@@ -469,5 +469,7 @@ fn event_type_name(event: &ah_scenario_format::TimelineEvent) -> &'static str {
         TimelineEvent::Merge { .. } => "Merge",
         TimelineEvent::ChannelInbound { .. } => "ChannelInbound",
         TimelineEvent::PresenceChange { .. } => "PresenceChange",
+        TimelineEvent::AgentMessageSend { .. } => "AgentMessageSend",
+        TimelineEvent::HumanReply { .. } => "HumanReply",
     }
 }
