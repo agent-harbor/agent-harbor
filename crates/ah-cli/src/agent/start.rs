@@ -4657,30 +4657,35 @@ impl AgentStartArgs {
     }
 
     /// Resolve, materialize, inject, and arm teardown for the effective Extra
-    /// set at launch (EX4). Returns a teardown guard held for the session, or
-    /// `None` when no Extras are configured/requested (a strict no-op: no
-    /// materialization, no vault access).
-    ///
-    /// Fails closed (bubbling through `run`'s `anyhow::Result`) — before any
-    /// vault open — on an Extra the monotonic policy floor withholds, or a
-    /// requested Extra that is missing/unresolvable, so a launch never partially
-    /// injects. See `specs/Public/Extras.md` §"Per-Agent Translation" /
-    /// §"Credential Integration".
-    fn apply_launch_extras(
-        &self,
-        agent_software: AgentSoftware,
-        config: &mut AgentLaunchConfig,
-    ) -> anyhow::Result<(
-        Option<crate::agent::extras_launch::ExtrasTeardownGuard>,
-        crate::agent::extras_launch::ExtrasSandboxPosture,
-    )> {
-        use crate::agent::extras_launch::{
-            self, DirExtraStore, ExtrasProvenance, ExtrasSandboxPosture, ExtrasTeardownGuard,
-            trust_tier_for_launch,
-        };
-        use ah_extras::RevocationList;
+    /// Whether this launch targets a REMOTE executor (devcontainer / VM /
+    /// cloud) rather than the local host. Remote launches deliver + materialize
+    /// the effective Extra set inside the executor (see [`Self::run_vm_task`]),
+    /// not on the local host.
+    fn is_remote_executor_launch(&self) -> bool {
+        self.sandbox && matches!(self.sandbox_type.as_str(), "devcontainer" | "vm")
+    }
 
-        let unrestricted = || (None, ExtrasSandboxPosture::unrestricted());
+    /// Resolve the effective Extra set for this launch from the layered
+    /// `[extras] default` config plus the `--with`/`--without` launch flags,
+    /// **failing closed** (before any vault access) on a withheld / missing /
+    /// unresolvable / revoked Extra. Returns the per-scope contributions (for the
+    /// trust-tier posture) and the resolved set, or `None` when no Extras are
+    /// configured/requested (a strict no-op).
+    ///
+    /// Shared by the LOCAL-executor materialization ([`Self::apply_launch_extras`])
+    /// and the REMOTE-executor delivery ([`Self::remote_extras_bundle_env`]) so the
+    /// two paths never diverge on the security-critical resolve.
+    #[allow(clippy::type_complexity)]
+    fn resolve_effective_extras(
+        &self,
+    ) -> anyhow::Result<
+        Option<(
+            Vec<(config_core::Scope, Vec<String>)>,
+            Vec<crate::agent::extras_launch::ResolvedExtra>,
+        )>,
+    > {
+        use crate::agent::extras_launch::{self, DirExtraStore};
+        use ah_extras::RevocationList;
 
         // Layered `[extras] default` contributions from the resolved config
         // provenance (per-scope, since arrays merge wholesale), feeding the
@@ -4696,7 +4701,7 @@ impl AgentStartArgs {
                         error = %error,
                         "Config load failed while resolving Extras; no --with requested, continuing without Extras"
                     );
-                    return Ok(unrestricted());
+                    return Ok(None);
                 }
                 return Err(error).context("loading config to resolve launch Extras");
             }
@@ -4706,7 +4711,7 @@ impl AgentStartArgs {
 
         // No `[extras] default` at any scope and no `--with` ⇒ strict no-op.
         if per_scope.is_empty() && self.with_extras.is_empty() {
-            return Ok(unrestricted());
+            return Ok(None);
         }
 
         let store_roots = self.extras_store_roots();
@@ -4728,8 +4733,103 @@ impl AgentStartArgs {
         )?;
 
         if resolved.is_empty() {
+            return Ok(None);
+        }
+
+        Ok(Some((per_scope, resolved)))
+    }
+
+    /// Build the base64 delivery bundle for a REMOTE-executor launch's effective
+    /// Extra set, or `None` when there is nothing to deliver. Reuses the SAME
+    /// resolve → translate → confine → materialize as the local seam
+    /// ([`Self::resolve_effective_extras`] +
+    /// [`crate::agent::extras_remote::build_remote_extras_bundle`]), targeted at
+    /// the remote HOME rather than the local host. **Fails closed** on a
+    /// withheld / revoked / unresolvable Extra or an EX7 confinement violation,
+    /// before the executor boots.
+    ///
+    /// Credentials are NOT in the bundle: the secret material rides the existing
+    /// cross-executor vault sync; only the non-secret skill / MCP payload is
+    /// delivered. The returned `(name, value)` is inserted into the launch's
+    /// `runtime_env`, riding `docker run --env` into the container where the
+    /// in-container hook materializes it into the agent HOME.
+    fn remote_extras_bundle_env(
+        &self,
+        agent_software: AgentSoftware,
+    ) -> anyhow::Result<Option<(String, String)>> {
+        use crate::agent::extras_remote;
+
+        let Some((_per_scope, resolved)) = self.resolve_effective_extras()? else {
+            return Ok(None);
+        };
+        let caps = agent_software.extra_translation_capability();
+        let bundle = match extras_remote::build_remote_extras_bundle(
+            &resolved,
+            agent_software,
+            caps.verified_version,
+        )? {
+            Some(bundle) => bundle,
+            None => return Ok(None),
+        };
+
+        let effective: Vec<String> = resolved.iter().map(|item| item.reference.clone()).collect();
+        tracing::info!(
+            target: "ah::agent::extras",
+            extras = ?effective,
+            agent = ?agent_software,
+            "Prepared Extra delivery bundle for the remote executor"
+        );
+
+        Ok(Some((
+            extras_remote::EXTRAS_BUNDLE_ENV.to_string(),
+            extras_remote::encode_bundle(&bundle),
+        )))
+    }
+
+    /// Resolve, translate, materialize, and inject the effective Extra
+    /// set at launch (EX4). Returns a teardown guard held for the session, or
+    /// `None` when no Extras are configured/requested (a strict no-op: no
+    /// materialization, no vault access).
+    ///
+    /// Fails closed (bubbling through `run`'s `anyhow::Result`) — before any
+    /// vault open — on an Extra the monotonic policy floor withholds, or a
+    /// requested Extra that is missing/unresolvable, so a launch never partially
+    /// injects. See `specs/Public/Extras.md` §"Per-Agent Translation" /
+    /// §"Credential Integration".
+    fn apply_launch_extras(
+        &self,
+        agent_software: AgentSoftware,
+        config: &mut AgentLaunchConfig,
+    ) -> anyhow::Result<(
+        Option<crate::agent::extras_launch::ExtrasTeardownGuard>,
+        crate::agent::extras_launch::ExtrasSandboxPosture,
+    )> {
+        use crate::agent::extras_launch::{
+            self, ExtrasProvenance, ExtrasSandboxPosture, ExtrasTeardownGuard,
+            trust_tier_for_launch,
+        };
+
+        let unrestricted = || (None, ExtrasSandboxPosture::unrestricted());
+
+        // Remote executors (devcontainer / VM / cloud) deliver + materialize the
+        // effective Extra set INSIDE the executor where the agent runs (see
+        // `run_vm_task` → `AH_EXTRAS_BUNDLE_BASE64` → the in-container
+        // materialize hook), reusing the SAME resolve/translate/materialize. Skip
+        // the LOCAL-executor materialization + credential injection here so a
+        // remote launch neither pollutes the host working copy nor opens the
+        // local vault; the effective-set credentials ride the cross-executor
+        // vault sync, and the delivery fail-closes in `run_vm_task`.
+        if self.is_remote_executor_launch() {
             return Ok(unrestricted());
         }
+
+        // Resolve the effective Extra set (fail-closed) from the layered
+        // `[extras] default` config + `--with`/`--without`. `None` ⇒ strict
+        // no-op (no Extras configured/requested).
+        let (per_scope, resolved) = match self.resolve_effective_extras()? {
+            Some(pair) => pair,
+            None => return Ok(unrestricted()),
+        };
 
         // EX7: derive the coarse sandbox posture from the effective set's trust
         // tier. A third-party Extra (introduced by an untrusted workspace scope)
@@ -7439,7 +7539,18 @@ impl AgentStartArgs {
                 _ => None,
             };
             let cwd_owned = args.cwd_for_vm_session_rest(image_workdir_owned.as_deref());
-            let runtime_env = args.vm_session_runtime_env(&config.working_dir);
+            let mut runtime_env = args.vm_session_runtime_env(&config.working_dir);
+            // EX4/D6: deliver the effective Extra set into the remote executor.
+            // The non-secret, per-agent-translated skill/MCP bundle rides in
+            // `AH_EXTRAS_BUNDLE_BASE64` (relayed as `docker run --env` via the
+            // launcher's `runtime_env` loop); the in-container agent-launch hook
+            // (`install_remote_extras_bundle`) materializes it into the agent
+            // HOME. Credentials ride the vault sync, not the bundle. Fail-closed
+            // (before the executor boots) on a withheld/revoked/unresolvable
+            // Extra or an EX7 confinement violation.
+            if let Some((key, value)) = args.remote_extras_bundle_env(agent_software)? {
+                runtime_env.insert(key, value);
+            }
             let (credential_files, credential_env) = match remote_credentials {
                 Some(remote_credentials) => remote_credentials,
                 None => Self::checked_remote_credentials_for_config(agent_software, config).await?,

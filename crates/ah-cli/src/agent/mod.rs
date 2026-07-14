@@ -14,6 +14,7 @@ pub mod credential_selection;
 pub mod devcontainer_session_launcher;
 pub mod enroll;
 pub mod extras_launch;
+pub mod extras_remote;
 pub mod followers;
 pub mod fs;
 pub mod fuzzy_select;

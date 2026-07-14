@@ -325,11 +325,16 @@
       honest `unsupported`/`unverified` diagnostic for pieces an agent
       cannot host, naming agent + version + piece, per the honest-unknown
       discipline.
-    - [ ] Integration with the per-agent setup scripts (`codex-setup`,
+    - [X] Integration with the per-agent setup scripts (`codex-setup`,
       `goose-setup`, …) as the "materialize Extras for agent X" step.
       (EX4: the translator API is ready and EX2b has proven the
       translate→materialize→launch→surface path end-to-end with real agents;
       the production launch-time wiring lands with the injector.)
+      *RESOLVED (D6):* `common-materialize-extras` (sourced from
+      `common-post-setup`, which every `<agent>-setup` script runs) materializes
+      the delivered `AH_EXTRAS_BUNDLE_BASE64` bundle into the agent HOME on
+      hosted cloud-agent providers; the devcontainer/VM executors use the
+      equivalent in-container Rust hook. See the EX4 *Outstanding Tasks* entry.
     - [x] Idempotent materialize + teardown (a second `materialize`
       reproduces byte-identical artifacts; `teardown` removes exactly what
       was written, leaving a clean tree).
@@ -447,15 +452,18 @@
     EX2b (`e2e_extra_surfaced_in_agent_llm_requests_via_proxy`) is DONE and
     passing (see *Verification* and *Implementation Details*). The single
     remaining EX2 deliverable is:
-    - [~] Wire the translator into the launch path (the production
+    - [X] Wire the translator into the launch path (the production
       "materialize Extras for agent X" step). **The LOCAL-executor launch
       hook now exists** (EX4a: `AgentStartArgs::apply_launch_extras` →
       `extras_launch::materialize_and_apply` calls the EX2a
       `translate`/`materialize`/`apply_to_launch_config` at the launch seam in
       `crates/ah-cli/src/agent/start.rs`, with teardown on session end).
-      Remaining: wire it into the per-agent `<agent>-setup` bootstrap so the
-      Extra payload is built / delivered on a **remote** executor (tracked as
-      an EX4 *Outstanding Task*).
+      **The REMOTE-executor delivery now exists too** (D6): the same translator
+      + materialize produce a non-secret gzip-tar bundle delivered into the
+      executor as `AH_EXTRAS_BUNDLE_BASE64` and materialized into the agent HOME
+      — proven for the devcontainer executor with a real-container test (see the
+      EX4 *Outstanding Tasks*), and wired into the `<agent>-setup` bootstrap via
+      `common-materialize-extras` for hosted cloud-agent providers.
 
 ** EX3: Layered Defaults & Monotonic Policy Floor
    :PROPERTIES:
@@ -628,8 +636,11 @@
       resolves each `ah-extra-credential:<name>` env placeholder to the real
       secret from the vault. Secrets are exposed only in the in-memory launch
       config / child env for the session lifetime, never written to the repo.
-      (Remote-executor delivery via `<agent>-setup` remains an *Outstanding
-      Task*; the LAUNCH hook itself is real.)
+      (Remote-executor delivery via `<agent>-setup` is now RESOLVED (D6): the
+      same translate/materialize produces a non-secret bundle delivered into the
+      executor and materialized into the agent HOME — devcontainer-tested with a
+      real container; VM/cloud structurally wired but infra-gated. See the EX4
+      *Outstanding Tasks*.)
     - [x] Teardown on exit: an RAII `ExtrasTeardownGuard` (mirroring the
       sudo-broker guard) removes materialized artifacts on drop (session
       end); in-sandbox secret exposure ends when the child env exits.
@@ -857,10 +868,55 @@
       call + `Drop`, proving idempotent no-double-removal), alongside the
       retained `test_launch_materialize_then_teardown_leaves_clean_tree`
       (Drop path).
-    - [ ] Remote-executor delivery: wire the launch-time materialization into
+    - [X] Remote-executor delivery: wire the launch-time materialization into
       the per-agent `<agent>-setup` bootstrap so the Extra payload is built /
       delivered on a **remote** executor (EX4a materializes on the LOCAL
       executor at the seam). The translator API + local hook are ready.
+      *RESOLVED (D6) — for the devcontainer executor, with a REAL-container
+      test.* The remote path reuses the SAME resolve → translate → EX7-confine →
+      materialize as the local seam (`crate::agent::extras_remote::build_remote_extras_bundle`
+      calls `extras_translate::{translate, materialize}` + `confine_to_declared_capabilities`
+      into a throwaway staging dir), then packages the agent-native skill/MCP
+      tree as a non-secret **gzip-tar delivery bundle**. `apply_launch_extras`
+      now short-circuits for a remote executor (no local host materialization /
+      vault open — the host working copy is never polluted); `run_vm_task`
+      builds the bundle from the resolved effective set (fail-closed on a
+      withheld/revoked/unresolvable Extra or a confinement violation, before the
+      executor boots) and delivers it via `runtime_env` as
+      `AH_EXTRAS_BUNDLE_BASE64` — riding `docker run --env` into the container
+      through the existing launcher relay. Two in-container consumers share the
+      one bundle format: (a) the **devcontainer** Rust hook
+      `install_remote_extras_bundle` (in `in_vm_local_services.rs`, at the
+      ExecuteAgent agent-launch seam) unpacks it into the agent HOME through the
+      SAME privilege-aware writer as scoped credential files (the enrollment
+      command forwards `AH_EXTRAS_BUNDLE_BASE64` past the privilege drop); and
+      (b) the **hosted cloud-agent providers** (Codex Cloud / Copilot / Jules /
+      Goose / OpenHands) via the new `common-materialize-extras` shell step
+      sourced from `common-post-setup` — the literal `<agent>-setup` seam this
+      task names. Credentials are NOT in the bundle: the secret material rides
+      the existing cross-executor vault sync; only the non-secret skill/MCP
+      payload is delivered. **Tests:** `e2e_remote_executor_materializes_extra_in_real_container`
+      (`crates/ah-cli/tests/extras_remote_devcontainer_delivery.rs`) builds a
+      real bundle from a real on-disk Extra, carries it as the launcher's env
+      value into a **real Docker/Podman container**, runs the **real production
+      `common-materialize-extras`** step inside it, and asserts the skill +
+      `.mcp.json` materialized INSIDE the container at the agent HOME (runtime-
+      skipped, not `#[ignore]`, when no runtime/image is reachable);
+      `install_remote_extras_bundle_materializes_delivered_extra_under_home`
+      exercises the devcontainer Rust materialize hook against a temp remote
+      HOME; and `extras_remote::tests::{test_remote_bundle_delivers_and_materializes_extra,
+      test_no_bundle_when_nothing_materializes, test_bundle_path_normalizer_refuses_escape}`
+      cover the build → encode → unpack round-trip and the fail-closed
+      traversal guard. **Honest fidelity:** the full `--sandbox-type
+      devcontainer` launch (JWT mint → carrier bootstrap → QUIC enrollment →
+      `ExecuteAgent`) needs an `ah`-baked project image + a running fleet, which
+      are infra-gated and not hermetic here — so the delivery vehicle + the
+      remote materialize are proven in a real container (the shell path) and by
+      unit tests (the Rust hook), but the QUIC-enrolled end-to-end is not run
+      here. **VM / cloud executors** are structurally wired (they share
+      `run_vm_task`'s `runtime_env` delivery and the `in_vm_local_services`
+      materialize hook) but their in-container round-trip is infra-gated and
+      NOT tested here.
     - [X] A real launch-time **keychain/file** credential injector (EX4a fails
       closed on those `inject_as` targets rather than injecting them).
       *RESOLVED (D2).* `inject_credentials` now materializes both targets from

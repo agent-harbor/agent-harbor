@@ -1236,6 +1236,7 @@ dependencies = [
  "spiffe",
  "sqlx",
  "sysinfo",
+ "tar",
  "tempdir",
  "tempfile",
  "thiserror 1.0.69",

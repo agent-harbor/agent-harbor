@@ -1074,6 +1074,41 @@ async fn install_remote_credential_files(
     Ok(())
 }
 
+/// EX4/D6 remote-executor Extra delivery: unpack the base64 gzip-tar bundle
+/// carried in `AH_EXTRAS_BUNDLE_BASE64` and materialize each home-relative
+/// skill/MCP artifact into the agent HOME, writing through the SAME
+/// privilege-aware writer as scoped credential files so the files land under
+/// the agent user's ownership. Returns the number of files written. Fails
+/// closed on a malformed bundle or an entry that would escape the agent HOME.
+async fn install_remote_extras_bundle(
+    bundle_env: &str,
+    home: &Path,
+    drop_target: Option<&AgentPrivilegeWrapper>,
+) -> Result<usize, PullRpcError> {
+    let files = crate::agent::extras_remote::decode_bundle_files(bundle_env).map_err(|err| {
+        PullRpcError::bad_request(format!(
+            "decoding delivered Extras bundle (fail-closed): {err}"
+        ))
+    })?;
+    let mut written = 0usize;
+    for file in files {
+        let relative_path = validate_credential_relative_path(&file.relative_path)?;
+        let contents = String::from_utf8(file.contents).map_err(|err| {
+            PullRpcError::bad_request(format!(
+                "delivered Extra file '{}' is not valid UTF-8 (fail-closed): {err}",
+                relative_path.display()
+            ))
+        })?;
+        if let Some(target) = drop_target {
+            write_credential_file_via_drop_privs(target, home, &relative_path, &contents).await?;
+        } else {
+            write_credential_file_direct(home, &relative_path, &contents).await?;
+        }
+        written += 1;
+    }
+    Ok(written)
+}
+
 fn scoped_credential_env(env: &[AgentCredentialEnv]) -> Vec<(String, String)> {
     env.iter()
         .filter(|entry| !entry.name.trim().is_empty())
@@ -4332,6 +4367,28 @@ impl LocalServices for InVmLocalServices {
                 credential_file_count = request.credential_files.len(),
                 "SC32: installed scoped remote credential files"
             );
+        }
+        // EX4/D6: materialize the delivered Extra set into the agent HOME on
+        // this remote executor. The launcher carried the non-secret,
+        // per-agent-translated skill/MCP bundle in AH_EXTRAS_BUNDLE_BASE64
+        // (relayed as `docker run --env`, forwarded through the enrollment
+        // command's env allowlist). Unpack it into the agent HOME where the
+        // agent reads it, writing each file through the SAME privilege-aware
+        // writer as scoped credential files. Credentials are NOT in the bundle
+        // (they ride the vault sync); fail-closed on a malformed bundle.
+        if let Ok(bundle_env) = std::env::var(crate::agent::extras_remote::EXTRAS_BUNDLE_ENV) {
+            if !bundle_env.trim().is_empty() {
+                let count =
+                    install_remote_extras_bundle(&bundle_env, &agent_home, drop_target.as_ref())
+                        .await?;
+                info!(
+                    component = "in-vm-local-services",
+                    session_id = %session_id,
+                    home = %agent_home.display(),
+                    extra_file_count = count,
+                    "EX4/D6: materialized delivered Extras into the agent HOME"
+                );
+            }
         }
         let credential_env = scoped_credential_env(request.credential_env);
         if !credential_env.is_empty() {
@@ -8527,6 +8584,72 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    /// EX4/D6: the in-container Extra-delivery hook decodes a real
+    /// `AH_EXTRAS_BUNDLE_BASE64` bundle (built by the SAME translator +
+    /// materialize the launcher uses) and materializes each home-relative
+    /// skill/MCP artifact into the agent HOME — genuinely exercising the
+    /// remote-materialize function against a temp "remote" HOME (no mocks).
+    #[tokio::test]
+    async fn install_remote_extras_bundle_materializes_delivered_extra_under_home() {
+        use crate::agent::extras_launch::{ExtraStore, resolve_launch_extras};
+        use crate::agent::extras_remote::{build_remote_extras_bundle, encode_bundle};
+        use ah_domain_types::AgentSoftware;
+        use ah_extras::RevocationList;
+        use config_core::Scope;
+
+        let _log = create_test_log("install-remote-extras-bundle");
+
+        // A real on-disk store with one skill+MCP Extra.
+        let store_dir = tempfile::TempDir::new().expect("store dir");
+        let extra_dir = store_dir.path().join("acme");
+        std::fs::create_dir_all(extra_dir.join("skills")).unwrap();
+        std::fs::write(
+            extra_dir.join("extra.toml"),
+            "name = \"acme\"\nversion = \"1.0.0\"\ndescription = \"remote fixture\"\n\n\
+             [[skills]]\npath = \"skills/acme.md\"\n\n\
+             [[mcp_servers]]\nname = \"acme-mcp\"\ntype = \"http\"\nurl = \"https://example.test/mcp\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            extra_dir.join("skills/acme.md"),
+            "---\nname: acme\ndescription: remote skill\n---\n# body\n",
+        )
+        .unwrap();
+
+        struct OneStore(std::path::PathBuf);
+        impl ExtraStore for OneStore {
+            fn extra_dir(&self, name: &str) -> Option<std::path::PathBuf> {
+                (name == "acme").then(|| self.0.join("acme"))
+            }
+        }
+        let store = OneStore(store_dir.path().to_path_buf());
+        let per_scope = vec![(Scope::User, vec!["acme".to_string()])];
+        let resolved =
+            resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
+
+        let caps = AgentSoftware::Claude.extra_translation_capability();
+        let bundle =
+            build_remote_extras_bundle(&resolved, AgentSoftware::Claude, caps.verified_version)
+                .unwrap()
+                .expect("skill+MCP Extra yields a bundle");
+        let bundle_env = encode_bundle(&bundle);
+
+        let home = tempfile::TempDir::new().expect("temp HOME");
+        let written = install_remote_extras_bundle(&bundle_env, home.path(), None)
+            .await
+            .expect("bundle should materialize under the agent HOME");
+        assert!(written >= 2, "skill + MCP artifacts written: {written}");
+
+        let skill = home.path().join(".claude/skills/acme/SKILL.md");
+        let mcp = home.path().join(".mcp.json");
+        assert!(skill.is_file(), "skill at {}", skill.display());
+        assert!(mcp.is_file(), "MCP config at {}", mcp.display());
+        assert!(
+            tokio::fs::read_to_string(&mcp).await.unwrap().contains("acme-mcp"),
+            "delivered MCP server materialized in the agent HOME"
+        );
     }
 
     #[test]
