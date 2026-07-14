@@ -2110,4 +2110,42 @@
       };
     };
   };
+
+  # Cursor CLI (`cursor-agent`). Version strings are the full lab build ids used
+  # in the download URL (downloads.cursor.com/lab/<version>/<os>/<arch>/). Older
+  # builds have known-broken native-TUI approval handling (stuck render + dropped
+  # answer keystroke); 2026.06.19 is the first that reliably completes the
+  # on-screen "Run this command?" round-trip, so it is the default. Cursor has no
+  # public release feed (vendor CDN / install script), so the discovery half
+  # tracks the latest lab build from cursor.com/install rather than a Releases API.
+  cursor-default = "2026.06.19-20-24-33-653a7fb";
+  cursor = [
+    "2026.04.08-a41fba1"
+    "2026.05.24-dda726e"
+    "2026.06.19-20-24-33-653a7fb"
+  ];
+
+  # Per-version, per-platform sha256 (hex) of Cursor's `agent-cli-package.tar.gz`.
+  # Platform keys match `agentPlatformKey` (node platform-arch); the builder maps
+  # the dash to the slash the download layout uses (linux-x64 -> linux/x64).
+  cursor-sha256 = {
+    "2026.04.08-a41fba1" = {
+      "linux-x64" = "cc7362cb923ad5c37a0697d1bf54e8cdd464fb647f44dc486a708f930a9d7d91";
+      "linux-arm64" = "c5c6c8a13ba70652fbf52804f21e4f793e07c20b8763451441389876da69bfb7";
+      "darwin-x64" = "3bd3a83da0411c001acd89c4bc7481f289320c7744a8cbb503409b530b30f772";
+      "darwin-arm64" = "4c6c90c596e7e721938eaa9fadb2911970a9f4c86e107495ea83593881286430";
+    };
+    "2026.05.24-dda726e" = {
+      "linux-x64" = "fa12b54c8a7a80b2dba079594133ad036a9b9c1e7ca0a90f1a5686be0fd4c987";
+      "linux-arm64" = "528f4d99aed2df241fb7aa1c28e5450649ca0d80904d988f24f84405e84b39b6";
+      "darwin-x64" = "e97ea3699056fdd782ca22ff2808d3a95085d1b1b095db38c265371a44a97e65";
+      "darwin-arm64" = "af08b43633a6401dd2f3d1fccb92a6175f6fc5b26d8fc82ffe9eecbacc78e50f";
+    };
+    "2026.06.19-20-24-33-653a7fb" = {
+      "linux-x64" = "df11eb9f525a1b62dea24fc2896b597b3111ad8a95729660817483ff3b96cb2e";
+      "linux-arm64" = "ea28a29c87b18842aa5c35ce1f32aeb7577432d83cf40f337a5d337979dae107";
+      "darwin-x64" = "1e0c726754cf2e7c89249baf8bc56b4219b7dffaf30fd902c31cb8329d03f42d";
+      "darwin-arm64" = "41adb6f9fe7ec79fb8b077acaa9db877d1a52aa3e9eb10491bb045c73e8b5155";
+    };
+  };
 }

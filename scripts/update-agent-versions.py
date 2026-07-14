@@ -77,27 +77,40 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, Optional, Sequence
+from typing import Iterable, Optional, Sequence, Tuple
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 from agent_versions_common import (  # noqa: E402  # type: ignore[import-not-found]
+    CURSOR_DOWNLOAD_URL_TEMPLATE,
+    CURSOR_NIX_DEFAULT_KEY,
+    CURSOR_NIX_LIST_KEY,
+    CURSOR_NIX_SHA_KEY,
+    CURSOR_PLATFORMS,
     DEFAULT_ENV_FILE,
     DEFAULT_NIX_FILE,
     REPO_ROOT,
     TOOLS,
     WINDOW_DAYS,
     classify_release_versions,
+    cursor_version_key,
+    discover_cursor_versions,
     extract_version,
+    fetch_cursor_latest_version,
     fetch_npm_registry,
     fetch_releases,
+    load_cached_cursor_latest,
     load_releases,
     parse_env_scalar,
     parse_iso8601,
+    parse_nix_string_list,
     parse_versions_list,
+    prune_cursor_versions,
     read_env_file,
+    rewrite_nix_string_list,
+    rewrite_nix_string_scalar,
     semver_key,
     update_env_lines,
     version_underscored,
@@ -1015,6 +1028,74 @@ def _rebuild_npm_attrset(
     return "\n".join(lines)
 
 
+def _cursor_platform_sha256(sha_source: "ChecksumSource", version: str, platform: str) -> str:
+    """sha256 (hex) of cursor's tarball for `version`/`platform`.
+
+    Cache mode reads checksums.json under tool slug `cursor`; live mode downloads
+    downloads.cursor.com/lab/<version>/<os>/<arch>/... and hashes it.
+    """
+    if sha_source._cache_dir is not None:  # noqa: SLF001 — same-module helper reuse
+        value = sha_source.lookup_cached("cursor", version, platform)
+        if value is None:
+            raise RuntimeError(
+                f"cache mode: no sha256 for cursor/{version}/{platform} in "
+                f"{sha_source._cache_dir}/checksums.json"  # noqa: SLF001
+            )
+        return value
+    url = CURSOR_DOWNLOAD_URL_TEMPLATE.format(version=version, url_path=CURSOR_PLATFORMS[platform])
+    body = ChecksumSource._fetch_bytes(url)  # noqa: SLF001
+    if body is None:
+        raise RuntimeError(f"cursor asset not found: {url}")
+    return hashlib.sha256(body).hexdigest()
+
+
+def apply_cursor_nix_updates(
+    nix_text: str,
+    sha_source: "ChecksumSource",
+    now: datetime,
+    window_days: int,
+    cache_dir: Optional[Path],
+) -> Tuple[str, bool]:
+    """Roll the cursor version list/default/sha256 in `nix_text` forward.
+
+    Cursor is not a github/npm-channel tool: it lives only in agent-versions.nix,
+    is discovered from the install page (latest build only), and is unix-only. Its
+    sha attrset has the same per-version -> {platform: hex} shape as claude-code,
+    so the claude sha renderers are reused. Returns (new_text, changed).
+    """
+    existing = parse_nix_string_list(nix_text, CURSOR_NIX_LIST_KEY)
+    latest = (
+        load_cached_cursor_latest(cache_dir)
+        if cache_dir is not None
+        else fetch_cursor_latest_version()
+    )
+    new_versions = prune_cursor_versions(discover_cursor_versions(latest, existing), now, window_days)
+    if new_versions == existing:
+        return nix_text, False
+
+    nix_text = rewrite_nix_string_list(nix_text, CURSOR_NIX_LIST_KEY, new_versions)
+
+    sha_start, sha_end, indent = _find_nix_attrset(nix_text, CURSOR_NIX_SHA_KEY)
+    sha_body_start = nix_text.find("{", sha_start) + 1
+    sha_body = nix_text[sha_body_start:sha_end - 2]
+    entries = _parse_existing_claude_sha(sha_body)
+    keep = set(new_versions)
+    for stale in [v for v in entries if v not in keep]:
+        entries.pop(stale, None)
+    for version in new_versions:
+        if version not in entries:
+            entries[version] = {
+                platform: _cursor_platform_sha256(sha_source, version, platform)
+                for platform in CURSOR_PLATFORMS
+            }
+    rebuilt = _rebuild_claude_sha_attrset(indent, entries)
+    nix_text = nix_text[:sha_start] + rebuilt + nix_text[sha_end:]
+
+    newest = sorted(new_versions, key=cursor_version_key)[-1]
+    nix_text = rewrite_nix_string_scalar(nix_text, CURSOR_NIX_DEFAULT_KEY, newest)
+    return nix_text, True
+
+
 def apply_nix_updates(
     nix_text: str,
     tool: dict,
@@ -1307,6 +1388,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             plan["removals"],
             sha_source,
         )
+
+    # Cursor is a non-github/npm, nix-only tool handled outside the TOOLS loop
+    # (no release feed — discovered from the vendor install page).
+    nix_text, cursor_changed = apply_cursor_nix_updates(
+        nix_text, sha_source, now, args.window_days, args.cache
+    )
+    if cursor_changed:
+        changes_made = True
 
     if not changes_made:
         print(

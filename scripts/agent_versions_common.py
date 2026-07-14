@@ -252,6 +252,178 @@ TOOLS: List[dict] = [
 ]
 
 
+# ---------------------------------------------------------------------------
+# Cursor CLI — a NON-GitHub, calendar-versioned agent.
+#
+# Cursor does not fit the ``TOOLS`` model above: it is distributed from
+# downloads.cursor.com (no GitHub Releases API), its versions are lab build ids
+# (a ``YYYY.MM.DD`` calendar date + a build suffix, e.g.
+# ``2026.06.19-20-24-33-653a7fb``) rather than semver tags, it ships only for
+# unix (linux/darwin × x64/arm64 — no Windows build), and its version list lives
+# ONLY in ``nix/agent-versions.nix`` (never in the Windows toolchain env file).
+#
+# The public install page exposes ONLY the latest build, so — unlike the GitHub
+# tools — we cannot enumerate historical releases. The daily CI run therefore
+# accumulates the rolling window one build at a time and self-prunes entries
+# whose calendar date falls outside the window.
+CURSOR_INSTALL_URL = "https://cursor.com/install"
+CURSOR_DOWNLOAD_URL_TEMPLATE = (
+    "https://downloads.cursor.com/lab/{version}/{url_path}/agent-cli-package.tar.gz"
+)
+# Nix platform key -> download-URL os/arch path segment (linux-x64 -> linux/x64).
+CURSOR_PLATFORMS = {
+    "linux-x64": "linux/x64",
+    "linux-arm64": "linux/arm64",
+    "darwin-x64": "darwin/x64",
+    "darwin-arm64": "darwin/arm64",
+}
+CURSOR_NIX_LIST_KEY = "cursor"
+CURSOR_NIX_DEFAULT_KEY = "cursor-default"
+CURSOR_NIX_SHA_KEY = "cursor-sha256"
+
+# A cursor lab build id: YYYY.MM.DD followed by a build suffix (a commit hash or
+# a hyphen-joined timestamp+hash, e.g. "-653a7fb" or "-20-24-33-653a7fb").
+_CURSOR_VERSION_RE = re.compile(r"^(\d{4})\.(\d{2})\.(\d{2})-[0-9a-f-]+$")
+
+
+def cursor_version_date(version: str) -> datetime | None:
+    """Parse the YYYY.MM.DD calendar date embedded in a cursor lab build id."""
+    match = _CURSOR_VERSION_RE.match(version.strip())
+    if not match:
+        return None
+    year, month, day = (int(match.group(i)) for i in (1, 2, 3))
+    try:
+        return datetime(year, month, day, tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def cursor_version_key(version: str) -> Tuple[int, int, int, str]:
+    """Sort cursor versions by calendar date, then by the raw build suffix."""
+    parsed = cursor_version_date(version)
+    if parsed is None:
+        return (0, 0, 0, version)
+    return (parsed.year, parsed.month, parsed.day, version)
+
+
+def fetch_cursor_latest_version(timeout: int = 30) -> str | None:
+    """Return cursor's latest lab build id from the public install page.
+
+    The install script embeds the current build in a ``.../lab/<version>/...``
+    download URL; extract the first such ``<version>``. Returns None if the page
+    cannot be fetched or no lab build id is found.
+    """
+    req = urllib.request.Request(
+        CURSOR_INSTALL_URL,
+        headers={"User-Agent": "agent-harbor discover-agent-versions"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        body = response.read().decode("utf-8", errors="replace")
+    match = re.search(r"lab/(\d{4}\.\d{2}\.\d{2}-[0-9a-f-]+)/", body)
+    return match.group(1) if match else None
+
+
+def load_cached_cursor_latest(cache_dir: Path) -> str | None:
+    """Offline mode: read the latest build id from ``<cache>/cursor-install.txt``."""
+    path = cache_dir / "cursor-install.txt"
+    if not path.exists():
+        return None
+    return path.read_text(encoding="utf-8").strip() or None
+
+
+def discover_cursor_versions(
+    latest: str | None,
+    existing: Sequence[str],
+) -> list[str]:
+    """Union ``latest`` into ``existing`` (read-half: add-only, never prune).
+
+    Mirrors the GitHub tools' :func:`union_sorted` semantics — the discover
+    (read) half only proposes ADDING the newly-seen latest build; dropping
+    builds that have aged out of the rolling window is the write half's job
+    (see :func:`prune_cursor_versions`). Because cursor's install page exposes
+    only the latest build, the list grows one build per CI run.
+    """
+    combined = set(existing)
+    if latest:
+        combined.add(latest)
+    return sorted(combined, key=cursor_version_key)
+
+
+def prune_cursor_versions(
+    versions: Sequence[str],
+    now: datetime,
+    window_days: int = WINDOW_DAYS,
+) -> list[str]:
+    """Drop cursor builds whose calendar date is older than the rolling window.
+
+    Used by the write half (update-agent-versions.py). A version whose date
+    cannot be parsed is conservatively KEPT (never dropped on age we can't
+    prove), symmetric to the GitHub tools' :func:`classify_release_versions`.
+    """
+    cutoff = now - timedelta(days=window_days)
+    kept = [
+        version
+        for version in versions
+        if (date := cursor_version_date(version)) is None or date >= cutoff
+    ]
+    return sorted(kept, key=cursor_version_key)
+
+
+def parse_nix_string_list(nix_text: str, key: str) -> list[str]:
+    """Extract the quoted items of a ``<key> = [ "a" "b" ];`` nix list.
+
+    Best-effort textual parse — the agent-versions.nix version lists are simple
+    literal string arrays. Returns [] if the key is absent.
+    """
+    match = re.search(
+        rf'(?m)^\s*{re.escape(key)}\s*=\s*\[(.*?)\]\s*;', nix_text, re.DOTALL
+    )
+    if not match:
+        return []
+    return re.findall(r'"([^"]+)"', match.group(1))
+
+
+def parse_nix_string_scalar(nix_text: str, key: str) -> str | None:
+    """Extract the value of a ``<key> = "...";`` nix scalar (or None)."""
+    match = re.search(rf'(?m)^\s*{re.escape(key)}\s*=\s*"([^"]*)"\s*;', nix_text)
+    return match.group(1) if match else None
+
+
+def rewrite_nix_string_list(
+    nix_text: str, key: str, versions: Sequence[str], item_indent: str = "  "
+) -> str:
+    """Return ``nix_text`` with ``key``'s list body replaced by ``versions``.
+
+    Preserves the list's leading indentation and renders one quoted item per
+    line (matching the agent-versions.nix house style). Raises KeyError when the
+    key is absent.
+    """
+    pattern = re.compile(
+        rf'(?m)^(?P<lead>[ \t]*){re.escape(key)}\s*=\s*\[.*?\]\s*;', re.DOTALL
+    )
+
+    def repl(match: "re.Match[str]") -> str:
+        lead = match.group("lead")
+        items = "".join(f'{lead}{item_indent}"{v}"\n' for v in versions)
+        return f"{lead}{key} = [\n{items}{lead}];"
+
+    new_text, count = pattern.subn(repl, nix_text, count=1)
+    if count == 0:
+        raise KeyError(f"nix list {key} not found in agent-versions.nix")
+    return new_text
+
+
+def rewrite_nix_string_scalar(nix_text: str, key: str, value: str) -> str:
+    """Return ``nix_text`` with the ``<key> = "...";`` scalar set to ``value``."""
+    pattern = re.compile(rf'(?m)^([ \t]*){re.escape(key)}\s*=\s*"[^"]*"\s*;')
+    new_text, count = pattern.subn(
+        lambda m: f'{m.group(1)}{key} = "{value}";', nix_text, count=1
+    )
+    if count == 0:
+        raise KeyError(f"nix scalar {key} not found in agent-versions.nix")
+    return new_text
+
+
 def parse_iso8601(text: str) -> datetime:
     """Parse an ISO8601 UTC timestamp (accepts trailing 'Z')."""
     if text.endswith("Z"):

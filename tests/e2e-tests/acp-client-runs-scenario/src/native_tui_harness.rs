@@ -593,33 +593,62 @@ childProcess.execFileSync = function patchedExecFileSync(file, args, options) {
     // Workspace-trust marker: cursor's interactive TUI pre-trusts the working dir
     // so it does not block on the folder-trust prompt before the composer.
     //
-    // Verified first-hand from the cursor-cli 2026.04.08 bundle: cursor's trust
-    // check is `existsSync(join(Xq(cwd), ".workspace-trusted"))` and its workspace
-    // glob is `**/.cursor/.workspace-trusted` — i.e. the marker lives at
-    // `<workspace_root>/.cursor/.workspace-trusted` (relative to the cwd cursor
-    // runs in). Write it THERE (the authoritative location). Also seed the
-    // per-project config-home slug forms as belt-and-suspenders.
+    // Verified FIRST-HAND from the cursor-cli 2026.04.08 bundle (project-paths.ts /
+    // trust.ts). The interactive trust check is:
+    //
+    //   const _ = ".workspace-trusted";
+    //   function y(cwd){ return existsSync(join(Xq(cwd), _)) || v(cwd); }
+    //   function Xq(e){ return join(M(), slugifyPath(e)); }   // = j
+    //   function M(){ return join(F(), "projects"); }
+    //   function F(){ return CURSOR_DATA_DIR?.trim() || join(homedir(), ".cursor"); }
+    //   function slugifyPath(e){                              // = An
+    //     return e.replace(/[^a-zA-Z0-9]/g,"-").replace(/-+/g,"-").replace(/^-+|-+$/g,"");
+    //   }
+    //   // and the marker BODY (function C) is JSON: { trustedAt, workspacePath, trustMethod }.
+    //
+    // So the AUTHORITATIVE marker is
+    //   <HOME>/.cursor/projects/<slugifyPath(canonical_cwd)>/.workspace-trusted
+    // (NOT `<workspace>/.cursor/.workspace-trusted`, and NOT a url-encoded slug —
+    // both of which the previous seeding wrote, so THIS build never found the
+    // marker and stalled on the "Do you trust this workspace?" dialog → the RunSSE
+    // turn never opened and cursor dropped into a "Connection lost." retry loop).
+    // Since `ah agent start` runs cursor-agent with `HOME=agent_home`, `homedir()`
+    // resolves to `agent_home` and `F()` is exactly `cursor_home_dir`.
     let canonical = working_dir.canonicalize().unwrap_or_else(|_| working_dir.to_path_buf());
-    let workspace_cursor_dir = canonical.join(".cursor");
-    if fs::create_dir_all(&workspace_cursor_dir).is_ok() {
-        let _ = fs::write(workspace_cursor_dir.join(".workspace-trusted"), "1");
-    }
-    let projects_root = cursor_home_dir.join("projects");
-    for slug in [
-        url_encode_absolute_path(&canonical),
-        canonical.to_string_lossy().replace('/', "%2F"),
-        canonical
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "workspace".to_string()),
-    ] {
-        let project_dir = projects_root.join(&slug);
-        if fs::create_dir_all(&project_dir).is_ok() {
-            let _ = fs::write(project_dir.join(".workspace-trusted"), "1");
-        }
+    let trust_dir = cursor_home_dir.join("projects").join(cursor_slugify_path(&canonical));
+    if fs::create_dir_all(&trust_dir).is_ok() {
+        let _ = fs::write(
+            trust_dir.join(".workspace-trusted"),
+            serde_json::json!({
+                "trustedAt": "2026-05-04T00:00:00.000Z",
+                "workspacePath": canonical.to_string_lossy(),
+                "trustMethod": "cli-flag",
+            })
+            .to_string(),
+        );
     }
 
     Ok(preload_path)
+}
+
+/// cursor-cli's `slugifyPath` (bundle `An`): replace every non-alphanumeric
+/// character with `-`, collapse runs of `-`, and trim leading/trailing `-`.
+/// Used to locate cursor's per-workspace trust-marker directory under
+/// `<HOME>/.cursor/projects/<slug>/.workspace-trusted`.
+fn cursor_slugify_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut slug = String::with_capacity(raw.len());
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+            prev_dash = false;
+        } else if !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    slug.trim_matches('-').to_string()
 }
 
 fn collect_session_search_dirs(root: &Path, dirs: &mut Vec<PathBuf>) {
@@ -3507,7 +3536,14 @@ impl NativeTuiHarness {
         // AhrWriter buffers PTY output, so this screen lags cursor's real screen by
         // a few seconds; treat it as a best-effort settle and inject anyway on
         // timeout (step 2 retries against the turn-started gate).
-        let composer_cap = Duration::from_secs(25);
+        // Under the request-capture MITM + recorder the .ahr screen lags cursor's
+        // real composer by many seconds, and cursor's own startup (auth exchange +
+        // model bootstrap over the connect-redirected loopback) varies with host
+        // load. Give the composer-readiness gate a bounded-but-generous cap so we do
+        // NOT type the prompt into a not-yet-ready composer (which drops it and
+        // leaves the turn un-started — observed first-hand as a buffer frozen at the
+        // banner), while keeping the whole cell bounded (anti-runaway).
+        let composer_cap = Duration::from_secs(30);
         let composer_started = std::time::Instant::now();
         while !self.cursor_composer_visible() && composer_started.elapsed() < composer_cap {
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -3529,7 +3565,16 @@ impl NativeTuiHarness {
         // "Run this command?" approval dialog. Retry the injection (clearing any
         // partially-typed composer content with Ctrl-U first) until the turn starts
         // or the cap.
-        let submit_cap = Duration::from_secs(35);
+        // cursor's FULL interactive Ink turn (prompt → RunSSE → gated shell frame →
+        // "Run this command?" dialog) takes tens of seconds under the recorder +
+        // request-capture MITM, longer than a single short retry window. Re-typing
+        // (Ctrl-U + retype) while a turn is already in flight CANCELS it and pushes
+        // the dialog even later, so: (a) once the prompt is echoed / cursor is
+        // narrating / thinking, treat the turn as IN PROGRESS and STOP re-typing —
+        // just wait for the dialog; (b) use a generous per-attempt window so the
+        // first clean submit has time to reach the dialog before any retry. Bounded
+        // (anti-runaway): the overall cell must stay well within the nextest budget.
+        let submit_cap = Duration::from_secs(50);
         let submit_started = std::time::Instant::now();
         let mut attempt = 0u32;
         loop {
@@ -3542,29 +3587,67 @@ impl NativeTuiHarness {
             }
             self.send_pty_input(prompt)?;
 
-            let wait_deadline = std::time::Instant::now() + Duration::from_secs(8);
-            while std::time::Instant::now() < wait_deadline {
+            // Wait up to 30s for THIS submit to either reach the dialog (done) or at
+            // least start a turn (prompt echoed / narrating), in which case we do NOT
+            // retype — we keep waiting for the dialog under the same in-flight turn.
+            let attempt_deadline = std::time::Instant::now() + Duration::from_secs(30);
+            let mut turn_in_flight = false;
+            while std::time::Instant::now() < attempt_deadline {
                 if let Some(screen) = self.recorder_screen_text() {
                     let l = screen.to_lowercase();
                     if l.contains("run this command")
                         || l.contains("not in allowlist")
                         || l.contains("run (once)")
-                        || l.contains("i will run the command")
                     {
                         info!(
-                            "RA-Cursor: cursor started its turn (narration/approval dialog visible) \
-                             after {attempt} attempt(s), {:?}",
+                            "RA-Cursor: cursor rendered its approval dialog after {attempt} \
+                             attempt(s), {:?}",
                             submit_started.elapsed()
                         );
                         return Ok(());
                     }
+                    // Turn IN FLIGHT: cursor is actually narrating/working on the
+                    // turn (NOT merely the prompt echoed in the composer, which does
+                    // NOT mean the turn was submitted). Only these markers mean the
+                    // Enter landed and a turn is running, so it is safe to stop
+                    // re-typing and just wait for the dialog.
+                    if l.contains("i will run the command")
+                        || l.contains("thinking")
+                        || l.contains("working")
+                        || l.contains("generating")
+                        || l.contains("esc to interrupt")
+                    {
+                        turn_in_flight = true;
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(400)).await;
             }
+            if turn_in_flight {
+                // A turn is in flight (prompt accepted); keep waiting for the dialog
+                // WITHOUT re-typing (which would cancel it), up to the overall cap.
+                while submit_started.elapsed() < submit_cap {
+                    if let Some(screen) = self.recorder_screen_text() {
+                        let l = screen.to_lowercase();
+                        if l.contains("run this command")
+                            || l.contains("not in allowlist")
+                            || l.contains("run (once)")
+                        {
+                            info!(
+                                "RA-Cursor: cursor rendered its approval dialog (in-flight turn) \
+                                 after {:?}",
+                                submit_started.elapsed()
+                            );
+                            return Ok(());
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            }
             if submit_started.elapsed() >= submit_cap {
                 warn!(
-                    "RA-Cursor: cursor did not visibly start a turn after {attempt} typed-prompt \
-                     attempt(s) in {:?}; proceeding — the .ahr verdict will report the true residual",
+                    "RA-Cursor: cursor did not visibly render its approval dialog after {attempt} \
+                     typed-prompt attempt(s) in {:?}; proceeding — the .ahr verdict reports the true \
+                     residual",
                     submit_started.elapsed()
                 );
                 return Ok(());
