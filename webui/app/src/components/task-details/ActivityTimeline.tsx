@@ -14,13 +14,19 @@ import {
 
 import {
   activityCardDedupKey,
+  applyActivitySpansToCard,
   convertSessionEventToCard,
+  isActivityTextCard,
   type SSEConnectionState,
 } from '../../hooks/useActivityTimeline';
 import { ActivityTimelineVM } from '../../viewmodel/activity-timeline-vm';
 import { HeroCardVM } from '../../viewmodel/hero-card-vm';
 import { subscribeToSession } from '../../lib/sse-manager.js';
+// Import the runtime guard from the package directly (not the app's `lib/api`
+// re-export) so tests that mock `lib/api` still see the real, pure guard.
+import { isLinkSpansEvent, type LinkSpansEvent } from '@agent-harbor/rest-client';
 import type { SessionEvent } from '../../lib/api';
+import { SPAN_ACTIVITY } from '@agent-harbor/webui-shared/lib/hit-test';
 
 export { ActivityTimelineView };
 export type { ActivityTimelineProps, ActivityTimelineViewProps };
@@ -47,6 +53,8 @@ export function ActivityTimeline(props: ActivityTimelineProps) {
   let connectedTimer: ReturnType<typeof setTimeout> | null = null;
   let subscribedSessionId: string | null = null;
   const renderedCardKeys = new Set<string>();
+  // Most recent activity-text card id; a `link_spans` event applies to it.
+  let lastActivityCardId: string | null = null;
 
   const triggerUpdate = () => setUpdateTrigger(value => value + 1);
 
@@ -78,6 +86,19 @@ export function ActivityTimeline(props: ActivityTimelineProps) {
     if (renderedCardKeys.has(key)) return false;
     renderedCardKeys.add(key);
     timelineVM.addCard(card);
+    if (isActivityTextCard(card)) {
+      lastActivityCardId = card.id;
+    }
+    return true;
+  };
+
+  // Attach a click-to-open source-map batch to the most recent activity-text
+  // card so its detected file paths render as links.
+  const applyLinkSpansEvent = (event: LinkSpansEvent): boolean => {
+    if (event.source !== SPAN_ACTIVITY || lastActivityCardId === null) return false;
+    const card = timelineVM.getCard(lastActivityCardId);
+    if (!card) return false;
+    timelineVM.updateCard(applyActivitySpansToCard(card, event));
     return true;
   };
 
@@ -103,6 +124,11 @@ export function ActivityTimeline(props: ActivityTimelineProps) {
       if (hydratedInitialEventKeys.has(key)) continue;
       hydratedInitialEventKeys.add(key);
 
+      if (isLinkSpansEvent(event)) {
+        if (applyLinkSpansEvent(event)) changed = true;
+        continue;
+      }
+
       const card = convertSessionEventToCard(event);
       if (addCardIfNew(card)) {
         changed = true;
@@ -119,6 +145,13 @@ export function ActivityTimeline(props: ActivityTimelineProps) {
     if (connectionState() !== 'connected') {
       setConnectionState('connected');
       setIsLoading(false);
+    }
+
+    if (isLinkSpansEvent(event)) {
+      if (applyLinkSpansEvent(event)) {
+        triggerUpdate();
+      }
+      return;
     }
 
     const card = convertSessionEventToCard(event);
@@ -262,6 +295,7 @@ export function ActivityTimeline(props: ActivityTimelineProps) {
       {...(props.onAnswerQuestion !== undefined
         ? { onAnswerQuestion: props.onAnswerQuestion }
         : {})}
+      {...(props.onOpenFileLink !== undefined ? { onOpenFileLink: props.onOpenFileLink } : {})}
       {...(props.class !== undefined ? { class: props.class } : {})}
       {...(props.enableVirtualScroll !== undefined
         ? { enableVirtualScroll: props.enableVirtualScroll }

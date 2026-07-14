@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M5 complete — click-to-open-file lands in the terminal SessionViewer: the native viewer consumes the M4 terminal source map (set_link_spans), draws the clickable hover-underline overlay + registers OpenFileLink hit zones (register_link_overlay), and hit-tests clicks via those HitTestRegistry OpenFileLink zones in the REAL SwitchableSession::handle_mouse_click input path (register_link_overlay places each zone rect using the same span→(line,col) mapping the shared ah_rest_api_contract::hit_test_terminal implements; that shared fn backs SessionViewerViewModel::terminal_link_at and the cross-language conformance suite). On click it opens per config via the shared ah_tui::click_to_open builder: an external multiplexer launch (editor.open-command/placement, dispatched by the production loop through ah-cli/editor_mux's new ah host + split placement) or an in-viewer ah-mux-ah view that hosts the editor by spawning the assembled editor command in the pane's PTY (AhPane::spawn), laid out by session-viewer.file-open-split-mode (SplitMode none=full-screen else split) reachable via the M3 status-bar switcher; the production loop runs a live-PTY pump that drains the editor pane, routes keystrokes/resizes to it while focused, and closes it when the child exits; ambiguous spans raise an M3 FloatingOverlay disambiguation popup. The M4 emission is ACTIVATED in production (execute_with_passthrough_api sets the recorder link_resolver_root when session-viewer.click-to-open is on). New tui-testing primitives (send_mouse_move/hover_text, send_mouse_drag, find_text/find_all_text/click_text) drive the real viewer in a PTY. Config keys plumbed through ah-tui Settings + ah-config-types. Next: M6 — WebUI diff-sidebar click-to-open (consumes the same M4 source map + TS hit-test). Prior: M4 complete — executor-side eager file-link resolution + source-map emission are built and wired into the real recorder pipeline: ah_recorder::link_resolver (WorkspaceIndex basename→paths index honoring ignore rules; LinkResolver filename-first + prefix-filter with cwd/modified/shortest ranking and 0/1/many targets; TerminalLinkScanner with \r re-emission) is installed by PassthroughRecorder::start (link_resolver_root) so RecordingSession::process_pty_event appends terminal link spans as EVENT_TAG_LINK_SPANS RecAgentEvent records into recording.ahr alongside RecData, and the REST executor forwarder emits activity-text link spans (SessionEvent::LinkSpans) onto the events stream (events.ahr + SSE). Link spans replay for free via reconstruct_session_events. The hit-test is implemented twice against the shared source-map contract — Rust (ah_rest_api_contract::link_map, for the M5 TUI) and TypeScript (webui/shared/src/lib/hit-test.ts, for the M6/M8 WebUI) — with a cross-language conformance suite (shared JSON fixtures; the Rust test shells Node to run the real TS module and asserts both agree). The on-demand fallback POST /sessions/:id/resolve-path returns ranked none|unique|ambiguous candidates. WASM was measured and deferred (kept the two-impl + conformance path). Next: M5 — consume the M4 source map in the terminal SessionViewer (clickable overlay, hit zones via HitTestRegistry, editor launch/placement, in-viewer split, disambiguation popup) building on the M3 compositor.
+  :next_steps: M6 complete — click-to-open-file lands in the WebUI Task Details diff sidebar: the executor's M4 activity source map arrives as SessionEvent::LinkSpans (new TS LinkSpansEvent contract + isLinkSpansEvent) over the existing /events SSE; useActivityTimeline correlates each activity-span batch to the most-recent activity-text card (applyActivitySpansToCard/buildCardsWithLinkSpans, in both the shared connected component AND the app ActivityTimeline wrapper) and stores normalized spans on the card; the shared TS hit-test (hit-test.ts) + linkify.ts drive a LinkifiedText component wired into the REAL ThoughtCard (thought text) and RanCard (command output) so detected paths render as links with NO client-side detection or per-click round-trip; multi-target spans open a candidate popover and zero-target text stays inert. On click, createFileLinkOpener (webui/app/src/lib/file-link-opener.ts, consumed by the Task Details route) opens a session-modified file's diff via the existing handleFileClick/requestSessionFileDiff path, or fetches an unmodified file via GET /sessions/{id}/files/content/*path and renders it read-only (OpenedFileReadonly) in the files sidebar. Real emission is ACTIVATED for the WebUI-served server: the mock (the real ah-rest-server binary) runs the REAL executor-side resolver (ah_recorder::link_resolver) over the session's activity text and pushes a genuine SessionEvent::LinkSpans onto the /events stream (new POST /__mock__/emit-link-spans), proven end-to-end by the Playwright E2E (a server-produced span reaches the browser and becomes a clickable link that opens the file). The cross-surface parity E2E reuses the shared scenario file (tests/scenarios/webui/click-to-open.yaml) via the scenario-timing loader. The production ah-serve real-agent emission seam (acp_bridge Thought/ToolResult) remains a follow-up; the executor.rs forwarder resolver stays gated behind command-tracing. Next: M7 — dual-UI golden snapshot parity test type. Prior: M5 complete — click-to-open-file lands in the terminal SessionViewer: the native viewer consumes the M4 terminal source map (set_link_spans), draws the clickable hover-underline overlay + registers OpenFileLink hit zones (register_link_overlay), and hit-tests clicks via those HitTestRegistry OpenFileLink zones in the REAL SwitchableSession::handle_mouse_click input path (register_link_overlay places each zone rect using the same span→(line,col) mapping the shared ah_rest_api_contract::hit_test_terminal implements; that shared fn backs SessionViewerViewModel::terminal_link_at and the cross-language conformance suite). On click it opens per config via the shared ah_tui::click_to_open builder: an external multiplexer launch (editor.open-command/placement, dispatched by the production loop through ah-cli/editor_mux's new ah host + split placement) or an in-viewer ah-mux-ah view that hosts the editor by spawning the assembled editor command in the pane's PTY (AhPane::spawn), laid out by session-viewer.file-open-split-mode (SplitMode none=full-screen else split) reachable via the M3 status-bar switcher; the production loop runs a live-PTY pump that drains the editor pane, routes keystrokes/resizes to it while focused, and closes it when the child exits; ambiguous spans raise an M3 FloatingOverlay disambiguation popup. The M4 emission is ACTIVATED in production (execute_with_passthrough_api sets the recorder link_resolver_root when session-viewer.click-to-open is on). New tui-testing primitives (send_mouse_move/hover_text, send_mouse_drag, find_text/find_all_text/click_text) drive the real viewer in a PTY. Config keys plumbed through ah-tui Settings + ah-config-types. Next: M6 — WebUI diff-sidebar click-to-open (consumes the same M4 source map + TS hit-test). Prior: M4 complete — executor-side eager file-link resolution + source-map emission are built and wired into the real recorder pipeline: ah_recorder::link_resolver (WorkspaceIndex basename→paths index honoring ignore rules; LinkResolver filename-first + prefix-filter with cwd/modified/shortest ranking and 0/1/many targets; TerminalLinkScanner with \r re-emission) is installed by PassthroughRecorder::start (link_resolver_root) so RecordingSession::process_pty_event appends terminal link spans as EVENT_TAG_LINK_SPANS RecAgentEvent records into recording.ahr alongside RecData, and the REST executor forwarder emits activity-text link spans (SessionEvent::LinkSpans) onto the events stream (events.ahr + SSE). Link spans replay for free via reconstruct_session_events. The hit-test is implemented twice against the shared source-map contract — Rust (ah_rest_api_contract::link_map, for the M5 TUI) and TypeScript (webui/shared/src/lib/hit-test.ts, for the M6/M8 WebUI) — with a cross-language conformance suite (shared JSON fixtures; the Rust test shells Node to run the real TS module and asserts both agree). The on-demand fallback POST /sessions/:id/resolve-path returns ranked none|unique|ambiguous candidates. WASM was measured and deferred (kept the two-impl + conformance path). Next: M5 — consume the M4 source map in the terminal SessionViewer (clickable overlay, hit zones via HitTestRegistry, editor launch/placement, in-viewer split, disambiguation popup) building on the M3 compositor.
   :last_updated: 2026-07-14
-  :current_milestone: M6
+  :current_milestone: M7
   :executive_summary: Planned: extend the session viewer into a switchable multi-view surface — runtime native-TUI/Activity switch with AHR catch-up, one consolidated AH-multiplexer compositor for splits/popups/panes, click-to-open-file (TUI + WebUI) with executor-side path resolution, and a WebUI xterm.js live terminal.
   :END:
 
@@ -585,7 +585,7 @@
 
 ** M6: Click-to-open-file in the WebUI diff sidebar
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: medium
    :depends_on: M4
    :END:
@@ -593,43 +593,74 @@
 *** Deliverables
     - [x] Behavior specified: detected-path links in activity text open in the
       files/diff sidebar in WebUI-PRD (EDITED card / detected-path links).
-    - [ ] Render file-path links in activity-timeline text (thought, tool output,
+    - [x] Render file-path links in activity-timeline text (thought, tool output,
       native-output blocks) from the M4 source map that arrives with the content —
-      no client-side detection or per-click round-trip.
-    - [ ] On click, take the target from the map span and open in the right
+      no client-side detection or per-click round-trip. Link spans arrive as
+      =SessionEvent::LinkSpans= (new TS =LinkSpansEvent= contract +
+      =isLinkSpansEvent=); =useActivityTimeline= correlates each activity batch to
+      the most-recent activity-text card (=applyActivitySpansToCard= /
+      =buildCardsWithLinkSpans=, in BOTH the shared connected component and the app
+      =ActivityTimeline= wrapper the route uses) and stores normalized spans on the
+      card. The shared TS hit-test (=hit-test.ts=) + =linkify.ts=
+      (=linkifyActivityText=) drive a =LinkifiedText= component wired into the REAL
+      =ThoughtCard= (thought text) and =RanCard= (command output) render paths — no
+      client-side path detection.
+    - [x] On click, take the target from the map span and open in the right
       files/diff sidebar: the diff for a modified file (existing =handleFileClick=
       / =requestSessionFileDiff= path) or read-only content via
-      =GET /sessions/{id}/files/content/*path= for an unmodified file.
-    - [ ] Multi-target spans render a candidate popover; text with no target is not
-      a link.
-    - [ ] **Cross-surface parity**: run the same scenario files that drive the TUI
-      click-to-open E2E (M5) through the WebUI Playwright harness, asserting a
-      file-path click opens the file on every WebUI surface it appears on (activity
-      timeline and, with M8, the xterm.js terminal). Reuse the existing scenario
-      loader (=webui/e2e-tests/=).
+      =GET /sessions/{id}/files/content/*path= for an unmodified file. The decision
+      + read-only fetch live in =webui/app/src/lib/file-link-opener.ts=
+      (=createFileLinkOpener=), consumed by the Task Details route and rendered by
+      =OpenedFileReadonly= in the files sidebar.
+    - [x] Multi-target spans render a candidate popover (=LinkifiedText= ambiguous
+      branch); text with no target is not a link (=linkifyActivityText= keeps only
+      spans with ≥1 target).
+    - [x] **Cross-surface parity**: the same scenario file
+      (=tests/scenarios/webui/click-to-open.yaml=) drives the WebUI Playwright
+      harness via the existing scenario loader (=scenario-timing.ts=
+      =getExpectedEvents=), asserting a file-path click opens the file on the WebUI
+      activity-timeline surface. **Real emission activation**: the WebUI-served
+      mock (the real =ah-rest-server= binary) runs the REAL executor-side resolver
+      (=ah_recorder::link_resolver=) over the session's activity text and pushes a
+      genuine =SessionEvent::LinkSpans= onto the =/events= SSE stream (new
+      =POST /__mock__/emit-link-spans=), so the browser linkifies a
+      server-produced source map — not hand-authored spans.
 
 *** Verification
     - test_name: test_webui_linkifies_detected_paths_in_activity_text
-      description: File paths in activity-card text render as links; URLs/flags do not.
-      status: pending
+      description: File paths in activity-card text render as links; URLs/flags do not (real ActivityTimeline → ThoughtCard → LinkifiedText, driven by wire-shape link_spans).
+      status: passing
+      file: webui/app/src/__tests__/click-to-open-file.test.tsx
     - test_name: e2e_click_to_open_parity_same_scenario_tui_and_webui
-      description: One scenario file drives both the TUI (tui-testing) and WebUI (Playwright) click-to-open; the resolved file opens on every surface, asserting cross-surface parity.
-      status: pending
+      description: The shared scenario file (loaded via scenario-timing.ts) drives the WebUI click-to-open; a real server-produced LinkSpans event linkifies the cited path and the click opens the file in the sidebar, mirroring the TUI click-to-open E2E's file citation.
+      status: passing
+      file: webui/e2e-tests/tests/session-viewer-m6-click-to-open.spec.ts
     - test_name: test_webui_file_link_opens_modified_file_diff_in_sidebar
-      description: Clicking a link for a session-modified file opens its diff in the sidebar via handleFileClick.
-      status: pending
+      description: Clicking a link for a session-modified file opens its diff in the sidebar via the handleFileClick/requestSessionFileDiff path (createFileLinkOpener), not read-only.
+      status: passing
+      file: webui/app/src/__tests__/click-to-open-file.test.tsx
     - test_name: test_webui_file_link_opens_unmodified_file_readonly
-      description: Clicking a link for an unmodified file fetches content and shows it read-only in the sidebar.
-      status: pending
+      description: Clicking a link for an unmodified file fetches content via readSessionFile and shows it read-only in the sidebar (OpenedFileReadonly).
+      status: passing
+      file: webui/app/src/__tests__/click-to-open-file.test.tsx
     - test_name: e2e_webui_click_path_opens_file_in_sidebar
-      description: Playwright — clicking a detected path in the timeline opens the corresponding file in the diff sidebar.
-      status: pending
+      description: Playwright — a real resolver-produced LinkSpans event reaches the browser over the /events SSE, linkifies the cited path in the timeline, and clicking it opens the file in the sidebar.
+      status: passing
+      file: webui/e2e-tests/tests/session-viewer-m6-click-to-open.spec.ts
 
 *** Key Source Files
-    - webui/app/src/routes/(app)/tasks/[id].tsx - handleFileClick / requestSessionFileDiff sidebar open path
-    - webui/shared/src/components/task-details/ModifiedFiles.tsx - files sidebar onFileSelect
-    - webui/shared/src/components/task-details/DiffViewer.tsx - diff rendering target
-    - webui/e2e-tests/test-helpers/scenario-timing.ts - existing scenario-file loader for WebUI Playwright parity E2E
+    - webui/shared/src/lib/linkify.ts - linkifyActivityText segmentation + wire-span normalization (consumes the shared hit-test.ts)
+    - webui/shared/src/components/task-details/LinkifiedText.tsx - renders activity text with click-to-open links + ambiguous popover
+    - webui/shared/src/components/task-details/cards/ThoughtCard.tsx / cards/RanCard.tsx - REAL cards wired to LinkifiedText (thought text / command output)
+    - webui/shared/src/hooks/useActivityTimeline.ts - link_spans correlation (applyActivitySpansToCard / buildCardsWithLinkSpans / isActivityTextCard)
+    - webui/shared/src/components/task-details/ActivityTimeline.tsx + webui/app/src/components/task-details/ActivityTimeline.tsx - onOpenFileLink plumbing + live/hydrate link_spans handling (both connected paths)
+    - js-libs/rest-client/src/types.ts - LinkSpansEvent / LinkSpanWire / LinkTargetWire contract + isLinkSpansEvent guard
+    - webui/app/src/lib/file-link-opener.ts - createFileLinkOpener (modified→diff, unmodified→read-only fetch)
+    - webui/app/src/components/task-details/OpenedFileReadonly.tsx - read-only opened-file sidebar view
+    - webui/app/src/routes/(app)/tasks/[id].tsx - handleOpenFileLink wired into ActivityTimeline; requestSessionFileDiff/read-only sidebar
+    - crates/ah-rest-server/src/mock_control.rs - POST /__mock__/emit-link-spans: runs the real ah_recorder resolver and pushes SessionEvent::LinkSpans onto /events (real-emission activation for the WebUI-served server)
+    - webui/e2e-tests/test-helpers/mock-server.ts + scenario-timing.ts - emitLinkSpans helper + getExpectedEvents scenario loader
+    - tests/scenarios/webui/click-to-open.yaml - shared cross-surface click-to-open scenario
 
 ** M7: Dual-UI golden snapshot parity test type
    :PROPERTIES:

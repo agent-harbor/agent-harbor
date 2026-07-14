@@ -138,6 +138,9 @@ export type {
   LlmRequestEvent,
   ContextFilesEvent,
   SessionAgentQuestionEvent,
+  LinkSpansEvent,
+  LinkSpanWire,
+  LinkTargetWire,
   SessionAgentQuestionKind,
   SessionAgentQuestionOption,
   AgentQuestionAnswer,
@@ -519,4 +522,5 @@ export {
   isLlmRequestEvent,
   isContextFilesEvent,
   isAgentQuestionEvent,
+  isLinkSpansEvent,
 } from './types.js';

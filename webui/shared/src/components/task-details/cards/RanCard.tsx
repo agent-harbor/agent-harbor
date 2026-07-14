@@ -29,6 +29,8 @@ import { createSignal, For, Show, type JSX } from 'solid-js';
 import { ActivityCard } from '../ActivityCard.js';
 import { OutputInspectionModal, type OutputLine } from '../OutputInspectionModal.js';
 import { Tooltip } from '../../common/Tooltip/index.js';
+import { LinkifiedText, type OpenFileLinkHandler } from '../LinkifiedText.js';
+import { SPAN_ACTIVITY, type LinkSpan } from '../../../lib/hit-test.js';
 import {
   tokenizeCommand,
   renderTokens,
@@ -75,6 +77,36 @@ export interface RanCardProps {
   onStop?: () => void;
   /** Sender name for the activity card header */
   senderName?: string;
+  /**
+   * Click-to-open link spans resolved for the command `output` (activity spans,
+   * char ranges into the full `output` text). Detected file paths in the output
+   * render as links.
+   */
+  linkSpans?: LinkSpan[];
+  /** Invoked when a file link in the output is opened. */
+  onOpenFileLink?: OpenFileLinkHandler;
+}
+
+/**
+ * Translate whole-`output` activity spans into spans local to one line, given
+ * the line's start offset within the full output. Only spans fully contained in
+ * the line are kept (a resolved path never spans a newline).
+ */
+function spansForLine(
+  spans: LinkSpan[] | undefined,
+  lineStart: number,
+  lineLength: number,
+): LinkSpan[] {
+  if (!spans || spans.length === 0) return [];
+  const lineEnd = lineStart + lineLength;
+  const local: LinkSpan[] = [];
+  for (const span of spans) {
+    if (span.kind !== SPAN_ACTIVITY) continue;
+    if (span.start >= lineStart && span.end <= lineEnd) {
+      local.push({ ...span, start: span.start - lineStart, end: span.end - lineStart });
+    }
+  }
+  return local;
 }
 
 // =============================================================================
@@ -287,11 +319,29 @@ function PipelineCommandDisplay(props: {
 /**
  * Output display with stderr gutter indicator.
  */
-function OutputDisplay(props: { output: string; onInspect?: () => void }): JSX.Element {
+function OutputDisplay(props: {
+  output: string;
+  onInspect?: () => void;
+  linkSpans?: LinkSpan[];
+  onOpenFileLink?: OpenFileLinkHandler;
+}): JSX.Element {
   const [isExpanded, setIsExpanded] = createSignal(false);
   const lines = () => props.output.split('\n');
   const visibleLines = () => (isExpanded() ? lines() : lines().slice(0, 10));
   const hasMore = () => lines().length > 10;
+
+  // Byte/char offset of the first character of each line within the full output
+  // (lines are '\n'-joined, so each newline adds one char). Used to translate
+  // whole-output activity spans into per-line spans.
+  const lineOffsets = () => {
+    const offsets: number[] = [];
+    let offset = 0;
+    for (const line of lines()) {
+      offsets.push(offset);
+      offset += line.length + 1; // + newline
+    }
+    return offsets;
+  };
 
   return (
     <div class="mt-2" data-testid="output-display">
@@ -337,7 +387,25 @@ function OutputDisplay(props: { output: string; onInspect?: () => void }): JSX.E
                         ${isError ? 'text-status-error' : 'text-secondary'}
                       `}
                     >
-                      {line || '\u00A0'}
+                      {(() => {
+                        const lineSpans = spansForLine(
+                          props.linkSpans,
+                          lineOffsets()[index()] ?? 0,
+                          line.length,
+                        );
+                        if (lineSpans.length === 0) {
+                          return line || '\u00A0';
+                        }
+                        return (
+                          <LinkifiedText
+                            text={line}
+                            spans={lineSpans}
+                            {...(props.onOpenFileLink
+                              ? { onOpenFileLink: props.onOpenFileLink }
+                              : {})}
+                          />
+                        );
+                      })()}
                     </span>
                   </div>
                 );
@@ -531,7 +599,12 @@ export function RanCard(props: RanCardProps): JSX.Element {
 
         {/* Output display */}
         <Show when={props.output}>
-          <OutputDisplay output={props.output!} onInspect={() => setIsModalOpen(true)} />
+          <OutputDisplay
+            output={props.output!}
+            onInspect={() => setIsModalOpen(true)}
+            {...(props.linkSpans ? { linkSpans: props.linkSpans } : {})}
+            {...(props.onOpenFileLink ? { onOpenFileLink: props.onOpenFileLink } : {})}
+          />
         </Show>
 
         {/* M12: Output inspection modal */}

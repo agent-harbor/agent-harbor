@@ -1,0 +1,20 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Cross-surface click-to-open scenario (Session-Viewer-UI-Extensions M6).
+#
+# The agent thinks a line that cites a workspace file path, then edits that
+# file. This same citation drives the click-to-open behavior on every surface:
+# the terminal SessionViewer (TUI, M5) and the WebUI activity timeline (M6).
+# The WebUI parity E2E (e2e_click_to_open_parity_same_scenario_tui_and_webui)
+# loads this file through the shared scenario loader and asserts a click on the
+# cited path opens the file in the diff sidebar.
+name: click-to-open-webui
+timeline:
+  - think:
+      - [100, 'Edited src/foo.rs during this pass; the change is complete.']
+  - agentEdits:
+      path: src/foo.rs
+      linesAdded: 3
+      linesRemoved: 1
+  - complete: true

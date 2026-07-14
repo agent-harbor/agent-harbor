@@ -53,6 +53,8 @@ import { useBreadcrumbs } from '../../../contexts/BreadcrumbContext';
 import { usePlatform } from '../../../contexts/PlatformContext';
 import { apiClient, ApiClientError } from '../../../lib/api.js';
 import type { ModifiedFile } from '../../../components/task-details/file-types';
+import { createFileLinkOpener, type OpenedReadonlyFile } from '../../../lib/file-link-opener';
+import { OpenedFileReadonly } from '../../../components/task-details/OpenedFileReadonly';
 import { ModifiedFiles } from '../../../components/task-details/ModifiedFiles';
 import { ActivityTimeline } from '../../../components/task-details/ActivityTimeline';
 import { InstructionsCard } from '../../../components/task-details/InstructionsCard';
@@ -393,6 +395,9 @@ export default function TaskDetailsPage() {
   } | null>(null);
   const [timelineBusyMoment, setTimelineBusyMoment] = createSignal<string | null>(null);
   const [filePreviews, setFilePreviews] = createSignal<Record<string, FilePreviewState>>({});
+  // Click-to-open (M6): an unmodified file opened read-only in the sidebar from
+  // an activity-text file link. Modified files open via the diff path instead.
+  const [openedReadonlyFile, setOpenedReadonlyFile] = createSignal<OpenedReadonlyFile | null>(null);
   const [diffError, setDiffError] = createSignal<string | null>(null);
   const [sessionFilesError, setSessionFilesError] = createSignal<string | null>(null);
   // Session-Analytics M4: recorded-changes browser panel (opened by the
@@ -1540,7 +1545,9 @@ export default function TaskDetailsPage() {
   );
 
   const handleFileClick = (filePath: string) => {
-    const file = (diffModifiedFiles() ?? []).find(candidate => candidate.path === filePath);
+    const file =
+      (diffModifiedFiles() ?? []).find(candidate => candidate.path === filePath) ??
+      filteredModifiedFiles().find(candidate => candidate.path === filePath);
     if (file) {
       requestSessionFileDiff(file);
     }
@@ -1552,6 +1559,27 @@ export default function TaskDetailsPage() {
       element.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
   };
+
+  /**
+   * Click-to-open handler wired to the activity timeline: a detected file-path
+   * link opens the file in the diff sidebar (modified files) or read-only
+   * (unmodified files). The decision + read-only fetch live in the shared
+   * {@link createFileLinkOpener} helper so the route and its tests exercise the
+   * same logic. No client-side path detection or per-click resolution
+   * round-trip — the target comes from the executor's source map.
+   */
+  const handleOpenFileLink = createFileLinkOpener({
+    getSessionId: () => focusedSessionId(),
+    getSnapshotId: () => timelineSeek()?.snapshotId,
+    isModified: target =>
+      target.modifiedInSession === true ||
+      (diffModifiedFiles() ?? []).some(candidate => candidate.path === target.path) ||
+      filteredModifiedFiles().some(candidate => candidate.path === target.path),
+    openDiff: path => handleFileClick(path),
+    setReadonly: setOpenedReadonlyFile,
+    describeError: describeApiError,
+    api: apiClient,
+  });
 
   const handleNavigateToFile = (direction: 'prev' | 'next', currentIndex: number) => {
     const files = filteredModifiedFiles();
@@ -1936,6 +1964,7 @@ export default function TaskDetailsPage() {
                   class="min-h-0 flex-1"
                   onHeroStop={handleStopFocusedSession}
                   onBranch={handleTimelineBranch}
+                  onOpenFileLink={handleOpenFileLink}
                 />
               </Show>
               <Show when={sudoApprovals.hasPending()}>
@@ -1974,6 +2003,14 @@ export default function TaskDetailsPage() {
                 grouped={contextFilesGrouped()}
                 totalCount={contextFilesTotalCount()}
               />
+              <Show when={openedReadonlyFile()}>
+                {opened => (
+                  <OpenedFileReadonly
+                    opened={opened()}
+                    onClose={() => setOpenedReadonlyFile(null)}
+                  />
+                )}
+              </Show>
               <Show when={displayedDiffSummary()}>
                 {summary => <TaskDiffSummary data={summary()} />}
               </Show>

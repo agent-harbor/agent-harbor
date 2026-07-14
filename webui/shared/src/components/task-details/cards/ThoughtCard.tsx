@@ -26,6 +26,9 @@ import { For, Show, type JSX } from 'solid-js';
 
 import { ActivityCard } from '../ActivityCard.js';
 import { CodeBlock } from '../../common/CodeBlock/index.js';
+import { LinkifiedText, type OpenFileLinkHandler } from '../LinkifiedText.js';
+import type { LinkSpan } from '../../../lib/hit-test.js';
+import { hasActivityLinks } from '../../../lib/linkify.js';
 
 // =============================================================================
 // Types
@@ -43,6 +46,14 @@ export interface ThoughtCardProps {
   isDimmed?: boolean;
   /** Sender name for the activity card header */
   senderName?: string;
+  /**
+   * Click-to-open link spans resolved for this thought text (activity spans,
+   * char ranges into `thought`). When present, the thought renders as
+   * linkified plain text so the char offsets line up with the rendered text.
+   */
+  linkSpans?: LinkSpan[];
+  /** Invoked when a file link in the thought is opened. */
+  onOpenFileLink?: OpenFileLinkHandler;
 }
 
 /**
@@ -256,6 +267,14 @@ export function ThoughtCard(props: ThoughtCardProps): JSX.Element {
   // Parse the markdown content
   const blocks = () => parseMarkdown(props.thought);
 
+  // When the executor resolved click-to-open links for this thought, render the
+  // raw text as linkified plain text (bypassing markdown) so the span char
+  // offsets index into exactly the text that is displayed.
+  const linkified = () => {
+    const spans = props.linkSpans ?? [];
+    return spans.length > 0 && hasActivityLinks(props.thought, spans);
+  };
+
   // Handle copy
   const handleCopy = () => {
     void navigator.clipboard.writeText(props.thought);
@@ -272,32 +291,46 @@ export function ThoughtCard(props: ThoughtCardProps): JSX.Element {
       onCopy={handleCopy}
     >
       <div class="space-y-3" data-testid="thought-content">
-        <For each={blocks()}>
-          {block => {
-            switch (block.type) {
-              case 'code':
-                return <CodeBlock code={block.content} language={block.language} />;
+        <Show when={linkified()}>
+          <p
+            class="text-sm text-primary leading-relaxed whitespace-pre-wrap"
+            data-testid="text-block"
+          >
+            <LinkifiedText
+              text={props.thought}
+              spans={props.linkSpans ?? []}
+              {...(props.onOpenFileLink ? { onOpenFileLink: props.onOpenFileLink } : {})}
+            />
+          </p>
+        </Show>
+        <Show when={!linkified()}>
+          <For each={blocks()}>
+            {block => {
+              switch (block.type) {
+                case 'code':
+                  return <CodeBlock code={block.content} language={block.language} />;
 
-              case 'header':
-                return <Header content={block.content} level={block.level ?? 2} />;
+                case 'header':
+                  return <Header content={block.content} level={block.level ?? 2} />;
 
-              case 'list':
-                return <BulletList content={block.content} />;
+                case 'list':
+                  return <BulletList content={block.content} />;
 
-              case 'text':
-              default:
-                return (
-                  <p class="text-sm text-primary leading-relaxed" data-testid="text-block">
-                    {block.content}
-                  </p>
-                );
-            }
-          }}
-        </For>
+                case 'text':
+                default:
+                  return (
+                    <p class="text-sm text-primary leading-relaxed" data-testid="text-block">
+                      {block.content}
+                    </p>
+                  );
+              }
+            }}
+          </For>
 
-        {/* Empty state */}
-        <Show when={blocks().length === 0}>
-          <p class="text-sm text-muted italic">No content</p>
+          {/* Empty state */}
+          <Show when={blocks().length === 0}>
+            <p class="text-sm text-muted italic">No content</p>
+          </Show>
         </Show>
       </div>
     </ActivityCard>

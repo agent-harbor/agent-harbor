@@ -360,6 +360,41 @@ pub struct StateResponse {
     pub drafts_created: usize,
 }
 
+/// Body for `POST /__mock__/emit-link-spans` (Click-to-Open-File M6).
+///
+/// Runs the REAL executor-side path resolver (`ah_recorder::link_resolver`)
+/// over `text` against the workspace at `workspace_dir`, then pushes the
+/// resulting `SessionEvent::LinkSpans` onto the session's event stream — the
+/// same activation the production executor performs, exercised end-to-end so
+/// the WebUI receives a server-produced source map (not a hand-authored one).
+#[derive(Deserialize)]
+pub struct EmitLinkSpansBody {
+    pub tenant_id: String,
+    pub project_id: Option<String>,
+    pub session_id: String,
+    /// A real directory containing the cited files (the workspace the resolver
+    /// indexes). The E2E harness creates this on the shared host filesystem.
+    pub workspace_dir: String,
+    /// The activity text (e.g. the thought) whose paths are resolved.
+    pub text: String,
+    /// Workspace-relative paths to mark as session-modified (drives the WebUI
+    /// diff-vs-read-only open decision).
+    #[serde(default)]
+    pub modified_paths: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct EmitLinkSpansResponse {
+    /// How many activity spans the resolver produced.
+    pub spans_emitted: usize,
+    /// The resolved target paths (flattened across spans), for test diagnostics.
+    pub targets: Vec<String>,
+    /// The resolver-produced source map (wire shape), so a caller can also
+    /// deliver it verbatim over the session-event stream. This is the exact
+    /// spans the executor would emit — not hand-authored.
+    pub spans: serde_json::Value,
+}
+
 #[derive(Deserialize)]
 pub struct ResetQuery {
     pub tenant_id: String,
@@ -649,6 +684,69 @@ async fn set_state(
     }))
 }
 
+/// Handler for `POST /__mock__/emit-link-spans`.
+///
+/// This is the E2E activation seam for click-to-open (M6): it runs the same
+/// executor-side resolver the production recorder installs and emits a real
+/// `SessionEvent::LinkSpans` onto the session's `/events` stream, so a WebUI
+/// client linkifies a server-produced source map.
+async fn emit_link_spans(
+    State(state): State<MockControlState>,
+    Json(body): Json<EmitLinkSpansBody>,
+) -> Result<Json<EmitLinkSpansResponse>, (StatusCode, String)> {
+    let key = TenantKey::new(body.tenant_id, body.project_id);
+
+    let index = ah_recorder::link_resolver::WorkspaceIndex::build(std::path::Path::new(
+        &body.workspace_dir,
+    ))
+    .map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("failed to index workspace {}: {e}", body.workspace_dir),
+        )
+    })?;
+    let modified: std::collections::HashSet<String> = body.modified_paths.into_iter().collect();
+    let resolver = ah_recorder::link_resolver::LinkResolver::new(index, None, modified);
+    let spans = resolver.resolve_activity_text(&body.text);
+    let targets: Vec<String> =
+        spans.iter().flat_map(|s| s.targets.iter().map(|t| t.path_str())).collect();
+    let spans_emitted = spans.len();
+    let spans_json = serde_json::to_value(&spans).unwrap_or(serde_json::Value::Null);
+
+    if spans_emitted > 0 {
+        let event = SessionEvent::LinkSpans(SessionLinkSpansEvent {
+            source: SPAN_ACTIVITY,
+            spans,
+            timestamp: chrono::Utc::now().timestamp_millis() as u64,
+        });
+        let Some(mut tenant) = state.get_tenant_mut(&key) else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                format!("tenant not found: {}", key.tenant_id),
+            ));
+        };
+        // Ensure a live broadcaster exists so an active SSE subscriber receives
+        // the event (history replay covers subscribers that connect afterwards).
+        if !tenant.broadcasters.contains_key(&body.session_id) {
+            let (tx, _rx) = broadcast::channel(64);
+            tenant.add_broadcaster(body.session_id.clone(), tx);
+        }
+        tenant.push_event(&body.session_id, event);
+    }
+
+    info!(
+        tenant_id = %key.tenant_id,
+        session_id = %body.session_id,
+        spans_emitted,
+        "Emitted resolver-produced link spans for session"
+    );
+    Ok(Json(EmitLinkSpansResponse {
+        spans_emitted,
+        targets,
+        spans: spans_json,
+    }))
+}
+
 /// Handler for resetting a tenant's mock state.
 /// Removes all sessions from the global index.
 async fn reset_tenant(
@@ -709,6 +807,7 @@ pub fn mock_control_router() -> Router<MockControlState> {
     Router::new()
         .route("/__mock__/expect", post(expect_request))
         .route("/__mock__/state", post(set_state))
+        .route("/__mock__/emit-link-spans", post(emit_link_spans))
         .route("/__mock__/reset", delete(reset_tenant))
         .route("/__mock__/requests", get(get_requests))
 }
@@ -884,6 +983,60 @@ mod tests {
 
         // Verify all tasks completed
         assert_eq!(completed.load(Ordering::SeqCst), num_tasks);
+    }
+
+    /// Click-to-open M6: the `/__mock__/emit-link-spans` endpoint runs the REAL
+    /// executor-side path resolver over the activity text and stores a genuine
+    /// `SessionEvent::LinkSpans` on the session's event stream (server-produced,
+    /// not hand-authored). This guards the WebUI E2E's real-emission requirement.
+    #[tokio::test]
+    async fn emit_link_spans_produces_real_resolver_spans() {
+        let state = MockControlState::new();
+        let key = TenantKey::new("t".to_string(), Some("p".to_string()));
+        let session_id = "sess-emit";
+        {
+            let mut tenant = state.get_or_create_tenant(key.clone());
+            tenant.add_session(make_test_session(session_id, "t", Some("p")));
+        }
+        state.register_session(session_id.to_string(), key.clone());
+
+        // Real workspace with the cited file for the resolver to index.
+        let dir = std::env::temp_dir().join(format!(
+            "m6-emit-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src").join("foo.rs"), "fn main() {}").unwrap();
+
+        let body = EmitLinkSpansBody {
+            tenant_id: "t".to_string(),
+            project_id: Some("p".to_string()),
+            session_id: session_id.to_string(),
+            workspace_dir: dir.to_string_lossy().into_owned(),
+            text: "Edited src/foo.rs now".to_string(),
+            modified_paths: vec!["src/foo.rs".to_string()],
+        };
+        let resp = emit_link_spans(State(state.clone()), Json(body)).await.expect("emit ok");
+        assert_eq!(resp.0.spans_emitted, 1);
+        assert!(resp.0.targets.iter().any(|t| t == "src/foo.rs"));
+
+        // A resolver-produced LinkSpans event is now on the session stream.
+        let tenant = state.get_tenant(&key).unwrap();
+        let events = tenant.get_events(session_id);
+        let link_event = events
+            .iter()
+            .find(|e| matches!(e, SessionEvent::LinkSpans(_)))
+            .expect("a LinkSpans event was stored");
+        if let SessionEvent::LinkSpans(ev) = link_event {
+            assert_eq!(ev.source, SPAN_ACTIVITY);
+            assert!(
+                ev.spans.iter().any(|s| s.targets.iter().any(|t| t.path_str() == "src/foo.rs")),
+                "the resolver resolved the cited path"
+            );
+        }
+
+        fs::remove_dir_all(&dir).ok();
     }
 
     /// Test that global session index provides O(1) lookups.

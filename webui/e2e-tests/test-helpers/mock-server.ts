@@ -425,6 +425,44 @@ export class TestContext {
   }
 
   /**
+   * Emit a real, resolver-produced click-to-open source map for a session
+   * (Click-to-Open-File M6). The Rust mock runs the same executor-side path
+   * resolver the production recorder installs over `text` against the workspace
+   * at `workspaceDir`, then pushes the resulting `SessionEvent::LinkSpans` onto
+   * the session's `/events` stream. The WebUI then linkifies a server-produced
+   * source map — no hand-authored spans.
+   *
+   * @returns the number of spans emitted and the resolved target paths.
+   */
+  async emitLinkSpans(input: {
+    sessionId: string;
+    workspaceDir: string;
+    text: string;
+    modifiedPaths?: string[];
+  }): Promise<{ spans_emitted: number; targets: string[]; spans: unknown }> {
+    const response = await this.fetchWithRetry(`${this.baseUrl}/__mock__/emit-link-spans`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tenant_id: this.tenantId,
+        project_id: this.projectId,
+        session_id: input.sessionId,
+        workspace_dir: input.workspaceDir,
+        text: input.text,
+        modified_paths: input.modifiedPaths ?? [],
+      }),
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      throw new Error(
+        `Failed to emit link spans: ${response.status} ${response.statusText}\n${errorText}`,
+      );
+    }
+    return response.json();
+  }
+
+  /**
    * Initialize drafts for this test
    *
    * Sets up mock draft data that will be returned by GET /api/v1/drafts.
