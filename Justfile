@@ -2406,6 +2406,12 @@ ide-publish-vscode *args:
 webui-build: webui-build-libs
     yarn workspace ah-webui-ssr-sidecar run build
 
+# Build/test the public platform-contract seam with the private platform
+# workspace present, absent, or both. This is the runnable M0a matrix used by
+# .github/workflows/webui-tests.yml.
+webui-build-matrix mode="both":
+    ./scripts/webui-build-matrix.sh {{mode}}
+
 # Build the SEPARATE admin-plane artifact (M12). Distinct deployable + origin
 # from the tenant WebUI; emits to webui/admin/dist.
 webui-admin-build:
