@@ -1018,6 +1018,15 @@
           }
         }
       },
+      "ApprovalPolicy": {
+        "type": "string",
+        "description": "Approval routing policy carried by a `suggest` grant, resolved against\norg-context authority (per-policy enforcement lands with M9).",
+        "enum": [
+          "always_human",
+          "auto_within_boundary",
+          "auto_after_delay"
+        ]
+      },
       "AssignmentType": {
         "type": "string",
         "description": "How a host was assigned to the fleet.\n\nUsed in `FleetAssignment` to explain why each host was selected.",
@@ -4233,6 +4242,78 @@
             "type": "integer",
             "description": "Total number of milestones in the file.",
             "minimum": 0
+          }
+        }
+      },
+      "MintShareRequest": {
+        "type": "object",
+        "description": "Request body for `POST /api/v1/sessions/{id}/shares` (mint).",
+        "required": [
+          "scope"
+        ],
+        "properties": {
+          "approvalPolicy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ApprovalPolicy",
+                "description": "Optional approval routing policy for suggest grants."
+              }
+            ]
+          },
+          "expiresAt": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Optional expiry (unix epoch seconds)."
+          },
+          "maxDrivers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Optional concurrency cap for drive links."
+          },
+          "mode": {
+            "$ref": "#/components/schemas/ShareMode",
+            "description": "The capability mode to grant. Defaults to `view`."
+          },
+          "scope": {
+            "$ref": "#/components/schemas/ShareScope",
+            "description": "The audience scope to grant."
+          }
+        }
+      },
+      "MintShareResponse": {
+        "type": "object",
+        "description": "Response body for a successful mint.",
+        "required": [
+          "grant",
+          "token",
+          "permalink",
+          "preview"
+        ],
+        "properties": {
+          "grant": {
+            "$ref": "#/components/schemas/ShareGrant",
+            "description": "The persisted grant record."
+          },
+          "permalink": {
+            "type": "string",
+            "description": "The stable permalink minted against the configured share origin."
+          },
+          "preview": {
+            "$ref": "#/components/schemas/VisibilityPreview",
+            "description": "The visibility preview for the granted scope."
+          },
+          "token": {
+            "type": "string",
+            "description": "The opaque capability token (`st=<token>` in the permalink)."
           }
         }
       },
@@ -9652,6 +9733,167 @@
           }
         }
       },
+      "ShareGrant": {
+        "type": "object",
+        "description": "The `share_grant` record (`Session-Sharing.md` §\"Token record\"). This is the\nREST/contract projection; the persisted row lives in `ah-local-db`.\n\nThe capability **token** is opaque and revocable: it is a random handle to\nthis record, not a secret embedded in the session. Revoking a grant sets\n`revoked_at`, invalidating its token without touching the session or any\nother grant.",
+        "required": [
+          "id",
+          "sessionId",
+          "tenantId",
+          "mode",
+          "scope",
+          "createdAt"
+        ],
+        "properties": {
+          "approvalPolicy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ApprovalPolicy",
+                "description": "Approval routing policy for suggest grants."
+              }
+            ]
+          },
+          "createdAt": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Creation time (unix epoch seconds)."
+          },
+          "createdBy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The owner who minted the share (`ah_user_id`), when known. `None` in\nsingle-user OSS mode where there is no distinct user identity."
+          },
+          "expiresAt": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Expiry (unix epoch seconds). `None` = no expiry."
+          },
+          "id": {
+            "type": "string",
+            "description": "Unique grant id (ULID/UUID)."
+          },
+          "maxDrivers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Concurrency cap for drive links. `None` = unbounded."
+          },
+          "mode": {
+            "$ref": "#/components/schemas/ShareMode",
+            "description": "The capability mode (`view` | `suggest` | `drive`)."
+          },
+          "revokedAt": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Revocation time (unix epoch seconds). `Some` = revoked (token invalid)."
+          },
+          "scope": {
+            "$ref": "#/components/schemas/ShareScope",
+            "description": "The audience scope (`anyone_with_link` | `signed_in` | `org_members`)."
+          },
+          "sessionId": {
+            "type": "string",
+            "description": "The session this grant authorizes reaching."
+          },
+          "tenantId": {
+            "type": "string",
+            "description": "The owning tenant."
+          }
+        }
+      },
+      "ShareListResponse": {
+        "type": "object",
+        "description": "Response body for `GET /api/v1/sessions/{id}/shares` (list).",
+        "required": [
+          "shares"
+        ],
+        "properties": {
+          "shares": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ShareGrant"
+            },
+            "description": "The grants minted for the session (most recent first)."
+          }
+        }
+      },
+      "ShareMode": {
+        "type": "string",
+        "description": "The capability **mode** a share grant confers on its grantee.\n\nOrdered from the **lowest** authority (`view`) to the **highest** (`drive`),\nso a lower-mode token can never reach a higher-mode capability: requesting a\nmode greater than the granted one is rejected (`TokenRejection::InsufficientMode`).",
+        "enum": [
+          "view",
+          "suggest",
+          "drive"
+        ]
+      },
+      "SharePreviewResponse": {
+        "type": "object",
+        "description": "Response body for a dry-run mint (`?dryRun=true`): the pre-mint visibility\npreview without persisting a grant.",
+        "required": [
+          "preview"
+        ],
+        "properties": {
+          "preview": {
+            "$ref": "#/components/schemas/VisibilityPreview",
+            "description": "The visibility preview for the requested scope."
+          }
+        }
+      },
+      "ShareScope": {
+        "type": "string",
+        "description": "Audience scope of a session share link.\n\nOrdered from the **narrowest** (`org_members`) to the **broadest**\n(`anyone_with_link`) reach. Serialized as snake_case to match the\n`share_grant.scope` vocabulary in `Session-Sharing.md` §\"Token record\".",
+        "enum": [
+          "org_members",
+          "signed_in",
+          "anyone_with_link"
+        ]
+      },
+      "SharedViewDescriptor": {
+        "type": "object",
+        "description": "The scoped view descriptor a resolved permalink returns: which capability,\naudience, live-vs-completed phase, and whether the grantee stream is redacted.",
+        "required": [
+          "sessionId",
+          "mode",
+          "scope",
+          "live",
+          "redacted"
+        ],
+        "properties": {
+          "live": {
+            "type": "boolean",
+            "description": "`true` while the session is running (live view), `false` once it ended\n(recording replay). The same stable link resolves both."
+          },
+          "mode": {
+            "$ref": "#/components/schemas/ShareMode",
+            "description": "The effective capability mode the grantee holds."
+          },
+          "redacted": {
+            "type": "boolean",
+            "description": "Whether the grantee stream is redaction-filtered (forced for external\nscopes)."
+          },
+          "scope": {
+            "$ref": "#/components/schemas/ShareScope",
+            "description": "The audience scope of the grant."
+          },
+          "sessionId": {
+            "type": "string",
+            "description": "The session addressed by the permalink."
+          }
+        }
+      },
       "SnapshotDiffFileStat": {
         "type": "object",
         "description": "Stable per-file statistics for snapshot-backed diff responses.",
@@ -11013,6 +11255,37 @@
           }
         }
       },
+      "VisibilityPreview": {
+        "type": "object",
+        "description": "The pre-mint / resolve-time visibility preview: what a grantee at this scope\nwill and will not see. `redaction_forced` is set when the scope is broader\nthan `org_members` (`Session-Sharing.md` §\"Access Control\": \"When scope is\nbroader than org_members, secret/credential scrubbing is forced on and the\nowner is shown what will be visible before the link is minted\").",
+        "required": [
+          "scope",
+          "redactionForced",
+          "summary",
+          "redactedCategories"
+        ],
+        "properties": {
+          "redactedCategories": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The content categories scrubbed from the grantee's stream when redaction\nis forced (empty when not forced)."
+          },
+          "redactionForced": {
+            "type": "boolean",
+            "description": "Whether content redaction is forced on for this scope."
+          },
+          "scope": {
+            "$ref": "#/components/schemas/ShareScope",
+            "description": "The scope the preview describes."
+          },
+          "summary": {
+            "type": "string",
+            "description": "Human-readable summary of what a grantee will see."
+          }
+        }
+      },
       "VoiceAudioModePreference": {
         "type": "string",
         "description": "Browser microphone capture mode for persisted WebUI voice settings.",
@@ -11163,6 +11436,16 @@
             "type": "string"
           }
         }
+      },
+      "WorkspaceRole": {
+        "type": "string",
+        "description": "A workspace role, ordered by authority. Minting a share requires **at least\n`operator`** on the session's workspace — a `viewer` cannot re-share\n(`Session-Sharing.md` §\"Access Control\" baseline).\n\nNote: the OSS server has no owner-vs-grantee RBAC identity yet\n(`TenantContext` is tenant-only). The role is resolved by the server from a\npluggable seam; this enum + [`WorkspaceRole::can_mint_share`] is the real,\nunit-tested decision the seam feeds.",
+        "enum": [
+          "viewer",
+          "operator",
+          "admin",
+          "owner"
+        ]
       },
       "WorkspaceStatus": {
         "type": "string",

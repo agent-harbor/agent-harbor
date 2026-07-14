@@ -7107,7 +7107,7 @@ mod session_logs_tests {
     }
 }
 
-type SessionSseStream = Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>>;
+pub(crate) type SessionSseStream = Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>>;
 
 /// Stream session events via SSE
 pub async fn stream_session_events(
@@ -7119,12 +7119,38 @@ pub async fn stream_session_events(
     tracing::info!(session_id = %session_id, "SSE: stream_session_events called");
     require_tenant_session(&state, &tenant_ctx, &session_id).await?;
 
+    let after = query.get("after").and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
+    // Session-Sharing M4: a shared/grantee view (`?view=shared`) has its content
+    // scrubbed by the redaction filter; the owner view (no param) is untouched.
+    // Session-Sharing M6 forces this scope server-side for a capability-token
+    // grantee via the `/s/<id>` permalink route (see `handlers::sharing`); here
+    // the scope is still selected explicitly so the owner timeline and any
+    // authenticated caller can exercise the redaction path directly.
+    let redact = viewer_scope_redacts(&query);
+    build_session_event_sse(&state, &session_id, after, redact).await
+}
+
+/// Build the session-events SSE stream (history replay from the durable cursor
+/// then the live tail, or an AHR recording tail after the session ends), with
+/// content redaction applied when `redact` is set.
+///
+/// Extracted from [`stream_session_events`] so the Session-Sharing **M6**
+/// permalink route (`/s/<session_id>`) can reuse the exact same M4 viewer
+/// streaming path after a capability token forces the grantee's redacted scope.
+/// The caller is responsible for authorization (tenant-session membership for
+/// the owner path; capability-token resolution for the permalink path).
+pub(crate) async fn build_session_event_sse(
+    state: &AppState,
+    session_id: &str,
+    after: usize,
+    redact: bool,
+) -> ServerResult<Sse<SessionSseStream>> {
     // IMPORTANT: Subscribe to the live broadcaster BEFORE fetching history.
     // This closes the race where events are broadcast after we fetch history
     // but before we subscribe — which would cause those events to be lost.
     // With subscribe-first, any events broadcast during the history fetch
     // are captured by the subscription.
-    let live_receiver = state.session_store.subscribe_session_events(&session_id).await;
+    let live_receiver = state.session_store.subscribe_session_events(session_id).await;
 
     // Fetch historical events from both SQL and the per-session AHR file.
     // Remote VM/devcontainer sessions keep status rows in SQL while native
@@ -7133,15 +7159,9 @@ pub async fn stream_session_events(
         events: history,
         ahr_event_count,
         ahr_events_path,
-    } = load_session_events_with_ahr(&state, &session_id).await;
+    } = load_session_events_with_ahr(state, session_id).await;
 
-    let after = query.get("after").and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
-    // Session-Sharing M4: a shared/grantee view (`?view=shared`) has its content
-    // scrubbed by the redaction filter; the owner view (no param) is untouched.
-    // The capability-token that *forces* this scope for a grantee lands with M6;
-    // for now the scope is selected explicitly so the redaction path is
-    // exercisable with an authenticated caller.
-    let redact = viewer_scope_redacts(&query);
+    let session_id = session_id.to_string();
     let replay_filter = live_receiver.as_ref().map(|_| history_replay_filter(&history));
     let history_is_terminal = history_has_terminal_status(&history);
 

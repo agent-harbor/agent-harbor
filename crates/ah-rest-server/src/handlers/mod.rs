@@ -60,6 +60,7 @@ pub mod scheduled_tasks;
 pub mod sdk;
 pub mod semantic_search;
 pub mod sessions;
+pub mod sharing;
 pub mod slack_oauth;
 pub mod snapshots;
 pub mod starting_points;

@@ -349,6 +349,476 @@ pub fn validate_boot(
     Ok(BootReport { origins, warnings })
 }
 
+// =============================================================================
+// Session-Sharing M6 — Permalinks, Capability Tokens, and Access-Control Baseline
+//
+// `Session-Sharing.md` §"Permalink and Token Model" / §"Access Control".
+//
+// This section adds the contract-layer vocabulary and the *pure* authorization
+// primitives M6 needs: the `share_grant` record shape, the capability-token
+// scope/mode enforcement, the baseline mint-authorization role check, the
+// org-context intersection *framework*, and the forced-redaction visibility
+// preview. The DB persistence lives in `ah-local-db` and the REST wiring in
+// `ah-rest-server`; the decisions live here so they are unit-testable in
+// isolation and reused by every caller.
+//
+// What is a *framework* (not full enforcement) here, and why: per-mode drive/
+// suggest **enforcement** lands with M8/M9, and the [[Organizational-Context]]
+// `.ah/org/` role grants the intersection consumes do **not exist yet** (M3
+// confirmed they are unbuilt). So `effective_capability` computes the
+// intersection against an `OrgContextAuthority` input that a future org-context
+// resolver will populate; today the resolver yields the conservative default
+// (unauthenticated/unbound), which the intersection correctly caps at `view`.
+// =============================================================================
+
+use serde::{Deserialize, Serialize};
+
+/// The capability **mode** a share grant confers on its grantee.
+///
+/// Ordered from the **lowest** authority (`view`) to the **highest** (`drive`),
+/// so a lower-mode token can never reach a higher-mode capability: requesting a
+/// mode greater than the granted one is rejected (`TokenRejection::InsufficientMode`).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ShareMode {
+    /// Read-only projection of the session event stream. Anonymous-eligible.
+    View,
+    /// May **propose** messages into an approval queue (moderated driving,
+    /// M9). Never anonymous.
+    Suggest,
+    /// May **steer** the agent directly (collaborative driving, M8). Never
+    /// anonymous; requires a bound identity holding `task.steer`.
+    Drive,
+}
+
+impl ShareMode {
+    /// Whether this mode may ever be exercised by an anonymous (unauthenticated)
+    /// grantee. Only `view` is anonymous-eligible; drive/suggest always require
+    /// authentication so every steering/suggesting action is attributable.
+    pub fn allows_anonymous(self) -> bool {
+        matches!(self, ShareMode::View)
+    }
+
+    /// Parse a snake_case mode tag (`view` / `suggest` / `drive`).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "view" => Some(ShareMode::View),
+            "suggest" => Some(ShareMode::Suggest),
+            "drive" => Some(ShareMode::Drive),
+            _ => None,
+        }
+    }
+
+    /// The stable snake_case tag persisted in `share_grant.mode`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ShareMode::View => "view",
+            ShareMode::Suggest => "suggest",
+            ShareMode::Drive => "drive",
+        }
+    }
+}
+
+/// Approval routing policy carried by a `suggest` grant, resolved against
+/// org-context authority (per-policy enforcement lands with M9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalPolicy {
+    /// Every proposal requires an explicit human approval decision.
+    AlwaysHuman,
+    /// Proposals within the grantee's org-context boundary auto-approve.
+    AutoWithinBoundary,
+    /// Proposals auto-approve after a delay if not resolved.
+    AutoAfterDelay,
+}
+
+impl ApprovalPolicy {
+    /// Parse a snake_case policy tag.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "always_human" => Some(ApprovalPolicy::AlwaysHuman),
+            "auto_within_boundary" => Some(ApprovalPolicy::AutoWithinBoundary),
+            "auto_after_delay" => Some(ApprovalPolicy::AutoAfterDelay),
+            _ => None,
+        }
+    }
+
+    /// The stable snake_case tag persisted in `share_grant.approval_policy`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ApprovalPolicy::AlwaysHuman => "always_human",
+            ApprovalPolicy::AutoWithinBoundary => "auto_within_boundary",
+            ApprovalPolicy::AutoAfterDelay => "auto_after_delay",
+        }
+    }
+}
+
+/// The `share_grant` record (`Session-Sharing.md` §"Token record"). This is the
+/// REST/contract projection; the persisted row lives in `ah-local-db`.
+///
+/// The capability **token** is opaque and revocable: it is a random handle to
+/// this record, not a secret embedded in the session. Revoking a grant sets
+/// `revoked_at`, invalidating its token without touching the session or any
+/// other grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ShareGrant {
+    /// Unique grant id (ULID/UUID).
+    pub id: String,
+    /// The session this grant authorizes reaching.
+    pub session_id: String,
+    /// The owning tenant.
+    pub tenant_id: String,
+    /// The owner who minted the share (`ah_user_id`), when known. `None` in
+    /// single-user OSS mode where there is no distinct user identity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+    /// The capability mode (`view` | `suggest` | `drive`).
+    pub mode: ShareMode,
+    /// The audience scope (`anyone_with_link` | `signed_in` | `org_members`).
+    pub scope: ShareScope,
+    /// Expiry (unix epoch seconds). `None` = no expiry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    /// Revocation time (unix epoch seconds). `Some` = revoked (token invalid).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<i64>,
+    /// Concurrency cap for drive links. `None` = unbounded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_drivers: Option<i64>,
+    /// Approval routing policy for suggest grants.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval_policy: Option<ApprovalPolicy>,
+    /// Creation time (unix epoch seconds).
+    pub created_at: i64,
+}
+
+impl ShareGrant {
+    /// Whether the grant is revoked.
+    pub fn is_revoked(&self) -> bool {
+        self.revoked_at.is_some()
+    }
+
+    /// Whether the grant is expired at `now` (unix epoch seconds).
+    pub fn is_expired(&self, now: i64) -> bool {
+        self.expires_at.is_some_and(|exp| exp <= now)
+    }
+}
+
+/// A workspace role, ordered by authority. Minting a share requires **at least
+/// `operator`** on the session's workspace — a `viewer` cannot re-share
+/// (`Session-Sharing.md` §"Access Control" baseline).
+///
+/// Note: the OSS server has no owner-vs-grantee RBAC identity yet
+/// (`TenantContext` is tenant-only). The role is resolved by the server from a
+/// pluggable seam; this enum + [`WorkspaceRole::can_mint_share`] is the real,
+/// unit-tested decision the seam feeds.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceRole {
+    /// May view the session but not re-share it.
+    Viewer,
+    /// May operate the session and mint shares.
+    Operator,
+    /// Workspace administrator.
+    Admin,
+    /// Session/workspace owner. Always outranks collaborators.
+    Owner,
+}
+
+impl WorkspaceRole {
+    /// Whether this role may mint a share link (>= `operator`).
+    pub fn can_mint_share(self) -> bool {
+        self >= WorkspaceRole::Operator
+    }
+
+    /// Parse a snake_case role tag.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "viewer" => Some(WorkspaceRole::Viewer),
+            "operator" => Some(WorkspaceRole::Operator),
+            "admin" => Some(WorkspaceRole::Admin),
+            "owner" => Some(WorkspaceRole::Owner),
+            _ => None,
+        }
+    }
+}
+
+/// Why a capability token was refused for a requested access.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenRejection {
+    /// The grant was revoked (its `revoked_at` is set).
+    Revoked,
+    /// The grant has expired.
+    Expired,
+    /// The token authorizes a different session than the one addressed.
+    SessionMismatch,
+    /// The requested mode exceeds the granted mode (a `view` token cannot reach
+    /// a `suggest`/`drive` capability).
+    InsufficientMode {
+        /// The mode the grant confers.
+        granted: ShareMode,
+        /// The higher mode that was requested.
+        requested: ShareMode,
+    },
+}
+
+impl fmt::Display for TokenRejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TokenRejection::Revoked => write!(f, "share token has been revoked"),
+            TokenRejection::Expired => write!(f, "share token has expired"),
+            TokenRejection::SessionMismatch => {
+                write!(f, "share token does not authorize this session")
+            }
+            TokenRejection::InsufficientMode { granted, requested } => write!(
+                f,
+                "share token grants {} but {} was requested",
+                granted.as_str(),
+                requested.as_str()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TokenRejection {}
+
+/// The token claims the server resolves a `st=<token>` handle into, independent
+/// of the DB row shape so this authorization is pure and unit-testable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenClaims<'a> {
+    /// The session the token is bound to.
+    pub session_id: &'a str,
+    /// The granted mode.
+    pub mode: ShareMode,
+    /// The granted scope.
+    pub scope: ShareScope,
+    /// Expiry (unix epoch seconds), if any.
+    pub expires_at: Option<i64>,
+    /// Revocation time (unix epoch seconds), if revoked.
+    pub revoked_at: Option<i64>,
+}
+
+/// Authorize a resolved capability token to reach `session_id` at `requested_mode`.
+///
+/// Fail-closed order: revoked → expired → wrong session → insufficient mode. A
+/// bound `(session_id, mode, scope, exp)` is exactly what the token authorizes,
+/// so a `view` token requesting `drive`/`suggest` is rejected here — the scope
+/// enforcement `test_share_token_scope_enforced` asserts.
+pub fn authorize_token(
+    claims: &TokenClaims<'_>,
+    session_id: &str,
+    requested_mode: ShareMode,
+    now: i64,
+) -> Result<(), TokenRejection> {
+    if claims.revoked_at.is_some() {
+        return Err(TokenRejection::Revoked);
+    }
+    if claims.expires_at.is_some_and(|exp| exp <= now) {
+        return Err(TokenRejection::Expired);
+    }
+    if claims.session_id != session_id {
+        return Err(TokenRejection::SessionMismatch);
+    }
+    if requested_mode > claims.mode {
+        return Err(TokenRejection::InsufficientMode {
+            granted: claims.mode,
+            requested: requested_mode,
+        });
+    }
+    Ok(())
+}
+
+/// The org-context authority a grantee holds for the session's project.
+///
+/// **Framework input, not yet resolved.** The [[Organizational-Context]]
+/// `.ah/org/` role grants that populate this do not exist yet (M3 confirmed).
+/// A real resolver will fill these fields from the grantee's bound identity and
+/// project role; until then the server passes the conservative default
+/// (everything `false`), which the intersection caps at `view`. This keeps the
+/// baseline honest (drive is never silently granted) while the *shape* of the
+/// intersection is real and tested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OrgContextAuthority {
+    /// The grantee is authenticated (signed in). Drive/suggest require this.
+    pub authenticated: bool,
+    /// The grantee resolves to a bound person (not an untrusted identity).
+    pub bound_identity: bool,
+    /// The grantee's org role holds `task.steer` for the session's project.
+    pub holds_task_steer: bool,
+}
+
+/// Intersect a grant's mode with the grantee's org-context authority, returning
+/// the **effective capability** (`Session-Sharing.md` §"Access Control":
+/// "effective capability is the intersection of the link's mode and the
+/// request-category grants their org role holds").
+///
+/// Rules implemented as a framework (per-mode *enforcement* is M8/M9):
+/// - Drive/suggest require authentication; an anonymous grantee is capped at
+///   `view`.
+/// - `drive` requires a bound identity holding `task.steer`; otherwise the
+///   grantee is capped at `suggest` (recorded as a suggestion, routed to an
+///   approver) — the org spec's under-granted-instruction behavior.
+/// - An identity that does not resolve to a bound person is untrusted and may
+///   at most `suggest`.
+pub fn effective_capability(grant_mode: ShareMode, authority: OrgContextAuthority) -> ShareMode {
+    // Anonymous grantees may only ever view (drive/suggest are never anonymous).
+    if !authority.authenticated {
+        return ShareMode::View;
+    }
+    match grant_mode {
+        ShareMode::View => ShareMode::View,
+        ShareMode::Suggest => ShareMode::Suggest,
+        ShareMode::Drive => {
+            if authority.bound_identity && authority.holds_task_steer {
+                ShareMode::Drive
+            } else {
+                // Under-granted: capped at suggest.
+                ShareMode::Suggest
+            }
+        }
+    }
+}
+
+/// The pre-mint / resolve-time visibility preview: what a grantee at this scope
+/// will and will not see. `redaction_forced` is set when the scope is broader
+/// than `org_members` (`Session-Sharing.md` §"Access Control": "When scope is
+/// broader than org_members, secret/credential scrubbing is forced on and the
+/// owner is shown what will be visible before the link is minted").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct VisibilityPreview {
+    /// The scope the preview describes.
+    pub scope: ShareScope,
+    /// Whether content redaction is forced on for this scope.
+    pub redaction_forced: bool,
+    /// Human-readable summary of what a grantee will see.
+    pub summary: String,
+    /// The content categories scrubbed from the grantee's stream when redaction
+    /// is forced (empty when not forced).
+    pub redacted_categories: Vec<String>,
+}
+
+/// Build the visibility preview for a scope. Redaction is forced for any scope
+/// broader than `org_members` (i.e. every external scope).
+pub fn visibility_preview(scope: ShareScope) -> VisibilityPreview {
+    let redaction_forced = scope > ShareScope::OrgMembers;
+    let redacted_categories = if redaction_forced {
+        vec![
+            "secrets".to_string(),
+            "credentials".to_string(),
+            "api_tokens".to_string(),
+        ]
+    } else {
+        Vec::new()
+    };
+    let summary = if redaction_forced {
+        format!(
+            "Scope {scope:?} reaches beyond the organization: the session timeline and diffs \
+             are visible with secrets and credential values redacted."
+        )
+    } else {
+        format!(
+            "Scope {scope:?} stays within the organization: the session timeline and diffs are \
+             visible to org members without forced redaction."
+        )
+    };
+    VisibilityPreview {
+        scope,
+        redaction_forced,
+        summary,
+        redacted_categories,
+    }
+}
+
+/// The scoped view descriptor a resolved permalink returns: which capability,
+/// audience, live-vs-completed phase, and whether the grantee stream is redacted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SharedViewDescriptor {
+    /// The session addressed by the permalink.
+    pub session_id: String,
+    /// The effective capability mode the grantee holds.
+    pub mode: ShareMode,
+    /// The audience scope of the grant.
+    pub scope: ShareScope,
+    /// `true` while the session is running (live view), `false` once it ended
+    /// (recording replay). The same stable link resolves both.
+    pub live: bool,
+    /// Whether the grantee stream is redaction-filtered (forced for external
+    /// scopes).
+    pub redacted: bool,
+}
+
+/// Request body for `POST /api/v1/sessions/{id}/shares` (mint).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct MintShareRequest {
+    /// The capability mode to grant. Defaults to `view`.
+    #[serde(default = "default_view_mode")]
+    pub mode: ShareMode,
+    /// The audience scope to grant.
+    pub scope: ShareScope,
+    /// Optional expiry (unix epoch seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    /// Optional concurrency cap for drive links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_drivers: Option<i64>,
+    /// Optional approval routing policy for suggest grants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_policy: Option<ApprovalPolicy>,
+}
+
+fn default_view_mode() -> ShareMode {
+    ShareMode::View
+}
+
+/// Response body for a successful mint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct MintShareResponse {
+    /// The persisted grant record.
+    pub grant: ShareGrant,
+    /// The opaque capability token (`st=<token>` in the permalink).
+    pub token: String,
+    /// The stable permalink minted against the configured share origin.
+    pub permalink: String,
+    /// The visibility preview for the granted scope.
+    pub preview: VisibilityPreview,
+}
+
+/// Response body for `GET /api/v1/sessions/{id}/shares` (list).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ShareListResponse {
+    /// The grants minted for the session (most recent first).
+    pub shares: Vec<ShareGrant>,
+}
+
+/// Response body for a dry-run mint (`?dryRun=true`): the pre-mint visibility
+/// preview without persisting a grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SharePreviewResponse {
+    /// The visibility preview for the requested scope.
+    pub preview: VisibilityPreview,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,5 +894,173 @@ mod tests {
             check_mint(&origin, ShareScope::SignedIn).unwrap(),
             MintCheck::WarnLoopbackExternal { .. }
         ));
+    }
+
+    // ---- M6: capability-token, authz, intersection, preview -----------------
+
+    #[test]
+    fn share_mode_ordered_view_lt_suggest_lt_drive() {
+        assert!(ShareMode::View < ShareMode::Suggest);
+        assert!(ShareMode::Suggest < ShareMode::Drive);
+        assert!(ShareMode::View.allows_anonymous());
+        assert!(!ShareMode::Suggest.allows_anonymous());
+        assert!(!ShareMode::Drive.allows_anonymous());
+    }
+
+    #[test]
+    fn only_operator_and_above_may_mint() {
+        assert!(!WorkspaceRole::Viewer.can_mint_share());
+        assert!(WorkspaceRole::Operator.can_mint_share());
+        assert!(WorkspaceRole::Admin.can_mint_share());
+        assert!(WorkspaceRole::Owner.can_mint_share());
+        assert_eq!(WorkspaceRole::parse("viewer"), Some(WorkspaceRole::Viewer));
+        assert_eq!(
+            WorkspaceRole::parse("OPERATOR"),
+            Some(WorkspaceRole::Operator)
+        );
+        assert_eq!(WorkspaceRole::parse("nonsense"), None);
+    }
+
+    fn view_claims(session_id: &str) -> TokenClaims<'_> {
+        TokenClaims {
+            session_id,
+            mode: ShareMode::View,
+            scope: ShareScope::AnyoneWithLink,
+            expires_at: None,
+            revoked_at: None,
+        }
+    }
+
+    #[test]
+    fn view_token_cannot_reach_drive_or_suggest() {
+        let claims = view_claims("S1");
+        assert!(authorize_token(&claims, "S1", ShareMode::View, 100).is_ok());
+        assert_eq!(
+            authorize_token(&claims, "S1", ShareMode::Suggest, 100),
+            Err(TokenRejection::InsufficientMode {
+                granted: ShareMode::View,
+                requested: ShareMode::Suggest,
+            })
+        );
+        assert_eq!(
+            authorize_token(&claims, "S1", ShareMode::Drive, 100),
+            Err(TokenRejection::InsufficientMode {
+                granted: ShareMode::View,
+                requested: ShareMode::Drive,
+            })
+        );
+    }
+
+    #[test]
+    fn expired_or_revoked_token_rejected() {
+        let expired = TokenClaims {
+            expires_at: Some(50),
+            ..view_claims("S1")
+        };
+        assert_eq!(
+            authorize_token(&expired, "S1", ShareMode::View, 100),
+            Err(TokenRejection::Expired)
+        );
+        // Not yet expired.
+        assert!(authorize_token(&expired, "S1", ShareMode::View, 40).is_ok());
+
+        let revoked = TokenClaims {
+            revoked_at: Some(90),
+            ..view_claims("S1")
+        };
+        assert_eq!(
+            authorize_token(&revoked, "S1", ShareMode::View, 100),
+            Err(TokenRejection::Revoked)
+        );
+    }
+
+    #[test]
+    fn token_bound_to_its_session() {
+        let claims = view_claims("S1");
+        assert_eq!(
+            authorize_token(&claims, "OTHER", ShareMode::View, 100),
+            Err(TokenRejection::SessionMismatch)
+        );
+    }
+
+    #[test]
+    fn effective_capability_intersects_mode_with_org_context() {
+        // Anonymous → view only, regardless of the granted mode.
+        let anon = OrgContextAuthority::default();
+        assert_eq!(
+            effective_capability(ShareMode::Drive, anon),
+            ShareMode::View
+        );
+        assert_eq!(
+            effective_capability(ShareMode::Suggest, anon),
+            ShareMode::View
+        );
+
+        // Authenticated but unbound / lacking task.steer → drive capped at suggest.
+        let authed_unbound = OrgContextAuthority {
+            authenticated: true,
+            bound_identity: false,
+            holds_task_steer: false,
+        };
+        assert_eq!(
+            effective_capability(ShareMode::Drive, authed_unbound),
+            ShareMode::Suggest
+        );
+        assert_eq!(
+            effective_capability(ShareMode::Suggest, authed_unbound),
+            ShareMode::Suggest
+        );
+
+        // Authenticated + bound + task.steer → full drive.
+        let full = OrgContextAuthority {
+            authenticated: true,
+            bound_identity: true,
+            holds_task_steer: true,
+        };
+        assert_eq!(
+            effective_capability(ShareMode::Drive, full),
+            ShareMode::Drive
+        );
+        // A view grant is never elevated by org context.
+        assert_eq!(effective_capability(ShareMode::View, full), ShareMode::View);
+    }
+
+    #[test]
+    fn external_scopes_force_redaction_preview() {
+        let internal = visibility_preview(ShareScope::OrgMembers);
+        assert!(!internal.redaction_forced);
+        assert!(internal.redacted_categories.is_empty());
+
+        for scope in [ShareScope::SignedIn, ShareScope::AnyoneWithLink] {
+            let preview = visibility_preview(scope);
+            assert!(
+                preview.redaction_forced,
+                "scope {scope:?} broader than org_members must force redaction"
+            );
+            assert!(preview.redacted_categories.iter().any(|c| c == "secrets"));
+            assert!(!preview.summary.is_empty());
+        }
+    }
+
+    #[test]
+    fn grant_revoked_and_expired_helpers() {
+        let mut grant = ShareGrant {
+            id: "g1".into(),
+            session_id: "S1".into(),
+            tenant_id: "t".into(),
+            created_by: None,
+            mode: ShareMode::View,
+            scope: ShareScope::SignedIn,
+            expires_at: Some(100),
+            revoked_at: None,
+            max_drivers: None,
+            approval_policy: None,
+            created_at: 1,
+        };
+        assert!(!grant.is_revoked());
+        assert!(!grant.is_expired(50));
+        assert!(grant.is_expired(100));
+        grant.revoked_at = Some(60);
+        assert!(grant.is_revoked());
     }
 }

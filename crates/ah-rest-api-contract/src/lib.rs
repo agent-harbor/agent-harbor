@@ -353,7 +353,19 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SudoApproval,
             SudoApprovalListResponse,
             ResolveSudoApprovalRequest,
-            ResolveSudoApprovalResponse
+            ResolveSudoApprovalResponse,
+            // Session-Sharing M6 — permalinks, capability tokens, access control
+            sharing::ShareScope,
+            sharing::ShareMode,
+            sharing::ApprovalPolicy,
+            sharing::WorkspaceRole,
+            sharing::ShareGrant,
+            sharing::VisibilityPreview,
+            sharing::SharedViewDescriptor,
+            sharing::MintShareRequest,
+            sharing::MintShareResponse,
+            sharing::ShareListResponse,
+            sharing::SharePreviewResponse
         ))
     )]
     struct ApiDoc;

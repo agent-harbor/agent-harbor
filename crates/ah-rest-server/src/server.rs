@@ -111,6 +111,7 @@ impl Server {
     /// Construct a server from an already-built app state (used for custom dependencies)
     pub async fn with_state(config: ServerConfig, mut state: AppState) -> ServerResult<Self> {
         validate_security_config(&config)?;
+        validate_share_origin_at_boot(&config)?;
         // The REAL-HOSTED platform surface (the production hosted plane): when the
         // deployment is multi-tenant + platform-enabled + NOT on the readiness
         // fixtures path + backed by PostgreSQL, boot the SHARED forced-RLS hosted
@@ -962,6 +963,19 @@ impl Server {
                 "/sessions/:id/events/history",
                 get(handlers::sessions::get_session_events_history),
             )
+            // Session-Sharing M6 — capability-grant mint/list/revoke + resolve.
+            .route(
+                "/sessions/:id/shares",
+                post(handlers::sharing::mint_share).get(handlers::sharing::list_shares),
+            )
+            .route(
+                "/sessions/:id/shares/:grant_id",
+                delete(handlers::sharing::revoke_share),
+            )
+            .route(
+                "/shared/:session_id",
+                get(handlers::sharing::resolve_shared),
+            )
             .route(
                 "/sessions/:id/pty",
                 get(handlers::sessions::stream_session_pty),
@@ -1725,11 +1739,21 @@ impl Server {
             )
             .with_state(state.clone());
 
+        // Session-Sharing M6 — the stable permalink route `/s/<session_id>`.
+        // Lives outside `/api/v1` (and its tenant middleware): the `st` capability
+        // token is the authorization, and the owning tenant is resolved from the
+        // grant, so an anonymous grantee can open it. It reuses the M4 viewer SSE
+        // path (live while running, recording replay after end).
+        let permalink_routes: Router<AppState> = Router::new()
+            .route("/s/:session_id", get(handlers::sharing::stream_permalink))
+            .with_state(state.clone());
+
         // Combine all routes
         let mut router = Router::new()
             .nest("/api/v1", api_routes)
             .nest("/api", onboard_routes)
             .merge(matrix_appservice_routes)
+            .merge(permalink_routes)
             .nest("/", openapi_routes);
 
         // Notification-Routing A.1: prepare the sub-router; it will be
@@ -2376,6 +2400,42 @@ fn validate_security_config(config: &ServerConfig) -> ServerResult<()> {
         }
     }
     Ok(())
+}
+
+/// Session-Sharing M6 boot-time origin validation (see `Session-Sharing.md`,
+/// the "Custom Domains and Permalink Base URL" section). Reuses the M5
+/// `validate_boot` resolver to fail closed on a malformed `public_base_url` (an
+/// unambiguous config bug), and to surface fail-closed warnings for an
+/// externally-scoped ceiling against a loopback origin.
+///
+/// The plaintext-external refusal is enforced at the mint boundary
+/// (`handlers::sharing::mint_share` calls `check_mint`), which is where an
+/// externally-reachable link is actually handed out; boot only hard-fails on a
+/// malformed origin so existing loopback/test deployments still boot.
+fn validate_share_origin_at_boot(config: &ServerConfig) -> ServerResult<()> {
+    use ah_rest_api_contract::sharing::{ShareOriginError, SharingConfig, validate_boot};
+    let port = config.bind_addr.port();
+    match validate_boot(
+        config.public_base_url.as_deref(),
+        &SharingConfig::default(),
+        port,
+    ) {
+        Ok(report) => {
+            for warning in &report.warnings {
+                tracing::warn!(target: "session_sharing", "{warning}");
+            }
+            Ok(())
+        }
+        Err(ShareOriginError::Malformed { key, value, reason }) => Err(ServerError::Internal(
+            format!("share permalink origin misconfigured: {key} = {value:?} ({reason})"),
+        )),
+        // A non-loopback plaintext external origin is only a problem when an
+        // external link is actually minted; do not block boot on it.
+        Err(other) => {
+            tracing::warn!(target: "session_sharing", "share origin advisory: {other}");
+            Ok(())
+        }
+    }
 }
 
 /// Whether `config` selects the REAL-HOSTED platform surface: the DB-backed

@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: Land M0 (participant model + attributed delivery) as the foundation of the messaging track; M4 (read-only viewer) can start in parallel as the head of the sharing track.
-  :last_updated: 2026-07-13
+  :last_updated: 2026-07-14
   :current_milestone: M0
   :executive_summary: Deliver attributed multi-participant messages into a single session, then build read-only, moderated, and collaborative session sharing on top via permalinks.
   :status: planned
@@ -403,7 +403,7 @@
 
 ** M6: Permalinks, Capability Tokens, and Access-Control Baseline
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M4 M5
    :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"Permalink and Token Model" / §"Access Control"]]
    :END:
@@ -415,29 +415,70 @@
     reachable link ever exists without authorization, redaction, and audit.
 
 *** Deliverables
-    - [ ] =share_grant= record (mode, scope, expires_at, revoked_at, max_drivers, approval_policy).
-    - [ ] =POST/GET/DELETE /api/v1/sessions/{id}/shares= mint/list/revoke; =GET /api/v1/shared/{session_id}= resolves a permalink (=st= token authorizes; returns the scoped view descriptor).
-    - [ ] Stable =/s/<session_id>?st=<token>= route (origin from M5) resolves live then replay after end; revocation invalidates a token without touching the session or other grants.
-    - [ ] Baseline authorization: minting requires >= operator on the workspace (a viewer cannot re-share); an authorization framework where a grant's effective capability is the intersection of its mode and the grantee's org-context grants (per-mode enforcement lands with M8/M9); drive/suggest scopes always require authentication (anonymous applies to view only).
-    - [ ] Forced redaction for scopes broader than org_members, with a pre-mint visibility preview.
-    - [ ] Audit of mint / open / view / revoke (extended by later modes), naming actor, grant, time, origin.
+    - [X] =share_grant= record (mode, scope, expires_at, revoked_at, max_drivers, approval_policy). Persisted as a =share_grants= table (=crates/ah-local-db/migrations/20260714000001_add_share_grants.{up,down}.sql= + PostgreSQL copy) behind =ShareGrantStore= (=crates/ah-local-db/src/share_grants.rs=) and mirrored by the contract type =ShareGrant= (=crates/ah-rest-api-contract/src/sharing.rs=). The capability token is opaque and revocable: a random handle to the row, so revoking sets =revoked_at= without touching the session or any other grant.
+    - [X] =POST/GET/DELETE /api/v1/sessions/{id}/shares= mint/list/revoke; =GET /api/v1/shared/{session_id}= resolves a permalink (=st= token authorizes; returns the scoped =SharedViewDescriptor= — mode + scope + live/completed + redacted). Handlers in =crates/ah-rest-server/src/handlers/sharing.rs=; routes wired in =crates/ah-rest-server/src/server.rs=. =POST ...?dryRun=true= returns the pre-mint preview without persisting.
+    - [X] Stable =/s/<session_id>?st=<token>= route (origin from M5) resolves live then replay after end; revocation invalidates a token without touching the session or other grants. The =/s/<id>= handler validates the token, forces the grantee's redacted scope for external audiences, and reuses the exact M4 viewer SSE path via the extracted =build_session_event_sse= (=handlers/sessions.rs=): live history+tail while running, recorded history after a terminal status. The minted link uses the M5-configured origin (=resolve_origins=/=ValidatedOrigin::permalink=); =validate_share_origin_at_boot= (=server.rs=) fails boot closed on a malformed origin.
+    - [X] Baseline authorization: minting requires >= operator on the workspace (a viewer cannot re-share); an authorization *framework* where a grant's effective capability is the intersection of its mode and the grantee's org-context grants (=effective_capability=); drive/suggest scopes always require authentication (anonymous applies to view only). The pure decisions (=WorkspaceRole::can_mint_share=, =authorize_token=, =effective_capability=) live in =crates/ah-rest-api-contract/src/sharing.rs= and are unit-tested. **Framework-only, honestly:** the OSS server has no owner-vs-grantee RBAC identity (=TenantContext= is tenant-only) and the [[file:Organizational-Context.md][Organizational-Context]] =.ah/org/= role grants the intersection consumes do not exist yet (M3 confirmed), so the caller's workspace role and the grantee's org-context authority are read from request-header *seams* a real identity resolver will replace; per-mode drive/suggest *enforcement* lands with M8/M9. See Outstanding Tasks.
+    - [X] Forced redaction for scopes broader than org_members, with a pre-mint visibility preview. =visibility_preview(scope)= sets =redaction_forced= for every external scope and names the redacted categories; the =/s/<id>= and =/shared/<id>= grantee paths force the M4 redaction filter (=redact = scope.is_external()=) on the stream.
+    - [X] Audit of mint / open / view / revoke (extended by later modes), naming actor, grant, time, origin. =audit_share= (=handlers/sharing.rs=) records each event to the =audit_events= store with =actor=, =grant_id=, =origin=, =session_id=, and timestamp.
 
 *** Verification
     - test_name: test_permalink_stable_across_live_to_completed
       description: The same /s/<id> link streams while live and serves the recording after the session ends.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_grants_m6.rs
     - test_name: test_share_token_scope_enforced
       description: A view token cannot reach drive/suggest endpoints; an expired or revoked token is rejected while the session is unaffected.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_grants_m6.rs
     - test_name: test_viewer_role_cannot_mint_share
       description: A workspace viewer is denied share minting; operator+ is allowed.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_grants_m6.rs
     - test_name: test_external_scope_forces_redaction_with_preview
       description: Minting a scope broader than org_members forces secret/credential redaction and shows the pre-mint visibility preview.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_grants_m6.rs
     - test_name: e2e_permalink_survives_resume_and_migration
       description: A link minted before a resume/OS-migration still resolves to the same session afterward.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_grants_m6.rs
+
+*** Outstanding Tasks
+    The =share_grant= record + token model, all four REST endpoints, the stable
+    =/s/<id>= permalink route, the mint-authorization role gate, the forced-
+    redaction preview, and the audit trail are implemented with real, green
+    tests (5/5 M6 verification tests, plus contract-layer unit tests for the
+    token/authz/intersection logic and DB-layer round-trip tests for the store).
+    What is deliberately framework-only or deferred, honestly:
+
+    - **Org-context intersection is a framework, not a resolver.**
+      =effective_capability= computes the intersection of a grant's mode with an
+      =OrgContextAuthority=, but the [[file:Organizational-Context.md][
+      Organizational-Context]] =.ah/org/= role grants that would populate it do
+      not exist yet (M3 confirmed). The server passes the conservative anonymous
+      default (which correctly caps at =view=) unless the grantee's authority is
+      supplied via the header seam. A real resolver replaces the seam when
+      org-context lands.
+    - **No owner-vs-grantee RBAC identity in the OSS server.** =TenantContext= is
+      tenant-only, so the caller's workspace role (mint gate) and the grantee's
+      org authority are read from request-header seams (=x-ah-workspace-role=,
+      =x-ah-authenticated= / =x-ah-bound-identity= / =x-ah-task-steer=,
+      =x-ah-user-id=). The *decision logic* they feed is real and unit-tested;
+      the *identity source* is a seam pending a real RBAC identity. This mirrors
+      the M0 =authorize_prompt_from= seam approach.
+    - **Per-mode drive/suggest enforcement is M8/M9.** M6 delivers the token
+      scope/mode gate (a =view= token cannot reach a =suggest=/=drive= request)
+      and the intersection framework; the actual drive-gate (=task.steer=) and
+      the suggest→approval pipeline land with M8/M9 per the spec.
+    - **Operator scope-ceiling config not wired into the server.** =SharingConfig=
+      (M5) carries =max-scope=, but =ServerConfig= does not yet surface it, so the
+      mint path enforces the fail-closed *origin* rule (=check_mint=) but not an
+      operator scope ceiling. Wiring =sharing.max-scope= into =ServerConfig= is a
+      small follow-up.
+    - **=/s/<id>= serves the SSE stream, not an HTML viewer shell.** The permalink
+      route reuses the M4 viewer *event* path; composing it with the viewer UI
+      shell + banner is M7 (Share Control / top-bar UI) territory.
 
 ** M7: Share Control (Top-Bar UI)
    :PROPERTIES:
