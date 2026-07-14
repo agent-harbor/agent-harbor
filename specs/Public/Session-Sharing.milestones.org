@@ -366,7 +366,7 @@
 
 ** M5: Base-URL and Custom-Domain Configuration
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"Custom Domains and Permalink Base URL"]]
    :END:
@@ -377,20 +377,29 @@
     a link cannot be minted without a correct origin.
 
 *** Deliverables
-    - [ ] Permalink origin derived from =service-base-url=; optional =sharing.share-base-url= dedicated share origin (defaults to =service-base-url=).
-    - [ ] =sharing.default-scope= / =sharing.max-scope= operator config for a link's audience scope; "Anyone with the link" stays an explicit opt-in.
-    - [ ] Boot validation: =service-base-url= / =sharing.share-base-url= are well-formed absolute origins; refuse to mint a non-loopback share link over plaintext http; warn when minting an externally-scoped link against a loopback origin. Fail closed on misconfiguration.
+    - [X] Permalink origin derived from =service-base-url=; optional =sharing.share-base-url= dedicated share origin (defaults to =service-base-url=). Pure resolver =resolve_origins= + =ValidatedOrigin::permalink= in =crates/ah-rest-api-contract/src/sharing.rs=; local mode defaults to =http://127.0.0.1:<port>=.
+    - [X] =sharing.default-scope= / =sharing.max-scope= operator config for a link's audience scope; "Anyone with the link" stays an explicit opt-in. =ShareScope= enum (=anyone_with_link | signed_in | org_members=) + =SharingConfig= in =crates/ah-config-types/src/sharing.rs=; wired into =crates/config-core/src/schema.rs= and the generated =specs/config.schema.expected.json=.
+    - [X] Boot validation: =service-base-url= / =sharing.share-base-url= are well-formed absolute origins; refuse to mint a non-loopback share link over plaintext http; warn when minting an externally-scoped link against a loopback origin. Fail closed on misconfiguration. =validate_boot= / =check_mint= in =crates/ah-rest-api-contract/src/sharing.rs= (fail-closed default assumes the broadest ceiling when =max-scope= is unset).
+
+    Integration note: the fail-closed boot primitive (=validate_boot=) is a pure,
+    tested unit at the contract layer. M6 owns permalink minting and the server-boot
+    origin-resolution seam (no server today reads =service-base-url= to mint links),
+    so M6 invokes =validate_boot= from =ah-rest-server= startup. This is the intended
+    layering: M6 depends on M5.
 
 *** Verification
     - test_name: test_permalink_origin_from_service_base_url
       description: A minted permalink uses the configured service-base-url (or sharing.share-base-url override) as its origin, not a hard-coded host.
-      status: pending
+      status: passing
+      file: crates/ah-rest-api-contract/tests/session_sharing_base_url_m5.rs
     - test_name: test_share_base_url_override_distinct_from_app_origin
       description: With sharing.share-base-url set, links are minted against the dedicated share origin while the app origin is unchanged.
-      status: pending
+      status: passing
+      file: crates/ah-rest-api-contract/tests/session_sharing_base_url_m5.rs
     - test_name: test_boot_rejects_plaintext_or_malformed_share_origin
       description: The server fails closed at boot on a malformed origin and refuses to mint a non-loopback externally-scoped link over http; a loopback origin warns.
-      status: pending
+      status: passing
+      file: crates/ah-rest-api-contract/tests/session_sharing_base_url_m5.rs
 
 ** M6: Permalinks, Capability Tokens, and Access-Control Baseline
    :PROPERTIES:

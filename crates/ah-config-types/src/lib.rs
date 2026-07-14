@@ -22,6 +22,7 @@ pub mod research;
 pub mod sandbox;
 pub mod secret_shielding;
 pub mod server;
+pub mod sharing;
 pub mod starting_point;
 pub mod sudo;
 pub mod ui;

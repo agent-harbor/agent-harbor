@@ -12,6 +12,7 @@ pub mod error;
 pub mod fleet;
 pub mod recording;
 pub mod redaction;
+pub mod sharing;
 pub mod sudo;
 pub mod types;
 pub mod validation;
