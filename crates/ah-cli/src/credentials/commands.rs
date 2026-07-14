@@ -192,8 +192,27 @@ pub enum CredentialCommands {
     /// the WebUI remote desktop and the refreshed credential is captured from the
     /// executor, then signed by the authorized refresher and pushed to the vault.
     Refresh {
-        /// Account name or alias
-        account: String,
+        /// Account name or alias (omit when using `--service`)
+        account: Option<String>,
+        /// Refresh a **named service credential** (EX1) for this service (e.g.
+        /// `figma`) instead of an agent login: drive the service's provider
+        /// login through the real `ah browser`/`ah desktop` primitive to mint a
+        /// fresh secret and seal it back into the vault via
+        /// `seal_service_credential`. Requires `--credential`.
+        #[arg(long, conflicts_with_all = ["account", "remote"])]
+        service: Option<String>,
+        /// The service credential's name to seal the refreshed secret under
+        /// (e.g. `figma-pat`), with `--service`.
+        #[arg(long)]
+        credential: Option<String>,
+        /// Username/email submitted to the service login page (with `--service`);
+        /// falls back to `AH_SERVICE_LOGIN_USERNAME` / prompt.
+        #[arg(long)]
+        login_username: Option<String>,
+        /// Password/secret submitted to the service login page (with `--service`);
+        /// falls back to `AH_SERVICE_LOGIN_PASSWORD` / prompt.
+        #[arg(long)]
+        login_password: Option<String>,
         /// Login flow to drive (`native` runs the agent's own login; `web`
         /// routes the browser through an Agent Harbor browser profile).
         #[arg(long, value_enum, default_value_t = ReauthMethod::Native)]
@@ -663,6 +682,10 @@ impl CredentialsArgs {
             }
             CredentialCommands::Refresh {
                 account,
+                service,
+                credential,
+                login_username,
+                login_password,
                 mode,
                 browser_profile,
                 timeout_seconds,
@@ -672,6 +695,42 @@ impl CredentialsArgs {
                 executor,
                 executor_url,
             } => {
+                if let Some(service) = service {
+                    // Service-keyed refresh (EX1): mint a named service secret via
+                    // the provider login and seal it back into the vault.
+                    let name = credential.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "--service requires --credential <name> (e.g. --credential figma-pat)"
+                        )
+                    })?;
+                    let input = crate::credentials::refresh_adapter::LoginInput {
+                        username: resolve_login_field(
+                            login_username,
+                            "AH_SERVICE_LOGIN_USERNAME",
+                            "Service login username: ",
+                        )?,
+                        password: resolve_login_field(
+                            login_password,
+                            "AH_SERVICE_LOGIN_PASSWORD",
+                            "Service login password: ",
+                        )?,
+                    };
+                    return crate::credentials::refresh::run_service_refresh(
+                        &credentials_config,
+                        &service,
+                        &name,
+                        &browser_profile,
+                        input,
+                        vault_passphrase.as_deref(),
+                        self.json,
+                    )
+                    .await;
+                }
+                let account = account.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "`refresh` requires an account (or `--service <name>` for a service credential)"
+                    )
+                })?;
                 if remote {
                     let executor_id = executor
                         .ok_or_else(|| anyhow::anyhow!("--remote requires --executor <id>"))?;
@@ -1464,6 +1523,25 @@ fn resolve_service_secret(secret: Option<String>, secret_file: Option<PathBuf>) 
         }
     }
     eprint!("Service secret: ");
+    std::io::stderr().flush()?;
+    let mut buf = String::new();
+    std::io::stdin().read_line(&mut buf)?;
+    Ok(buf.trim_end_matches(['\n', '\r']).to_string())
+}
+
+/// Resolve a service-login field (username/password submitted to the provider
+/// login page during `refresh --service`): explicit flag → env var → interactive
+/// prompt. Only a trailing newline is trimmed.
+fn resolve_login_field(provided: Option<String>, env_var: &str, prompt: &str) -> Result<String> {
+    if let Some(v) = provided {
+        return Ok(v);
+    }
+    if let Ok(v) = std::env::var(env_var) {
+        if !v.is_empty() {
+            return Ok(v);
+        }
+    }
+    eprint!("{prompt}");
     std::io::stderr().flush()?;
     let mut buf = String::new();
     std::io::stdin().read_line(&mut buf)?;

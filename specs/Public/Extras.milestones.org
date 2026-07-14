@@ -226,15 +226,31 @@
     - crates/ah-cli/src/credentials/refresh_adapter.rs - The service-keyed `ServiceRefreshAdapter` + `service_adapter` scaffold and the shared `drive_login_via_primitive`.
 
 *** Outstanding Tasks
-    - [ ] Wire the service-keyed refresh scaffold into a live CLI flow
-      (e.g. `ah credentials refresh --service <svc>`) that drives a real
-      `ah browser`/`ah desktop` session and writes the minted secret back
-      through `seal_service_credential`; today the scaffold is only
-      exercised against a deterministic mock login page.
+    - [X] *RESOLVED (D7):* Wire the service-keyed refresh scaffold into a
+      live CLI flow. `ah credentials refresh --service <svc> --credential
+      <name>` now selects the `ServiceRefreshAdapter`
+      (`provider_login_for_service`), drives the provider login through an
+      AMPA `Primitive`, and writes the minted secret back into the vault via
+      `seal_service_credential(name, service, secret)` — the EX1 `(name,
+      service)` path. The `Primitive` is an **injectable seam**:
+      `refresh::run_service_refresh` binds the real `ah browser`/`ah desktop`
+      primitive (`BrowserPrimitive` over the AH browser profile's session) in
+      production, while the deterministic test injects the mock login page
+      through the SAME `refresh::refresh_service_credential_via_primitive`
+      entry point (no test-only special case in production). The new test
+      `e2e_local_refresh_service_seals_into_vault`
+      (`crates/ah-cli/tests/local_refresh_service_d7.rs`) drives that seam
+      with the mock primitive against a temp vault and asserts the minted
+      secret is sealed via `seal_service_credential` and reads back
+      byte-identically via `open_service_credential`; the live browser flow
+      is production-only (no real browser/network in the test). Files:
+      `crates/ah-cli/src/credentials/refresh.rs`,
+      `crates/ah-cli/src/credentials/commands.rs`.
     - [ ] Promote the Figma token currently living as a plaintext
       `FIGMA_API_KEY` in `.mcp.json` into the vault via the new `add
       --service figma --credential figma-pat --kind bearer_token` path and
-      inject it at launch (the launch-time injector lands in EX4).
+      inject it at launch (the launch-time injector lands in EX4). *This is
+      now the sole remaining EX1 Outstanding Task.*
 
 ** EX2: Per-Agent Translation Layer
    :PROPERTIES:
