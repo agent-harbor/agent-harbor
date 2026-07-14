@@ -660,10 +660,11 @@ package(ah-mux) & (
 )
 | package(ah-recorder) & test(/^(passthrough_recorder|pty_utils)::tests::/)
 | package(ah-recorder) & binary(passthrough_recorder_windows_piped)
-| package(tui-testing) & (test(/^integration_tests::/) | binary(region_monitoring_test))
+| package(ah-recorder) & binary(link_spans_persist)
+| package(tui-testing) & (test(/^integration_tests::/) | binary(region_monitoring_test) | binary(mouse_primitives_test))
 | package(ah-core) & test(/local_task_manager::tests::tmux_/)
 | package(ah-tui) & (
-  binary(/^(dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests)$/)
+  binary(/^(dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests|e2e_click_to_open)$/)
   | test(/session_viewer_model::tests::dashboard_switch_(command_resolves_target_and_uses_explicit_client|ignores_stale_session_option)$/)
 )
 | package(ah-cli) & (
@@ -922,10 +923,11 @@ package(ah-mux) & (
 )
 | package(ah-recorder) & test(/^(passthrough_recorder|pty_utils)::tests::/)
 | package(ah-recorder) & binary(passthrough_recorder_windows_piped)
-| package(tui-testing) & (test(/^integration_tests::/) | binary(region_monitoring_test))
+| package(ah-recorder) & binary(link_spans_persist)
+| package(tui-testing) & (test(/^integration_tests::/) | binary(region_monitoring_test) | binary(mouse_primitives_test))
 | package(ah-core) & test(/local_task_manager::tests::tmux_/)
 | package(ah-tui) & (
-  binary(/^(dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests)$/)
+  binary(/^(dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests|e2e_click_to_open)$/)
   | test(/session_viewer_model::tests::dashboard_switch_(command_resolves_target_and_uses_explicit_client|ignores_stale_session_option)$/)
 )
 | package(ah-cli) & (
