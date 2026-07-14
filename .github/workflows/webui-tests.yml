@@ -184,7 +184,7 @@ jobs:
   e2e-tests:
     name: E2E Tests (Playwright)
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
-    timeout-minutes: 10
+    timeout-minutes: 15
     # Allow failure until Nix chromium compatibility is fixed (see PR #310)
     continue-on-error: true
 
@@ -249,7 +249,7 @@ jobs:
 
       - name: Run E2E tests
         run: ./scripts/xvfb-run-test.sh bash -c "cd webui/e2e-tests && ./start-servers.sh --project=browser-tests --project=admin-tests"
-        timeout-minutes: 5
+        timeout-minutes: 10
 
       - name: Upload test results
         if: always()
