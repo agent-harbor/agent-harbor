@@ -142,7 +142,7 @@ const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Time to let a guest respond to QEMU's ACPI power-button event before using
 /// the provisioned SSH channel as a recovery mechanism.
-const ACPI_SHUTDOWN_RESPONSE_WINDOW: Duration = Duration::from_secs(5);
+const ACPI_SHUTDOWN_RESPONSE_WINDOW: Duration = Duration::from_secs(10);
 
 /// Maximum time for the SSH recovery request. The effective timeout is also
 /// capped by the caller's remaining graceful-shutdown budget.
@@ -3561,6 +3561,51 @@ mod tests {
     }
 
     #[test]
+    fn graceful_shutdown_slow_acpi_responsive_guest_never_invokes_ssh() {
+        let log_path =
+            qemu_test_log_path("graceful_shutdown_slow_acpi_responsive_guest_never_invokes_ssh");
+        let mut shutdown = FakeGracefulShutdown::new(true);
+        shutdown.release_after_sleep = Some(12);
+
+        let result = run_qemu_graceful_shutdown(&mut shutdown, Duration::from_secs(30));
+        append_qemu_test_log(
+            &log_path,
+            format!(
+                "result={result:?}\ntotal_slept={:?}\nevents={:#?}",
+                shutdown.total_slept, shutdown.events
+            ),
+        );
+
+        assert!(
+            result.is_ok(),
+            "a guest that releases its disk six seconds after ACPI must stop cleanly; log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            shutdown.total_slept,
+            Duration::from_secs(6),
+            "the virtual clock must exercise a shutdown beyond the former five-second window; log: {}",
+            log_path.display()
+        );
+        assert!(
+            shutdown.total_slept > Duration::from_secs(5)
+                && shutdown.total_slept < ACPI_SHUTDOWN_RESPONSE_WINDOW,
+            "the regression must release strictly between five seconds and the ACPI response limit; log: {}",
+            log_path.display()
+        );
+        assert!(
+            !shutdown.events.iter().any(|event| event.starts_with("ssh:")),
+            "a slow but responsive ACPI guest must not be raced by SSH recovery; log: {}",
+            log_path.display()
+        );
+        assert!(
+            !shutdown.events.iter().any(|event| event == "sigterm"),
+            "a slow but responsive ACPI guest must not receive a host signal; log: {}",
+            log_path.display()
+        );
+    }
+
+    #[test]
     fn graceful_shutdown_uses_ssh_recovery_after_acpi_response_window() {
         let log_path =
             qemu_test_log_path("graceful_shutdown_uses_ssh_recovery_after_acpi_response_window");
@@ -3737,7 +3782,7 @@ mod tests {
         let mut shutdown = FakeGracefulShutdown::new(true);
         shutdown.monitor_duration = Duration::from_secs(2);
         shutdown.ssh_duration = Duration::from_secs(30);
-        let caller_budget = Duration::from_secs(12);
+        let caller_budget = Duration::from_secs(17);
 
         let result = run_qemu_graceful_shutdown(&mut shutdown, caller_budget);
         append_qemu_test_log(
