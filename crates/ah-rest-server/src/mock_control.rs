@@ -46,6 +46,10 @@ pub struct MockControlState {
     /// Global session index: session_id -> TenantKey.
     /// Enables O(1) session lookups instead of O(T×S) linear search.
     session_index: Arc<DashMap<String, TenantKey>>,
+    /// Live-terminal (M8) bridge shared with the mock `TaskController` so the
+    /// `/__mock__/push-pty` and `/__mock__/terminal-input` endpoints feed and
+    /// read the same PTY fan-out the `/sessions/{id}/terminal` WS relays.
+    terminal_bridge: Arc<MockTerminalBridge>,
 }
 
 impl Default for MockControlState {
@@ -53,13 +57,84 @@ impl Default for MockControlState {
         Self {
             tenants: Arc::new(DashMap::new()),
             session_index: Arc::new(DashMap::new()),
+            terminal_bridge: Arc::new(MockTerminalBridge::default()),
         }
+    }
+}
+
+/// A single inbound terminal frame captured by the mock `TaskController`, so the
+/// E2E can prove a browser keystroke reached the agent (the `InjectInput`
+/// boundary the mock stands in for).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InjectedTerminalFrame {
+    Bytes { data: String },
+    Resize { cols: u16, rows: u16 },
+}
+
+/// Shared PTY fan-out + inbound-capture used by the mock live-terminal path.
+///
+/// Backed by the same [`TaskSocketHub`] production uses, so `/sessions/{id}/pty`
+/// SSE and the `/sessions/{id}/terminal` WS both stream the frames pushed via
+/// `POST /__mock__/push-pty`, and the mock `TaskController`'s injected input is
+/// recorded here for `GET /__mock__/terminal-input` to verify.
+#[derive(Default)]
+pub struct MockTerminalBridge {
+    hub: crate::task_socket::TaskSocketHub,
+    injected: tokio::sync::Mutex<HashMap<String, Vec<InjectedTerminalFrame>>>,
+}
+
+impl MockTerminalBridge {
+    pub async fn push_pty(
+        &self,
+        session_id: &str,
+        msg: ah_core::task_manager_wire::TaskManagerMessage,
+    ) {
+        self.hub.record(session_id, msg).await;
+    }
+
+    pub async fn subscribe_pty(
+        &self,
+        session_id: &str,
+    ) -> (
+        Vec<ah_core::task_manager_wire::TaskManagerMessage>,
+        broadcast::Receiver<ah_core::task_manager_wire::TaskManagerMessage>,
+    ) {
+        self.hub.subscribe(session_id).await
+    }
+
+    pub async fn record_bytes(&self, session_id: &str, bytes: &[u8]) {
+        use base64::Engine as _;
+        self.injected.lock().await.entry(session_id.to_string()).or_default().push(
+            InjectedTerminalFrame::Bytes {
+                data: base64::engine::general_purpose::STANDARD.encode(bytes),
+            },
+        );
+    }
+
+    pub async fn record_resize(&self, session_id: &str, cols: u16, rows: u16) {
+        self.injected
+            .lock()
+            .await
+            .entry(session_id.to_string())
+            .or_default()
+            .push(InjectedTerminalFrame::Resize { cols, rows });
+    }
+
+    pub async fn injected(&self, session_id: &str) -> Vec<InjectedTerminalFrame> {
+        self.injected.lock().await.get(session_id).cloned().unwrap_or_default()
     }
 }
 
 impl MockControlState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The shared live-terminal bridge (M8); handed to the mock `TaskController`
+    /// so pushed PTY output and captured input flow through one place.
+    pub fn terminal_bridge(&self) -> Arc<MockTerminalBridge> {
+        Arc::clone(&self.terminal_bridge)
     }
 
     /// Get or create tenant state, returning a mutable reference guard.
@@ -747,6 +822,78 @@ async fn emit_link_spans(
     }))
 }
 
+/// Body for `POST /__mock__/push-pty` (M8 live terminal). Feeds a PTY frame
+/// into the shared terminal bridge so `/sessions/{id}/terminal` (WS) and
+/// `/sessions/{id}/pty` (SSE) stream it to attached viewers.
+#[derive(Deserialize)]
+pub struct PushPtyBody {
+    pub session_id: String,
+    /// `"data"` (base64 `data`) or `"resize"` (`cols`/`rows`).
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub data: Option<String>,
+    #[serde(default)]
+    pub cols: Option<u16>,
+    #[serde(default)]
+    pub rows: Option<u16>,
+}
+
+#[derive(Serialize)]
+pub struct PushPtyResponse {
+    pub pushed: bool,
+}
+
+/// Handler for `POST /__mock__/push-pty`.
+async fn push_pty(
+    State(state): State<MockControlState>,
+    Json(body): Json<PushPtyBody>,
+) -> Result<Json<PushPtyResponse>, (StatusCode, String)> {
+    use ah_core::task_manager_wire::TaskManagerMessage;
+    let bridge = state.terminal_bridge();
+    match body.kind.as_deref().unwrap_or("data") {
+        "resize" => {
+            let cols = body.cols.unwrap_or(80);
+            let rows = body.rows.unwrap_or(24);
+            bridge
+                .push_pty(
+                    &body.session_id,
+                    TaskManagerMessage::PtyResize((cols, rows)),
+                )
+                .await;
+        }
+        _ => {
+            use base64::Engine as _;
+            let raw = body.data.unwrap_or_default();
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(raw.as_bytes())
+                .unwrap_or_else(|_| raw.into_bytes());
+            bridge.push_pty(&body.session_id, TaskManagerMessage::PtyData(bytes)).await;
+        }
+    }
+    Ok(Json(PushPtyResponse { pushed: true }))
+}
+
+#[derive(Deserialize)]
+pub struct TerminalInputQuery {
+    pub session_id: String,
+}
+
+#[derive(Serialize)]
+pub struct TerminalInputResponse {
+    pub frames: Vec<InjectedTerminalFrame>,
+}
+
+/// Handler for `GET /__mock__/terminal-input` — the input the mock
+/// `TaskController` received over the terminal WS (proof it reached the agent).
+async fn terminal_input(
+    State(state): State<MockControlState>,
+    Query(query): Query<TerminalInputQuery>,
+) -> Json<TerminalInputResponse> {
+    let frames = state.terminal_bridge().injected(&query.session_id).await;
+    Json(TerminalInputResponse { frames })
+}
+
 /// Handler for resetting a tenant's mock state.
 /// Removes all sessions from the global index.
 async fn reset_tenant(
@@ -808,6 +955,8 @@ pub fn mock_control_router() -> Router<MockControlState> {
         .route("/__mock__/expect", post(expect_request))
         .route("/__mock__/state", post(set_state))
         .route("/__mock__/emit-link-spans", post(emit_link_spans))
+        .route("/__mock__/push-pty", post(push_pty))
+        .route("/__mock__/terminal-input", get(terminal_input))
         .route("/__mock__/reset", delete(reset_tenant))
         .route("/__mock__/requests", get(get_requests))
 }

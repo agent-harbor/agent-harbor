@@ -967,6 +967,12 @@ impl Server {
                 "/sessions/:id/pty",
                 get(handlers::sessions::stream_session_pty),
             )
+            // M8 — WebUI live terminal (xterm.js): bidirectional WS that streams
+            // PtyData/PtyResize outbound and forwards keystrokes/resize inbound.
+            .route(
+                "/sessions/:id/terminal",
+                get(handlers::sessions::stream_session_terminal),
+            )
             .route(
                 "/sessions/:id/info",
                 get(handlers::sessions::get_session_info),

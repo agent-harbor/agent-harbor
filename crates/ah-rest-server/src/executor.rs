@@ -1979,6 +1979,39 @@ impl TaskExecutor {
         Ok(())
     }
 
+    /// Forward an explicit PTY resize to the running agent by sending a
+    /// `PtyResize` frame down the recorder socket. The recorder's writer half
+    /// already understands inbound `PtyResize` frames (it applies them to the
+    /// agent's remote PTY via SIGWINCH), so no daemon/recorder change is needed:
+    /// this reuses the exact same `recorder_senders` channel `inject_bytes` uses
+    /// for `InjectInput`. Only the WebUI live-terminal "resize agent to fit"
+    /// opt-in reaches here; the terminal WS never calls it automatically.
+    pub async fn inject_resize(
+        &self,
+        session_id: &str,
+        cols: u16,
+        rows: u16,
+    ) -> anyhow::Result<()> {
+        let sender = {
+            let guard = self.recorder_senders.lock().await;
+            guard.get(session_id).cloned()
+        };
+        if let Some(tx) = sender {
+            if let Err(e) = tx.send(TaskManagerMessage::PtyResize((cols, rows))) {
+                error!(
+                    "Failed to forward inject_resize to recorder for {}: {}",
+                    session_id, e
+                );
+            }
+        } else {
+            debug!(
+                "No recorder sender found for {}; inject_resize will be dropped",
+                session_id
+            );
+        }
+        Ok(())
+    }
+
     /// Subscribe to PTY backlog + live stream for a session.
     pub async fn subscribe_pty(
         &self,

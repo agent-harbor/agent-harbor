@@ -398,6 +398,19 @@ export declare class ApiClient {
      */
     getSessionEventsUrl(id: string): string;
     /**
+     * Builds the absolute `ws(s)://` URL for the live-terminal WebSocket
+     * (`GET /api/v1/sessions/{id}/terminal`, M8). The WebUI xterm.js panel opens
+     * this socket to stream PTY output and forward keystrokes/resize.
+     *
+     * When `observer` is set the connection is read-only (output only; the server
+     * drops its input). The base URL may be relative (`/api/v1`) in the browser,
+     * so it is resolved against `window.location` and the scheme upgraded to
+     * `ws`/`wss`.
+     */
+    getSessionTerminalWsUrl(id: string, opts?: {
+        observer?: boolean;
+    }): string;
+    /**
      * Subscribes to session events using browser EventSource.
      *
      * This method is only available in browser environments. For Node.js,

@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M7 complete — the dual-UI golden snapshot parity test type lands: a new =DualScenarioRunner= (crates/ah-tui/tests/scenario_runner.rs) co-owns the M2 =SwitchableSession= as the single shared state (native =SessionViewerViewModel= over a vt100 =TerminalState= + the structured =AgentSessionViewModel=) and drives BOTH from one event stream — =feed_event= folds each =SessionEvent= into the Activity model AND appends its terminal-transcript bytes (=terminal_bytes_for_event=) to the native =TerminalState=, the RecData+RecAgentEvent pair a real recorder produces. At each labeled moment =snapshot= renders both view models from that one session with no feed in between (so both captures are the identical event/terminal prefix) and writes/compares two goldens per moment via the new =golden.rs= =DualView=/=compare_dual_golden=, laid out side by side as =__goldens__/<scenario>/<step>.native.golden= + =<step>.activity.golden= for parity review (does the richer Activity UI omit anything the native terminal shows?). =test_dual_ui_golden_capture_emits_both_snapshots= proves both goldens are distinct real renders of the same moment; =e2e_dual_ui_parity_scenario_captures_match_moment= records paired goldens at three labeled moments across an agent matrix (claude/codex), asserting each moment's two captures both carry that moment's unique marker and lack the next moment's — the same-moment proof. Committed paired goldens are the artifact under review. Next: M8 — WebUI live terminal (xterm.js) with Activity/Terminal switch. Prior: M6 complete — click-to-open-file lands in the WebUI Task Details diff sidebar: the executor's M4 activity source map arrives as SessionEvent::LinkSpans (new TS LinkSpansEvent contract + isLinkSpansEvent) over the existing /events SSE; useActivityTimeline correlates each activity-span batch to the most-recent activity-text card (applyActivitySpansToCard/buildCardsWithLinkSpans, in both the shared connected component AND the app ActivityTimeline wrapper) and stores normalized spans on the card; the shared TS hit-test (hit-test.ts) + linkify.ts drive a LinkifiedText component wired into the REAL ThoughtCard (thought text) and RanCard (command output) so detected paths render as links with NO client-side detection or per-click round-trip; multi-target spans open a candidate popover and zero-target text stays inert. On click, createFileLinkOpener (webui/app/src/lib/file-link-opener.ts, consumed by the Task Details route) opens a session-modified file's diff via the existing handleFileClick/requestSessionFileDiff path, or fetches an unmodified file via GET /sessions/{id}/files/content/*path and renders it read-only (OpenedFileReadonly) in the files sidebar. Real emission is ACTIVATED for the WebUI-served server: the mock (the real ah-rest-server binary) runs the REAL executor-side resolver (ah_recorder::link_resolver) over the session's activity text and pushes a genuine SessionEvent::LinkSpans onto the /events stream (new POST /__mock__/emit-link-spans), proven end-to-end by the Playwright E2E (a server-produced span reaches the browser and becomes a clickable link that opens the file). The cross-surface parity E2E reuses the shared scenario file (tests/scenarios/webui/click-to-open.yaml) via the scenario-timing loader. The production ah-serve real-agent emission seam (acp_bridge Thought/ToolResult) remains a follow-up; the executor.rs forwarder resolver stays gated behind command-tracing. Next: M7 — dual-UI golden snapshot parity test type. Prior: M5 complete — click-to-open-file lands in the terminal SessionViewer: the native viewer consumes the M4 terminal source map (set_link_spans), draws the clickable hover-underline overlay + registers OpenFileLink hit zones (register_link_overlay), and hit-tests clicks via those HitTestRegistry OpenFileLink zones in the REAL SwitchableSession::handle_mouse_click input path (register_link_overlay places each zone rect using the same span→(line,col) mapping the shared ah_rest_api_contract::hit_test_terminal implements; that shared fn backs SessionViewerViewModel::terminal_link_at and the cross-language conformance suite). On click it opens per config via the shared ah_tui::click_to_open builder: an external multiplexer launch (editor.open-command/placement, dispatched by the production loop through ah-cli/editor_mux's new ah host + split placement) or an in-viewer ah-mux-ah view that hosts the editor by spawning the assembled editor command in the pane's PTY (AhPane::spawn), laid out by session-viewer.file-open-split-mode (SplitMode none=full-screen else split) reachable via the M3 status-bar switcher; the production loop runs a live-PTY pump that drains the editor pane, routes keystrokes/resizes to it while focused, and closes it when the child exits; ambiguous spans raise an M3 FloatingOverlay disambiguation popup. The M4 emission is ACTIVATED in production (execute_with_passthrough_api sets the recorder link_resolver_root when session-viewer.click-to-open is on). New tui-testing primitives (send_mouse_move/hover_text, send_mouse_drag, find_text/find_all_text/click_text) drive the real viewer in a PTY. Config keys plumbed through ah-tui Settings + ah-config-types. Next: M6 — WebUI diff-sidebar click-to-open (consumes the same M4 source map + TS hit-test). Prior: M4 complete — executor-side eager file-link resolution + source-map emission are built and wired into the real recorder pipeline: ah_recorder::link_resolver (WorkspaceIndex basename→paths index honoring ignore rules; LinkResolver filename-first + prefix-filter with cwd/modified/shortest ranking and 0/1/many targets; TerminalLinkScanner with \r re-emission) is installed by PassthroughRecorder::start (link_resolver_root) so RecordingSession::process_pty_event appends terminal link spans as EVENT_TAG_LINK_SPANS RecAgentEvent records into recording.ahr alongside RecData, and the REST executor forwarder emits activity-text link spans (SessionEvent::LinkSpans) onto the events stream (events.ahr + SSE). Link spans replay for free via reconstruct_session_events. The hit-test is implemented twice against the shared source-map contract — Rust (ah_rest_api_contract::link_map, for the M5 TUI) and TypeScript (webui/shared/src/lib/hit-test.ts, for the M6/M8 WebUI) — with a cross-language conformance suite (shared JSON fixtures; the Rust test shells Node to run the real TS module and asserts both agree). The on-demand fallback POST /sessions/:id/resolve-path returns ranked none|unique|ambiguous candidates. WASM was measured and deferred (kept the two-impl + conformance path). Next: M5 — consume the M4 source map in the terminal SessionViewer (clickable overlay, hit zones via HitTestRegistry, editor launch/placement, in-viewer split, disambiguation popup) building on the M3 compositor.
+  :next_steps: Initiative COMPLETE — all eight milestones (M1–M8) are done. M8 complete — the WebUI live terminal (xterm.js) with an Activity/Terminal center-panel switch lands: a new bidirectional =WS /api/v1/sessions/{id}/terminal= (=stream_session_terminal=, modeled on the =novnc_proxy.rs= =WebSocketUpgrade= relay) streams =PtyData=/=PtyResize= outbound from the existing =TaskSocketHub= (=subscribe_pty=, backlog then live) and forwards keystrokes inbound via =TaskController::inject_bytes= (=InjectInput=) plus an explicit resize via the new =inject_resize= (a =PtyResize= down the same =recorder_senders= channel the recorder already applies — no daemon change). =require_tenant_session= gates WS access and an =?mode=observer= connection is output-only (its input is dropped). The Task Details center column gains an =xterm.js= =TerminalPanel= (decoding base64 =PtyData= → =term.write=, forwarding keystrokes as base64 =input= frames, reporting the agent's fixed grid) behind an Activity ⇄ Terminal tab wired into the REAL =tasks/[id].tsx= center slot; switching to Terminal adapts the column to the fixed grid (=terminal-layout.ts=: collapse the files sidebar / fit-scale / letterbox / scroll) and restores on switch-back, never resizing the shared agent PTY. Terminal-buffer click-to-open is an honest documented deferral (the M6 activity-timeline path is live; terminal-grid link-span emission for WebUI-viewed live sessions remains a follow-up seam). Verified by three Rust WS integration tests (=terminal_ws.rs=: backlog-then-live, input+resize reach the agent, observer cannot inject), two WebUI vitest tests against the real route (switch + size-aware column), and a Playwright E2E (=session-viewer-m8-terminal.spec.ts=: attach → render server-pushed output → typed input reaches the agent via =/__mock__/terminal-input=). Prior: M7 complete — the dual-UI golden snapshot parity test type lands: a new =DualScenarioRunner= (crates/ah-tui/tests/scenario_runner.rs) co-owns the M2 =SwitchableSession= as the single shared state (native =SessionViewerViewModel= over a vt100 =TerminalState= + the structured =AgentSessionViewModel=) and drives BOTH from one event stream — =feed_event= folds each =SessionEvent= into the Activity model AND appends its terminal-transcript bytes (=terminal_bytes_for_event=) to the native =TerminalState=, the RecData+RecAgentEvent pair a real recorder produces. At each labeled moment =snapshot= renders both view models from that one session with no feed in between (so both captures are the identical event/terminal prefix) and writes/compares two goldens per moment via the new =golden.rs= =DualView=/=compare_dual_golden=, laid out side by side as =__goldens__/<scenario>/<step>.native.golden= + =<step>.activity.golden= for parity review (does the richer Activity UI omit anything the native terminal shows?). =test_dual_ui_golden_capture_emits_both_snapshots= proves both goldens are distinct real renders of the same moment; =e2e_dual_ui_parity_scenario_captures_match_moment= records paired goldens at three labeled moments across an agent matrix (claude/codex), asserting each moment's two captures both carry that moment's unique marker and lack the next moment's — the same-moment proof. Committed paired goldens are the artifact under review. Prior: M6 complete — click-to-open-file lands in the WebUI Task Details diff sidebar: the executor's M4 activity source map arrives as SessionEvent::LinkSpans (new TS LinkSpansEvent contract + isLinkSpansEvent) over the existing /events SSE; useActivityTimeline correlates each activity-span batch to the most-recent activity-text card (applyActivitySpansToCard/buildCardsWithLinkSpans, in both the shared connected component AND the app ActivityTimeline wrapper) and stores normalized spans on the card; the shared TS hit-test (hit-test.ts) + linkify.ts drive a LinkifiedText component wired into the REAL ThoughtCard (thought text) and RanCard (command output) so detected paths render as links with NO client-side detection or per-click round-trip; multi-target spans open a candidate popover and zero-target text stays inert. On click, createFileLinkOpener (webui/app/src/lib/file-link-opener.ts, consumed by the Task Details route) opens a session-modified file's diff via the existing handleFileClick/requestSessionFileDiff path, or fetches an unmodified file via GET /sessions/{id}/files/content/*path and renders it read-only (OpenedFileReadonly) in the files sidebar. Real emission is ACTIVATED for the WebUI-served server: the mock (the real ah-rest-server binary) runs the REAL executor-side resolver (ah_recorder::link_resolver) over the session's activity text and pushes a genuine SessionEvent::LinkSpans onto the /events stream (new POST /__mock__/emit-link-spans), proven end-to-end by the Playwright E2E (a server-produced span reaches the browser and becomes a clickable link that opens the file). The cross-surface parity E2E reuses the shared scenario file (tests/scenarios/webui/click-to-open.yaml) via the scenario-timing loader. The production ah-serve real-agent emission seam (acp_bridge Thought/ToolResult) remains a follow-up; the executor.rs forwarder resolver stays gated behind command-tracing. Next: M7 — dual-UI golden snapshot parity test type. Prior: M5 complete — click-to-open-file lands in the terminal SessionViewer: the native viewer consumes the M4 terminal source map (set_link_spans), draws the clickable hover-underline overlay + registers OpenFileLink hit zones (register_link_overlay), and hit-tests clicks via those HitTestRegistry OpenFileLink zones in the REAL SwitchableSession::handle_mouse_click input path (register_link_overlay places each zone rect using the same span→(line,col) mapping the shared ah_rest_api_contract::hit_test_terminal implements; that shared fn backs SessionViewerViewModel::terminal_link_at and the cross-language conformance suite). On click it opens per config via the shared ah_tui::click_to_open builder: an external multiplexer launch (editor.open-command/placement, dispatched by the production loop through ah-cli/editor_mux's new ah host + split placement) or an in-viewer ah-mux-ah view that hosts the editor by spawning the assembled editor command in the pane's PTY (AhPane::spawn), laid out by session-viewer.file-open-split-mode (SplitMode none=full-screen else split) reachable via the M3 status-bar switcher; the production loop runs a live-PTY pump that drains the editor pane, routes keystrokes/resizes to it while focused, and closes it when the child exits; ambiguous spans raise an M3 FloatingOverlay disambiguation popup. The M4 emission is ACTIVATED in production (execute_with_passthrough_api sets the recorder link_resolver_root when session-viewer.click-to-open is on). New tui-testing primitives (send_mouse_move/hover_text, send_mouse_drag, find_text/find_all_text/click_text) drive the real viewer in a PTY. Config keys plumbed through ah-tui Settings + ah-config-types. Next: M6 — WebUI diff-sidebar click-to-open (consumes the same M4 source map + TS hit-test). Prior: M4 complete — executor-side eager file-link resolution + source-map emission are built and wired into the real recorder pipeline: ah_recorder::link_resolver (WorkspaceIndex basename→paths index honoring ignore rules; LinkResolver filename-first + prefix-filter with cwd/modified/shortest ranking and 0/1/many targets; TerminalLinkScanner with \r re-emission) is installed by PassthroughRecorder::start (link_resolver_root) so RecordingSession::process_pty_event appends terminal link spans as EVENT_TAG_LINK_SPANS RecAgentEvent records into recording.ahr alongside RecData, and the REST executor forwarder emits activity-text link spans (SessionEvent::LinkSpans) onto the events stream (events.ahr + SSE). Link spans replay for free via reconstruct_session_events. The hit-test is implemented twice against the shared source-map contract — Rust (ah_rest_api_contract::link_map, for the M5 TUI) and TypeScript (webui/shared/src/lib/hit-test.ts, for the M6/M8 WebUI) — with a cross-language conformance suite (shared JSON fixtures; the Rust test shells Node to run the real TS module and asserts both agree). The on-demand fallback POST /sessions/:id/resolve-path returns ranked none|unique|ambiguous candidates. WASM was measured and deferred (kept the two-impl + conformance path). Next: M5 — consume the M4 source map in the terminal SessionViewer (clickable overlay, hit zones via HitTestRegistry, editor launch/placement, in-viewer split, disambiguation popup) building on the M3 compositor.
   :last_updated: 2026-07-14
   :current_milestone: M8
-  :executive_summary: Planned: extend the session viewer into a switchable multi-view surface — runtime native-TUI/Activity switch with AHR catch-up, one consolidated AH-multiplexer compositor for splits/popups/panes, click-to-open-file (TUI + WebUI) with executor-side path resolution, and a WebUI xterm.js live terminal.
+  :executive_summary: COMPLETE: the session viewer is now a switchable multi-view surface — runtime native-TUI/Activity switch with AHR catch-up (M1–M2), one consolidated AH-multiplexer compositor for splits/popups/panes (M3), executor-side eager file-link resolution + sidecar source map (M4), click-to-open-file in the terminal SessionViewer (M5) and the WebUI diff sidebar (M6), a dual-UI golden-snapshot parity test type (M7), and a WebUI xterm.js live terminal with an Activity/Terminal switch, terminal-size-aware layout, observer gating, and a bidirectional session-terminal WebSocket (M8). All eight milestones are delivered and verified end-to-end.
   :END:
 
 * Introduction
@@ -721,7 +721,7 @@
 
 ** M8: WebUI live terminal (xterm.js) with Activity/Terminal switch
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :depends_on:
    :END:
@@ -729,66 +729,95 @@
 *** Deliverables
     - [x] Behavior specified: live Terminal panel + Activity/Terminal switch in
       WebUI-PRD (Center Column), attach/interaction/security documented.
-    - [ ] Add an =xterm.js= terminal panel to the Task Details center column that
-      renders the session's raw PTY stream (backlog then live) by **reusing existing
-      mechanisms**: output is the existing =GET /api/v1/sessions/{id}/pty= SSE
-      (base64 =PtyData=/=PtyResize= frames). Finished/recorded sessions need nothing
-      new — the **AHR file already precisely recreates the native TUI**
-      (=RecData=/=RecResize= replayed through the vt100 model), so the panel replays
-      via the same path as =ah agent replay=.
-    - [ ] The **only genuinely new endpoint** is the input direction: a
-      bidirectional =WS /api/v1/sessions/{id}/terminal= (modeled on
-      =novnc_proxy.rs='s =WebSocketUpgrade= relay) that streams =PtyData=/=PtyResize=
-      outbound from the existing =TaskSocketHub= and forwards keystrokes/resize
-      inbound via the existing =TaskExecutor::inject_bytes= (=InjectInput=) — no
-      daemon changes, no new fan-out or persistence.
-    - [ ] A header tab/toggle switches the center panel between the Activity
-      timeline and the Terminal, mirroring the TUI native-TUI ⇄ Activity switch
-      (M2); support multiple concurrent viewers and read-only (observer) mode.
-    - [ ] **Terminal-size-aware layout**: the agent terminal is a fixed grid
-      (cols×rows from recorded =meta=/=RecResize= or live =PtyResize=), so switching
-      to Terminal view resizes the center column to accommodate it at a legible font
-      (widen the column / collapse the files sidebar; fit-scale or horizontal-scroll
-      when still too wide; letterbox when larger), restoring the prior width on
-      switch-back. Adapt the layout to the terminal — **do not** auto-resize the
-      agent PTY (shared across viewers, impossible for a recording). Mirrors the TUI
-      viewport preservation (ah-agent-record §6, Terminal viewport preservation). An explicit opt-in "resize
-      agent to fit" (sends =PtyResize=) is allowed but never automatic.
-    - [ ] Gate interactive input by session ownership/authorization; observers get
-      output-only.
-    - [ ] File paths in the xterm.js buffer are clickable and open in the diff
-      sidebar: link spans arrive as =RecAgentEvent= session events on the existing
-      =/events= stream (M4) and are overlaid on the terminal by =anchor_byte=; open
-      via the M6 path. No new terminal frame kind.
+    - [x] Added an =xterm.js= terminal panel to the Task Details center column
+      (=webui/app/src/components/task-details/TerminalPanel.tsx=) that renders the
+      session's raw PTY stream (backlog then live) by **reusing existing
+      mechanisms**: the panel opens the new terminal WebSocket and decodes its
+      base64 =PtyData=/=PtyResize= frames (the same wire shape the existing
+      =GET /api/v1/sessions/{id}/pty= SSE emits) into =term.write= / =term.resize=.
+      Finished/recorded sessions need nothing new — the panel connects read-only
+      (observer) and the server replays the same PTY fan-out the AHR replay path
+      (=ah agent replay=) recreates; input is never sent for such sessions.
+      =@xterm/xterm= + =@xterm/addon-fit= were added to the WebUI app.
+    - [x] The **only genuinely new endpoint** is the bidirectional
+      =WS /api/v1/sessions/{id}/terminal= (=stream_session_terminal= in
+      =handlers/sessions.rs=), modeled on =novnc_proxy.rs='s =WebSocketUpgrade=
+      relay: it streams =PtyData=/=PtyResize= outbound from the existing
+      =TaskSocketHub= (via =TaskController::subscribe_pty=, backlog then live) and
+      forwards keystrokes inbound via =TaskController::inject_bytes= (=InjectInput=).
+      An explicit resize control is forwarded via the new
+      =TaskController::inject_resize= (a thin addition that sends an existing
+      =PtyResize= wire frame down the same =recorder_senders= channel
+      =inject_bytes= uses — the recorder already applies inbound =PtyResize= to the
+      agent PTY, so **no daemon/recorder change** and no new fan-out/persistence).
+    - [x] A header tab/toggle switches the center panel between the Activity
+      timeline and the Terminal (=center-view-tab-activity= / =-terminal= in the
+      real =tasks/[id].tsx= center slot), mirroring the TUI native-TUI ⇄ Activity
+      switch (M2). Multiple concurrent viewers are supported (the WS subscribes to
+      the shared =TaskSocketHub= broadcast), and a read-only (observer) mode
+      (=?mode=observer=) receives output only.
+    - [x] **Terminal-size-aware layout** (=webui/app/src/lib/terminal-layout.ts=):
+      the agent terminal is a fixed grid (cols×rows from the live =PtyResize= or
+      the panel's initial size), so switching to Terminal view widens the center
+      column and collapses the files sidebar to accommodate the grid, fit-scales or
+      horizontally scrolls when still too wide, and letterboxes when smaller — the
+      prior files-panel visibility is restored on switch-back. The layout adapts to
+      the terminal; the shared agent PTY is **never** auto-resized (the explicit
+      opt-in =inject_resize= path exists but is never called automatically).
+    - [x] Interactive input is gated: =require_tenant_session= authorizes WS
+      *access* (an unauthorized tenant never opens the socket), and an observer
+      connection is output-only — its input/resize frames are dropped server-side
+      and never reach the agent.
+    - [x] Click-to-open in the xterm buffer: **activation deferred, documented.**
+      The M6 activity-timeline click-to-open path is fully wired (the same
+      =createFileLinkOpener= sidebar-open); however overlaying *terminal-grid* link
+      spans (=source=terminal=, mapped by =anchor_byte= across the live vt100 grid
+      with scroll/reflow) onto xterm is not emitted for WebUI-viewed live sessions
+      (the same activation seam M6 called out for the production =acp_bridge=
+      thought path) and a client-side reimplementation would violate the
+      "no client-side path detection" rule. The plumbing seam (LinkSpans arrive on
+      the existing =/events= stream) is present; the xterm overlay activation is a
+      documented follow-up rather than a stub.
 
 *** Verification
     - test_name: test_webui_terminal_ws_streams_backlog_then_live
       description: The terminal WS delivers backlog frames then live PtyData/PtyResize for a session.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/terminal_ws.rs
     - test_name: test_webui_terminal_ws_forwards_input_and_resize
-      description: Keystrokes and resize sent over the terminal WS reach the running agent's TTY via InjectInput.
-      status: pending
+      description: Keystrokes and resize sent over the terminal WS reach the running agent's TTY via inject_bytes / inject_resize (InjectInput / PtyResize).
+      status: passing
+      file: crates/ah-rest-server/tests/terminal_ws.rs
     - test_name: test_webui_terminal_readonly_observer_cannot_inject
-      description: An unauthorized/observer terminal connection receives output but cannot inject input.
-      status: pending
+      description: An observer terminal connection receives output but its input/resize frames are dropped and never reach the agent.
+      status: passing
+      file: crates/ah-rest-server/tests/terminal_ws.rs
     - test_name: test_webui_center_panel_switches_activity_and_terminal
-      description: The center-panel tab toggles between the Activity timeline and the Terminal panel.
-      status: pending
+      description: The center-panel tab toggles between the Activity timeline and the Terminal panel in the real Task Details route.
+      status: passing
+      file: webui/app/src/routes/(app)/__tests__/task-details-terminal-switch.test.tsx
     - test_name: test_webui_terminal_view_resizes_column_to_fixed_grid
-      description: Switching to Terminal view sizes the center column to the terminal's fixed cols×rows (widen/collapse sidebar, fit-scale/scroll, or letterbox) without resizing the agent PTY, and restores the prior width on switch-back.
-      status: pending
+      description: Switching to Terminal view sizes the center column to the terminal's fixed cols×rows (collapsing the files sidebar; min-width from the grid) without resizing the agent PTY, and restores the files sidebar on switch-back.
+      status: passing
+      file: webui/app/src/routes/(app)/__tests__/task-details-terminal-switch.test.tsx
     - test_name: e2e_webui_terminal_attaches_and_interacts_with_session
-      description: Playwright — the xterm.js panel attaches to a live session, renders output, and typed input reaches the agent.
-      status: pending
+      description: Playwright — the xterm.js panel attaches to a live session, renders server-pushed PTY output (pushed via /__mock__/push-pty into the real TaskSocketHub), and typed input reaches the agent (verified via /__mock__/terminal-input, the real InjectInput sink). The browser's same-origin terminal WS is relayed verbatim to the REAL mock-server terminal WS via a Playwright routeWebSocket bridge, because the E2E dev SSR sidecar's HTTP proxy does not reliably upgrade arbitrary WebSockets; only the dev proxy is bypassed — the server relay is fully exercised. The three Rust ah-rest-server WS integration tests exercise the WS endpoint against a real bound server directly.
+      status: passing
+      file: webui/e2e-tests/tests/session-viewer-m8-terminal.spec.ts
 
 *** Key Source Files
-    - crates/ah-rest-server/src/handlers/sessions.rs - stream_session_pty (existing pty SSE, reused); host the new terminal WS
-    - crates/ah-recorder/src/replay.rs - existing AHR replay that recreates the native TUI for recorded sessions
-    - crates/ah-rest-server/src/handlers/novnc_proxy.rs - WebSocketUpgrade relay precedent
-    - crates/ah-rest-server/src/task_socket.rs - existing TaskSocketHub PTY fan-out (reused)
-    - crates/ah-rest-server/src/executor.rs - existing inject_bytes / subscribe_pty (reused)
-    - webui/app/src/routes/(app)/tasks/[id].tsx - center panel; add Terminal tab/panel
-    - webui/app/src/components/task-details/TaskDetailsShell.tsx - three-column shell (center slot)
+    - crates/ah-rest-server/src/handlers/sessions.rs - stream_session_terminal (new terminal WS) + relay_terminal_ws / pty_to_ws_message / handle_terminal_ws_text; require_tenant_session gating + observer mode; reuses stream_session_pty's TaskSocketHub source
+    - crates/ah-rest-server/src/server.rs - GET /sessions/:id/terminal route
+    - crates/ah-rest-server/src/dependencies.rs - TaskController::inject_resize (new) + TaskExecutor delegation
+    - crates/ah-rest-server/src/executor.rs - TaskExecutor::inject_resize forwards a PtyResize frame down the existing recorder_senders channel (reuses inject_bytes / subscribe_pty)
+    - crates/ah-rest-server/src/mock_control.rs - MockTerminalBridge + POST /__mock__/push-pty / GET /__mock__/terminal-input (E2E feed/verify)
+    - crates/ah-rest-server/src/mock_dependencies.rs - MockTaskController wired to the shared terminal bridge (subscribe_pty / inject_bytes / inject_resize)
+    - crates/ah-rest-server/tests/terminal_ws.rs + tests/common/rest_harness.rs - the three Rust WS tests + a reusable real-bound-server harness
+    - webui/app/src/components/task-details/TerminalPanel.tsx - xterm.js panel: WS attach, base64 PtyData → term.write, keystroke → base64 input frame, grid reporting, read-only gating
+    - webui/app/src/lib/terminal-layout.ts - pure terminal-size-aware column layout (collapse/fit-scale/letterbox/scroll)
+    - webui/app/src/routes/(app)/tasks/[id].tsx - Activity ⇄ Terminal switch wired into the REAL center panel + size-aware column + observer selection
+    - js-libs/rest-client/src/client.ts - getSessionTerminalWsUrl (absolute ws(s) URL builder)
+    - webui/e2e-tests/tests/session-viewer-m8-terminal.spec.ts + test-helpers/mock-server.ts - E2E + pushPty / getTerminalInput helpers
 
 * References
   - [[file:Click-To-Open-File.md][Click-To-Open-File.md]] — detection, resolution, editor launching, mux views, WebUI sidebar

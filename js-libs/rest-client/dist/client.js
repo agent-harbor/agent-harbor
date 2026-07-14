@@ -935,6 +935,31 @@ export class ApiClient {
         return `${this.baseUrl}/sessions/${id}/events`;
     }
     /**
+     * Builds the absolute `ws(s)://` URL for the live-terminal WebSocket
+     * (`GET /api/v1/sessions/{id}/terminal`, M8). The WebUI xterm.js panel opens
+     * this socket to stream PTY output and forward keystrokes/resize.
+     *
+     * When `observer` is set the connection is read-only (output only; the server
+     * drops its input). The base URL may be relative (`/api/v1`) in the browser,
+     * so it is resolved against `window.location` and the scheme upgraded to
+     * `ws`/`wss`.
+     */
+    getSessionTerminalWsUrl(id, opts) {
+        const path = `${this.baseUrl}/sessions/${encodeURIComponent(id)}/terminal`;
+        const query = opts?.observer ? '?mode=observer' : '';
+        // Absolute base URL: swap http(s) -> ws(s) directly.
+        if (/^https?:\/\//i.test(this.baseUrl)) {
+            return `${path.replace(/^http/i, 'ws')}${query}`;
+        }
+        // Relative base URL (browser same-origin): resolve against the page origin.
+        if (typeof window !== 'undefined' && window.location) {
+            const origin = window.location.origin.replace(/^http/i, 'ws');
+            const rel = path.startsWith('/') ? path : `/${path}`;
+            return `${origin}${rel}${query}`;
+        }
+        return `${path}${query}`;
+    }
+    /**
      * Subscribes to session events using browser EventSource.
      *
      * This method is only available in browser environments. For Node.js,

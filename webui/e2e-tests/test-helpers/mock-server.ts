@@ -463,6 +463,57 @@ export class TestContext {
   }
 
   /**
+   * Push a PTY frame into a session's live-terminal stream (M8).
+   *
+   * Feeds the shared terminal bridge the real `ah-rest-server` mock uses, so the
+   * frame is delivered to attached `/sessions/{id}/terminal` (WS) and
+   * `/sessions/{id}/pty` (SSE) viewers — the same fan-out production uses.
+   */
+  async pushPty(input: {
+    sessionId: string;
+    data?: string;
+    kind?: 'data' | 'resize';
+    cols?: number;
+    rows?: number;
+  }): Promise<void> {
+    const response = await this.fetchWithRetry(`${this.baseUrl}/__mock__/push-pty`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        session_id: input.sessionId,
+        kind: input.kind ?? 'data',
+        ...(input.data !== undefined ? { data: input.data } : {}),
+        ...(input.cols !== undefined ? { cols: input.cols } : {}),
+        ...(input.rows !== undefined ? { rows: input.rows } : {}),
+      }),
+    });
+    if (!response.ok) {
+      throw new Error(`Failed to push pty frame: ${response.status} ${response.statusText}`);
+    }
+  }
+
+  /**
+   * Read the input frames the mock `TaskController` received over the terminal
+   * WS for a session — proof that browser keystrokes reached the agent (M8).
+   */
+  async getTerminalInput(
+    sessionId: string,
+  ): Promise<Array<{ kind: string; data?: string; cols?: number; rows?: number }>> {
+    const params = new URLSearchParams({ session_id: sessionId });
+    const response = await this.fetchWithRetry(
+      `${this.baseUrl}/__mock__/terminal-input?${params}`,
+      {},
+    );
+    if (!response.ok) {
+      throw new Error(`Failed to read terminal input: ${response.status} ${response.statusText}`);
+    }
+    const body = (await response.json()) as {
+      frames: Array<{ kind: string; data?: string; cols?: number; rows?: number }>;
+    };
+    return body.frames;
+  }
+
+  /**
    * Initialize drafts for this test
    *
    * Sets up mock draft data that will be returned by GET /api/v1/drafts.

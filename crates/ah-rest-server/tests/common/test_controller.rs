@@ -1,14 +1,25 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use ah_core::task_manager_wire::TaskManagerMessage;
-use tokio::sync::broadcast;
+use tokio::sync::{Mutex, broadcast};
 
 use ah_rest_server::dependencies::TaskController;
 use ah_rest_server::task_socket::TaskSocketHub;
 use async_trait::async_trait;
+
+/// A single inbound frame captured by [`TestTaskController`] so terminal-WS
+/// tests can assert that keystrokes / resizes actually reached the controller
+/// (the `InjectInput` boundary that stands in for the agent's TTY).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum InjectedFrame {
+    Bytes(Vec<u8>),
+    Resize(u16, u16),
+}
 
 /// Lightweight TaskController for tests that need PTY/CommandChunk fanout
 /// without the real TaskExecutor. Backed by TaskSocketHub so backlog/live
@@ -17,6 +28,7 @@ use async_trait::async_trait;
 #[allow(dead_code)]
 pub struct TestTaskController {
     hub: Arc<TaskSocketHub>,
+    injected: Arc<Mutex<HashMap<String, Vec<InjectedFrame>>>>,
 }
 
 impl TestTaskController {
@@ -24,6 +36,7 @@ impl TestTaskController {
     pub fn new() -> Self {
         Self {
             hub: Arc::new(TaskSocketHub::new()),
+            injected: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -31,6 +44,13 @@ impl TestTaskController {
     #[allow(dead_code)]
     pub async fn push(&self, session: &str, msg: TaskManagerMessage) {
         self.hub.record(session, msg).await;
+    }
+
+    /// Return the inbound frames the controller received for a session (input
+    /// bytes and resizes forwarded over the terminal WS).
+    #[allow(dead_code)]
+    pub async fn injected_frames(&self, session: &str) -> Vec<InjectedFrame> {
+        self.injected.lock().await.get(session).cloned().unwrap_or_default()
     }
 }
 
@@ -48,11 +68,33 @@ impl TaskController for TestTaskController {
         Ok(())
     }
 
-    async fn inject_message(&self, _session_id: &str, _message: &str) -> anyhow::Result<()> {
+    async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
+        self.injected
+            .lock()
+            .await
+            .entry(session_id.to_string())
+            .or_default()
+            .push(InjectedFrame::Bytes(message.as_bytes().to_vec()));
         Ok(())
     }
 
-    async fn inject_bytes(&self, _session_id: &str, _bytes: &[u8]) -> anyhow::Result<()> {
+    async fn inject_bytes(&self, session_id: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        self.injected
+            .lock()
+            .await
+            .entry(session_id.to_string())
+            .or_default()
+            .push(InjectedFrame::Bytes(bytes.to_vec()));
+        Ok(())
+    }
+
+    async fn inject_resize(&self, session_id: &str, cols: u16, rows: u16) -> anyhow::Result<()> {
+        self.injected
+            .lock()
+            .await
+            .entry(session_id.to_string())
+            .or_default()
+            .push(InjectedFrame::Resize(cols, rows));
         Ok(())
     }
 
