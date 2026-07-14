@@ -279,6 +279,7 @@ test.describe('M9 Enhanced Usage Dashboard UI', () => {
     page,
   }) => {
     const state = makeState();
+    await page.clock.setFixedTime(new Date('2026-04-19T12:00:00Z'));
     await enablePlatform(page);
     await installUsageMock(page, state);
     await seedCsrfCookie(page);
@@ -292,8 +293,8 @@ test.describe('M9 Enhanced Usage Dashboard UI', () => {
       page.getByTestId('export-csv-btn').click(),
     ]);
 
-    // The filename matches the client-built usage-<org>.csv contract.
-    expect(download.suggestedFilename()).toBe(`usage-${ORG_ID}.csv`);
+    // The filename matches the client-built usage-<ISO date>.csv contract.
+    expect(download.suggestedFilename()).toBe('usage-2026-04-19.csv');
 
     // Fetch the export endpoint directly (cookie-session origin) and assert the
     // CSV columns + rows are genuinely present — the double is not hollow.

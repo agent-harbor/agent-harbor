@@ -299,9 +299,14 @@ export function ActivityTimeline(props: ActivityTimelineProps) {
   };
 
   const handleBranch = (position: number, momentId?: string) => {
-    timelineVM.setForkPosition(Math.max(0, position - 1));
+    const forkPosition = Math.max(0, position - 1);
+    timelineVM.setForkPosition(forkPosition);
     triggerUpdate();
-    props.onBranch?.(position, momentId);
+
+    // BranchInsertionPoint only reports its position. Recover the durable
+    // timeline moment from the selected card so route-level branching never
+    // loses the snapshot identity when the shared view invokes this adapter.
+    props.onBranch?.(position, momentId ?? timelineVM.cards[forkPosition]?.id);
   };
 
   return (
