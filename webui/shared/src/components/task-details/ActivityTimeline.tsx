@@ -965,7 +965,10 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
                       const bipProps: import('./BranchInsertionPoint.js').BranchInsertionPointProps =
                         {
                           position: index,
-                          onBranch: props.onBranch!,
+                          onBranch: position => {
+                            const forkPosition = Math.max(0, position - 1);
+                            props.onBranch?.(position, props.timeline.cards[forkPosition]?.id);
+                          },
                         };
                       if (props.branchingDisabled !== undefined) {
                         bipProps.disabled = props.branchingDisabled;
