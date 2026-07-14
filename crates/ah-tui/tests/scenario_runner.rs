@@ -893,30 +893,32 @@ pub fn command_end_event(
 }
 
 // ===========================================================================
-// M7: Dual-UI golden snapshot parity capture
+// M7: Dual-UI golden snapshot parity capture — from a REAL recorder-produced
+// third-party-agent recording (`.ahr` fixture)
 // ===========================================================================
 //
-// `DualScenarioRunner` extends the scenario-driven session model so a single
-// session renders BOTH UIs from the *same shared state* at each labeled
-// snapshot moment and captures two goldens per moment:
+// `DualScenarioRunner` replays a committed `.ahr` recording that a real
+// third-party agent (codex / claude) produced under `ah agent record`. The
+// recording carries BOTH the agent's actual native-TUI PTY bytes (`RecData`
+// records) AND the structured session events emitted during the SAME session
+// (`RecAgentEvent` records). The runner drives BOTH UIs from that one recording
+// and captures two goldens per labeled moment:
 //
 //   __goldens__/<scenario>/<step>.native.golden     ← native vt100 SessionViewer
 //   __goldens__/<scenario>/<step>.activity.golden    ← Agent Activity timeline
 //
 // The shared state is the M2 [`SwitchableSession`], which co-owns both view
 // models (the native `SessionViewerViewModel` over a vt100 `TerminalState`, and
-// the structured `AgentSessionViewModel`). One event stream feeds both: every
-// `SessionEvent` folds into the Activity model, and its terminal-transcript
-// bytes are appended to the native `TerminalState` — exactly the two artifacts a
-// real recorder produces (RecData + RecAgentEvent). At a snapshot moment neither
-// model is advanced between the two renders, so both goldens are guaranteed to
-// reflect the identical event/terminal prefix — the same moment in time — which
-// is what makes them reviewable for parity (does the Activity UI omit anything
-// the native terminal shows?).
-
-/// Native-only startup banner seeded onto the vt100 screen's first (off-screen)
-/// grid line so recorded output renders on visible lines under auto-follow.
-const NATIVE_STARTUP_BANNER: &str = "● agent session ready\r\n";
+// the structured `AgentSessionViewModel`). Replaying the recording in file order
+// feeds each `RecData` record into the native `TerminalState` (→ the agent's
+// ACTUAL recorded native TUI) and hydrates each `RecAgentEvent` into the Activity
+// model via the production catch-up path (contract → core
+// [`ah_core::session_event_from_contract`]). Because both views advance over the
+// identical recording prefix and neither is touched between a moment's two
+// renders, the paired goldens reflect the same moment in time — reviewable for
+// parity (does the richer Activity UI omit anything the real native TUI shows?).
+// The native bytes are NOT synthesized: they come straight from the frozen
+// recorder capture, so the goldens are deterministic.
 
 /// A no-op [`TerminalModeSwitch`] used to flip the rendered view between the two
 /// primary UIs during a dual capture without touching a real terminal. The
@@ -945,23 +947,43 @@ pub struct DualSnapshot {
     pub activity: String,
 }
 
-/// Drives a single scenario-driven session and captures paired native/activity
-/// goldens from the same shared [`SwitchableSession`] state at each moment.
+/// The absolute directory holding the committed real-agent `.ahr` recording
+/// fixtures the dual-UI parity goldens replay.
+pub fn dual_ui_fixture_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dual_ui")
+}
+
+/// Replays a committed real-agent `.ahr` recording, driving BOTH the native
+/// vt100 SessionViewer (from the recording's `RecData` PTY bytes) and the Agent
+/// Activity timeline (from the SAME recording's `RecAgentEvent`s) so paired
+/// native/activity goldens can be captured at labeled moments.
 pub struct DualScenarioRunner {
     scenario_name: String,
     session: SwitchableSession,
     width: u16,
     height: u16,
     goldens: GoldenManager,
+    /// The recording's events in file order (`RecData`, `RecAgentEvent`, …).
+    events: Vec<ah_recorder::AhrEvent>,
+    /// Index of the next event to apply.
+    cursor: usize,
+    /// Total number of `RecAgentEvent`s in the recording.
+    total_agent_events: usize,
 }
 
 impl DualScenarioRunner {
-    /// Build a dual-capture runner for a scenario. The native view uses
-    /// `LiveRecording` mode (task-entry hidden) so the golden focuses on the raw
-    /// terminal transcript that the Activity UI is compared against. A
+    /// Build a dual-capture runner that replays a committed real-agent `.ahr`
+    /// recording fixture. The native view uses `LiveRecording` mode (task-entry
+    /// hidden) so the golden is the raw recorded terminal screen; a
     /// [`ManualClock`] pins the Activity model's elapsed-time rendering so both
-    /// goldens are deterministic.
-    pub fn new(scenario_name: impl Into<String>, width: u16, height: u16) -> Self {
+    /// goldens are deterministic. No synthetic bytes are fed — the native side is
+    /// exactly the frozen recorder capture.
+    pub fn from_fixture(
+        scenario_name: impl Into<String>,
+        fixture_path: &std::path::Path,
+        width: u16,
+        height: u16,
+    ) -> Self {
         let scenario_name = scenario_name.into();
 
         let native = build_native_view_model(&scenario_name, width, height);
@@ -980,7 +1002,7 @@ impl DualScenarioRunner {
         // Deterministic clock BEFORE any event injection, mirroring ScenarioRunner.
         activity.set_clock(Arc::new(ManualClock::new()));
 
-        let mut session = SwitchableSession::new(
+        let session = SwitchableSession::new(
             ActiveUi::Native,
             native,
             activity,
@@ -990,13 +1012,15 @@ impl DualScenarioRunner {
             Theme::default(),
         );
 
-        // Seed the native vt100 screen with a startup banner. The auto-follow
-        // native viewer renders the last (screen-height − 1) grid rows, so the
-        // very first grid line is off the top of the visible viewport; the banner
-        // occupies that always-off-screen line 0 so subsequent recorded output
-        // renders on visible lines. (Activity is unaffected — this is a
-        // native-only PTY line, exactly like a real agent's startup banner.)
-        session.feed_pty_bytes(NATIVE_STARTUP_BANNER.as_bytes());
+        let mut reader = ah_recorder::AhrReader::new(fixture_path)
+            .unwrap_or_else(|e| panic!("open .ahr fixture {}: {e}", fixture_path.display()));
+        let events = reader
+            .read_all_events()
+            .unwrap_or_else(|e| panic!("read .ahr fixture {}: {e}", fixture_path.display()));
+        let total_agent_events = events
+            .iter()
+            .filter(|e| matches!(e, ah_recorder::AhrEvent::AgentEvent { .. }))
+            .count();
 
         Self {
             scenario_name,
@@ -1004,27 +1028,76 @@ impl DualScenarioRunner {
             width,
             height,
             goldens: GoldenManager::new(std::env::var("UPDATE_GOLDENS").is_ok()),
+            events,
+            cursor: 0,
+            total_agent_events,
         }
     }
 
-    /// Feed one `SessionEvent` into the shared session: it folds into the Agent
-    /// Activity model AND, when the event has a terminal representation, its
-    /// transcript bytes are appended to the native `TerminalState`. This is the
-    /// single event stream that drives both views.
-    pub fn feed_event(&mut self, event: &SessionEvent) {
-        self.session.feed_session_event(event);
-        if let Some(bytes) = terminal_bytes_for_event(event) {
-            self.session.feed_pty_bytes(&bytes);
+    /// Total number of structured `RecAgentEvent`s the recording carries.
+    pub fn total_agent_events(&self) -> usize {
+        self.total_agent_events
+    }
+
+    /// Total number of `RecData` (real PTY) records the recording carries.
+    pub fn total_data_records(&self) -> usize {
+        self.events
+            .iter()
+            .filter(|e| matches!(e, ah_recorder::AhrEvent::Data { .. }))
+            .count()
+    }
+
+    /// Total number of records in the recording (all `AhrEvent`s in file order).
+    pub fn total_events(&self) -> usize {
+        self.events.len()
+    }
+
+    /// Advance the recording in file order up to (but not including) event index
+    /// `target_index` (clamped to the recording length). Every `RecData` record
+    /// is replayed into the native `TerminalState`; every `RecAgentEvent` is
+    /// folded into the Activity model. Because both views advance over the SAME
+    /// prefix of the one recording, the native and activity captures always
+    /// reflect the identical moment in time. The `RecAgentEvent` payload is the
+    /// durable contract [`SessionEvent`], lowered to its core form via the
+    /// production catch-up conversion ([`ah_core::session_event_from_contract`]).
+    fn advance_to_event_index(&mut self, target_index: usize) {
+        let target = target_index.min(self.events.len());
+        while self.cursor < target {
+            match &self.events[self.cursor] {
+                ah_recorder::AhrEvent::Data { data, .. } => self.session.feed_pty_bytes(data),
+                ah_recorder::AhrEvent::AgentEvent { payload, .. } => {
+                    if let Ok(contract) =
+                        serde_json::from_slice::<ah_rest_api_contract::SessionEvent>(payload)
+                    {
+                        let core = ah_core::session_event_from_contract(contract);
+                        self.session.feed_session_event(&core);
+                    }
+                }
+                ah_recorder::AhrEvent::Resize { .. } | ah_recorder::AhrEvent::Snapshot(_) => {}
+            }
+            self.cursor += 1;
         }
     }
 
-    /// Capture BOTH views from the current shared state at this labeled moment,
-    /// writing/comparing `<step>.native.golden` and `<step>.activity.golden`.
-    ///
-    /// Both renders read the SAME `SwitchableSession` with no feed in between, so
-    /// they are guaranteed to be of the identical moment. Returns the two
-    /// rendered strings for further in-test parity assertions.
-    pub fn snapshot(&mut self, step: &str) -> DualSnapshot {
+    /// Advance the recording to the prefix ending at event index
+    /// `up_to_event_index`, then capture BOTH the native and activity renders
+    /// from the shared session at that single moment.
+    pub fn snapshot(&mut self, step: &str, up_to_event_index: usize) -> DualSnapshot {
+        self.advance_to_event_index(up_to_event_index);
+        self.capture(step)
+    }
+
+    /// Advance to the end of the recording and capture both views.
+    pub fn snapshot_final(&mut self, step: &str) -> DualSnapshot {
+        self.advance_to_event_index(self.events.len());
+        self.capture(step)
+    }
+
+    /// Render BOTH views from the current shared state and write/compare the
+    /// paired `<step>.native.golden` / `<step>.activity.golden` files. Both
+    /// renders read the SAME `SwitchableSession` with no advance in between, so
+    /// they are guaranteed to be of the identical moment.
+    fn capture(&mut self, step: &str) -> DualSnapshot {
         let mut sw = NoopModeSwitch;
         let prev = self.session.active();
 
@@ -1124,65 +1197,6 @@ fn build_native_view_model(name: &str, width: u16, height: u16) -> SessionViewer
         SessionViewerMode::LiveRecording,
         Theme::default(),
     )
-}
-
-/// The terminal-transcript byte representation of a `SessionEvent` — what a CLI
-/// agent prints to its PTY as it works. This is the native-view side of the
-/// single shared event stream; every returned line is CRLF-terminated so the
-/// vt100 parser advances cleanly. Events without a natural terminal line (e.g.
-/// tool-use bookkeeping already covered by CommandStart/Chunk) return `None`.
-fn terminal_bytes_for_event(event: &SessionEvent) -> Option<Vec<u8>> {
-    let line = match event {
-        SessionEvent::UserInput {
-            author, content, ..
-        } => format!("{author}> {content}"),
-        SessionEvent::Thought { thought, .. } => format!("· {thought}"),
-        SessionEvent::CommandStart {
-            executable, args, ..
-        } => {
-            if args.is_empty() {
-                format!("$ {executable}")
-            } else {
-                format!("$ {} {}", executable, args.join(" "))
-            }
-        }
-        SessionEvent::CommandChunk { data, .. } => {
-            // Raw command output — already terminal bytes. Normalize lone \n to
-            // \r\n so the vt100 grid does not staircase.
-            return Some(normalize_crlf(data));
-        }
-        SessionEvent::CommandEnd {
-            exit_code, signal, ..
-        } => match (exit_code, signal) {
-            (Some(c), _) => format!("[exit {c}]"),
-            (_, Some(s)) => format!("[signal {s}]"),
-            _ => "[done]".to_string(),
-        },
-        SessionEvent::FileEdit {
-            file_path,
-            lines_added,
-            lines_removed,
-            ..
-        } => format!("~ {file_path} (+{lines_added} -{lines_removed})"),
-        _ => return None,
-    };
-    let mut bytes = line.into_bytes();
-    bytes.extend_from_slice(b"\r\n");
-    Some(bytes)
-}
-
-/// Ensure every `\n` in a byte slice is preceded by `\r` (idempotent).
-fn normalize_crlf(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() + 8);
-    let mut prev = 0u8;
-    for &b in data {
-        if b == b'\n' && prev != b'\r' {
-            out.push(b'\r');
-        }
-        out.push(b);
-        prev = b;
-    }
-    out
 }
 
 #[cfg(test)]

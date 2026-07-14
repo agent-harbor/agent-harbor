@@ -795,6 +795,15 @@ pub struct NativeTuiHarness {
     /// real agent renders on its terminal is detected, parked, and answered by
     /// the Manager injecting the selection keystrokes into the PTY.
     native_tui_auto_answer: bool,
+
+    /// Recorder PTY geometry (columns) used when spawning under `ah agent
+    /// record`. Defaults to `DEFAULT_COLS`; overridable via
+    /// [`NativeTuiHarness::set_recorder_size`] so fixture generators can pin an
+    /// exact terminal size (e.g. 100x30).
+    rec_cols: u16,
+
+    /// Recorder PTY geometry (rows). See [`Self::rec_cols`].
+    rec_rows: u16,
 }
 
 impl NativeTuiHarness {
@@ -853,6 +862,8 @@ impl NativeTuiHarness {
             recorder: Mutex::new(None),
             external_proxy,
             native_tui_auto_answer: false,
+            rec_cols: DEFAULT_COLS,
+            rec_rows: DEFAULT_ROWS,
         }
     }
 
@@ -860,6 +871,13 @@ impl NativeTuiHarness {
     /// the builder; only takes effect with `use_recorder`.
     pub fn set_native_tui_auto_answer(&mut self, enabled: bool) {
         self.native_tui_auto_answer = enabled;
+    }
+
+    /// Override the recorder PTY geometry used when spawning under `ah agent
+    /// record`. Only takes effect with `use_recorder`.
+    pub fn set_recorder_size(&mut self, cols: u16, rows: u16) {
+        self.rec_cols = cols;
+        self.rec_rows = rows;
     }
 
     /// Check if terminal output capture is enabled.
@@ -1312,8 +1330,8 @@ impl NativeTuiHarness {
             out_file: self.ahr_output_file.clone(),
             task_manager_socket: self.task_manager_socket.clone(),
             headless: true, // Always headless for automated tests
-            cols: Some(DEFAULT_COLS),
-            rows: Some(DEFAULT_ROWS),
+            cols: Some(self.rec_cols),
+            rows: Some(self.rec_rows),
             agent_software: Some(self.agent_type.binary_name().to_string()),
             native_tui_auto_answer: self.native_tui_auto_answer,
             no_monitoring,
@@ -4199,6 +4217,10 @@ pub struct NativeTuiHarnessBuilder {
     /// Enable the recorder's unattended native-TUI question pipe
     /// (Agent-Question-Automation M12). Requires `use_recorder`.
     native_tui_auto_answer: bool,
+
+    /// Optional recorder PTY geometry (cols, rows). When set, overrides the
+    /// default 120x40 recorder size. Only meaningful with `use_recorder`.
+    recorder_size: Option<(u16, u16)>,
 }
 
 impl NativeTuiHarnessBuilder {
@@ -4217,7 +4239,15 @@ impl NativeTuiHarnessBuilder {
             task_manager_socket: None,
             external_proxy: false,
             native_tui_auto_answer: false,
+            recorder_size: None,
         }
+    }
+
+    /// Pin the recorder PTY geometry (columns, rows) used when spawning under
+    /// `ah agent record`. Only meaningful with `use_recorder`.
+    pub fn recorder_size(mut self, cols: u16, rows: u16) -> Self {
+        self.recorder_size = Some((cols, rows));
+        self
     }
 
     /// Set the agent type.
@@ -4411,6 +4441,9 @@ impl NativeTuiHarnessBuilder {
             self.external_proxy,
         );
         harness.set_native_tui_auto_answer(self.native_tui_auto_answer);
+        if let Some((cols, rows)) = self.recorder_size {
+            harness.set_recorder_size(cols, rows);
+        }
         Ok(harness)
     }
 }
