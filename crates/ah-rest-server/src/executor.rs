@@ -74,6 +74,7 @@ const REMOTE_REST_HANDOFF_CLEANUP_POLL_INTERVAL: Duration = Duration::from_secs(
 const REMOTE_REST_HANDOFF_CLEANUP_COMPLETED_KIND: &str = "remote_rest_handoff_cleanup_completed";
 const NATIVE_SESSION_WATCHER_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const NATIVE_SESSION_WATCHER_JOIN_TIMEOUT: Duration = Duration::from_secs(25);
+const NATIVE_SESSION_ROOT_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const NATIVE_SESSION_WATCHER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[cfg(unix)]
@@ -4230,7 +4231,7 @@ impl TaskExecutor {
     ///
     /// Determines the agent's native session file location based on the agent
     /// software type and workspace path, then spawns a background task that:
-    /// 1. Waits for the session directory to appear
+    /// 1. Waits for the session directory to appear while the agent is running
     /// 2. Watches for new session files (e.g., `.jsonl` files)
     /// 3. Starts the appropriate [`SessionFileWatcher`] on the first file found
     /// 4. Forwards [`SessionFileEvent`]s to the session store as structured API
@@ -4283,34 +4284,17 @@ impl TaskExecutor {
                 "Session file watcher: waiting for session directory"
             );
 
-            // Phase 1: Wait for the session directory to appear (max 60s)
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-            loop {
-                if tokio::time::Instant::now() >= deadline {
-                    debug!(
-                        session_id = %session_id_owned,
-                        "Session file watcher: timed out waiting for session directory"
-                    );
-                    return;
-                }
-
-                // Check the filesystem before the running-task flag. Some agents
-                // create or atomically publish their native session directory as
-                // the process exits, and cleanup removes the running-task entry at
-                // that same boundary. The existing directory still deserves one
-                // final scan in that case.
-                if session_root.exists() {
-                    break;
-                }
-
-                if !running_tasks.read().await.contains_key(&session_id_owned) {
-                    debug!(
-                        session_id = %session_id_owned,
-                        "Session file watcher: task no longer running, stopping"
-                    );
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
+            // Phase 1: Keep waiting as long as the agent is alive. Loaded hosts can
+            // delay an agent's first native write beyond an arbitrary wall-clock
+            // deadline, while task cleanup already provides the lifecycle bound.
+            if !wait_for_native_session_root_while_task_runs(
+                &session_id_owned,
+                &session_root,
+                &running_tasks,
+            )
+            .await
+            {
+                return;
             }
 
             if agent_uses_multi_session_file_watcher(agent_sw) {
@@ -4483,14 +4467,6 @@ impl TaskExecutor {
 
             // Phase 2: Watch for a new session file to appear in the directory
             let session_file = loop {
-                if tokio::time::Instant::now() >= deadline {
-                    debug!(
-                        session_id = %session_id_owned,
-                        "Session file watcher: timed out waiting for session file"
-                    );
-                    return;
-                }
-
                 if let Some(path) = find_newest_native_session_file(&session_root, agent_sw) {
                     break path;
                 }
@@ -5502,6 +5478,33 @@ fn native_agent_home_dir(
     };
 
     Some(base_dir.join("agents").join(agent_name))
+}
+
+async fn wait_for_native_session_root_while_task_runs(
+    session_id: &str,
+    session_root: &Path,
+    running_tasks: &Arc<RwLock<HashMap<String, tokio::task::JoinHandle<AgentProcessOutcome>>>>,
+) -> bool {
+    loop {
+        // Check the filesystem before the running-task flag. Some agents create
+        // or atomically publish their native session directory as the process
+        // exits, and cleanup removes the running-task entry at that same
+        // boundary. The existing directory still deserves one final scan.
+        if session_root.exists() {
+            return true;
+        }
+
+        if !running_tasks.read().await.contains_key(session_id) {
+            debug!(
+                session_id,
+                session_root = %session_root.display(),
+                "Session file watcher: task ended before creating session directory"
+            );
+            return false;
+        }
+
+        tokio::time::sleep(NATIVE_SESSION_ROOT_POLL_INTERVAL).await;
+    }
 }
 
 fn agent_uses_multi_session_file_watcher(agent_software: AgentSoftware) -> bool {
@@ -6957,6 +6960,65 @@ mod tests {
         assert!(agent_uses_multi_session_file_watcher(AgentSoftware::Codex));
         assert!(agent_uses_multi_session_file_watcher(AgentSoftware::Claude));
         assert!(!agent_uses_multi_session_file_watcher(AgentSoftware::Grok));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_session_root_wait_survives_slow_first_agent_write() -> anyhow::Result<()> {
+        let log_path = m64_log_path("native_session_root_wait_survives_slow_first_agent_write")?;
+        std::fs::write(
+            &log_path,
+            "starting native-session root lifecycle regression\n",
+        )?;
+
+        let workspace = tempfile::tempdir()?;
+        let session_root = workspace.path().join(".codex").join("sessions");
+        let session_id = "slow-native-session";
+        let running_tasks: Arc<
+            RwLock<HashMap<String, tokio::task::JoinHandle<AgentProcessOutcome>>>,
+        > = Arc::new(RwLock::new(HashMap::new()));
+        running_tasks.write().await.insert(
+            session_id.to_string(),
+            tokio::spawn(async { std::future::pending::<AgentProcessOutcome>().await }),
+        );
+
+        let root_for_wait = session_root.clone();
+        let tasks_for_wait = Arc::clone(&running_tasks);
+        let wait = tokio::spawn(async move {
+            wait_for_native_session_root_while_task_runs(
+                session_id,
+                &root_for_wait,
+                &tasks_for_wait,
+            )
+            .await
+        });
+
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(61)).await;
+        assert!(
+            !wait.is_finished(),
+            "watcher must remain alive past the former 60-second deadline; log={}",
+            log_path.display()
+        );
+
+        std::fs::create_dir_all(&session_root)?;
+        tokio::time::advance(NATIVE_SESSION_ROOT_POLL_INTERVAL).await;
+        assert!(
+            timeout(Duration::from_secs(1), wait).await.map_err(|_| anyhow::anyhow!(
+                "native-session root wait did not finish; log={}",
+                log_path.display()
+            ))??,
+            "watcher must discover a root created after 61 seconds; log={}",
+            log_path.display()
+        );
+
+        if let Some(agent_task) = running_tasks.write().await.remove(session_id) {
+            agent_task.abort();
+        }
+        std::fs::write(
+            &log_path,
+            "starting native-session root lifecycle regression\nadvanced=61s\nroot_created=true\nroot_discovered=true\n",
+        )?;
+        Ok(())
     }
 
     #[test]
