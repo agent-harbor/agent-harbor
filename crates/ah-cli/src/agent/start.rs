@@ -59,6 +59,14 @@ use ah_local_db::{Database, StartingPointRecord, StartingPointStore, TenantConte
 use ah_repo::VcsRepo;
 
 const CUSTOM_LLM_API_PLACEHOLDER_KEY: &str = "agent-harbor-custom-llm-api-key";
+/// Internal handoff used by orchestrators that isolate `AH_HOME` but still need
+/// account resolution to use a narrowly projected credential registry.
+///
+/// This is deliberately not a public CLI option: callers should normally use
+/// `AH_HOME`. Review execution uses it to expose exactly one selected account
+/// without making the recording daemon's private state directory share the
+/// caller's complete credential store.
+pub(crate) const CREDENTIALS_STORAGE_OVERRIDE_ENV: &str = "_AH_INTERNAL_CREDENTIALS_STORAGE_PATH";
 const RAW_CONNECT_REDIRECT_SHIM_ENV: &str = "AH_CMDTRACE_CONNECT_REDIRECT_SHIM";
 const RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV: &str = "AH_CMDTRACE_HIDE_PRELOAD_SKIP_COUNT";
 const VM_SESSION_GUEST_CWD_ENV: &str = "AH_VM_SESSION_GUEST_CWD";
@@ -5047,8 +5055,22 @@ impl AgentStartArgs {
 
         // Try to load from config-core resolved config if available,
         // otherwise use default configuration
-        let config =
+        let mut config =
             ah_credentials::CredentialsConfig::default().with_base_config_dir(base_config_dir);
+
+        if let Some(storage_path) = std::env::var_os(CREDENTIALS_STORAGE_OVERRIDE_ENV) {
+            if storage_path.is_empty() {
+                anyhow::bail!("{CREDENTIALS_STORAGE_OVERRIDE_ENV} must not be empty");
+            }
+            let storage_path = PathBuf::from(storage_path);
+            if !storage_path.is_absolute() {
+                anyhow::bail!(
+                    "{CREDENTIALS_STORAGE_OVERRIDE_ENV} must be an absolute path, got {}",
+                    storage_path.display()
+                );
+            }
+            config.storage_path = Some(storage_path);
+        }
 
         Ok(config)
     }
@@ -5572,6 +5594,15 @@ impl AgentStartArgs {
         account: &ah_credentials::Account,
         current: &StoredAccountCredentialMaterial,
     ) -> anyhow::Result<Option<StoredAccountCredentialMaterial>> {
+        // A projected registry is intentionally complete for this launch even
+        // though it contains only one account. Consulting native host files at
+        // this point could silently replace the explicitly staged credential
+        // with unrelated ambient state, especially because the projected
+        // registry cannot reveal that the source registry had other accounts.
+        if std::env::var_os(CREDENTIALS_STORAGE_OVERRIDE_ENV).is_some() {
+            return Ok(None);
+        }
+
         let mut selected: Option<(PathBuf, serde_json::Value)> = None;
         let ah_home = if self.home_isolation.enabled() {
             Some(self.build_home_dir(account.agent)?)
@@ -14940,6 +14971,95 @@ trust_level = "trusted"
             sudo_run_as: None,
             no_sudo_daemon: false,
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(review_credential_env)]
+    async fn projected_credential_storage_resolves_across_private_ah_home() {
+        let log = create_test_log("projected-credential-storage-override");
+        let projection_root = tempfile::tempdir().expect("projection root");
+        let private_ah_home = tempfile::tempdir().expect("private AH_HOME");
+        let storage_path = projection_root.path().join("credentials");
+        let mut projected_config = ah_credentials::CredentialsConfig::default()
+            .with_base_config_dir(projection_root.path().to_path_buf());
+        projected_config.storage_path = Some(storage_path.clone());
+
+        let mut account =
+            ah_credentials::Account::new("review-selected".to_string(), AgentSoftware::Claude);
+        account.add_alias("review-selected-alias".to_string());
+        let mut registry = ah_credentials::types::AccountRegistry::new();
+        registry.add_account(account.clone());
+        ah_credentials::storage::save_registry(&projected_config, &registry)
+            .await
+            .expect("save projected registry");
+        ah_credentials::storage::write_credential_file(
+            &projected_config,
+            &account.name,
+            &account.agent,
+            account.encrypted,
+            br#"{"claudeAiOauth":{"accessToken":"projected-marker"}}"#,
+        )
+        .await
+        .expect("write projected credential");
+
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", private_ah_home.path());
+        let _storage_override =
+            EnvVarGuard::set_path(CREDENTIALS_STORAGE_OVERRIDE_ENV, &storage_path);
+        let mut args = vm_orch_test_args("local", "auto", "auto");
+        args.account = Some("review-selected-alias".to_string());
+        args.non_interactive = true;
+
+        let loaded_config = args.load_credentials_config().unwrap_or_else(|error| {
+            panic!(
+                "load projected config failed: {error:#}; test log: {} ({} bytes)",
+                log.display(),
+                fs::metadata(&log).map(|metadata| metadata.len()).unwrap_or(0)
+            )
+        });
+        assert_eq!(
+            loaded_config.storage_path.as_deref(),
+            Some(storage_path.as_path()),
+            "internal storage override must win over private AH_HOME; test log: {}",
+            log.display()
+        );
+
+        let resolved = args.resolve_credentials().await.unwrap_or_else(|error| {
+            panic!(
+                "resolve projected account failed: {error:#}; test log: {} ({} bytes)",
+                log.display(),
+                fs::metadata(&log).map(|metadata| metadata.len()).unwrap_or(0)
+            )
+        });
+        match resolved {
+            ResolvedCredentials::Account(resolved_account) => {
+                assert_eq!(resolved_account.name, account.name);
+                assert_eq!(resolved_account.aliases, account.aliases);
+            }
+            ResolvedCredentials::EnvironmentFallback => panic!(
+                "projected explicit account must not fall back to ambient credentials; test log: {}",
+                log.display()
+            ),
+        }
+
+        let current = StoredAccountCredentialMaterial {
+            credentials: serde_json::json!({"claudeAiOauth": {"accessToken": "projected-marker"}}),
+            origin: StoredAccountCredentialOrigin::Registry,
+            credential_path: ah_credentials::storage::credential_file_path(
+                &loaded_config,
+                &account.name,
+                &account.agent,
+                account.encrypted,
+            )
+            .expect("projected credential path"),
+        };
+        assert!(
+            args.read_external_host_credentials_if_fresher(&loaded_config, &account, &current,)
+                .await
+                .expect("projected store should suppress external refresh")
+                .is_none(),
+            "a staged account must remain authoritative over native host files; test log: {}",
+            log.display()
+        );
     }
 
     #[test]

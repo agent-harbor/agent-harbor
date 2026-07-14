@@ -41,7 +41,10 @@ use ah_mux_core::{CommandOptions, Multiplexer, SplitDirection, WindowOptions};
 use ah_rest_api_contract::{FilterQuery, Session, SessionStatus};
 use ah_rest_client::{RestClient, auth::AuthConfig};
 
-use crate::agent::start::HomeIsolationMode;
+use crate::agent::account_resolution::{
+    AccountResolutionConfig, ResolvedCredentials, resolve_account,
+};
+use crate::agent::start::{CREDENTIALS_STORAGE_OVERRIDE_ENV, HomeIsolationMode};
 use crate::agent_launchers::REVIEW_ACCEPTED_REPORT_FILE_ENV;
 
 const DEFAULT_REVIEWERS: &[&str] = &[
@@ -98,6 +101,7 @@ const REVIEW_CREDENTIAL_ENV_VARS: &[&str] = &[
     "QWEN_API_KEY",
     "GROK_CODE_XAI_API_KEY",
     "XAI_API_KEY",
+    CREDENTIALS_STORAGE_OVERRIDE_ENV,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -745,7 +749,14 @@ impl ReviewInvocation {
         println!("{}", format_command_for_display(&args));
 
         let workspace_provider = review_recording_workspace_provider(&self.common, working_copy);
-        let recording_env =
+        let credential_projection = prepare_review_credential_projection(
+            self.mode,
+            &self.common,
+            self.common.account.as_deref(),
+        )
+        .await
+        .with_context(|| format!("preparing credentials for {} reviewer", run.reviewer))?;
+        let mut recording_env =
             review_recording_daemon_reviewer_env_for_output_with_workspace_provider(
                 &run.output_file,
                 &run.reviewer,
@@ -757,6 +768,9 @@ impl ReviewInvocation {
                     run.output_file.display()
                 )
             })?;
+        if let Some(projection) = credential_projection.as_ref() {
+            projection.append_to_env(&mut recording_env);
+        }
         let executable = review_launcher_executable(&recording_env)
             .context("failed to resolve review launcher ah binary")?;
         let mut command = Command::new(executable);
@@ -1084,6 +1098,15 @@ impl ReviewInvocation {
         )
         .await?;
         for (reviewer_index, reviewer) in reviewers.iter().enumerate() {
+            let account_override =
+                per_reviewer_accounts.get(reviewer_index).and_then(|opt| opt.as_deref());
+            let credential_projection = prepare_review_credential_projection(
+                subject.kind,
+                &self.common,
+                account_override.or(self.common.account.as_deref()),
+            )
+            .await
+            .with_context(|| format!("preparing credentials for {reviewer} reviewer"))?;
             let workspace =
                 prepare_review_workspace(&self.common, repo_root, reviewer, working_copy).await?;
             let workspace_run_dir = if matches!(working_copy, WorkingCopyMode::InPlace) {
@@ -1147,8 +1170,6 @@ impl ReviewInvocation {
             let archived_output_file =
                 archive_report_dir.join(format!("ah-review-{reviewer}.json"));
             let status_file = run_dir.join(format!("ah-review-{reviewer}.status"));
-            let account_override =
-                per_reviewer_accounts.get(reviewer_index).and_then(|opt| opt.as_deref());
             if let Some(name) = account_override {
                 tracing::info!(
                     reviewer = %reviewer,
@@ -1176,12 +1197,15 @@ impl ReviewInvocation {
                 &collect_output_files,
                 account_override,
             )?;
-            let recording_env =
+            let mut recording_env =
                 review_recording_daemon_reviewer_env_for_reviewer_with_workspace_provider(
                     run_dir,
                     reviewer,
                     Some(workspace.provider.as_str()),
                 )?;
+            if let Some(projection) = credential_projection.as_ref() {
+                projection.append_to_env(&mut recording_env);
+            }
             let command = build_review_shell_command(
                 &args,
                 self.common.agent,
@@ -1204,6 +1228,7 @@ impl ReviewInvocation {
                 args,
                 command,
                 recording_env: recording_env.clone(),
+                _credential_projection: credential_projection,
             });
         }
 
@@ -2660,6 +2685,127 @@ fn load_credentials_config() -> anyhow::Result<ah_credentials::CredentialsConfig
         dirs::config_dir().unwrap_or_else(|| PathBuf::from("/tmp")).join("agent-harbor")
     });
     Ok(ah_credentials::CredentialsConfig::default().with_base_config_dir(base_config_dir))
+}
+
+/// Owner-only, single-account credential registry retained for one reviewer.
+///
+/// Review sessions replace `AH_HOME` so their recording daemon and database do
+/// not mutate the caller's state. Keeping this `TempDir` alive lets the nested
+/// `ah <agent>` process resolve the selected host account without exposing the
+/// rest of the host registry. Dropping it removes the projection independently
+/// of reviewer workspace retention.
+#[derive(Debug)]
+struct ReviewCredentialProjection {
+    _temp_dir: tempfile::TempDir,
+    storage_path: PathBuf,
+}
+
+impl ReviewCredentialProjection {
+    fn append_to_env(&self, env: &mut Vec<(OsString, OsString)>) {
+        env.push((
+            OsString::from(CREDENTIALS_STORAGE_OVERRIDE_ENV),
+            self.storage_path.clone().into_os_string(),
+        ));
+    }
+}
+
+/// Resolve the account in the caller's credential registry, then copy only its
+/// metadata and raw credential payload into a temporary registry.
+///
+/// Raw bytes are preserved so encrypted and future credential formats remain
+/// opaque to the review runner. The normal agent-start path remains responsible
+/// for parsing or decrypting the selected credential after it resolves the
+/// projected account.
+async fn prepare_review_credential_projection(
+    mode: ReviewSubjectKind,
+    common: &ReviewCommonArgs,
+    account_override: Option<&str>,
+) -> anyhow::Result<Option<ReviewCredentialProjection>> {
+    let mut source_config = load_credentials_config()?;
+    source_config.selection_strategy =
+        effective_review_account_strategy(mode, common, source_config.selection_strategy);
+
+    let requested_account = account_override.map(ToOwned::to_owned);
+    let resolution = resolve_account(
+        &source_config,
+        &AccountResolutionConfig {
+            explicit_account: requested_account.clone(),
+            agent: common.agent,
+            allow_interactive: false,
+            task_account_hint: None,
+        },
+    )
+    .await
+    .context("resolving review credential account in the caller registry")?;
+
+    let account = match resolution {
+        ResolvedCredentials::Account(account) => account,
+        ResolvedCredentials::EnvironmentFallback if requested_account.is_none() => return Ok(None),
+        ResolvedCredentials::EnvironmentFallback => {
+            anyhow::bail!(
+                "selected review account '{}' could not be resolved in the caller credential registry",
+                requested_account.as_deref().unwrap_or_default()
+            );
+        }
+    };
+
+    let source_path = ah_credentials::storage::credential_file_path(
+        &source_config,
+        &account.name,
+        &account.agent,
+        account.encrypted,
+    )
+    .context("resolving selected review credential path")?;
+    let credential_bytes = tokio::fs::read(&source_path).await.with_context(|| {
+        format!(
+            "reading selected review credential account '{}' from {}",
+            account.name,
+            source_path.display()
+        )
+    })?;
+
+    let temp_dir = tempfile::Builder::new()
+        .prefix("ah-review-credentials-")
+        .tempdir()
+        .context("creating temporary review credential projection")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(temp_dir.path(), fs::Permissions::from_mode(0o700)).with_context(
+            || {
+                format!(
+                    "restricting temporary review credential directory {}",
+                    temp_dir.path().display()
+                )
+            },
+        )?;
+    }
+
+    let storage_path = temp_dir.path().join("credentials");
+    let mut projected_config =
+        ah_credentials::CredentialsConfig::default().with_base_config_dir(temp_dir.path().into());
+    projected_config.storage_path = Some(storage_path.clone());
+    projected_config.selection_strategy = source_config.selection_strategy;
+
+    let mut projected_registry = ah_credentials::types::AccountRegistry::new();
+    projected_registry.add_account((*account).clone());
+    ah_credentials::storage::save_registry(&projected_config, &projected_registry)
+        .await
+        .context("writing projected review account registry")?;
+    ah_credentials::storage::write_credential_file(
+        &projected_config,
+        &account.name,
+        &account.agent,
+        account.encrypted,
+        &credential_bytes,
+    )
+    .await
+    .context("writing projected review credential payload")?;
+
+    Ok(Some(ReviewCredentialProjection {
+        _temp_dir: temp_dir,
+        storage_path,
+    }))
 }
 
 /// Variant of [`build_launcher_args`] that lets the caller supply a
@@ -5844,6 +5990,9 @@ struct ParallelReviewerRun {
     args: Vec<String>,
     command: String,
     recording_env: Vec<(OsString, OsString)>,
+    /// Owns the temporary selected-account registry for initial execution and
+    /// every schema-gate retry. It is intentionally absent from the manifest.
+    _credential_projection: Option<ReviewCredentialProjection>,
 }
 
 fn reviewer_cancellation_policy_for_plan(plan: &ParallelReviewerRun) -> ReviewerCancellationPolicy {
@@ -6976,6 +7125,35 @@ mod tests {
     fn log_failure_hint(path: &Path) -> String {
         let size = fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
         format!("test log: {} ({size} bytes)", path.display())
+    }
+
+    struct TestEnvVarGuard {
+        key: &'static str,
+        original: Option<OsString>,
+    }
+
+    impl TestEnvVarGuard {
+        fn set_path(key: &'static str, value: &Path) -> Self {
+            let original = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, original }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let original = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, original }
+        }
+    }
+
+    impl Drop for TestEnvVarGuard {
+        fn drop(&mut self) {
+            if let Some(value) = self.original.as_ref() {
+                std::env::set_var(self.key, value);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
     }
 
     fn common_args() -> ReviewCommonArgs {
@@ -8671,6 +8849,7 @@ mod tests {
             args: Vec::new(),
             command: format!("echo {reviewer}"),
             recording_env: Vec::new(),
+            _credential_projection: None,
         }
     }
 
@@ -9004,13 +9183,18 @@ mod tests {
                 OsString::from("AIza-gemini"),
             ),
             (OsString::from("GITHUB_TOKEN"), OsString::from("ghp-test")),
+            (
+                OsString::from(CREDENTIALS_STORAGE_OVERRIDE_ENV),
+                OsString::from("/tmp/stale-review-credentials"),
+            ),
             (OsString::from("PATH"), OsString::from("/bin:/usr/bin")),
         ]);
 
         assert!(
             scrubbed.iter().all(|(key, _)| key != OsStr::new("OPENAI_API_KEY")
                 && key != OsStr::new("GEMINI_API_KEY")
-                && key != OsStr::new("GITHUB_TOKEN"))
+                && key != OsStr::new("GITHUB_TOKEN")
+                && key != OsStr::new(CREDENTIALS_STORAGE_OVERRIDE_ENV))
         );
         assert!(
             scrubbed
@@ -9790,6 +9974,7 @@ mod tests {
             args: Vec::new(),
             command: String::new(),
             recording_env: Vec::new(),
+            _credential_projection: None,
         }
     }
 
@@ -9842,6 +10027,7 @@ mod tests {
                 args: vec!["claude".to_string()],
                 command: "true".to_string(),
                 recording_env: Vec::new(),
+                _credential_projection: None,
             });
         }
 
@@ -10166,6 +10352,7 @@ mod tests {
             args: Vec::new(),
             command: String::new(),
             recording_env: Vec::new(),
+            _credential_projection: None,
         };
 
         archive_review_reports(&[plan]).expect("archive report");
@@ -10205,6 +10392,7 @@ mod tests {
             args: vec!["claude".to_string()],
             command: "true".to_string(),
             recording_env: Vec::new(),
+            _credential_projection: None,
         };
 
         write_parallel_manifest(run_dir.path(), &[plan]).expect("write manifest");
@@ -10405,6 +10593,7 @@ mod tests {
                 args: Vec::new(),
                 command: String::new(),
                 recording_env: Vec::new(),
+                _credential_projection: None,
             }
         }
 
@@ -10463,6 +10652,7 @@ mod tests {
             args: Vec::new(),
             command: String::new(),
             recording_env: Vec::new(),
+            _credential_projection: None,
         };
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -12866,6 +13056,269 @@ mod tests {
             ah_credentials::Account::new(name.to_string(), ah_credentials::AgentSoftware::Claude);
         account.status = ah_credentials::AccountStatus::Active;
         account
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(review_credential_env)]
+    async fn review_credential_projection_is_minimal_private_and_ephemeral() {
+        let log = write_test_log(
+            "review-credential-projection",
+            "verifies one-account staging, raw-byte preservation, private modes, manifest redaction, and drop cleanup\n",
+        );
+        let source_home = tempfile::tempdir().expect("source AH_HOME");
+        let source_storage = source_home.path().join("credentials");
+        let mut source_config = ah_credentials::CredentialsConfig::default()
+            .with_base_config_dir(source_home.path().to_path_buf());
+        source_config.storage_path = Some(source_storage);
+
+        let mut selected = make_active_account("selected-review-account");
+        selected.add_alias("selected-review-alias".to_string());
+        let unrelated = make_active_account("unrelated-review-account");
+        let mut registry = ah_credentials::types::AccountRegistry::new();
+        registry.add_account(selected.clone());
+        registry.add_account(unrelated.clone());
+        ah_credentials::storage::save_registry(&source_config, &registry)
+            .await
+            .expect("save source registry");
+
+        let selected_bytes = br#"{"claudeAiOauth":{"accessToken":"selected-secret-marker"}}"#;
+        let unrelated_bytes = br#"{"claudeAiOauth":{"accessToken":"unrelated-secret-marker"}}"#;
+        ah_credentials::storage::write_credential_file(
+            &source_config,
+            &selected.name,
+            &selected.agent,
+            selected.encrypted,
+            selected_bytes,
+        )
+        .await
+        .expect("write selected source credential");
+        ah_credentials::storage::write_credential_file(
+            &source_config,
+            &unrelated.name,
+            &unrelated.agent,
+            unrelated.encrypted,
+            unrelated_bytes,
+        )
+        .await
+        .expect("write unrelated source credential");
+
+        let private_daemon_home = tempfile::tempdir().expect("private daemon AH_HOME");
+        let _ah_home = TestEnvVarGuard::set_path("AH_HOME", source_home.path());
+        let _stale_override = TestEnvVarGuard::remove(CREDENTIALS_STORAGE_OVERRIDE_ENV);
+        let args = common_args();
+        let projection = prepare_review_credential_projection(
+            ReviewSubjectKind::Codebase,
+            &args,
+            Some("selected-review-alias"),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("projection failed: {error:#}; {}", log_failure_hint(&log)))
+        .expect("explicit account must produce a projection");
+
+        let projection_root = projection._temp_dir.path().to_path_buf();
+        let projected_config = ah_credentials::CredentialsConfig {
+            storage_path: Some(projection.storage_path.clone()),
+            ..ah_credentials::CredentialsConfig::default()
+        };
+        let projected_registry = ah_credentials::storage::load_registry(&projected_config)
+            .await
+            .expect("load projected registry");
+        assert!(
+            projected_registry.accounts == vec![selected.clone()],
+            "projection must contain exactly the selected account and aliases; {}",
+            log_failure_hint(&log)
+        );
+
+        let projected_selected_path = ah_credentials::storage::credential_file_path(
+            &projected_config,
+            &selected.name,
+            &selected.agent,
+            selected.encrypted,
+        )
+        .expect("projected selected path");
+        let projected_unrelated_path = ah_credentials::storage::credential_file_path(
+            &projected_config,
+            &unrelated.name,
+            &unrelated.agent,
+            unrelated.encrypted,
+        )
+        .expect("projected unrelated path");
+        let projected_bytes = fs::read(&projected_selected_path).expect("read projected bytes");
+        assert!(
+            projected_bytes == selected_bytes,
+            "projection must preserve the selected credential bytes exactly; {}",
+            log_failure_hint(&log)
+        );
+        assert!(
+            !projected_unrelated_path.exists(),
+            "projection must not expose unrelated credential material; {}",
+            log_failure_hint(&log)
+        );
+
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                mode_bits(&projection_root),
+                0o700,
+                "{}",
+                log_failure_hint(&log)
+            );
+            assert_eq!(
+                mode_bits(&projection.storage_path),
+                0o700,
+                "{}",
+                log_failure_hint(&log)
+            );
+            assert_eq!(
+                mode_bits(&projected_config.accounts_file().expect("accounts path")),
+                0o600,
+                "{}",
+                log_failure_hint(&log)
+            );
+            assert_eq!(
+                mode_bits(&projected_selected_path),
+                0o600,
+                "{}",
+                log_failure_hint(&log)
+            );
+        }
+
+        let mut recording_env = review_recording_daemon_reviewer_env(private_daemon_home.path());
+        projection.append_to_env(&mut recording_env);
+        let shell_prelude = review_shell_env_prelude(AgentSoftware::Claude, &recording_env);
+        assert!(
+            shell_prelude.contains(CREDENTIALS_STORAGE_OVERRIDE_ENV)
+                && !shell_prelude.contains("selected-secret-marker")
+                && !shell_prelude.contains("unrelated-secret-marker"),
+            "review command environment may contain only the projection path, never credential bytes; {}",
+            log_failure_hint(&log)
+        );
+
+        let projected_storage_display = projection.storage_path.display().to_string();
+        let mut projected_child = Command::new("sh");
+        projected_child.args([
+            "-c",
+            "printf '%s' \"${_AH_INTERNAL_CREDENTIALS_STORAGE_PATH:-}\"",
+        ]);
+        projected_child.env(
+            CREDENTIALS_STORAGE_OVERRIDE_ENV,
+            "/tmp/stale-review-credentials",
+        );
+        apply_review_recording_daemon_reviewer_env(
+            &mut projected_child,
+            AgentSoftware::Claude,
+            &recording_env,
+        );
+        let projected_output =
+            projected_child.output().await.expect("run projected reviewer child");
+        assert!(
+            projected_output.status.success(),
+            "projected reviewer child must succeed; {}",
+            log_failure_hint(&log)
+        );
+        assert_eq!(
+            String::from_utf8(projected_output.stdout).expect("projected child stdout"),
+            projected_storage_display,
+            "the explicit projection must replace a stale inherited override; {}",
+            log_failure_hint(&log)
+        );
+        let projected_stderr =
+            String::from_utf8(projected_output.stderr).expect("projected child stderr");
+        assert!(
+            !projected_stderr.contains("selected-secret-marker")
+                && !projected_stderr.contains("unrelated-secret-marker"),
+            "credential bytes must not reach reviewer stderr; {}",
+            log_failure_hint(&log)
+        );
+
+        let mut unprojected_child = Command::new("sh");
+        unprojected_child.args([
+            "-c",
+            "printf '%s' \"${_AH_INTERNAL_CREDENTIALS_STORAGE_PATH:-}\"",
+        ]);
+        unprojected_child.env(
+            CREDENTIALS_STORAGE_OVERRIDE_ENV,
+            "/tmp/stale-review-credentials",
+        );
+        apply_review_recording_daemon_reviewer_env(
+            &mut unprojected_child,
+            AgentSoftware::Claude,
+            &review_recording_daemon_reviewer_env(private_daemon_home.path()),
+        );
+        let unprojected_output =
+            unprojected_child.output().await.expect("run unprojected reviewer child");
+        assert!(
+            unprojected_output.status.success(),
+            "unprojected reviewer child must succeed; {}",
+            log_failure_hint(&log)
+        );
+        assert!(
+            unprojected_output.stdout.is_empty(),
+            "a stale inherited projection must be absent when no account was selected; {}",
+            log_failure_hint(&log)
+        );
+        assert!(
+            unprojected_output.stderr.is_empty(),
+            "credential scrubbing must not emit data on stderr; {}",
+            log_failure_hint(&log)
+        );
+
+        let run_dir = tempfile::tempdir().expect("manifest run dir");
+        let plan = ParallelReviewerRun {
+            reviewer: "security-auth".to_string(),
+            workspace: PreparedReviewWorkspace {
+                exec_path: run_dir.path().join("workspace"),
+                cleanup_token: None,
+                working_copy: "isolated".to_string(),
+                provider: "remote-vm".to_string(),
+                task_branch: None,
+                base_commit: None,
+            },
+            prompt_file: run_dir.path().join("security-auth.prompt.md"),
+            archived_prompt_file: run_dir.path().join("prompts/security-auth.prompt.md"),
+            output_file: run_dir.path().join("security-auth.json"),
+            archived_output_file: run_dir.path().join("reports/security-auth.json"),
+            remote_patch_file: None,
+            status_file: run_dir.path().join("security-auth.status"),
+            agent: AgentSoftware::Claude,
+            args: vec!["claude".to_string(), "--account".to_string(), selected.name],
+            command: shell_prelude,
+            recording_env,
+            _credential_projection: Some(projection),
+        };
+        let rendered_args = plan.args.join("\0");
+        assert!(
+            !rendered_args.contains("selected-secret-marker")
+                && !rendered_args.contains("unrelated-secret-marker"),
+            "credential bytes must remain absent from launcher arguments; {}",
+            log_failure_hint(&log)
+        );
+        write_parallel_manifest(run_dir.path(), std::slice::from_ref(&plan))
+            .expect("write projection-safe manifest");
+        let manifest = fs::read_to_string(run_dir.path().join("parallel-reviewers.json"))
+            .expect("read manifest");
+        assert!(
+            !manifest.contains(&projection_root.display().to_string())
+                && !manifest.contains("selected-secret-marker")
+                && !manifest.contains("unrelated-secret-marker"),
+            "credential projection details must remain absent from public review artifacts; {}",
+            log_failure_hint(&log)
+        );
+
+        let log_contents = fs::read_to_string(&log).expect("read projection test log");
+        assert!(
+            !log_contents.contains("selected-secret-marker")
+                && !log_contents.contains("unrelated-secret-marker"),
+            "credential bytes must remain absent from runtime logs; {}",
+            log_failure_hint(&log)
+        );
+
+        drop(plan);
+        assert!(
+            !projection_root.exists(),
+            "dropping the reviewer plan must remove its credential projection even when workspaces could be retained; {}",
+            log_failure_hint(&log)
+        );
     }
 
     fn fan_out_now() -> chrono::DateTime<chrono::Utc> {
