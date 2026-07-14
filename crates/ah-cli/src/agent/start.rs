@@ -1431,6 +1431,7 @@ impl AgentStartArgs {
         mut cmd: tokio::process::Command,
         context: &'static str,
         agent_home_cleanup: Option<(AgentSoftware, PathBuf)>,
+        mut extras_teardown_guard: Option<crate::agent::extras_launch::ExtrasTeardownGuard>,
     ) -> anyhow::Result<()> {
         if let Some(log_path) = ah_logging::get_current_log_file_path() {
             cmd.env(ah_logging::AH_LOG_FILE_ENV, log_path);
@@ -1445,6 +1446,13 @@ impl AgentStartArgs {
         if let Some((agent, home_dir)) = agent_home_cleanup {
             Self::prune_agent_home_session_artifacts(agent, &home_dir).await;
         }
+        // The child has exited; this process is about to `process::exit`, which
+        // bypasses the Extras teardown guard's `Drop`. Run teardown explicitly
+        // now — mirroring the agent-home cleanup above — so the foreground
+        // spawn-wait-exit launch leaves no materialized Extra artifacts behind.
+        if let Some(guard) = extras_teardown_guard.as_mut() {
+            guard.teardown_now();
+        }
         std::process::exit(status.code().unwrap_or(1));
     }
 
@@ -1453,11 +1461,24 @@ impl AgentStartArgs {
         agent: &dyn AgentExecutor,
         agent_software: AgentSoftware,
         config: AgentLaunchConfig,
+        extras_teardown_guard: Option<crate::agent::extras_launch::ExtrasTeardownGuard>,
     ) -> anyhow::Result<()> {
         let agent_home_cleanup = self
             .agent_home_session_cleanup_target(agent_software, &config.home_dir)
             .map(|home_dir| (agent_software, home_dir));
         if !self.request_capture_should_wrap_agent() {
+            // Raw `exec` replaces the process image, so the materialized Extra
+            // artifacts must remain on disk for the agent to read them for the
+            // whole session; there is no post-child point at which to tear them
+            // down (this process becomes the agent). Teardown here is therefore
+            // impossible without breaking the running session — the artifacts
+            // live under the isolated home until it is reclaimed, matching the
+            // agent-home cleanup which likewise does not run on the raw-exec
+            // path. The spawn-wait-exit branch below DOES tear down explicitly.
+            // On a successful `exec` the guard's `Drop` is bypassed (the process
+            // is replaced), leaving the artifacts in place; only if `exec` errors
+            // does the guard fall out of scope and tear down (a failed launch
+            // should leave a clean tree).
             agent.exec(config).await?;
             unreachable!("exec() should replace the current process")
         }
@@ -1545,6 +1566,7 @@ impl AgentStartArgs {
                 prepared,
                 "agent command",
                 agent_home_cleanup,
+                extras_teardown_guard,
             )
             .await;
         };
@@ -1582,6 +1604,7 @@ impl AgentStartArgs {
             wrapper,
             "transparent request-capture wrapper",
             agent_home_cleanup,
+            extras_teardown_guard,
         )
         .await
     }
@@ -3072,9 +3095,17 @@ impl AgentStartArgs {
         // vault open — on a withheld or unresolvable Extra, so a launch never
         // partially injects. The returned guard removes materialized artifacts
         // on drop (session end), mirroring the sudo-broker guard above.
-        let (extras_teardown_guard, extras_sandbox_posture) =
+        //
+        // The spawn-and-wait paths (ACP / devcontainer / VM / local sandbox)
+        // `return` normally, so the guard's `Drop` runs teardown for them. The
+        // foreground exec/exit paths never unwind (`exec` replaces the image, or
+        // the process spawns-waits-and-`process::exit`s), bypassing `Drop`. Those
+        // spawn-wait-exit sites call `teardown_now()` explicitly after the child
+        // exits and before `process::exit` (see the desktop path below and
+        // `run_prepared_command_and_exit`), so a foreground launch also leaves a
+        // clean tree. Keep the guard mutable and in scope so those sites reach it.
+        let (mut extras_teardown_guard, extras_sandbox_posture) =
             self.apply_launch_extras(agent_software, &mut config)?;
-        let _extras_teardown_guard = extras_teardown_guard;
         // EX7: the effective `allow_network` after the trust-tier posture clamp.
         // A third-party Extra set narrows network egress to off (coarse); this
         // can only ever narrow, never widen, the requested `--allow-network`.
@@ -3708,6 +3739,13 @@ impl AgentStartArgs {
                     )
                     .await;
                 }
+                // The child has exited; `process::exit` bypasses the Extras
+                // teardown guard's `Drop`, so tear down explicitly now (mirroring
+                // the agent-home cleanup above) — a foreground desktop launch
+                // leaves no materialized Extra artifacts behind.
+                if let Some(guard) = extras_teardown_guard.as_mut() {
+                    guard.teardown_now();
+                }
                 std::process::exit(status.code().unwrap_or(1));
             }
 
@@ -3721,8 +3759,13 @@ impl AgentStartArgs {
                     std::env::set_var("AH_SESSION_ID", session_id);
                 }
             }
-            self.exec_agent_with_optional_request_capture(agent.as_ref(), agent_software, config)
-                .await?;
+            self.exec_agent_with_optional_request_capture(
+                agent.as_ref(),
+                agent_software,
+                config,
+                extras_teardown_guard.take(),
+            )
+            .await?;
             unreachable!("exec() should replace the current process")
         }
     }

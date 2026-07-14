@@ -608,9 +608,25 @@ fn open_service_secret_by_name(vault: &mut Vault, name: &str) -> Result<String> 
 /// (session end), mirroring the sudo-broker guard. Secret exposure ends when the
 /// child env exits; this removes the on-disk skill/MCP artifacts so no stale
 /// files are left behind.
+///
+/// # Explicit teardown on the foreground exec/exit path
+///
+/// The foreground `ah <agent>` launch does not unwind: it either replaces the
+/// process image (`exec`) or spawns-waits-and-`std::process::exit()`s. On the
+/// spawn-wait-exit paths (the request-capture wrapper and the desktop session),
+/// the child has already exited but `process::exit` bypasses [`Drop`], so the
+/// artifacts would persist under the isolated home until it is reclaimed. Those
+/// call sites invoke [`teardown_now`](Self::teardown_now) after the child exits
+/// and before `process::exit` (mirroring the agent-home cleanup in
+/// `run_prepared_command_and_exit`). [`teardown_now`](Self::teardown_now) marks
+/// the guard torn-down so a subsequent [`Drop`] is a no-op — no double removal.
 pub struct ExtrasTeardownGuard {
     outcome: TranslationOutcome,
     root: PathBuf,
+    /// Set once the artifacts have been removed (by an explicit
+    /// [`teardown_now`](Self::teardown_now) or a prior [`Drop`]), so teardown
+    /// runs at most once.
+    torn_down: bool,
 }
 
 impl ExtrasTeardownGuard {
@@ -619,13 +635,27 @@ impl ExtrasTeardownGuard {
         Self {
             outcome: materialized.outcome.clone(),
             root: materialized.root.clone(),
+            torn_down: false,
         }
     }
-}
 
-impl Drop for ExtrasTeardownGuard {
-    fn drop(&mut self) {
-        match extras_translate::teardown(&self.outcome, &self.root) {
+    /// Remove the materialized artifacts now, idempotently.
+    ///
+    /// Called explicitly before an `exec`/`std::process::exit()` that would
+    /// otherwise bypass [`Drop`] on the foreground launch path. After this the
+    /// guard is marked torn-down, so a later [`Drop`] (or a repeat call) is a
+    /// no-op — the artifacts are never removed twice.
+    pub fn teardown_now(&mut self) {
+        if self.torn_down {
+            return;
+        }
+        self.torn_down = true;
+        Self::run_teardown(&self.outcome, &self.root);
+    }
+
+    /// Shared teardown body for the explicit and `Drop` paths.
+    fn run_teardown(outcome: &TranslationOutcome, root: &Path) {
+        match extras_translate::teardown(outcome, root) {
             Ok(removed) => tracing::info!(
                 target: "ah::agent::extras",
                 removed = removed.len(),
@@ -637,6 +667,18 @@ impl Drop for ExtrasTeardownGuard {
                 "Extras teardown failed to remove materialized artifacts"
             ),
         }
+    }
+}
+
+impl Drop for ExtrasTeardownGuard {
+    fn drop(&mut self) {
+        if self.torn_down {
+            // Already removed by an explicit `teardown_now` before an
+            // exec/exit; nothing to do (no double removal).
+            return;
+        }
+        self.torn_down = true;
+        Self::run_teardown(&self.outcome, &self.root);
     }
 }
 
@@ -1089,6 +1131,67 @@ mod tests {
         assert!(
             !root.join(".mcp.json").exists(),
             "teardown removed the MCP config"
+        );
+    }
+
+    /// The foreground exec/exit launch path never unwinds, so the RAII `Drop` is
+    /// bypassed; the spawn-wait-exit sites call the EXPLICIT teardown before
+    /// `process::exit`. This proves `teardown_now` removes the materialized
+    /// artifacts on demand, and that a subsequent `Drop` (the guard falling out
+    /// of scope) is a safe no-op — no double removal, no panic.
+    #[test]
+    fn test_explicit_teardown_before_exec_leaves_clean_tree() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut store = TempStore::new(temp.path().join("extras"));
+        std::fs::create_dir_all(temp.path().join("extras")).unwrap();
+        store.add(
+            "figma-wireframing",
+            &credential_manifest("figma-wireframing", "FIGMA_API_KEY"),
+        );
+
+        let per_scope = vec![(Scope::User, v(&["figma-wireframing"]))];
+        let resolved =
+            resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
+
+        let root = temp.path().join("workdir");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut config = AgentLaunchConfig::new(&root);
+
+        let materialized = materialize_and_apply(
+            &resolved,
+            AgentSoftware::Claude,
+            "Claude Code 2.1.137",
+            &root,
+            &mut config,
+        )
+        .unwrap();
+        assert!(
+            root.join(".mcp.json").is_file(),
+            "MCP config materialized before teardown"
+        );
+
+        let mut guard = ExtrasTeardownGuard::new(&materialized);
+        // Explicit teardown before the exec/exit removes the artifacts up front,
+        // rather than relying on a `Drop` the exec/exit would bypass.
+        guard.teardown_now();
+        assert!(
+            !root.join(".mcp.json").exists(),
+            "explicit teardown removed the MCP config"
+        );
+
+        // Re-create the artifact so we can prove the second teardown does NOT
+        // touch it: a torn-down guard must not remove files a later launch owns.
+        std::fs::write(root.join(".mcp.json"), "{\"resurrected\":true}").unwrap();
+
+        // A repeat explicit call is a no-op (idempotent)...
+        guard.teardown_now();
+        // ...and the `Drop` when the guard falls out of scope is also a no-op:
+        // no double removal, no panic.
+        drop(guard);
+        assert_eq!(
+            std::fs::read_to_string(root.join(".mcp.json")).unwrap(),
+            "{\"resurrected\":true}",
+            "Drop-after-explicit-teardown is a no-op: it did not re-remove the artifact"
         );
     }
 

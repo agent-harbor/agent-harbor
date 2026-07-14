@@ -768,16 +768,32 @@
       `ah opencode --llm-api` did not emit a proxy-captured request in the flagship
       env (OpenCode's facet is Unverified, so nothing model-facing materializes
       regardless).
-    - [ ] **Teardown on the foreground exec path.** The RAII
+    - [X] **Teardown on the foreground exec path.** RESOLVED (D1). The RAII
       `ExtrasTeardownGuard` removes materialized artifacts on Drop, but the
       foreground `ah <agent>` launch `exec()`s / `std::process::exit()`s (never
-      unwinds), so Drop is bypassed and artifacts persist under the isolated
-      home until it is reclaimed. Run teardown explicitly before the
-      exec/exit (mirroring the agent-home cleanup in
-      `run_prepared_command_and_exit`) so foreground launches also leave a clean
-      tree. The guard's teardown-on-drop is unit-covered
-      (`test_launch_materialize_then_teardown_leaves_clean_tree`) and the
-      flagship proves removal via a fresh-session `--without` launch.
+      unwinds), so Drop was bypassed and artifacts persisted under the isolated
+      home until it was reclaimed. Fix: `ExtrasTeardownGuard` grew an explicit
+      idempotent `teardown_now(&mut self)` (a `torn_down` flag makes a later
+      `Drop` — and repeat calls — a no-op, so teardown runs at most once, no
+      double removal). The guard is now threaded through
+      `exec_agent_with_optional_request_capture` into
+      `run_prepared_command_and_exit`, which calls `teardown_now()` after the
+      child exits and before `std::process::exit` (mirroring the agent-home
+      cleanup right above it); the Linux desktop spawn-wait-exit path calls it
+      likewise before its `process::exit`. The spawn-and-wait paths (ACP /
+      devcontainer / VM / local sandbox) return normally, so their `Drop`
+      teardown is unchanged. The raw image-replacing `exec` sites (`agent.exec`,
+      macOS `launch_in_sandbox`) intentionally do NOT tear down before exec —
+      that would remove the very skill/MCP artifacts the agent must read for the
+      whole session, and there is no post-child point once the image is
+      replaced; those retain the pre-existing behavior (artifacts live under the
+      isolated home until reclaimed, matching the agent-home cleanup which also
+      does not run on the raw-exec path). Unit-covered by the new
+      `test_explicit_teardown_before_exec_leaves_clean_tree` (materialize → the
+      explicit teardown clears the tree → a recreated artifact survives a repeat
+      call + `Drop`, proving idempotent no-double-removal), alongside the
+      retained `test_launch_materialize_then_teardown_leaves_clean_tree`
+      (Drop path).
     - [ ] Remote-executor delivery: wire the launch-time materialization into
       the per-agent `<agent>-setup` bootstrap so the Extra payload is built /
       delivered on a **remote** executor (EX4a materializes on the LOCAL
