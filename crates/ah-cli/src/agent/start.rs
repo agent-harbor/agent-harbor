@@ -1327,6 +1327,46 @@ fn default_allow_kvm() -> bool {
     Path::new("/dev/kvm").exists()
 }
 
+/// EX8: resolve declared MCP egress hostnames to IP addresses for the per-host
+/// sandbox egress allowlist. Each host is resolved on the HOST (via the system
+/// resolver); the resulting IPs seed the deny-by-default nftables `output`
+/// chain inside the session's network namespace.
+///
+/// **Honest limitation.** Resolution is IP-based and happens once at launch, so
+/// (a) CDN IP rotation after launch is not tracked and (b) if the sandbox's
+/// in-namespace slirp4netns resolver returns a different address than the host
+/// resolver, the allowlist may under-admit. A hostname that fails to resolve
+/// contributes no IP (and, when it is the ONLY declared host, the caller fails
+/// closed by clamping network off). Duplicates are removed.
+#[cfg(target_os = "linux")]
+fn resolve_egress_allowlist_ips(hosts: &[String]) -> Vec<std::net::IpAddr> {
+    use std::net::ToSocketAddrs;
+
+    let mut ips: Vec<std::net::IpAddr> = Vec::new();
+    for host in hosts {
+        // Port 443 is arbitrary — only the resolved IPs are used, not the port.
+        match (host.as_str(), 443u16).to_socket_addrs() {
+            Ok(addrs) => {
+                for addr in addrs {
+                    let ip = addr.ip();
+                    if !ips.contains(&ip) {
+                        ips.push(ip);
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: "ah::agent::extras",
+                    host = %host,
+                    error = %error,
+                    "EX8: failed to resolve declared MCP egress host to an IP"
+                );
+            }
+        }
+    }
+    ips
+}
+
 // Used by the Linux-only sandbox execution path (and unit tests); dead in the
 // non-Linux lib build.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -3114,11 +3154,25 @@ impl AgentStartArgs {
         // clean tree. Keep the guard mutable and in scope so those sites reach it.
         let (mut extras_teardown_guard, extras_sandbox_posture) =
             self.apply_launch_extras(agent_software, &mut config)?;
-        // EX7: the effective `allow_network` after the trust-tier posture clamp.
-        // A third-party Extra set narrows network egress to off (coarse); this
-        // can only ever narrow, never widen, the requested `--allow-network`.
-        let extras_effective_allow_network =
-            extras_sandbox_posture.effective_allow_network(self.allow_network.unwrap_or(false));
+
+        // EX7/EX8: the effective `allow_network` after the trust-tier posture.
+        // A third-party Extra set narrows network egress; this can only ever
+        // narrow, never widen, the requested `--allow-network`.
+        //
+        // Linux realizes the EX8 per-host allowlist (deny-by-default nftables
+        // `output` chain in the session netns), so a third-party set with
+        // declared `http`/`sse` MCP hosts keeps network on but restricted;
+        // `resolve_extras_egress` resolves those hosts to IPs and fails closed
+        // (clamps network off) if none resolve. Platforms without a per-host
+        // egress primitive (macOS: SBPL `network-outbound` is IP-literal, no
+        // SNI) collapse any restricted posture to the coarse clamp instead of
+        // faking per-host enforcement.
+        #[cfg(target_os = "linux")]
+        let (extras_effective_allow_network, extras_egress_allowlist_ips) =
+            self.resolve_extras_egress(&extras_sandbox_posture);
+        #[cfg(not(target_os = "linux"))]
+        let extras_effective_allow_network = extras_sandbox_posture
+            .coarse_effective_allow_network(self.allow_network.unwrap_or(false));
 
         // If --with-desktop is set, generate MCP config and inject env vars
         #[cfg(target_os = "linux")]
@@ -3556,6 +3610,11 @@ impl AgentStartArgs {
                     agentfs_interpose_runtime_dir: None,
                     allow_containers: false, // Container workloads not configured for agent start
                     init_files: vec![],
+                    // EX8: deny-by-default per-host egress allowlist. Empty
+                    // unless a third-party Extra declared reachable MCP hosts;
+                    // when set, the sandbox installs an nftables `output` chain
+                    // in the session netns admitting only these IPs.
+                    egress_allowlist_ips: extras_egress_allowlist_ips.clone(),
                 };
 
                 sandbox = sandbox.with_process_config(process_config);
@@ -4839,12 +4898,18 @@ impl AgentStartArgs {
             None => return Ok(unrestricted()),
         };
 
-        // EX7: derive the coarse sandbox posture from the effective set's trust
-        // tier. A third-party Extra (introduced by an untrusted workspace scope)
-        // clamps `allow_network` off for the session; the fine-grained per-host
-        // egress allowlist is deferred (Sandbox-Profiles). Applied by the caller
-        // before sandbox setup.
-        let posture = ExtrasSandboxPosture::for_tier(trust_tier_for_launch(&per_scope, &resolved));
+        // EX7/EX8: derive the sandbox egress posture from the effective set's
+        // trust tier. A third-party Extra (introduced by an untrusted workspace
+        // scope) that declares `http`/`sse` MCP servers restricts the session's
+        // egress to exactly those declared hosts (EX8 per-host allowlist,
+        // enforced by the sandbox nftables ruleset on Linux); a third-party set
+        // with no reachable MCP host keeps the coarse EX7 clamp (network off).
+        // Applied by the caller before sandbox setup.
+        let egress_hosts = extras_launch::declared_egress_hosts(&resolved);
+        let posture = ExtrasSandboxPosture::for_tier(
+            trust_tier_for_launch(&per_scope, &resolved),
+            egress_hosts,
+        );
         for note in &posture.notes {
             tracing::info!(target: "ah::agent::extras", "{note}");
         }
@@ -4893,6 +4958,46 @@ impl AgentStartArgs {
         );
 
         Ok((Some(ExtrasTeardownGuard::new(&materialized)), posture))
+    }
+
+    /// EX8: compute the effective `allow_network` and the resolved per-host
+    /// egress allowlist IPs for a Linux launch from the trust-tier posture.
+    ///
+    /// - No per-host allowlist ⇒ `(posture.effective_allow_network(requested), [])`
+    ///   (first-party unrestricted; a hostless third-party set keeps the coarse
+    ///   clamp inside the posture).
+    /// - A per-host allowlist ⇒ resolve the declared hosts to IPs. If at least
+    ///   one resolves, keep network on and return those IPs (the nftables
+    ///   `output` chain restricts egress to them). If NONE resolve, **fail
+    ///   closed**: clamp network off rather than run unrestricted.
+    #[cfg(target_os = "linux")]
+    fn resolve_extras_egress(
+        &self,
+        posture: &crate::agent::extras_launch::ExtrasSandboxPosture,
+    ) -> (bool, Vec<std::net::IpAddr>) {
+        let requested = self.allow_network.unwrap_or(false);
+        let effective = posture.effective_allow_network(requested);
+        if !effective || posture.egress_hosts.is_empty() {
+            return (effective, Vec::new());
+        }
+        let ips = resolve_egress_allowlist_ips(&posture.egress_hosts);
+        if ips.is_empty() {
+            tracing::warn!(
+                target: "ah::agent::extras",
+                hosts = ?posture.egress_hosts,
+                "EX8: no declared MCP egress host resolved to an IP; clamping \
+                 allow_network=false (deny-by-default) rather than running unrestricted"
+            );
+            (false, Vec::new())
+        } else {
+            tracing::info!(
+                target: "ah::agent::extras",
+                hosts = ?posture.egress_hosts,
+                allow_ips = ?ips,
+                "EX8: restricting session egress to the declared MCP host IP(s)"
+            );
+            (true, ips)
+        }
     }
 
     /// Resolve every credential target the resolved Extras declare from the

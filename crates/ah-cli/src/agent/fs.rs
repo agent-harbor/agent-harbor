@@ -742,6 +742,7 @@ impl AgentFsCommands {
                 agentfs_interpose_runtime_dir: None,
                 allow_containers: false, // Container workloads disabled by default
                 init_files: vec![],
+                egress_allowlist_ips: vec![],
             };
 
             // Create and execute the sandbox

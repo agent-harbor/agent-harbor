@@ -1082,6 +1082,10 @@ impl SandboxRunArgs {
                     agentfs_interpose_runtime_dir,
                     allow_containers,
                     init_files,
+                    // `ah agent sandbox` does not derive an Extras egress
+                    // allowlist; egress posture is applied by the agent-launch
+                    // path (EX8). Empty ⇒ no per-host egress filter here.
+                    egress_allowlist_ips: Vec::new(),
                 }
             });
 

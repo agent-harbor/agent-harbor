@@ -1671,12 +1671,25 @@
     - specs/Public/configuration-keys-inventory.md - §4c extended with the `[extras.trust]` keys.
 
 *** Outstanding Tasks
-    - [ ] Fine-grained per-host network egress allowlist for a third-party
+    - [X] Fine-grained per-host network egress allowlist for a third-party
       Extra (allow only its declared MCP `http`/`sse` egress hosts) rather
       than the coarse all-or-nothing `allow_network=false` clamp. Requires
       the (unimplemented) Sandbox-Profiles egress machinery + wiring
       Inbound-Agent-Policies' `egress_policy` into the local sandbox; the
       coarse clamp is the honest interim posture.
+      **SUPERSEDED BY EX8 (2026-07-14): RESOLVED via implementation path 2 —
+      the L3 nftables-in-netns allowlist.** EX8 ships genuine per-host egress
+      enforcement (deny-by-default nftables `output` chain installed inside the
+      session's own network namespace under the user-ns's CAP_NET_ADMIN,
+      admitting only the resolved allowlist IPs + loopback + the slirp resolver)
+      and the REQUIRED two-directional hermetic test
+      `verify_third_party_extra_egress_allowlist_enforced`
+      (`crates/sandbox-core/tests/egress_allowlist_e2e.rs`) — an allowlisted
+      host IS reachable and a non-allowlisted host is BLOCKED from inside the
+      sandboxed session. The preferred brokered L7 SNI proxy (path 1) remains
+      the robust follow-up (host-based, CDN-IP-rotation-proof); see EX8
+      *Implementation Details* for the honest IP-based limitation. Original
+      investigation retained below for the record.
       **D5 investigation (2026-07-14): remains OPEN — a genuine per-host egress
       allowlist is NOT feasible on the in-repo primitives, and the
       nearest-looking scaffold is NOT an egress allowlist.** Findings:
@@ -1831,6 +1844,136 @@
       `install_propagates_registry_revocations_to_local_list`
       (`crates/ah-extras/tests/marketplace.rs`, scope + dedup/idempotency +
       non-clobber) and a `merge_entries_for_name` unit test.
+
+** EX8: Per-Host Network Egress Allowlist for Third-Party Extras
+   :PROPERTIES:
+   :status: completed
+   :depends_on: EX7
+   :complexity: medium
+   :END:
+
+   Realize the genuine per-host egress enforcement that EX7's D5 correctly
+   DEFERRED (the coarse `allow_network=false` clamp was the honest interim
+   posture). A third-party Extra that declares `http`/`sse` MCP servers is no
+   longer forced entirely offline: its declared egress hosts are collected and
+   the session is confined to reach ONLY those hosts — a non-allowlisted host is
+   genuinely UNREACHABLE from inside the sandboxed session while an allowlisted
+   (declared MCP) host stays reachable. A third-party set with no reachable MCP
+   host keeps the EX7 coarse clamp (deny-by-default, never open); first-party
+   sessions are unaffected.
+
+   **Mechanism chosen: D5 implementation path 2 — the L3 nftables-in-netns IP
+   allowlist.** The session already runs in a caller-owned user namespace whose
+   PID-1 grandchild holds `CAP_NET_ADMIN` over its OWN private network namespace
+   (proven: it already runs `ip link set lo up` and slirp4netns `--configure`
+   inside), so a deny-by-default nftables `output` chain is installable WITHOUT
+   host root. The preferred brokered L7 SNI proxy (D5 path 1 — host-based, so
+   robust to CDN IP rotation) is deliberately left as the robust follow-up; see
+   *Implementation Details* for why the interim IP mechanism was shipped and its
+   honest limitations. The bar EX8 meets is REAL enforcement proven by a REAL
+   two-directional hermetic test — no security theater, no `#[ignore]`.
+
+*** Deliverables
+    - [X] `ExtrasSandboxPosture` carries the third-party Extra's declared
+      `http`/`sse` MCP egress hosts. `ExtrasSandboxPosture` gains
+      `egress_hosts: Vec<String>` alongside `clamp_network`
+      (`crates/ah-cli/src/agent/extras_launch.rs`); `for_tier(tier,
+      egress_hosts)` maps: first-party ⇒ unrestricted; third-party WITH declared
+      hosts ⇒ per-host allowlist (network kept ON, `clamp_network=false`, hosts
+      recorded); third-party WITHOUT declared hosts ⇒ the coarse EX7 clamp
+      (network OFF). Hosts are collected by `declared_egress_hosts`, which pulls
+      the bare host from each `McpServer.url` whose `transport_type` is
+      `http`/`sse` (`stdio`/`local` MCP servers make no agent-runtime egress and
+      contribute nothing), deduped.
+    - [X] Genuine per-host egress enforcement applied to a third-party session.
+      `ProcessConfig.egress_allowlist_ips: Vec<IpAddr>` (sandbox-core); when
+      non-empty AND `allow_internet`, the grandchild installs (fail-closed) a
+      deny-by-default nftables ruleset in its netns via `nft -f -`
+      (`build_egress_nft_ruleset` + `ProcessManager::setup_egress_firewall`,
+      `crates/sandbox-core/src/process/mod.rs`). The `inet` `output` chain has
+      `policy drop` and accepts only loopback, DNS to the slirp resolver
+      (`10.0.2.3:53`), and `ip daddr` / `ip6 daddr` of the allowlisted IPs.
+      Wiring: `AgentStartArgs::resolve_extras_egress` resolves the posture's
+      `egress_hosts` → IPs (`resolve_egress_allowlist_ips`) and threads them
+      into the `start.rs` `ProcessConfig`; if a third-party set declared hosts
+      but NONE resolve, it FAILS CLOSED (clamps network off) rather than run
+      unrestricted. First-party sessions pass an empty allowlist (no filter).
+    - [X] macOS honesty. macOS has no per-host egress primitive (SBPL
+      `network-outbound` is IP-literal, no SNI), so the macOS launch path uses
+      `ExtrasSandboxPosture::coarse_effective_allow_network`, which collapses ANY
+      restricted posture (a clamp OR a non-empty per-host allowlist that cannot
+      be enforced) to network-off rather than faking per-host enforcement.
+      Linux-first; per-host enforcement is genuine only on Linux.
+
+*** Verification
+    - `verify_third_party_extra_egress_allowlist_enforced`
+      (`crates/sandbox-core/tests/egress_allowlist_e2e.rs`): the REQUIRED
+      two-directional hermetic proof. It discovers two DISTINCT non-loopback
+      host IPv4 addresses at runtime, binds a backend HTTP listener on each (A =
+      allowlisted, B = denied — distinct IPs so the `ip daddr` rule is genuinely
+      exercised), then launches a real sandboxed session (`ProcessManager::
+      exec_as_pid1` with `allow_internet=true` and `egress_allowlist_ips=[A]`,
+      i.e. the third-party posture's resolved allowlist) and, from INSIDE the
+      session, asserts A is REACHABLE and B is REFUSED/blocked. It cross-checks
+      the backends' in-sandbox hit counters (A ≥ 1, B = 0). Self-gates on
+      Linux + unprivileged userns + `slirp4netns` + `nft` + `curl` + ≥ 2 host
+      IPs; where those hold it RUNS the real enforcement (it is NOT a vacuous
+      skip). **Ran and PASSED here** (~4 s; the in-sandbox probe printed
+      `EX8-OK: A reachable, B blocked`).
+    - `test_trust_tier_maps_to_sandbox_posture`,
+      `test_declared_egress_hosts_from_resolved`, `test_egress_host_from_url`
+      (`crates/ah-cli/src/agent/extras_launch.rs`): the posture derivation —
+      first-party unrestricted; third-party hostless ⇒ coarse clamp; third-party
+      with hosts ⇒ per-host allowlist (network on, coarse-collapse on macOS);
+      `http`/`sse`-only host collection (deduped, `stdio` ignored); URL host
+      extraction across scheme/port/path/userinfo/IPv6.
+
+*** Implementation Details
+    - *Why the netns lives at `tap0`.* `create_sandbox` builds a private net
+      namespace (`net_ns: true`) whose SOLE uplink, when `allow_network`, is the
+      slirp4netns `tap0` device (`spawn_slirp4netns_with_fd`). slirp4netns runs
+      a userspace TCP/IP stack in the HOST netns and connects OUT from there,
+      preserving the guest's intended destination IP — so an `ip daddr` rule in
+      the guest netns genuinely discriminates per destination. The firewall is
+      installed by the grandchild (PID 1) right after `setup_network_isolation`
+      brings up loopback and BEFORE `execvp`, holding CAP_NET_ADMIN over its own
+      netns. It does NOT depend on `tap0` being up yet (nft matches by address at
+      packet time) and does NOT interfere with slirp's netlink-based `--configure`
+      (nft ip filtering never touches AF_NETLINK).
+    - *Fail-closed.* If `nft` is absent or rejects the ruleset the grandchild
+      `exit(1)`s the session rather than run with unrestricted network. If the
+      declared hosts do not resolve to any IP, `start.rs` clamps network off.
+      A third-party set with no `http`/`sse` host keeps the EX7 coarse clamp.
+    - *Honest limitation (IP-based, not SNI).* The allowlist is the A/AAAA
+      records resolved ONCE at launch (on the host resolver). Consequences,
+      documented not faked: (a) CDN IP rotation AFTER launch is not tracked
+      (a rotated IP is blocked); (b) virtual hosts sharing an IP cannot be
+      split; (c) in-namespace name resolution relies on the slirp resolver
+      (`10.0.2.3:53`, which the ruleset permits). The robust fix is D5 path 1 —
+      a brokered L7 proxy filtering by TLS SNI / CONNECT host (host-based,
+      rotation-proof), the Sandbox-Profiles "brokered egress only" design and the
+      realization of Inbound-Agent-Policies' `egress_policy`. EX8 ships the
+      genuine interim enforcement + the two-directional test the D5 note required
+      before the item could flip; the broker remains the tracked follow-up.
+    - *Security-monotonic.* The posture can only ever NARROW the requested
+      `--allow-network` (a per-host allowlist restricts an otherwise-open
+      network to the declared hosts; it never widens a denied session).
+
+*** Key Source Files
+    - `crates/sandbox-core/src/process/mod.rs` — `ProcessConfig.
+      egress_allowlist_ips`, `build_egress_nft_ruleset`,
+      `ProcessManager::setup_egress_firewall`, and the fail-closed grandchild
+      install site.
+    - `crates/sandbox-core/tests/egress_allowlist_e2e.rs` — the two-directional
+      hermetic test `verify_third_party_extra_egress_allowlist_enforced`.
+    - `crates/ah-cli/src/agent/extras_launch.rs` — `ExtrasSandboxPosture.
+      egress_hosts`, `for_tier`, `coarse_effective_allow_network`,
+      `declared_egress_hosts`, `egress_host_from_url`, and the posture unit
+      tests.
+    - `crates/ah-cli/src/agent/start.rs` — `declared_egress_hosts` producer at
+      the launch seam, `resolve_extras_egress` / `resolve_egress_allowlist_ips`,
+      and the `ProcessConfig.egress_allowlist_ips` threading (with the macOS
+      coarse-collapse).
 
 * References
   - [[file:Extras.md][Extras — Design]] — the design this plan implements.

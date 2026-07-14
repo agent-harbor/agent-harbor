@@ -146,6 +146,68 @@ pub struct ProcessConfig {
     /// writable locations inside the sandbox (e.g. `/tmp/.ah-sandbox-context`).
     /// Parent directories are created automatically.
     pub init_files: Vec<(String, String)>,
+    /// Per-host egress allowlist (EX8). When non-empty **and**
+    /// [`allow_internet`](Self::allow_internet) is `true`, an nftables ruleset is
+    /// installed inside the sandbox's private network namespace whose `output`
+    /// chain **DROPs by default** and accepts only: loopback, the slirp4netns
+    /// DNS resolver (`10.0.2.3:53`), and traffic destined to one of these
+    /// allowlisted IP addresses. A non-allowlisted host is therefore genuinely
+    /// unreachable from inside the session, while an allowlisted host stays
+    /// reachable — the deny-by-default per-host egress enforcement realized by
+    /// EX8 (see `specs/Public/Extras.milestones.org`).
+    ///
+    /// This is **IP-based**, not SNI/host-based: the caller resolves the
+    /// declared MCP hostnames to IP addresses at launch and passes the resolved
+    /// set here. CDN IP rotation *after* resolution is not tracked (an honest
+    /// limitation of the interim mechanism; the brokered SNI proxy is the robust
+    /// follow-up). Empty ⇒ no per-host filter is installed.
+    pub egress_allowlist_ips: Vec<std::net::IpAddr>,
+}
+
+/// The slirp4netns default DNS resolver address inside the sandbox netns.
+///
+/// `create_sandbox` spawns slirp4netns with its default CIDR (`10.0.2.0/24`),
+/// so the in-namespace resolver is always `10.0.2.3`. The egress allowlist must
+/// permit DNS to it, otherwise the sandboxed agent cannot resolve the very
+/// hostnames the allowlist admits.
+const SLIRP_DNS_ADDR: &str = "10.0.2.3";
+
+/// Build the nftables ruleset that enforces a per-host egress allowlist inside
+/// the sandbox's network namespace (EX8).
+///
+/// The `inet` family `output` chain has a **default `drop` policy** and accepts
+/// only: the loopback interface, DNS (UDP/TCP port 53) to the slirp4netns
+/// resolver, and traffic whose destination IP is one of `allow_ips`. IPv4 and
+/// IPv6 allowlist entries are emitted with `ip daddr` / `ip6 daddr`
+/// respectively; any address family without an allowlisted entry stays fully
+/// denied (deny-by-default, never open).
+///
+/// Pure/string-only so it can be unit-tested without a namespace.
+fn build_egress_nft_ruleset(allow_ips: &[std::net::IpAddr]) -> String {
+    use std::net::IpAddr;
+
+    let mut rules = String::new();
+    rules.push_str("table inet ah_egress {\n");
+    rules.push_str("  chain output {\n");
+    rules.push_str("    type filter hook output priority 0; policy drop;\n");
+    // Loopback traffic never leaves the host and is required for local IPC.
+    rules.push_str("    oifname \"lo\" accept\n");
+    // DNS to the slirp resolver so declared hostnames still resolve.
+    rules.push_str(&format!(
+        "    ip daddr {SLIRP_DNS_ADDR} udp dport 53 accept\n"
+    ));
+    rules.push_str(&format!(
+        "    ip daddr {SLIRP_DNS_ADDR} tcp dport 53 accept\n"
+    ));
+    for ip in allow_ips {
+        match ip {
+            IpAddr::V4(v4) => rules.push_str(&format!("    ip daddr {v4} accept\n")),
+            IpAddr::V6(v6) => rules.push_str(&format!("    ip6 daddr {v6} accept\n")),
+        }
+    }
+    rules.push_str("  }\n");
+    rules.push_str("}\n");
+    rules
 }
 
 /// Configuration for snapshot overlay bind-mount integration.
@@ -190,6 +252,7 @@ impl Default for ProcessConfig {
             agentfs_interpose_runtime_dir: None, // No interpose runtime dir by default
             allow_containers: false,             // Container workloads disabled by default
             init_files: Vec::new(),              // No init files by default
+            egress_allowlist_ips: Vec::new(),    // No per-host egress allowlist by default
         }
     }
 }
@@ -626,6 +689,27 @@ impl ProcessManager {
                                 if let Err(e) = self.setup_network_isolation() {
                                     warn!("Failed to set up network isolation: {}", e);
                                     // Continue - network isolation is a best-effort feature
+                                }
+
+                                // EX8: install the per-host egress allowlist
+                                // firewall inside this netns when internet is
+                                // enabled and an allowlist was requested. This is
+                                // deny-by-default and MUST fail closed: if the
+                                // ruleset cannot be installed we abort the
+                                // session rather than expose unrestricted network
+                                // to a third-party Extra.
+                                if self.config.allow_internet
+                                    && !self.config.egress_allowlist_ips.is_empty()
+                                {
+                                    if let Err(e) = self.setup_egress_firewall() {
+                                        error!(
+                                            "Failed to install per-host egress allowlist \
+                                             firewall: {} — aborting session rather than \
+                                             running with unrestricted network",
+                                            e
+                                        );
+                                        std::process::exit(1);
+                                    }
                                 }
                             }
 
@@ -2325,6 +2409,61 @@ impl ProcessManager {
         Ok(())
     }
 
+    /// Install the per-host egress allowlist firewall inside the sandbox's
+    /// network namespace (EX8).
+    ///
+    /// Called from the grandchild (PID 1) — which owns its private netns and
+    /// therefore holds `CAP_NET_ADMIN` over it — after loopback is up and before
+    /// the user command execs. Loads [`build_egress_nft_ruleset`] via `nft -f -`.
+    ///
+    /// **Fail-closed:** the caller treats any error here as fatal and aborts the
+    /// session rather than running with unrestricted network. Returning `Ok`
+    /// means the deny-by-default ruleset is active.
+    fn setup_egress_firewall(&self) -> Result<()> {
+        let ruleset = build_egress_nft_ruleset(&self.config.egress_allowlist_ips);
+        info!(
+            "Installing per-host egress allowlist firewall ({} allowed IP(s))",
+            self.config.egress_allowlist_ips.len()
+        );
+        debug!("nftables egress ruleset:\n{}", ruleset);
+
+        let mut child = StdCommand::new("nft")
+            .args(["-f", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                Error::Execution(format!(
+                    "Failed to spawn 'nft' to install egress allowlist \
+                     (is nftables installed?): {e}"
+                ))
+            })?;
+
+        child
+            .stdin
+            .take()
+            .ok_or_else(|| Error::Execution("nft stdin unavailable".to_string()))?
+            .write_all(ruleset.as_bytes())
+            .map_err(|e| Error::Execution(format!("Failed to write nft ruleset: {e}")))?;
+
+        let output = child
+            .wait_with_output()
+            .map_err(|e| Error::Execution(format!("Failed to wait for nft: {e}")))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(Error::Execution(format!(
+                "nft rejected egress allowlist ruleset (status {:?}): {}",
+                output.status.code(),
+                stderr.trim()
+            )));
+        }
+
+        debug!("Per-host egress allowlist firewall active");
+        Ok(())
+    }
+
     /// Spawn slirp4netns to provide internet access for the sandboxed process.
     ///
     /// slirp4netns creates a user-mode TCP/IP stack that bridges the sandbox's
@@ -2533,6 +2672,7 @@ mod tests {
             agentfs_interpose_runtime_dir: None,
             allow_containers: false, // Test containers disabled
             init_files: vec![],
+            egress_allowlist_ips: vec![],
         };
         let manager = ProcessManager::with_config(config.clone());
         assert_eq!(manager.config().command, config.command);
@@ -2562,6 +2702,7 @@ mod tests {
             }),
             agentfs_interpose_runtime_dir: None,
             init_files: vec![],
+            egress_allowlist_ips: vec![],
         };
         let manager = ProcessManager::with_config(config);
         let overlay = manager.config().agentfs_overlay.as_ref().unwrap();
@@ -2587,6 +2728,7 @@ mod tests {
             }),
             agentfs_interpose_runtime_dir: None,
             init_files: vec![],
+            egress_allowlist_ips: vec![],
         };
 
         assert!(
@@ -2612,6 +2754,7 @@ mod tests {
             }),
             agentfs_interpose_runtime_dir: None,
             init_files: vec![],
+            egress_allowlist_ips: vec![],
         };
 
         assert!(

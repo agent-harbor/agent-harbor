@@ -85,6 +85,7 @@ fn run_sandboxed_command(command: Vec<String>, ns_config: NamespaceConfig) -> Re
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
+        egress_allowlist_ips: vec![],
     };
 
     let manager = ProcessManager::with_config(config).with_namespace_config(ns_config);
@@ -284,6 +285,7 @@ fn test_sandbox_environment_passthrough() {
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
+        egress_allowlist_ips: vec![],
     };
 
     let manager =
@@ -1370,6 +1372,7 @@ fn test_concurrent_sandboxes() {
                     agentfs_interpose_runtime_dir: None,
                     allow_containers: false,
                     init_files: vec![],
+                    egress_allowlist_ips: vec![],
                 };
 
                 let manager = ProcessManager::with_config(config)
@@ -1558,6 +1561,7 @@ fn test_sandbox_error_handling_no_userns() {
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
+        egress_allowlist_ips: vec![],
     };
 
     let manager =
@@ -1582,6 +1586,7 @@ fn test_sandbox_error_handling_empty_command() {
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
+        egress_allowlist_ips: vec![],
     };
 
     let manager =

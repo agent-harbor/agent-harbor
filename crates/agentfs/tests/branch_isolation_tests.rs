@@ -155,6 +155,7 @@ echo "SANDBOX_TEST_SUCCESS"
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
+        egress_allowlist_ips: vec![],
     };
 
     let mut sandbox =
@@ -293,6 +294,7 @@ fi
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
+        egress_allowlist_ips: vec![],
     };
 
     let mut sandbox =
