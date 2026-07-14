@@ -184,32 +184,34 @@
 
         # Computer-use pinned runtimes
         # All version pins live here so the Nix flake is the single source of truth.
-        computerUseRuntimes = [
-          pkgs.nodejs # Node.js runtime (pinned by nixpkgs)
-          pkgs.electron # Electron shell (pinned by nixpkgs)
-          appium # Appium 3 automation server (3.3.0, via npx)
-          # Keep Darwin cache-friendly, but use ffmpeg-full on Linux so the
-          # x11grab input device required by `ah desktop screenshot` is on the
-          # first ffmpeg found in PATH.
-          (if isLinux then pkgs.ffmpeg-full else pkgs.ffmpeg) # Video recording / streaming
-        ]
-        ++ pkgs.lib.optionals isLinux [
-          pkgs.rustdesk # Remote desktop (pinned by nixpkgs; badPlatforms on darwin)
-          pkgs.rustdesk-server # Self-hosted RustDesk relay (hbbs/hbbr) for remote-view
-          pkgs.wayvnc # VNC server for wlroots/sway (Linux diagnostic-fallback remote-view)
-          pkgs.novnc # Browser-based VNC client served for the wayvnc fallback
-          pkgs.python3Packages.websockify # WebSocket proxy bridging noVNC to wayvnc
-          pkgs.sway # Headless Wayland compositor for desktop sessions
-          pkgs.cage # Fallback wlroots compositor for desktop sessions
-          pkgs.wayland-utils # wayland-info for diagnostics
-          pkgs.wtype # Wayland virtual keyboard input for managed sway sessions
-          atSpi2Core # AT-SPI2 accessibility bus (Linux)
-          pkgs.at-spi2-atk # ATK bridge for AT-SPI2 (Linux)
-          pkgs.grim # Wayland-native screenshots for ah desktop screenshot/ocr
-          wf-recorder-patched # Wayland recording for ah desktop record*
-          seleniumWebdriverAtSpi # KDE AT-SPI WebDriver runtime (Linux)
-          pkgs.tesseract # OCR engine (Linux)
-        ];
+        computerUseRuntimes = pkgs.lib.unique (
+          [
+            pkgs.nodejs # Node.js runtime (pinned by nixpkgs)
+            pkgs.electron # Electron shell (pinned by nixpkgs)
+            appium # Appium 3 automation server (3.3.0, via npx)
+            # Keep Darwin cache-friendly, but use ffmpeg-full on Linux so the
+            # x11grab input device required by `ah desktop screenshot` is on the
+            # first ffmpeg found in PATH.
+            (if isLinux then pkgs.ffmpeg-full else pkgs.ffmpeg) # Video recording / streaming
+          ]
+          ++ pkgs.lib.optionals isLinux [
+            pkgs.rustdesk # Remote desktop (pinned by nixpkgs; badPlatforms on darwin)
+            pkgs.rustdesk-server # Self-hosted RustDesk relay (hbbs/hbbr) for remote-view
+            pkgs.wayvnc # VNC server for wlroots/sway (Linux diagnostic-fallback remote-view)
+            pkgs.novnc # Browser-based VNC client served for the wayvnc fallback
+            pkgs.python3Packages.websockify # WebSocket proxy bridging noVNC to wayvnc
+            pkgs.sway # Headless Wayland compositor for desktop sessions
+            pkgs.cage # Fallback wlroots compositor for desktop sessions
+            pkgs.wayland-utils # wayland-info for diagnostics
+            pkgs.wtype # Wayland virtual keyboard input for managed sway sessions
+            atSpi2Core # AT-SPI2 accessibility bus (Linux)
+            pkgs.at-spi2-atk # ATK bridge for AT-SPI2 (Linux)
+            pkgs.grim # Wayland-native screenshots for ah desktop screenshot/ocr
+            wf-recorder-patched # Wayland recording for ah desktop record*
+            seleniumWebdriverAtSpi # KDE AT-SPI WebDriver runtime (Linux)
+            pkgs.tesseract # OCR engine (Linux)
+          ]
+        );
       };
     };
 }

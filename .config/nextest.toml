@@ -127,9 +127,6 @@ unified-e2e-orchestrator = { max-threads = 1 }
 # of these scenarios together makes Codex/OpenCode scenarios contend on nested
 # Cargo work and can truncate expected tool-result snapshot sequences.
 snapshot-indicator-heavy = { max-threads = 1 }
-# Manual remote smoke tests launch real REST/mock servers and set their own
-# 90-second orchestration timeout; nextest must not terminate them first.
-manual-remote-smoke = { max-threads = 1 }
 # ah-tui fuzz + soak tests render the full terminal UI under proptest, each
 # allocating a ~3.76 GB RSS working set (observed during the M33 measurement
 # pass against the ah-test-runner Tart Ubuntu guest). Two concurrent fuzz/soak
@@ -194,6 +191,18 @@ slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 filter = 'package(agentfs) & test(/case_1_interpose/)'
 test-group = 'agentfs-interpose-singleton'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# The native-TUI question matrix (`matrix_native_tui`) drives EACH structured-
+# choice agent (Codex/Claude/Gemini/Qwen/Grok — 5 after RA-Grok) sequentially in
+# one test at a 60s per-agent cap, so the worst case is 60s x 5 + 30s = 330s. This
+# override must grow in lockstep with `NATIVE_TUI_QUESTION_SINGLE_PROFILE_TIMEOUT`
+# in matrix_native_tui.rs (currently 360s). Placed BEFORE the broad
+# `pty-terminal-sessions` block below because nextest uses the FIRST matching
+# override; it keeps the group/PTY isolation while lifting only this binary's cap.
+filter = 'package(acp-client-runs-scenario) & binary(matrix_native_tui)'
+test-group = 'pty-terminal-sessions'
+slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # agentfs-core passthrough-FD tests exercise host file descriptor sharing and
@@ -282,11 +291,6 @@ test-group = 'unified-e2e-orchestrator'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]
-filter = 'package(ah-tui) & binary(remote_smoke_tests)'
-test-group = 'manual-remote-smoke'
-slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
-
-[[profile.default.overrides]]
 filter = '''
 package(fs-snapshots-test-harness) & binary(smoke) & test(/agentfs_.*provider_matrix_runs_successfully/)
 | package(ah-cli) & binary(/sandbox_workspace_agentfs/)
@@ -322,6 +326,15 @@ slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 # still making progress. This narrower override must appear before the broad
 # sandboxed-matrix override because nextest uses the first matching slow-timeout.
 filter = 'package(acp-client-runs-scenario) & binary(sandboxed_matrix_sandbox_properties) & test(test_grok_sandbox_profile_matrix_cell)'
+test-group = 'acp-spawn-heavy'
+slow-timeout = { period = "60s", terminate-after = 8, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# Grok filesystem isolation also drives a real REST server, agent recorder,
+# proxy, git worktree, and post-run cleanup. The scenario can finish all strict
+# isolation assertions after nextest's generic 240s ceiling on a saturated host,
+# so retain diagnostic headroom under the same capped spawn group.
+filter = 'package(acp-client-runs-scenario) & binary(sandboxed_matrix_fs_isolation) & test(test_grok_write_isolation_via_rest_api)'
 test-group = 'acp-spawn-heavy'
 slow-timeout = { period = "60s", terminate-after = 8, grace-period = "10s" }
 
@@ -656,6 +669,7 @@ package(ah-mux) & (
 )
 | package(ah-cli) & (
   binary(/^(acp_full_relay|acp_record_smoke|acp_round_trip_e2e|acp_session_joining|passthrough_recorder_multi_follower|show_execution_remote_via_daemon)$/)
+  | binary(branch_m14_e2e)
   | test(integration_test_agent_start_with_screenshots)
   | test(create_and_enter_multiplexer_session_inside_tmux_uses_named_session_target)
   | test(repo_init_dry_run_uses_ah_lib_prompt_fragments)
@@ -715,6 +729,39 @@ slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
 # parallelism they race the access-point's per-upstream initialization or the
 # daemon's PID-file write. Cap concurrency to keep them deterministic.
 [[profile.default.overrides]]
+# EX4b flagship: `extras_live_launch` drives the REAL `ah <agent>` binary
+# end-to-end (build `ah` + fixture MCP, then launch a real agent through the LLM
+# API Proxy) once per matrix cell (Codex / Claude Code / OpenCode) and TWICE per
+# cell (the active + `--without` launches). Claude's headless turn alone runs
+# tens of seconds, so the whole matrix needs a generous budget well beyond the
+# default 60s ceiling. Serialize under acp-spawn-heavy so the many proxy/agent
+# forks do not flood the host.
+filter = 'package(acp-client-runs-scenario) & binary(extras_live_launch)'
+test-group = 'acp-spawn-heavy'
+slow-timeout = { period = "120s", terminate-after = 6, grace-period = "20s" }
+
+[[profile.default.overrides]]
+# EX5b: `extras_cli_add_from_file` drives the REAL `ah extras add --from` CLI
+# and then the REAL `ah <agent>` binary end-to-end through the LLM API Proxy,
+# once per matrix cell (Codex / Claude Code / OpenCode) and TWICE per cell (the
+# active + `--without` launches) — same forking/time profile as the EX4b
+# flagship, so it shares the flagship's generous budget and serialization.
+filter = 'package(acp-client-runs-scenario) & binary(extras_cli_add_from_file)'
+test-group = 'acp-spawn-heavy'
+slow-timeout = { period = "120s", terminate-after = 6, grace-period = "20s" }
+
+[[profile.default.overrides]]
+# EX6b: `extras_marketplace_roundtrip` drives the REAL `ah extras publish` +
+# `ah extras install --marketplace` CLIs and then the REAL `ah <agent>` binary
+# end-to-end through the LLM API Proxy, once per matrix cell (Codex / Claude
+# Code / OpenCode) and TWICE per cell (the active + `--without` launches) —
+# same forking/time profile as the EX4b flagship and EX5b, so it shares their
+# generous budget and serialization.
+filter = 'package(acp-client-runs-scenario) & binary(extras_marketplace_roundtrip)'
+test-group = 'acp-spawn-heavy'
+slow-timeout = { period = "120s", terminate-after = 6, grace-period = "20s" }
+
+[[profile.default.overrides]]
 filter = 'package(acp-client-runs-scenario) & binary(session_file_ahr_agreement) & test(session_file_agreement_grok)'
 test-group = 'acp-spawn-heavy'
 slow-timeout = { period = "60s", terminate-after = 8, grace-period = "10s" }
@@ -750,6 +797,17 @@ slow-timeout = { period = "60s", terminate-after = 8, grace-period = "10s" }
 # concurrency-capped `daemon-spawn-heavy` group (a later override than the
 # acp-spawn-heavy one above, so the shared binaries — daemon_rest etc. — move
 # to the tighter cap).
+[[profile.default.overrides]]
+# This real-agent case first migrates two independent OpenCode SQLite homes,
+# then starts both agents behind an access point and probes their merged model
+# catalogs. The prewarms run concurrently, but saturated-host migrations have
+# exceeded 200 seconds; keep the complete 630-second internal diagnostic
+# budget below a narrow 720-second nextest ceiling. This must precede the broad
+# ah-cli daemon override because nextest uses the first matching timeout.
+filter = 'package(ah-cli) & binary(acp_models_merge) & test(access_point_merges_models_with_prefixes)'
+test-group = 'daemon-spawn-heavy'
+slow-timeout = { period = "120s", terminate-after = 6, grace-period = "30s" }
+
 [[profile.default.overrides]]
 filter = '''
 package(ah-cli) & binary(/^(daemon_lifecycle|daemon_discovery|daemon_recording|daemon_acp|daemon_reconnect|daemon_upstream|daemon_rest|daemon_metrics|daemon_footprint|daemon_rpc|daemon_workspace|enrollment_pool_multiplexer|enrollment_daemon_reconnect|enrollment_daemon_control_socket|acp_record_smoke|acp_models_merge|m13c_tray_feed|show_execution_remote_via_daemon|ah_daemon_serve_alias_warns_and_redispatches)$/)
@@ -917,6 +975,7 @@ package(ah-mux) & (
 )
 | package(ah-cli) & (
   binary(/^(acp_full_relay|acp_record_smoke|acp_round_trip_e2e|acp_session_joining|passthrough_recorder_multi_follower|show_execution_remote_via_daemon)$/)
+  | binary(branch_m14_e2e)
   | test(integration_test_agent_start_with_screenshots)
   | test(create_and_enter_multiplexer_session_inside_tmux_uses_named_session_target)
   | test(repo_init_dry_run_uses_ah_lib_prompt_fragments)

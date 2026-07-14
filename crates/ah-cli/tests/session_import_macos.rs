@@ -38,6 +38,7 @@ fn import_macos_chromium_safari_firefox() {
                     ChatService::ChatGpt,
                     fixture.target_profile_root(),
                     LoginAcquisitionTrigger::InitialAuthentication,
+                    false,
                     &mut reporter,
                 )
                 .await
@@ -52,6 +53,7 @@ fn import_macos_chromium_safari_firefox() {
                     ChatService::Claude,
                     fixture.target_profile_root(),
                     LoginAcquisitionTrigger::InitialAuthentication,
+                    false,
                     &mut reporter,
                 )
                 .await
@@ -91,6 +93,7 @@ fn import_macos_falls_back_past_blocked_safari_to_firefox() {
                     ChatService::Claude,
                     fixture.target_profile_root(),
                     LoginAcquisitionTrigger::InitialAuthentication,
+                    false,
                     &mut reporter,
                 )
                 .await

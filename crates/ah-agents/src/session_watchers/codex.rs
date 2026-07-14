@@ -50,6 +50,7 @@ use uuid::Uuid;
 use super::{
     DEFAULT_POLL_INTERVAL, IncrementalJsonlParser, SessionEntryType, SessionFileEvent,
     SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
+    reopen_session_file_if_size_changed,
 };
 
 // Re-export Codex session entry types for parsing
@@ -583,6 +584,25 @@ impl CodexSessionWatcher {
 
             match file.read(&mut buffer).await {
                 Ok(0) => {
+                    match reopen_session_file_if_size_changed(&session_path, current_offset).await {
+                        Ok(Some((reopened, resume_offset))) => {
+                            file = reopened;
+                            offset.store(resume_offset, Ordering::Relaxed);
+                            parser.reset(resume_offset);
+                            debug!(
+                                "CodexSessionWatcher: Reopened changed session file at offset {}",
+                                resume_offset
+                            );
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => warn!(
+                            "CodexSessionWatcher: Error checking session file at EOF: {} - {}",
+                            session_path.display(),
+                            error
+                        ),
+                    }
                     tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
                 }
                 Ok(bytes_read) => {

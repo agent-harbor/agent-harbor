@@ -1548,9 +1548,26 @@ fn is_known_llm_inference_endpoint(origin_host: &str, method: &str, target: &str
         return true;
     }
     if host.contains("cursor") {
-        return path.contains("StreamChat")
-            || path.contains("BidiAppend")
-            || path.contains("RunSSE");
+        // The inference/tool wire: StreamChat / RunSSE (agent turns) and
+        // BidiAppend (tool results). These MUST reach the scripted cursor_proto
+        // backend so the mock can serve the agent turn + tool frames.
+        if path.contains("StreamChat") || path.contains("BidiAppend") || path.contains("RunSSE") {
+            return true;
+        }
+        // ACP-mode bootstrap: `cursor-agent acp`'s `session/new` eagerly runs
+        // `initSharedServices()`, which calls the Dashboard/ServerConfig/AiService/
+        // Analytics Connect-RPC services (GetMe, GetUserPrivacyMode,
+        // GetServerConfig, GetUsableModels, GetDefaultModelForCli,
+        // BootstrapStatsig, TrackEvents, …). Routed to the REAL api2.cursor.sh
+        // upstream these 401 under a mock auth token, so `session/new` fails with
+        // "Failed to initialize session services" and no permission surface is
+        // ever reached (verified first-hand). The mock's `add_cursor_routes`
+        // serves faithful 200 protobuf for these, so route every cursor
+        // `aiserver.v1.*` / `agent.v1.*` Connect-RPC POST to the backend. This is
+        // additive for the native `--print` path (its GetMe/models calls now hit
+        // the mock too, which already answers them) and never touches non-cursor
+        // hosts.
+        return path.starts_with("/aiserver.v1.") || path.starts_with("/agent.v1.");
     }
     false
 }
@@ -3903,6 +3920,47 @@ data: {"type":"response.completed","response":{"id":"resp_1","status":"completed
             "cli-chat-proxy.grok.com",
             "GET",
             "/v1/models"
+        ));
+    }
+
+    /// RA-Cursor (ACP): `cursor-agent acp`'s `session/new` runs
+    /// `initSharedServices()`, which calls the cursor `aiserver.v1.*` /
+    /// `agent.v1.*` Connect-RPC bootstrap services. These MUST classify as
+    /// inference endpoints so they route to the cursor_proto mock backend (not the
+    /// real api2.cursor.sh upstream, which 401s under a mock token → `session/new`
+    /// fails "Failed to initialize session services"). The tool wire
+    /// (RunSSE/BidiAppend/StreamChat) still classifies too.
+    #[test]
+    fn inference_classifier_routes_all_cursor_service_endpoints_to_backend() {
+        for path in [
+            // ACP-mode bootstrap (initSharedServices) — previously went upstream.
+            "/aiserver.v1.DashboardService/GetMe",
+            "/aiserver.v1.DashboardService/GetUserPrivacyMode",
+            "/aiserver.v1.ServerConfigService/GetServerConfig",
+            "/aiserver.v1.AiService/GetUsableModels",
+            "/aiserver.v1.AiService/GetDefaultModelForCli",
+            "/aiserver.v1.AnalyticsService/BootstrapStatsig",
+            "/aiserver.v1.AnalyticsService/TrackEvents",
+            // The tool/inference wire.
+            "/agent.v1.AgentService/RunSSE",
+            "/aiserver.v1.BidiService/BidiAppend",
+        ] {
+            assert!(
+                is_known_llm_inference_endpoint("api2.cursor.sh", "POST", path),
+                "cursor {path} must route to the mock backend"
+            );
+        }
+        // Non-cursor-service POSTs on a cursor host stay upstream (no over-capture).
+        assert!(!is_known_llm_inference_endpoint(
+            "api2.cursor.sh",
+            "POST",
+            "/auth/full_stripe_profile"
+        ));
+        // Only cursor hosts get the broad service routing.
+        assert!(!is_known_llm_inference_endpoint(
+            "api.openai.com",
+            "POST",
+            "/aiserver.v1.DashboardService/GetMe"
         ));
     }
 

@@ -23,7 +23,6 @@ use ah_core::channel_registry::{ChannelRegistration, ChannelRegistry};
 use ah_core::communication::ChannelRouter;
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_local_db::{Database, RecordingsIndexStore, TenantContext, TenantId};
-use ah_rest_api_contract::{SessionEvent, SessionStatus};
 use ah_starting_point::branch_maintenance::BranchMaintenanceService;
 use anyhow::Result;
 use async_trait::async_trait;
@@ -1117,11 +1116,14 @@ async fn backfill_recordings_index_from_events_ahr(
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
 
-        let path = entry.path();
-        if !path.is_dir() {
+        let Ok(entry_type) = entry.file_type() else {
+            continue;
+        };
+        if !entry_type.is_dir() {
             continue;
         }
-        let Some(session_id) = path.file_name().and_then(|name| name.to_str()) else {
+        let file_name = entry.file_name();
+        let Some(session_id) = file_name.to_str() else {
             continue;
         };
         if !ahr_events::is_safe_session_id_component(session_id) {
@@ -1147,12 +1149,7 @@ async fn backfill_recordings_index_from_events_ahr(
             continue;
         }
 
-        let mut latest_status = None;
-        let event_count = match ahr_events::visit_session_info_events(&events_path, |event| {
-            if let SessionEvent::Status(status) = event {
-                latest_status = Some(status.status);
-            }
-        }) {
+        let event_count = match ahr_events::visit_session_info_events(&events_path, |_| {}) {
             Ok(0) => continue,
             Ok(count) => count as i64,
             Err(err) => {
@@ -1188,18 +1185,6 @@ async fn backfill_recordings_index_from_events_ahr(
             store.bump_acknowledged_seq(session_id, acknowledged_seq).await.map_err(|err| {
                 anyhow::anyhow!("recordings_index bump_acknowledged_seq for {session_id}: {err}")
             })?;
-        }
-        if latest_status.as_ref().is_some_and(recording_status_is_terminal) {
-            store
-                .mark_finalized(
-                    session_id,
-                    acknowledged_seq,
-                    &chrono::Utc::now().to_rfc3339(),
-                )
-                .await
-                .map_err(|err| {
-                    anyhow::anyhow!("recordings_index mark_finalized for {session_id}: {err}")
-                })?;
         }
         backfilled += 1;
     }
@@ -1246,16 +1231,6 @@ async fn maybe_delay_recordings_index_backfill_for_tests(recordings_dir: &Path) 
 
 #[cfg(not(test))]
 async fn maybe_delay_recordings_index_backfill_for_tests(_recordings_dir: &Path) {}
-
-fn recording_status_is_terminal(status: &SessionStatus) -> bool {
-    matches!(
-        status,
-        SessionStatus::Completed
-            | SessionStatus::Failed
-            | SessionStatus::Cancelled
-            | SessionStatus::Stopped
-    )
-}
 
 /// Test/internal helper: build the deep-link onboarding primitives.
 ///
@@ -1402,8 +1377,16 @@ mod tests {
         format::{EVENT_TAG_SESSION_INFO, EVENT_TAG_TOOL_EXECUTION, RecAgentEvent, Record},
         writer::{AhrWriter, WriterConfig},
     };
-    use ah_rest_api_contract::RuntimeType;
+    use ah_rest_api_contract::{
+        RecordingFinalizeRequest, RuntimeType, SessionEvent, SessionStatus,
+    };
     use ah_vm::mock::MockVmOrchestrator;
+    use axum::{
+        Extension, Json,
+        body::Bytes,
+        extract::{Path as AxumPath, State},
+        http::{HeaderMap, HeaderValue, StatusCode, header::CONTENT_TYPE},
+    };
     use std::collections::BTreeMap;
     use std::io::Write as _;
     use std::path::Path;
@@ -1448,6 +1431,34 @@ mod tests {
 
     fn log_size(path: &Path) -> u64 {
         std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0)
+    }
+
+    fn recording_frame(seq: u32, event: &SessionEvent) -> Bytes {
+        let record = Record::AgentEvent(RecAgentEvent::new(
+            1_700_000_003_000_000_000 + u64::from(seq),
+            seq,
+            EVENT_TAG_SESSION_INFO,
+            serde_json::to_vec(event).expect("serialize recording test event"),
+        ));
+        let mut encoded = Vec::new();
+        record.write_to(&mut encoded).expect("encode recording test record");
+        let mut frame = (encoded.len() as u32).to_le_bytes().to_vec();
+        frame.extend_from_slice(&encoded);
+        Bytes::from(frame)
+    }
+
+    fn recording_append_headers(seq: u32) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/vnd.ah.ahr-frames"),
+        );
+        headers.insert("x-ah-frame-count", HeaderValue::from_static("1"));
+        headers.insert(
+            "x-ah-last-event-seq",
+            HeaderValue::from_str(&seq.to_string()).expect("valid recording sequence header"),
+        );
+        headers
     }
 
     #[derive(Debug, Default)]
@@ -1964,6 +1975,7 @@ mod tests {
 
     #[tokio::test]
     async fn dependency_build_backfills_recordings_index_from_events_ahr() -> anyhow::Result<()> {
+        let mut log = TestLog::create("dependency-backfill-terminal-recording-remains-appendable");
         let tmp = tempfile::tempdir()?;
         let recordings_dir = tmp.path().join("recordings");
         let session_id = "backfill-session";
@@ -2012,9 +2024,139 @@ mod tests {
                 .as_ref()
         );
         assert_eq!(row.acknowledged_seq, 3);
-        assert!(row.finalized);
-        assert_eq!(row.final_event_seq, Some(3));
+        assert!(
+            !row.finalized,
+            "backfill must not infer an upload seal from terminal session status"
+        );
+        assert_eq!(row.final_event_seq, None);
+        assert_eq!(row.finalized_at, None);
+        log.record(format!("backfilled_row={row:?}"));
 
+        ah_local_db::test_insert_minimal_session_row(
+            state.db.pool(),
+            session_id,
+            ah_local_db::DEFAULT_TENANT_ID,
+        )
+        .await?;
+        let tenant = TenantContext::default();
+        let running = SessionEvent::status(SessionStatus::Running, 3);
+        let append = crate::handlers::recording::append_recording(
+            Extension(tenant.clone()),
+            State(state.clone()),
+            AxumPath(session_id.to_string()),
+            recording_append_headers(4),
+            recording_frame(4, &running),
+        )
+        .await
+        .map_err(|response| {
+            anyhow::anyhow!(
+                "recording append after terminal backfill returned {}; {}",
+                response.status(),
+                log.context()
+            )
+        })?;
+        assert_eq!(append.0.acknowledged_seq, 4);
+
+        let finalized = crate::handlers::recording::finalize_recording(
+            Extension(tenant.clone()),
+            State(state.clone()),
+            AxumPath(session_id.to_string()),
+            Json(RecordingFinalizeRequest { final_event_seq: 4 }),
+        )
+        .await
+        .map_err(|response| {
+            anyhow::anyhow!(
+                "explicit recording finalize returned {}; {}",
+                response.status(),
+                log.context()
+            )
+        })?;
+        assert!(
+            !finalized.0.finalized_at.is_empty(),
+            "explicit finalize should return its sealing timestamp; {}",
+            log.context()
+        );
+
+        let rejected = crate::handlers::recording::append_recording(
+            Extension(tenant),
+            State(state),
+            AxumPath(session_id.to_string()),
+            recording_append_headers(5),
+            recording_frame(5, &SessionEvent::status(SessionStatus::Running, 4)),
+        )
+        .await;
+        let response = match rejected {
+            Ok(_) => anyhow::bail!(
+                "recording append succeeded after explicit finalize; {}",
+                log.context()
+            ),
+            Err(response) => response,
+        };
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{}", log.context());
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recordings_index_backfill_rejects_symlinked_candidates() -> anyhow::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let mut log = TestLog::create("recordings-index-backfill-rejects-symlink-candidates");
+        let tmp = tempfile::tempdir()?;
+        let recordings_dir = tmp.path().join("recordings");
+        let external_dir = tmp.path().join("external");
+        let external_session_id = "external-session";
+        let external_events = ahr_events::events_ahr_path(&external_dir, external_session_id);
+        let mut writer = AhrWriter::create(&external_events, WriterConfig::default())?;
+        writer.append_record(Record::AgentEvent(RecAgentEvent::new(
+            1_700_000_000_000_000_000,
+            1,
+            EVENT_TAG_SESSION_INFO,
+            serde_json::to_vec(&SessionEvent::status(SessionStatus::Running, 1))?,
+        )))?;
+        writer.finalize()?;
+
+        std::fs::create_dir_all(&recordings_dir)?;
+        let symlinked_dir_id = "symlinked-session-dir";
+        symlink(
+            external_dir.join(external_session_id),
+            recordings_dir.join(symlinked_dir_id),
+        )?;
+        let symlinked_file_id = "symlinked-events-file";
+        let symlinked_file_dir = recordings_dir.join(symlinked_file_id);
+        std::fs::create_dir_all(&symlinked_file_dir)?;
+        symlink(&external_events, symlinked_file_dir.join("events.ahr"))?;
+
+        let database_path = tmp.path().join("daemon.sqlite");
+        let db = Database::open(
+            &format!("sqlite:{}", database_path.display()),
+            &Default::default(),
+        )
+        .await?;
+        let backfilled = backfill_recordings_index_from_events_ahr(&db, &recordings_dir).await?;
+        log.record(format!("backfilled={backfilled}"));
+        assert_eq!(
+            backfilled,
+            0,
+            "backfill must not follow symlinked session directories or events files; {}",
+            log.context()
+        );
+
+        let store = RecordingsIndexStore::new(db.pool());
+        assert_eq!(
+            store.get(symlinked_dir_id).await?,
+            None,
+            "{}",
+            log.context()
+        );
+        assert_eq!(
+            store.get(symlinked_file_id).await?,
+            None,
+            "{}",
+            log.context()
+        );
+        db.close().await;
         Ok(())
     }
 
@@ -2055,13 +2197,13 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
         let row = loop {
             if let Some(row) = store.get(session_id).await? {
-                if row.finalized {
+                if row.acknowledged_seq == 1 {
                     break row;
                 }
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "background recordings_index backfill did not finalize row before deadline"
+                "background recordings_index backfill did not index the historical event before deadline"
             );
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         };
@@ -2070,8 +2212,12 @@ mod tests {
             handle.abort();
         }
         assert_eq!(row.acknowledged_seq, 1);
-        assert!(row.finalized);
-        assert_eq!(row.final_event_seq, Some(1));
+        assert!(
+            !row.finalized,
+            "background backfill must leave terminal historical recordings appendable"
+        );
+        assert_eq!(row.final_event_seq, None);
+        assert_eq!(row.finalized_at, None);
 
         Ok(())
     }

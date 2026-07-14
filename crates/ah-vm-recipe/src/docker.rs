@@ -66,6 +66,9 @@ use crate::schema::{BaseFlavor, BaseKind, Recipe};
 
 const PRECOMPUTED_DIRTY_PATCH: &str = ".ah-vm-dirty.patch";
 
+/// OCI image label carrying the Agent Harbor recipe cache key.
+pub const AGENT_HARBOR_CACHE_KEY_LABEL: &str = "org.agent-harbor.cache-key";
+
 /// Per-build options for the devcontainer dispatch path.
 #[derive(Clone, Debug, Default)]
 pub struct DockerBuildOptions {
@@ -86,6 +89,11 @@ pub struct DockerBuildOptions {
     /// `[stage.env]` block is folded in automatically; this map
     /// supplies operator overrides.
     pub build_args: HashMap<String, String>,
+
+    /// Pass-through `--label KEY=VALUE` entries applied to the built
+    /// image. The recipe driver uses this for provenance such as the
+    /// content-addressed cache key required by the Project VM Recipes spec.
+    pub labels: BTreeMap<String, String>,
 
     /// When `true`, pass `--no-cache` to `docker build`.
     pub no_cache: bool,
@@ -328,6 +336,10 @@ fn docker_build_argv(
         argv.push("--build-arg".to_string());
         argv.push(format!("{k}={v}"));
     }
+    for (k, v) in &opts.labels {
+        argv.push("--label".to_string());
+        argv.push(format!("{k}={v}"));
+    }
     // Build-args from the recipe's [stage.env] blocks.
     for stage in recipe.execution_stages() {
         for (k, v) in &stage.env.0 {
@@ -345,6 +357,55 @@ fn runtime_supports_plain_progress(runtime_bin: &str) -> bool {
         .and_then(|name| name.to_str())
         .map(|name| name == "docker")
         .unwrap_or(runtime_bin == "docker")
+}
+
+/// Best-effort lookup for a locally materialized devcontainer image by AH cache key.
+///
+/// This is intentionally independent from the JSON cache index: if a process is
+/// interrupted after `docker build` has produced the image but before the index
+/// update is persisted, the next materialization can recover from the OCI label
+/// instead of rebuilding a large starting-point image.
+pub fn find_devcontainer_image_by_cache_key(
+    runtime_bin: &str,
+    cache_key: &str,
+    preferred_tag: Option<&str>,
+) -> Option<String> {
+    let label_filter = format!("label={AGENT_HARBOR_CACHE_KEY_LABEL}={cache_key}");
+    let output = Command::new(runtime_bin)
+        .args([
+            "images",
+            "--filter",
+            &label_filter,
+            "--format",
+            "{{.Repository}}:{{.Tag}}",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    select_devcontainer_cache_image_reference(
+        &String::from_utf8_lossy(&output.stdout),
+        preferred_tag,
+    )
+}
+
+fn select_devcontainer_cache_image_reference(
+    raw: &str,
+    preferred_tag: Option<&str>,
+) -> Option<String> {
+    let candidates: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter(|line| !line.ends_with(":<none>") && *line != "<none>:<none>")
+        .collect();
+    if let Some(preferred) = preferred_tag {
+        if candidates.contains(&preferred) {
+            return Some(preferred.to_string());
+        }
+    }
+    candidates.first().map(|candidate| (*candidate).to_string())
 }
 
 #[derive(Debug)]
@@ -2439,6 +2500,10 @@ tags = ["latest"]
         let recipe = Recipe::from_str(DC_RECIPE_WITH_SHARE).unwrap();
         let mut build_args = HashMap::new();
         build_args.insert("EXTRA_ARG".to_string(), "extra-value".to_string());
+        let labels = BTreeMap::from([(
+            AGENT_HARBOR_CACHE_KEY_LABEL.to_string(),
+            "cache-key-123".to_string(),
+        )]);
 
         let docker_args = docker_build_argv(
             &recipe,
@@ -2448,6 +2513,7 @@ tags = ["latest"]
             &DockerBuildOptions {
                 runtime_bin: Some("/usr/bin/docker".to_string()),
                 build_args,
+                labels,
                 no_cache: true,
                 ..Default::default()
             },
@@ -2460,6 +2526,11 @@ tags = ["latest"]
         );
         assert!(docker_args.contains(&"--no-cache".to_string()));
         assert!(docker_args.contains(&"EXTRA_ARG=extra-value".to_string()));
+        assert!(docker_args.contains(&"--label".to_string()));
+        assert!(
+            docker_args.contains(&format!("{AGENT_HARBOR_CACHE_KEY_LABEL}=cache-key-123")),
+            "devcontainer builds must stamp the Agent Harbor cache key label"
+        );
         assert!(
             docker_args.contains(&"AH_PROJECT_BUILD_ROOT=/home/agent/agent-harbor".to_string())
         );
@@ -2478,6 +2549,25 @@ tags = ["latest"]
         assert!(
             !podman_args.contains(&"--progress=plain".to_string()),
             "do not assume every OCI runtime accepts Docker's progress flag"
+        );
+    }
+
+    #[test]
+    fn cache_key_image_reference_selection_prefers_expected_tag() {
+        let raw = "\
+other-repo:old
+demo-dc:<none>
+demo-dc:startingpoint-abc123
+";
+        let selected =
+            select_devcontainer_cache_image_reference(raw, Some("demo-dc:startingpoint-abc123"));
+        assert_eq!(selected.as_deref(), Some("demo-dc:startingpoint-abc123"));
+
+        let fallback = select_devcontainer_cache_image_reference(raw, Some("missing:tag"));
+        assert_eq!(
+            fallback.as_deref(),
+            Some("other-repo:old"),
+            "a valid labeled image should still be reusable when the preferred tag was retagged"
         );
     }
 

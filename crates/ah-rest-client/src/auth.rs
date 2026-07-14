@@ -6,7 +6,7 @@
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 /// Authentication methods supported by the API
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub enum AuthMethod {
     /// API Key authentication (`Authorization: ApiKey <token>`)
     ApiKey(String),
@@ -15,6 +15,22 @@ pub enum AuthMethod {
     /// No authentication
     #[default]
     None,
+}
+
+// Manual `Debug` impl: the raw token bytes carried in `ApiKey` / `Bearer` are
+// capability-bearing (anyone who reads them can act as the client), so the
+// derived `Debug` — which would print `ApiKey("sk-live-…")` verbatim — is a
+// leak vector for any caller that formats an `AuthMethod` with `{:?}` into
+// logs, transcripts, or error bodies. Redact the token bytes while preserving
+// the scheme name so debug output still identifies the auth mode.
+impl std::fmt::Debug for AuthMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AuthMethod::ApiKey(_) => f.debug_tuple("ApiKey").field(&"[REDACTED]").finish(),
+            AuthMethod::Bearer(_) => f.debug_tuple("Bearer").field(&"[REDACTED]").finish(),
+            AuthMethod::None => f.write_str("None"),
+        }
+    }
 }
 
 impl AuthMethod {
@@ -57,10 +73,24 @@ impl AuthMethod {
 }
 
 /// Authentication configuration for the client
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct AuthConfig {
     pub method: AuthMethod,
     pub tenant_id: Option<String>,
+}
+
+// Manual `Debug` impl: `AuthConfig` composes an [`AuthMethod`] that must
+// redact its token bytes on `{:?}` — see the `AuthMethod` `Debug` impl above.
+// Debug-formatting the tenant id is fine because it is a non-secret scoping
+// identifier, but the auth method delegates to its redacting impl so the
+// enclosing config never smuggles the token past the redaction boundary.
+impl std::fmt::Debug for AuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthConfig")
+            .field("method", &self.method)
+            .field("tenant_id", &self.tenant_id)
+            .finish()
+    }
 }
 
 impl AuthConfig {
@@ -140,5 +170,99 @@ mod tests {
 
         assert_eq!(headers.get("authorization").unwrap(), "ApiKey token");
         assert_eq!(headers.get("x-tenant-id").unwrap(), "acme");
+    }
+
+    // Regression: the `AuthMethod` enum used to derive `Debug`, which
+    // formatted the captured token as `ApiKey("sk-live-…")` / `Bearer("eyJ…")`.
+    // Any caller that logged an `AuthMethod` (or a struct that carried one)
+    // with `{:?}` therefore leaked the capability-bearing token into log
+    // sinks. The manual `Debug` impl in this module MUST redact those bytes.
+    //
+    // These tests fail on the pre-fix code (the derived `Debug` puts the
+    // raw token in the output) and pass on the redacted impl.
+
+    const ATTACK_API_KEY: &str = "sk-live-attack-api-key-should-not-leak";
+    const ATTACK_BEARER: &str = "eyJhbGciOiJIUzI1NiJ9.attack-bearer.should-not-leak";
+
+    fn assert_secret_absent(rendered: &str, secret: &str, label: &str) {
+        assert!(
+            !rendered.contains(secret),
+            "{label} rendered by Debug leaked the raw secret: {rendered}"
+        );
+    }
+
+    #[test]
+    fn auth_method_debug_redacts_api_key() {
+        let auth = AuthMethod::api_key(ATTACK_API_KEY);
+
+        let rendered = format!("{auth:?}");
+        assert_secret_absent(&rendered, ATTACK_API_KEY, "AuthMethod::ApiKey");
+        assert!(
+            rendered.contains("ApiKey"),
+            "Debug output must still identify the ApiKey variant: {rendered}"
+        );
+        assert!(
+            rendered.contains("[REDACTED]"),
+            "Debug output must surface a redaction marker so operators know a \
+             secret was suppressed: {rendered}"
+        );
+
+        // Structured-logging shape (`{:#?}`) has to stay redacted too.
+        let pretty = format!("{auth:#?}");
+        assert_secret_absent(&pretty, ATTACK_API_KEY, "AuthMethod::ApiKey pretty");
+    }
+
+    #[test]
+    fn auth_method_debug_redacts_bearer_token() {
+        let auth = AuthMethod::bearer(ATTACK_BEARER);
+
+        let rendered = format!("{auth:?}");
+        assert_secret_absent(&rendered, ATTACK_BEARER, "AuthMethod::Bearer");
+        assert!(
+            rendered.contains("Bearer"),
+            "Debug output must still identify the Bearer variant: {rendered}"
+        );
+        assert!(
+            rendered.contains("[REDACTED]"),
+            "Debug output must surface a redaction marker: {rendered}"
+        );
+
+        let pretty = format!("{auth:#?}");
+        assert_secret_absent(&pretty, ATTACK_BEARER, "AuthMethod::Bearer pretty");
+    }
+
+    #[test]
+    fn auth_method_debug_none_variant_carries_no_secret() {
+        let rendered = format!("{:?}", AuthMethod::None);
+        assert!(
+            rendered.contains("None"),
+            "unexpected None rendering: {rendered}"
+        );
+    }
+
+    #[test]
+    fn auth_config_debug_delegates_to_redacted_auth_method() {
+        // A config wrapper must not smuggle the token past the redaction
+        // boundary: if the wrapping struct derives Debug, the inner
+        // AuthMethod's redacting Debug is still invoked, but only when the
+        // wrapper delegates to it (which the manual Debug impl above ensures).
+        let config = AuthConfig::with_bearer(ATTACK_BEARER).with_tenant_id("acme");
+
+        let rendered = format!("{config:?}");
+        assert_secret_absent(&rendered, ATTACK_BEARER, "AuthConfig with Bearer");
+        assert!(
+            rendered.contains("acme"),
+            "non-secret tenant hint should stay visible for diagnostics: {rendered}"
+        );
+        assert!(
+            rendered.contains("[REDACTED]"),
+            "AuthConfig Debug must retain the redaction marker: {rendered}"
+        );
+
+        // Also cover an ApiKey-shaped config.
+        let api_cfg = AuthConfig::with_api_key(ATTACK_API_KEY);
+        let rendered = format!("{api_cfg:?}");
+        assert_secret_absent(&rendered, ATTACK_API_KEY, "AuthConfig with ApiKey");
+        assert!(rendered.contains("[REDACTED]"));
     }
 }

@@ -3,23 +3,31 @@
 
 //! REST-backed AgentFS branch commands.
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::SystemTime;
 
+use ah_config_types::branch::{BranchConfig, CommandHook};
 use ah_fs_snapshots::cleanup::{BranchActivity, branch_listing, reap_branch_closure};
 use ah_fs_snapshots::resource_provider::local_resource_providers;
-use ah_local_db::{Database, ResourceIntentStore};
+use ah_local_db::{Database, HookConsentStore, ResourceIntentStore};
 use ah_rest_api_contract::{
     CreateAgentFsBranchRequest, CreateAgentFsShareRequest, ListAgentFsBranchesQuery,
 };
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
+use config_core::provenance::Scope;
 use serde_json::json;
 
-use crate::config::Config;
+use crate::agent::workspace::WorkspacePrepareArgs;
+use crate::config::{Config, ConfigResult};
 use crate::rest_cli::{
     RestTargetArgs, encode_path_segment_path, print_json, write_stdout, write_stdout_line,
 };
+use crate::tui::FsSnapshotsType;
+use ah_domain_types::WorkspacePrepareOutput;
+use ah_fs_snapshots::WorkingCopyMode;
 
 #[derive(Debug, Clone, Args)]
 pub struct RestBranchArgs {
@@ -83,12 +91,44 @@ pub struct RestBranchListArgs {
 pub struct RestBranchCreateArgs {
     #[command(flatten)]
     pub rest: RestTargetArgs,
+    /// Branch from a specific snapshot/starting-point instead of the live
+    /// working copy. With `--remote-server`, this is the AgentFS snapshot id and
+    /// routes to `POST /api/v1/branches`; locally it selects a starting point
+    /// (`clean`, `dirty`, or a starting-point id).
     #[arg(long = "from-snapshot")]
-    pub from_snapshot: String,
+    pub from_snapshot: Option<String>,
     #[arg(long)]
     pub name: Option<String>,
     #[arg(long = "session")]
     pub session_id: Option<String>,
+
+    // ---- Provider-agnostic local provisioning (M17; supersedes the removed
+    // `ah agent workspace prepare`). Active when no `--remote-server` is given. ----
+    /// Working-copy isolation mode.
+    #[arg(long = "working-copy", value_enum)]
+    pub working_copy: Option<WorkingCopyMode>,
+    /// Filesystem snapshot provider selection.
+    #[arg(long = "fs-snapshots", value_enum)]
+    pub fs_snapshots: Option<FsSnapshotsType>,
+    /// Source repository/directory to branch from (default: current directory).
+    #[arg(long = "cwd")]
+    pub cwd: Option<PathBuf>,
+    /// Create/check-out a git task branch of this name in the prepared branch.
+    #[arg(long = "task-id")]
+    pub task_id: Option<String>,
+    /// Base branch to create the task branch from (with `--task-id`).
+    #[arg(long = "base-branch")]
+    pub base_branch: Option<String>,
+    /// Run a command inside the freshly created branch (cwd = exec_path) instead
+    /// of just reporting the path. Everything after `--exec` is the command.
+    #[arg(long = "exec", num_args = 1.., value_name = "CMD", allow_hyphen_values = true)]
+    pub exec: Vec<String>,
+    /// Override the `[branch] pre-create` hook for this invocation (shell form).
+    #[arg(long = "branch-pre-create")]
+    pub branch_pre_create: Option<String>,
+    /// Override the `[branch] post-create` hook for this invocation (shell form).
+    #[arg(long = "branch-post-create")]
+    pub branch_post_create: Option<String>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -134,10 +174,11 @@ pub struct RestBranchShareArgs {
 }
 
 impl RestBranchArgs {
-    pub async fn run(self, config: &Config, json: bool) -> Result<()> {
+    pub async fn run(self, config_result: &ConfigResult, json: bool) -> Result<()> {
+        let config = &config_result.config;
         match self.command {
             RestBranchCommands::List(args) => args.run(config, json).await,
-            RestBranchCommands::Create(args) => args.run(config, json).await,
+            RestBranchCommands::Create(args) => args.run(config_result, json).await,
             RestBranchCommands::Show(args) => args.run(config, json).await,
             RestBranchCommands::Delete(args) => args.run(config, json).await,
             RestBranchCommands::Diff(args) => args.run(config, json).await,
@@ -299,12 +340,29 @@ impl RestBranchListArgs {
 }
 
 impl RestBranchCreateArgs {
-    async fn run(self, config: &Config, json: bool) -> Result<()> {
+    async fn run(self, config_result: &ConfigResult, json: bool) -> Result<()> {
+        // Route to the REST AgentFS branch-from-snapshot endpoint only when an
+        // explicit `--remote-server` target is given (per CLI.md: "when
+        // --remote-server is given, against a server's /api/v1/branches
+        // endpoints"). Otherwise this is the provider-agnostic local
+        // provisioning primitive that supersedes `ah agent workspace prepare`.
+        if self.rest.remote_server.is_some() {
+            return self.run_remote(&config_result.config, json).await;
+        }
+        self.run_local(config_result, json).await
+    }
+
+    /// REST path: `POST /api/v1/branches` (create a task-management AgentFS
+    /// branch from a snapshot). Preserves the pre-M17 behavior.
+    async fn run_remote(self, config: &Config, json: bool) -> Result<()> {
+        let from_snapshot = self.from_snapshot.clone().ok_or_else(|| {
+            anyhow::anyhow!("--from-snapshot is required when creating a branch on a remote server")
+        })?;
         let target = self.rest.client(config)?;
         let response = target
             .rest_client()
             .create_agentfs_branch(&CreateAgentFsBranchRequest {
-                from_snapshot: self.from_snapshot,
+                from_snapshot,
                 name: self.name,
                 session_id: self.session_id,
             })
@@ -315,6 +373,670 @@ impl RestBranchCreateArgs {
             write_stdout_line(response.id)
         }
     }
+
+    /// Local, provider-agnostic path (M17): run the `[branch] pre-create` hook,
+    /// provision the workspace via the same core the removed `ah agent workspace
+    /// prepare` used, record the durable resource obligation, run `post-create`
+    /// inside the branch, and emit the JSON/human contract (+ `branch_id`).
+    async fn run_local(self, config_result: &ConfigResult, json: bool) -> Result<()> {
+        let config = &config_result.config;
+        let source_dir = match &self.cwd {
+            Some(cwd) => cwd.clone(),
+            None => std::env::current_dir().context("Failed to get current directory")?,
+        };
+
+        // Resolve the two lifecycle hooks with trust-tiering. Flag/env overrides
+        // are explicit at invocation and therefore trusted; config-file hooks are
+        // gated on their introducing scope.
+        let pre_hook = resolve_branch_hook(
+            HookKind::PreCreate,
+            self.branch_pre_create.as_deref(),
+            config.branch(),
+            &config_result.provenance,
+        )
+        .await?;
+        let post_hook = resolve_branch_hook(
+            HookKind::PostCreate,
+            self.branch_post_create.as_deref(),
+            config.branch(),
+            &config_result.provenance,
+        )
+        .await?;
+
+        // Mint the provider-agnostic ownership-root id up front so it is
+        // available to both hooks and the JSON contract.
+        let branch_id = crate::agent::branch::new_branch_owner_id();
+
+        // Decide the effective provider BEFORE allocating, so an AgentFS branch
+        // can record its obligation through the M13/M16 ledger path with genuine
+        // record-before-allocate ordering.
+        let working_copy = self.working_copy.unwrap_or(WorkingCopyMode::Isolated);
+        let fs_snapshots = self.fs_snapshots.unwrap_or(FsSnapshotsType::Auto);
+        let uses_agentfs = create_uses_agentfs(fs_snapshots, working_copy, &source_dir);
+
+        let prepare_args = WorkspacePrepareArgs {
+            working_copy,
+            fs_snapshots,
+            cwd: Some(source_dir.clone()),
+            from_snapshot: self.from_snapshot.clone(),
+            json: false,
+            task_id: self.task_id.clone(),
+            base_branch: self.base_branch.clone(),
+        };
+
+        // --- pre-create hook (host, source workspace, BEFORE allocation) ---
+        // The obligation is recorded only after pre-create succeeds, so a failing
+        // pre-hook aborts with nothing allocated (R1).
+        if let Some(resolved) = &pre_hook {
+            let ctx = BranchHookEnv {
+                branch_id: &branch_id,
+                exec_path: None,
+                provider: "pending",
+                task_id: self.task_id.as_deref(),
+            };
+            run_branch_hook("pre-create", &resolved.hook, &source_dir, &ctx)
+                .context("branch pre-create hook failed; nothing allocated")?;
+        }
+
+        // --- allocation ---
+        let mut output = if uses_agentfs {
+            provision_agentfs_branch_with_obligation(&branch_id, prepare_args).await?
+        } else {
+            prepare_args.prepare().await.context("Failed to prepare branch workspace")?
+        };
+        output.branch_id = Some(branch_id.clone());
+
+        // --- post-create hook (INSIDE the new branch, AFTER allocation) ---
+        if let Some(resolved) = &post_hook {
+            let ctx = BranchHookEnv {
+                branch_id: &branch_id,
+                exec_path: Some(&output.exec_path),
+                provider: &output.provider,
+                task_id: output.task_branch.as_deref().or(self.task_id.as_deref()),
+            };
+            // An untrusted (repo/repo-user) post-create is confined to the
+            // branch's write policy when a session sandbox is active, so a
+            // hostile hook is boxed into the same isolation the agent gets
+            // rather than running on the bare host (Configuration.md
+            // §"[branch] Section").
+            let confine = resolved.untrusted && session_sandbox_active();
+            let result = if confine {
+                run_branch_hook_confined("post-create", &resolved.hook, &output.exec_path, &ctx)
+            } else {
+                run_branch_hook("post-create", &resolved.hook, &output.exec_path, &ctx)
+            };
+            if let Err(err) = result {
+                // A failed bootstrap must not leave a half-prepared branch behind:
+                // discharge the obligation by tearing the branch down.
+                cleanup_created_branch(&output);
+                return Err(err.context("branch post-create hook failed; branch cleaned up"));
+            }
+        }
+
+        // --- run inside, or report ---
+        if !self.exec.is_empty() {
+            let ctx = BranchHookEnv {
+                branch_id: &branch_id,
+                exec_path: Some(&output.exec_path),
+                provider: &output.provider,
+                task_id: output.task_branch.as_deref().or(self.task_id.as_deref()),
+            };
+            let status = run_exec_in_branch(&self.exec, &output.exec_path, &ctx)?;
+            if !status.success() {
+                std::process::exit(status.code().unwrap_or(1));
+            }
+            return Ok(());
+        }
+
+        emit_branch_create_output(&output, json)
+    }
+}
+
+/// Which lifecycle hook is being resolved (for error/audit messages).
+#[derive(Clone, Copy)]
+enum HookKind {
+    PreCreate,
+    PostCreate,
+}
+
+impl HookKind {
+    fn provenance_key(self) -> &'static str {
+        match self {
+            HookKind::PreCreate => "branch.pre-create",
+            HookKind::PostCreate => "branch.post-create",
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            HookKind::PreCreate => "pre-create",
+            HookKind::PostCreate => "post-create",
+        }
+    }
+}
+
+/// Environment exported to `[branch]` hooks and `--exec`.
+struct BranchHookEnv<'a> {
+    branch_id: &'a str,
+    exec_path: Option<&'a Path>,
+    provider: &'a str,
+    task_id: Option<&'a str>,
+}
+
+/// A resolved `[branch]` hook plus the trust context needed to decide whether
+/// its `post-create` must be sandbox-confined.
+struct ResolvedHook {
+    hook: CommandHook,
+    /// True when the hook was introduced by an untrusted (`repo`/`repo-user`)
+    /// config scope and therefore consent-gated + confined.
+    untrusted: bool,
+}
+
+/// The stable scope tag used for consent-record keys and audit output (matches
+/// the `format_scope` strings the config commands print).
+fn scope_db_tag(scope: Scope) -> &'static str {
+    match scope {
+        Scope::System => "system",
+        Scope::User => "user",
+        Scope::Repo => "repo",
+        Scope::RepoUser => "repo-user",
+        Scope::Env => "environment",
+        Scope::CliConfig => "cli-config",
+        Scope::Flags => "command-line",
+    }
+}
+
+/// Whether the current session runs under a **third-party BYOS grant**. Under a
+/// grant, repo-provided hooks are refused regardless of consent (the grant's
+/// policy floor cannot be relaxed — Configuration.md §"Security-critical keys and
+/// the monotonic policy floor").
+///
+/// The normative signal is an executor-propagated **session trust class** (see
+/// Third-Party-Web-Integration.md → "Third-party-grant policy floor"), which is
+/// platform-owned and not yet wired into this repo. Until that lands, AH reads
+/// the `AH_THIRD_PARTY_GRANT` marker the executor sets when launching a grant
+/// session. This only ever makes the floor *stricter* (it can add a refusal,
+/// never relax one), so keying off it is safe; the durable session-trust-class
+/// propagation is tracked as platform work.
+fn third_party_grant_active() -> bool {
+    std::env::var("AH_THIRD_PARTY_GRANT")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+/// Whether a session sandbox is active, so an untrusted `post-create` should be
+/// confined to the branch write policy instead of running on the bare host.
+fn session_sandbox_active() -> bool {
+    if let Ok(mode) = std::env::var("AH_SANDBOX_MODE") {
+        let m = mode.trim().to_ascii_lowercase();
+        if !m.is_empty() && m != "disabled" && m != "none" && m != "off" {
+            return true;
+        }
+    }
+    std::env::var("AH_SANDBOXED")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+/// Whether the env-var non-interactive consent override is set.
+fn env_consent_granted() -> bool {
+    std::env::var("AH_BRANCH_TRUST_REPO_HOOKS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+/// Interactive y/N consent prompt (only reached on a TTY). Prints the command
+/// text and the introducing scope to stderr and reads a single line.
+fn prompt_hook_consent(kind: HookKind, scope: Scope, command_text: &str) -> Result<bool> {
+    let mut err = io::stderr();
+    writeln!(err)?;
+    writeln!(
+        err,
+        "An untrusted `branch.{}` hook was introduced by {} scope:",
+        kind.label(),
+        scope_db_tag(scope)
+    )?;
+    writeln!(err, "    {command_text}")?;
+    write!(
+        err,
+        "This runs arbitrary code from the workspace. Run it? [y/N] "
+    )?;
+    err.flush()?;
+    let mut response = String::new();
+    io::stdin().read_line(&mut response)?;
+    Ok(response.trim().eq_ignore_ascii_case("y"))
+}
+
+/// Resolve a `[branch]` hook value, applying the security trust-tiering from
+/// Configuration.md §"[branch] Section".
+///
+/// **Trust tiering:**
+/// - A flag override (`--branch-pre/post-create`) or the `AH_BRANCH_*` env var is
+///   an explicit, per-invocation instruction from the running user and is
+///   TRUSTED — it runs without a prompt. Hooks from `user`/`org`/`system` scope
+///   are likewise trusted.
+/// - A config-file hook whose winning scope is `repo` or `repo-user` is
+///   UNTRUSTED (arbitrary code execution):
+///   1. Under a **third-party BYOS grant** the hook is **refused** outright,
+///      regardless of consent (the grant floor cannot be relaxed).
+///   2. Otherwise, if the exact command text (+ introducing scope) was
+///      previously consented (persisted in the local DB), it runs without a
+///      re-prompt.
+///   3. Otherwise consent is obtained via `AH_BRANCH_TRUST_REPO_HOOKS=1`
+///      (non-interactive override) or an interactive y/N prompt on a TTY. When
+///      there is **no** TTY and no env override, the hook **fails closed**.
+///   4. A granted consent is persisted keyed by the command-text hash +
+///      introducing scope, so a **changed** command text hashes differently and
+///      re-prompts (fail-closed until re-consented).
+///
+/// An untrusted `post-create` is additionally sandbox-confined by the caller
+/// when a session sandbox is active.
+async fn resolve_branch_hook(
+    kind: HookKind,
+    flag_override: Option<&str>,
+    branch_config: Option<&BranchConfig>,
+    provenance: &config_core::provenance::Provenance,
+) -> Result<Option<ResolvedHook>> {
+    // 1) Explicit flag override — trusted.
+    if let Some(cmd) = flag_override {
+        if !cmd.trim().is_empty() {
+            return Ok(Some(ResolvedHook {
+                hook: CommandHook::Shell(cmd.to_string()),
+                untrusted: false,
+            }));
+        }
+    }
+    // 2) Explicit env override — trusted.
+    let env_key = match kind {
+        HookKind::PreCreate => "AH_BRANCH_PRE_CREATE",
+        HookKind::PostCreate => "AH_BRANCH_POST_CREATE",
+    };
+    if let Ok(cmd) = std::env::var(env_key) {
+        if !cmd.trim().is_empty() {
+            return Ok(Some(ResolvedHook {
+                hook: CommandHook::Shell(cmd),
+                untrusted: false,
+            }));
+        }
+    }
+    // 3) Config-file hook — trust-tiered by introducing scope.
+    let hook = branch_config.and_then(|b| match kind {
+        HookKind::PreCreate => b.pre_create.clone(),
+        HookKind::PostCreate => b.post_create.clone(),
+    });
+    let Some(hook) = hook else {
+        return Ok(None);
+    };
+    if hook.is_effectively_empty() {
+        return Ok(None);
+    }
+
+    let scope = provenance.winner.get(kind.provenance_key()).copied();
+    let untrusted = matches!(scope, Some(Scope::Repo) | Some(Scope::RepoUser));
+    if !untrusted {
+        return Ok(Some(ResolvedHook {
+            hook,
+            untrusted: false,
+        }));
+    }
+    let scope = scope.expect("checked untrusted");
+    let scope_tag = scope_db_tag(scope);
+    let command_text = hook.audit_repr();
+
+    // (a) Third-party BYOS grant floor: repo hooks are refused outright and
+    // consent cannot relax the floor.
+    if third_party_grant_active() {
+        bail!(
+            "refusing repo-provided `branch.{}` hook under a third-party BYOS grant: \
+             the grant's policy floor forbids repo/repo-user hooks and cannot be relaxed \
+             by consent or env override. Value: {command_text}",
+            kind.label(),
+        );
+    }
+
+    // (b) Persisted per-command consent — a previously consented (identical)
+    // command runs without re-prompting.
+    let db = crate::agent::branch::open_branch_intent_db().await?;
+    let store = HookConsentStore::new(db.pool());
+    if store.is_consented(kind.provenance_key(), &command_text, scope_tag).await? {
+        tracing::info!(
+            target: "ah::branch::hooks",
+            hook = kind.label(),
+            scope = scope_tag,
+            "running previously-consented repo-scope branch hook"
+        );
+        return Ok(Some(ResolvedHook {
+            hook,
+            untrusted: true,
+        }));
+    }
+
+    // (c) Obtain consent: env override, else interactive TTY prompt, else fail
+    // closed (CI / non-interactive).
+    let granted = if env_consent_granted() {
+        true
+    } else if io::stdin().is_terminal() {
+        prompt_hook_consent(kind, scope, &command_text)?
+    } else {
+        false
+    };
+    if !granted {
+        bail!(
+            "refusing to run untrusted `branch.{}` hook introduced by {scope_tag} scope \
+             (arbitrary code execution). Consent is required: run interactively on a TTY to \
+             approve it, or re-run with AH_BRANCH_TRUST_REPO_HOOKS=1 to consent. Value: {command_text}",
+            kind.label(),
+        );
+    }
+
+    // (d) Persist consent keyed by command-text hash + introducing scope so it
+    // is not re-prompted, and a CHANGED command re-prompts. Also audit-log it.
+    store
+        .record_consent(kind.provenance_key(), &command_text, scope_tag)
+        .await
+        .context("failed to persist branch-hook consent record")?;
+    tracing::warn!(
+        target: "ah::branch::hooks",
+        hook = kind.label(),
+        scope = scope_tag,
+        command = %command_text,
+        "consented to run repo-scope branch hook (persisted)"
+    );
+    Ok(Some(ResolvedHook {
+        hook,
+        untrusted: true,
+    }))
+}
+
+/// Run an untrusted `post-create` hook confined to the branch's write policy.
+///
+/// **macOS:** the hook runs under `sandbox-exec` with a Seatbelt profile that
+/// allows reads everywhere but confines writes to the branch `exec_path` (plus
+/// the standard temp dirs) and denies network — so a hostile repo hook cannot
+/// write outside the branch view or reach the host. When `sandbox-exec` is
+/// unavailable the hook falls back to an unconfined run with a loud warning.
+///
+/// **Other platforms:** namespace/branch-policy confinement of a single hook
+/// command is not yet wired here; the hook runs with `cwd = exec_path` and a
+/// warning notes the confinement is deferred to the platform sandbox.
+#[cfg(target_os = "macos")]
+fn run_branch_hook_confined(
+    label: &str,
+    hook: &CommandHook,
+    exec_path: &Path,
+    ctx: &BranchHookEnv<'_>,
+) -> Result<()> {
+    use ah_sandbox_macos::SbplBuilder;
+
+    // `sandbox-exec` must exist for confinement; otherwise run unconfined but
+    // warn (never silently drop the confinement request).
+    let sandbox_exec = Path::new("/usr/bin/sandbox-exec");
+    if !sandbox_exec.exists() {
+        tracing::warn!(
+            target: "ah::branch::hooks",
+            "sandbox-exec unavailable; running untrusted post-create hook UNCONFINED"
+        );
+        return run_branch_hook(label, hook, exec_path, ctx);
+    }
+
+    // Confine writes to the branch exec_path (canonicalized for Seatbelt) plus
+    // the shared temp dirs and /dev; read-only everywhere else; no network. The
+    // per-user `$TMPDIR` (`/var/folders/...`) is deliberately NOT allowed, so a
+    // hostile hook cannot reach a sibling workspace that happens to live under
+    // the same temp root — writes are boxed to the branch view.
+    let canonical = exec_path.canonicalize().unwrap_or_else(|_| exec_path.to_path_buf());
+    let exec_str = canonical.to_string_lossy().to_string();
+    let mut builder = SbplBuilder::new()
+        .allow_read_subpath("/")
+        .allow_write_subpath(&exec_str)
+        .allow_write_subpath("/tmp")
+        .allow_write_subpath("/private/tmp")
+        .allow_write_subpath("/dev")
+        // The profile denies process-exec by default; permit the shell + system
+        // binaries (and binaries inside the branch) so legit bootstrap commands
+        // still run while writes stay confined.
+        .allow_exec_subpath("/bin")
+        .allow_exec_subpath("/usr/bin")
+        .allow_exec_subpath("/usr/local/bin")
+        .allow_exec_subpath("/usr/lib")
+        .allow_exec_subpath("/System/Library")
+        .allow_exec_subpath(&exec_str)
+        .allow_file_map_executable()
+        .harden_process_info()
+        .allow_process_fork();
+    if Path::new("/nix/store").exists() {
+        builder = builder.allow_exec_subpath("/nix/store");
+    }
+    let profile = builder.build();
+
+    let mut command = Command::new(sandbox_exec);
+    command.arg("-p").arg(&profile);
+    match hook {
+        CommandHook::Shell(script) => {
+            // Use a hermetic POSIX shell (`/bin/sh`) for the confined run so the
+            // Seatbelt exec allowlist does not have to cover the user's login
+            // shell (which may be a Nix-store symlink path).
+            command.arg("/bin/sh").arg("-c").arg(script);
+        }
+        CommandHook::Argv(argv) => {
+            command.args(argv);
+        }
+    }
+    command.current_dir(exec_path);
+    apply_branch_env(&mut command, ctx);
+    let status = command
+        .status()
+        .with_context(|| format!("failed to spawn confined branch {label} hook"))?;
+    if !status.success() {
+        bail!("confined branch {label} hook exited with status {status}");
+    }
+    Ok(())
+}
+
+/// Non-macOS fallback: confinement of a single untrusted `post-create` command
+/// is deferred to the platform sandbox. Runs with `cwd = exec_path` and warns.
+#[cfg(not(target_os = "macos"))]
+fn run_branch_hook_confined(
+    label: &str,
+    hook: &CommandHook,
+    exec_path: &Path,
+    ctx: &BranchHookEnv<'_>,
+) -> Result<()> {
+    tracing::warn!(
+        target: "ah::branch::hooks",
+        "sandbox confinement of untrusted post-create is deferred on this platform; \
+         running with cwd = exec_path only"
+    );
+    run_branch_hook(label, hook, exec_path, ctx)
+}
+
+/// Run a `[branch]` lifecycle hook, exporting the `AH_BRANCH_*` environment.
+fn run_branch_hook(
+    label: &str,
+    hook: &CommandHook,
+    cwd: &Path,
+    ctx: &BranchHookEnv<'_>,
+) -> Result<()> {
+    let mut command = build_hook_command(hook);
+    command.current_dir(cwd);
+    apply_branch_env(&mut command, ctx);
+    let status = command
+        .status()
+        .with_context(|| format!("failed to spawn branch {label} hook"))?;
+    if !status.success() {
+        bail!("branch {label} hook exited with status {status}");
+    }
+    Ok(())
+}
+
+/// Run the `--exec` command inside the branch, inheriting stdio.
+fn run_exec_in_branch(
+    exec: &[String],
+    exec_path: &Path,
+    ctx: &BranchHookEnv<'_>,
+) -> Result<std::process::ExitStatus> {
+    let mut command = Command::new(&exec[0]);
+    command.args(&exec[1..]);
+    command.current_dir(exec_path);
+    apply_branch_env(&mut command, ctx);
+    command.status().with_context(|| {
+        format!(
+            "failed to run --exec command in branch at {}",
+            exec_path.display()
+        )
+    })
+}
+
+fn build_hook_command(hook: &CommandHook) -> Command {
+    match hook {
+        CommandHook::Shell(script) => {
+            if cfg!(windows) {
+                let mut c = Command::new("cmd");
+                c.arg("/C").arg(script);
+                c
+            } else {
+                let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+                let mut c = Command::new(shell);
+                c.arg("-c").arg(script);
+                c
+            }
+        }
+        CommandHook::Argv(argv) => {
+            let mut c = Command::new(&argv[0]);
+            c.args(&argv[1..]);
+            c
+        }
+    }
+}
+
+fn apply_branch_env(command: &mut Command, ctx: &BranchHookEnv<'_>) {
+    command.env("AH_BRANCH_ID", ctx.branch_id);
+    command.env("AH_BRANCH_PROVIDER", ctx.provider);
+    if let Some(path) = ctx.exec_path {
+        command.env("AH_BRANCH_EXEC_PATH", path);
+    }
+    if let Some(task) = ctx.task_id {
+        command.env("AH_BRANCH_TASK_ID", task);
+    }
+}
+
+/// Whether `ah branch create` will end up using the AgentFS provider, computed
+/// without touching/mutating the filesystem so the obligation can be recorded
+/// before allocation.
+fn create_uses_agentfs(
+    fs_snapshots: FsSnapshotsType,
+    working_copy: WorkingCopyMode,
+    source_dir: &Path,
+) -> bool {
+    let (effective, _diag) = crate::agent::workspace::resolve_workspace_prepare_fs_snapshots(
+        fs_snapshots,
+        working_copy,
+        crate::agent::workspace::detect_best_cow_provider(source_dir),
+    );
+    matches!(
+        effective,
+        FsSnapshotsType::Agentfs
+            | FsSnapshotsType::AgentfsFuse
+            | FsSnapshotsType::AgentfsInterpose
+            | FsSnapshotsType::AgentfsFskit
+    )
+}
+
+/// Provision an AgentFS-backed branch, recording the R1/R2 obligation through
+/// the M13/M16 resource-intent ledger (the `AgentfsBranch` bucket) with genuine
+/// record-before-allocate ordering: the intent is committed first, then the
+/// workspace is prepared inside the provision closure, and the prepared
+/// `cleanup_token` (or `exec_path`) is written back as the resource identity.
+///
+/// NOTE: durable-ledger recording for the *non-AgentFS* providers (git/zfs/
+/// btrfs) is intentionally out of M17 scope — those keep the `cleanup_token`
+/// contract only. See the milestone.
+async fn provision_agentfs_branch_with_obligation(
+    owner_id: &str,
+    prepare_args: WorkspacePrepareArgs,
+) -> Result<WorkspacePrepareOutput> {
+    let db = crate::agent::branch::open_branch_intent_db().await?;
+    let store = ResourceIntentStore::new(db.pool());
+    let provider = crate::agent::branch::branch_ledger_provider();
+
+    let out_slot: std::sync::Arc<std::sync::Mutex<Option<WorkspacePrepareOutput>>> =
+        Default::default();
+    let out_capture = out_slot.clone();
+
+    crate::agent::branch::provision_branch_intent(&store, owner_id, provider, move |_intent| {
+        async move {
+            let output = prepare_args.prepare().await?;
+            // The concrete resource handle recorded at R2: prefer the provider's
+            // cleanup token, falling back to the exec path.
+            let identity = output
+                .cleanup_token
+                .clone()
+                .unwrap_or_else(|| output.exec_path.to_string_lossy().into_owned());
+            *out_capture.lock().expect("output slot") = Some(output);
+            Ok(identity)
+        }
+    })
+    .await?;
+
+    let captured = out_slot.lock().expect("output slot").take();
+    captured.ok_or_else(|| anyhow::anyhow!("branch allocation did not produce a workspace output"))
+}
+
+/// Tear down a just-created branch when a post-create hook fails, using the
+/// provider-specific cleanup keyed by the `cleanup_token`.
+fn cleanup_created_branch(output: &WorkspacePrepareOutput) {
+    let Some(token) = output.cleanup_token.as_deref() else {
+        return;
+    };
+    if token.is_empty() {
+        return;
+    }
+    let provider: Option<Box<dyn ah_fs_snapshots::FsSnapshotProvider>> =
+        if token.starts_with("git:") {
+            Some(Box::new(ah_fs_snapshots::GitProvider::new()))
+        } else if token.starts_with("agentfs:") {
+            Some(Box::new(ah_fs_snapshots::AgentFsProvider::new()))
+        } else {
+            ah_fs_snapshots::provider_for(&output.exec_path).ok()
+        };
+    if let Some(provider) = provider {
+        if let Err(err) = provider.cleanup(token) {
+            tracing::warn!(
+                target: "ah::branch::hooks",
+                cleanup_token = token,
+                error = %err,
+                "failed to clean up branch after post-create hook failure"
+            );
+        }
+    }
+}
+
+/// Emit the `ah branch create` machine/human contract (byte-compatible with the
+/// removed `ah agent workspace prepare --json`, plus `branch_id`).
+fn emit_branch_create_output(output: &WorkspacePrepareOutput, json: bool) -> Result<()> {
+    if json {
+        writeln!(io::stdout(), "{}", serde_json::to_string(output)?)?;
+    } else {
+        writeln!(
+            io::stdout(),
+            "Prepared workspace at: {}",
+            output.exec_path.display()
+        )?;
+        writeln!(
+            io::stdout(),
+            "Branch ID: {}",
+            output.branch_id.as_deref().unwrap_or("-")
+        )?;
+        writeln!(io::stdout(), "Working copy mode: {}", output.working_copy)?;
+        writeln!(io::stdout(), "Provider: {}", output.provider)?;
+        match output.cleanup_token.as_deref() {
+            Some(token) => writeln!(io::stdout(), "Cleanup token: {token}")?,
+            None => writeln!(io::stdout(), "Cleanup token: (none)")?,
+        }
+        if let Some(branch) = output.task_branch.as_deref() {
+            writeln!(io::stdout(), "Task branch: {branch}")?;
+        }
+    }
+    Ok(())
 }
 
 impl RestBranchShowArgs {

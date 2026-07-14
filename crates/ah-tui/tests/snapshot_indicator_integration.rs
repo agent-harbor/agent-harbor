@@ -84,9 +84,11 @@ const HEADLESS_OUTPUT_PUMP_MAX_WAIT: Duration = Duration::from_millis(500);
 const HEADLESS_CHILD_EXIT_VALIDATION_GRACE: Duration = Duration::from_secs(10);
 const TRANSPARENT_RECORDING_VALIDATION_TIMEOUT: Duration = Duration::from_secs(30);
 // Initial TUI startup can be delayed by the broad `just test-rust` PTY and
-// process-spawn burst. Keep this below the snapshot-indicator nextest budget,
-// but above the 15s value that flakes before any useful screen diagnostics.
-const INITIAL_TUI_RENDER_TIMEOUT_MS: u64 = 90_000;
+// process-spawn burst. Under full-suite load the isolated daemon may spend
+// over two minutes in SQLite startup before the recorder can render a frame,
+// so keep this below the snapshot-indicator nextest budget while leaving
+// enough room for real startup progress instead of failing on a blank PTY.
+const INITIAL_TUI_RENDER_TIMEOUT_MS: u64 = 240_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WorkspaceBinary {
@@ -2866,6 +2868,27 @@ impl TestHarness {
     }
 }
 
+impl Drop for TestHarness {
+    fn drop(&mut self) {
+        if let Some(task) = self.provider_passthrough_task.take() {
+            task.abort();
+        }
+        let _ = self.proxy.start_kill();
+
+        #[cfg(unix)]
+        {
+            let pid = self.recorder.child_pid();
+            if pid > 1 {
+                let _ = std::process::Command::new("kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
+}
+
 fn replay_terminal_state_from_recording(recording_path: &Path) -> anyhow::Result<TerminalState> {
     let replay = replay_ahr_file(recording_path)
         .with_context(|| format!("replay AHR recording {}", recording_path.display()))?;
@@ -5273,11 +5296,12 @@ fn codex_transparent_config() -> AgentTestConfig {
     let mut config = transparent_config(codex_config(), "codex_transparent");
     // Floor matches the full ToolResult sequence the trace pipeline now
     // accepts for codex_all_events.yaml: six main-session commands, the
-    // deterministic pre-handoff checkpoint, four spawned-session tool-results
-    // (one spawn_agent + three nested exec_command), and the parent
-    // wait_agent/close_agent manager-tool results that bound the child
+    // deterministic pre-handoff checkpoint and worker synchronization, five
+    // spawned-session tool-results
+    // (two spawn_agent + three nested exec_command), and the parent
+    // wait_agent/interrupt_agent manager-tool results that bound the child
     // session lifecycle.
-    config.expected_min_snapshots = 13;
+    config.expected_min_snapshots = 15;
     config.shim_trace_validation = Some(ShimTraceValidation::CodexTransparentMainToolResults);
     config
 }
@@ -5340,6 +5364,21 @@ struct AcceptedShimSnapshot {
 
 fn trace_log_size(path: &Path) -> u64 {
     std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+fn unique_snapshot_test_log_path(test_name: &str) -> anyhow::Result<PathBuf> {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .context("resolve workspace root for snapshot test log")?;
+    let log_dir = workspace.join("target/test-logs/ah-tui");
+    std::fs::create_dir_all(&log_dir)
+        .with_context(|| format!("create snapshot test log directory {}", log_dir.display()))?;
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("system clock before UNIX_EPOCH")?
+        .as_nanos();
+    Ok(log_dir.join(format!("{test_name}-{}-{unique}.log", std::process::id())))
 }
 
 fn validate_shim_trace_log(
@@ -5623,7 +5662,7 @@ fn validate_shim_trace_log(
             // Sequence of ToolResult IDs the trace pipeline accepts for the
             // codex_all_events.yaml scenario. The deterministic pre-handoff
             // checkpoint, the spawned-session tool-results, and the parent
-            // wait/close manager-tool results all reach ACCEPTED in the
+            // wait/interrupt manager-tool results all reach ACCEPTED in the
             // current pipeline. The boundary check stays exact so scenario
             // drift is visible instead of silently lowering snapshot coverage.
             const EXPECTED_EVENT_IDS: &[&str] = &[
@@ -5639,7 +5678,9 @@ fn validate_shim_trace_log(
                 "codex-sub-read-validate",
                 "codex-sub-write-tests",
                 "codex-sub-run-tests",
-                "codex-close-tests",
+                "codex-await-tests-complete",
+                "codex-task-cleanup",
+                "codex-interrupt-tests",
             ];
             const EXPECTED_ACCEPTED: &[&str] = &[
                 "codex-read-config",
@@ -5654,7 +5695,9 @@ fn validate_shim_trace_log(
                 "codex-sub-write-tests",
                 "codex-sub-run-tests",
                 "codex-wait-tests",
-                "codex-close-tests",
+                "codex-await-tests-complete",
+                "codex-task-cleanup",
+                "codex-interrupt-tests",
             ];
             let expected_accepted =
                 EXPECTED_ACCEPTED.iter().map(|id| (*id).to_string()).collect::<Vec<_>>();
@@ -5822,42 +5865,9 @@ fn validates_goose_shim_trace_log_direct_child_ordering() -> anyhow::Result<()> 
 
 #[test]
 fn validates_codex_transparent_main_session_trace_boundary() -> anyhow::Result<()> {
-    struct TraceFixture {
-        path: PathBuf,
-    }
-
-    impl TraceFixture {
-        fn new(test_name: &str) -> anyhow::Result<Self> {
-            let unique = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .context("system clock before UNIX_EPOCH")?
-                .as_nanos();
-            let path = std::env::temp_dir().join(format!(
-                "ah-tui-{test_name}-{}-{unique}.log",
-                std::process::id()
-            ));
-            Ok(Self { path })
-        }
-    }
-
-    impl Drop for TraceFixture {
-        fn drop(&mut self) {
-            if std::thread::panicking() {
-                let size = trace_log_size(&self.path);
-                eprintln!(
-                    "test log available at {} ({} bytes)",
-                    self.path.display(),
-                    size
-                );
-            } else {
-                let _ = std::fs::remove_file(&self.path);
-            }
-        }
-    }
-
-    let fixture = TraceFixture::new("validates_codex_transparent_main_session_trace_boundary")?;
+    let path = unique_snapshot_test_log_path("codex-transparent-main-session-trace-boundary")?;
     std::fs::write(
-        &fixture.path,
+        &path,
         "\
 [expected #001] EXPECTED tool=exec_command id=codex-read-config may_modify_fs=true pending=1
 [expected #002] TOOL_RESULT tool=exec_command id=codex-read-config ACCEPTED(pending_remaining=0)
@@ -5883,17 +5893,42 @@ fn validates_codex_transparent_main_session_trace_boundary() -> anyhow::Result<(
 [expected #022] EXPECTED tool=exec_command id=codex-sub-run-tests may_modify_fs=true pending=2
 [expected #023] TOOL_RESULT tool=exec_command id=codex-sub-run-tests ACCEPTED(pending_remaining=1)
 [expected #024] TOOL_RESULT tool=wait_agent id=codex-wait-tests ACCEPTED(pending_remaining=0)
-[expected #025] EXPECTED tool=close_agent id=codex-close-tests may_modify_fs=true pending=1
-[expected #026] TOOL_RESULT tool=close_agent id=codex-close-tests ACCEPTED(pending_remaining=0)
+[expected #025] EXPECTED tool=exec_command id=codex-await-tests-complete may_modify_fs=true pending=1
+[expected #026] TOOL_RESULT tool=exec_command id=codex-await-tests-complete ACCEPTED(pending_remaining=0)
+[expected #027] EXPECTED tool=spawn_agent id=codex-task-cleanup may_modify_fs=true pending=1
+[expected #028] TOOL_RESULT tool=spawn_agent id=codex-task-cleanup ACCEPTED(pending_remaining=0)
 ",
     )?;
 
-    validate_shim_trace_log(
-        &fixture.path,
-        13,
-        13,
+    let missing_boundary = validate_shim_trace_log(
+        &path,
+        15,
+        14,
         ShimTraceValidation::CodexTransparentMainToolResults,
     )
+    .expect_err("a 14-snapshot trace must fail without the interrupt boundary");
+    anyhow::ensure!(
+        missing_boundary
+            .to_string()
+            .contains("expected at least 15 modifying expected events, observed 14"),
+        "missing-boundary diagnostic changed: {missing_boundary:#}"
+    );
+
+    use std::io::Write as _;
+    let mut trace = std::fs::OpenOptions::new().append(true).open(&path)?;
+    trace.write_all(
+        b"[expected #029] EXPECTED tool=interrupt_agent id=codex-interrupt-tests may_modify_fs=true pending=1\n\
+[expected #030] TOOL_RESULT tool=interrupt_agent id=codex-interrupt-tests ACCEPTED(pending_remaining=0)\n",
+    )?;
+    trace.flush()?;
+
+    validate_shim_trace_log(
+        &path,
+        15,
+        15,
+        ShimTraceValidation::CodexTransparentMainToolResults,
+    )?;
+    Ok(())
 }
 
 #[test]

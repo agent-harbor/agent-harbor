@@ -183,6 +183,24 @@ pub enum AgentType {
     /// so real amp renders the approval dialog for the recorder pipe to answer.
     Amp,
 
+    /// Cursor CLI agent (cursor-agent), driven through its NATIVE interactive Ink
+    /// TUI here (RA-Cursor).
+    ///
+    /// Cursor is an **ApprovalPromptOnly** agent: like Amp, it has NO structured
+    /// agent-initiated question tool. Its genuine native consent surface is the
+    /// on-screen Ink "Run this command?" approval dialog it renders before running
+    /// a gated shell command, recognized by `recognize_cursor_approval` (the boxed
+    /// dialog whose focused option is `Run (once)`).
+    ///
+    /// Unlike the other OpenAI-HTTP agents, cursor talks to its backend via
+    /// Cursor's Connect/protobuf `agent.v1.AgentService/RunSSE` +
+    /// `aiserver.v1.BidiService/BidiAppend` wire, which the `llm-api-proxy`
+    /// `cursor_proto` mock serves. cursor reaches that mock via the
+    /// CONNECT-REDIRECT MITM (NOT a base-URL override); the mock leases a shell
+    /// tool with `skip_approval:false` so real cursor renders its approval dialog
+    /// for the recorder pipe to answer `Run (once)`.
+    Cursor,
+
     /// Mock agent for spec-compliant reference testing
     ///
     /// This is a hypothetical spec-compliant agent for testing the test infrastructure
@@ -212,8 +230,9 @@ impl From<AgentSoftware> for AgentType {
             AgentSoftware::CloudCopilot => AgentType::Copilot,
             AgentSoftware::CloudCursor => AgentType::OpenCode,
             AgentSoftware::CloudJules => AgentType::OpenCode,
+            AgentSoftware::CursorCli => AgentType::Cursor,
             // Agents without specific test implementations fallback to OpenCode
-            AgentSoftware::CursorCli | AgentSoftware::Acp => AgentType::OpenCode,
+            AgentSoftware::Acp => AgentType::OpenCode,
         }
     }
 }
@@ -236,6 +255,7 @@ impl TryFrom<AgentType> for AgentSoftware {
             AgentType::Qwen => Ok(AgentSoftware::Qwen),
             AgentType::Copilot => Ok(AgentSoftware::Copilot),
             AgentType::Amp => Ok(AgentSoftware::Amp),
+            AgentType::Cursor => Ok(AgentSoftware::CursorCli),
             AgentType::MockAgent => {
                 Err("MockAgent is test-only and has no AgentSoftware equivalent")
             }
@@ -283,6 +303,12 @@ impl AgentType {
             // consent is the on-screen native "Approval Required" dialog. Version-
             // pinned to the tested amp-cli build.
             AgentType::Amp => Some((QuestionAgent::Amp, "0.0.1782120930")),
+            // Cursor is ApprovalPromptOnly: no structured question tool, so its
+            // consent is the on-screen Ink "Run this command?" dialog. Version-
+            // pinned to the tested cursor-cli build (2026.06.19 is the first build
+            // that reliably completes the native-TUI approval round-trip; older
+            // builds stall the render / drop the answer keystroke).
+            AgentType::Cursor => Some((QuestionAgent::Cursor, "2026.06.19")),
             AgentType::MockAgent => None,
         }
     }
@@ -348,6 +374,7 @@ impl AgentType {
             AgentType::Qwen => &["qwen"],
             AgentType::Copilot => &["copilot"],
             AgentType::Amp => &["amp"],
+            AgentType::Cursor => &["cursor-agent"],
             AgentType::MockAgent => &["mock-agent"],
         }
     }
@@ -372,6 +399,7 @@ impl AgentType {
             AgentType::Qwen => Some("qwen"),
             AgentType::Copilot => Some("copilot"),
             AgentType::Amp => Some("amp"),
+            AgentType::Cursor => Some("cursor-agent"),
             AgentType::MockAgent => None,
         }
     }
@@ -405,6 +433,9 @@ impl AgentType {
             // Amp is driven only through its NATIVE TUI here (RA-Amp); no ACP
             // subcommand is used.
             AgentType::Amp => vec![],
+            // Cursor is driven only through its NATIVE TUI here (RA-Cursor); no ACP
+            // subcommand is used.
+            AgentType::Cursor => vec![],
             AgentType::MockAgent => vec![], // mock-agent runs in ACP mode by default, needs --scenario
         }
     }
@@ -531,6 +562,11 @@ impl AgentType {
             // AgentSoftware::Amp's string. The proxy uses it to mount the amp
             // RivetKit backend + tag observed requests.
             AgentType::Amp => "amp",
+            // Canonical `cursor` key: matches QuestionAgent::Cursor's software_key
+            // and AgentSoftware::CursorCli's proxy string. The proxy uses it to
+            // mount the cursor_proto Connect/protobuf backend + tag observed
+            // requests.
+            AgentType::Cursor => "cursor",
             AgentType::MockAgent => "mock-agent",
         }
     }
@@ -553,6 +589,11 @@ impl AgentType {
             // Amp speaks its own RivetKit protocol, not OpenAI/Anthropic HTTP; the
             // API style is irrelevant to it. Report OpenAi as a neutral default.
             AgentType::Amp => crate::config_gen::ApiStyle::OpenAi,
+            // Cursor speaks its own Connect/protobuf wire, not OpenAI/Anthropic
+            // HTTP; the API style is irrelevant to it. Report OpenAi as a neutral
+            // default (the cursor_proto mock proxies the leased tool via OpenAI
+            // internally anyway).
+            AgentType::Cursor => crate::config_gen::ApiStyle::OpenAi,
             AgentType::MockAgent => crate::config_gen::ApiStyle::OpenAi,
         }
     }
@@ -612,6 +653,7 @@ impl AgentType {
             AgentType::Qwen => true,
             AgentType::Copilot => true,
             AgentType::Amp => true,
+            AgentType::Cursor => true,
             AgentType::MockAgent => false, // MockAgent only works via ACP
         }
     }
@@ -648,6 +690,8 @@ impl AgentType {
             }
             // ah_core has no dedicated Amp variant yet; carry the name through.
             AgentType::Amp => ah_core::observed_events::AgentType::Unknown("Amp".to_string()),
+            // ah_core has no dedicated Cursor variant yet; carry the name through.
+            AgentType::Cursor => ah_core::observed_events::AgentType::Unknown("Cursor".to_string()),
             AgentType::MockAgent => ah_core::observed_events::AgentType::MockAgent,
         }
     }
@@ -725,6 +769,15 @@ impl AgentType {
                 supports_thinking: false,
                 // The amp backend accepts any Bearer token (auth-bypass user); no
                 // real Sourcegraph auth is required against the mock proxy.
+                requires_auth: false,
+                preferred_api_style: crate::config_gen::ApiStyle::OpenAi,
+                supports_multimodal: false,
+            },
+            AgentType::Cursor => AgentCapabilities {
+                supports_thinking: false,
+                // File-credentials + CURSOR_AUTH_TOKEN pass cursor's auth gate
+                // against the connect-redirected cursor_proto mock; no real Cursor
+                // auth is required.
                 requires_auth: false,
                 preferred_api_style: crate::config_gen::ApiStyle::OpenAi,
                 supports_multimodal: false,
@@ -1037,6 +1090,9 @@ pub fn get_agent_behavior(agent_type: AgentType) -> Box<dyn AgentBehavior> {
         // Amp is exercised only through its native TUI here (RA-Amp); the generic
         // behavior is sufficient for that path.
         AgentType::Amp => Box::new(OpenCodeBehavior),
+        // Cursor is exercised only through its native TUI here (RA-Cursor); the
+        // generic behavior is sufficient for that path.
+        AgentType::Cursor => Box::new(OpenCodeBehavior),
         AgentType::MockAgent => Box::new(MockAgentBehavior),
     }
 }

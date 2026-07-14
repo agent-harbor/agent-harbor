@@ -442,4 +442,16 @@ pub trait FsSnapshotProvider: Send + Sync {
 
     /// Cleanup/destroy any resources created by this provider (workspaces, mounts).
     fn cleanup(&self, token: &str) -> Result<()>;
+
+    /// Transfer cleanup ownership of a prepared workspace to the caller.
+    ///
+    /// Providers that automatically reclaim live workspaces when dropped must
+    /// override this hook and disarm that in-process safety net. The returned
+    /// cleanup token remains responsible for explicit, potentially
+    /// cross-process teardown. Providers without drop-based cleanup need no
+    /// special handling.
+    fn release_cleanup_ownership(&self, token: &str) -> Result<()> {
+        let _ = token;
+        Ok(())
+    }
 }

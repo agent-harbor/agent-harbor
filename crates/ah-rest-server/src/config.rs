@@ -390,6 +390,16 @@ pub struct ServerConfig {
     /// Production deployments MUST leave this `false`.
     pub allow_insecure_platform_urls: bool,
 
+    /// Compatibility escape hatch for pre-encryption chat install
+    /// metadata that still contains plaintext OAuth token fields.
+    ///
+    /// Defaults to `false`: production dispatch paths must require the
+    /// `*_enc_nonce` / `*_enc_ciphertext` envelope fields and ignore
+    /// plaintext-only sensitive fields. Tests that intentionally exercise
+    /// old fixture rows may opt in explicitly while the fixtures are
+    /// migrated.
+    pub allow_plaintext_oauth_metadata_tokens: bool,
+
     /// Linear-Channel M2: OAuth client id of the registered AH Linear
     /// app.  `None` disables the install + user-binding OAuth flows
     /// (the install handler returns 501).
@@ -615,6 +625,7 @@ impl Default for ServerConfig {
             gitlab_user_oauth_redirect_uri:
                 "https://example.test/api/v1/chat/gitlab/user-oauth-callback".to_string(),
             allow_insecure_platform_urls: false,
+            allow_plaintext_oauth_metadata_tokens: false,
             // Linear-Channel M2.
             linear_oauth_client_id: Some("test-linear-client-id".to_string()),
             linear_oauth_client_secret: Some("test-linear-client-secret".to_string()),

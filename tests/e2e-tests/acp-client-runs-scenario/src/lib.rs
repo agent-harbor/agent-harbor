@@ -71,6 +71,7 @@ pub mod filesystem;
 pub mod fs_verification;
 pub mod full_stack_orchestrator;
 pub mod harness_matrix;
+pub mod install_version;
 pub mod local_task_harness;
 pub mod matcher;
 pub mod matrix_runner;
@@ -91,6 +92,7 @@ pub mod test_filesystem_detection;
 pub mod test_harness;
 pub mod test_template;
 pub mod timing_analyzer;
+pub mod version_matrix;
 pub mod workspace_binaries;
 
 use std::path::{Path, PathBuf};

@@ -68,6 +68,7 @@
         "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
         "winfsp-sys-0.12.1+winfsp-2.1" = "sha256-VOLbODev2ccxklcip7uWycs9Uaqr7D/tXl45ipUliH0=";
         "detours-rs-0.2.0" = "sha256-q3imMpjXKVRw17mzYB4s0lBtZpFwfoU5GobQdGNZJRs=";
+        "sqlx-core-0.8.0" = "sha256-HRYwLdNfuRoaQJrXlKZyvjV5aK+LD0ffhxrT2Bu/tvM=";
       };
 
       # nixpkgs renamed this package from `claude-code-acp` to
@@ -826,17 +827,10 @@
         let
           ah-lib-path = ../ah-lib;
 
-          # M3: Hard runtime dependencies for computer-use features (Linux only)
-          computerUseHardDeps = pkgs.lib.optionals isLinux [
-            pkgs.sway # Headless Wayland compositor for desktop sessions
-            pkgs.cage # Fallback wlroots compositor
-            pkgs.wayland-utils # wayland-info for debugging
-            pkgs.at-spi2-core # AT-SPI2 accessibility bus
-            pkgs.at-spi2-atk # ATK bridge for AT-SPI2
-            pkgs.rustdesk # Remote desktop (--allow-desktop-sharing)
-            pkgs.ffmpeg-full # Video recording / streaming
-            pkgs.tesseract # OCR engine
-          ];
+          # M3: Hard runtime dependencies for computer-use features. Keep this
+          # aligned with the devshell and devcontainer base so `ah desktop`
+          # works from the production package without ad hoc host installs.
+          computerUseHardDeps = config.legacyPackages.computerUseRuntimes or [ ];
 
           # Linux VM session runtime tools. The QEMU backend shells out to these
           # programs when importing images, creating NoCloud seeds, and moving
@@ -1935,6 +1929,12 @@
           for bin in codex codex-acp claude-code-acp; do
             test -x "${ai-coding-agents}/bin/$bin"
           done
+          touch "$out"
+        '';
+      }
+      // lib.optionalAttrs isLinux {
+        ah-platform-access-point-package = pkgs.runCommand "ah-platform-access-point-package-check" { } ''
+          test -x "${ah-platform-access-point-binary}/bin/ah-platform-access-point"
           touch "$out"
         '';
       };

@@ -19,6 +19,7 @@ pub mod event_spool;
 pub mod executor_epoch;
 pub mod executor_features;
 pub mod executor_gateways;
+pub mod hook_consent;
 pub mod image_gc_reconciliation;
 pub mod instance_leases;
 pub mod migrations;
@@ -143,6 +144,11 @@ pub use resource_intents::{
     BranchRecord, ResourceIntent, ResourceIntentPlan, ResourceIntentState, ResourceIntentStore,
     ResourceProvider,
 };
+
+/// Persisted per-command consent records for untrusted `[branch]` lifecycle
+/// hooks (M17): a repo/repo-user hook is consent-gated, the consent is durable
+/// so it is not re-prompted, and a changed command text re-prompts.
+pub use hook_consent::{HookConsentRecord, HookConsentStore, hash_command_text};
 
 /// Independent safety-action store (Durable-Execution-State-and-HA M8 §4):
 /// the emergency ledger that keeps stop/terminate available during a Postgres

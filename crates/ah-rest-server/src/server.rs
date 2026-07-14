@@ -570,6 +570,23 @@ impl Server {
             // Manager-facing TaskOrchestrationSDK discovery
             .route("/sdk", get(handlers::sdk::discover_sdk))
             // Task management
+            // Extras management (EX5) — list/info/add/remove/install/publish
+            .route(
+                "/extras",
+                get(handlers::extras::list_extras).post(handlers::extras::add_extra),
+            )
+            .route(
+                "/extras/:name",
+                get(handlers::extras::get_extra).delete(handlers::extras::remove_extra),
+            )
+            .route("/extras/install", post(handlers::extras::install_extra))
+            .route("/extras/publish", post(handlers::extras::publish_extra))
+            // Marketplace catalog browse (D10) — enumerate a registry's
+            // published Extras + their declared-capability audit surface.
+            .route(
+                "/marketplace/extras",
+                get(handlers::extras::browse_marketplace),
+            )
             // POST /tasks - create a simple task (single session) or long-horizon task (with loop_type)
             .route("/tasks", post(handlers::tasks::create_task))
             // GET /tasks - list tasks with optional filtering
@@ -1444,13 +1461,15 @@ impl Server {
             // GitLab-Channel M2: OAuth install + GAT registration +
             // Sign-in-with-GitLab user-binding endpoints.  Install
             // captures per-tenant (client_id, client_secret, base_url)
-            // up-front via query parameters; the callback exchanges
-            // the code, fetches the admin's user record, and inserts
-            // a `chat_org_installs` row.  The GAT POST validates the
-            // token against `/api/v4/user` and stores it.
+            // up-front via a POST body so the client secret never
+            // appears in URL logs; the callback exchanges the code,
+            // fetches the admin's user record, and inserts a
+            // `chat_org_installs` row.  The GAT POST validates the token
+            // against `/api/v4/user` and stores it.
             .route(
                 "/chat/gitlab/install",
-                get(handlers::gitlab_oauth::install_redirect),
+                get(handlers::gitlab_oauth::install_redirect_get)
+                    .post(handlers::gitlab_oauth::install_redirect),
             )
             .route(
                 "/chat/gitlab/oauth-callback",

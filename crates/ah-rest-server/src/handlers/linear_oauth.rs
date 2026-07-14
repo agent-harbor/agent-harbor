@@ -245,10 +245,16 @@ pub async fn install_callback(
         .await
         .map_err(|e| ServerError::Internal(format!("token response decode: {e}")))?;
     if let Some(err) = parsed.error.as_deref() {
-        return Err(ServerError::BadRequest(format!(
-            "Linear OAuth returned error '{err}': {}",
-            parsed.error_description.as_deref().unwrap_or("(no description)")
-        )));
+        tracing::warn!(
+            target: "ah_audit",
+            event = "linear_oauth_error",
+            oauth_error = %err,
+            oauth_error_description = ?parsed.error_description,
+            "Linear OAuth token exchange returned an upstream error"
+        );
+        return Err(ServerError::BadRequest(
+            "Linear OAuth authorization failed".to_string(),
+        ));
     }
     let access_token = parsed.access_token.clone().ok_or_else(|| {
         ServerError::Internal("Linear OAuth response missing access_token".to_string())
@@ -452,10 +458,16 @@ pub async fn user_oauth_callback(
         .await
         .map_err(|e| ServerError::Internal(format!("token response decode: {e}")))?;
     if let Some(err) = parsed.error.as_deref() {
-        return Err(ServerError::BadRequest(format!(
-            "Linear OAuth returned error '{err}': {}",
-            parsed.error_description.as_deref().unwrap_or("(no description)")
-        )));
+        tracing::warn!(
+            target: "ah_audit",
+            event = "linear_user_oauth_error",
+            oauth_error = %err,
+            oauth_error_description = ?parsed.error_description,
+            "Linear user OAuth token exchange returned an upstream error"
+        );
+        return Err(ServerError::BadRequest(
+            "Linear OAuth authorization failed".to_string(),
+        ));
     }
     let access_token = parsed.access_token.ok_or_else(|| {
         ServerError::Internal("Linear OAuth response missing access_token".to_string())

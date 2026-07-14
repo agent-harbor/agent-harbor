@@ -74,6 +74,11 @@ pub enum SessionUpdate {
     /// agents. See: https://github.com/agentclientprotocol/agent-client-protocol
     #[cfg(feature = "unstable")]
     ConfigOptionUpdate(ConfigOptionUpdate),
+    /// Session metadata such as its generated title has changed.
+    ///
+    /// Added to the stable ACP schema in 0.12 and emitted by
+    /// `claude-agent-acp` 0.52 after a turn becomes idle.
+    SessionInfoUpdate(SessionInfoUpdate),
 
     /// Per-turn token usage update.
     ///
@@ -131,6 +136,25 @@ pub struct ConfigOptionUpdate {
     pub config_options: Vec<SessionConfigOption>,
     /// Extension point for implementations.
     #[serde(skip_serializing_if = "Option::is_none", rename = "_meta")]
+    pub meta: Option<serde_json::Value>,
+}
+
+/// A partial update to user-visible session metadata.
+///
+/// Newer agents may emit only one of these fields. This compatibility schema
+/// intentionally accepts that wire format while the workspace remains on its
+/// customized ACP 0.4 SDK fork.
+#[derive(Default, Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionInfoUpdate {
+    /// Human-readable title generated for the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// ISO 8601 timestamp of the last session activity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    /// Extension point for implementations.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "_meta")]
     pub meta: Option<serde_json::Value>,
 }
 
@@ -813,5 +837,27 @@ mod tests {
         );
         assert_eq!(options[1].value.0.as_ref(), "gpt-5.1");
         assert_eq!(options[1].name, "GPT-5.1");
+    }
+
+    #[test]
+    fn deserializes_session_info_update_notification() {
+        let notification: SessionNotification = serde_json::from_value(serde_json::json!({
+            "sessionId": "session-1",
+            "update": {
+                "sessionUpdate": "session_info_update",
+                "title": "Fix the test suite",
+                "updatedAt": "2026-07-12T04:00:00Z",
+                "_meta": {"source": "claude-agent-acp"}
+            }
+        }))
+        .expect("session_info_update should deserialize");
+
+        let SessionUpdate::SessionInfoUpdate(update) = notification.update else {
+            panic!("expected session info update");
+        };
+
+        assert_eq!(update.title.as_deref(), Some("Fix the test suite"));
+        assert_eq!(update.updated_at.as_deref(), Some("2026-07-12T04:00:00Z"));
+        assert_eq!(update.meta.unwrap()["source"], "claude-agent-acp");
     }
 }

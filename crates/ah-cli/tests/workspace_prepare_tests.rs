@@ -1,7 +1,11 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Integration tests for `ah agent workspace prepare` command.
+//! Integration tests for `ah branch create` local provisioning (M17).
+//!
+//! These exercise the provider-agnostic `ah branch create` that superseded the
+//! removed `ah agent workspace prepare`; the emitted JSON/human contract is
+//! byte-compatible (plus `branch_id`).
 //!
 //! These tests verify the workspace preparation functionality including:
 //! - In-place mode (no isolation)
@@ -14,10 +18,10 @@ use std::process::{Command, Output};
 
 use tempfile::TempDir;
 
-/// Helper to run `ah agent workspace prepare` with given arguments.
+/// Helper to run `ah branch create` (the M17 successor) with given arguments.
 fn run_workspace_prepare(args: &[&str], cwd: Option<&PathBuf>) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ah"));
-    cmd.args(["agent", "workspace", "prepare"]);
+    cmd.args(["branch", "create"]);
     cmd.args(args);
 
     if let Some(dir) = cwd {
@@ -266,9 +270,8 @@ fn test_workspace_prepare_from_clean_starting_point_restores_persisted_record() 
 
     let prepare = run_ah_with_home(
         &[
-            "agent",
-            "workspace",
-            "prepare",
+            "branch",
+            "create",
             "--working-copy",
             "worktree",
             "--fs-snapshots",

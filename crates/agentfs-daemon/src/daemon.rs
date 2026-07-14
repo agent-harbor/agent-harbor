@@ -784,13 +784,45 @@ impl AgentFsDaemon {
         Ok(daemon_instance)
     }
 
-    /// Create a new daemon instance with backstore configuration
+    /// Create a new daemon instance with backstore configuration.
+    ///
+    /// Convenience wrapper around
+    /// [`AgentFsDaemon::new_with_backstore_and_policy`] with an empty
+    /// overlay-cache list, preserved for downstream call sites that
+    /// don't yet forward the sandbox launcher's `--overlay` set.
     pub fn new_with_backstore(
+        lower_dir: Option<PathBuf>,
+        upper_dir: Option<PathBuf>,
+        work_dir: Option<PathBuf>,
+        backstore_mode: agentfs_core::config::BackstoreMode,
+        owner_override: Option<(u32, u32)>,
+    ) -> FsResult<Self> {
+        Self::new_with_backstore_and_policy(
+            lower_dir,
+            upper_dir,
+            work_dir,
+            backstore_mode,
+            owner_override,
+            Vec::new(),
+        )
+    }
+
+    /// Create a new daemon instance with backstore configuration and an
+    /// explicit spec §5.2 `--overlay` list.  Overlay entries populate
+    /// the host-level `PathPolicyConfig.overlay_paths` so
+    /// `classify_path` returns `OverlayBackedCache` for them —
+    /// enabling `fd_open_windows_resolve`'s per-category routing (reads
+    /// from host cache with copy-up on write into the session
+    /// backstore).  See
+    /// `specs/Public/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`
+    /// M2 for the end-to-end contract.
+    pub fn new_with_backstore_and_policy(
         lower_dir: Option<PathBuf>,
         _upper_dir: Option<PathBuf>,
         _work_dir: Option<PathBuf>,
         backstore_mode: agentfs_core::config::BackstoreMode,
         owner_override: Option<(u32, u32)>,
+        overlay_paths: Vec<PathBuf>,
     ) -> FsResult<Self> {
         let (owner_uid, owner_gid) =
             owner_override.unwrap_or_else(|| (Self::effective_uid(), Self::effective_gid()));
@@ -827,6 +859,7 @@ impl AgentFsDaemon {
                         workspace_roots: vec![lower],
                         // Allow writes to temp directories (needed for tests and general usage)
                         writable_carveouts: default_writable_carveouts(),
+                        overlay_paths: overlay_paths.clone(),
                         ..Default::default()
                     },
                 },
@@ -847,6 +880,22 @@ impl AgentFsDaemon {
                     enforce_posix_permissions: true,
                     default_uid: owner_uid,
                     default_gid: owner_gid,
+                    ..Default::default()
+                },
+                overlay: agentfs_core::config::OverlayConfig {
+                    // The daemon still needs an overlay config even
+                    // without a lower_root so that overlay-cache paths
+                    // fed by the launcher's `--overlay` list are
+                    // reachable via `classify_path`.  Enable stays off
+                    // when there are no overlay paths — the
+                    // pre-overlay-plumbing behavior is preserved for
+                    // callers that don't pass any.
+                    enabled: !overlay_paths.is_empty(),
+                    lower_root: None,
+                    path_policy: agentfs_core::config::PathPolicyConfig {
+                        overlay_paths: overlay_paths.clone(),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
                 backstore: backstore_mode,

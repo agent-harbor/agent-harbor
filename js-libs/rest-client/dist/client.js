@@ -3422,6 +3422,93 @@ export class ApiClient {
         });
     }
     // ===========================================================================
+    // Extras Management (EX5 — `/api/v1/extras`)
+    // ===========================================================================
+    /**
+     * Lists the effective default Extra set plus the installed store.
+     *
+     * Backed by `GET /api/v1/extras`. The `default` list is the layered set after
+     * the monotonic policy floor; `installed` is the local store; `clamped` names
+     * privileged grants the policy floor clamped.
+     *
+     * @returns The effective default set and installed store
+     */
+    async listExtras() {
+        return this.request('/extras');
+    }
+    /**
+     * Gets an Extra's parsed manifest summary (capability audit surface).
+     *
+     * Backed by `GET /api/v1/extras/{name}`.
+     *
+     * @param name - The Extra name
+     * @returns The Extra's manifest summary
+     */
+    async getExtra(name) {
+        return this.request(`/extras/${encodeURIComponent(name)}`);
+    }
+    /**
+     * Adds an Extra to the `[extras] default` set at the chosen scope.
+     *
+     * Backed by `POST /api/v1/extras`. The scope defaults to `user` server-side.
+     *
+     * @param request - The Extra reference plus optional scope/source
+     * @returns The mutation result, including any policy-floor warning
+     */
+    async addExtra(request) {
+        return this.request('/extras', {
+            method: 'POST',
+            body: JSON.stringify(request),
+        });
+    }
+    /**
+     * Removes an Extra from the `[extras] default` set at the chosen scope.
+     *
+     * Backed by `DELETE /api/v1/extras/{name}`. Pass `purge` to also delete the
+     * Extra's files from the local store.
+     *
+     * @param name - The Extra name to remove
+     * @param options - Optional scope (`user` default) and purge flag
+     * @returns The mutation result
+     */
+    async removeExtra(name, options) {
+        const searchParams = new URLSearchParams();
+        if (options?.scope)
+            searchParams.set('scope', options.scope);
+        if (options?.purge)
+            searchParams.set('purge', 'true');
+        const query = searchParams.toString();
+        return this.request(`/extras/${encodeURIComponent(name)}${query ? `?${query}` : ''}`, {
+            method: 'DELETE',
+        });
+    }
+    // ===========================================================================
+    // Marketplace Catalog Browse (D10 — `/api/v1/marketplace/extras`)
+    // ===========================================================================
+    /**
+     * Browses the Extras PUBLISHED in a Marketplace registry — the registry
+     * catalog counterpart to {@link listExtras} (which lists the local store).
+     *
+     * Backed by `GET /api/v1/marketplace/extras`. Each returned Extra carries its
+     * available versions, publisher id, and the latest version's declared
+     * capability-audit surface (MCP hosts, credential scopes, plugins) so the
+     * surface can be reviewed before install.
+     *
+     * @param options - Optional `registry` root to browse (defaults to the
+     *   server's workspace `.ah/org/extras`) and a `q` search term matched against
+     *   each Extra's name + description.
+     * @returns The published-Extra catalog for the browsed registry
+     */
+    async browseMarketplace(options) {
+        const searchParams = new URLSearchParams();
+        if (options?.registry)
+            searchParams.set('registry', options.registry);
+        if (options?.q)
+            searchParams.set('q', options.q);
+        const query = searchParams.toString();
+        return this.request(`/marketplace/extras${query ? `?${query}` : ''}`);
+    }
+    // ===========================================================================
     // Sudo Broker Approvals (M5/M6 — Configurable Sudo Broker)
     // ===========================================================================
     /**

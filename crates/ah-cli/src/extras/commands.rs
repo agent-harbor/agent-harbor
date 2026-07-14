@@ -1,0 +1,568 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `ah extras <SUBCOMMAND>` — manage Extras and the declared/default set.
+//!
+//! Thin argv + rendering layer over [`ah_extras::manage`], which holds the
+//! shared (CLI + REST) logic.
+#![allow(clippy::disallowed_methods)] // CLI is allowed to print to stdout/stderr
+
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, bail};
+use clap::{Args, Subcommand, ValueEnum};
+use serde_json::json;
+
+use ah_extras::manage::{self, ExtrasScope, MutationOutcome, TrustPolicy};
+use ah_extras::{ExtraRef, OrgContext, PublisherIdentity, RevocationList, load_extra};
+
+use crate::config::ConfigResult;
+
+/// Resolve the install-time trust policy from the merged `[extras.trust]`
+/// config (EX7), falling back to the engine default (`warn` on unsigned).
+fn trust_policy(config: &ConfigResult) -> TrustPolicy {
+    let trust = config.config.extras().and_then(|e| e.trust());
+    TrustPolicy::from_tokens(
+        trust.and_then(|t| t.unsigned).map(|u| u.as_token()),
+        trust.and_then(|t| t.require_signature),
+    )
+}
+
+/// Confirm-before-install gate (EX7). A local `--from` source is UNSIGNED; when
+/// it is also **privileged** (grants secret/MCP/plugin access) and the trust
+/// policy would `warn`, require explicit approval: `--yes`, or an interactive
+/// "yes". A `refuse` policy is left to fail closed in the service; an `allow`
+/// policy installs silently. Non-interactive contexts without `--yes` defer to
+/// the policy (the deterministic path), never blocking on a prompt.
+fn confirm_unsigned_install(
+    name: &str,
+    from: &Path,
+    policy: &TrustPolicy,
+    yes: bool,
+) -> Result<()> {
+    if yes {
+        return Ok(());
+    }
+    // Unknown/unloadable source is treated as privileged (fail-safe).
+    let privileged = load_extra(from).map(|e| e.is_privileged()).unwrap_or(true);
+    if !privileged {
+        return Ok(());
+    }
+    match policy.enforce(false, name) {
+        // `allow` installs silently; `refuse` is failed closed downstream with a
+        // clear error — neither needs a confirmation prompt.
+        Ok(None) | Err(_) => Ok(()),
+        // `warn`: confirm interactively; defer to the policy otherwise.
+        Ok(Some(_)) => {
+            if std::io::stdin().is_terminal() {
+                eprint!(
+                    "Extra '{name}' is PRIVILEGED (grants secret/MCP/plugin access) and is being \
+                     installed from an UNSIGNED source. Install anyway? [y/N] "
+                );
+                std::io::stderr().flush().ok();
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                    bail!("aborted: install of unsigned privileged Extra '{name}' not confirmed");
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// `ah extras revoke <NAME@VERSION>` — record a revocation so the version is
+/// refused at install (registry `revocations.toml`) and at launch (the local
+/// store's `revocations.toml`).
+fn revoke(
+    spec: &str,
+    marketplace: Option<&Path>,
+    reason: Option<String>,
+    json: bool,
+) -> Result<()> {
+    let reference: ExtraRef = spec
+        .parse()
+        .map_err(|err| anyhow::anyhow!("invalid Extra reference '{spec}': {err}"))?;
+    let version = reference.version.clone().ok_or_else(|| {
+        anyhow::anyhow!("revoke requires a pinned version: `ah extras revoke <NAME@VERSION>`")
+    })?;
+    let dir = marketplace.map(PathBuf::from).unwrap_or_else(ah_extras::extras_store_root);
+    let list = RevocationList::revoke_and_save(&dir, &reference.name, &version, None, reason)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "revoked": format!("{}@{}", reference.name, version),
+                "revocationsFile": dir.join(ah_extras::revocation::REVOCATIONS_FILE).display().to_string(),
+                "total": list.revocations.len(),
+            }))?
+        );
+    } else {
+        println!(
+            "Revoked '{}@{}'. It will be refused at install and at launch.",
+            reference.name, version
+        );
+        println!(
+            "  recorded in: {}",
+            dir.join(ah_extras::revocation::REVOCATIONS_FILE).display()
+        );
+    }
+    Ok(())
+}
+
+/// The config scope an `add`/`remove` edits, as a clap `ValueEnum`. Maps to the
+/// crate-shared [`ExtrasScope`]; the workspace scopes (`repo`/`repo-user`) are
+/// untrusted and surface the EX3 policy floor.
+#[derive(Debug, Clone, Copy, ValueEnum, Default)]
+pub enum ScopeArg {
+    /// The per-user config (`$AH_HOME/config.toml`) — the default.
+    #[default]
+    User,
+    /// The repository config (`.agents/config.toml`) — untrusted (policy floor).
+    Repo,
+    /// The per-user repository config (`.agents/config.user.toml`) — untrusted.
+    RepoUser,
+}
+
+impl From<ScopeArg> for ExtrasScope {
+    fn from(scope: ScopeArg) -> Self {
+        match scope {
+            ScopeArg::User => ExtrasScope::User,
+            ScopeArg::Repo => ExtrasScope::Repo,
+            ScopeArg::RepoUser => ExtrasScope::RepoUser,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ExtrasArgs {
+    /// Emit JSON instead of human output
+    #[arg(long)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: ExtrasCommands,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum ExtrasCommands {
+    /// List available and default-enabled Extras (by scope).
+    List,
+    /// Show an Extra's manifest: skills, MCP servers, plugins, required
+    /// credentials, declared capabilities.
+    Info {
+        /// The Extra name (as stored under `$AH_HOME/extras/<name>`).
+        name: String,
+    },
+    /// Add an Extra to the default set at the chosen scope. `--from <PATH>`
+    /// adds from a local file/directory (the primitive the Marketplace install
+    /// reduces to).
+    Add {
+        /// The Extra name to add to the default set.
+        name: String,
+        /// Add the Extra from this local file/directory (the add-from-file
+        /// primitive). When omitted, `<NAME>` must already exist in the store.
+        #[arg(long)]
+        from: Option<PathBuf>,
+        /// The config scope to edit (default: user).
+        #[arg(long, value_enum, default_value_t = ScopeArg::User)]
+        scope: ScopeArg,
+        /// Skip the interactive confirm-before-install prompt for a privileged /
+        /// unsigned Extra (required in non-interactive contexts to auto-approve).
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Remove an Extra from the default set at the chosen scope.
+    Remove {
+        /// The Extra name to remove from the default set.
+        name: String,
+        /// The config scope to edit (default: user).
+        #[arg(long, value_enum, default_value_t = ScopeArg::User)]
+        scope: ScopeArg,
+        /// Also delete the Extra's files from the local store.
+        #[arg(long)]
+        purge: bool,
+    },
+    /// Fetch a signed Extra from a registry, verify its signature, and add it
+    /// (reduces to add-from-file). `--marketplace <DIR>` fetches+verifies from a
+    /// signed registry root; `--from <PATH>` installs from a local source over
+    /// the same code path.
+    Install {
+        /// The Extra reference: `NAME` or `NAME@VERSION`.
+        spec: String,
+        /// Install from this local file/directory (the add-from-file path the
+        /// Marketplace install reduces to).
+        #[arg(long)]
+        from: Option<PathBuf>,
+        /// Fetch+verify from this signed registry root (a Marketplace mirror or
+        /// a `.ah/org/extras` directory). Overridable via `AH_EXTRAS_MARKETPLACE`.
+        #[arg(long)]
+        marketplace: Option<PathBuf>,
+        /// The config scope to edit (default: user).
+        #[arg(long, value_enum, default_value_t = ScopeArg::User)]
+        scope: ScopeArg,
+        /// Skip the interactive confirm-before-install prompt for a privileged /
+        /// unsigned Extra (required in non-interactive contexts to auto-approve).
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Revoke an Extra version in a registry: a compromised/withdrawn
+    /// `name@version` is recorded in the registry's `revocations.toml` and is
+    /// refused at install AND at launch. Also writes the local store's
+    /// `revocations.toml` (consulted at launch) unless `--marketplace` is given.
+    Revoke {
+        /// The Extra reference to revoke: `NAME@VERSION` (a bare `NAME` revokes
+        /// every version).
+        spec: String,
+        /// The registry root whose `revocations.toml` to edit. When omitted, the
+        /// local store root (`$AH_HOME/extras`) is edited (launch enforcement).
+        #[arg(long)]
+        marketplace: Option<PathBuf>,
+        /// A human-readable reason for the revocation (surfaced in the refusal).
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Publish an Extra: sign + version + content-address it and write the
+    /// artifact to a registry. An outward publish requires the
+    /// `publication.approve` grant; `--org-internal` publishes to the workspace's
+    /// `.ah/org/extras` set without it.
+    Publish {
+        /// The Extra directory to publish.
+        path: PathBuf,
+        /// Publish to the workspace's org-internal `.ah/org/extras` set (ungated)
+        /// instead of an outward Marketplace registry.
+        #[arg(long)]
+        org_internal: bool,
+        /// The outward registry root to publish into (required unless
+        /// `--org-internal`).
+        #[arg(long)]
+        marketplace: Option<PathBuf>,
+        /// The requesting person id (resolved against `.ah/org/org.toml` for the
+        /// `publication.approve` gate). Defaults to the OS user.
+        #[arg(long = "as")]
+        requester: Option<String>,
+    },
+}
+
+impl ExtrasArgs {
+    /// Execute the extras command set.
+    pub async fn run(self, config: &ConfigResult) -> Result<()> {
+        let json = self.json;
+        match self.command {
+            ExtrasCommands::List => list_extras(config, json),
+            ExtrasCommands::Info { name } => info_extra(&name, json),
+            ExtrasCommands::Add {
+                name,
+                from,
+                scope,
+                yes,
+            } => {
+                let policy = trust_policy(config);
+                // Confirm-before-install gate for a privileged / unsigned source.
+                if let Some(from) = from.as_deref() {
+                    confirm_unsigned_install(&name, from, &policy, yes)?;
+                }
+                let outcome = manage::add_extra(
+                    &config.paths,
+                    &name,
+                    from.as_deref(),
+                    scope.into(),
+                    &policy,
+                )?;
+                report_mutation(scope, &name, "added to", &outcome, json);
+                Ok(())
+            }
+            ExtrasCommands::Remove { name, scope, purge } => {
+                let default = manage::remove_extra(&config.paths, &name, scope.into(), purge)?;
+                report_mutation(
+                    scope,
+                    &name,
+                    "removed from",
+                    &MutationOutcome {
+                        default,
+                        floor_warning: None,
+                        trust_warning: None,
+                    },
+                    json,
+                );
+                Ok(())
+            }
+            ExtrasCommands::Install {
+                spec,
+                from,
+                marketplace,
+                scope,
+                yes,
+            } => {
+                let marketplace = marketplace
+                    .or_else(|| std::env::var_os("AH_EXTRAS_MARKETPLACE").map(PathBuf::from));
+                let policy = trust_policy(config);
+                // A local `--from` source is unsigned: gate it. A `--marketplace`
+                // source is signature-verified before install (trusted), so no
+                // confirm gate is needed there.
+                if let Some(from) = from.as_deref() {
+                    let name = ah_extras::store::ref_name(&spec);
+                    confirm_unsigned_install(&name, from, &policy, yes)?;
+                }
+                let outcome = manage::install_extra(
+                    &config.paths,
+                    &spec,
+                    from.as_deref(),
+                    scope.into(),
+                    marketplace.as_deref(),
+                    &policy,
+                )?;
+                report_mutation(scope, &spec, "installed and added to", &outcome, json);
+                Ok(())
+            }
+            ExtrasCommands::Revoke {
+                spec,
+                marketplace,
+                reason,
+            } => revoke(&spec, marketplace.as_deref(), reason, json),
+            ExtrasCommands::Publish {
+                path,
+                org_internal,
+                marketplace,
+                requester,
+            } => publish(
+                config,
+                &path,
+                org_internal,
+                marketplace.as_deref(),
+                requester,
+                json,
+            ),
+        }
+    }
+}
+
+/// Resolve the workspace repo root (where `.ah/org/` lives) from the config
+/// paths, falling back to the current directory.
+fn repo_root(config: &ConfigResult) -> PathBuf {
+    config
+        .paths
+        .repo
+        .as_deref()
+        .and_then(|p| p.parent().and_then(|a| a.parent()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+fn publish(
+    config: &ConfigResult,
+    path: &std::path::Path,
+    org_internal: bool,
+    marketplace: Option<&std::path::Path>,
+    requester: Option<String>,
+    json: bool,
+) -> Result<()> {
+    let repo_root = repo_root(config);
+    let requester = requester
+        .unwrap_or_else(|| std::env::var("USER").unwrap_or_else(|_| "local-developer".to_string()));
+    let org = OrgContext::load(&repo_root)?;
+    let publisher = PublisherIdentity::load_or_create(&ah_extras::extras_store_root(), &requester)?;
+
+    let (target, registry_root) = if org_internal {
+        (
+            manage::PublishTarget::OrgInternal,
+            repo_root.join(".ah/org/extras"),
+        )
+    } else {
+        let root = marketplace.map(PathBuf::from).ok_or_else(|| {
+            anyhow::anyhow!(
+                "outward publish requires `--marketplace <dir>` (or use `--org-internal`)"
+            )
+        })?;
+        (manage::PublishTarget::Outward, root)
+    };
+
+    let audit = ah_extras::audit::JsonlAuditSink::new(
+        ah_extras::extras_store_root().join("publish-audit.jsonl"),
+    );
+    let outcome = manage::publish_extra(
+        manage::PublishRequest {
+            path,
+            registry_root: &registry_root,
+            target,
+            requester: &requester,
+            org: &org,
+            publisher: &publisher,
+        },
+        &audit,
+    )?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "target": outcome.target,
+                "versionIdentity": outcome.version_identity.to_string(),
+                "artifactDir": outcome.artifact_dir.display().to_string(),
+            }))?
+        );
+    } else {
+        println!(
+            "Published '{}' ({}) to the {} registry at {}",
+            outcome.version_identity,
+            outcome.target,
+            outcome.target,
+            registry_root.display()
+        );
+        println!("  artifact: {}", outcome.artifact_dir.display());
+    }
+    Ok(())
+}
+
+fn list_extras(config: &ConfigResult, json: bool) -> Result<()> {
+    let set = manage::effective_default(&config.provenance);
+    let installed = manage::installed_extras();
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "default": set.effective,
+                "installed": installed,
+                "clamped": set.clamped,
+            }))?
+        );
+        return Ok(());
+    }
+
+    if set.effective.is_empty() {
+        println!("Default Extras (effective, after the policy floor): (none)");
+    } else {
+        println!("Default Extras (effective, after the policy floor):");
+        for reference in &set.effective {
+            println!("  - {reference}");
+        }
+    }
+    if !set.clamped.is_empty() {
+        println!();
+        println!("Clamped by the monotonic policy floor:");
+        for reason in &set.clamped {
+            println!("  ! {reason}");
+        }
+    }
+    println!();
+    if installed.is_empty() {
+        println!("Installed in the local store: (none)");
+    } else {
+        println!("Installed in the local store:");
+        for name in &installed {
+            println!("  - {name}");
+        }
+    }
+    Ok(())
+}
+
+fn info_extra(name: &str, json: bool) -> Result<()> {
+    let info = manage::extra_info(name)?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "name": info.name,
+                "version": info.version,
+                "description": info.description,
+                "privileged": info.privileged,
+                "content_address": info.content_address,
+                "skills": info.skills,
+                "mcp_servers": info.mcp_servers.iter().map(|m| json!({"name": m.name, "transport": m.transport, "url": m.url, "command": m.command})).collect::<Vec<_>>(),
+                "credentials": info.credentials.iter().map(|c| json!({"name": c.name, "kind": c.kind, "scopes": c.scopes, "inject_as": c.inject_as})).collect::<Vec<_>>(),
+                "plugins": info.plugins,
+            }))?
+        );
+        return Ok(());
+    }
+
+    println!("Extra: {} ({})", info.name, info.version);
+    println!("  {}", info.description);
+    println!(
+        "  privileged: {} (grants secret/MCP/plugin access → security-critical)",
+        info.privileged
+    );
+    if !info.skills.is_empty() {
+        println!("  skills:");
+        for skill in &info.skills {
+            println!("    - {skill}");
+        }
+    }
+    if !info.mcp_servers.is_empty() {
+        println!("  mcp servers (network egress / command surface):");
+        for server in &info.mcp_servers {
+            let detail = match (&server.url, &server.command) {
+                (Some(url), _) => format!(" → egress {url}"),
+                (None, Some(cmd)) => format!(" → runs `{cmd}`"),
+                (None, None) => String::new(),
+            };
+            println!("    - {} ({}){detail}", server.name, server.transport);
+        }
+    }
+    if !info.credentials.is_empty() {
+        println!("  required credentials (secret access):");
+        for cred in &info.credentials {
+            let scopes = if cred.scopes.is_empty() {
+                String::new()
+            } else {
+                format!(" scopes=[{}]", cred.scopes.join(", "))
+            };
+            println!(
+                "    - {} ({}) → {}{scopes}",
+                cred.name, cred.kind, cred.inject_as
+            );
+        }
+    }
+    if !info.plugins.is_empty() {
+        println!("  plugins:");
+        for plugin in &info.plugins {
+            println!("    - {plugin}");
+        }
+    }
+    Ok(())
+}
+
+fn report_mutation(
+    scope: ScopeArg,
+    reference: &str,
+    verb: &str,
+    outcome: &MutationOutcome,
+    json: bool,
+) {
+    let scope: ExtrasScope = scope.into();
+    if let Some(warning) = &outcome.trust_warning {
+        eprintln!("warning: {warning}");
+    }
+    if let Some(warning) = &outcome.floor_warning {
+        eprintln!("warning: {warning}");
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "scope": scope.as_str(),
+                "reference": reference,
+                "default": outcome.default,
+                "floorWarning": outcome.floor_warning,
+                "trustWarning": outcome.trust_warning,
+            }))
+            .unwrap_or_default()
+        );
+        return;
+    }
+    println!(
+        "Extra '{reference}' {verb} the [extras] default set at the {} scope.",
+        scope.as_str()
+    );
+    if outcome.default.is_empty() {
+        println!("  default set at this scope is now empty");
+    } else {
+        println!(
+            "  default set at this scope: {}",
+            outcome.default.join(", ")
+        );
+    }
+}

@@ -33,17 +33,20 @@ use ah_agents::{
     AcquisitionOptions, claude::ClaudeAgent, codex::CodexAgent, cursor::CursorAgent,
     gemini::GeminiAgent,
 };
+use ah_ampa_ui_adapter_sdk::{BrowserPrimitive, Primitive};
 use ah_credentials::{
     Account, AccountRegistry, AccountStatus, AgentSoftware, CredentialsConfig,
     storage::read_account_credentials,
 };
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use crossterm::style::Stylize;
 use serde_json::{Value, json};
 use std::io::Write;
 
-use crate::credentials::refresh_adapter::{RefreshMode, adapter_for_agent};
+use crate::credentials::refresh_adapter::{
+    LoginInput, RefreshMode, adapter_for_agent, service_adapter,
+};
 use crate::credentials::web_reauth;
 
 /// Resolve the vault passphrase: explicit flag → `AH_VAULT_PASSPHRASE` → prompt.
@@ -292,6 +295,135 @@ fn report_refresh(
                 version
             );
         }
+    }
+    Ok(())
+}
+
+// =============================================================================
+// Service-keyed refresh — `ah credentials refresh --service <svc>` (EX1 / D7).
+// =============================================================================
+
+/// Outcome of refreshing a **named service credential** (EX1): the vault object
+/// id the freshly minted secret was sealed under, plus its `(name, service)`.
+#[derive(Debug, Clone)]
+pub struct ServiceRefreshReport {
+    /// The service-credential name (e.g. `figma-pat`).
+    pub name: String,
+    /// The service it belongs to (e.g. `figma`).
+    pub service: String,
+    /// The sealed vault object id ([`ah_vault::svc_object_id`]).
+    pub object_id: String,
+}
+
+/// Drive a **service's** provider login through an injectable AMPA [`Primitive`]
+/// to mint a fresh secret, then seal it back into the vault via
+/// [`ah_vault::Vault::seal_service_credential`] — the EX1 `(name, service)`
+/// path. This is the service-keyed analogue of [`run_refresh`], generalizing the
+/// agent-login refresh to a named service credential (Extras §"Credential
+/// Integration"; the Figma PAT is the first).
+///
+/// The `primitive` argument is the **injectable seam**: production binds the real
+/// `ah browser`/`ah desktop` primitive over the profile's session (see
+/// [`run_service_refresh`]), while the deterministic tests inject a mock login
+/// page. The navigate→type→click→eval driving logic (shared with the agent-login
+/// adapters via [`crate::credentials::refresh_adapter`]) and the vault write-back
+/// are identical for both — no test-only special case in production code.
+pub async fn refresh_service_credential_via_primitive(
+    config: &CredentialsConfig,
+    primitive: &dyn Primitive,
+    service: &str,
+    name: &str,
+    bound_profile: &str,
+    input: &LoginInput,
+    vault_passphrase: Option<&str>,
+) -> Result<ServiceRefreshReport> {
+    let adapter = service_adapter(service)
+        .ok_or_else(|| anyhow!("service '{service}' has no refreshable provider-login flow"))?;
+
+    // Mint the fresh secret by driving the provider login through the primitive.
+    let minted = adapter
+        .extract_via_primitive(primitive, bound_profile, input)
+        .await
+        .with_context(|| format!("drive {service} provider login to mint a fresh credential"))?;
+    let plaintext = serde_json::to_vec(&minted).context("serialize minted service credential")?;
+
+    // Write the minted secret back into the vault (the EX1 seal path).
+    let credentials_dir = config
+        .storage_dir()
+        .map_err(|e| anyhow!("resolve credentials storage dir: {e}"))?;
+    let mut vault = ah_vault::Vault::open(&credentials_dir);
+    if !vault.is_initialized() {
+        bail!(
+            "no vault on this device (run `ah login` first); service credentials require an enrolled vault"
+        );
+    }
+    let pass = resolve_vault_passphrase(vault_passphrase)?;
+    vault.unlock(&pass).context("unlock vault for service refresh")?;
+    let object_id = vault
+        .seal_service_credential(name, service, &plaintext)
+        .with_context(|| format!("seal refreshed service credential '{name}' for '{service}'"))?;
+
+    Ok(ServiceRefreshReport {
+        name: name.to_string(),
+        service: service.to_string(),
+        object_id,
+    })
+}
+
+/// `ah credentials refresh --service <svc> --credential <name>`.
+///
+/// Production seam: bind the **real** browser primitive
+/// ([`BrowserPrimitive`], backed by an `ah browser`/`ah desktop` session over
+/// the Agent Harbor browser profile) and drive the service's provider login
+/// through it, then seal the minted secret into the vault. The deterministic
+/// tests exercise the same logic through
+/// [`refresh_service_credential_via_primitive`] with an injected mock login
+/// page — the only difference is which [`Primitive`] backs the flow.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_service_refresh(
+    config: &CredentialsConfig,
+    service: &str,
+    name: &str,
+    browser_profile: &str,
+    input: LoginInput,
+    vault_passphrase: Option<&str>,
+    json: bool,
+) -> Result<()> {
+    // The real `ah browser` primitive is bound to the profile's session handle;
+    // in this CLI build it drives the live browser runtime (the same runtime the
+    // agent-login `refresh --method web` flow routes through an AH profile).
+    let primitive = BrowserPrimitive::new(browser_profile.to_string());
+    let report = refresh_service_credential_via_primitive(
+        config,
+        &primitive,
+        service,
+        name,
+        browser_profile,
+        &input,
+        vault_passphrase,
+    )
+    .await?;
+    report_service_refresh(&report, json)
+}
+
+fn report_service_refresh(report: &ServiceRefreshReport, json: bool) -> Result<()> {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "action": "refreshed",
+                "name": report.name,
+                "service": report.service,
+                "object_id": report.object_id,
+            }))?
+        );
+    } else {
+        println!(
+            "Refreshed service credential '{}' for service '{}' into the vault [{}].",
+            report.name.as_str().green(),
+            report.service.as_str().green(),
+            report.object_id
+        );
     }
     Ok(())
 }

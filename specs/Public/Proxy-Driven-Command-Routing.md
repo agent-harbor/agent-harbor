@@ -13,7 +13,7 @@ last_updated: 2026-07-08
 Agent Harbor's SSH-remote (in-place) sessions run a coding agent locally while
 forwarding **its declared tool commands** to a remote host, so file edits and
 command side effects land on the real remote filesystem. The mechanism that
-decides *which* of an agent's many `exec`/`posix_spawn` calls to forward is a
+decides _which_ of an agent's many `exec`/`posix_spawn` calls to forward is a
 **per-command allowlist**: the command-trace shim (`LD_PRELOAD`) rewrites an exec
 into `ah agent record --passthrough …` (routed to the remote command-exec
 daemon) **only** when the rendered command matches an allowlist entry; every other
@@ -22,7 +22,7 @@ exec runs locally.
 Today the allowlist exists only on the **ACP** path, populated by the ACP client
 from `session/update` / `session/request_permission` frames. Agents driven over
 their **native TUI** (no ACP) instead use "route-everything" passthrough, which
-forwards *every* exec — including the agent's own launch machinery. That breaks a
+forwards _every_ exec — including the agent's own launch machinery. That breaks a
 class of agents (see [Motivation](#motivation)).
 
 This spec generalizes the allowlist so it is **sourced from the LLM API proxy**
@@ -37,7 +37,7 @@ race.
 Related specs: [Command-Execution-Tracing.md](Command-Execution-Tracing.md) (the
 shim/proto/server), [LLM-Request-Capture.md](LLM-Request-Capture.md) (the MITM +
 `tool_use` extraction), [AHR-Event-Fusion.md](AHR-Event-Fusion.md) (the proxy's
-`ExpectedEvent`/`tool_use_id` — the *earliest* observation, which this design
+`ExpectedEvent`/`tool_use_id` — the _earliest_ observation, which this design
 reuses to drive routing, not just snapshot correlation), and
 [SSH-Remote-Sessions.md](SSH-Remote-Sessions.md).
 
@@ -49,7 +49,7 @@ correct only when the agent's only meaningful execs are its declared tool
 commands. But agents also `exec` as part of **bootstrapping themselves** —
 relaunching their runtime, resolving their own paths, opening their provider
 connection — and those MUST run locally. Route-everything captures them too,
-which fails three agents in three different ways (all green/greenable over ACP,
+which fails three agents in three different ways (all green or able to pass over ACP,
 all blocked natively):
 
 - **gemini-native — runtime relaunch.** gemini-cli re-execs its own Node brain
@@ -57,21 +57,21 @@ all blocked natively):
   ships that relaunch to the remote daemon, where it runs in a bare env (no
   provider base URL / no connect-redirect) and **hangs**.
 - **grok-native — static-pie + whole-process remoting.** grok-build is a
-  static-pie binary (LD_PRELOAD can't interpose it; redirected via `HTTP(S)_PROXY`
-  env) that relaunches, so route-everything sends grok's *entire* process to the
+  static-pie binary (LD*PRELOAD can't interpose it; redirected via `HTTP(S)_PROXY`
+  env) that relaunches, so route-everything sends grok's \_entire* process to the
   remote daemon, where the shim-preserved provider env (which lives only in the
   local process `environ`) is not present → grok dials its real provider with no
   creds and **hangs**.
 - **cursor-native — launch-helper stdout eaten.** cursor's bash wrapper computes
   its launch paths via command substitution (`SCRIPT_DIR="$(dirname "$(realpath
-  "$0")")"`). Route-everything forwards those `realpath`/`dirname` helpers to the
+"$0")")"`). Route-everything forwards those `realpath`/`dirname` helpers to the
   remote daemon, which runs each under a PTY and **consumes its stdout**, so the
   wrapper's `$(…)` reads empty → the node launch collapses → cursor never starts.
 
 The through-line: in every case an exec that was part of the agent
 **bootstrapping itself** got routed remote. The native path has no signal that
 distinguishes "the agent is bootstrapping" from "the agent is running its declared
-tool command." The ACP allowlist *is* that signal — it just needs a source that
+tool command." The ACP allowlist _is_ that signal — it just needs a source that
 exists for native agents too. The LLM proxy is that source.
 
 ## Design
@@ -111,7 +111,7 @@ linked by the shim, the ACP client, and the proxy. It owns three things:
    }
    ```
 2. **Management.** `insert(entry)` (idempotent by signature), `take_match(&Rendered)
-   -> Option<AllowlistEntry>` (match **and consume**), `gc(now)` (drop expired).
+-> Option<AllowlistEntry>` (match **and consume**), `gc(now)` (drop expired).
    The set is normally size 0–1 (one pending tool command) and never grows
    unbounded because of consume-on-match + GC.
 3. **Matching algorithm.** Render an intercepted exec (`argv` after the shim's
@@ -124,12 +124,12 @@ linked by the shim, the ACP client, and the proxy. It owns three things:
    - **top-level vs transitive** (see below): only the top-level exec whose
      rendered command matches an entry is a routing decision; its transitive
      children are already on the remote and inherit it.
-   Matching is **signature-based, not string-equal**. The normalization set is the
-   module's core; it is covered by unit tests, but the ground truth is the
-   **real-agent SSH matrix integration cells** — each supported agent actually
-   running its declared tool command and landing the marker on the remote FS. We
-   don't over-engineer the matcher in isolation: if the declared command matches
-   end-to-end for every real agent, it's correct.
+     Matching is **signature-based, not string-equal**. The normalization set is the
+     module's core; it is covered by unit tests, but the ground truth is the
+     **real-agent SSH matrix integration cells** — each supported agent actually
+     running its declared tool command and landing the marker on the remote FS. We
+     don't over-engineer the matcher in isolation: if the declared command matches
+     end-to-end for every real agent, it's correct.
 
 Both writers and the reader link the same module, so the write format and the
 match logic can never drift.
@@ -164,7 +164,7 @@ model response, the proxy enforces this ordering in its response path:
    registered).
 3. **Only then** forward the response bytes to the agent.
 
-For streaming responses (SSE), gate on the *complete* `tool_use` block before
+For streaming responses (SSE), gate on the _complete_ `tool_use` block before
 releasing that block downstream; a partial tool_use never reaches the agent ahead
 of its allowlist entry. The ACP path already has this ordering intrinsically
 (append driven by `session/update` / `request_permission`, both of which precede
@@ -172,10 +172,10 @@ the agent's exec).
 
 ### Sourcing per path (they compose)
 
-| Path | Source of the entry |
-| --- | --- |
-| Native TUI (any agent) | proxy `tool_use` in the model response |
-| ACP | `session/update` / `tool_call` / `request_permission` frames (existing), AND the proxy `tool_use` as corroboration |
+| Path                   | Source of the entry                                                                                                |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| Native TUI (any agent) | proxy `tool_use` in the model response                                                                             |
+| ACP                    | `session/update` / `tool_call` / `request_permission` frames (existing), AND the proxy `tool_use` as corroboration |
 
 Sources coexist because `insert` is idempotent by signature. The proxy source is
 the universal one; ACP frames corroborate where present (and remain the source
@@ -248,6 +248,7 @@ fallback to configure. A non-match is not a per-agent property — see corner ca
    assumptions onto the same allowlist for uniformity (no behavior change).
 
 ### Verification bar
+
 - gemini-native / grok-native / cursor-native green through the shared
   proxy-sourced allowlist (marker + daemon nonce on the real remote FS, no local
   leak, loopback-only).

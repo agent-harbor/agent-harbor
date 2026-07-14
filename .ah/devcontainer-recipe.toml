@@ -78,6 +78,12 @@ AH_PROJECT_SOURCE_ROOT = "/mnt/workspaces"
 AH_PROJECT_BUILD_ROOT = "/home/agent/agent-harbor"
 AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT = "1"
 AH_NIX_DEVSHELL = "ci"
+# Cold devcontainer Layer-3 materialization runs without the host Nix daemon's
+# scheduler and can otherwise let heavyweight derivations such as rustdesk use
+# host CPU parallelism inside an 8 GiB build sandbox. Keep the full CI shell but
+# bound Nix jobs/cores so builders do not get OOM-killed before the cache exists.
+AH_PROJECT_NIX_MAX_JOBS = "1"
+AH_PROJECT_NIX_CORES = "1"
 # Starting-point materialization must be fast enough to use
 # interactively. The cached CI devshell carries the full test dependency
 # surface for review agents, while this bounded build command primes the

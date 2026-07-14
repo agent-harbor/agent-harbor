@@ -54,6 +54,31 @@ const COMPONENT: &str = "ah-remote-session-daemon::command-exec";
 /// ride out a burst of load-induced `openpty`/`fork` failures.
 const MAX_PTY_SPAWN_ATTEMPTS: u32 = 5;
 
+const COMMAND_EXEC_DROP_ENV_KEYS: &[&str] = &[
+    "AH_CMDTRACE_SESSION_SOCKET",
+    "AH_CMDTRACE_PARENT_SOCKET",
+    "AH_CMDTRACE_PASSTHROUGH",
+    "AH_CMDTRACE_AH_PATH",
+    "AH_CMDTRACE_ALLOWLIST_SOCKET",
+    "AH_CMDTRACE_SKIP_REWRITE",
+    "AH_CMDTRACE_DISABLE_SHIM",
+    "AH_CMDTRACE_HIDE_PRELOAD_ENV",
+    "AH_CMDTRACE_HIDE_PRELOAD_SKIP_COUNT",
+    "AH_CMDTRACE_DISABLE_AUTO_PROPAGATION",
+    "AH_CMDTRACE_CONNECT_REDIRECTS",
+    "AH_CMDTRACE_CONNECT_REDIRECT_SHIM",
+    "AH_CMDTRACE_CONNECT_REDIRECT_DEBUG",
+    "AH_CMDTRACE_CONNECT_REDIRECT_LOG",
+    "AH_NODE_CONNECT_REDIRECTS",
+    "AH_NODE_CONNECT_REDIRECT_DEBUG",
+    "AH_NODE_CONNECT_REDIRECT_LOG",
+    "AH_REQUEST_CAPTURE",
+    "AH_REQUEST_CAPTURE_ACTIVE",
+    "AH_REQUEST_CAPTURE_OUT_DIR",
+    "AH_REQUEST_CAPTURE_CODEX_API_KEY",
+    "AH_RAW_TLS_MITM_OUT_DIR",
+];
+
 /// Spawn a child under a PTY, retrying on transient failure with a short capped
 /// backoff. See the call site for why this is safe (a failed spawn has no side
 /// effects) and necessary (load-induced `openpty`/`fork` failures were failing
@@ -234,6 +259,95 @@ fn wrap_argv_with_extra_fds(program: &str, args: &[String]) -> (String, Vec<Stri
     }
 }
 
+fn sanitize_command_exec_child_env(env: &mut Vec<(String, String)>) {
+    env.retain(|(key, _)| !command_exec_drop_env_key(key));
+    scrub_loader_env(env, "LD_PRELOAD");
+    scrub_loader_env(env, "DYLD_INSERT_LIBRARIES");
+    scrub_node_options(env);
+}
+
+fn command_exec_drop_env_key(key: &str) -> bool {
+    COMMAND_EXEC_DROP_ENV_KEYS.contains(&key)
+        || key.starts_with("AH_CMDTRACE_CONNECT_REDIRECT")
+        || key.starts_with("AH_NODE_CONNECT_REDIRECT")
+        || key.starts_with("AH_REQUEST_CAPTURE")
+        || key.starts_with("AGENTFS_INTERPOSE_")
+        || key.starts_with("STACKABLE_HOOKS_")
+}
+
+fn scrub_loader_env(env: &mut Vec<(String, String)>, key: &str) {
+    let Some((_, value)) = env.iter_mut().find(|(env_key, _)| env_key == key) else {
+        return;
+    };
+    let filtered = value
+        .split(':')
+        .filter(|entry| !entry.trim().is_empty())
+        .filter(|entry| !is_agent_harbor_preload_entry(entry))
+        .collect::<Vec<_>>()
+        .join(":");
+    if filtered.is_empty() {
+        env.retain(|(env_key, _)| env_key != key);
+    } else {
+        *value = filtered;
+    }
+}
+
+fn scrub_node_options(env: &mut Vec<(String, String)>) {
+    let Some((_, value)) = env.iter_mut().find(|(key, _)| key == "NODE_OPTIONS") else {
+        return;
+    };
+    let mut scrubbed = Vec::new();
+    let mut iter = value.split_whitespace().peekable();
+    while let Some(token) = iter.next() {
+        if matches!(token, "--require" | "-r") {
+            if iter.peek().is_some_and(|next| is_agent_harbor_node_hook(next)) {
+                let _ = iter.next();
+                continue;
+            }
+            scrubbed.push(token.to_string());
+            continue;
+        }
+        if let Some(path) = token.strip_prefix("--require=") {
+            if is_agent_harbor_node_hook(path) {
+                continue;
+            }
+        }
+        if let Some(path) = token.strip_prefix("-r") {
+            if !path.is_empty() && is_agent_harbor_node_hook(path) {
+                continue;
+            }
+        }
+        if is_agent_harbor_node_hook(token) {
+            continue;
+        }
+        scrubbed.push(token.to_string());
+    }
+    if scrubbed.is_empty() {
+        env.retain(|(key, _)| key != "NODE_OPTIONS");
+    } else {
+        *value = scrubbed.join(" ");
+    }
+}
+
+fn is_agent_harbor_node_hook(entry: &str) -> bool {
+    let lower = entry.to_ascii_lowercase();
+    lower.contains("ah_node_connect_redirect")
+        || lower.contains("ah-node-connect-redirect")
+        || lower.contains("node_connect_redirect")
+}
+
+fn is_agent_harbor_preload_entry(entry: &str) -> bool {
+    let lower = entry.to_ascii_lowercase();
+    lower.contains("libah_command_trace_shim")
+        || lower.contains("ah-command-trace-shim")
+        || lower.contains("libagentfs_interpose")
+        || lower.contains("agentfs-interpose-shim")
+        || lower.contains("ah_sandbox_interpose")
+        || lower.contains("ah-sandbox-interpose")
+        || lower.contains("stackable-hooks")
+        || lower.contains("stackable_hooks")
+}
+
 /// Serve a single command-exec connection to completion.
 ///
 /// `stream` is the accepted (forwarded) connection from the local recorder.
@@ -303,6 +417,7 @@ pub async fn serve_command_exec_connection_tracked<S>(
     //    interpose entries on top (the consistency must-have, §4.6). We do NOT
     //    inject the command-trace shim (see module docs: recursion hazard).
     let mut env = req.env_pairs();
+    sanitize_command_exec_child_env(&mut env);
     for (k, v) in loopback.env_entries() {
         if let Some(existing) = env.iter_mut().find(|(ek, _)| *ek == k) {
             existing.1 = v;
@@ -513,6 +628,88 @@ async fn relay_pty_events<W>(
 mod tests {
     use super::*;
     use ah_recorder::{PtyEvent, PtyRecorder, PtyRecorderConfig};
+
+    #[test]
+    fn command_exec_child_env_drops_inherited_interposition_state() {
+        let mut env = vec![
+            ("KEEP".to_string(), "value".to_string()),
+            (
+                "AH_CMDTRACE_SESSION_SOCKET".to_string(),
+                "/tmp/session.sock".to_string(),
+            ),
+            (
+                "AH_CMDTRACE_CONNECT_REDIRECTS".to_string(),
+                "api.example.test=127.0.0.1:443".to_string(),
+            ),
+            ("AH_NODE_CONNECT_REDIRECTS".to_string(), "rules".to_string()),
+            ("AH_REQUEST_CAPTURE_ACTIVE".to_string(), "1".to_string()),
+            (
+                "AGENTFS_INTERPOSE_SOCKET".to_string(),
+                "/tmp/local-fs.sock".to_string(),
+            ),
+            ("STACKABLE_HOOKS_LOG".to_string(), "1".to_string()),
+        ];
+
+        sanitize_command_exec_child_env(&mut env);
+
+        assert_eq!(env, vec![("KEEP".to_string(), "value".to_string())]);
+    }
+
+    #[test]
+    fn command_exec_child_env_strips_only_agent_harbor_loader_entries() {
+        let mut env = vec![
+            (
+                "LD_PRELOAD".to_string(),
+                "/opt/user/libcustom.so:/nix/store/x-libah_command_trace_shim.so:/nix/store/y-agentfs-interpose-shim.so:/nix/store/z-stackable-hooks.so".to_string(),
+            ),
+            (
+                "DYLD_INSERT_LIBRARIES".to_string(),
+                "/opt/user/libcustom.dylib:/nix/store/x-ah-sandbox-interpose.dylib".to_string(),
+            ),
+            (
+                "NODE_OPTIONS".to_string(),
+                "--require /nix/store/x-ah_node_connect_redirect.cjs --max-old-space-size=512 --require=/opt/user/hook.cjs".to_string(),
+            ),
+        ];
+
+        sanitize_command_exec_child_env(&mut env);
+
+        assert_eq!(
+            env.iter().find(|(key, _)| key == "LD_PRELOAD").map(|(_, value)| value.as_str()),
+            Some("/opt/user/libcustom.so")
+        );
+        assert_eq!(
+            env.iter()
+                .find(|(key, _)| key == "DYLD_INSERT_LIBRARIES")
+                .map(|(_, value)| value.as_str()),
+            Some("/opt/user/libcustom.dylib")
+        );
+        assert_eq!(
+            env.iter()
+                .find(|(key, _)| key == "NODE_OPTIONS")
+                .map(|(_, value)| value.as_str()),
+            Some("--max-old-space-size=512 --require=/opt/user/hook.cjs")
+        );
+    }
+
+    #[test]
+    fn command_exec_child_env_removes_empty_sanitized_loader_vars() {
+        let mut env = vec![
+            (
+                "LD_PRELOAD".to_string(),
+                "/nix/store/x-libah_command_trace_shim.so".to_string(),
+            ),
+            (
+                "NODE_OPTIONS".to_string(),
+                "--require=/nix/store/x-ah_node_connect_redirect.cjs".to_string(),
+            ),
+        ];
+
+        sanitize_command_exec_child_env(&mut env);
+
+        assert!(env.iter().all(|(key, _)| key != "LD_PRELOAD"));
+        assert!(env.iter().all(|(key, _)| key != "NODE_OPTIONS"));
+    }
 
     /// The wrapper must produce a `/bin/sh -c <prologue> sh <program> <args...>`
     /// argv so the original command is re-exec'd verbatim (no quoting hazard)

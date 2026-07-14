@@ -167,7 +167,23 @@ pub fn recognize(agent: QuestionAgent, screen: &Screen) -> Option<RecognizedQues
         QuestionAgent::Amp => {
             recognize_amp_approval(&lines).or_else(|| recognize_approval_prompt(agent, &lines))
         }
-        QuestionAgent::Copilot | QuestionAgent::Cursor => recognize_approval_prompt(agent, &lines),
+        QuestionAgent::Copilot => recognize_approval_prompt(agent, &lines),
+        // Cursor (cursor-cli, ApprovalPromptOnly) has NO structured question tool;
+        // its genuine native consent surface is the on-screen tool-execution
+        // approval dialog its Ink TUI renders before running a gated shell command.
+        // Captured FIRST-HAND from cursor-cli 2026.04.08-a41fba1 driven to its
+        // `shouldBlockShellCommand` gate inside a real terminal (tmux) against the
+        // cursor_proto mock over the connect-redirected loopback MITM: a boxed
+        // dialog titled "Run this command?" with a "Not in allowlist: <cmd>" detail
+        // line and a VERTICAL option list (`→ Run (once) (y)` / `Add Shell(…) to
+        // allowlist? (tab)` / `Auto-run everything (shift+tab)` / `Skip (esc or
+        // n)`). That is a real structured choice list, so recognize it as a
+        // `Choice` (answerable by option label — allow-once = "Run (once)") rather
+        // than the generic y/n fallback (which never matches this layout). Falls
+        // back to the generic heuristic for any other cursor prompt.
+        QuestionAgent::Cursor => {
+            recognize_cursor_approval(&lines).or_else(|| recognize_approval_prompt(agent, &lines))
+        }
         // OpenCode's genuine agent-initiated question tool (`question`) is dropped
         // in the tested build, but — like Copilot — its NATIVE TUI renders an
         // on-screen TOOL-EXECUTION approval prompt before running a gated tool
@@ -178,10 +194,28 @@ pub fn recognize(agent: QuestionAgent, screen: &Screen) -> Option<RecognizedQues
         // recorder pipe can answer it — an honest FALLBACK approval surface (RA-
         // OpenCode consent round-trip), NOT the structured `question` tool.
         QuestionAgent::OpenCode => recognize_approval_prompt(agent, &lines),
-        // Grok asks structurally over a tool result (no native-TUI layout to
-        // scrape); Goose elicitation is a schema form, not a TUI list. No
-        // recognizer — honestly None, never a fake.
-        QuestionAgent::Goose | QuestionAgent::Grok => None,
+        // Goose has NO structured question tool bridged to a native-TUI list (its
+        // elicitation is a schema form, not a scrapeable choice list). But under a
+        // gating `GOOSE_MODE` (`approve`/`smart_approve`) goose-cli renders an
+        // on-screen TOOL-CONFIRMATION prompt before running a gated tool — its
+        // genuine native consent surface. We recognize that approval gate as a
+        // Confirmation (like opencode/copilot), an honest FALLBACK approval surface
+        // (RA-Goose consent round-trip), NOT the structured question tool. Returns
+        // None when goose is not gating (no dialog), so goose stays "no
+        // structured-choice surface" for questions.
+        QuestionAgent::Goose => {
+            recognize_goose_tool_confirmation(&lines).map(|prompt| RecognizedQuestion {
+                agent,
+                prompt,
+                kind: RecognizedKind::Confirmation,
+            })
+        }
+        // Grok's Build TUI DOES render its `ask_user_question` on-screen as a
+        // structured picker (captured FIRST-HAND from grok 0.2.82 under a PTY;
+        // the earlier `NoNativeTuiSurface` verdict was unverified and wrong). It
+        // is a genuine `<key> (○) label` radio choice list, recognized as a
+        // `Choice` (like qwen/gemini). See `recognize_grok`.
+        QuestionAgent::Grok => recognize_grok(&lines),
     }
 }
 
@@ -221,6 +255,20 @@ pub fn drive(recognized: &RecognizedQuestion, question: &QuestionSpec) -> Vec<Ke
     match (&recognized.kind, question.kind) {
         (RecognizedKind::Confirmation, QuestionKind::Confirmation) => {
             let yes = question.expected_answer.confirm.unwrap_or(false);
+            // Goose's tool-confirmation is a cliclack `select` (a vertical option
+            // list navigated with arrows + Enter), NOT a `(y/n)` text prompt — it
+            // does not accept a typed "y"/"n". Its options render in the order
+            // "Allow" (first, the default focus) / "Deny" / "Cancel" / "Always
+            // Allow" (captured first-hand from the goose 1.28.0 binary). So an
+            // affirmative answer is a bare Enter on the default-focused "Allow"; a
+            // negative answer moves Down once to "Deny" then Enter.
+            if recognized.agent == QuestionAgent::Goose {
+                return if yes {
+                    vec![Keystroke::Enter]
+                } else {
+                    vec![Keystroke::Down, Keystroke::Enter]
+                };
+            }
             vec![
                 Keystroke::Type(if yes { "y".into() } else { "n".into() }),
                 Keystroke::Enter,
@@ -236,7 +284,20 @@ pub fn drive(recognized: &RecognizedQuestion, question: &QuestionSpec) -> Vec<Ke
                 multi_select,
             },
             _,
-        ) => drive_choice(options, *multi_select, question),
+        ) => {
+            // Cursor's shell-approval dialog is answered by the SINGLE-KEY shortcut
+            // shown inline on each row (`Run (once)` → `y`, `Skip` → `n`), NOT by
+            // arrow+Enter: its Ink prompt consumes the shortcut key directly and
+            // does NOT treat Enter on the focused row as a selection (verified
+            // first-hand — an injected Enter leaves the dialog open, so cursor never
+            // execs the gated command). Map the target option to its shortcut key.
+            if !multi_select && recognized.agent == QuestionAgent::Cursor {
+                if let Some(keys) = cursor_approval_keystrokes(options, question) {
+                    return keys;
+                }
+            }
+            drive_choice(options, *multi_select, question)
+        }
         // A confirmation asked as a choice list (allow/reject), or a free-form
         // asked via a choice screen — resolve against the recognized options.
         (RecognizedKind::FreeForm, QuestionKind::Confirmation) => {
@@ -248,6 +309,29 @@ pub fn drive(recognized: &RecognizedQuestion, question: &QuestionSpec) -> Vec<Ke
         }
         _ => Vec::new(),
     }
+}
+
+/// Cursor's shell-approval dialog accepts single-key shortcuts (shown inline as
+/// `Run (once) (y)`, `Skip (esc or n)`, etc.). Map the recognized target option
+/// to its shortcut keystroke. Returns `None` when the target isn't one of the
+/// shortcut-answerable options (allowlist / auto-run use `tab`/`shift+tab`, which
+/// this test path doesn't drive), so the caller falls back to arrow+Enter.
+fn cursor_approval_keystrokes(
+    options: &[RecognizedOption],
+    question: &QuestionSpec,
+) -> Option<Vec<Keystroke>> {
+    let target = target_labels(question).into_iter().next()?;
+    // Only answer when the target is genuinely one of the recognized on-screen
+    // options (never fabricate a keystroke for an option cursor isn't offering).
+    if !options.iter().any(|o| labels_match(&o.label, &target)) {
+        return None;
+    }
+    let key = match target.trim() {
+        label if label.starts_with("Run (once)") => "y",
+        label if label.starts_with("Skip") => "n",
+        _ => return None,
+    };
+    Some(vec![Keystroke::Type(key.into())])
 }
 
 /// Compute the arrow/enter (and space, for multi-select) keystrokes to select
@@ -572,6 +656,104 @@ fn recognize_qwen(lines: &[String]) -> Option<RecognizedQuestion> {
     })
 }
 
+/// Grok Build TUI `ask_user_question`: captured FIRST-HAND from grok 0.2.82
+/// driven to its `ask_user_question` gate under a PTY (mock LLM scripted the
+/// question). Grok DOES render an on-screen structured picker (contrary to the
+/// earlier `NoNativeTuiSurface` verdict, which was unverified). The layout, in a
+/// `┃`-gutter (U+2503 heavy vertical) side-bar box, is:
+///
+/// ```text
+/// ┃  Which authentication method should I implement?
+/// ┃
+/// ┃  1 (○) JWT (Recommended)
+/// ┃  2 (○) Sessions
+/// ┃  z (○) Type your answer here
+/// ┃  ↑/↓ navigate · y copy                         Enter:submit
+/// ```
+///
+/// Each option is `<key> (<radio>) <label>`, where `<key>` is a single
+/// navigation key (a digit for the scripted choices, `z` for the auto-added
+/// free-form "Type your answer here"), `<radio>` is `○` (unselected) / `●`
+/// (selected), and `<label>` is the visible option text (a "(Recommended)"
+/// suffix stays part of the label). Focus is shown by BOLD SGR on the label
+/// rather than a glyph change, and grok's default cursor is on the FIRST option;
+/// the `↑/↓ navigate … Enter:submit` footer confirms arrow-key driving works, so
+/// the generic arrow+Enter driver answers it. The prompt is the `?`-terminated
+/// line at the top of the box.
+///
+/// We require ≥2 options (the scripted choices plus the free-form row) so the
+/// composer / single-line surfaces never false-match. This is a genuine
+/// structured choice list — recognized as a `Choice`, mirroring qwen/gemini.
+fn recognize_grok(lines: &[String]) -> Option<RecognizedQuestion> {
+    // Strip grok's `┃` (U+2503) side-bar gutter plus surrounding whitespace so the
+    // inner content column is exposed (grok's gutter is a heavy vertical the
+    // shared `strip_border` does not handle; it also renders as a separate column
+    // with padding rather than an inline `│ … │` box border).
+    let unboxed: Vec<String> = lines
+        .iter()
+        .map(|l| l.trim().trim_start_matches('\u{2503}').trim().to_string())
+        .collect();
+
+    let mut options = Vec::new();
+    let mut prompt = None;
+    for (row, line) in unboxed.iter().enumerate() {
+        if let Some(label) = parse_grok_option(line) {
+            let focused = options.is_empty();
+            options.push(RecognizedOption {
+                row,
+                label,
+                focused,
+                selected: false,
+            });
+        } else if line.ends_with('?') && !is_chrome(line) {
+            // The prompt renders both as an "Ask …" status line and inside the
+            // picker box; keep the LAST `?`-line above the options as the prompt.
+            prompt = Some(line.clone());
+        }
+    }
+
+    if options.len() < 2 {
+        return None;
+    }
+
+    Some(RecognizedQuestion {
+        agent: QuestionAgent::Grok,
+        prompt: prompt.unwrap_or_default(),
+        kind: RecognizedKind::Choice {
+            options,
+            multi_select: false,
+        },
+    })
+}
+
+/// Parse a grok picker option row `<key> (<radio>) <label>`, e.g.
+/// `1 (○) JWT (Recommended)` or `z (○) Type your answer here`. Returns the label
+/// (with the leading key + radio marker stripped). The radio glyph is `○`
+/// (unselected) or `●` (selected); the key is a single alphanumeric navigation
+/// character followed by a space and a parenthesised radio.
+fn parse_grok_option(line: &str) -> Option<String> {
+    let mut chars = line.char_indices();
+    let (_, key) = chars.next()?;
+    if !key.is_alphanumeric() {
+        return None;
+    }
+    let rest = line[key.len_utf8()..].trim_start();
+    // `(○)` or `(●)` immediately follows the key.
+    let rest = rest.strip_prefix("(\u{25cb})").or_else(|| rest.strip_prefix("(\u{25cf})"))?;
+    // Grok paints a scrollbar block (`█` U+2588, and the light shades `░▒▓`) in the
+    // last column of the picker box; strip any trailing scrollbar glyphs +
+    // whitespace so the label matches the scenario option label exactly.
+    let label = rest
+        .trim()
+        .trim_end_matches(['\u{2588}', '\u{2591}', '\u{2592}', '\u{2593}', ' '])
+        .trim()
+        .to_string();
+    if label.is_empty() {
+        return None;
+    }
+    Some(label)
+}
+
 /// Generic on-screen approval / free-form prompt heuristic for the
 /// tool-approval-gate agents (Copilot / Cursor / Amp), which have no structured
 /// multi-option question tool. A confirmation prompt carries a `(Y)es/(N)o`
@@ -795,6 +977,56 @@ fn recognize_opencode_permission_prompt(lines: &[String]) -> Option<String> {
     Some("Permission required".to_string())
 }
 
+/// Recognize goose-cli's interactive tool-confirmation (approval) dialog.
+///
+/// Under a gating `GOOSE_MODE` (`approve` / `smart_approve`), goose-cli renders a
+/// cliclack `select` prompt before running a tool it does not auto-approve. The
+/// on-screen strings (captured first-hand from the goose 1.28.0 binary —
+/// goose-cli's tool-confirmation UI) are:
+///   - the question line "Goose would like to call the above tool, do you allow?"
+///     (or the shorter "Do you allow this tool call?"), and
+///   - a vertical option list "Allow" / "Deny" / "Cancel" / "Always Allow"
+///     (labels "Allow the tool call once" / "Deny the tool call" / "Cancel the AI
+///     response and tool call" / "Always allow the tool call").
+///
+/// Unlike opencode's boxed "Permission required" or copilot's numbered list, this
+/// is a cliclack select with an affirmative "Allow" and a negative "Deny". We
+/// require the goose question line together with the Allow+Deny option pair so an
+/// incidental "Allow" in help text never matches. Returns the question line (the
+/// pending-approval prompt) as evidence. Width-agnostic: we scan for the marker
+/// substrings across the whole screen, tolerating wrap/truncation.
+fn recognize_goose_tool_confirmation(lines: &[String]) -> Option<String> {
+    let joined = lines.join("\n");
+    let lower = joined.to_ascii_lowercase();
+
+    // Goose's tool-confirmation question line (either phrasing).
+    let has_question = lower.contains("would like to call the above tool")
+        || lower.contains("do you allow this tool call");
+    // The affirmative option ("Allow" / "Allow the tool call once").
+    let has_allow = lower.contains("allow");
+    // A negative option confirms this is an approval gate, not incidental text.
+    let has_deny = lower.contains("deny");
+
+    if !(has_question && has_allow && has_deny) {
+        return None;
+    }
+
+    // Prefer the explicit question line as the carried prompt.
+    for line in lines {
+        let cleaned = line.trim();
+        let cl = cleaned.to_ascii_lowercase();
+        if cl.contains("would like to call the above tool")
+            || cl.contains("do you allow this tool call")
+        {
+            let stripped = cleaned.trim_matches(|c| "│╭╮╰╯─┃┏┓┗┛━◇◆●○◍◐> ".contains(c)).trim();
+            if !stripped.is_empty() {
+                return Some(stripped.to_string());
+            }
+        }
+    }
+    Some("Goose would like to call the above tool, do you allow?".to_string())
+}
+
 /// Recognize Amp's native "Approval Required" tool-permission dialog.
 ///
 /// Captured first-hand from amp-cli 0.0.1782120930-g64087b driven to its
@@ -862,6 +1094,106 @@ fn recognize_amp_approval(lines: &[String]) -> Option<RecognizedQuestion> {
     Some(RecognizedQuestion {
         agent: QuestionAgent::Amp,
         prompt: "Approval Required".to_string(),
+        kind: RecognizedKind::Choice {
+            options,
+            multi_select: false,
+        },
+    })
+}
+
+/// Recognize Cursor CLI's native shell-command approval dialog.
+///
+/// Captured FIRST-HAND from cursor-cli 2026.04.08-a41fba1 driven to its
+/// `permissionsService.shouldBlockShellCommand` gate inside a real terminal
+/// (tmux) against the cursor_proto mock over the connect-redirected loopback
+/// MITM. When cursor is launched WITHOUT `approvalMode: unrestricted` / a
+/// `Shell(*)` allowlist and the scenario emits the shell tool with
+/// `skip_approval: false`, cursor's Ink TUI renders a boxed dialog:
+///
+/// ```text
+/// ┌──────────────────────────────────────────────────────────┐
+/// │ Run this command?                                        │
+/// │ Not in allowlist: printf '…' > 'm12_marker.txt'; …       │
+/// │  → Run (once) (y)                                        │
+/// │    Add Shell(printf '…') to allowlist? (tab)             │
+/// │    Auto-run everything (shift+tab)                       │
+/// │    Skip (esc or n)                                       │
+/// └──────────────────────────────────────────────────────────┘
+/// ```
+///
+/// We require the title line `Run this command?` AND the affirmative `Run (once)`
+/// option AND the negative `Skip` option (so incidental text never matches), then
+/// return the options as a single-select `Choice` (focus on the `→` row) so the
+/// answer can select "Run (once)" (allow-once) by label. The focused first option
+/// is also directly answerable by the `(y)` hotkey, but modelling it as a Choice
+/// keeps it uniform with the other structured-approval agents (amp/grok).
+fn recognize_cursor_approval(lines: &[String]) -> Option<RecognizedQuestion> {
+    // De-chrome each line: strip the box border glyphs / padding so the option
+    // text and the `→` focus marker are at the front.
+    let cleaned: Vec<String> = lines
+        .iter()
+        .map(|l| l.trim().trim_matches(|c| "│╭╮╰╯─┃┏┓┗┛━┌┐└┘".contains(c)).trim().to_string())
+        .collect();
+
+    let has_title = cleaned.iter().any(|l| l.eq_ignore_ascii_case("Run this command?"));
+    if !has_title {
+        return None;
+    }
+
+    // Cursor's option label prefixes for a shell-approval gate. The focused row
+    // carries the `→` (U+2192) marker; unfocused rows are indented plain text.
+    // The affirmative/allow-always labels embed the (long) command, so match by
+    // PREFIX rather than exact-equality.
+    let classify = |label: &str| -> Option<&'static str> {
+        let l = label.trim();
+        if l.starts_with("Run (once)") {
+            Some("Run (once)")
+        } else if l.starts_with("Add Shell(") || l.contains("to allowlist?") {
+            Some("Add to allowlist")
+        } else if l.starts_with("Auto-run everything") {
+            Some("Auto-run everything")
+        } else if l.starts_with("Skip") {
+            Some("Skip")
+        } else {
+            None
+        }
+    };
+
+    let mut options: Vec<RecognizedOption> = Vec::new();
+    for (row, line) in cleaned.iter().enumerate() {
+        let (focused, rest) = strip_cursor(line, '→');
+        if let Some(canonical) = classify(rest.trim()) {
+            // The "Add Shell(<long cmd>) to allowlist?" label wraps across several
+            // terminal rows, so its canonical form ("Add to allowlist") repeats on
+            // each continuation line. Collapse consecutive rows that map to the same
+            // canonical option so the option list mirrors the four logical choices
+            // cursor actually offers (any focus on a continuation row is folded up).
+            if let Some(last) = options.last_mut() {
+                if last.label == canonical {
+                    last.focused = last.focused || focused;
+                    last.selected = last.selected || focused;
+                    continue;
+                }
+            }
+            options.push(RecognizedOption {
+                row,
+                label: canonical.to_string(),
+                focused,
+                selected: focused,
+            });
+        }
+    }
+
+    // A genuine approval gate presents at least the affirmative + a reject option.
+    let has_run = options.iter().any(|o| o.label == "Run (once)");
+    let has_skip = options.iter().any(|o| o.label == "Skip");
+    if !has_run || !has_skip {
+        return None;
+    }
+
+    Some(RecognizedQuestion {
+        agent: QuestionAgent::Cursor,
+        prompt: "Run this command?".to_string(),
         kind: RecognizedKind::Choice {
             options,
             multi_select: false,

@@ -18,6 +18,13 @@ use tracing::warn;
 
 #[cfg(unix)]
 const REPO_INIT_AGENT_LAUNCH_TIMEOUT: Duration = Duration::from_secs(180);
+#[cfg(unix)]
+// The embedded workflow can take longer than 30 seconds to reach the first tmux
+// artifact on a host doing concurrent compilation. Keep the no-progress window
+// large enough for that work while retaining time for a clean retry.
+const REPO_INIT_AGENT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(unix)]
+const REPO_INIT_AGENT_LAUNCH_ATTEMPTS: usize = 2;
 
 fn write_ah_lib(template: &str) -> TempDir {
     let dir = TempDir::new().expect("temp ah-lib");
@@ -370,14 +377,40 @@ fn prepend_path(first: &Path) -> String {
 async fn wait_for_runner_exit(
     runner: &mut tui_testing::TuiTestRunner,
     timeout: Duration,
-) -> anyhow::Result<String> {
+    progress_paths: &[&Path],
+) -> anyhow::Result<RunnerWaitOutcome> {
     let deadline = Instant::now() + timeout;
-    while runner.child_is_alive() && Instant::now() < deadline {
-        let _ = runner.drain_output_bounded(50, Duration::from_millis(250)).await?;
+    let mut idle_deadline = Instant::now() + REPO_INIT_AGENT_IDLE_TIMEOUT;
+    let mut file_signature = progress_paths
+        .iter()
+        .map(|path| std::fs::metadata(path).ok().map(|metadata| metadata.len()))
+        .collect::<Vec<_>>();
+    while runner.child_is_alive() && Instant::now() < deadline && Instant::now() < idle_deadline {
+        let drained = runner.drain_output_bounded(50, Duration::from_millis(250)).await?;
+        let current_file_signature = progress_paths
+            .iter()
+            .map(|path| std::fs::metadata(path).ok().map(|metadata| metadata.len()))
+            .collect::<Vec<_>>();
+        if drained.bytes > 0 || current_file_signature != file_signature {
+            file_signature = current_file_signature;
+            idle_deadline = Instant::now() + REPO_INIT_AGENT_IDLE_TIMEOUT;
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let _ = runner.drain_output_bounded(50, Duration::from_secs(1)).await?;
-    Ok(runner.screen().contents())
+    let child_alive = runner.child_is_alive();
+    Ok(RunnerWaitOutcome {
+        terminal: runner.screen().contents(),
+        child_alive,
+        stalled: child_alive && Instant::now() >= idle_deadline,
+    })
+}
+
+#[cfg(unix)]
+struct RunnerWaitOutcome {
+    terminal: String,
+    child_alive: bool,
+    stalled: bool,
 }
 
 #[cfg(unix)]
@@ -471,11 +504,25 @@ fn terminate_recorded_background_agent(state_dir: &Path) {
         return;
     }
 
-    if !recorded_pid_belongs_to_state(pid, state_dir) {
+    if !recorded_pid_belongs_to_state_with_retry(pid, state_dir, Duration::from_secs(1)) {
         return;
     }
 
     terminate_process_tree(pid);
+}
+
+#[cfg(unix)]
+fn recorded_pid_belongs_to_state_with_retry(pid: i32, state_dir: &Path, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if recorded_pid_belongs_to_state(pid, state_dir) {
+            return true;
+        }
+        if !process_exists(pid) || Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[cfg(all(unix, target_os = "linux"))]
@@ -497,10 +544,7 @@ fn recorded_pid_belongs_to_state(_pid: i32, _state_dir: &Path) -> bool {
 
 #[cfg(unix)]
 fn terminate_process_tree(root_pid: i32) {
-    let mut pids = collect_descendants(root_pid);
-    pids.push(root_pid);
-    pids.sort_unstable();
-    pids.dedup();
+    let pids = process_tree_pids(root_pid);
 
     for pid in pids.iter().rev() {
         signal_process(*pid, "TERM");
@@ -514,11 +558,21 @@ fn terminate_process_tree(root_pid: i32) {
         std::thread::sleep(Duration::from_millis(50));
     }
 
+    let pids = process_tree_pids(root_pid);
     for pid in pids.iter().rev() {
         if process_exists(*pid) {
             signal_process(*pid, "KILL");
         }
     }
+}
+
+#[cfg(unix)]
+fn process_tree_pids(root_pid: i32) -> Vec<i32> {
+    let mut pids = collect_descendants(root_pid);
+    pids.push(root_pid);
+    pids.sort_unstable();
+    pids.dedup();
+    pids
 }
 
 #[cfg(unix)]
@@ -929,23 +983,42 @@ async fn repo_init_runs_agent_session_with_mock_provider() -> anyhow::Result<()>
         args.push(format!("Rust library for repo init E2E {}", cell.name));
 
         let ah_bin = assert_cmd::cargo::cargo_bin!("ah");
-        let program = tui_testing::TestedTerminalProgram::new(ah_bin.to_string_lossy())
-            .args(args.clone())
-            .width(120)
-            .height(40)
-            .envs(child_env.clone());
+        let mut completed_run = None;
+        for attempt in 1..=REPO_INIT_AGENT_LAUNCH_ATTEMPTS {
+            let program = tui_testing::TestedTerminalProgram::new(ah_bin.to_string_lossy())
+                .args(args.clone())
+                .width(120)
+                .height(40)
+                .envs(child_env.clone());
+            let mut runner = program.spawn().await?;
+            let child_pid = runner.child_pid();
+            let outcome = wait_for_runner_exit(
+                &mut runner,
+                REPO_INIT_AGENT_LAUNCH_TIMEOUT,
+                &[&cli_log, &tmux_log, &tmux_agent_log, &prompt_log, &mock_log],
+            )
+            .await?;
+            let diagnostics = RepoInitRunDiagnostics {
+                child_pid: Some(child_pid),
+                child_alive_after_wait: Some(outcome.child_alive),
+                child_last_status: runner.child_last_status().map(ToOwned::to_owned),
+                cli_log: Some(cli_log.clone()),
+                env: child_env.clone(),
+            };
 
-        let mut runner = program.spawn().await?;
-        let child_pid = runner.child_pid();
-        let terminal = wait_for_runner_exit(&mut runner, REPO_INIT_AGENT_LAUNCH_TIMEOUT).await?;
-        let child_alive_after_wait = runner.child_is_alive();
-        let run_diagnostics = RepoInitRunDiagnostics {
-            child_pid: Some(child_pid),
-            child_alive_after_wait: Some(child_alive_after_wait),
-            child_last_status: runner.child_last_status().map(ToOwned::to_owned),
-            cli_log: Some(cli_log.clone()),
-            env: child_env.clone(),
-        };
+            if outcome.stalled && attempt < REPO_INIT_AGENT_LAUNCH_ATTEMPTS {
+                terminate_process_tree(child_pid);
+                continue;
+            }
+            if outcome.child_alive {
+                terminate_process_tree(child_pid);
+            }
+            completed_run = Some((outcome.terminal, diagnostics));
+            break;
+        }
+        let (terminal, run_diagnostics) =
+            completed_run.context("repo-init launch attempts ended without a terminal outcome")?;
+        let child_alive_after_wait = run_diagnostics.child_alive_after_wait.unwrap_or(false);
         if !child_alive_after_wait && cell.expect_prompt_log {
             let _ = wait_for_file(&prompt_log, Duration::from_secs(30)).await;
             if let Err(err) =
@@ -1071,6 +1144,17 @@ fn repo_init_tmux_socket_name_is_test_scoped() {
     assert!(
         socket.ends_with(&std::process::id().to_string()),
         "socket must include the test process id, got {socket:?}"
+    );
+}
+
+#[test]
+fn repo_init_stalled_launch_retry_preserves_absolute_headroom() {
+    let stalled_retry_budget = REPO_INIT_AGENT_IDLE_TIMEOUT
+        .checked_mul(REPO_INIT_AGENT_LAUNCH_ATTEMPTS as u32)
+        .expect("stalled retry budget overflow");
+    assert!(
+        stalled_retry_budget < REPO_INIT_AGENT_LAUNCH_TIMEOUT,
+        "stalled launches must retry before consuming the absolute launch timeout"
     );
 }
 

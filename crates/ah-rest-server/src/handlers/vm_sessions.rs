@@ -27,6 +27,7 @@
 //! launcher/dispatch path reports an error (`"error"`).
 
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::time::{Duration, Instant};
 
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
@@ -44,7 +45,8 @@ use crate::state::AppState;
 use crate::vm_session_launcher::VmLaunchSpec;
 
 use ah_executor_control_proto::{
-    AgentCredentialEnv, AgentCredentialFile, AgentOutputFile, PullRpcRequest, PullRpcResponse,
+    AgentCredentialEnv, AgentCredentialFile, AgentOutputFile, CodecError, PullRpcRequest,
+    PullRpcResponse,
 };
 use ah_rest_api_contract::{
     RuntimeConfig, RuntimeType, Session, SessionEvent, SessionLinks, SessionLogLevel,
@@ -730,11 +732,18 @@ async fn teardown_active_vm_session_launch_with_route_cleanup(
         forget_executor_session_route(state, session_id, expected_executor_id.as_deref(), reason)
             .await;
     } else {
+        forget_own_executor_session_route(
+            state,
+            session_id,
+            expected_executor_id.as_deref(),
+            reason,
+        )
+        .await;
         tracing::debug!(
             session_id,
             expected_executor_id,
             reason,
-            "preserving executor session route during terminal VM session cleanup"
+            "preserving executor parent-alias routes during terminal VM session cleanup"
         );
     }
     let Some(spec) = spec else {
@@ -744,6 +753,25 @@ async fn teardown_active_vm_session_launch_with_route_cleanup(
         format!("teardown active VM session '{session_id}' during {reason} failed: {detail}")
     })?;
     Ok(true)
+}
+
+async fn forget_own_executor_session_route(
+    state: &AppState,
+    session_id: &str,
+    expected_executor_id: Option<&str>,
+    reason: &str,
+) {
+    let Some(router) = state.executor_session_router.as_ref() else {
+        return;
+    };
+    router.forget_session_route(session_id).await;
+    tracing::debug!(
+        session_id,
+        launch_session_id = %session_id,
+        expected_executor_id,
+        reason,
+        "forgot own executor session route during VM session launch teardown"
+    );
 }
 
 async fn forget_executor_session_route(
@@ -1447,7 +1475,37 @@ async fn dispatch_execute_agent(
         "vm-sessions/launch: dispatching ExecuteAgent over QUIC"
     );
 
-    match ah_executor_control_proto::unary_call(&conn, &rpc_request).await {
+    let rpc_outcome = execute_agent_rpc_with_presence_guard(
+        ah_executor_control_proto::unary_call(&conn, &rpc_request),
+        wait_for_executor_unavailable(state.executor_presence.clone(), vm_id.to_string()),
+    )
+    .await;
+
+    let rpc_result = match rpc_outcome {
+        ExecuteAgentRpcGuardOutcome::Rpc(result) => result,
+        ExecuteAgentRpcGuardOutcome::ExecutorUnavailable(presence) => {
+            warn!(
+                vm_id = %vm_id,
+                presence,
+                "vm-sessions/launch: executor became unavailable while ExecuteAgent was in flight"
+            );
+            return VmSessionLaunchResponse {
+                session_id: session_id.to_string(),
+                executor_id: vm_id.to_string(),
+                status: "error".to_string(),
+                bootstrap_jti: bootstrap_jti.to_string(),
+                detail: format!(
+                    "in-VM ExecuteAgent dispatch lost executor before completion: {presence}"
+                ),
+                exit_code: None,
+                stdout: None,
+                stderr: None,
+                output_files: Vec::new(),
+            };
+        }
+    };
+
+    match rpc_result {
         Ok(PullRpcResponse::AgentExited(payload)) => VmSessionLaunchResponse {
             session_id: session_id.to_string(),
             executor_id: vm_id.to_string(),
@@ -1519,6 +1577,52 @@ async fn dispatch_execute_agent(
             }
         }
     }
+}
+
+enum ExecuteAgentRpcGuardOutcome {
+    Rpc(Result<PullRpcResponse, CodecError>),
+    ExecutorUnavailable(&'static str),
+}
+
+async fn execute_agent_rpc_with_presence_guard<RpcFuture, PresenceFuture>(
+    rpc: RpcFuture,
+    presence_loss: PresenceFuture,
+) -> ExecuteAgentRpcGuardOutcome
+where
+    RpcFuture: Future<Output = Result<PullRpcResponse, CodecError>>,
+    PresenceFuture: Future<Output = &'static str>,
+{
+    tokio::pin!(rpc);
+    tokio::pin!(presence_loss);
+    tokio::select! {
+        result = &mut rpc => ExecuteAgentRpcGuardOutcome::Rpc(result),
+        presence = &mut presence_loss => ExecuteAgentRpcGuardOutcome::ExecutorUnavailable(presence),
+    }
+}
+
+async fn wait_for_executor_unavailable(
+    registry: std::sync::Arc<crate::executor_presence::ExecutorPresenceRegistry>,
+    executor_id: String,
+) -> &'static str {
+    let poll = execute_agent_presence_poll_interval(registry.cfg());
+    loop {
+        registry.tick_all(Instant::now()).await;
+        match registry.snapshot(&executor_id).await.map(|row| row.state.presence) {
+            Some(ExecutorPresence::Available | ExecutorPresence::Degraded) => {
+                tokio::time::sleep(poll).await;
+            }
+            Some(ExecutorPresence::Lost) => return "lost",
+            Some(ExecutorPresence::Reaped) => return "reaped",
+            None => return "unknown",
+        }
+    }
+}
+
+fn execute_agent_presence_poll_interval(
+    cfg: &crate::executor_presence::PresenceConfig,
+) -> Duration {
+    let degraded_quarter_ms = (cfg.degraded_after.as_millis() / 4).max(1);
+    Duration::from_millis(degraded_quarter_ms.clamp(50, 500) as u64)
 }
 
 fn execute_agent_request_for_launch(
@@ -1621,7 +1725,20 @@ fn enrollment_timeout_for_request_at(
 mod tests {
     use super::*;
     use crate::executor_routing::ExecutorSessionRouter as _;
+    use std::fs;
     use std::sync::Arc;
+
+    fn create_test_log(test_name: &str) -> std::path::PathBuf {
+        let dir = std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .join("target")
+            .join("test-logs")
+            .join("ah-rest-vm-sessions");
+        fs::create_dir_all(&dir).expect("create vm_sessions test log dir");
+        let path = dir.join(format!("{}-{}.log", test_name, uuid::Uuid::new_v4()));
+        fs::write(&path, format!("test={test_name}\n")).expect("write vm_sessions test log");
+        path
+    }
 
     struct RouteCleanupStubClient;
 
@@ -1635,6 +1752,65 @@ mod tests {
                 "route cleanup test client should not be called".to_string(),
             ))
         }
+    }
+
+    #[tokio::test]
+    async fn execute_agent_rpc_guard_returns_when_presence_is_lost() {
+        let log = create_test_log("execute-agent-rpc-guard-returns-when-presence-is-lost");
+        let hung_rpc = std::future::pending::<Result<PullRpcResponse, CodecError>>();
+        let presence_loss = async {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            "lost"
+        };
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(1),
+            execute_agent_rpc_with_presence_guard(hung_rpc, presence_loss),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "ExecuteAgent guard waited on a hung RPC after presence loss; log={}",
+                log.display()
+            )
+        });
+
+        assert!(
+            matches!(
+                outcome,
+                ExecuteAgentRpcGuardOutcome::ExecutorUnavailable("lost")
+            ),
+            "guard must surface presence loss before a pending RPC completes; log={}",
+            log.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_agent_presence_monitor_ticks_stale_executor_to_lost() {
+        let log = create_test_log("execute-agent-presence-monitor-ticks-stale-executor-to-lost");
+        let registry = Arc::new(crate::executor_presence::ExecutorPresenceRegistry::new(
+            crate::executor_presence::PresenceConfig::tight_for_tests(),
+        ));
+        registry.register("executor-stale", "vm-stale", Instant::now()).await;
+
+        let presence = tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_for_executor_unavailable(registry, "executor-stale".to_string()),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "presence monitor did not advance stale executor to lost; log={}",
+                log.display()
+            )
+        });
+
+        assert_eq!(
+            presence,
+            "lost",
+            "presence monitor must fail in-flight ExecuteAgent once heartbeats are lost; log={}",
+            log.display()
+        );
     }
 
     fn sample_request(prompt: Option<&str>) -> VmSessionLaunchRequest {
@@ -1913,6 +2089,10 @@ mod tests {
             launcher.recorded_teardown_calls().await,
             vec![executor_id.to_string()],
             "terminal cleanup must still tear down the VM/container resource"
+        );
+        assert!(
+            router.route_session(session_id).await.is_none(),
+            "terminal cleanup must remove the child route because the VM/container was torn down"
         );
         match router.route_session(parent_session_id).await {
             Some(crate::executor_routing::ExecutorRoute::Executor {

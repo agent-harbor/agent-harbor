@@ -1,0 +1,25 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# extra.toml — the motivating figma-wireframing Extra (Extras.md example).
+name = "figma-wireframing"
+version = "1.0.0"
+description = "Wireframe websites in Figma from a Website-IA."
+
+[[skills]] # → agent-native skill files
+path = "skills/figma-wireframing.md"
+
+[[mcp_servers]] # → agent-native MCP config
+name = "figma"
+type = "http"
+url = "https://mcp.figma.com/mcp"
+
+[[credentials]] # → vault-backed secrets, injected at launch
+name = "figma-pat"
+kind = "bearer_token"                 # reuses Credentials-Management auth classes
+scopes = ["file_content:read"]
+inject_as = { env = "FIGMA_API_KEY" }
+
+[requires] # capability facets the Extra needs
+mcp = true
+skills = true

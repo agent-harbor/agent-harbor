@@ -70,6 +70,14 @@ struct Cli {
     #[arg(long)]
     owner_gid: Option<u32>,
 
+    /// Spec §5.2 row 2 (`OverlayBackedCache`): host paths whose reads
+    /// pass through to the host but whose writes copy-up into the
+    /// session backstore.  Repeatable.  Matches the shim's
+    /// `AGENTFS_INTERPOSE_OVERLAY` env var and the CLI's `--overlay`
+    /// flag; the sandbox launcher forwards both simultaneously.
+    #[arg(long = "overlay-path", value_name = "PATH")]
+    overlay_paths: Vec<PathBuf>,
+
     #[command(flatten)]
     logging: CliLoggingArgs,
 }
@@ -146,12 +154,13 @@ fn main() {
     }
 
     // Create the daemon instance
-    let daemon = match AgentFsDaemon::new_with_backstore(
+    let daemon = match AgentFsDaemon::new_with_backstore_and_policy(
         cli.lower_dir.as_ref().map(PathBuf::from),
         cli.upper_dir.as_ref().map(PathBuf::from),
         cli.work_dir.as_ref().map(PathBuf::from),
         backstore_mode,
         cli.owner_uid.zip(cli.owner_gid),
+        cli.overlay_paths.clone(),
     ) {
         Ok(daemon) => Arc::new(Mutex::new(daemon)),
         Err(e) => {

@@ -774,6 +774,77 @@ impl std::str::FromStr for AutoAnswerCategory {
     }
 }
 
+/// The mechanism used to intercept tool-command `execve`s from a **static**
+/// (LD_PRELOAD-immune) agent binary under remote command routing.
+///
+/// A static-PIE agent (e.g. grok, shipped as a static ELF behind Nix `#!`
+/// wrappers) cannot be intercepted via `LD_PRELOAD`, so Agent Harbor wraps its
+/// launch in one of two internal launchers to catch and route the agent's
+/// tool-command `execve`s to the remote command-exec daemon:
+///
+/// - [`Supervisor`](Self::Supervisor) — the **default**. A persistent external
+///   ptrace execve-supervisor (`ah agent static-supervise`). Robust and
+///   linkage-agnostic: it works regardless of how the agent binary is linked,
+///   at the cost of a ptrace tracer on the agent's syscall path.
+/// - [`Hybrid`](Self::Hybrid) — opt-in, x86_64-linux only
+///   (`ah agent static-hybrid`). Injects the hybrid shim, body-patches the
+///   agent's `execve` sites in-process, arms a seccomp PC-range backstop, then
+///   **detaches** — so there is no persistent tracer and steady-state overhead
+///   is near-zero. If arming fails it falls back **loudly** to the supervisor
+///   (or ACP), so the default path is never silently replaced.
+///
+/// Surfaces (standard precedence chain): CLI
+/// `--static-syscall-interception-method <supervisor|hybrid>`, env
+/// `AH_STATIC_SYSCALL_INTERCEPTION_METHOD`, TOML top-level
+/// `static-syscall-interception-method`. Declared as `Option<T>` with **no**
+/// clap default; the default ([`DEFAULT_STATIC_SYSCALL_INTERCEPTION_METHOD`])
+/// is applied after all config layers merge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "clap", derive(ValueEnum))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum StaticSyscallInterceptionMethod {
+    /// Persistent external ptrace execve-supervisor (`ah agent
+    /// static-supervise`). The default: robust and linkage-agnostic.
+    Supervisor,
+    /// Inject + body-patch + seccomp backstop + detach (`ah agent
+    /// static-hybrid`). Near-zero steady-state overhead; x86_64-linux only;
+    /// falls back to the supervisor if arming fails.
+    Hybrid,
+}
+
+/// The default static-syscall-interception method: the persistent ptrace
+/// [`Supervisor`](StaticSyscallInterceptionMethod::Supervisor). Applied after
+/// all config layers merge (never a clap default), preserving the shipped
+/// behavior — `hybrid` is strictly opt-in.
+pub const DEFAULT_STATIC_SYSCALL_INTERCEPTION_METHOD: StaticSyscallInterceptionMethod =
+    StaticSyscallInterceptionMethod::Supervisor;
+
+impl std::fmt::Display for StaticSyscallInterceptionMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = match self {
+            StaticSyscallInterceptionMethod::Supervisor => "supervisor",
+            StaticSyscallInterceptionMethod::Hybrid => "hybrid",
+        };
+        write!(f, "{}", s)
+    }
+}
+
+impl std::str::FromStr for StaticSyscallInterceptionMethod {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_lowercase().as_str() {
+            "supervisor" => Ok(StaticSyscallInterceptionMethod::Supervisor),
+            "hybrid" => Ok(StaticSyscallInterceptionMethod::Hybrid),
+            _ => Err(format!(
+                "Unknown static-syscall-interception method: {}. Expected 'supervisor' or 'hybrid'",
+                s
+            )),
+        }
+    }
+}
+
 /// Node.js interpreter selection for the TypeScript loop driver
 ///
 /// When using the `agent-harbor` task executor, a Node.js runtime is required

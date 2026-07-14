@@ -291,7 +291,7 @@ timeline:
       toolName: runCmd
       toolCallId: grok-Shell-lint
       args:
-        cmd: 'cargo clippy -- -D warnings 2>&1 | head -20'
+        cmd: 'cargo clippy --offline -- -D warnings 2>&1'
         description: 'Run clippy verification'
       toolExecution:
         startTimeMs: 100
@@ -320,7 +320,7 @@ timeline:
       toolName: runCmd
       toolCallId: grok-Shell-test
       args:
-        cmd: 'cargo test 2>&1'
+        cmd: 'cargo test --offline 2>&1'
         description: 'Run test verification'
       toolExecution:
         startTimeMs: 100

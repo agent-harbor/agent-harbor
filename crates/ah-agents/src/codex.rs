@@ -14,8 +14,10 @@ use ah_domain_types::{McpTransportType, OutputFormat};
 use async_trait::async_trait;
 use regex::Regex;
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
 };
 use tokio::fs;
 use tokio::io::AsyncWriteExt as _;
@@ -159,6 +161,202 @@ fn wrap_command_with_prompt_stdin(original: Command, prompt_file: &Path) -> Comm
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CodexTaskCompleteSupervision {
+    poll_interval: Duration,
+    exit_grace: Duration,
+    kill_grace: Duration,
+}
+
+impl Default for CodexTaskCompleteSupervision {
+    fn default() -> Self {
+        Self {
+            poll_interval: Duration::from_millis(100),
+            exit_grace: Duration::from_secs(5),
+            kill_grace: Duration::from_secs(2),
+        }
+    }
+}
+
+fn should_supervise_codex_exec_completion(config: &AgentLaunchConfig) -> bool {
+    config.output_config.output_format == OutputFormat::BasicText
+        || config.output_config.non_interactive
+        || !config.interactive
+        || config.output_config.output_format != OutputFormat::Text
+}
+
+fn command_env_path(cmd: &Command, key: &str) -> Option<PathBuf> {
+    cmd.as_std()
+        .get_envs()
+        .find_map(|(env_key, value)| (env_key == OsStr::new(key)).then_some(value).flatten())
+        .map(PathBuf::from)
+}
+
+fn codex_home_for_prepared_command(cmd: &Command, fallback_home: &Path) -> PathBuf {
+    command_env_path(cmd, "CODEX_HOME").unwrap_or_else(|| fallback_home.join(".codex"))
+}
+
+fn find_codex_rollout_files(root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+
+            if file_type.is_dir() {
+                stack.push(path);
+            } else if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"))
+            {
+                files.push(path);
+            }
+        }
+    }
+
+    files
+}
+
+fn codex_rollout_has_parent_task_complete(path: &Path) -> bool {
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return false;
+    };
+
+    let mut parent_rollout = false;
+    for line in contents.lines().filter(|line| !line.trim().is_empty()) {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+
+        match value.get("type").and_then(|value| value.as_str()) {
+            Some("session_meta") => {
+                let Some(payload) = value.get("payload") else {
+                    parent_rollout = false;
+                    continue;
+                };
+                let has_parent = payload.get("forked_from_id").is_some();
+                let source_is_subagent =
+                    payload.get("source").and_then(|source| source.get("subagent")).is_some();
+                parent_rollout = !has_parent && !source_is_subagent;
+            }
+            Some("event_msg") if parent_rollout => {
+                if value
+                    .get("payload")
+                    .and_then(|payload| payload.get("type"))
+                    .and_then(|value| value.as_str())
+                    == Some("task_complete")
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    false
+}
+
+fn codex_parent_task_complete_seen(codex_home: &Path) -> bool {
+    let sessions_root = codex_home.join("sessions");
+    find_codex_rollout_files(&sessions_root)
+        .iter()
+        .any(|path| codex_rollout_has_parent_task_complete(path))
+}
+
+async fn wait_for_codex_parent_task_complete(codex_home: PathBuf, poll_interval: Duration) {
+    loop {
+        if codex_parent_task_complete_seen(&codex_home) {
+            return;
+        }
+        tokio::time::sleep(poll_interval).await;
+    }
+}
+
+#[cfg(unix)]
+fn signal_child_process_group(child: &Child, signal: libc::c_int) {
+    if let Some(pid) = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok()) {
+        // SAFETY: kill(2) with a negative pid signals the process group whose id
+        // equals pid. The supervised child is launched as that process-group
+        // leader, and no memory safety invariant is involved.
+        unsafe {
+            libc::kill(-pid, signal);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn signal_child_process_group(_child: &Child, _signal: i32) {}
+
+async fn terminate_completed_codex_child(
+    child: &mut Child,
+    supervision: CodexTaskCompleteSupervision,
+) {
+    #[cfg(unix)]
+    signal_child_process_group(child, libc::SIGTERM);
+    #[cfg(not(unix))]
+    {
+        let _ = child.start_kill();
+    }
+
+    if tokio::time::timeout(supervision.kill_grace, child.wait()).await.is_ok() {
+        return;
+    }
+
+    #[cfg(unix)]
+    signal_child_process_group(child, libc::SIGKILL);
+    #[cfg(not(unix))]
+    {
+        let _ = child.start_kill();
+    }
+    let _ = child.wait().await;
+}
+
+async fn run_codex_exec_with_completion_supervision(
+    mut cmd: Command,
+    codex_home: PathBuf,
+    supervision: CodexTaskCompleteSupervision,
+) -> AgentResult<i32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.as_std_mut().process_group(0);
+    }
+
+    let mut child = cmd.spawn().map_err(AgentError::ProcessSpawnFailed)?;
+
+    tokio::select! {
+        status = child.wait() => {
+            let status = status.map_err(AgentError::ProcessSpawnFailed)?;
+            Ok(status.code().unwrap_or(1))
+        }
+        _ = wait_for_codex_parent_task_complete(codex_home, supervision.poll_interval) => {
+            match tokio::time::timeout(supervision.exit_grace, child.wait()).await {
+                Ok(status) => {
+                    let status = status.map_err(AgentError::ProcessSpawnFailed)?;
+                    Ok(status.code().unwrap_or(1))
+                }
+                Err(_) => {
+                    warn!(
+                        exit_grace_ms = supervision.exit_grace.as_millis(),
+                        "Codex emitted parent task_complete but did not exit; terminating completed exec process"
+                    );
+                    terminate_completed_codex_child(&mut child, supervision).await;
+                    Ok(0)
+                }
+            }
+        }
+    }
+}
+
 /// Credential paths for Codex CLI and codex-acp.
 /// These paths are relative to the HOME directory.
 pub fn credential_paths() -> Vec<PathBuf> {
@@ -212,18 +410,22 @@ pub async fn prepare_session_codex_home(
     // credentials TO the session directory, not the other way around.
     if copy_credentials {
         if let Some(source_codex_home) = explicit_codex_home() {
-            if source_codex_home != codex_home
-                && copy_from_explicit_codex_home(&source_codex_home, &codex_home).await?
-            {
-                return Ok(codex_home);
+            if source_codex_home != codex_home {
+                if explicit_codex_home_should_be_used_directly(&source_codex_home).await {
+                    return Ok(source_codex_home);
+                }
+
+                if copy_from_explicit_codex_home(&source_codex_home, &codex_home).await? {
+                    return Ok(codex_home);
+                }
             }
         }
 
         if let Some(system_home) = ah_core::resolve_real_user_home() {
             if system_home != session_home {
-                let paths = credential_paths();
+                let source_codex_home = system_home.join(".codex");
                 if let Err(e) =
-                    crate::credentials::copy_files(&paths, &system_home, session_home).await
+                    copy_from_codex_home(&source_codex_home, &codex_home, "system CODEX_HOME").await
                 {
                     debug!(
                         "Failed to copy Codex credentials (may not exist in system home): {}",
@@ -247,8 +449,27 @@ async fn copy_from_explicit_codex_home(
     source_codex_home: &Path,
     destination_codex_home: &Path,
 ) -> AgentResult<bool> {
+    copy_from_codex_home(
+        source_codex_home,
+        destination_codex_home,
+        "explicit CODEX_HOME",
+    )
+    .await
+}
+
+async fn explicit_codex_home_should_be_used_directly(source_codex_home: &Path) -> bool {
+    let auth_path = source_codex_home.join("auth.json");
+    auth_json_contains_oauth_tokens(&auth_path).await
+}
+
+async fn copy_from_codex_home(
+    source_codex_home: &Path,
+    destination_codex_home: &Path,
+    source_label: &str,
+) -> AgentResult<bool> {
     let files = ["auth.json", "config.toml"];
     let mut copied_any = false;
+    remove_destination_placeholder_auth(destination_codex_home).await;
 
     for file in files {
         let src_path = source_codex_home.join(file);
@@ -256,6 +477,14 @@ async fn copy_from_explicit_codex_home(
             debug!(
                 source = %src_path.display(),
                 "Explicit CODEX_HOME file does not exist, skipping"
+            );
+            continue;
+        }
+
+        if file == "auth.json" && auth_json_contains_only_placeholder_api_key(&src_path).await {
+            debug!(
+                source = %src_path.display(),
+                "Skipping Codex auth.json from {source_label} because it only contains placeholder API-key material"
             );
             continue;
         }
@@ -279,11 +508,154 @@ async fn copy_from_explicit_codex_home(
         debug!(
             source = %src_path.display(),
             destination = %dst_path.display(),
-            "Copied explicit CODEX_HOME file into session home"
+            "Copied Codex file into session home"
         );
     }
 
     Ok(copied_any)
+}
+
+async fn remove_destination_placeholder_auth(destination_codex_home: &Path) {
+    let destination_auth = destination_codex_home.join("auth.json");
+    if auth_json_contains_only_placeholder_api_key(&destination_auth).await {
+        match fs::remove_file(&destination_auth).await {
+            Ok(()) => {
+                debug!(
+                    destination = %destination_auth.display(),
+                    "Removed stale placeholder-only Codex auth.json from session home"
+                );
+            }
+            Err(error) => {
+                debug!(
+                    destination = %destination_auth.display(),
+                    error = %error,
+                    "Failed to remove stale placeholder-only Codex auth.json from session home"
+                );
+            }
+        }
+    }
+}
+
+async fn auth_json_contains_only_placeholder_api_key(auth_path: &Path) -> bool {
+    let Ok(contents) = fs::read_to_string(auth_path).await else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&contents) else {
+        return false;
+    };
+
+    if auth_value_contains_oauth_tokens(&parsed) {
+        return false;
+    }
+
+    let mut saw_placeholder = false;
+    let mut saw_usable = false;
+    collect_codex_auth_api_key_material(&parsed, &mut saw_placeholder, &mut saw_usable);
+    saw_placeholder && !saw_usable
+}
+
+async fn ensure_noninteractive_codex_launch_uses_real_auth(
+    config: &AgentLaunchConfig,
+    codex_home: &Path,
+    api_server: Option<&str>,
+    api_key: Option<&str>,
+) -> AgentResult<()> {
+    let unattended = config.output_config.non_interactive || !config.interactive;
+    if !unattended || api_server.is_some() {
+        return Ok(());
+    }
+
+    if api_key.is_some_and(codex_api_key_is_known_placeholder) {
+        return Err(AgentError::ConfigurationError(
+            "Codex launch would use a known placeholder API key against the real OpenAI provider; configure real Codex credentials, select an OAuth CODEX_HOME profile, or pass --llm-api for an explicit mock/custom endpoint".to_string(),
+        ));
+    }
+
+    let auth_path = codex_home.join("auth.json");
+    if auth_json_contains_only_placeholder_api_key(&auth_path).await {
+        return Err(AgentError::ConfigurationError(format!(
+            "Codex launch would use placeholder-only credentials from {}; configure real Codex credentials, select an OAuth CODEX_HOME profile, or pass --llm-api for an explicit mock/custom endpoint",
+            auth_path.display()
+        )));
+    }
+
+    Ok(())
+}
+
+fn host_home_custom_api_codex_home(home_dir: &Path) -> AgentResult<PathBuf> {
+    let codex_home = home_dir
+        .join(".cache")
+        .join("agent-harbor")
+        .join("codex-custom-api-homes")
+        .join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&codex_home).map_err(|error| {
+        AgentError::ConfigCreationFailed(format!(
+            "Failed to create isolated Codex home for custom API launch {}: {}",
+            codex_home.display(),
+            error
+        ))
+    })?;
+    Ok(codex_home)
+}
+
+async fn auth_json_contains_oauth_tokens(auth_path: &Path) -> bool {
+    let Ok(contents) = fs::read_to_string(auth_path).await else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&contents) else {
+        return false;
+    };
+
+    auth_value_contains_oauth_tokens(&parsed)
+}
+
+fn auth_value_contains_oauth_tokens(parsed: &serde_json::Value) -> bool {
+    CodexAgent::auth_json_extract_access_token_and_account(parsed).is_some()
+        || CodexAgent::auth_json_extract_tokens(parsed).is_some()
+}
+
+fn collect_codex_auth_api_key_material(
+    value: &serde_json::Value,
+    saw_placeholder: &mut bool,
+    saw_usable: &mut bool,
+) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, nested) in map {
+                if matches!(key.as_str(), "OPENAI_API_KEY" | "CODEX_API_KEY") {
+                    if let Some(value) = nested.as_str() {
+                        let trimmed = value.trim();
+                        if !trimmed.is_empty() {
+                            if codex_api_key_is_known_placeholder(trimmed) {
+                                *saw_placeholder = true;
+                            } else {
+                                *saw_usable = true;
+                            }
+                        }
+                    }
+                }
+                if !*saw_usable {
+                    collect_codex_auth_api_key_material(nested, saw_placeholder, saw_usable);
+                }
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for nested in values {
+                if *saw_usable {
+                    return;
+                }
+                collect_codex_auth_api_key_material(nested, saw_placeholder, saw_usable);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn codex_api_key_is_known_placeholder(api_key: &str) -> bool {
+    matches!(
+        api_key.trim(),
+        "test-api-key" | "ah-mock-api-key" | "mock-key" | "agent-harbor-custom-llm-api-key"
+    )
 }
 
 /// Codex CLI agent executor
@@ -545,9 +917,14 @@ impl CodexAgent {
         })
     }
 
-    fn configure_mcp_servers(config: &AgentLaunchConfig, cmd: &mut Command) {
-        // Create isolated .codex directory in agent home
-        let codex_config_dir = config.home_dir.join(".codex");
+    fn configure_mcp_servers(config: &AgentLaunchConfig, codex_home: &Path, cmd: &mut Command) {
+        // Write the MCP config into the SAME CODEX_HOME Codex actually reads at
+        // launch. For host-home custom-API launches this is an isolated UUID
+        // home under `~/.cache/agent-harbor/codex-custom-api-homes/<uuid>`, not
+        // `config.home_dir/.codex`; targeting `config.home_dir` there left the
+        // Extra-contributed MCP servers in a home Codex never reads. `codex_home`
+        // is the finalized CODEX_HOME resolved by the caller before this runs.
+        let codex_config_dir = codex_home.to_path_buf();
         if let Err(e) = std::fs::create_dir_all(&codex_config_dir) {
             error!(
                 "Failed to create Codex config directory {:?}: {}",
@@ -953,20 +1330,38 @@ impl AgentExecutor for CodexAgent {
             .map(|system_home| std::path::Path::new(&system_home) != config.home_dir)
             .unwrap_or(true);
 
+        // Resolve the custom API server up front: it determines whether a
+        // host-home launch needs an isolated CODEX_HOME (ApiKey auth), and that
+        // home must be finalized BEFORE any session artifacts (MCP config,
+        // skills) are written so they land in the home Codex actually reads.
+        let api_server = config.api_server.clone().or_else(Self::inherited_api_server);
+
         // Set up CODEX_HOME and copy credentials only when Agent Harbor is
         // actually isolating HOME. Host-home mode must not mutate Codex's
         // native setup files just to skip onboarding.
+        //
+        // A host-home launch against a custom API server still needs an
+        // isolated CODEX_HOME: routing through a custom endpoint requires
+        // ApiKey auth, so Codex must not inherit the host's OAuth `auth.json`.
+        // That isolated home is the one Codex reads, so it is the single
+        // materialization root for every session artifact below (MCP config +
+        // Extra-contributed skills). Finalizing it here — rather than deep in
+        // the custom-API branch — is what lets `configure_mcp_servers` and the
+        // skill installer target the correct home.
         let codex_home = if using_custom_home {
             prepare_session_codex_home(&config.home_dir, config.copy_credentials).await?
+        } else if api_server.is_some() {
+            host_home_custom_api_codex_home(&config.home_dir)?
         } else {
-            config.home_dir.join(".codex")
+            explicit_codex_home().unwrap_or_else(|| config.home_dir.join(".codex"))
         };
 
         let mut cmd = tokio::process::Command::new(&self.binary_path);
 
-        // Configure MCP servers if provided
+        // Configure MCP servers if provided. Written into the finalized
+        // CODEX_HOME (above) so Extra-contributed servers surface to Codex.
         if !config.mcp_servers.is_empty() {
-            Self::configure_mcp_servers(&config, &mut cmd);
+            Self::configure_mcp_servers(&config, &codex_home, &mut cmd);
         }
 
         if using_custom_home {
@@ -976,6 +1371,11 @@ impl AgentExecutor for CodexAgent {
             // potentially incompatible settings from the user's global home.
             cmd.env("HOME", &config.home_dir);
             cmd.env("USERPROFILE", &config.home_dir);
+        } else if api_server.is_some() {
+            // Host-home custom API launch: isolate CODEX_HOME so Codex selects
+            // ApiKey auth and reads the session config/skills we materialized
+            // into it, while leaving HOME/USERPROFILE pointing at the host.
+            cmd.env("CODEX_HOME", &codex_home);
         }
 
         // Set current directory
@@ -998,7 +1398,8 @@ impl AgentExecutor for CodexAgent {
 
         // Add custom API server if specified, including the legacy environment
         // variables used by older Agent Harbor test harnesses and user shells.
-        let api_server = config.api_server.clone().or_else(Self::inherited_api_server);
+        // (`api_server` and the isolated `codex_home` it may require were
+        // finalized at the top of this function.)
         if let Some(api_server) = &api_server {
             // Codex 0.125+ no longer honors OPENAI_BASE_URL directly for the
             // built-in OpenAI provider. Keep the env vars for older releases,
@@ -1029,16 +1430,20 @@ impl AgentExecutor for CodexAgent {
             // Routing through a custom API server (e.g. test mock or proxy)
             // requires Codex to use ApiKey auth, not ChatGPT OAuth — the
             // ChatGPT auth path uses fixed endpoints and ignores the base
-            // URL override, so without this it would still hit OpenAI.
-            // Remove any copied OAuth auth.json from the session CODEX_HOME
-            // and ensure OPENAI_API_KEY is set so Codex selects ApiKey mode.
-            let auth_path = codex_home.join("auth.json");
-            if auth_path.exists() {
-                if let Err(e) = std::fs::remove_file(&auth_path) {
-                    debug!(
-                        "Failed to remove session auth.json before launching with custom API server: {}",
-                        e
-                    );
+            // URL override, so without this it would still hit OpenAI. In
+            // host-home mode the isolated (fresh, auth-free) CODEX_HOME was
+            // already selected and exported at the top of this function; in
+            // custom-home mode strip any copied OAuth auth.json from the
+            // session CODEX_HOME so Codex selects ApiKey mode.
+            if using_custom_home {
+                let auth_path = codex_home.join("auth.json");
+                if auth_path.exists() {
+                    if let Err(e) = std::fs::remove_file(&auth_path) {
+                        debug!(
+                            "Failed to remove session auth.json before launching with custom API server: {}",
+                            e
+                        );
+                    }
                 }
             }
             if config.api_key.is_none() {
@@ -1051,6 +1456,13 @@ impl AgentExecutor for CodexAgent {
         // config uses OPENAI_API_KEY as env_key, while older Agent Harbor paths
         // and wrappers may still provide CODEX_API_KEY.
         let api_key = config.api_key.clone().or_else(Self::inherited_api_key);
+        ensure_noninteractive_codex_launch_uses_real_auth(
+            &config,
+            &codex_home,
+            api_server.as_deref(),
+            api_key.as_deref(),
+        )
+        .await?;
         if let Some(api_key) = &api_key {
             cmd.env("OPENAI_API_KEY", api_key);
             cmd.env("CODEX_API_KEY", api_key);
@@ -1109,10 +1521,22 @@ impl AgentExecutor for CodexAgent {
             cmd.arg("--search");
         }
 
-        if std::env::var("AH_CODEX_DISABLE_WEBSOCKETS")
+        let disable_websockets_env = std::env::var("AH_CODEX_DISABLE_WEBSOCKETS")
             .map(|value| matches!(value.as_str(), "1" | "true" | "yes" | "on"))
-            .unwrap_or(false)
-        {
+            .unwrap_or(false);
+        // A custom `--llm-api` endpoint (proxy / gateway / mock) speaks the plain
+        // HTTP Responses wire, not Codex's OpenAI-specific WebSocket Responses
+        // variant. For a non-interactive launch against such an endpoint, route
+        // Codex through the HTTP Responses provider and disable the WebSocket
+        // side channels. This is both the correct wire for a custom endpoint AND
+        // what surfaces the full per-turn request to the endpoint / request
+        // capture: over the WebSocket path the recorded HTTP request omits the
+        // on-disk skill catalog (`$CODEX_HOME/skills/*`), so an Extra-contributed
+        // skill never reaches the model. Interactive launches keep their existing
+        // provider selection (they already set the `agent_harbor` responses
+        // provider above and do not depend on request capture).
+        let disable_websockets = disable_websockets_env || (needs_exec && api_server.is_some());
+        if disable_websockets {
             if let Some(api_server) = api_server.as_deref() {
                 Self::configure_no_websocket_api_key_provider(&mut cmd, api_server);
             } else {
@@ -1155,9 +1579,13 @@ impl AgentExecutor for CodexAgent {
             }
         }
 
-        // Install skill files
+        // Install skill files into the finalized CODEX_HOME (the home Codex
+        // actually reads at launch). For host-home custom-API launches this is
+        // the isolated UUID home, not `config.home_dir/.codex`; writing under
+        // `config.home_dir` there left the Extra-contributed skill in a home
+        // Codex never read, so it never surfaced in the model's `system` prompt.
         for skill in &config.skill_files {
-            let skill_dir = config.home_dir.join(format!(".codex/skills/{}", skill.name));
+            let skill_dir = codex_home.join(format!("skills/{}", skill.name));
             std::fs::create_dir_all(&skill_dir).map_err(|e| {
                 AgentError::ConfigCreationFailed(format!(
                     "Failed to create skill directory {:?}: {}",
@@ -1199,6 +1627,79 @@ impl AgentExecutor for CodexAgent {
 
         debug!("Codex CLI command prepared successfully");
         Ok(cmd)
+    }
+
+    async fn exec(&self, config: AgentLaunchConfig) -> AgentResult<()> {
+        let supervise_completion = should_supervise_codex_exec_completion(&config);
+        let fallback_home = config.home_dir.clone();
+        let mut cmd = self.prepare_launch(config).await?;
+
+        info!(
+            "Executing agent command: {} {}",
+            cmd.as_std().get_program().to_string_lossy(),
+            cmd.as_std()
+                .get_args()
+                .map(|arg| arg.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+
+        if let Some(log_path) = ah_logging::get_current_log_file_path() {
+            cmd.as_std_mut().env(ah_logging::AH_LOG_FILE_ENV, &log_path);
+            debug!(
+                log_path = %log_path.display(),
+                "Setting {} for Codex child process",
+                ah_logging::AH_LOG_FILE_ENV
+            );
+        }
+
+        if supervise_completion {
+            // On Unix the outer command is an `sh -c` wrapper that redirects
+            // codex's stdin from the prompt file internally (`< "$prompt_file"`),
+            // so inheriting the parent's stdin on `sh` is harmless — codex still
+            // gets the prompt.
+            //
+            // On Windows there is no wrapper: `wrap_command_with_prompt_stdin`
+            // sets codex's stdin directly to the prompt file via
+            // `Stdio::from(File)`. Calling `cmd.stdin(Stdio::inherit())` here
+            // would clobber that redirect and leave codex reading an empty
+            // stdin — producing the fatal `No prompt provided via stdin.` from
+            // `codex exec`. Preserve the existing stdin on Windows.
+            #[cfg(unix)]
+            cmd.stdin(Stdio::inherit());
+            cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+            let codex_home = codex_home_for_prepared_command(&cmd, &fallback_home);
+            let code = run_codex_exec_with_completion_supervision(
+                cmd,
+                codex_home,
+                CodexTaskCompleteSupervision::default(),
+            )
+            .await?;
+            std::process::exit(code);
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            let err = cmd
+                .as_std_mut()
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .exec();
+            Err(AgentError::ProcessSpawnFailed(err))
+        }
+
+        #[cfg(windows)]
+        {
+            let status = cmd
+                .as_std_mut()
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .status()
+                .map_err(AgentError::ProcessSpawnFailed)?;
+            std::process::exit(status.code().unwrap_or(1));
+        }
     }
 
     async fn launch(&self, config: AgentLaunchConfig) -> AgentResult<Child> {
@@ -1511,7 +2012,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(env)]
-    async fn prepare_session_codex_home_prefers_explicit_codex_home_profile() {
+    async fn prepare_session_codex_home_uses_explicit_oauth_profile_directly() {
         use tempfile::TempDir;
 
         let host_home = TempDir::new().unwrap();
@@ -1550,11 +2051,332 @@ mod tests {
 
         let codex_home = prepare_session_codex_home(session_home.path(), true).await.unwrap();
 
+        assert_eq!(
+            codex_home,
+            profile_home.path(),
+            "explicit OAuth CODEX_HOME must be used directly so token refreshes persist"
+        );
+        let source_auth = fs::read_to_string(codex_home.join("auth.json")).await.unwrap();
+        let source_config = fs::read_to_string(codex_home.join("config.toml")).await.unwrap();
+        assert!(source_auth.contains("profile-token"));
+        assert!(!source_auth.contains("bad-default"));
+        assert_eq!(source_config, "model = \"profile-model\"\n");
+        assert!(
+            !session_home.path().join(".codex/auth.json").exists(),
+            "explicit OAuth profiles should not be copied into throwaway session homes"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn prepare_session_codex_home_copies_explicit_api_key_profile() {
+        use tempfile::TempDir;
+
+        let host_home = TempDir::new().unwrap();
+        let profile_home = TempDir::new().unwrap();
+        let session_home = TempDir::new().unwrap();
+        let _test_home = EnvVarGuard::set("_AH_TEST_HOME", host_home.path().as_os_str());
+        let _codex_home = EnvVarGuard::set("CODEX_HOME", profile_home.path().as_os_str());
+
+        fs::write(
+            profile_home.path().join("auth.json"),
+            r#"{"auth_mode":"apikey","OPENAI_API_KEY":"sk-live-testable-profile-key"}"#,
+        )
+        .await
+        .unwrap();
+        fs::write(
+            profile_home.path().join("config.toml"),
+            "model = \"profile-model\"\n",
+        )
+        .await
+        .unwrap();
+
+        let codex_home = prepare_session_codex_home(session_home.path(), true).await.unwrap();
+
+        assert_eq!(codex_home, session_home.path().join(".codex"));
         let copied_auth = fs::read_to_string(codex_home.join("auth.json")).await.unwrap();
         let copied_config = fs::read_to_string(codex_home.join("config.toml")).await.unwrap();
-        assert!(copied_auth.contains("profile-token"));
-        assert!(!copied_auth.contains("bad-default"));
+        assert!(copied_auth.contains("sk-live-testable-profile-key"));
         assert_eq!(copied_config, "model = \"profile-model\"\n");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn prepare_session_codex_home_skips_placeholder_only_default_auth() {
+        use tempfile::TempDir;
+
+        let host_home = TempDir::new().unwrap();
+        let session_home = TempDir::new().unwrap();
+        let _test_home = EnvVarGuard::set("_AH_TEST_HOME", host_home.path().as_os_str());
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+
+        let default_codex_home = host_home.path().join(".codex");
+        fs::create_dir_all(&default_codex_home).await.unwrap();
+        fs::write(
+            default_codex_home.join("auth.json"),
+            r#"{"auth_mode":"apikey","OPENAI_API_KEY":"test-api-key"}"#,
+        )
+        .await
+        .unwrap();
+        fs::write(
+            default_codex_home.join("config.toml"),
+            "model = \"profile-model\"\n",
+        )
+        .await
+        .unwrap();
+        let stale_session_codex_home = session_home.path().join(".codex");
+        fs::create_dir_all(&stale_session_codex_home).await.unwrap();
+        fs::write(
+            stale_session_codex_home.join("auth.json"),
+            r#"{"auth_mode":"apikey","OPENAI_API_KEY":"test-api-key"}"#,
+        )
+        .await
+        .unwrap();
+
+        let codex_home = prepare_session_codex_home(session_home.path(), true).await.unwrap();
+
+        assert!(
+            !codex_home.join("auth.json").exists(),
+            "placeholder-only Codex auth.json must not be copied or left stale in real task sessions"
+        );
+        let copied_config = fs::read_to_string(codex_home.join("config.toml")).await.unwrap();
+        assert_eq!(copied_config, "model = \"profile-model\"\n");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn prepare_session_codex_home_keeps_oauth_auth_with_placeholder_api_key() {
+        use tempfile::TempDir;
+
+        let host_home = TempDir::new().unwrap();
+        let session_home = TempDir::new().unwrap();
+        let _test_home = EnvVarGuard::set("_AH_TEST_HOME", host_home.path().as_os_str());
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+
+        let default_codex_home = host_home.path().join(".codex");
+        fs::create_dir_all(&default_codex_home).await.unwrap();
+        fs::write(
+            default_codex_home.join("auth.json"),
+            r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":"test-api-key","tokens":{"access_token":"oauth-access-token","id_token":"oauth-id-token"}}"#,
+        )
+        .await
+        .unwrap();
+
+        let codex_home = prepare_session_codex_home(session_home.path(), true).await.unwrap();
+
+        let copied_auth = fs::read_to_string(codex_home.join("auth.json")).await.unwrap();
+        assert!(copied_auth.contains("oauth-access-token"));
+        assert!(
+            copied_auth.contains("test-api-key"),
+            "OAuth-bearing auth.json should be preserved even when it also contains a placeholder key"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn prepare_launch_rejects_placeholder_host_auth_for_real_provider() {
+        use tempfile::TempDir;
+
+        let host_home = TempDir::new().unwrap();
+        let work_dir = TempDir::new().unwrap();
+        let _home = EnvVarGuard::set_home(host_home.path().as_os_str());
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+        let _openai_base = EnvVarGuard::remove("OPENAI_BASE_URL");
+        let _openai_api_base = EnvVarGuard::remove("OPENAI_API_BASE");
+        let _codex_api_base = EnvVarGuard::remove("CODEX_API_BASE");
+
+        let auth_path = host_home.path().join(".codex").join("auth.json");
+        fs::create_dir_all(auth_path.parent().unwrap()).await.unwrap();
+        fs::write(
+            &auth_path,
+            r#"{"auth_mode":"apikey","OPENAI_API_KEY":"test-api-key"}"#,
+        )
+        .await
+        .unwrap();
+
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let config = AgentLaunchConfig::new(host_home.path())
+            .working_dir(work_dir.path())
+            .copy_credentials(false)
+            .interactive(false)
+            .prompt("hello");
+
+        let err = agent
+            .prepare_launch(config)
+            .await
+            .expect_err("placeholder host Codex auth must not launch against the real provider");
+        let message = err.to_string();
+        assert!(
+            message.contains("placeholder-only credentials"),
+            "expected placeholder-only credential error, got {message}"
+        );
+        assert!(
+            message.contains(&auth_path.display().to_string()),
+            "error should identify the rejected credential file, got {message}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn prepare_launch_allows_custom_api_placeholder_auth() {
+        use tempfile::TempDir;
+
+        let host_home = TempDir::new().unwrap();
+        let work_dir = TempDir::new().unwrap();
+        let _home = EnvVarGuard::set_home(host_home.path().as_os_str());
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let config = AgentLaunchConfig::new(host_home.path())
+            .working_dir(work_dir.path())
+            .copy_credentials(false)
+            .interactive(false)
+            .api_server("http://127.0.0.1:52795/v1")
+            .api_key("agent-harbor-custom-llm-api-key")
+            .prompt("hello");
+
+        let cmd = agent
+            .prepare_launch(config)
+            .await
+            .expect("custom API placeholder should be allowed for explicit mock/custom endpoints");
+        let env_map: std::collections::HashMap<String, String> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                value.map(|v| {
+                    (
+                        key.to_string_lossy().into_owned(),
+                        v.to_string_lossy().into_owned(),
+                    )
+                })
+            })
+            .collect();
+
+        assert_eq!(
+            env_map.get("OPENAI_API_KEY").map(String::as_str),
+            Some("agent-harbor-custom-llm-api-key")
+        );
+        assert_eq!(
+            env_map.get("OPENAI_BASE_URL").map(String::as_str),
+            Some("http://127.0.0.1:52795/v1")
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn prepare_launch_allows_explicit_oauth_codex_home_with_placeholder_default() {
+        use tempfile::TempDir;
+
+        let host_home = TempDir::new().unwrap();
+        let profile_home = TempDir::new().unwrap();
+        let work_dir = TempDir::new().unwrap();
+        let _home = EnvVarGuard::set_home(host_home.path().as_os_str());
+        let _codex_home = EnvVarGuard::set("CODEX_HOME", profile_home.path().as_os_str());
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+        let _openai_base = EnvVarGuard::remove("OPENAI_BASE_URL");
+        let _openai_api_base = EnvVarGuard::remove("OPENAI_API_BASE");
+        let _codex_api_base = EnvVarGuard::remove("CODEX_API_BASE");
+
+        let default_auth = host_home.path().join(".codex/auth.json");
+        fs::create_dir_all(default_auth.parent().unwrap()).await.unwrap();
+        fs::write(
+            &default_auth,
+            r#"{"auth_mode":"apikey","OPENAI_API_KEY":"test-api-key"}"#,
+        )
+        .await
+        .unwrap();
+        fs::write(
+            profile_home.path().join("auth.json"),
+            r#"{"auth_mode":"chatgpt","tokens":{"access_token":"oauth-access-token","id_token":"oauth-id-token"}}"#,
+        )
+        .await
+        .unwrap();
+
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let config = AgentLaunchConfig::new(host_home.path())
+            .working_dir(work_dir.path())
+            .copy_credentials(false)
+            .interactive(false)
+            .prompt("hello");
+
+        agent
+            .prepare_launch(config)
+            .await
+            .expect("explicit OAuth CODEX_HOME should satisfy unattended real-provider auth");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn prepare_launch_custom_api_host_home_does_not_remove_host_auth() {
+        use tempfile::TempDir;
+
+        let host_home = TempDir::new().unwrap();
+        let work_dir = TempDir::new().unwrap();
+        let _home = EnvVarGuard::set_home(host_home.path().as_os_str());
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+
+        let auth_path = host_home.path().join(".codex/auth.json");
+        let auth_contents = r#"{"auth_mode":"chatgpt","tokens":{"access_token":"do-not-delete"}}"#;
+        fs::create_dir_all(auth_path.parent().unwrap()).await.unwrap();
+        fs::write(&auth_path, auth_contents).await.unwrap();
+
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let config = AgentLaunchConfig::new(host_home.path())
+            .working_dir(work_dir.path())
+            .copy_credentials(false)
+            .interactive(false)
+            .api_server("http://127.0.0.1:52795/v1")
+            .api_key("agent-harbor-custom-llm-api-key")
+            .prompt("hello");
+
+        let cmd = agent
+            .prepare_launch(config)
+            .await
+            .expect("custom API launch should prepare without modifying host auth");
+        let preserved = fs::read_to_string(&auth_path)
+            .await
+            .expect("host Codex auth should still exist");
+        assert_eq!(preserved, auth_contents);
+
+        let env_map: std::collections::HashMap<String, String> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                value.map(|v| {
+                    (
+                        key.to_string_lossy().into_owned(),
+                        v.to_string_lossy().into_owned(),
+                    )
+                })
+            })
+            .collect();
+        let isolated_codex_home = env_map
+            .get("CODEX_HOME")
+            .expect("host-home custom API launches must override CODEX_HOME");
+        assert!(
+            isolated_codex_home.contains("codex-custom-api-homes"),
+            "expected isolated custom API CODEX_HOME, got {isolated_codex_home}"
+        );
+        assert_ne!(
+            isolated_codex_home,
+            &host_home.path().join(".codex").display().to_string(),
+            "custom API mode must not point Codex at the host auth directory"
+        );
     }
 
     /// Verifies effort-suffixed model ids are stripped when using ChatGPT OAuth auth.
@@ -2016,6 +2838,123 @@ mod tests {
         );
     }
 
+    #[test]
+    fn codex_parent_task_complete_detection_ignores_subagent_rollouts() {
+        use std::io::Write as _;
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let codex_home = temp_dir.path().join(".codex");
+        let sessions = codex_home.join("sessions/2026/07/11");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let log_path = temp_dir.path().join("codex-parent-task-complete-detection.log");
+        std::fs::write(&log_path, "starting parent task_complete detection test\n").unwrap();
+
+        std::fs::write(
+            sessions.join("rollout-subagent.jsonl"),
+            r#"{"timestamp":"2026-07-11T00:00:00.000Z","type":"session_meta","payload":{"id":"child","forked_from_id":"parent","source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent","depth":1}}}}}
+{"timestamp":"2026-07-11T00:00:01.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"child-turn","last_agent_message":"done"}}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            sessions.join("rollout-parent.jsonl"),
+            r#"{"timestamp":"2026-07-11T00:00:00.000Z","type":"session_meta","payload":{"id":"parent","source":"exec","cwd":"/workspace","originator":"codex_exec","cli_version":"test"}}
+"#,
+        )
+        .unwrap();
+
+        assert!(
+            !codex_parent_task_complete_seen(&codex_home),
+            "sub-agent completion must not complete the parent; log: {}",
+            log_path.display()
+        );
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(sessions.join("rollout-parent.jsonl"))
+            .unwrap()
+            .write_all(
+                br#"{"timestamp":"2026-07-11T00:00:02.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"parent-turn","last_agent_message":"done"}}
+"#,
+            )
+            .unwrap();
+
+        assert!(
+            codex_parent_task_complete_seen(&codex_home),
+            "parent task_complete should be detected; log: {}",
+            log_path.display()
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn supervised_codex_exec_exits_after_parent_task_complete_when_child_hangs() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let codex_home = temp_dir.path().join(".codex");
+        let log_path = temp_dir.path().join("supervised-codex-exec-hanging-child.log");
+        std::fs::write(&log_path, "starting supervised Codex exec test\n").unwrap();
+        let fake_codex = temp_dir.path().join("fake-codex.sh");
+        std::fs::write(
+            &fake_codex,
+            r#"#!/bin/sh
+set -eu
+sessions="$CODEX_HOME/sessions/2026/07/11"
+mkdir -p "$sessions"
+printf 'fake codex started\n' >> "$TEST_LOG"
+cat > "$sessions/rollout-parent.jsonl" <<'JSON'
+{"timestamp":"2026-07-11T00:00:00.000Z","type":"session_meta","payload":{"id":"parent","source":"exec","cwd":"/workspace","originator":"codex_exec","cli_version":"test"}}
+{"timestamp":"2026-07-11T00:00:01.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"parent-turn","last_agent_message":"done"}}
+JSON
+printf 'parent task_complete written\n' >> "$TEST_LOG"
+sleep 60
+"#,
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&fake_codex).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_codex, permissions).unwrap();
+
+        let mut cmd = Command::new(&fake_codex);
+        cmd.env("CODEX_HOME", &codex_home)
+            .env("TEST_LOG", &log_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        let code = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_codex_exec_with_completion_supervision(
+                cmd,
+                codex_home,
+                CodexTaskCompleteSupervision {
+                    poll_interval: Duration::from_millis(20),
+                    exit_grace: Duration::from_millis(50),
+                    kill_grace: Duration::from_millis(500),
+                },
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("supervisor timed out; log: {}", log_path.display()))
+        .unwrap();
+
+        assert_eq!(
+            code,
+            0,
+            "supervisor should treat native parent task_complete as success; log: {}",
+            log_path.display()
+        );
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            log.contains("parent task_complete written"),
+            "fake Codex did not write completion evidence; log: {}",
+            log_path.display()
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn test_prepare_launch_does_not_log_prompt_content() {
         use std::io;
@@ -2125,6 +3064,98 @@ mod tests {
         assert!(
             args.iter().any(|arg| arg == "openai_base_url=\"http://127.0.0.1:53800/v1\""),
             "Codex launch should translate inherited OPENAI_BASE_URL into a config override: {args:?}"
+        );
+    }
+
+    /// A non-interactive launch against a custom `--llm-api` endpoint routes
+    /// Codex through the plain HTTP Responses provider and disables the
+    /// WebSocket Responses side channels, so the recorded HTTP request carries
+    /// the full per-turn payload (incl. the on-disk skill catalog). This is the
+    /// EX4 fix that surfaces Extra skills to the model on a real `ah codex
+    /// --llm-api` launch, without requiring `AH_CODEX_DISABLE_WEBSOCKETS`.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_custom_api_noninteractive_disables_websockets() {
+        use tempfile::TempDir;
+
+        let _openai_guard = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_guard = EnvVarGuard::remove("CODEX_API_KEY");
+        let _ws_guard = EnvVarGuard::remove("AH_CODEX_DISABLE_WEBSOCKETS");
+
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+
+        let config = AgentLaunchConfig::new(temp_home.path())
+            .working_dir(temp_work.path())
+            .api_server("http://127.0.0.1:52795/v1")
+            .api_key("test-key")
+            .copy_credentials(false)
+            .interactive(false);
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
+
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--disable" && pair[1] == "responses_websockets"),
+            "custom-API non-interactive launch must disable responses_websockets: {args:?}"
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--disable" && pair[1] == "responses_websockets_v2"),
+            "custom-API non-interactive launch must disable responses_websockets_v2: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg.contains("wire_api = \"responses\"")
+                && arg.contains("http://127.0.0.1:52795/v1")),
+            "custom-API non-interactive launch must select an HTTP Responses provider: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "model_provider=\"agent_harbor_openai_http\""),
+            "custom-API non-interactive launch must select the HTTP Responses provider: {args:?}"
+        );
+    }
+
+    /// An interactive custom-API launch keeps its existing provider selection and
+    /// does NOT disable WebSockets (the EX4 auto-disable is scoped to the
+    /// non-interactive/exec path used for headless launches + request capture).
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_custom_api_interactive_keeps_websockets() {
+        use tempfile::TempDir;
+
+        let _openai_guard = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_guard = EnvVarGuard::remove("CODEX_API_KEY");
+        let _ws_guard = EnvVarGuard::remove("AH_CODEX_DISABLE_WEBSOCKETS");
+
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+
+        let config = AgentLaunchConfig::new(temp_home.path())
+            .working_dir(temp_work.path())
+            .api_server("http://127.0.0.1:52795/v1")
+            .api_key("test-key")
+            .copy_credentials(false)
+            .interactive(true);
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
+
+        assert!(
+            !args.iter().any(|arg| arg == "responses_websockets"),
+            "interactive custom-API launch must NOT disable WebSockets: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "model_provider=\"agent_harbor\""),
+            "interactive custom-API launch keeps the agent_harbor provider: {args:?}"
         );
     }
 

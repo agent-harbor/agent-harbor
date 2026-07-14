@@ -275,6 +275,37 @@ async fn enroll_jwt_expired_rejected() {
     handle.abort();
 }
 
+#[tokio::test]
+#[serial(m13_api_test)]
+async fn enroll_jwt_malformed_token_uses_stable_invalid_token_detail() {
+    let (base, handle, _service) = spawn_test_server().await;
+
+    let r = Client::new()
+        .post(format!("{}/api/v1/executors/enroll", base))
+        .json(&json!({
+            "method": "jwt_token",
+            "proof": { "token": "not-a-jwt-with-parser-detail" },
+        }))
+        .send()
+        .await
+        .expect("post enroll");
+
+    assert_eq!(r.status().as_u16(), 401);
+    let body: serde_json::Value = r.json().await.expect("err body");
+    assert_eq!(body["error"].as_str(), Some("invalid_token"));
+    assert_eq!(
+        body["detail"].as_str(),
+        Some("bootstrap token is invalid"),
+        "malformed bootstrap tokens must not expose jsonwebtoken parser detail"
+    );
+    assert!(
+        !body.to_string().contains("Base64") && !body.to_string().contains("JSON"),
+        "parser diagnostics leaked in invalid_token response: {body}"
+    );
+
+    handle.abort();
+}
+
 // =============================================================================
 // 4. enroll_aws_iid_validates_against_signing_keys
 // =============================================================================

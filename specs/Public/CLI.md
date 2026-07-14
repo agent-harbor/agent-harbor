@@ -74,6 +74,7 @@ Shell completions are provided via the `ah shell-completion` command group. They
   - `--log-level <debug|info|warn|error>`: Defaults to `info` in release builds and `debug` in debug builds.
   - `--fs-snapshots <auto|zfs|btrfs|agentfs|agentfs-fuse|agentfs-winfsp|agentfs-interpose|agentfs-fskit|git|disable>`: Select snapshot strategy (default: `auto`). The `agentfs` value auto-selects the best AgentFS transport for the platform — **FSKit on macOS 15.4+, WinFSP on Windows, FUSE on Linux**. `agentfs-fuse` forces FUSE (Linux and macOS-via-macFUSE); `agentfs-winfsp` forces the Windows File System Proxy backend (Windows only); `agentfs-interpose` forces library injection (macOS and Linux); `agentfs-fskit` forces Apple FSKit (macOS 15.4+). On Windows, `agentfs-fuse` is accepted as a deprecated alias for `agentfs-winfsp` since the two share the AgentFS overlay code path. With `--fs-snapshots auto` on Windows, AgentFS/WinFSP is preferred over Git because the bench-nim measurements show it running at parity with vanilla wall-clock (vs. Git's worktree-copy cost).
   - `--experimental-features <gemini|copilot|cursor-cli|goose|managed-sandbox>`: Enable experimental features (can be specified multiple times). Currently supported: `gemini` (Google Gemini agent), `copilot` (GitHub Copilot CLI agent), `cursor-cli` (Cursor CLI agent), `goose` (Block's Goose agent), `managed-sandbox` (gates the provisional `ah agent inject-into-parent` and `ah managed-sandbox …` commands; see [Managed-Agent-Sandbox-Executor.md](Managed-Agent-Sandbox-Executor.md)).
+  - `--static-syscall-interception-method <supervisor|hybrid>`: Mechanism used to intercept tool-command `execve`s from a static (LD_PRELOAD-immune) agent under remote command routing. `supervisor` (default) is the persistent ptrace exec-supervisor (robust, linkage-agnostic); `hybrid` injects a shim + body-patches the agent's execve sites + arms a seccomp backstop, then detaches (near-zero steady-state overhead, x86_64-linux only; falls back to supervisor if arming fails). Precedence-participating (declared as `Option<T>` with no clap default; default applied after config merge). ENV: `AH_STATIC_SYSCALL_INTERCEPTION_METHOD`; TOML: top-level `static-syscall-interception-method`. See [Configuration.md](Configuration.md#static-syscall-interception).
   - `--ah-lib <PATH>`: Replace the built-in ah-lib runtime asset directory.
   - `--ah-lib-overlay <PATH>`: Overlay a directory on top of the active ah-lib. Overlay files take precedence.
   - `--self-digest`: Print the SHA-256 of the running `ah` binary to stdout and exit. Used internally by the recipe driver's cache-key composition (SC4, see [Project-VM-Recipes.md §"Cache key composition"](Project-VM-Recipes.md#cache-key-composition) field 4). Prints the literal string `unknown` when the binary path cannot be resolved on this platform.
@@ -2178,6 +2179,45 @@ Output and exit codes:
 - When `--check-agent-credentials=debug` is used, JSON output includes an additional `token` field containing the actual credential value for authenticated agents.
 
 - The command also prints the detected shell, terminal environment, and the availability of supported terminal multiplexers.
+
+#### ah extras
+
+```text
+ah extras [--json] <SUBCOMMAND>
+
+DESCRIPTION
+  Manage Extras — named bundles of skill files + MCP servers + plugins + the
+  credentials they require, translated to each agent's native format at launch
+  and synced to the executor the agent runs on. Default Extras are layered per
+  workspace and per repository (repo defaults apply to every workspace including
+  the repo); per-task overrides use `--with`/`--without` on the agent-launch
+  commands (`ah <agent>`, `ah agent start`). Extra grants are security-critical
+  (monotonic policy floor). See Extras.md.
+
+SUBCOMMANDS
+  list                          List available and default-enabled Extras (by scope).
+  info <NAME>                   Show an Extra's manifest: skills, MCP servers,
+                                plugins, required credentials, declared capabilities.
+  add <NAME> [--from <PATH>]    Add an Extra to the default set at the chosen
+                                scope (`--scope <user|repo|repo-user>`, default
+                                `user`). `--from <PATH>` adds from a local
+                                file/directory (the primitive the Marketplace
+                                install reduces to).
+  remove <NAME>                 Remove an Extra from the default set at the
+                                chosen scope (`--scope`, default `user`).
+  install <NAME>[@<VERSION>]    Fetch a signed Extra from the Marketplace, verify
+                                it, and add it (reduces to add-from-file).
+                                Until the Marketplace lands (EX6), pass
+                                `--from <PATH>` to install from a local source
+                                over the same add-from-file path.
+  publish <PATH>                Publish an Extra to the Marketplace
+                                (requires the `publication.approve` grant).
+
+EXAMPLES
+  ah extras add figma-wireframing
+  ah extras add my-extra --from ./extras/my-extra
+  ah extras info figma-wireframing
+```
 
 #### ah credentials
 
@@ -6439,6 +6479,12 @@ COMMON OPTIONS
   --discord               Discord messaging
   --teams                 Microsoft Teams messaging
 
+  Extras (named bundles of skills + MCP servers + plugins + credentials — see Extras.md):
+  --with <EXTRA>          Add a named Extra for this launch (repeatable), on top
+                          of the workspace/repo default Extras
+  --without <EXTRA>       Remove a named Extra for this launch (repeatable);
+                          removals always win. Also accepted by `ah agent start`.
+
 EXAMPLES
   # Start Claude interactively (sandbox enabled by default)
   ah claude
@@ -6460,6 +6506,9 @@ EXAMPLES
 
   # Pass extra flags to the underlying Codex CLI
   ah codex "Refactor the parser" -- --full-auto
+
+  # Launch Claude with the figma-wireframing Extra for this task only
+  ah claude --with figma-wireframing "Wireframe the pricing page"
 ```
 
 ### 20a) Provisional Implemented Command Inventory

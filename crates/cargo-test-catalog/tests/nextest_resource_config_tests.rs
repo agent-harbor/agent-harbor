@@ -43,6 +43,7 @@ const SNAPSHOT_INDICATOR_GROUP: &str = "snapshot-indicator-heavy";
 const SNAPSHOT_INDICATOR_SELECTOR: &str =
     "package(ah-tui) & binary(snapshot_indicator_integration)";
 const GROK_SANDBOX_PROFILE_MATRIX_SELECTOR: &str = "package(acp-client-runs-scenario) & binary(sandboxed_matrix_sandbox_properties) & test(test_grok_sandbox_profile_matrix_cell)";
+const GROK_FS_ISOLATION_MATRIX_SELECTOR: &str = "package(acp-client-runs-scenario) & binary(sandboxed_matrix_fs_isolation) & test(test_grok_write_isolation_via_rest_api)";
 const BROAD_SANDBOXED_MATRIX_SELECTOR: &str =
     "package(acp-client-runs-scenario) & binary(/sandboxed_matrix/)";
 const REPO_INIT_MOCK_PROVIDER_TEST: &str = "repo_init_runs_agent_session_with_mock_provider";
@@ -334,6 +335,12 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
             "package(ah-cli)",
             "acp_full_relay|acp_record_smoke|acp_round_trip_e2e|acp_session_joining|passthrough_recorder_multi_follower|show_execution_remote_via_daemon",
         ],
+    },
+    CoveredPtySource {
+        // Branch M14 drives a real tmux session to prove the composed branch,
+        // sandbox, and agent command enters the expected working tree.
+        path: "crates/ah-cli/tests/branch_m14_e2e.rs",
+        filter_fragments: &["package(ah-cli)", "binary(branch_m14_e2e)"],
     },
     CoveredPtySource {
         path: "crates/ah-cli/tests/show_execution_remote_via_daemon.rs",
@@ -1070,6 +1077,60 @@ fn grok_sandbox_profile_matrix_has_first_match_acp_budget() {
         period.as_secs().saturating_mul(terminate_after as u64) >= 480,
         "Grok sandbox-profile matrix cell needs at least a 480s budget under \
          full-suite real-agent contention"
+    );
+}
+
+#[test]
+fn grok_fs_isolation_matrix_has_first_match_acp_budget() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+    let overrides = profile_overrides(&config, "default");
+
+    let grok_index = overrides
+        .iter()
+        .position(|override_table| {
+            override_table.get("filter").and_then(toml::Value::as_str)
+                == Some(GROK_FS_ISOLATION_MATRIX_SELECTOR)
+        })
+        .expect("Grok filesystem-isolation matrix cell must have a dedicated override");
+    let broad_matrix_index = overrides
+        .iter()
+        .position(|override_table| {
+            override_table.get("filter").and_then(toml::Value::as_str)
+                == Some(BROAD_SANDBOXED_MATRIX_SELECTOR)
+        })
+        .expect("broad sandboxed-matrix override must exist");
+
+    assert!(
+        grok_index < broad_matrix_index,
+        "Grok-specific filesystem-isolation override must appear before the broad \
+         sandboxed-matrix override because nextest applies the first matching \
+         slow-timeout"
+    );
+
+    let override_table = overrides[grok_index];
+    assert_eq!(
+        override_table.get("test-group").and_then(toml::Value::as_str),
+        Some("acp-spawn-heavy"),
+        "Grok filesystem-isolation matrix cell must use acp-spawn-heavy scheduling"
+    );
+    let slow_timeout = override_table
+        .get("slow-timeout")
+        .and_then(toml::Value::as_table)
+        .expect("Grok filesystem-isolation override must set slow-timeout");
+    let period = slow_timeout
+        .get("period")
+        .and_then(toml::Value::as_str)
+        .and_then(|value| parse_timeout_duration(value).ok())
+        .expect("Grok filesystem-isolation slow-timeout period must parse");
+    let terminate_after = slow_timeout
+        .get("terminate-after")
+        .and_then(toml::Value::as_integer)
+        .expect("Grok filesystem-isolation slow-timeout terminate-after missing");
+    assert!(
+        period.as_secs().saturating_mul(terminate_after as u64) >= 480,
+        "Grok filesystem-isolation matrix cell needs at least a 480s budget so \
+         completed parity and isolation assertions can return under full-suite contention"
     );
 }
 

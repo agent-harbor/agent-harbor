@@ -456,10 +456,8 @@ impl acp::Client for TestAcpClient {
                             option_id: acp::PermissionOptionId(option_id.into()),
                         }
                     } else {
-                        debug!("Selected outcome but no option_id, defaulting to first option");
-                        acp::RequestPermissionOutcome::Selected {
-                            option_id: args.options[0].id.clone(),
-                        }
+                        debug!("Selected outcome but no option_id, defaulting to allow");
+                        default_allow_permission_outcome(&args.options)?
                     }
                 }
                 "cancelled" => {
@@ -468,20 +466,17 @@ impl acp::Client for TestAcpClient {
                 }
                 unknown => {
                     debug!("Unknown outcome: {}, defaulting to allow", unknown);
-                    acp::RequestPermissionOutcome::Selected {
-                        option_id: args.options[0].id.clone(),
-                    }
+                    default_allow_permission_outcome(&args.options)?
                 }
             }
         } else {
-            // No matching permission request in scenario, default to allowing the first option
+            // No matching permission request in scenario, default to allowing
+            // the least-persistent allow option. Some agents, notably
+            // claude-agent-acp, offer `allow_always` before `allow`; selecting
+            // the one-shot option keeps scenario tests from depending on
+            // persistent-permission side effects.
             debug!("No matching permission request found, defaulting to allow");
-            if args.options.is_empty() {
-                return Err(acp::Error::internal_error());
-            }
-            acp::RequestPermissionOutcome::Selected {
-                option_id: args.options[0].id.clone(),
-            }
+            default_allow_permission_outcome(&args.options)?
         };
 
         debug!("Permission decision: {:?}", outcome);
@@ -1054,19 +1049,96 @@ fn approval_gate_option(
             "reject_once"
         };
         let by_id = options.iter().find(|opt| opt.id.0.as_ref() == want_id);
-        let by_kind = options.iter().find(|opt| {
-            let is_allow = matches!(
-                opt.kind,
-                acp::PermissionOptionKind::AllowOnce | acp::PermissionOptionKind::AllowAlways
-            );
-            is_allow == want_allow
-        });
-        if let Some(opt) = by_id.or(by_kind) {
+        let by_kind = permission_option_for_desired_outcome(options, want_allow);
+        if let Some(opt) = by_id.map(|opt| opt.id.clone()).or(by_kind) {
             // session_id is advisory here: the confirmation question is scoped to
             // the single active session in these scenarios.
             let _ = session_id;
-            return Some(opt.id.0.to_string());
+            return Some(opt.0.to_string());
         }
     }
     None
+}
+
+fn default_allow_permission_outcome(
+    options: &[acp::PermissionOption],
+) -> Result<acp::RequestPermissionOutcome, acp::Error> {
+    permission_option_for_desired_outcome(options, true)
+        .map(|option_id| acp::RequestPermissionOutcome::Selected { option_id })
+        .ok_or_else(acp::Error::internal_error)
+}
+
+fn permission_option_for_desired_outcome(
+    options: &[acp::PermissionOption],
+    want_allow: bool,
+) -> Option<acp::PermissionOptionId> {
+    let once_kind = if want_allow {
+        acp::PermissionOptionKind::AllowOnce
+    } else {
+        acp::PermissionOptionKind::RejectOnce
+    };
+    let any_kind_matches = |kind| {
+        matches!(
+            kind,
+            acp::PermissionOptionKind::AllowOnce | acp::PermissionOptionKind::AllowAlways
+        ) == want_allow
+    };
+
+    options
+        .iter()
+        .find(|opt| opt.kind == once_kind)
+        .or_else(|| options.iter().find(|opt| any_kind_matches(opt.kind)))
+        .map(|opt| opt.id.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn permission_option(id: &str, kind: acp::PermissionOptionKind) -> acp::PermissionOption {
+        acp::PermissionOption {
+            id: acp::PermissionOptionId(id.to_string().into()),
+            name: id.to_string(),
+            kind,
+            meta: None,
+        }
+    }
+
+    fn write_test_log(test_name: &str, contents: &str) -> std::path::PathBuf {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time before UNIX epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "ah-acp-client-{test_name}-{}-{now}.log",
+            std::process::id()
+        ));
+        std::fs::write(&path, contents).expect("write test log");
+        path
+    }
+
+    #[test]
+    fn default_allow_permission_outcome_prefers_allow_once_over_allow_always() {
+        let options = vec![
+            permission_option("allow_always", acp::PermissionOptionKind::AllowAlways),
+            permission_option("allow", acp::PermissionOptionKind::AllowOnce),
+            permission_option("reject", acp::PermissionOptionKind::RejectOnce),
+        ];
+        let log_path = write_test_log(
+            "default-allow-prefers-allow-once",
+            "claude-agent-acp presents allow_always before allow; the harness should select allow\n",
+        );
+
+        let outcome =
+            default_allow_permission_outcome(&options).expect("allow option should be selected");
+        let acp::RequestPermissionOutcome::Selected { option_id } = outcome else {
+            panic!("expected selected outcome; see {}", log_path.display());
+        };
+        assert_eq!(
+            option_id.0.as_ref(),
+            "allow",
+            "implicit permission auto-allow selected the wrong option; see {}",
+            log_path.display()
+        );
+    }
 }

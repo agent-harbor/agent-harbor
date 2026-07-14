@@ -700,6 +700,7 @@ where
             delivery: None,
             output,
             task_executor: None, // Uses default (native for API)
+            extras: None,
             manager: None,
             labels: std::collections::HashMap::new(),
             webhooks: vec![],

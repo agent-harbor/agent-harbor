@@ -6,6 +6,7 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
+    "test": "node --import tsx --test \"test/**/*.test.tsx\"",
     "lint": "eslint",
     "storybook": "storybook dev -p 6007",
     "build:storybook": "storybook build"

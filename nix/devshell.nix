@@ -62,7 +62,38 @@
         playwrightTools
         nativeBuildTools
         dataProcessingTools
+        # Multi-Version-Agent-Compatibility M3: per-version claude-code /
+        # codex derivations, keyed by version string, plus a symlinkJoin
+        # that exposes bin/{claude,codex}-<ver> alongside the pinned
+        # default `claude` / `codex`.
+        agentVersions
+        claude-code-versions
+        codex-versions
+        agentVersionSymlinks
         ;
+
+      # Multi-Version-Agent-Compatibility M3: publish the same env vars M2
+      # exports on Windows so the M4 test matrix has one source of truth per
+      # host. Each value is the semicolon-joined list of Nix store paths for
+      # the installed versions; on Linux/macOS the natural shape is the
+      # per-version derivation out path (bin/{claude,codex} at its pinned
+      # version). Explicit `claude-<ver>` / `codex-<ver>` binaries are also
+      # on $PATH via `agentVersionSymlinks` above.
+      mkAgentVersionsPathList =
+        versionAttrset: versions:
+        builtins.concatStringsSep ";" (map (version: "${versionAttrset.${version}}") versions);
+
+      # Interactive shell exports only the claude/codex install lists (as
+      # before). The additional rolling-window agents (goose/opencode/gemini/
+      # qwen) are NOT force-built at shell entry — realize them on demand via
+      # `nix build .#agentVersionMatrix` (or `.#<slug>-versions.<ver>`) and the
+      # M4x test-matrix harness will export their AH_INSTALLED_<AGENT>_VERSIONS
+      # from that build. Emitting them here would download gigabytes of agent
+      # binaries on every `nix develop`.
+      agentVersionsEnv = ''
+        export AH_INSTALLED_CLAUDE_CODE_VERSIONS="${mkAgentVersionsPathList claude-code-versions agentVersions.claude-code}"
+        export AH_INSTALLED_CODEX_VERSIONS="${mkAgentVersionsPathList codex-versions agentVersions.codex}"
+      '';
 
       # Yarn plugins
       yarnOutdated = pkgs.fetchurl {
@@ -107,6 +138,13 @@
           pkgs.asciinema # Terminal session recorder
           pkgs.fzf
           pkgs.sqlite # For examining the databases of Cursor and VS Code
+
+          # Multi-Version-Agent-Compatibility M3: per-version binary
+          # symlinks (bin/{claude,codex}-<ver>) so the M4 test matrix can
+          # invoke each pinned version explicitly, in addition to the
+          # unversioned `claude` / `codex` provided by `reviewCodingAgents`
+          # (pinned to the "current" default version for interactive use).
+          agentVersionSymlinks
 
           # Local-Docs: docset generation and querying tools (M0)
           pkgs.dasht # CLI docset query tool (queries Dash/Zeal docsets via SQLite)
@@ -534,6 +572,14 @@
           # Keep these in sync with .cargo/config.toml.
           export RUSTFLAGS="--check-cfg=cfg(stackable_hooks_internal_export) -C link-arg=-Wl,-rpath,${pkgs.onnxruntime}/lib''${RUSTFLAGS:+ $RUSTFLAGS}"
         ''}
+
+        # Multi-Version-Agent-Compatibility M3: publish the semicolon-joined
+        # per-version install paths so the M4 test matrix
+        # (tests/e2e-tests/acp-client-runs-scenario/tests/
+        # session_file_ahr_agreement.rs) iterates every version listed in
+        # nix/agent-versions.nix, symmetric to the AH_INSTALLED_*_VERSIONS
+        # values env.ps1 publishes on Windows (M2).
+        ${agentVersionsEnv}
 
         # Enable dev mode for worktree-isolated daemon and database paths.
         # This prevents conflicts when multiple git worktrees have different daemon instances.

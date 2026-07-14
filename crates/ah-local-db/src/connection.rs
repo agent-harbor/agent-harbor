@@ -40,6 +40,12 @@ use std::time::Duration;
 static INSTALL_DRIVERS: Once = Once::new();
 
 const SQLITE_MIGRATION_ACQUIRE_TIMEOUT_FLOOR_SECS: u64 = 240;
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(60);
+const SQLITE_RUNTIME_CONNECTION_PRAGMAS: [(&str, &str); 3] = [
+    ("busy_timeout", "PRAGMA busy_timeout = 60000"),
+    ("synchronous", "PRAGMA synchronous = NORMAL"),
+    ("wal_autocheckpoint", "PRAGMA wal_autocheckpoint = 100"),
+];
 
 #[derive(Debug, Clone, Copy)]
 struct MigrationChecksumRewrite {
@@ -228,6 +234,47 @@ async fn acquire_sqlite_migration_lock(url: &str) -> crate::Result<Option<std::f
     })
     .await
     .map_err(|e| crate::Error::generic(format!("SQLite migration lock task failed: {e}")))?
+}
+
+/// Put a file-backed database into WAL mode while the caller holds the
+/// process-wide migration lock.
+///
+/// WAL is persistent in the database header. Reading the current mode first is
+/// important: assigning `journal_mode = WAL`, even when WAL is already active,
+/// can ask SQLite for an exclusive transition lock that its busy handler cannot
+/// wait on. Normal opens therefore take only the read-only inspection path.
+async fn ensure_sqlite_file_uses_wal(pool: &SqlitePool) -> crate::Result<()> {
+    let current_mode: String =
+        sqlx::query_scalar("PRAGMA journal_mode").fetch_one(pool).await.map_err(|e| {
+            crate::Error::generic(format!(
+                "Failed to inspect SQLite journal mode before migrations: {e}"
+            ))
+        })?;
+
+    if !sqlite_journal_mode_requires_wal_transition(&current_mode) {
+        return Ok(());
+    }
+
+    let applied_mode: String = sqlx::query_scalar("PRAGMA journal_mode = WAL")
+        .fetch_one(pool)
+        .await
+        .map_err(|e| {
+            crate::Error::generic(format!(
+                "Failed to transition SQLite journal mode from {current_mode:?} to WAL under the migration lock: {e}"
+            ))
+        })?;
+
+    if !applied_mode.eq_ignore_ascii_case("wal") {
+        return Err(crate::Error::generic(format!(
+            "SQLite refused the WAL journal-mode transition under the migration lock: previous mode {current_mode:?}, resulting mode {applied_mode:?}"
+        )));
+    }
+
+    Ok(())
+}
+
+fn sqlite_journal_mode_requires_wal_transition(current_mode: &str) -> bool {
+    !current_mode.eq_ignore_ascii_case("wal")
 }
 
 async fn repair_known_migration_checksums_for_sqlite(pool: &SqlitePool) -> crate::Result<()> {
@@ -915,41 +962,26 @@ impl Database {
             if backend == DatabaseBackend::Sqlite {
                 // Create a SQLite pool for migrations.
                 //
-                // - WAL journal mode lets readers and a single writer make
-                //   progress concurrently; without it the default rollback
-                //   journal serialises every connection and the
-                //   `just test-rust` parallel matrix surfaces `database is
-                //   locked` from every long-running write transaction.  WAL
-                //   files live alongside the DB and are noop'd for
-                //   `:memory:`, which silently falls back to MEMORY journal.
-                //   The mode is persisted in the DB header, so the runtime
-                //   AnyPool inherits it without needing URL-param plumbing.
+                // File databases are transitioned to WAL explicitly below,
+                // after connecting without a journal-mode assignment. WAL is
+                // persistent, so an existing WAL database must not re-request
+                // that lock-taking transition on each open. In-memory SQLite
+                // keeps its native MEMORY journal mode.
                 //
-                // - `busy_timeout(5s)` lets a contending writer wait for an
+                // - `busy_timeout(60s)` lets a contending writer wait for an
                 //   active write transaction to drain instead of failing
                 //   immediately with SQLITE_BUSY (errno 5, the "database is
-                //   locked" surface).  5s comfortably covers the slowest
-                //   schema-touching transaction in the test suite and is
-                //   well under any client-side request timeout.
+                //   locked" surface). This is installed by SQLite before SQLx
+                //   executes connection PRAGMAs.
                 //
-                // - `wal_autocheckpoint(100)` (pages) flushes WAL frames
-                //   into the main DB after every ~100 pages of writes, so
-                //   AnyPool connections checked out from the pool see
-                //   committed writes from sibling connections on their next
-                //   read instead of returning stale snapshots.  Without
-                //   this, the M17 feedback content-PUT regression
-                //   reappears: the PUT handler's pooled connection had a
-                //   stale read transaction relative to the POST handler's
-                //   writer and the row lookup 404'd on a row that does
-                //   exist on disk (commit 63d822b6d).  100 pages ≈ 400 KiB
-                //   of writes — frequent enough to keep parallel test
-                //   workers coherent, infrequent enough that hot writers
-                //   don't pay a per-statement checkpoint cost.
+                // - `wal_autocheckpoint(100)` (pages) bounds WAL growth during
+                //   migrations. One hundred default-sized pages is roughly
+                //   400 KiB: frequent enough to avoid a large migration WAL,
+                //   without paying a checkpoint cost for every statement.
                 let sqlite_options = SqliteConnectOptions::from_str(&migration_url)
                     .map_err(|e| crate::Error::generic(format!("Invalid SQLite URL: {}", e)))?
                     .create_if_missing(true)
-                    .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-                    .busy_timeout(Duration::from_secs(60))
+                    .busy_timeout(SQLITE_BUSY_TIMEOUT)
                     .pragma("wal_autocheckpoint", "100");
 
                 // Keep a 240s floor above sqlx's default 30s budget when
@@ -971,6 +1003,10 @@ impl Database {
                             e
                         ))
                     })?;
+
+                if !is_in_memory {
+                    ensure_sqlite_file_uses_wal(&sqlite_pool).await?;
+                }
 
                 repair_known_migration_checksums_for_sqlite(&sqlite_pool).await?;
 
@@ -1050,60 +1086,41 @@ impl Database {
 
         // SQLite per-connection PRAGMA hook.
         //
-        // `busy_timeout` is a per-connection PRAGMA: WAL mode is sticky in
-        // the DB file header (and inherited by AnyPool from the migration
-        // pool that wrote it), but each new AnyPool connection starts with
-        // `busy_timeout = 0` — i.e. it fails immediately with SQLITE_BUSY
-        // if another connection is mid-write.  Under `just test-rust`
-        // parallel load that surfaces as flaky "database is locked"
-        // failures in tests that fire several pooled requests at the same
-        // DB in quick succession (M17 feedback PUT/GET/list/delete cycle,
-        // ide-e2e task creation, etc.).
+        // `busy_timeout`, `synchronous`, and `wal_autocheckpoint` are
+        // per-connection settings. WAL itself is deliberately absent here:
+        // file databases inherit the persistent mode established under the
+        // migration lock, while in-memory databases retain MEMORY mode.
         //
         // The earlier attempt to set this via URL query string
         // (`?_busy_timeout=5000&_journal_mode=WAL`, commit 8fbc74d0d) was
         // rejected by `AnyConnectOptions::from_str`'s strict allowlist —
         // sqlx::any does not forward SQLite-specific query params to
         // `SqliteConnectOptions` — and had to be reverted (745dbf6aa).
-        // The correct mechanism, called out in that revert as a follow-
-        // up, is the `after_connect` hook on the pool: it runs once on
-        // every new connection and is the canonical sqlx escape hatch
-        // for per-connection PRAGMAs that the URL parser does not
-        // understand.  We issue `PRAGMA busy_timeout` as a raw SQL
-        // statement via the `AnyConnection` since the SQLite driver
-        // accepts it on its `Executor` impl just like any other
-        // statement.  Postgres connections take the same path but the
-        // statement is a no-op there because they never reach the
-        // SQLite branch.
+        // The correct mechanism, called out in that revert as a follow-up, is
+        // the `after_connect` hook. Raw SQL is required because SQLx's Any
+        // connection options do not expose SQLite-specific structured options.
         //
         // `wal_autocheckpoint` must also be set here, on the *runtime* pool —
         // not only on the migration keeper above. For on-disk databases the
         // keeper is closed right after migrations, so the keeper's
         // `wal_autocheckpoint(100)` no longer applies once requests start; the
-        // AnyPool connections that actually serve traffic would otherwise run
-        // with SQLite's large default checkpoint threshold. Under load that
-        // lets the WAL grow enough that a pooled reader checked out for one
-        // request returns a stale snapshot relative to a sibling connection
-        // that just committed — the M17 feedback content-PUT 404 (a row created
-        // by the POST handler is not yet visible to the PUT handler's
-        // connection). Checkpointing every ~100 pages of writes keeps pooled
-        // connections coherent for read-after-write across requests, which the
-        // product must guarantee even under heavy concurrent load.
+        // AnyPool connections that actually serve traffic would otherwise use
+        // SQLite's default 1,000-page threshold, allowing the WAL to grow much
+        // larger during sustained writes.
         if backend == DatabaseBackend::Sqlite {
             use sqlx::Executor;
             pool_options = pool_options.after_connect(|conn, _meta| {
                 Box::pin(async move {
-                    // Re-arm WAL on each runtime-pool connection. WAL is
-                    // recorded in the file header, but a fresh sqlx-AnyPool
-                    // connection opens with the driver's defaults, and the
-                    // file-header check alone isn't enough once the migration
-                    // pool closing tore down the previous wal-index. Without
-                    // this re-arm the M17 feedback POST->GET round-trip races
-                    // and the GET sees an empty result set.
-                    conn.execute("PRAGMA journal_mode = WAL").await?;
-                    conn.execute("PRAGMA synchronous = NORMAL").await?;
-                    conn.execute("PRAGMA busy_timeout = 60000").await?;
-                    conn.execute("PRAGMA wal_autocheckpoint = 100").await?;
+                    // Install the busy handler first so any subsequent pragma
+                    // that touches database state observes the production
+                    // contention budget.
+                    for (name, statement) in SQLITE_RUNTIME_CONNECTION_PRAGMAS {
+                        conn.execute(statement).await.map_err(|error| {
+                            sqlx::Error::Protocol(format!(
+                                "failed to configure SQLite runtime {name}: {error}"
+                            ))
+                        })?;
+                    }
                     Ok(())
                 })
             });
@@ -1505,6 +1522,90 @@ pub struct PoolStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    struct TestLog {
+        path: PathBuf,
+        file: std::fs::File,
+    }
+
+    impl TestLog {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join("ah-local-db-test-logs");
+            std::fs::create_dir_all(&dir).expect("create test log directory");
+            let path = dir.join(format!("{name}-{}.log", uuid::Uuid::new_v4()));
+            let file = std::fs::File::create(&path).expect("create test log file");
+            Self { path, file }
+        }
+
+        fn record(&mut self, message: impl AsRef<str>) {
+            writeln!(self.file, "{}", message.as_ref()).expect("write test log");
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let size = self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({} bytes)",
+                    self.path.display(),
+                    size
+                );
+            }
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct RuntimeSqlitePragmas {
+        journal_mode: String,
+        synchronous: i64,
+        busy_timeout: i64,
+        wal_autocheckpoint: i64,
+    }
+
+    async fn read_runtime_sqlite_pragmas(
+        connection: &mut sqlx::AnyConnection,
+    ) -> RuntimeSqlitePragmas {
+        RuntimeSqlitePragmas {
+            journal_mode: sqlx::query_scalar("PRAGMA journal_mode")
+                .fetch_one(&mut *connection)
+                .await
+                .expect("read runtime journal mode"),
+            synchronous: sqlx::query_scalar("PRAGMA synchronous")
+                .fetch_one(&mut *connection)
+                .await
+                .expect("read runtime synchronous setting"),
+            busy_timeout: sqlx::query_scalar("PRAGMA busy_timeout")
+                .fetch_one(&mut *connection)
+                .await
+                .expect("read runtime busy timeout"),
+            wal_autocheckpoint: sqlx::query_scalar("PRAGMA wal_autocheckpoint")
+                .fetch_one(&mut *connection)
+                .await
+                .expect("read runtime WAL autocheckpoint"),
+        }
+    }
+
+    fn assert_runtime_sqlite_pragmas(actual: &RuntimeSqlitePragmas, expected_journal_mode: &str) {
+        assert_eq!(
+            actual.journal_mode.to_ascii_lowercase(),
+            expected_journal_mode,
+            "runtime connection must inherit the expected journal mode"
+        );
+        assert_eq!(actual.synchronous, 1, "synchronous must be NORMAL");
+        assert_eq!(
+            actual.busy_timeout, 60_000,
+            "busy timeout must be 60 seconds"
+        );
+        assert_eq!(
+            actual.wal_autocheckpoint, 100,
+            "runtime WAL autocheckpoint must be 100 pages"
+        );
+    }
 
     #[test]
     fn test_database_url_parsing() {
@@ -1661,6 +1762,240 @@ mod tests {
 
         first.close().await;
         second.close().await;
+    }
+
+    /// Runtime connections must configure only per-connection settings, with
+    /// the busy handler installed before settings that may inspect DB state.
+    ///
+    /// @tag database
+    /// @tag regression
+    #[test]
+    fn runtime_sqlite_pragmas_exclude_journal_mode_transitions() {
+        let mut log = TestLog::new("runtime-sqlite-pragmas");
+        log.record(format!(
+            "configured pragmas: {SQLITE_RUNTIME_CONNECTION_PRAGMAS:?}"
+        ));
+
+        assert_eq!(
+            SQLITE_RUNTIME_CONNECTION_PRAGMAS,
+            [
+                ("busy_timeout", "PRAGMA busy_timeout = 60000"),
+                ("synchronous", "PRAGMA synchronous = NORMAL"),
+                ("wal_autocheckpoint", "PRAGMA wal_autocheckpoint = 100"),
+            ],
+            "runtime SQLite configuration must stay ordered and must not reassert persistent WAL mode"
+        );
+    }
+
+    /// Persistent WAL databases take the inspection-only migration path. This
+    /// decision is the lowest-level regression guard for avoiding a redundant
+    /// lock-taking `journal_mode` assignment on every open.
+    ///
+    /// @tag database
+    /// @tag regression
+    #[test]
+    fn existing_wal_mode_does_not_require_a_transition() {
+        let mut log = TestLog::new("existing-wal-transition-decision");
+
+        for existing_wal in ["wal", "WAL", "Wal"] {
+            let requires_transition = sqlite_journal_mode_requires_wal_transition(existing_wal);
+            log.record(format!(
+                "current_mode={existing_wal:?} requires_transition={requires_transition}"
+            ));
+            assert!(
+                !requires_transition,
+                "existing WAL mode {existing_wal:?} must use the inspection-only path"
+            );
+        }
+
+        for legacy_mode in ["delete", "truncate", "persist", "memory", "off"] {
+            let requires_transition = sqlite_journal_mode_requires_wal_transition(legacy_mode);
+            log.record(format!(
+                "current_mode={legacy_mode:?} requires_transition={requires_transition}"
+            ));
+            assert!(
+                requires_transition,
+                "legacy file journal mode {legacy_mode:?} must be transitioned to WAL"
+            );
+        }
+    }
+
+    /// A newly created file DB is transitioned to WAL once, and every runtime
+    /// pool connection receives the required per-connection settings.
+    ///
+    /// @tag database
+    /// @tag regression
+    #[tokio::test]
+    async fn fresh_file_database_initializes_wal_and_runtime_pragmas() {
+        let mut log = TestLog::new("fresh-file-wal-runtime-pragmas");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("fresh.sqlite");
+        let db_url = format!("sqlite:{}", db_path.display());
+        let config = PoolConfig {
+            min_connections: 2,
+            max_connections: 2,
+            ..PoolConfig::default()
+        };
+
+        let db = Database::open(&db_url, &config).await.expect("open fresh database");
+        let mut first = db.pool().acquire().await.expect("acquire first runtime connection");
+        let mut second = db.pool().acquire().await.expect("acquire second runtime connection");
+        let first_pragmas = read_runtime_sqlite_pragmas(&mut first).await;
+        let second_pragmas = read_runtime_sqlite_pragmas(&mut second).await;
+        log.record(format!("first runtime connection: {first_pragmas:?}"));
+        log.record(format!("second runtime connection: {second_pragmas:?}"));
+
+        assert_runtime_sqlite_pragmas(&first_pragmas, "wal");
+        assert_runtime_sqlite_pragmas(&second_pragmas, "wal");
+
+        drop(second);
+        drop(first);
+        db.close().await;
+    }
+
+    /// A pre-existing rollback-journal DB is upgraded to persistent WAL mode
+    /// before migrations run, without losing its existing contents.
+    ///
+    /// @tag database
+    /// @tag regression
+    #[tokio::test]
+    async fn legacy_delete_journal_database_transitions_to_wal() {
+        let mut log = TestLog::new("legacy-delete-to-wal");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("legacy.sqlite");
+        let db_url = format!("sqlite:{}", db_path.display());
+        let legacy_options = SqliteConnectOptions::from_str(&db_url)
+            .expect("parse legacy database URL")
+            .create_if_missing(true);
+        let legacy_pool = SqlitePoolOptions::new()
+            .min_connections(1)
+            .max_connections(1)
+            .connect_with(legacy_options)
+            .await
+            .expect("create legacy database");
+        let legacy_mode: String = sqlx::query_scalar("PRAGMA journal_mode = DELETE")
+            .fetch_one(&legacy_pool)
+            .await
+            .expect("force legacy rollback journal mode");
+        assert_eq!(legacy_mode.to_ascii_lowercase(), "delete");
+        sqlx::query("CREATE TABLE legacy_marker (value TEXT NOT NULL)")
+            .execute(&legacy_pool)
+            .await
+            .expect("create legacy marker table");
+        sqlx::query("INSERT INTO legacy_marker (value) VALUES ('preserved')")
+            .execute(&legacy_pool)
+            .await
+            .expect("insert legacy marker");
+        legacy_pool.close().await;
+        log.record("legacy database created in DELETE mode");
+
+        let db = Database::open(&db_url, &PoolConfig::default())
+            .await
+            .expect("open and migrate legacy database");
+        let mut connection = db.pool().acquire().await.expect("acquire runtime connection");
+        let pragmas = read_runtime_sqlite_pragmas(&mut connection).await;
+        let marker: String = sqlx::query_scalar("SELECT value FROM legacy_marker")
+            .fetch_one(&mut *connection)
+            .await
+            .expect("read preserved legacy marker");
+        log.record(format!("migrated runtime connection: {pragmas:?}"));
+
+        assert_runtime_sqlite_pragmas(&pragmas, "wal");
+        assert_eq!(
+            marker, "preserved",
+            "legacy contents must survive WAL initialization"
+        );
+
+        drop(connection);
+        db.close().await;
+    }
+
+    /// Existing WAL databases must reopen within a bounded interval while a
+    /// long-lived runtime pool connection has an active read snapshot. The
+    /// transition-decision unit test above guards the exact no-assignment rule;
+    /// this test verifies that rule remains correctly wired through
+    /// `Database::open`, migrations, migration-pool teardown, and AnyPool setup.
+    ///
+    /// @tag database
+    /// @tag regression
+    #[tokio::test]
+    async fn existing_wal_database_open_is_bounded_with_active_reader() {
+        const OPEN_BOUND: Duration = Duration::from_secs(5);
+
+        let mut log = TestLog::new("existing-wal-open-active-reader");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("active-reader.sqlite");
+        let db_url = format!("sqlite:{}", db_path.display());
+        let config = PoolConfig {
+            min_connections: 1,
+            max_connections: 1,
+            ..PoolConfig::default()
+        };
+
+        let first = Database::open(&db_url, &config).await.expect("open first database");
+        sqlx::query("CREATE TABLE contention_probe (id INTEGER PRIMARY KEY)")
+            .execute(first.pool())
+            .await
+            .expect("create contention probe table");
+        sqlx::query("INSERT INTO contention_probe (id) VALUES (1)")
+            .execute(first.pool())
+            .await
+            .expect("seed contention probe table");
+
+        let mut reader = first.pool().acquire().await.expect("acquire active reader");
+        sqlx::query("BEGIN DEFERRED")
+            .execute(&mut *reader)
+            .await
+            .expect("begin active read transaction");
+        let observed: i64 = sqlx::query_scalar("SELECT id FROM contention_probe WHERE id = 1")
+            .fetch_one(&mut *reader)
+            .await
+            .expect("establish read snapshot");
+        assert_eq!(observed, 1, "reader must hold the seeded snapshot");
+        log.record("active read snapshot established");
+
+        let started = Instant::now();
+        let second = tokio::time::timeout(OPEN_BOUND, Database::open(&db_url, &config))
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "opening an existing WAL database exceeded {OPEN_BOUND:?} with an active reader"
+                )
+            })
+            .expect("existing WAL database should reopen while the reader remains active");
+        let elapsed = started.elapsed();
+        log.record(format!("second open completed in {elapsed:?}"));
+        assert!(
+            elapsed < OPEN_BOUND,
+            "second open took {elapsed:?}, expected less than {OPEN_BOUND:?}"
+        );
+
+        sqlx::query("ROLLBACK")
+            .execute(&mut *reader)
+            .await
+            .expect("release active read transaction");
+        drop(reader);
+        second.close().await;
+        first.close().await;
+    }
+
+    /// Named in-memory databases retain SQLite's MEMORY journal while still
+    /// receiving all safe per-connection runtime settings.
+    ///
+    /// @tag database
+    /// @tag regression
+    #[tokio::test]
+    async fn in_memory_database_preserves_memory_journal_runtime_pragmas() {
+        let mut log = TestLog::new("memory-journal-runtime-pragmas");
+        let db = Database::open_in_memory().await.expect("open in-memory database");
+        let mut connection = db.pool().acquire().await.expect("acquire runtime connection");
+        let pragmas = read_runtime_sqlite_pragmas(&mut connection).await;
+        log.record(format!("in-memory runtime connection: {pragmas:?}"));
+
+        assert_runtime_sqlite_pragmas(&pragmas, "memory");
+
+        drop(connection);
+        db.close().await;
     }
 
     #[tokio::test]

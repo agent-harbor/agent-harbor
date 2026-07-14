@@ -1,15 +1,18 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Workspace preparation command for isolated agent execution
+//! Workspace preparation and cleanup helpers for isolated agent execution.
 //!
-//! This command prepares an isolated workspace and outputs the path to stdout.
-//! It's designed to be called by task managers before launching agents to ensure
-//! all processes (agent, lazygit, editors) run in the same isolated workspace.
+//! The `ah agent workspace prepare` subcommand has been removed (M17); its
+//! provider-agnostic successor is `ah branch create`, which reuses the
+//! [`WorkspacePrepareArgs::prepare`] core in this module to allocate the
+//! isolated workspace. The retained `ah agent workspace cleanup` subcommand
+//! tears such a workspace down from its cleanup token.
 //!
-//! When a `--task-id` is provided, a git branch with that name is created and
-//! checked out in the prepared workspace. This ensures the agent works on an
-//! isolated branch from the start, enabling easier PR creation and task tracking.
+//! When a `--task-id` is provided to `prepare`, a git branch with that name is
+//! created and checked out in the prepared workspace. This ensures the agent
+//! works on an isolated branch from the start, enabling easier PR creation and
+//! task tracking.
 
 use crate::tui::FsSnapshotsType;
 use ah_core::starting_point_selector::{
@@ -24,7 +27,6 @@ use ah_local_db::{
 use anyhow::Context;
 use clap::{Args, Subcommand};
 use std::fs;
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -37,18 +39,16 @@ pub struct WorkspaceArgs {
 
 #[derive(Subcommand, Clone)]
 pub enum WorkspaceCommands {
-    /// Prepare an isolated workspace and output the path
-    Prepare(WorkspacePrepareArgs),
-    /// Tear down a workspace previously created via `prepare` using its
+    /// Tear down a workspace previously created via `ah branch create` using its
     /// cleanup token. Used by the daemon's `CleanupWorkspace` RPC and by
-    /// any caller that retains a token from `prepare --json`.
+    /// any caller that retains a token from `ah branch create --json`.
     Cleanup(WorkspaceCleanupArgs),
 }
 
 /// Arguments for workspace cleanup command.
 #[derive(Args, Clone)]
 pub struct WorkspaceCleanupArgs {
-    /// Cleanup token returned by `workspace prepare --json`.
+    /// Cleanup token returned by `ah branch create --json`.
     #[arg(long)]
     pub cleanup_token: String,
 
@@ -108,7 +108,6 @@ pub struct WorkspacePrepareArgs {
 impl WorkspaceArgs {
     pub async fn run(self, fs_snapshots: Option<FsSnapshotsType>) -> anyhow::Result<()> {
         match self.command {
-            WorkspaceCommands::Prepare(args) => args.run().await,
             WorkspaceCommands::Cleanup(args) => args.run(fs_snapshots).await,
         }
     }
@@ -210,7 +209,17 @@ fn cleanup_provider_for_explicit_request(
 }
 
 impl WorkspacePrepareArgs {
-    pub async fn run(self) -> anyhow::Result<()> {
+    /// Provider-agnostic workspace preparation core (the former
+    /// `ah agent workspace prepare` body).
+    ///
+    /// M17: this now returns the machine-readable [`WorkspacePrepareOutput`]
+    /// (with `branch_id` left `None`) instead of printing it, so `ah branch
+    /// create` can mint the branch id, record the resource obligation, run the
+    /// `[branch]` lifecycle hooks, and emit the JSON/human output itself. The
+    /// remaining fields (`exec_path`/`working_copy`/`provider`/`cleanup_token`/
+    /// `task_branch`) are produced identically to the removed command, keeping
+    /// the contract byte-compatible.
+    pub async fn prepare(self) -> anyhow::Result<WorkspacePrepareOutput> {
         tracing::info!(
             "Starting workspace preparation (mode: {:?}, provider: {:?})",
             self.working_copy,
@@ -257,25 +266,14 @@ impl WorkspacePrepareArgs {
                 None
             };
 
-            if self.json {
-                let result = WorkspacePrepareOutput {
-                    exec_path: cwd.clone(),
-                    working_copy: "in_place".to_string(),
-                    provider: "none".to_string(),
-                    cleanup_token: None,
-                    task_branch,
-                };
-                writeln!(io::stdout(), "{}", serde_json::to_string(&result)?)?;
-            } else {
-                writeln!(io::stdout(), "Prepared workspace at: {}", cwd.display())?;
-                writeln!(io::stdout(), "Working copy mode: in_place")?;
-                writeln!(io::stdout(), "Provider: none")?;
-                writeln!(io::stdout(), "Cleanup token: (none)")?;
-                if let Some(ref branch) = self.task_id {
-                    writeln!(io::stdout(), "Task branch: {}", branch)?;
-                }
-            }
-            return Ok(());
+            return Ok(WorkspacePrepareOutput {
+                exec_path: cwd.clone(),
+                working_copy: "in_place".to_string(),
+                provider: "none".to_string(),
+                cleanup_token: None,
+                task_branch,
+                branch_id: None,
+            });
         }
 
         let repo_path = if let Some(ref cwd) = self.cwd {
@@ -295,6 +293,10 @@ impl WorkspacePrepareArgs {
                 let provider = provider_for_snapshot_kind(&snapshot.provider)?;
                 let branch_mode =
                     branch_mode_for_snapshot(snapshot.provider.clone(), self.working_copy);
+                if let Some(provider) = fs_snapshots_type_for_snapshot_provider(&snapshot.provider)
+                {
+                    ensure_privileged_snapshot_daemon_if_needed(provider, branch_mode, &repo_path)?;
+                }
 
                 if branch_mode != self.working_copy {
                     #[allow(clippy::disallowed_methods)]
@@ -343,15 +345,18 @@ impl WorkspacePrepareArgs {
                     None
                 };
 
-                emit_workspace_prepare_output(
-                    self.json,
-                    &workspace.exec_path,
-                    branch_mode.as_str(),
-                    &format!("{:?}", workspace.provider).to_lowercase(),
-                    Some(&workspace.cleanup_token),
-                    task_branch.as_deref(),
-                )?;
-                return Ok(());
+                provider
+                    .release_cleanup_ownership(&workspace.cleanup_token)
+                    .context("Failed to transfer restored workspace cleanup ownership")?;
+
+                return Ok(WorkspacePrepareOutput {
+                    exec_path: workspace.exec_path.clone(),
+                    working_copy: branch_mode.as_str().to_string(),
+                    provider: format!("{:?}", workspace.provider).to_lowercase(),
+                    cleanup_token: Some(workspace.cleanup_token.clone()),
+                    task_branch,
+                    branch_id: None,
+                });
             }
         }
 
@@ -392,6 +397,12 @@ impl WorkspacePrepareArgs {
             );
         }
 
+        ensure_privileged_snapshot_daemon_if_needed(
+            effective_fs_snapshots,
+            self.working_copy,
+            &repo_path,
+        )?;
+
         // Select the snapshot provider based on fs_snapshots setting
         let provider: Box<dyn FsSnapshotProvider> = match effective_fs_snapshots {
             FsSnapshotsType::Git => {
@@ -429,16 +440,24 @@ impl WorkspacePrepareArgs {
                 }
             }
             FsSnapshotsType::Agentfs => {
-                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                // macOS is included: `AgentFsProvider` resolves `AgentFsMode::Auto`
+                // to the production FSKit backend there (see
+                // `prepare_fskit_workspace`), which reuses the live FSKit mount and
+                // creates a logical branch whose writes are CoW-isolated from the
+                // host repo. This is the vehicle M14's host-native AgentFS isolation
+                // gate runs on macOS.
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                 {
                     tracing::debug!("Selected AgentFS provider");
                     Box::new(ah_fs_snapshots::AgentFsProvider::new())
                 }
-                #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+                #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
                 {
-                    tracing::error!("AgentFS provider not available - requires Linux/Windows");
+                    tracing::error!(
+                        "AgentFS provider not available - requires Linux/macOS/Windows"
+                    );
                     anyhow::bail!(
-                        "Provider 'agentfs' is only available on Linux/Windows. \
+                        "Provider 'agentfs' is only available on Linux/macOS/Windows. \
                          Try --fs-snapshots=git or --fs-snapshots=auto"
                     );
                 }
@@ -587,78 +606,25 @@ impl WorkspacePrepareArgs {
             None
         };
 
-        if self.json {
-            let result = WorkspacePrepareOutput {
-                exec_path: workspace.exec_path.clone(),
-                working_copy: workspace.working_copy.as_str().to_string(),
-                provider: format!("{:?}", workspace.provider).to_lowercase(),
-                cleanup_token: Some(workspace.cleanup_token.clone()),
-                task_branch,
-            };
-            writeln!(io::stdout(), "{}", serde_json::to_string(&result)?)?;
-        } else {
-            // Output structured information for human consumption
-            writeln!(
-                io::stdout(),
-                "Prepared workspace at: {}",
-                workspace.exec_path.display()
-            )?;
-            writeln!(
-                io::stdout(),
-                "Working copy mode: {}",
-                workspace.working_copy.as_str()
-            )?;
-            writeln!(
-                io::stdout(),
-                "Provider: {}",
-                format!("{:?}", workspace.provider).to_lowercase()
-            )?;
-            writeln!(io::stdout(), "Cleanup token: {}", workspace.cleanup_token)?;
-            if let Some(ref branch) = self.task_id {
-                writeln!(io::stdout(), "Task branch: {}", branch)?;
-            }
-        }
+        // `WorkspacePrepareArgs::prepare` is the script-first handoff used by
+        // `ah branch create`: the provider is dropped as this function
+        // returns, while the reported workspace must remain usable by a later
+        // process. Explicitly transfer cleanup ownership to the returned token
+        // after every fallible setup step has succeeded. Providers without a
+        // drop-time cleanup safety net implement this as a no-op.
+        provider
+            .release_cleanup_ownership(&workspace.cleanup_token)
+            .context("Failed to transfer prepared workspace cleanup ownership")?;
 
-        // Note: Structured output now goes to stdout, tracing provides additional context
-
-        Ok(())
+        Ok(WorkspacePrepareOutput {
+            exec_path: workspace.exec_path.clone(),
+            working_copy: workspace.working_copy.as_str().to_string(),
+            provider: format!("{:?}", workspace.provider).to_lowercase(),
+            cleanup_token: Some(workspace.cleanup_token.clone()),
+            task_branch,
+            branch_id: None,
+        })
     }
-}
-
-fn emit_workspace_prepare_output(
-    json: bool,
-    exec_path: &Path,
-    working_copy: &str,
-    provider: &str,
-    cleanup_token: Option<&str>,
-    task_branch: Option<&str>,
-) -> anyhow::Result<()> {
-    if json {
-        let result = WorkspacePrepareOutput {
-            exec_path: exec_path.to_path_buf(),
-            working_copy: working_copy.to_string(),
-            provider: provider.to_string(),
-            cleanup_token: cleanup_token.map(str::to_string),
-            task_branch: task_branch.map(str::to_string),
-        };
-        writeln!(io::stdout(), "{}", serde_json::to_string(&result)?)?;
-    } else {
-        writeln!(
-            io::stdout(),
-            "Prepared workspace at: {}",
-            exec_path.display()
-        )?;
-        writeln!(io::stdout(), "Working copy mode: {working_copy}")?;
-        writeln!(io::stdout(), "Provider: {provider}")?;
-        match cleanup_token {
-            Some(token) => writeln!(io::stdout(), "Cleanup token: {token}")?,
-            None => writeln!(io::stdout(), "Cleanup token: (none)")?,
-        }
-        if let Some(branch) = task_branch {
-            writeln!(io::stdout(), "Task branch: {branch}")?;
-        }
-    }
-    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -884,7 +850,7 @@ const COW_FALLBACK_DIAGNOSTIC: &str =
 /// Returns `(effective_provider, Option<diagnostic_message>)`. The caller is
 /// responsible for emitting the diagnostic via `tracing::warn!` so it surfaces
 /// in `ah doctor` and verbose logs.
-fn resolve_workspace_prepare_fs_snapshots(
+pub(crate) fn resolve_workspace_prepare_fs_snapshots(
     fs_snapshots: FsSnapshotsType,
     working_copy: WorkingCopyMode,
     best_cow_provider: Option<FsSnapshotsType>,
@@ -932,7 +898,7 @@ fn resolve_workspace_prepare_fs_snapshots(
 ///
 /// Implemented by delegating to `ah_fs_snapshots::provider_for` and mapping
 /// its choice back to the CLI `FsSnapshotsType` enum.
-fn detect_best_cow_provider(repo_path: &Path) -> Option<FsSnapshotsType> {
+pub(crate) fn detect_best_cow_provider(repo_path: &Path) -> Option<FsSnapshotsType> {
     let provider = ah_fs_snapshots::provider_for(repo_path).ok()?;
     match provider.kind() {
         ah_fs_snapshots::SnapshotProviderKind::Zfs => Some(FsSnapshotsType::Zfs),
@@ -941,6 +907,317 @@ fn detect_best_cow_provider(repo_path: &Path) -> Option<FsSnapshotsType> {
         ah_fs_snapshots::SnapshotProviderKind::Git
         | ah_fs_snapshots::SnapshotProviderKind::Auto
         | ah_fs_snapshots::SnapshotProviderKind::Disable => None,
+    }
+}
+
+const FS_SNAPSHOTS_DAEMON_AUTOSTART_ENV: &str = "AH_FS_SNAPSHOTS_DAEMON_AUTOSTART";
+const FS_SNAPSHOTS_DAEMON_START_SCRIPT: &str = "scripts/start-ah-fs-snapshots-daemon.sh";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotDaemonEnsureOutcome {
+    NotRequired,
+    AlreadyRunning,
+    Started,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SnapshotDaemonStartOutput {
+    status: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+trait SnapshotDaemonController {
+    fn ping(&mut self) -> Result<(), String>;
+    fn start(&mut self, script: &Path) -> anyhow::Result<SnapshotDaemonStartOutput>;
+}
+
+fn fs_snapshots_type_for_snapshot_provider(
+    provider: &ah_fs_snapshots::SnapshotProviderKind,
+) -> Option<FsSnapshotsType> {
+    match provider {
+        ah_fs_snapshots::SnapshotProviderKind::Zfs => Some(FsSnapshotsType::Zfs),
+        ah_fs_snapshots::SnapshotProviderKind::Btrfs => Some(FsSnapshotsType::Btrfs),
+        _ => None,
+    }
+}
+
+fn privileged_snapshot_daemon_required(
+    fs_snapshots: FsSnapshotsType,
+    working_copy: WorkingCopyMode,
+) -> bool {
+    matches!(fs_snapshots, FsSnapshotsType::Zfs | FsSnapshotsType::Btrfs)
+        && matches!(
+            working_copy,
+            WorkingCopyMode::CowOverlay | WorkingCopyMode::Isolated
+        )
+}
+
+fn snapshot_daemon_autostart_enabled() -> bool {
+    std::env::var(FS_SNAPSHOTS_DAEMON_AUTOSTART_ENV)
+        .ok()
+        .map(|value| {
+            let value = value.trim();
+            !(value == "0"
+                || value.eq_ignore_ascii_case("false")
+                || value.eq_ignore_ascii_case("no")
+                || value.eq_ignore_ascii_case("off"))
+        })
+        .unwrap_or(true)
+}
+
+fn snapshot_daemon_socket_override() -> Option<String> {
+    std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+#[cfg(target_os = "linux")]
+fn snapshot_daemon_sudo_preflight() -> anyhow::Result<()> {
+    if Command::new("sudo")
+        .arg("-n")
+        .arg("true")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+
+    if atty::is(atty::Stream::Stdin) {
+        return Ok(());
+    }
+
+    anyhow::bail!(
+        "sudo authentication is required to start the filesystem snapshots daemon, \
+         but this command is not attached to an interactive stdin. Start it first \
+         with `just start-ah-fs-snapshots-daemon`, configure passwordless sudo for \
+         the development daemon, or install and enable the ah-fs-snapshots-daemon \
+         system service"
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
+fn snapshot_daemon_sudo_preflight() -> anyhow::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+struct RealSnapshotDaemonController;
+
+#[cfg(unix)]
+impl SnapshotDaemonController for RealSnapshotDaemonController {
+    fn ping(&mut self) -> Result<(), String> {
+        ah_fs_snapshots_daemon::client::DaemonClient::new()
+            .ping()
+            .map_err(|err| err.to_string())
+    }
+
+    fn start(&mut self, script: &Path) -> anyhow::Result<SnapshotDaemonStartOutput> {
+        let output = Command::new(script)
+            .arg("--skip-mount")
+            .output()
+            .with_context(|| format!("failed to run {}", script.display()))?;
+        Ok(SnapshotDaemonStartOutput {
+            status: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+}
+
+fn ensure_privileged_snapshot_daemon_if_needed(
+    fs_snapshots: FsSnapshotsType,
+    working_copy: WorkingCopyMode,
+    repo_path: &Path,
+) -> anyhow::Result<SnapshotDaemonEnsureOutcome> {
+    #[cfg(unix)]
+    {
+        let mut controller = RealSnapshotDaemonController;
+        let start_script = find_snapshot_daemon_start_script(repo_path);
+        ensure_privileged_snapshot_daemon_with_controller(
+            fs_snapshots,
+            working_copy,
+            start_script,
+            snapshot_daemon_socket_override(),
+            snapshot_daemon_autostart_enabled(),
+            snapshot_daemon_sudo_preflight,
+            &mut controller,
+        )
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = repo_path;
+        if privileged_snapshot_daemon_required(fs_snapshots, working_copy) {
+            anyhow::bail!(
+                "Provider '{}' requires the filesystem snapshots daemon, \
+                 but automatic daemon startup is only supported on Unix hosts",
+                fs_snapshots.as_config_str()
+            );
+        }
+        Ok(SnapshotDaemonEnsureOutcome::NotRequired)
+    }
+}
+
+fn ensure_privileged_snapshot_daemon_with_controller<C: SnapshotDaemonController>(
+    fs_snapshots: FsSnapshotsType,
+    working_copy: WorkingCopyMode,
+    start_script: Option<PathBuf>,
+    socket_override: Option<String>,
+    autostart_enabled: bool,
+    sudo_preflight: impl FnOnce() -> anyhow::Result<()>,
+    controller: &mut C,
+) -> anyhow::Result<SnapshotDaemonEnsureOutcome> {
+    if !privileged_snapshot_daemon_required(fs_snapshots, working_copy) {
+        return Ok(SnapshotDaemonEnsureOutcome::NotRequired);
+    }
+
+    match controller.ping() {
+        Ok(()) => return Ok(SnapshotDaemonEnsureOutcome::AlreadyRunning),
+        Err(err) => {
+            tracing::debug!(
+                provider = fs_snapshots.as_config_str(),
+                working_copy = working_copy.as_str(),
+                error = %err,
+                "filesystem snapshots daemon is not currently reachable"
+            );
+        }
+    }
+
+    if let Some(socket) = socket_override {
+        anyhow::bail!(
+            "Provider '{}' requires the privileged filesystem snapshots daemon, \
+             but AH_FS_SNAPSHOTS_DAEMON_SOCKET points at an unreachable socket: {}. \
+             Start the daemon at that socket, unset the override so Agent Harbor can \
+             use its default daemon path, or enable the ah-fs-snapshots-daemon system service",
+            fs_snapshots.as_config_str(),
+            socket
+        );
+    }
+
+    if !autostart_enabled {
+        anyhow::bail!(
+            "Provider '{}' requires the privileged filesystem snapshots daemon, \
+             but automatic startup is disabled by {}. Start it with \
+             `just start-ah-fs-snapshots-daemon` or enable the \
+             ah-fs-snapshots-daemon system service",
+            fs_snapshots.as_config_str(),
+            FS_SNAPSHOTS_DAEMON_AUTOSTART_ENV
+        );
+    }
+
+    let script = start_script.ok_or_else(|| {
+        anyhow::anyhow!(
+            "Provider '{}' requires the privileged filesystem snapshots daemon, \
+             but this `ah` binary could not locate {} in an Agent Harbor source tree. \
+             Start the daemon manually with `just start-ah-fs-snapshots-daemon` \
+             from the Agent Harbor repository, or install and enable the \
+             ah-fs-snapshots-daemon system service",
+            fs_snapshots.as_config_str(),
+            FS_SNAPSHOTS_DAEMON_START_SCRIPT
+        )
+    })?;
+
+    sudo_preflight()?;
+
+    tracing::info!(
+        provider = fs_snapshots.as_config_str(),
+        working_copy = working_copy.as_str(),
+        script = %script.display(),
+        "starting filesystem snapshots daemon required by workspace preparation"
+    );
+    let start_output = controller.start(&script)?;
+
+    match controller.ping() {
+        Ok(()) => Ok(SnapshotDaemonEnsureOutcome::Started),
+        Err(err) => Err(snapshot_daemon_start_failure(
+            fs_snapshots,
+            &script,
+            &start_output,
+            &err,
+        )),
+    }
+}
+
+fn snapshot_daemon_start_failure(
+    fs_snapshots: FsSnapshotsType,
+    script: &Path,
+    output: &SnapshotDaemonStartOutput,
+    ping_error: &str,
+) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Provider '{}' requires the privileged filesystem snapshots daemon, \
+         but automatic startup via `{}` did not make the daemon reachable: {}. \
+         Exit status: {}. stdout: {} stderr: {}",
+        fs_snapshots.as_config_str(),
+        script.display(),
+        ping_error,
+        output
+            .status
+            .map(|code| code.to_string())
+            .unwrap_or_else(|| "terminated by signal".to_string()),
+        truncate_for_error(&output.stdout),
+        truncate_for_error(&output.stderr)
+    )
+}
+
+fn truncate_for_error(value: &str) -> String {
+    let value = value.trim();
+    const MAX: usize = 2000;
+    if value.len() <= MAX {
+        return value.to_string();
+    }
+    let prefix: String = value.chars().take(MAX).collect();
+    format!("{prefix}...[truncated]")
+}
+
+fn find_snapshot_daemon_start_script(repo_path: &Path) -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| snapshot_daemon_start_script_from_anchor(&exe))
+        .or_else(|| snapshot_daemon_start_script_from_repo_root(repo_path))
+}
+
+fn snapshot_daemon_start_script_from_repo_root(repo_path: &Path) -> Option<PathBuf> {
+    let root = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(repo_path)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| {
+            String::from_utf8(output.stdout).ok().map(|stdout| PathBuf::from(stdout.trim()))
+        })?;
+    snapshot_daemon_start_script_in_root(&root)
+}
+
+fn snapshot_daemon_start_script_from_anchor(anchor: &Path) -> Option<PathBuf> {
+    let mut cursor = if anchor.is_dir() {
+        anchor.to_path_buf()
+    } else {
+        anchor.parent()?.to_path_buf()
+    };
+
+    for _ in 0..8 {
+        if let Some(script) = snapshot_daemon_start_script_in_root(&cursor) {
+            return Some(script);
+        }
+        cursor = cursor.parent()?.to_path_buf();
+    }
+    None
+}
+
+fn snapshot_daemon_start_script_in_root(root: &Path) -> Option<PathBuf> {
+    let script = root.join(FS_SNAPSHOTS_DAEMON_START_SCRIPT);
+    let ah_cli_manifest = root.join("crates").join("ah-cli").join("Cargo.toml");
+    if script.is_file() && ah_cli_manifest.is_file() {
+        Some(script)
+    } else {
+        None
     }
 }
 
@@ -1346,7 +1623,40 @@ mod tests {
     use super::*;
     use crate::common_agent_flags::CommonAgentFlags;
     use clap::{CommandFactory, Parser};
+    use std::collections::VecDeque;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[derive(Debug)]
+    struct FakeSnapshotDaemonController {
+        pings: VecDeque<Result<(), String>>,
+        starts: Vec<PathBuf>,
+        output: SnapshotDaemonStartOutput,
+    }
+
+    impl FakeSnapshotDaemonController {
+        fn new(pings: impl IntoIterator<Item = Result<(), String>>) -> Self {
+            Self {
+                pings: pings.into_iter().collect(),
+                starts: Vec::new(),
+                output: SnapshotDaemonStartOutput {
+                    status: Some(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                },
+            }
+        }
+    }
+
+    impl SnapshotDaemonController for FakeSnapshotDaemonController {
+        fn ping(&mut self) -> Result<(), String> {
+            self.pings.pop_front().expect("test must provide a ping result")
+        }
+
+        fn start(&mut self, script: &Path) -> anyhow::Result<SnapshotDaemonStartOutput> {
+            self.starts.push(script.to_path_buf());
+            Ok(self.output.clone())
+        }
+    }
 
     /// Thin clap wrapper used by the default-parsing tests so we exercise the
     /// exact same clap definitions the binary uses (mirrors how
@@ -1638,6 +1948,233 @@ mod tests {
         );
         assert_eq!(resolved, FsSnapshotsType::Zfs);
         assert!(diagnostic.is_none());
+    }
+
+    #[test]
+    fn explicit_zfs_isolated_autostarts_snapshot_daemon_after_failed_ping() {
+        let log_path =
+            create_test_log("explicit-zfs-isolated-autostarts-snapshot-daemon-after-failed-ping");
+        let script = PathBuf::from("/agent-harbor/scripts/start-ah-fs-snapshots-daemon.sh");
+        let mut controller =
+            FakeSnapshotDaemonController::new([Err("socket missing".to_string()), Ok(())]);
+
+        let outcome = ensure_privileged_snapshot_daemon_with_controller(
+            FsSnapshotsType::Zfs,
+            WorkingCopyMode::Isolated,
+            Some(script.clone()),
+            None,
+            true,
+            || Ok(()),
+            &mut controller,
+        )
+        .expect("daemon ensure should succeed after startup");
+
+        assert_eq!(
+            outcome,
+            SnapshotDaemonEnsureOutcome::Started,
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            controller.starts,
+            vec![script],
+            "explicit ZFS isolated workspace prep must invoke daemon startup before provider prep; log={}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn git_isolated_workspace_does_not_probe_snapshot_daemon() {
+        let log_path = create_test_log("git-isolated-workspace-does-not-probe-snapshot-daemon");
+        let mut controller = FakeSnapshotDaemonController::new([]);
+
+        let outcome = ensure_privileged_snapshot_daemon_with_controller(
+            FsSnapshotsType::Git,
+            WorkingCopyMode::Isolated,
+            None,
+            None,
+            true,
+            || panic!("sudo preflight should not run for Git workspaces"),
+            &mut controller,
+        )
+        .expect("Git workspaces should not require the privileged daemon");
+
+        assert_eq!(
+            outcome,
+            SnapshotDaemonEnsureOutcome::NotRequired,
+            "log={}",
+            log_path.display()
+        );
+        assert!(
+            controller.starts.is_empty(),
+            "Git workspace prep must not invoke daemon startup; log={}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn zfs_in_place_workspace_does_not_autostart_snapshot_daemon() {
+        let log_path = create_test_log("zfs-in-place-workspace-does-not-autostart-snapshot-daemon");
+        let mut controller = FakeSnapshotDaemonController::new([]);
+
+        let outcome = ensure_privileged_snapshot_daemon_with_controller(
+            FsSnapshotsType::Zfs,
+            WorkingCopyMode::InPlace,
+            None,
+            None,
+            true,
+            || panic!("sudo preflight should not run for in-place workspaces"),
+            &mut controller,
+        )
+        .expect("in-place ZFS workspace prep should not require the privileged daemon");
+
+        assert_eq!(
+            outcome,
+            SnapshotDaemonEnsureOutcome::NotRequired,
+            "log={}",
+            log_path.display()
+        );
+        assert!(
+            controller.starts.is_empty(),
+            "in-place workspace prep must not invoke daemon startup; log={}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn zfs_daemon_autostart_disabled_reports_setup_path() {
+        let log_path = create_test_log("zfs-daemon-autostart-disabled-reports-setup-path");
+        let mut controller =
+            FakeSnapshotDaemonController::new([Err("connection refused".to_string())]);
+
+        let err = ensure_privileged_snapshot_daemon_with_controller(
+            FsSnapshotsType::Zfs,
+            WorkingCopyMode::CowOverlay,
+            Some(PathBuf::from(
+                "/agent-harbor/scripts/start-ah-fs-snapshots-daemon.sh",
+            )),
+            None,
+            false,
+            || panic!("sudo preflight should not run when autostart is disabled"),
+            &mut controller,
+        )
+        .expect_err("disabled autostart should fail before provider prep");
+        let message = format!("{err:#}");
+
+        assert!(
+            message.contains(FS_SNAPSHOTS_DAEMON_AUTOSTART_ENV)
+                && message.contains("just start-ah-fs-snapshots-daemon"),
+            "disabled autostart error should explain setup path: {message}; log={}",
+            log_path.display()
+        );
+        assert!(
+            controller.starts.is_empty(),
+            "disabled autostart must not invoke daemon startup; log={}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn zfs_daemon_autostart_missing_script_reports_manual_setup() {
+        let log_path = create_test_log("zfs-daemon-autostart-missing-script-reports-manual-setup");
+        let mut controller =
+            FakeSnapshotDaemonController::new([Err("connection refused".to_string())]);
+
+        let err = ensure_privileged_snapshot_daemon_with_controller(
+            FsSnapshotsType::Zfs,
+            WorkingCopyMode::CowOverlay,
+            None,
+            None,
+            true,
+            || Ok(()),
+            &mut controller,
+        )
+        .expect_err("missing startup script should produce a setup error");
+        let message = format!("{err:#}");
+
+        assert!(
+            message.contains(FS_SNAPSHOTS_DAEMON_START_SCRIPT)
+                && message.contains("system service"),
+            "missing script error should explain manual/system-service setup: {message}; log={}",
+            log_path.display()
+        );
+        assert!(
+            controller.starts.is_empty(),
+            "missing script must not invoke daemon startup; log={}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn zfs_daemon_socket_override_failure_does_not_start_default_daemon() {
+        let log_path =
+            create_test_log("zfs-daemon-socket-override-failure-does-not-start-default-daemon");
+        let mut controller =
+            FakeSnapshotDaemonController::new([Err("connection refused".to_string())]);
+
+        let err = ensure_privileged_snapshot_daemon_with_controller(
+            FsSnapshotsType::Zfs,
+            WorkingCopyMode::CowOverlay,
+            Some(PathBuf::from(
+                "/agent-harbor/scripts/start-ah-fs-snapshots-daemon.sh",
+            )),
+            Some("/tmp/missing-ah-fs-snapshots-daemon.sock".to_string()),
+            true,
+            || panic!("sudo preflight should not run for an unreachable explicit socket"),
+            &mut controller,
+        )
+        .expect_err("bad socket override should fail before default daemon startup");
+        let message = format!("{err:#}");
+
+        assert!(
+            message.contains("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
+                && message.contains("/tmp/missing-ah-fs-snapshots-daemon.sock")
+                && message.contains("unset the override"),
+            "bad override error should explain why autostart is not used: {message}; log={}",
+            log_path.display()
+        );
+        assert!(
+            controller.starts.is_empty(),
+            "bad explicit socket must not start the default worktree daemon; log={}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn snapshot_daemon_start_failure_includes_startup_output() {
+        let log_path = create_test_log("snapshot-daemon-start-failure-includes-startup-output");
+        let mut controller = FakeSnapshotDaemonController::new([
+            Err("socket missing".to_string()),
+            Err("still missing".to_string()),
+        ]);
+        controller.output = SnapshotDaemonStartOutput {
+            status: Some(42),
+            stdout: "building daemon\n".to_string(),
+            stderr: "sudo auth failed\n".to_string(),
+        };
+
+        let err = ensure_privileged_snapshot_daemon_with_controller(
+            FsSnapshotsType::Zfs,
+            WorkingCopyMode::Isolated,
+            Some(PathBuf::from(
+                "/agent-harbor/scripts/start-ah-fs-snapshots-daemon.sh",
+            )),
+            None,
+            true,
+            || Ok(()),
+            &mut controller,
+        )
+        .expect_err("failed startup should report command output");
+        let message = format!("{err:#}");
+
+        assert!(
+            message.contains("still missing")
+                && message.contains("Exit status: 42")
+                && message.contains("building daemon")
+                && message.contains("sudo auth failed"),
+            "startup failure should include ping error and startup output: {message}; log={}",
+            log_path.display()
+        );
     }
 
     #[test]

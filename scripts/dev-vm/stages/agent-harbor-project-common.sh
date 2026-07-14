@@ -83,6 +83,40 @@ ah_project_nix_store_dir() {
   printf '%s' "${AH_PROJECT_NIX_STORE_DIR:-/nix/store}"
 }
 
+ah_project_nix_validate_positive_int() {
+  local name="$1"
+  local value="$2"
+
+  case "$value" in
+  "" | *[!0-9]*)
+    ah_project_fail "invalid $name='$value' (expected positive integer)"
+    return 2
+    ;;
+  esac
+  if [[ "$value" -lt 1 ]]; then
+    ah_project_fail "invalid $name='$value' (expected positive integer)"
+    return 2
+  fi
+}
+
+ah_project_nix_effective_config() {
+  local config="${NIX_CONFIG:-experimental-features = nix-command flakes}"
+
+  if [[ -n "${AH_PROJECT_NIX_MAX_JOBS:-}" ]]; then
+    ah_project_nix_validate_positive_int AH_PROJECT_NIX_MAX_JOBS "$AH_PROJECT_NIX_MAX_JOBS" ||
+      return "$?"
+    config+=$'\n'"max-jobs = $AH_PROJECT_NIX_MAX_JOBS"
+  fi
+
+  if [[ -n "${AH_PROJECT_NIX_CORES:-}" ]]; then
+    ah_project_nix_validate_positive_int AH_PROJECT_NIX_CORES "$AH_PROJECT_NIX_CORES" ||
+      return "$?"
+    config+=$'\n'"cores = $AH_PROJECT_NIX_CORES"
+  fi
+
+  printf '%s\n' "$config"
+}
+
 ah_project_should_sudo_nix() {
   local mode="${AH_PROJECT_NIX_USE_SUDO:-auto}"
 
@@ -200,8 +234,9 @@ ah_project_nix_failure_is_retryable() {
 }
 
 ah_project_run_nix() {
-  local nix_config="${NIX_CONFIG:-experimental-features = nix-command flakes}"
+  local nix_config
   local attempts delay attempt status stdout_log stderr_log
+  nix_config="$(ah_project_nix_effective_config)" || return "$?"
   attempts="$(ah_project_nix_retry_attempts)" || return "$?"
   delay="$(ah_project_nix_retry_delay_seconds)" || return "$?"
   stdout_log="$(mktemp)"
@@ -211,14 +246,15 @@ ah_project_run_nix() {
   while true; do
     : >"$stdout_log"
     : >"$stderr_log"
-    if ah_project_run_nix_once "$nix_config" "$@" >"$stdout_log" 2>"$stderr_log"; then
+    status=0
+    ah_project_run_nix_once "$nix_config" "$@" >"$stdout_log" 2>"$stderr_log" || status=$?
+    if [[ "$status" -eq 0 ]]; then
       cat "$stdout_log"
       cat "$stderr_log" >&2
       rm -f "$stdout_log" "$stderr_log"
       return 0
     fi
 
-    status=$?
     if [[ "$attempt" -ge "$attempts" ]] ||
       ! ah_project_nix_failure_is_retryable "$stdout_log" "$stderr_log"; then
       cat "$stdout_log"

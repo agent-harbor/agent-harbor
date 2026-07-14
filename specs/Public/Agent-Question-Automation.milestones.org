@@ -831,8 +831,11 @@
       choice list and computes keystrokes, screen-size-adaptive); ApprovalPromptOnly
       (Copilot/Cursor/Amp — no structured tool; their genuine on-screen y/n approval prompt is
       recognized via the documented =recognize_approval_prompt= fallback heuristic, real golden
-      pending); NoNativeTuiSurface (Grok/OpenCode ask over a tool result, Goose via a
+      pending); NoNativeTuiSurface (OpenCode ask over a tool result, Goose via a
       schema-form elicitation — =recognize= returns =None=). No fakes, no silent skips.
+      [CORRECTION 2026-07-12: GROK was wrongly listed NoNativeTuiSurface here — its Build
+      TUI DOES render ask_user_question on-screen; verdict is StructuredChoice with the new
+      =recognize_grok=, and =e2e_native_tui_question_real_agent_grok= passes. See RA-Grok.]
     - [X] Fixture keys added for the full supported set (=fixture_key= now =Some(..)= for every
       agent); missing per-agent request fixtures + real golden screens (gemini/goose/copilot/
       qwen/cursor/amp) remain HONESTLY tracked-uncaptured — the drift check treats "no fixture"
@@ -1023,15 +1026,21 @@
 
   M13-VERDICT REFINEMENTS (the three-way recognizer labels
   StructuredChoice/ApprovalPromptOnly/NoNativeTuiSurface are all ACCURATE and the
-  verdict suite passes; what was stale is the IMPLIED support ceiling): Grok's
-  NoNativeTuiSurface is correct FOR THE TUI but grok is a genuine end-to-end pass over
-  ACP; OpenCode's true native verdict is ApprovalPromptOnly (it DOES render a driven
-  approval gate), which the matrix already encodes; Copilot now has a real per-agent
-  recognizer (not just the generic fallback) + a passing BYOK round-trip; Cursor's
+  verdict suite passes; what was stale is the IMPLIED support ceiling): GROK's
+  NoNativeTuiSurface verdict was WRONG — CORRECTED (2026-07-12, first-hand): grok's
+  native "Grok Build TUI" (`grok "prompt"`) DOES render ask_user_question ON-SCREEN as a
+  structured `N (○) label` picker in a `┃` box (focus = bold label), recognized by the new
+  recognize_grok; the real request exposes ask_user_question as a native tool. Grok's
+  verdict is StructuredChoice, and e2e_native_tui_question_real_agent_grok is a GENUINE PASS
+  (independently re-verified 2/2 clean, no skip). So grok has BOTH modes (native-TUI +
+  ACP). The earlier "off-TUI" reading came from grok's ACP/stdio mode only — same class of
+  mistake as the goose off-TUI walk-back. OpenCode's true native verdict is
+  ApprovalPromptOnly (it DOES render a driven approval gate), which the matrix already
+  encodes; Copilot now has a real per-agent recognizer + a passing BYOK round-trip; Cursor's
   ApprovalPromptOnly is aspirational-only until the self-approve config is dropped.
-  NET: 4 fully-supported on-TUI (Codex/Claude/Gemini/Qwen), 2 working approval-only
-  (Copilot/OpenCode), 1 reachable-but-unexercised (Cursor), 1 genuinely off-TUI in the
-  transport AH used (Grok=ACP pass), 1 architecturally server-side (Amp), and GOOSE =
+  NET: 5 fully-supported on-TUI (Codex/Claude/Gemini/Qwen/GROK), 2 working approval-only
+  (Copilot/OpenCode), 1 reachable-but-unexercised (Cursor), 1 architecturally server-side
+  (Amp), and GOOSE =
   native-TUI-DRIVEABLE via its own CLI cliclack elicitation (source-corrected — NOT
   off-TUI), gated only by wiring an eliciting MCP extension. The earlier
   "3 off-TUI-by-design" tally over-counted goose.
@@ -1153,6 +1162,10 @@
       file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs
     - test_name: claude_2_1_123_prompt_is_served_ask_user_question_tool_use
       description: The mock proxy, given the real native_tui_ask_user_question.yaml scenario + a Claude 2.1.123 prompt, SERVES an AskUserQuestion tool_use (not empty end_turn) through the full process_request path. Fast (in-process), no agent.
+    - test_name: e2e_claude_question_round_trip
+      description: ACP mode. EVIDENCED BLOCKER (honest #[ignore], not a faked pass), verified first-hand by driving real claude-agent-acp 0.32.0 (embedding claude-code 2.1.123) over its ACP server: the proxy serves claude's genuine AskUserQuestion tool_call (the questions payload appears in the ACP stream), but the ADAPTER DISABLES it in the ACP context — session/update tool_call_update status:"failed" rawOutput "<tool_use_error>Error: No such tool available: AskUserQuestion. AskUserQuestion exists but is not enabled in this context…</tool_use_error>". Claude never routes an answerable request to the client (the ONLY session/request_permission in the turn is the Bash marker's approval gate, whose rawInput has NO questions); it then hallucinates the answer and proceeds, so a landed marker (answer=notes.md hardcoded) is NOT proof of a round-trip. Same class as gemini (self-resolves) / codex-acp (adapter drops it) — an agent ACP-surface limitation, NOT an AH/proxy bug (no AH answer-handler added — there is nothing to answer). Reproduced identical 2×. Un-gate only if a future claude-agent-acp build ENABLES AskUserQuestion in the ACP context AND routes it to the client. Claude's genuine AskUserQuestion is covered over its NATIVE TUI (e2e_native_tui_question_real_agent_claude, passing); its ACP approval gate by the ACP matrix; its ACP marker round-trip by remote_agent_matrix_claude_real_agent_over_ssh.
+      status: blocked
+      file: crates/ah-cli/tests/remote_agent_matrix.rs
       status: passing
       file: crates/llm-api-proxy/src/scenario/mod.rs
 
@@ -1308,6 +1321,10 @@
       description: The mock proxy maps Gemini/Qwen `ask_user` as a genuine pass-through (not dropped) and lists it in the valid-tools profile — the proxy-side prerequisite for the E2E, proven in-process.
       status: passing
       file: crates/llm-api-proxy/src/scenario/tool_profiles.rs
+    - test_name: e2e_gemini_question_round_trip
+      description: ACP mode. EVIDENCED BLOCKER (honest #[ignore], not a faked pass), verified first-hand by driving real `gemini --acp` 0.40.1 over stdio: with the proxy emitting the scripted ask_user tool-call, gemini sends the ACP client ZERO requests for it (no session/request_permission, no custom method) — it self-resolves ask_user internally. Root cause in the gemini-cli bundle: ask_user is `handlesOwnUI` (renders its own Ink dialog, not routed in headless --acp) and its ACP bridge calls onConfirm(outcome) with NO `answers` payload, so a choice could never round-trip over ACP even if surfaced. NOT an AH/proxy bug — a gemini ACP-surface limitation. Gemini's genuine question stays covered over its NATIVE TUI (e2e_native_tui_question_real_agent_gemini, passing). Un-gate only if a future gemini build surfaces ask_user to the ACP client AND forwards the answer via onConfirm(outcome,{answers}).
+      status: blocked
+      file: crates/ah-cli/tests/remote_agent_matrix.rs
 
 ** RA-Qwen: real Qwen native-TUI ask_user round-trip continues
    :PROPERTIES:
@@ -1347,6 +1364,12 @@
       description: Real Qwen renders ask_user_question (boxed numbered AskUserQuestion picker), detected + answered, same Qwen continues (notes.md gains the marker); LLM-only mocked. Recognized surface asserted to be the auth question.
       status: passing
       file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs
+    - test_name: e2e_qwen_question_round_trip
+      description: ACP mode. GENUINE PASS (verified first-hand — I re-ran it 3/3 clean with NO tracked-skip records, grok regression still passing). Real Qwen (`qwen --acp`) surfaces its genuine ask_user_question over ACP as a questions-carrying session/request_permission (params.toolCall.rawInput.questions); AH's ACP client answers via build_qwen_question_permission_answer ({outcome:selected/proceed_once, answers:{index→chosen-label}}) — qwen records the chosen option (proven: empty answers → nothing; with the answers map → the label) AND continues to the post-answer runCmd, landing the marker on the real remote FS with the daemon nonce. ROOT CAUSE of the earlier stall (was 2/2 skips), now FIXED (two qwen-scoped bugs, both additive):
+        (1) PROXY DELIVERY: qwen answers ask_user_question CLIENT-SIDE via onConfirm and continues the SAME turn, so a post-answer tool call served on a SEPARATE response was silently dropped. Fix: `bundle_qwen_post_question_tool_use` in llm-api-proxy scenario/mod.rs bundles the following agentToolUse into the question response for qwen only (other agents keep hold-until-answered).
+        (2) RECORDER TEARDOWN RACE: qwen's question arrives as session/request_permission → generic ACP translation maps it to Status:Paused → the non-interactive recorder treats Paused as turn-final and tears down ON THE QUESTION, killing qwen before the same-turn runCmd self-execs. Fix: `is_qwen_question_permission_request` (rawInput.questions non-empty) drops that premature Paused in acp_session.rs, keeping the recorder alive until the post-answer command's own (question-less) Paused. Both fixes are qwen-gated; grok/others unaffected (grok regression re-verified).
+      status: passing
+      file: crates/ah-cli/tests/remote_agent_matrix.rs
 
 ** RA-Grok: real Grok question surface round-trip
    :PROPERTIES:
@@ -1439,6 +1462,10 @@
       description: Real Grok surfaces ask_user_question over ACP as a custom _x.ai/ask_user_question JSON-RPC request and BLOCKS; AH's ACP client answers it ({outcome:accepted,answers}) and grok continues to the post-answer command, landing the marker on the real remote FS. GENUINE PASS, LLM-only mocked, verified first-hand (my independent re-run passes with no tracked-skip; the marker landing proves AH answered since grok blocks without a client answer).
       status: passing
       file: crates/ah-cli/tests/remote_agent_matrix.rs
+    - test_name: e2e_native_tui_question_real_agent_grok
+      description: NATIVE-TUI mode. GENUINE PASS (2026-07-12, independently re-verified first-hand 2/2 clean, no tracked-skip). The earlier "grok = NoNativeTuiSurface/off-TUI" verdict was WRONG (unverified assumption from grok's ACP mode) — grok's native "Grok Build TUI" (`grok "prompt"`) DOES render ask_user_question ON-SCREEN as a structured `N (○) label` picker in a `┃` box (focus = bold SGR label), pointed at the mock via GROK_CLI_CHAT_PROXY_BASE_URL/GROK_MODELS_BASE_URL. New recognize_grok (tui.rs, grok was None) parses it; the recorder auto-answer selects JWT; the recording decodes (in-test) to prompt="Which authentication method should I implement?" options [JWT (Recommended) focused, Sessions, Type your answer here], and grok CONTINUES ("implementing JWT authentication" → notes.md marker). Verdict flipped NoNativeTuiSurface→StructuredChoice (matrix_native_tui.rs) + grok golden added. Grok now has BOTH modes (native-TUI + ACP).
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs
 
 ** RA-OpenCode: real OpenCode consent round-trip
    :PROPERTIES:
@@ -1554,7 +1581,85 @@
    2026-07-14). NET: Goose is closer than the "4 infrastructure blockers" framing
    implied — 2 are debunked, and only the "what makes goose emit" trigger (#3) plus
    the hang (#4, SSH-avoidable) remain, both resolvable without an ACP-SDK rewrite.
+
+   APPROVAL-GATE CONSENT ROUND-TRIP — GENUINE PASS (2026-07-11, ACP mode). The
+   elicitation QUESTION above stays blocked, but goose ALSO has a second, DISTINCT
+   consent surface that IS forwarded over ACP: the tool APPROVAL GATE. Under a
+   gating =GOOSE_MODE= (=approve=, NOT the default =auto= self-approve), goose-acp
+   forwards each tool permission to the ACP client as a STANDARD ACP
+   =session/request_permission= request. VERIFIED FIRST-HAND driving real
+   =goose acp= (goose 1.28.0) under the PRODUCTION =ah agent record → ah agent
+   start --agent acp → ah tui acp-client → goose acp= stack against the scripted
+   OpenAI mock — the exact request captured (=AH_DUMP_REQUEST_PERMISSION= temp
+   probe, since removed):
+   =method: "session/request_permission"=, =params.toolCall = {toolCallId:
+   "ra-goose-gated-marker", kind:"other", status:"pending", title:"Developer:
+   Shell", rawInput.command: "printf 'edit+command marker %s answer=allow-once\n'
+   …"}=, =params.options = [{optionId:"allow_always",kind:"allow_always"},
+   {optionId:"allow_once",kind:"allow_once"},{optionId:"reject_once",kind:
+   "reject_once"},{optionId:"reject_always",kind:"reject_always"}]=. This is the
+   SAME shape cursor/qwen/claude raise, so AH's EXISTING handler answers it
+   unchanged (=AcpAgentSession::select_permission_allow_option= reads the offered
+   =allow_once= option → ={"outcome":{"outcome":"selected","optionId":"allow_once"}}=;
+   NO acp_session.rs change). NOT self-approval: with =GOOSE_MODE=approve= goose
+   CANNOT run the tool without the answer — the gate blocks and the command never
+   runs — so the landed marker (real remote FS, carrying the daemon nonce AND
+   =answer=allow-once=) is decisive. The committed scenario
+   =tests/scenarios/e2e/goose_consent_round_trip.yaml= mirrors
+   =cursor_consent_round_trip.yaml=; the =GOOSE_MODE=approve= gating is scoped to
+   this scenario via =real_agent_acp_cmd='s =force_goose_gate= arm (the marker cell
+   =remote_agent_matrix_goose_real_agent_over_ssh= keeps its unset/self-approve
+   mode — no regression). GENUINE PASS, ≥2 clean runs, NO tracked-skip record
+   (=e2e_goose_consent_round_trip= in =crates/ah-cli/tests/remote_agent_matrix.rs=;
+   observed 5/5 green across iterations, final 2/2 clean at 17.5s/16.8s).
+
+   NATIVE-TUI APPROVAL GATE — surface + recognizer PROVEN, live round-trip an
+   EVIDENCED BLOCKER (2026-07-11). Goose's INTERACTIVE CLI (=goose session=) DOES
+   render an on-screen tool-confirmation before running a gated tool under
+   =GOOSE_MODE=approve= — its genuine native consent surface. Strings captured
+   FIRST-HAND from the goose 1.28.0 binary (=.goose-wrapped=, goose-cli's
+   tool-confirmation UI): a cliclack =select= with the question line "Goose would
+   like to call the above tool, do you allow?" (or "Do you allow this tool call?")
+   and the vertical option list Allow / Deny / Cancel / Always Allow (labels "Allow
+   the tool call once" / "Deny the tool call" / "Cancel the AI response and tool
+   call" / "Always allow the tool call"; default focus "Allow"). A dedicated
+   recognizer =recognize_goose_tool_confirmation= (in
+   =crates/ah-scenario-format/src/agent_question/tui.rs=; the =recognize= dispatch
+   for =QuestionAgent::Goose= now returns a Confirmation for this surface instead of
+   =None=) matches it, and the driver answers "Allow" with a BARE Enter on the
+   default-focused option (goose's cliclack select does not accept a typed "y"/"n";
+   a Down+Enter selects "Deny"). Unit-verified (=goose_tool_confirmation_dialog= in
+   =crates/ah-scenario-format/tests/agent_question_tui.rs= — recognizer + drive both
+   asserted; the negative =no_native_tui_surface_agents_have_no_recognizer= still
+   passes: goose returns None on a plain choice list). The native-TUI harness now
+   forces =GOOSE_MODE=approve= for the recorder auto-answer path
+   (=native_tui_harness.rs=) and a committed scenario + e2e exist
+   (=tests/scenarios/e2e/native_tui_goose_consent.yaml=;
+   =e2e_native_tui_consent_real_agent_goose= mirroring the opencode/copilot consent
+   tests). BLOCKER: driving REAL goose's INTERACTIVE session to actually render this
+   confirmation under the recorder PTY did NOT complete first-hand — the run reaches
+   the honest tracked-skip verdict (=rendered=false continued=false=): goose's
+   interactive session (bare =goose-local= / =goose session=) stores sessions under
+   =~/.local/share/goose/sessions= (a non-isolated HOME path), no session file
+   appears, and no tool-confirmation renders in the =.ahr= — goose's interactive
+   session input handling did not accept the recorder's piped prompt the way
+   opencode's =run= subcommand does (goose has no analogous non-interactive
+   prompt-injection subcommand wired into the harness). So the on-screen surface is
+   REAL and RECOGNIZED (proven), but the live interactive round-trip is an evidenced
+   harness-integration blocker (goose interactive-session prompt injection +
+   session-file isolation), NOT a recognizer gap and NOT faked. Resolving it needs
+   driving goose via a prompt-accepting mode under the recorder (e.g. a scripted
+   input file / stdin protocol) and isolating its session dir — deferred, tracked.
+
 *** Verification
+    - test_name: e2e_goose_consent_round_trip
+      description: Real Goose (goose acp, GOOSE_MODE=approve) gates a shell tool over a STANDARD ACP session/request_permission (captured first-hand: options allow_once/allow_always/reject_once/reject_always), AH answers allow-once via the EXISTING select_permission_allow_option handler (no acp_session.rs change), and the SAME goose delegates the command over terminal/create → the marker lands on the real remote FS with the daemon nonce AND answer=allow-once; LLM-only mocked. NOT self-approval (GOOSE_MODE=approve blocks the tool until answered). GENUINE PASS — INDEPENDENTLY RE-VERIFIED first-hand (3/3 clean runs, no tracked-skip record). Scenario tests/scenarios/e2e/goose_consent_round_trip.yaml; GOOSE_MODE=approve scoped to this scenario via real_agent_acp_cmd force_goose_gate (marker cell unchanged).
+      status: passing
+      file: crates/ah-cli/tests/remote_agent_matrix.rs
+    - test_name: e2e_native_tui_consent_real_agent_goose
+      description: Real Goose native-TUI approval-gate consent — GENUINE PASS (2026-07-12, independently re-verified first-hand 2/2 clean, no tracked-skip). Real goose 1.28.0 renders its on-screen cliclack tool-confirmation ("◆ Goose would like to call the above tool, do you allow?" ● Allow / ○ Always Allow / ○ Deny / ○ Cancel) under `ah agent record --native-tui-auto-answer`; recognize_goose_tool_confirmation detects it and the recorder pipe answers "Allow" (bare Enter) → goose runs the gated shell tool → notes.md marker lands. NOT self-approval (GOOSE_MODE=approve makes goose GATE — only the pipe answers). RESOLVED the prior "interactive session doesn't render" blocker first-hand: the reliable surface is `goose run --interactive --text "<prompt>"` (`-s/-t`) — it processes the initial prompt as a real first turn AND stays in the interactive readline loop where prompt_tool_confirmation renders (the non-interactive `goose run` path ERRORS under GOOSE_MODE=approve; plain `goose session` has no initial-prompt flag). Load-bearing: GOOSE_TELEMETRY_OFF=1 skips a fresh-HOME telemetry-consent dialog that otherwise blocks; AH_CMDTRACE_LOG=0 silences the shim; do NOT use --no-monitoring (it suppresses goose's PTY capture entirely). Harness change is goose-gated (native_tui_harness.rs); goose ACP + amp native-TUI regressions pass. Goose now has BOTH modes (native-TUI + ACP).
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs
     - test_name: e2e_goose_elicitation_round_trip
       description: Real Goose raises an elicitation, AH answers via the structured MCP/elicitation payload, Goose continues; LLM-only mocked. ANSWER LEG (classify + build_answer accept payload) proven against production code. Client-side advertise+handle machinery now shown buildable via the grok raw-method pattern (blockers #1/#2 debunked first-hand at acp_session.rs:879/2638); remaining = goose's own emit trigger (#3, needs a live capability-advertised run) + orchestrator hang (#4, SSH-path-avoidable). Real-agent leg still a tracked skip pending that live run (weekly-limit-deferred).
       status: partial
@@ -1686,8 +1791,11 @@
      endpoint/version-specific — the MITM connect-shim is the reliable redirect.
 *** Verification
     - test_name: e2e_cursor_consent_round_trip
-      description: Real Cursor CLI (MITM connect-redirect → cursor_proto mock, no cloud auth) hits its NATIVE ACP permission surface (session/request_permission, NOT self-approval), AH answers allow-once, Cursor continues to the marker; LLM-only mocked. Reachable + spec'd first-hand (cursor-agent acp exists; file-creds pass its auth gate; cursor_proto backend already built) but NOT yet built — a large multi-component effort that also modifies acp_session.rs. The current cursor cell is DISQUALIFIED self-approval (skip_approval=true/approvalMode:unrestricted).
-      status: pending
+      description: Real Cursor CLI (MITM connect-redirect → cursor_proto mock, no cloud auth) hits its NATIVE ACP permission surface (session/request_permission, NOT self-approval), AH answers allow-once, Cursor continues to the marker; LLM-only mocked. GENUINE PASS (2026-07-11): built + verified first-hand against real cursor-cli 0-unstable-2026-04-08 driven under the PRODUCTION `ah agent record → ah agent start --agent acp → ah tui acp-client → cursor-agent acp` two-hop. `cursor-agent acp` `initialize` returns protocolVersion/authMethods; `session/new` reaches `initSharedServices()` once the MITM route filter routes ALL cursor `aiserver.v1.*`/`agent.v1.*` Connect-RPC POSTs to the cursor_proto mock (previously only StreamChat/BidiAppend/RunSSE did → the bootstrap services 401'd upstream → "Failed to initialize session services"; fix in crates/llm-api-proxy/src/mitm.rs + BootstrapStatsig route in main.rs). Pre-written file creds (~/.config/cursor/auth.json under the isolated ACP HOME) pass the ACP auth gate; a cli-config WITHOUT approvalMode:unrestricted/Shell(*) + the committed cursor_consent_round_trip.yaml scenario's `skip_approval:false` shell frame make cursor GENUINELY gate — it raises a STANDARD ACP `session/request_permission` (toolCall.kind:execute, status:pending, content "Not in allowlist: <cmd>", options allow-once/allow-always/reject-once). AH's EXISTING `session/request_permission` handler answers allow-once unchanged (AcpAgentSession::select_permission_allow_option → {"outcome":"selected","optionId":"allow-once"}; NO acp_session.rs answer-leg change needed — the same handler qwen/claude use). Routing: cursor added to agent_uses_command_allowlist (ah-agents/src/agent_init.rs) so the ACP client's allowlist populator learns the command from the request_permission toolCall.title (backticks stripped in maybe_append_allowlisted_command) → only that command routes to the remote command-exec daemon while cursor's helpers stay local; the marker lands on the real remote FS WITH the daemon nonce AND `answer=allow-once`. Log evidence: "Received session/new response" + "Sent auto-approval permission response is_question=false" + "Inserted ACP agent command into allowlist". INDEPENDENTLY RE-VERIFIED first-hand (2/2 clean runs, no tracked-skip record). skip_approval defaults to true so the native `--print` marker cell (remote_agent_matrix_cursor_native_tui_lands_on_real_remote_fs) is unchanged; the MITM route filter is cursor-namespace-scoped (`/aiserver.v1.` / `/agent.v1.` only — never touches non-cursor traffic).
+      status: passing
+    - test_name: cursor NATIVE-TUI approval-gate consent (native mode B)
+      description: RENDER + RECOGNIZER PROVEN (2026-07-12); full live auto-answer round-trip pending 3 items. The prior "cursor's Ink TUI never renders under the recorder / 89-byte stall" verdict was REFUTED first-hand: cursor's interactive TUI DOES render its genuine on-screen approval ("Run this command? → Run (once)(y) / Add …to allowlist(tab) / Auto-run everything(shift+tab) / Skip(esc)") UNDER `ah agent record`'s headless PTS — the prior stall was because (a) the native-TUI harness reaches the mock via a base-URL override cursor CANNOT use (cursor only reaches its backend via the connect-redirect MITM), and (b) the prompt must be TYPED into the composer (a CLI-arg prompt triggers cursor's auto-run flow that skips the interactive dialog); also needs the per-workspace trust marker (~/.cursor/projects/<slug>/.workspace-trusted) + --model gpt-4o. With those, 2 recorder .ahr captures (~54KB, 120x40) DECODE first-hand with the production recognizer to agent=Cursor prompt="Run this command?" Choice{Run (once)[focused], Add to allowlist, Auto-run everything, Skip}. New recognize_cursor_approval (tui.rs, routed for QuestionAgent::Cursor, generic fallback retained) + unit test cursor_run_command_approval (pass); scenario-format suite 78/78. PROGRESS (2026-07-12, first-hand, ~8 successive integration layers peeled — cursor is uniquely hard because it is the ONLY agent needing a connect-redirect MITM to reach its backend, which interferes with recorder TUI capture): AgentType::Cursor wired into the native-TUI harness; cursor.rs interactive typed-prompt fix (AH_CURSOR_TYPED_PROMPT: don't append the prompt as a CLI arg → composer stays interactive) + gating cli-config (in typed-prompt mode: approvalMode:default + empty allowlist, NOT unrestricted/Shell(*), so cursor GATES instead of self-approving); the `--agent` clap token is cursor-cli (not bare cursor); AND a ROOT-CAUSE shim fix (crates/ah-command-trace-shim/src/lib.rs: only install the stderr tracing subscriber when AH_CMDTRACE_LOG≠0 — previously it spammed INFO onto the agent PTY, the same flood that forced amp's --no-monitoring; amp native-TUI re-verified passing with this change). With those: real cursor launches, reaches its backend via the MITM, runs the command + marker lands (an earlier run), and the shim flood is gone (0 shim logs in the .ahr). DEFINITIVE VERDICT (2026-07-12, after a dedicated focused agent + ~15 first-hand-diagnosed layers — supersedes the earlier "timing"/"trust-hang" speculation, both DISPROVEN): the cursor native-TUI LIVE round-trip is blocked by a genuine ARCHITECTURAL mismatch, not a missing route or timing gate. Progress banked: cursor launches via the MITM, authenticates (new /auth/exchange_user_api_key route — the real "Connection lost" cause, not NODE_OPTIONS), CLEARS the workspace-trust dialog (the "⏳ Trusting workspace…" spinner is a STALE-BUFFER artifact; the trust action is pure filesystem, verified from the bundle + .ahr timestamps), and passes composer bootstrap (3 more empty-200 Connect routes added: GetManagedSkills/GetGlobalCommands/NameAgent). THE WALL: real interactive cursor uses a BIDIRECTIONAL Connect stream — it sends its exec-result frames (execClientMessage/interactionResponse) on the SAME RunSSE stream's request body — but the cursor_proto mock's RunSSE handler receives a fully-buffered request body and expects the tool result via a SEPARATE BidiAppend POST (which the ACP path sends but interactive cursor does NOT). So after the mock streams the gated shell frame, cursor never renders an approval and never runs the command; any further mock write deadlocks and cursor closes the stream at its 30s stall detector. ADDITIONALLY: the literal "Run this command?" string does NOT exist in the cursor-cli 2026.04.08 native-TUI bundle (0 grep hits) — the earlier "render + recognizer proven" evidence came from a tmux/interactive drive, so the recognizer's target text is UNCERTAIN for this build's recorder path. Completing native-TUI cursor requires (a) re-architecting the cursor RunSSE mock as a TRUE bidirectional stream that reads cursor's exec-result frames from the streaming request body, and (b) confirming/adapting the recognizer to this build's actual native-TUI approval text. This is a substantial mock-rewrite effort, not an incremental fix. Cursor's genuine approval-gate consent IS fully covered by its ACP mode (e2e_cursor_consent_round_trip, passing). recognize_cursor_approval + the committed cursor-launch fixes remain; regressions (cursor ACP, grok native-TUI, amp native-TUI) all pass. HONEST BLOCKER, never faked.
+      status: blocked
 
 ** RA-Amp: real Amp approval-gate consent round-trip
    :PROPERTIES:

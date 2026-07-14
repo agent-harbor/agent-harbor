@@ -37,7 +37,8 @@ pub mod workspace;
 // Re-export commonly used types
 pub use agent::{
     AcpLaunchCommand, AgentCapabilities, AgentCapability, AgentCatalog, AgentChoice, AgentMetadata,
-    AgentSoftware, AgentSoftwareBuild, AgentSoftwareParseError, ModelInfo,
+    AgentSoftware, AgentSoftwareBuild, AgentSoftwareParseError, ExtraPieceSupport,
+    ExtraTranslationCapability, ModelInfo,
 };
 pub use executor_features::{
     AttributeConstraint, FeatureDescriptor, FeatureHealth, FeatureName, FeatureNameError,

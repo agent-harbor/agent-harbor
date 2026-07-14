@@ -848,6 +848,9 @@ impl TaskCommands {
 }
 
 impl TaskCreateArgs {
+    const BROWSER_AUTOMATION_DISABLED_ERROR: &'static str =
+        "Browser automation is disabled for this release; this path is intentionally blocked";
+
     /// The execution engine this task submission defaults to.
     ///
     /// `ah task` defaults its execution engine to `agent-harbor` (the
@@ -961,6 +964,7 @@ impl TaskCreateArgs {
             delivery: None,
             output: self.rest_output_config(),
             task_executor: Some(TaskExecutorRequest::agent_harbor()),
+            extras: None,
             manager: None,
             labels: labels.iter().cloned().collect(),
             webhooks: vec![],
@@ -978,7 +982,7 @@ impl TaskCreateArgs {
         &self,
         request: &CreateTaskRequest,
     ) -> Result<CreateTaskResponse> {
-        let base_url = Self::loop_driver_rest_base_url().await?;
+        let base_url = self.loop_driver_rest_base_url().await?;
         let client = RestClient::from_url(&base_url, AuthConfig::default())
             .with_context(|| format!("Failed to create REST client for {base_url}"))?;
         client
@@ -995,8 +999,18 @@ impl TaskCreateArgs {
             .find(|value| !value.is_empty())
     }
 
-    async fn loop_driver_rest_base_url() -> Result<String> {
-        if let Some(base_url) = Self::loop_driver_rest_base_url_from_env() {
+    fn loop_driver_rest_base_url_from_args_or_env(&self) -> Option<String> {
+        self.schedule_rest
+            .remote_server
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(Self::loop_driver_rest_base_url_from_env)
+    }
+
+    async fn loop_driver_rest_base_url(&self) -> Result<String> {
+        if let Some(base_url) = self.loop_driver_rest_base_url_from_args_or_env() {
             return Ok(base_url);
         }
 
@@ -1069,6 +1083,12 @@ impl TaskCreateArgs {
             );
         }
 
+        // Validate the explicit flag before scheduled-task dispatch, daemon
+        // discovery, or repository resolution. A false value must continue so
+        // it can override a true value from a lower-precedence config layer.
+        let explicit_browser_automation = self.explicit_browser_automation()?;
+        Self::reject_enabled_browser_automation(explicit_browser_automation)?;
+
         // Phase S.8: if --schedule was supplied, treat this as a
         // scheduled-task creation: build the wire body + POST to
         // /api/v1/scheduled-tasks and return.  We deliberately skip the
@@ -1124,15 +1144,9 @@ impl TaskCreateArgs {
         let agent_selections = self.resolve_agents(&resolved_config.json)?;
 
         // Browser automation is explicitly out-of-scope for this release; guard early.
-        let browser_enabled = match &self.browser_automation {
-            Some(v) => Some(parse_bool_flag(v).context("Invalid --browser-automation value")?),
-            None => resolved_config.json.get("browser-automation").and_then(|v| v.as_bool()),
-        };
-        if browser_enabled.unwrap_or(false) {
-            anyhow::bail!(
-                "Browser automation is disabled for this release; this path is intentionally blocked"
-            );
-        }
+        let browser_enabled =
+            Self::resolve_browser_automation(explicit_browser_automation, &resolved_config.json);
+        Self::reject_enabled_browser_automation(browser_enabled)?;
 
         // Guard cloud-only options and disallow browser-affiliated flags for this release.
         self.guard_cloud_and_browser_paths(&agent_selections, &resolved_config.json)?;
@@ -1655,6 +1669,30 @@ impl TaskCreateArgs {
             repo.checkout_branch(&orig_branch)?;
         }
 
+        Ok(())
+    }
+
+    /// Parse only the explicit CLI setting, before any runtime side effects.
+    fn explicit_browser_automation(&self) -> Result<Option<bool>> {
+        self.browser_automation
+            .as_deref()
+            .map(parse_bool_flag)
+            .transpose()
+            .context("Invalid --browser-automation value")
+    }
+
+    fn resolve_browser_automation(
+        explicit: Option<bool>,
+        resolved_config: &serde_json::Value,
+    ) -> Option<bool> {
+        explicit
+            .or_else(|| resolved_config.get("browser-automation").and_then(|value| value.as_bool()))
+    }
+
+    fn reject_enabled_browser_automation(browser_enabled: Option<bool>) -> Result<()> {
+        if browser_enabled.unwrap_or(false) {
+            anyhow::bail!(Self::BROWSER_AUTOMATION_DISABLED_ERROR);
+        }
         Ok(())
     }
 
@@ -3176,8 +3214,10 @@ mod tests {
     use ah_fs_snapshots::FsSnapshotProvider;
     use clap::Parser;
     use std::fs;
+    use std::io::Write as _;
     use std::time::{SystemTime, UNIX_EPOCH};
     use tempfile::TempDir;
+    use wait_timeout::ChildExt as _;
 
     struct FailingTranscriptionProvider;
 
@@ -3938,6 +3978,60 @@ kind = "fixture"
         assert!(err.to_string().contains("Cloud agents and browser automation are disabled"));
     }
 
+    #[test]
+    fn explicit_browser_automation_is_validated_without_runtime_state() {
+        for enabled in ["yes", "true", "1", "YES", "True"] {
+            let args = TaskCreateArgs {
+                browser_automation: Some(enabled.to_owned()),
+                ..base_task_args()
+            };
+            let parsed = args.explicit_browser_automation().expect("valid boolean");
+            let error = TaskCreateArgs::reject_enabled_browser_automation(parsed)
+                .expect_err("enabled browser automation must be rejected");
+            assert_eq!(
+                error.to_string(),
+                TaskCreateArgs::BROWSER_AUTOMATION_DISABLED_ERROR
+            );
+        }
+
+        let args = TaskCreateArgs {
+            browser_automation: Some("sometimes".to_owned()),
+            ..base_task_args()
+        };
+        let error = args
+            .explicit_browser_automation()
+            .expect_err("malformed explicit value must be rejected");
+        assert!(error.to_string().contains("Invalid --browser-automation value"));
+    }
+
+    #[test]
+    fn browser_automation_resolution_preserves_cli_precedence() {
+        for disabled in ["no", "false", "0", "NO", "False"] {
+            let args = TaskCreateArgs {
+                browser_automation: Some(disabled.to_owned()),
+                ..base_task_args()
+            };
+            let explicit = args.explicit_browser_automation().expect("valid boolean");
+            let resolved = TaskCreateArgs::resolve_browser_automation(
+                explicit,
+                &serde_json::json!({ "browser-automation": true }),
+            );
+            TaskCreateArgs::reject_enabled_browser_automation(resolved)
+                .expect("explicit false must override config true");
+        }
+
+        let config_only = TaskCreateArgs::resolve_browser_automation(
+            None,
+            &serde_json::json!({ "browser-automation": true }),
+        );
+        let error = TaskCreateArgs::reject_enabled_browser_automation(config_only)
+            .expect_err("config-only true must remain disabled");
+        assert_eq!(
+            error.to_string(),
+            TaskCreateArgs::BROWSER_AUTOMATION_DISABLED_ERROR
+        );
+    }
+
     fn assert_snapshot_provider_used_if_possible(output: &str) {
         let require = std::env::var("AH_REQUIRE_SANDBOX_PROVIDER")
             .map(|value| {
@@ -4085,6 +4179,19 @@ kind = "fixture"
         assert_eq!(
             TaskCreateArgs::loop_driver_rest_base_url_from_env().as_deref(),
             Some("http://127.0.0.1:3125")
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn loop_driver_rest_base_url_prefers_cli_remote_server_over_env() {
+        let _remote = EnvVarGuard::set_str("AH_REMOTE_SERVER", "http://127.0.0.1:3001");
+        let mut args = base_task_args();
+        args.schedule_rest.remote_server = Some("http://127.0.0.1:3124".to_string());
+
+        assert_eq!(
+            args.loop_driver_rest_base_url_from_args_or_env().as_deref(),
+            Some("http://127.0.0.1:3124")
         );
     }
 
@@ -6764,277 +6871,790 @@ exit {}
         Ok(child)
     }
 
-    /// Helper function to verify Codex execution created expected files
-    fn verify_codex_execution(repo_dir: &std::path::Path) -> Result<bool> {
-        let hello_py = repo_dir.join("hello.py");
-        if hello_py.exists() {
-            let content = std::fs::read_to_string(&hello_py)?;
-            if content.contains("Hello, World!") {
-                eprintln!("✓ Codex created hello.py with expected content");
-                Ok(true)
-            } else {
-                eprintln!("✗ hello.py exists but content doesn't match expected output");
-                Ok(false)
-            }
-        } else {
-            eprintln!("✗ Codex did not create hello.py");
-            Ok(false)
+    const CODEX_TEST_PROMPT: &str = "Create a test.txt file with test content";
+    const CODEX_TEST_CONTENT: &str = "Test content for feature_implementation_scenario";
+
+    struct ReapedTestChild {
+        child: Option<std::process::Child>,
+    }
+
+    impl ReapedTestChild {
+        fn new(child: std::process::Child) -> Self {
+            Self { child: Some(child) }
         }
+
+        fn child_mut(&mut self) -> &mut std::process::Child {
+            self.child.as_mut().expect("test child already reaped")
+        }
+
+        fn wait_timeout(
+            mut self,
+            timeout: std::time::Duration,
+        ) -> Result<std::process::ExitStatus> {
+            let child = self.child_mut();
+            if let Some(status) = child.wait_timeout(timeout)? {
+                child.wait()?;
+                self.child = None;
+                return Ok(status);
+            }
+
+            let pid = child.id();
+            terminate_test_process_tree(child);
+            // Fall back to the direct child handle if process-tree signalling
+            // is unavailable or the child changed process groups.
+            let _ = child.kill();
+            let _ = child.wait();
+            self.child = None;
+            anyhow::bail!("test child {pid} did not exit within {timeout:?}")
+        }
+
+        fn stop(&mut self) {
+            let Some(mut child) = self.child.take() else {
+                return;
+            };
+            if child.try_wait().ok().flatten().is_none() {
+                terminate_test_process_tree(&mut child);
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+        }
+    }
+
+    impl Drop for ReapedTestChild {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    #[cfg(unix)]
+    fn configure_test_process_session(command: &mut std::process::Command) {
+        use std::os::unix::process::CommandExt as _;
+        // A dedicated session contains descendants even when an agent such
+        // as Codex creates its own process group.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn configure_test_process_session(_command: &mut std::process::Command) {}
+
+    fn terminate_test_process_tree(child: &mut std::process::Child) {
+        let pid = child.id();
+        #[cfg(unix)]
+        {
+            if let Ok(root_pid) = libc::pid_t::try_from(pid) {
+                // Stop the session leader first, then repeatedly stop and
+                // enumerate members until no process can race a final fork.
+                unsafe {
+                    libc::kill(root_pid, libc::SIGSTOP);
+                }
+                let mut session_members = vec![root_pid];
+                loop {
+                    let mut discovered = false;
+                    for member in unix_test_session_members(pid) {
+                        if !session_members.contains(&member) {
+                            discovered = true;
+                            session_members.push(member);
+                        }
+                        // SAFETY: kill(2) signals an exact process ID and does
+                        // not access memory.
+                        unsafe {
+                            libc::kill(member, libc::SIGSTOP);
+                        }
+                    }
+                    if !discovered {
+                        break;
+                    }
+                }
+                for member in session_members.into_iter().rev() {
+                    // SAFETY: as above; SIGKILL cannot be caught or ignored.
+                    unsafe {
+                        libc::kill(member, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &pid.to_string()])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        #[cfg(not(any(unix, windows)))]
+        let _ = child.kill();
+    }
+
+    #[cfg(unix)]
+    fn unix_test_session_members(root_pid: u32) -> Vec<libc::pid_t> {
+        let Ok(root_pid) = libc::pid_t::try_from(root_pid) else {
+            return Vec::new();
+        };
+        // SAFETY: getsid(2) only queries kernel process metadata.
+        let session_id = unsafe { libc::getsid(root_pid) };
+        if session_id == -1 {
+            return vec![root_pid];
+        }
+
+        let Ok(output) = std::process::Command::new("ps")
+            .args(["-axo", "pid="])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+        else {
+            return vec![root_pid];
+        };
+        let process_list = String::from_utf8_lossy(&output.stdout);
+        let mut members = process_list
+            .lines()
+            .filter_map(|line| line.trim().parse::<libc::pid_t>().ok())
+            .filter(|candidate| {
+                // SAFETY: getsid(2) only queries kernel process metadata.
+                unsafe { libc::getsid(*candidate) == session_id }
+            })
+            .collect::<Vec<_>>();
+        if !members.contains(&root_pid) {
+            members.push(root_pid);
+        }
+        members
+    }
+
+    #[cfg(unix)]
+    fn unix_process_exists(pid: libc::pid_t) -> Result<bool> {
+        // SAFETY: kill(pid, 0) performs an existence/permission check only.
+        if unsafe { libc::kill(pid, 0) } == 0 {
+            return Ok(true);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(false);
+        }
+        Err(error.into())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn reaped_test_child_terminates_descendant_process_groups() -> Result<()> {
+        let log_dir =
+            unique_task_test_log_dir("reaped_test_child_terminates_descendant_process_groups")
+                .canonicalize()?;
+        let log_path = log_dir.join("full-output.log");
+        let pid_path = log_dir.join("descendant.pid");
+        let output = fs::File::create(&log_path)?;
+        let stderr = output.try_clone()?;
+        let mut command = std::process::Command::new("sh");
+        command
+            .args([
+                "-c",
+                "python3 -c 'import os,time; os.setpgid(0,0); open(os.environ[\"DESCENDANT_PID_FILE\"], \"w\").write(str(os.getpid())); time.sleep(300)' & wait",
+            ])
+            .env("DESCENDANT_PID_FILE", &pid_path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::from(output))
+            .stderr(std::process::Stdio::from(stderr));
+        configure_test_process_session(&mut command);
+        let child = command.spawn().context("spawn process-tree cleanup fixture")?;
+        let mut guard = ReapedTestChild::new(child);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !pid_path.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        anyhow::ensure!(
+            pid_path.exists(),
+            "descendant did not report its PID; {}",
+            log_file_hint(&log_path)
+        );
+        let descendant_pid = fs::read_to_string(&pid_path)?.trim().parse::<libc::pid_t>()?;
+        anyhow::ensure!(
+            unix_process_exists(descendant_pid)?,
+            "descendant {descendant_pid} exited before cleanup"
+        );
+
+        guard.stop();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while unix_process_exists(descendant_pid)? && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        anyhow::ensure!(
+            !unix_process_exists(descendant_pid)?,
+            "descendant process group survived cleanup (PID {descendant_pid}); {}",
+            log_file_hint(&log_path)
+        );
+        Ok(())
+    }
+
+    struct MockCodexServer {
+        port: u16,
+        child: ReapedTestChild,
+        log_path: PathBuf,
+        request_log_path: PathBuf,
+    }
+
+    impl MockCodexServer {
+        fn start(scenario_path: &Path, log_dir: &Path) -> Result<Self> {
+            let log_path = log_dir.join("mock-llm.log");
+            let request_log_path = log_dir.join("mock-llm-requests.jsonl");
+            let server_log = fs::File::create(&log_path)
+                .with_context(|| format!("create {}", log_path.display()))?;
+            let server_stderr = server_log.try_clone()?;
+            let agent_binary =
+                ah_core::agent_binary::AgentBinary::from_agent_type(&AgentSoftware::Codex)
+                    .context("resolve Codex binary for mock server tool profile")?;
+
+            let mut command =
+                std::process::Command::new(ah_agents::test_utils::llm_api_proxy_bin());
+            command
+                .arg("test-server")
+                .arg("--host")
+                .arg("0.0.0.0")
+                .arg("--port")
+                .arg("0")
+                .arg("--scenario-file")
+                .arg(scenario_path)
+                .arg("--agent-type")
+                .arg(agent_binary.tools_profile())
+                .arg("--agent-version")
+                .arg(&agent_binary.version)
+                .arg("--request-log")
+                .arg(&request_log_path)
+                .arg("--log-body")
+                .arg("--log-responses")
+                .arg("--minimize-logs")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::from(server_log))
+                .stderr(std::process::Stdio::from(server_stderr));
+
+            configure_test_process_session(&mut command);
+            let child = command.spawn().context("spawn mock LLM server")?;
+            let mut server = Self {
+                port: 0,
+                child: ReapedTestChild::new(child),
+                log_path,
+                request_log_path,
+            };
+            server.wait_until_ready()?;
+            Ok(server)
+        }
+
+        fn wait_until_ready(&mut self) -> Result<()> {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                if let Some(status) = self.child.child_mut().try_wait()? {
+                    anyhow::bail!(
+                        "mock LLM server exited before readiness with {status}; {}",
+                        log_file_hint(&self.log_path)
+                    );
+                }
+
+                if self.port == 0 {
+                    const PORT_PREFIX: &str = "[llm-api-proxy] Server listening on port ";
+                    let output = fs::read_to_string(&self.log_path).with_context(|| {
+                        format!("read mock server log {}", self.log_path.display())
+                    })?;
+                    if let Some(port) = output.lines().find_map(|line| {
+                        line.strip_prefix(PORT_PREFIX).map(str::trim).map(str::parse::<u16>)
+                    }) {
+                        self.port = port.context("parse mock LLM server announced port")?;
+                    }
+                }
+
+                if self.port != 0 {
+                    let health_url = format!("http://127.0.0.1:{}/health", self.port);
+                    if ureq::get(&health_url)
+                        .timeout(std::time::Duration::from_millis(250))
+                        .call()
+                        .map(|response| response.status() == 200)
+                        .unwrap_or(false)
+                    {
+                        return Ok(());
+                    }
+                }
+                if std::time::Instant::now() >= deadline {
+                    anyhow::bail!(
+                        "mock LLM server did not announce a ready endpoint; {}",
+                        log_file_hint(&self.log_path)
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+
+        fn host_url(&self) -> String {
+            format!("http://127.0.0.1:{}/v1", self.port)
+        }
+
+        #[cfg(target_os = "linux")]
+        fn sandbox_url(&self) -> String {
+            // slirp4netns exposes the host at 10.0.2.2 from the sandbox's
+            // independent network namespace.
+            format!("http://10.0.2.2:{}/v1", self.port)
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        fn sandbox_url(&self) -> String {
+            self.host_url()
+        }
+
+        fn assert_observed(&self) -> Result<()> {
+            let request_log = fs::read_to_string(&self.request_log_path).with_context(|| {
+                format!("read mock request log {}", self.request_log_path.display())
+            })?;
+            let requests = request_log
+                .lines()
+                .map(serde_json::from_str::<serde_json::Value>)
+                .collect::<serde_json::Result<Vec<_>>>()?;
+            let agent_requests = requests
+                .iter()
+                .filter(|entry| {
+                    entry.get("type").and_then(|value| value.as_str()) == Some("request")
+                })
+                .collect::<Vec<_>>();
+            anyhow::ensure!(
+                !agent_requests.is_empty(),
+                "mock LLM server did not receive an agent request; {}",
+                log_file_hint(&self.request_log_path)
+            );
+            anyhow::ensure!(
+                agent_requests.iter().all(|entry| {
+                    entry.get("api_key").and_then(|value| value.as_str()) == Some("mock-key")
+                }),
+                "agent request used a credential other than the test key; {}",
+                log_file_hint(&self.request_log_path)
+            );
+            anyhow::ensure!(
+                agent_requests.iter().any(|entry| {
+                    entry
+                        .get("body")
+                        .is_some_and(|body| body.to_string().contains(CODEX_TEST_PROMPT))
+                }),
+                "agent requests did not contain the deterministic test prompt; {}",
+                log_file_hint(&self.request_log_path)
+            );
+            Ok(())
+        }
+    }
+
+    struct CodexCliTestContext {
+        _home: TempDir,
+        ah_home: TempDir,
+        cache: TempDir,
+        repo: TempDir,
+        log_dir: PathBuf,
+    }
+
+    impl CodexCliTestContext {
+        fn new(test_name: &str) -> Result<Self> {
+            let home = TempDir::new().context("create isolated HOME")?;
+            let ah_home = TempDir::new().context("create isolated AH_HOME")?;
+            let cache = TempDir::new().context("create isolated cache")?;
+            let repo = TempDir::new().context("create Codex test repository")?;
+            let log_dir = unique_task_test_log_dir(test_name).canonicalize()?;
+
+            run_git(repo.path(), home.path(), &["init", "-b", "main"])?;
+            run_git(
+                repo.path(),
+                home.path(),
+                &["config", "user.email", "tester@example.com"],
+            )?;
+            run_git(repo.path(), home.path(), &["config", "user.name", "Tester"])?;
+            fs::write(repo.path().join("README.md"), "initial\n")?;
+            run_git(repo.path(), home.path(), &["add", "README.md"])?;
+            run_git(repo.path(), home.path(), &["commit", "-m", "initial"])?;
+
+            Ok(Self {
+                _home: home,
+                ah_home,
+                cache,
+                repo,
+                log_dir,
+            })
+        }
+
+        fn command(&self, llm_api: &str) -> std::process::Command {
+            let mut command = std::process::Command::new(get_ah_binary_path());
+            command
+                .arg("agent")
+                .arg("start")
+                .arg("--agent")
+                .arg("codex")
+                .arg("--non-interactive")
+                .arg("--output-format")
+                .arg("json")
+                .arg("--prompt")
+                .arg(CODEX_TEST_PROMPT)
+                .arg("--llm-api")
+                .arg(llm_api)
+                .arg("--llm-api-key")
+                .arg("mock-key")
+                .arg("--home-isolation")
+                .arg("isolated")
+                .arg("--no-monitoring")
+                .arg("--cwd")
+                .arg(self.repo.path())
+                .current_dir(self.repo.path())
+                .env("HOME", self._home.path())
+                .env("AH_HOME", self.ah_home.path())
+                .env(
+                    "AH_DAEMON_DB_PATH",
+                    self.ah_home.path().join("daemon.sqlite"),
+                )
+                .env("XDG_CACHE_HOME", self.cache.path())
+                .env("LOCALAPPDATA", self.cache.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_ASKPASS", "echo")
+                .env("SSH_ASKPASS", "echo")
+                .env_remove("OPENAI_API_KEY")
+                .env_remove("OPENAI_API_KEY_FILE")
+                .env_remove("OPENAI_BASE_URL")
+                .env_remove("OPENAI_API_BASE")
+                .env_remove("CODEX_API_KEY")
+                .env_remove("CODEX_API_BASE")
+                .env_remove("CODEX_HOME");
+            command
+        }
+
+        fn run(&self, command: std::process::Command) -> Result<()> {
+            let log_path = self.log_dir.join("full-output.log");
+            let mut log = fs::File::create(&log_path)
+                .with_context(|| format!("create {}", log_path.display()))?;
+            writeln!(log, "command={command:?}")?;
+            let stdout = log.try_clone()?;
+            let stderr = log.try_clone()?;
+            let mut command = command;
+            command
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::from(stdout))
+                .stderr(std::process::Stdio::from(stderr));
+            configure_test_process_session(&mut command);
+            let child = command.spawn().context("spawn ah agent start")?;
+            let status = ReapedTestChild::new(child)
+                .wait_timeout(std::time::Duration::from_secs(120))
+                .with_context(|| log_file_hint(&log_path))?;
+            anyhow::ensure!(
+                status.success(),
+                "ah agent start exited with {status}; {}",
+                log_file_hint(&log_path)
+            );
+            Ok(())
+        }
+
+        fn git_worktree_root(&self) -> PathBuf {
+            #[cfg(target_os = "macos")]
+            {
+                return self._home.path().join("Library/Caches/ah/git-worktrees");
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                self.cache.path().join("ah/git-worktrees")
+            }
+        }
+
+        fn assert_expected_file(&self, root: &Path) -> Result<()> {
+            let path = root.join("test.txt");
+            anyhow::ensure!(
+                path.is_file(),
+                "Codex did not create {}; {}",
+                path.display(),
+                self.full_output_hint()
+            );
+            let content = fs::read_to_string(&path)?;
+            anyhow::ensure!(
+                content == CODEX_TEST_CONTENT,
+                "{} content mismatch: expected {CODEX_TEST_CONTENT:?}, got {content:?}; {}",
+                path.display(),
+                self.full_output_hint()
+            );
+            Ok(())
+        }
+
+        fn full_output_hint(&self) -> String {
+            log_file_hint(&self.log_dir.join("full-output.log"))
+        }
+
+        fn write_file_scenario(&self) -> Result<PathBuf> {
+            let scenario_path = self.log_dir.join("file-write-scenario.yaml");
+            fs::write(
+                &scenario_path,
+                format!(
+                    r#"name: codex_file_write
+initialPrompt: {CODEX_TEST_PROMPT}
+timeline:
+  - llmResponse:
+      - assistant:
+          - content: Creating the requested test file.
+            relativeTime: 10
+  - agentToolUse:
+      toolName: writeFile
+      toolCallId: codex-write-test-file
+      args:
+        path: test.txt
+        text: {CODEX_TEST_CONTENT}
+      result: File created
+      status: ok
+  - llmResponse:
+      - assistant:
+          - content: Created test.txt successfully.
+            relativeTime: 10
+expect:
+  exitCode: 0
+  artifacts:
+    - type: taskFile
+      pattern: test.txt
+"#
+                ),
+            )?;
+            Ok(scenario_path)
+        }
+    }
+
+    fn run_git(repo: &Path, home: &Path, args: &[&str]) -> Result<()> {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env("HOME", home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .with_context(|| format!("run git {}", args.join(" ")))?;
+        anyhow::ensure!(
+            output.status.success(),
+            "git {} failed with {}: {}",
+            args.join(" "),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        Ok(())
+    }
+
+    fn log_file_hint(path: &Path) -> String {
+        let size = fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+        format!("full output: {} ({} bytes)", path.display(), size)
     }
 
     /// Tests Codex CLI integration with in-place working copy mode.
     #[test]
     fn integration_test_codex_in_place() -> Result<()> {
-        let ah_home_dir = reset_ah_home()?; // Set up isolated AH_HOME for this test
-        let (_temp_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
+        let context = CodexCliTestContext::new("integration_test_codex_in_place")?;
+        let server = MockCodexServer::start(&context.write_file_scenario()?, &context.log_dir)?;
+        let mut command = context.command(&server.host_url());
+        command
+            .arg("--working-copy")
+            .arg("in-place")
+            .arg("--fs-snapshots")
+            .arg("disable");
+        context.run(command)?;
 
-        // Start mock LLM API server
-        let server_port = 18081; // Use different port than mock agent tests
-        let mut server_process = start_mock_llm_server(repo_dir.path(), server_port)?;
-
-        let result = (|| -> Result<()> {
-            // Get AH binary path
-            let ah_binary = get_ah_binary_path();
-
-            // Run AH CLI with codex agent in non-interactive mode with JSON output
-            // This should launch codex with exec --json and mock server
-            let mut cmd = std::process::Command::new(&ah_binary);
-            cmd.arg("agent")
-                .arg("start")
-                .arg("--agent")
-                .arg("codex")
-                .arg("--non-interactive")
-                .arg("--output")
-                .arg("json")
-                .arg("--working-copy")
-                .arg("in-place")
-                .current_dir(repo_dir.path())
-                .env("AH_HOME", ah_home_dir.path())
-                .env(
-                    "CODEX_API_BASE",
-                    format!("http://127.0.0.1:{}/v1", server_port),
-                )
-                .env("CODEX_API_KEY", "mock-key")
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped());
-
-            eprintln!("Running AH CLI with codex agent...");
-            let output = cmd.output()?;
-
-            eprintln!("AH CLI exit code: {}", output.status);
-
-            if output.status.success() {
-                eprintln!("✓ Codex agent executed successfully through AH CLI");
-            } else {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                eprintln!("AH CLI stdout: {}", stdout);
-                eprintln!("AH CLI stderr: {}", stderr);
-                // Note: The test may still pass even if Codex fails due to external configuration
-            }
-
-            Ok(())
-        })();
-
-        // Clean up server
-        let _ = server_process.kill();
-        let _ = server_process.wait();
-
-        // Clean up test directory
-        let _ = std::fs::remove_dir_all(repo_dir.path());
-
-        result?;
-
-        eprintln!("✓ Codex CLI integration test with in-place mode completed");
-        eprintln!("   This test validates milestone 2.4.4 requirements:");
-        eprintln!("   - Mock LLM API server starts and runs successfully");
-        eprintln!("   - AH CLI can launch codex agent with different modes");
-        eprintln!("   - Codex agent receives proper environment variables for mock server");
-        eprintln!("   - Integration between AH CLI and Codex agent works");
-        eprintln!("   - Test manages mock server lifecycle (start/stop) correctly");
-
+        context.assert_expected_file(context.repo.path())?;
+        anyhow::ensure!(
+            !context.git_worktree_root().exists(),
+            "in-place mode unexpectedly allocated a Git worktree at {}; {}",
+            context.git_worktree_root().display(),
+            context.full_output_hint()
+        );
+        server.assert_observed()?;
         Ok(())
     }
 
-    /// Tests Codex CLI with FS snapshots mode and ZFS integration.
+    /// Tests Codex CLI with deterministic Git-backed isolation.
     #[test]
-    fn integration_test_codex_fs_snapshots() -> Result<()> {
-        let ah_home_dir = reset_ah_home()?; // Set up isolated AH_HOME for this test
+    fn integration_test_codex_git_isolation() -> Result<()> {
+        let context = CodexCliTestContext::new("integration_test_codex_git_isolation")?;
+        let server = MockCodexServer::start(&context.write_file_scenario()?, &context.log_dir)?;
+        let mut command = context.command(&server.host_url());
+        command.arg("--working-copy").arg("isolated").arg("--fs-snapshots").arg("git");
+        context.run(command)?;
 
-        // Get the ZFS test filesystem mount point (platform-specific)
-        let zfs_test_mount = match crate::test_config::get_zfs_test_mount_point() {
-            Ok(mount) if mount.exists() => mount,
-            _ => {
-                eprintln!("⚠️  ZFS test filesystem not available, skipping test");
-                return Ok(());
-            }
-        };
+        anyhow::ensure!(
+            !context.repo.path().join("test.txt").exists(),
+            "Git-isolated Codex write leaked into source checkout {}; {}",
+            context.repo.path().display(),
+            context.full_output_hint()
+        );
+        let worktree_root = context.git_worktree_root();
+        let mut worktrees = fs::read_dir(&worktree_root)
+            .with_context(|| format!("read Git worktree root {}", worktree_root.display()))?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        worktrees.retain(|path| path.is_dir());
+        anyhow::ensure!(
+            worktrees.len() == 1,
+            "expected exactly one Git-isolated workspace under {}, found {:?}; {}",
+            worktree_root.display(),
+            worktrees,
+            context.full_output_hint()
+        );
+        let worktree = &worktrees[0];
+        context.assert_expected_file(worktree)?;
+        anyhow::ensure!(
+            worktree.canonicalize()? != context.repo.path().canonicalize()?,
+            "Git-isolated workspace resolved to the source checkout; {}",
+            context.full_output_hint()
+        );
+        let git_dir = std::process::Command::new("git")
+            .args(["rev-parse", "--git-dir"])
+            .current_dir(worktree)
+            .env("HOME", context._home.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()?;
+        anyhow::ensure!(
+            git_dir.status.success(),
+            "isolated workspace is not a valid Git worktree; {}",
+            context.full_output_hint()
+        );
+        let worktree_list = std::process::Command::new("git")
+            .args(["worktree", "list", "--porcelain"])
+            .current_dir(context.repo.path())
+            .env("HOME", context._home.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()?;
+        anyhow::ensure!(
+            worktree_list.status.success(),
+            "list registered Git worktrees; {}",
+            context.full_output_hint()
+        );
+        let registered = String::from_utf8(worktree_list.stdout)?
+            .lines()
+            .filter_map(|line| line.strip_prefix("worktree "))
+            .map(PathBuf::from)
+            .collect::<Vec<_>>();
+        anyhow::ensure!(
+            registered.len() == 2 && registered.iter().any(|path| path == worktree),
+            "completed session did not retain exactly one registered isolated workspace: {registered:?}; {}",
+            context.full_output_hint()
+        );
+        server.assert_observed()?;
 
-        // Create a subdirectory for this test
-        let repo_dir = zfs_test_mount.join("codex_fs_snapshots_test");
-        if repo_dir.exists() {
-            std::fs::remove_dir_all(&repo_dir)?;
-        }
-        std::fs::create_dir_all(&repo_dir)?;
-
-        // Initialize git repo
-        ah_repo::test_helpers::initialize_git_repo(&repo_dir)
-            .map_err(|e| anyhow::anyhow!("Failed to initialize git repo: {}", e))?;
-
-        // Start mock LLM API server
-        let server_port = 18082; // Use different port
-        let mut server_process = start_mock_llm_server(repo_dir.as_path(), server_port)?;
-
-        let result = (|| -> Result<()> {
-            // Get AH binary path
-            let ah_binary = get_ah_binary_path();
-
-            // Run AH CLI with codex agent in FS snapshots mode
-            let mut cmd = std::process::Command::new(&ah_binary);
-            cmd.arg("agent")
-                .arg("start")
-                .arg("--agent")
-                .arg("codex")
-                .arg("--non-interactive")
-                .arg("--output")
-                .arg("json")
-                .arg("--working-copy")
-                .arg("snapshots")
-                .current_dir(&repo_dir)
-                .env("AH_HOME", ah_home_dir.path())
-                .env(
-                    "CODEX_API_BASE",
-                    format!("http://127.0.0.1:{}/v1", server_port),
-                )
-                .env("CODEX_API_KEY", "mock-key")
-                // Pass daemon socket from dev worktree context (test repo has different workspace ID)
-                .env(
-                    "AH_FS_SNAPSHOTS_DAEMON_SOCKET",
-                    ah_domain_types::get_default_socket_path(),
-                )
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped());
-
-            eprintln!("Running AH CLI with codex agent in FS snapshots mode...");
-            let output = cmd.output()?;
-
-            eprintln!("AH CLI exit code: {}", output.status);
-
-            if output.status.success() {
-                eprintln!("✓ Codex agent executed successfully with FS snapshots through AH CLI");
-            } else {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                eprintln!("AH CLI stdout: {}", stdout);
-                eprintln!("AH CLI stderr: {}", stderr);
-            }
-
-            // Verify Codex execution created expected files
-            let codex_success = verify_codex_execution(&repo_dir)?;
-            if codex_success {
-                eprintln!("✓ Codex created expected files and content");
-            } else {
-                eprintln!(
-                    "⚠️  Codex execution verification inconclusive (may be expected for external configuration)"
-                );
-            }
-
-            Ok(())
-        })();
-
-        // Clean up server
-        let _ = server_process.kill();
-        let _ = server_process.wait();
-
-        // Clean up test directory
-        let _ = std::fs::remove_dir_all(&repo_dir);
-
-        result?;
-
-        eprintln!("✓ Codex CLI integration test with FS snapshots mode completed");
-        eprintln!("   This validates:");
-        eprintln!("   - Codex CLI works with FS snapshots workspace mode");
-        eprintln!("   - ZFS snapshot integration with real Codex agent");
-        eprintln!("   - Deterministic behavior via mock LLM API server");
-
+        let worktree_root = context.git_worktree_root();
+        let full_output_hint = context.full_output_hint();
+        drop(server);
+        drop(context);
+        anyhow::ensure!(
+            !worktree_root.exists(),
+            "test-owned Git workspace root survived fixture cleanup at {}; {}",
+            worktree_root.display(),
+            full_output_hint
+        );
         Ok(())
     }
 
     /// Tests Codex CLI with sandbox workspace isolation.
     #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn integration_test_codex_sandbox() -> Result<()> {
-        let ah_home_dir = reset_ah_home()?; // Set up isolated AH_HOME for this test
+        let context = CodexCliTestContext::new("integration_test_codex_sandbox")?;
+        let scenario_path = context.log_dir.join("sandbox-scenario.yaml");
 
-        let (_temp_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
+        #[cfg(target_os = "linux")]
+        let (isolation_command, isolation_status) = (
+            "readlink /proc/self/ns/user > sandbox-userns.txt && readlink /proc/self/ns/net > sandbox-netns.txt".to_string(),
+            "ok",
+        );
+        #[cfg(target_os = "macos")]
+        let (isolation_command, isolation_status) = (
+            format!(
+                "printf escaped > {}",
+                context._home.path().join("sandbox-escape.txt").display()
+            ),
+            "error",
+        );
+        let escaped_yaml_command = isolation_command.replace('\\', "\\\\").replace('"', "\\\"");
+        fs::write(
+            &scenario_path,
+            format!(
+                r#"name: codex_sandbox_isolation
+initialPrompt: {CODEX_TEST_PROMPT}
+timeline:
+  - llmResponse:
+      - assistant:
+          - content: Creating the requested file inside the sandbox.
+            relativeTime: 10
+  - agentToolUse:
+      toolName: writeFile
+      toolCallId: sandbox-write
+      args:
+        path: test.txt
+        text: {CODEX_TEST_CONTENT}
+      result: File created
+      status: ok
+  - llmResponse:
+      - assistant:
+          - content: Capturing the sandbox isolation identity.
+            relativeTime: 10
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: sandbox-isolation
+      args:
+        command: "{escaped_yaml_command}"
+      result: Isolation command completed
+      status: {isolation_status}
+  - llmResponse:
+      - assistant:
+          - content: Sandbox validation completed.
+            relativeTime: 10
+expect:
+  exitCode: 0
+  artifacts:
+    - type: taskFile
+      pattern: test.txt
+"#
+            ),
+        )?;
 
-        // Start mock LLM API server
-        let server_port = 18083; // Use different port
-        let mut server_process = start_mock_llm_server(repo_dir.path(), server_port)?;
+        let server = MockCodexServer::start(&scenario_path, &context.log_dir)?;
+        let mut command = context.command(&server.sandbox_url());
+        command
+            .arg("--working-copy")
+            .arg("in-place")
+            .arg("--fs-snapshots")
+            .arg("disable")
+            .arg("--sandbox")
+            .arg("--sandbox-type")
+            .arg("local")
+            .arg("--allow-network")
+            .arg("true");
+        context.run(command)?;
+        context.assert_expected_file(context.repo.path())?;
+        anyhow::ensure!(
+            !context.git_worktree_root().exists(),
+            "sandboxed in-place mode unexpectedly allocated a Git worktree; {}",
+            context.full_output_hint()
+        );
+        server.assert_observed()?;
 
-        let result = (|| -> Result<()> {
-            // Get AH binary path
-            let ah_binary = get_ah_binary_path();
-
-            // Run AH CLI with codex agent in sandbox mode
-            let mut cmd = std::process::Command::new(&ah_binary);
-            cmd.arg("agent")
-                .arg("start")
-                .arg("--agent")
-                .arg("codex")
-                .arg("--non-interactive")
-                .arg("--output")
-                .arg("json")
-                .arg("--working-copy")
-                .arg("sandbox")
-                .current_dir(repo_dir.path())
-                .env("AH_HOME", ah_home_dir.path())
-                .env(
-                    "CODEX_API_BASE",
-                    format!("http://127.0.0.1:{}/v1", server_port),
-                )
-                .env("CODEX_API_KEY", "mock-key")
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped());
-
-            eprintln!("Running AH CLI with codex agent in sandbox mode...");
-            let output = cmd.output()?;
-
-            eprintln!("AH CLI exit code: {}", output.status);
-
-            if output.status.success() {
-                eprintln!("✓ Codex agent executed successfully with sandbox through AH CLI");
-            } else {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                eprintln!("AH CLI stdout: {}", stdout);
-                eprintln!("AH CLI stderr: {}", stderr);
-            }
-
-            // Verify Codex execution created expected files
-            let codex_success = verify_codex_execution(repo_dir.path())?;
-            if codex_success {
-                eprintln!("✓ Codex created expected files and content");
-            } else {
-                eprintln!(
-                    "⚠️  Codex execution verification inconclusive (may be expected for external configuration)"
-                );
-            }
-
-            Ok(())
-        })();
-
-        // Clean up server
-        let _ = server_process.kill();
-        let _ = server_process.wait();
-
-        result?;
-
-        eprintln!("✓ Codex CLI integration test with sandbox mode completed");
-        eprintln!("   This validates:");
-        eprintln!("   - Codex CLI works with sandbox workspace isolation");
-        eprintln!("   - Sandbox security boundaries with real Codex agent");
-        eprintln!("   - Deterministic behavior via mock LLM API server");
-
+        #[cfg(target_os = "linux")]
+        {
+            let host_user_ns = fs::read_link("/proc/self/ns/user")?;
+            let host_net_ns = fs::read_link("/proc/self/ns/net")?;
+            let sandbox_user_ns =
+                fs::read_to_string(context.repo.path().join("sandbox-userns.txt"))?;
+            let sandbox_net_ns = fs::read_to_string(context.repo.path().join("sandbox-netns.txt"))?;
+            anyhow::ensure!(
+                sandbox_user_ns.trim() != host_user_ns.to_string_lossy(),
+                "Codex command ran in the host user namespace {host_user_ns:?}; {}",
+                context.full_output_hint()
+            );
+            anyhow::ensure!(
+                sandbox_net_ns.trim() != host_net_ns.to_string_lossy(),
+                "Codex command ran in the host network namespace {host_net_ns:?}; {}",
+                context.full_output_hint()
+            );
+        }
+        #[cfg(target_os = "macos")]
+        anyhow::ensure!(
+            !context._home.path().join("sandbox-escape.txt").exists(),
+            "sandboxed Codex command wrote outside the workspace; {}",
+            context.full_output_hint()
+        );
         Ok(())
     }
 

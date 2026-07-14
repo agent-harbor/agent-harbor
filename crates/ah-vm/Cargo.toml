@@ -16,6 +16,7 @@ ah-cloud-bootstrap = { workspace = true }
 # `ah vm gc --older-than <DUR>` can prune by age.
 chrono = { workspace = true }
 fs2 = { workspace = true }
+libc = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }

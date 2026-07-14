@@ -351,16 +351,22 @@ pub const REGISTRY: &[AgentCapability] = &[
         surfaced_over: &[QuestionTransport::Native],
         request_permission_gate: false,
     },
-    // --- Claude Code: AskUserQuestion, present in the CLI captures, ABSENT from
-    // v0.16.1-acp. Up to 4 questions, single/multi choice, option descriptions,
-    // header. free_form via auto-"Other".
+    // --- Claude Code: AskUserQuestion, present through 2.1.186 but removed from
+    // 2.1.187+ and v0.16.1-acp. Up to 4 questions, single/multi choice, option
+    // descriptions, header. free_form via auto-"Other".
     AgentCapability {
         agent: QuestionAgent::Claude,
-        // 2.1.123 is confirmed by its captured tool profile
-        // (`agent-requests/claude-code/2.1.123/tools.json` declares
-        // `AskUserQuestion`) and by the real-agent RA-Claude round-trip; it sits
-        // between the 2.1.77 and 2.1.137 captures with the same mechanism.
-        versions: VersionScope::Exact(&["2.1.77", "2.1.123", "2.1.137", "2.0.5"]),
+        // Every entry is grounded by its captured tool profile. Keep the exact
+        // rolling set explicit so fixture drift forces a deliberate capability
+        // review whenever a new Claude Code version enters the test window.
+        versions: VersionScope::Exact(&[
+            "2.0.5", "2.1.77", "2.1.123", "2.1.137", "2.1.140", "2.1.141", "2.1.142", "2.1.143",
+            "2.1.144", "2.1.145", "2.1.146", "2.1.147", "2.1.148", "2.1.149", "2.1.150", "2.1.152",
+            "2.1.153", "2.1.154", "2.1.156", "2.1.157", "2.1.158", "2.1.159", "2.1.160", "2.1.161",
+            "2.1.162", "2.1.163", "2.1.165", "2.1.166", "2.1.167", "2.1.168", "2.1.169", "2.1.170",
+            "2.1.172", "2.1.173", "2.1.174", "2.1.175", "2.1.176", "2.1.177", "2.1.178", "2.1.179",
+            "2.1.181", "2.1.183", "2.1.185", "2.1.186",
+        ]),
         question_tool: Some("AskUserQuestion"),
         mechanism: Some(QuestionMechanism::QuestionTool {
             tool_name: "AskUserQuestion",
@@ -378,8 +384,45 @@ pub const REGISTRY: &[AgentCapability] = &[
         surfaced_over: &[QuestionTransport::Acp, QuestionTransport::Native],
         request_permission_gate: false,
     },
-    // The ACP build (v0.16.1-acp) does not surface AskUserQuestion: no genuine
-    // question capability there. request_permission is the approval gate.
+    // claude-agent-acp adapter builds (v0.32.0-acp+) embed a modern Claude Code
+    // CLI (>= 2.1.119, pinned via CLAUDE_CODE_EXECUTABLE) whose `AskUserQuestion`
+    // tool exists in the model's tool set — so this capability describes the tool's
+    // NOMINAL surface (like the Gemini `ask_user` entry) and lets the proxy SERVE
+    // the genuine `AskUserQuestion` tool call for reproduction. However, the ACP
+    // round-trip is an EVIDENCED BLOCKER: verified first-hand driving
+    // claude-agent-acp 0.32.0 over its ACP server against the mock LLM (captured
+    // first-hand from the ACP session/update stream, see
+    // `e2e_claude_question_round_trip`), the adapter
+    // does NOT route the question to the client as an answerable request — it
+    // surfaces it only as an informational `session/update` (`tool_call` →
+    // `tool_call_update`, `kind: "other"`, no answerable `session/request_permission`
+    // and no custom method) and the tool then FAILS inside claude with
+    // "AskUserQuestion exists but is not enabled in this context". `surfaced_over`
+    // records the tool's nominal ACP presence (mirroring the Gemini entry, whose
+    // ACP round-trip is likewise a documented blocker); the un-answerability is
+    // documented at the test level via the `#[ignore]`d `e2e_claude_question_round_trip`.
+    AgentCapability {
+        agent: QuestionAgent::Claude,
+        versions: VersionScope::Exact(&["v0.32.0-acp"]),
+        question_tool: Some("AskUserQuestion"),
+        mechanism: Some(QuestionMechanism::QuestionTool {
+            tool_name: "AskUserQuestion",
+        }),
+        supported_kinds: &[
+            QuestionKind::SingleChoice,
+            QuestionKind::MultiChoice,
+            QuestionKind::FreeForm,
+        ],
+        plan_mode_only: false,
+        max_questions: 4,
+        option_descriptions: true,
+        header_char_limit: None,
+        transport: Some(AnswerTransport::ToolResult),
+        surfaced_over: &[QuestionTransport::Acp, QuestionTransport::Native],
+        request_permission_gate: false,
+    },
+    // The older ACP build (v0.16.1-acp) does not surface AskUserQuestion: no
+    // genuine question capability there. request_permission is the approval gate.
     AgentCapability {
         agent: QuestionAgent::Claude,
         versions: VersionScope::Exact(&["v0.16.1-acp"]),
@@ -1328,6 +1371,28 @@ mod tests {
             QuestionTransport::Native,
         );
         assert!(v.is_supported());
+    }
+
+    #[test]
+    fn claude_rolling_cli_question_capability_covers_window_boundaries() {
+        for version in ["2.1.140", "2.1.186"] {
+            let capability = capability_for(QuestionAgent::Claude, Some(version))
+                .unwrap_or_else(|| panic!("missing Claude capability for {version}"));
+            assert_eq!(capability.question_tool, Some("AskUserQuestion"));
+            assert!(
+                capability.is_surfaced_over(QuestionTransport::Native),
+                "Claude {version} must expose questions over its native transport"
+            );
+        }
+
+        for version in ["2.1.187", "2.1.207"] {
+            assert_eq!(
+                capability_for(QuestionAgent::Claude, Some(version))
+                    .and_then(|capability| capability.question_tool),
+                None,
+                "Claude {version} removed AskUserQuestion from its captured tool catalog"
+            );
+        }
     }
 
     #[test]

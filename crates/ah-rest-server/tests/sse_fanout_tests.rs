@@ -20,7 +20,6 @@
 mod common;
 
 use std::collections::HashMap;
-use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,22 +41,12 @@ use tokio::time::timeout;
 
 const SSE_CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Allocate an ephemeral port for testing.
-fn free_port() -> std::net::SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind to ephemeral port");
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-    addr
-}
-
 /// Spawn a minimal REST server suitable for SSE fanout testing.
 ///
 /// Returns the base URL and a handle to abort the server when done.
 async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) {
-    let rest_addr = free_port();
-
     let config = ServerConfig {
-        bind_addr: rest_addr,
+        bind_addr: "127.0.0.1:0".parse().expect("loopback bind address"),
         api_key: Some("secret".into()),
         enable_cors: true,
         ..ServerConfig::default()
@@ -235,10 +224,14 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");
+    // Bind before publishing the URL so no other process can claim the
+    // dynamically assigned port between port selection and server startup.
+    let bound = server.bind().await.expect("bind server");
+    let rest_addr = bound.local_addr();
     let base_url = format!("http://{}", rest_addr);
 
     let handle = tokio::spawn(async move {
-        server.run().await.expect("server run");
+        bound.serve().await.expect("server run");
     });
 
     // Wait for server to be ready
@@ -304,6 +297,7 @@ fn sample_task_request(prompt: &str) -> CreateTaskRequest {
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None,
+        extras: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),

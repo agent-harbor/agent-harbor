@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# extra.toml — the first-class `figma-wireframing` Extra.
+#
+# This is the motivating worked example of the Extras initiative
+# (specs/Public/Extras.md): the Figma wireframing setup that a user once
+# wired by hand — the official Figma MCP server, a Figma personal-access
+# token, and the `figma-wireframing` skill — collapses into ONE Extra
+# declaration. `ah` ships this Extra in its standard library (ah-lib), so
+# it is embedded in the binary and installable via `ah extras add
+# figma-wireframing --from <this dir>` (or, once published, from the
+# Marketplace).
+#
+# The `figma-pat` credential is NOT stored here. It is sealed into the
+# encrypted vault out-of-band via
+#   ah credentials add --service figma --credential figma-pat --kind bearer_token
+# and injected at launch as the `FIGMA_API_KEY` env var — replacing the
+# plaintext `${FIGMA_API_KEY}` env reference in the repo-root `.mcp.json`.
+name = "figma-wireframing"
+version = "1.0.0"
+description = "Wireframe websites in Figma from a Website-IA."
+
+[[skills]] # → agent-native skill files
+path = "skills/figma-wireframing.md"
+
+[[mcp_servers]] # → agent-native MCP config (official Figma Dev Mode MCP)
+name = "figma"
+type = "http"
+url = "https://mcp.figma.com/mcp"
+
+[[credentials]] # → vault-backed secret, injected at launch
+name = "figma-pat"
+kind = "bearer_token"                 # reuses Credentials-Management auth classes
+scopes = ["file_content:read"]
+inject_as = { env = "FIGMA_API_KEY" }
+
+[requires] # capability facets the Extra needs
+mcp = true
+skills = true

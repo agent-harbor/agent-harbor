@@ -43,11 +43,13 @@ pub struct CredentialsArgs {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum CredentialCommands {
-    /// Acquire and store credentials for an agent
+    /// Acquire and store credentials for an agent, or (with `--service`) seal a
+    /// named service credential — a secret beyond the agent logins, e.g. a Figma
+    /// PAT — into the vault, keyed by `(--credential, --service)`.
     Add {
-        /// Agent to acquire credentials for
+        /// Agent to acquire credentials for (omit when using `--service`)
         #[arg(value_enum)]
-        agent: AgentKind,
+        agent: Option<AgentKind>,
         /// Account name/label (auto-generated when omitted)
         name: Option<String>,
         /// Store credentials encrypted at rest
@@ -56,12 +58,30 @@ pub enum CredentialCommands {
         /// Passphrase to use for encryption (falls back to prompt)
         #[arg(long)]
         passphrase: Option<String>,
+        /// Seal a named service credential for this service (e.g. `figma`)
+        /// instead of an agent login. Requires `--credential` and `--kind`.
+        #[arg(long, conflicts_with = "agent")]
+        service: Option<String>,
+        /// The service credential's name (e.g. `figma-pat`), with `--service`.
+        #[arg(long)]
+        credential: Option<String>,
+        /// The service credential kind (with `--service`).
+        #[arg(long, value_enum)]
+        kind: Option<crate::credentials::service_credentials::ServiceKindArg>,
+        /// The secret material (with `--service`); falls back to `AH_SERVICE_SECRET` / prompt.
+        #[arg(long)]
+        secret: Option<String>,
+        /// Vault passphrase for the service-credential seal (flag → AH_VAULT_PASSPHRASE → prompt).
+        #[arg(long)]
+        vault_passphrase: Option<String>,
     },
-    /// Import existing credentials from the system (home directory, keychain, etc.)
+    /// Import existing credentials from the system (home directory, keychain,
+    /// etc.), or (with `--service`) seal a named service credential read from a
+    /// file/env into the vault.
     Import {
-        /// Agent to import credentials for
+        /// Agent to import credentials for (omit when using `--service`)
         #[arg(value_enum)]
-        agent: AgentKind,
+        agent: Option<AgentKind>,
         /// Account name/label (auto-generated when omitted)
         name: Option<String>,
         /// Store credentials encrypted at rest
@@ -70,13 +90,43 @@ pub enum CredentialCommands {
         /// Passphrase to use for encryption (falls back to prompt)
         #[arg(long)]
         passphrase: Option<String>,
+        /// Seal a named service credential for this service (e.g. `figma`)
+        /// instead of an agent login. Requires `--credential` and `--kind`.
+        #[arg(long, conflicts_with = "agent")]
+        service: Option<String>,
+        /// The service credential's name (e.g. `figma-pat`), with `--service`.
+        #[arg(long)]
+        credential: Option<String>,
+        /// The service credential kind (with `--service`).
+        #[arg(long, value_enum)]
+        kind: Option<crate::credentials::service_credentials::ServiceKindArg>,
+        /// Read the service secret from this file (with `--service`).
+        #[arg(long)]
+        secret_file: Option<PathBuf>,
+        /// The secret material inline (with `--service`); falls back to
+        /// `--secret-file` / `AH_SERVICE_SECRET` / prompt.
+        #[arg(long)]
+        secret: Option<String>,
+        /// Vault passphrase for the service-credential seal (flag → AH_VAULT_PASSPHRASE → prompt).
+        #[arg(long)]
+        vault_passphrase: Option<String>,
     },
-    /// List stored credential accounts
-    List,
-    /// Remove an account and its credentials
+    /// List stored credential accounts, or (with `--services`) the named service
+    /// credentials sealed in the vault.
+    List {
+        /// List the named service credentials sealed in the vault instead of the
+        /// agent-login accounts.
+        #[arg(long)]
+        services: bool,
+    },
+    /// Remove an account and its credentials, or (with `--service`) a named
+    /// service credential from the vault.
     Remove {
-        /// Account name or alias
+        /// Account name or alias (or, with `--service`, the service credential name)
         account: String,
+        /// Remove the named service credential for this service from the vault.
+        #[arg(long)]
+        service: Option<String>,
     },
     /// Verify an account by reading its stored credentials
     Verify {
@@ -142,8 +192,27 @@ pub enum CredentialCommands {
     /// the WebUI remote desktop and the refreshed credential is captured from the
     /// executor, then signed by the authorized refresher and pushed to the vault.
     Refresh {
-        /// Account name or alias
-        account: String,
+        /// Account name or alias (omit when using `--service`)
+        account: Option<String>,
+        /// Refresh a **named service credential** (EX1) for this service (e.g.
+        /// `figma`) instead of an agent login: drive the service's provider
+        /// login through the real `ah browser`/`ah desktop` primitive to mint a
+        /// fresh secret and seal it back into the vault via
+        /// `seal_service_credential`. Requires `--credential`.
+        #[arg(long, conflicts_with_all = ["account", "remote"])]
+        service: Option<String>,
+        /// The service credential's name to seal the refreshed secret under
+        /// (e.g. `figma-pat`), with `--service`.
+        #[arg(long)]
+        credential: Option<String>,
+        /// Username/email submitted to the service login page (with `--service`);
+        /// falls back to `AH_SERVICE_LOGIN_USERNAME` / prompt.
+        #[arg(long)]
+        login_username: Option<String>,
+        /// Password/secret submitted to the service login page (with `--service`);
+        /// falls back to `AH_SERVICE_LOGIN_PASSWORD` / prompt.
+        #[arg(long)]
+        login_password: Option<String>,
         /// Login flow to drive (`native` runs the agent's own login; `web`
         /// routes the browser through an Agent Harbor browser profile).
         #[arg(long, value_enum, default_value_t = ReauthMethod::Native)]
@@ -461,32 +530,103 @@ impl CredentialsArgs {
                 name,
                 encrypted,
                 passphrase,
+                service,
+                credential,
+                kind,
+                secret,
+                vault_passphrase,
             } => {
-                let pass = maybe_prompt_passphrase(passphrase, encrypted, "Enter passphrase: ")?;
-                add_account(agent, name, encrypted, pass.as_deref(), &credentials_config).await
+                if let Some(service) = service {
+                    let input = resolve_service_input(
+                        service,
+                        credential,
+                        kind,
+                        resolve_service_secret(secret, None)?,
+                    )?;
+                    crate::credentials::service_credentials::add_service_credential(
+                        &credentials_config,
+                        input,
+                        vault_passphrase,
+                        self.json,
+                        "added",
+                    )
+                } else {
+                    let agent = agent.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "`add` requires an agent (or `--service <name>` for a service credential)"
+                        )
+                    })?;
+                    let pass =
+                        maybe_prompt_passphrase(passphrase, encrypted, "Enter passphrase: ")?;
+                    add_account(agent, name, encrypted, pass.as_deref(), &credentials_config).await
+                }
             }
             CredentialCommands::Import {
                 agent,
                 name,
                 encrypted,
                 passphrase,
+                service,
+                credential,
+                kind,
+                secret_file,
+                secret,
+                vault_passphrase,
             } => {
-                let pass = maybe_prompt_passphrase(passphrase, encrypted, "Enter passphrase: ")?;
-                import_account(
-                    agent,
-                    name,
-                    encrypted,
-                    pass.as_deref(),
-                    &credentials_config,
-                    self.json,
-                )
-                .await
+                if let Some(service) = service {
+                    let input = resolve_service_input(
+                        service,
+                        credential,
+                        kind,
+                        resolve_service_secret(secret, secret_file)?,
+                    )?;
+                    crate::credentials::service_credentials::add_service_credential(
+                        &credentials_config,
+                        input,
+                        vault_passphrase,
+                        self.json,
+                        "imported",
+                    )
+                } else {
+                    let agent = agent.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "`import` requires an agent (or `--service <name>` for a service credential)"
+                        )
+                    })?;
+                    let pass =
+                        maybe_prompt_passphrase(passphrase, encrypted, "Enter passphrase: ")?;
+                    import_account(
+                        agent,
+                        name,
+                        encrypted,
+                        pass.as_deref(),
+                        &credentials_config,
+                        self.json,
+                    )
+                    .await
+                }
             }
-            CredentialCommands::List => {
-                list_accounts(&credentials_config, self.json, self.compact).await
+            CredentialCommands::List { services } => {
+                if services {
+                    crate::credentials::service_credentials::list_service_credentials(
+                        &credentials_config,
+                        self.json,
+                    )
+                } else {
+                    list_accounts(&credentials_config, self.json, self.compact).await
+                }
             }
-            CredentialCommands::Remove { account } => {
-                remove_account(&credentials_config, &account, self.json).await
+            CredentialCommands::Remove { account, service } => {
+                if let Some(service) = service {
+                    crate::credentials::service_credentials::remove_service_credential(
+                        &credentials_config,
+                        &account,
+                        &service,
+                        self.json,
+                    )
+                } else {
+                    remove_account(&credentials_config, &account, self.json).await
+                }
             }
             CredentialCommands::Verify {
                 account,
@@ -542,6 +682,10 @@ impl CredentialsArgs {
             }
             CredentialCommands::Refresh {
                 account,
+                service,
+                credential,
+                login_username,
+                login_password,
                 mode,
                 browser_profile,
                 timeout_seconds,
@@ -551,6 +695,42 @@ impl CredentialsArgs {
                 executor,
                 executor_url,
             } => {
+                if let Some(service) = service {
+                    // Service-keyed refresh (EX1): mint a named service secret via
+                    // the provider login and seal it back into the vault.
+                    let name = credential.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "--service requires --credential <name> (e.g. --credential figma-pat)"
+                        )
+                    })?;
+                    let input = crate::credentials::refresh_adapter::LoginInput {
+                        username: resolve_login_field(
+                            login_username,
+                            "AH_SERVICE_LOGIN_USERNAME",
+                            "Service login username: ",
+                        )?,
+                        password: resolve_login_field(
+                            login_password,
+                            "AH_SERVICE_LOGIN_PASSWORD",
+                            "Service login password: ",
+                        )?,
+                    };
+                    return crate::credentials::refresh::run_service_refresh(
+                        &credentials_config,
+                        &service,
+                        &name,
+                        &browser_profile,
+                        input,
+                        vault_passphrase.as_deref(),
+                        self.json,
+                    )
+                    .await;
+                }
+                let account = account.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "`refresh` requires an account (or `--service <name>` for a service credential)"
+                    )
+                })?;
                 if remote {
                     let executor_id = executor
                         .ok_or_else(|| anyhow::anyhow!("--remote requires --executor <id>"))?;
@@ -1285,7 +1465,7 @@ fn run_device_command(
 
 /// Resolve the vault passphrase for a revocation: explicit flag →
 /// `AH_VAULT_PASSPHRASE` → interactive prompt.
-fn resolve_vault_passphrase(provided: Option<String>) -> Result<String> {
+pub(crate) fn resolve_vault_passphrase(provided: Option<String>) -> Result<String> {
     if let Some(p) = provided {
         return Ok(p);
     }
@@ -1295,6 +1475,73 @@ fn resolve_vault_passphrase(provided: Option<String>) -> Result<String> {
         }
     }
     eprint!("Vault passphrase: ");
+    std::io::stderr().flush()?;
+    let mut buf = String::new();
+    std::io::stdin().read_line(&mut buf)?;
+    Ok(buf.trim_end_matches(['\n', '\r']).to_string())
+}
+
+/// Assemble a [`ServiceCredentialInput`](crate::credentials::service_credentials::ServiceCredentialInput)
+/// from the `--service` path's flags, erroring when a required flag is missing.
+fn resolve_service_input(
+    service: String,
+    credential: Option<String>,
+    kind: Option<crate::credentials::service_credentials::ServiceKindArg>,
+    secret: String,
+) -> Result<crate::credentials::service_credentials::ServiceCredentialInput> {
+    let name = credential.ok_or_else(|| {
+        anyhow::anyhow!("--service requires --credential <name> (e.g. --credential figma-pat)")
+    })?;
+    let kind = kind.ok_or_else(|| {
+        anyhow::anyhow!("--service requires --kind <bearer_token|oauth_subscription|api_key>")
+    })?;
+    Ok(
+        crate::credentials::service_credentials::ServiceCredentialInput {
+            name,
+            service,
+            kind: kind.into(),
+            secret,
+        },
+    )
+}
+
+/// Resolve the service secret material: `--secret` → `--secret-file` →
+/// `AH_SERVICE_SECRET` → interactive prompt. The value is trimmed of a trailing
+/// newline only (secrets may legitimately contain other whitespace).
+fn resolve_service_secret(secret: Option<String>, secret_file: Option<PathBuf>) -> Result<String> {
+    if let Some(s) = secret {
+        return Ok(s);
+    }
+    if let Some(path) = secret_file {
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| anyhow::anyhow!("read secret file {}: {e}", path.display()))?;
+        return Ok(raw.trim_end_matches(['\n', '\r']).to_string());
+    }
+    if let Ok(v) = std::env::var("AH_SERVICE_SECRET") {
+        if !v.is_empty() {
+            return Ok(v);
+        }
+    }
+    eprint!("Service secret: ");
+    std::io::stderr().flush()?;
+    let mut buf = String::new();
+    std::io::stdin().read_line(&mut buf)?;
+    Ok(buf.trim_end_matches(['\n', '\r']).to_string())
+}
+
+/// Resolve a service-login field (username/password submitted to the provider
+/// login page during `refresh --service`): explicit flag → env var → interactive
+/// prompt. Only a trailing newline is trimmed.
+fn resolve_login_field(provided: Option<String>, env_var: &str, prompt: &str) -> Result<String> {
+    if let Some(v) = provided {
+        return Ok(v);
+    }
+    if let Ok(v) = std::env::var(env_var) {
+        if !v.is_empty() {
+            return Ok(v);
+        }
+    }
+    eprint!("{prompt}");
     std::io::stderr().flush()?;
     let mut buf = String::new();
     std::io::stdin().read_line(&mut buf)?;

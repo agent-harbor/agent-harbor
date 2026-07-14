@@ -550,6 +550,7 @@ export const isSupportedAutomationBrowserRuntime = runtime =>
   runtime.chromium.major >= SUPPORTED_CHROMIUM_MAJOR_RANGE.min &&
   runtime.chromium.major <= SUPPORTED_CHROMIUM_MAJOR_RANGE.max;
 export const chatStreamEventToJson = event => event;
+export const chatSummaryToJson = summary => summary;
 `,
   );
 
@@ -878,8 +879,15 @@ test.describe('modern browser automation path', () => {
               existsSync: fs.existsSync,
               fstatSync: innerFd => {
                 const metadata = fs.fstatSync(innerFd);
+                // Simulate the fd pointing at a *different* inode than the one lstat saw.
+                // Using `metadata.ino + 1` is unreliable: on Windows/NTFS, `Stats.ino`
+                // routinely exceeds `Number.MAX_SAFE_INTEGER` (~9e15) and the +1 is lost
+                // to IEEE 754 double-precision — the mock would then return the *same*
+                // ino as the real file and the identity check would spuriously pass.
+                // Adding a larger offset (well above the 2^N precision gap for realistic
+                // inode magnitudes) guarantees a distinct value across platforms.
                 return Object.assign(Object.create(Object.getPrototypeOf(metadata)), metadata, {
-                  ino: metadata.ino + 1,
+                  ino: metadata.ino + 4096,
                 });
               },
               lstatSync: () => originalMetadata,
@@ -2176,6 +2184,64 @@ test.describe('modern browser automation path', () => {
       );
       expect(textProbes).toHaveLength(2);
       expect(textProbes[0]).toContain('Session Timeline');
+    });
+  });
+
+  test('sessionEvalScript browser.dom escapes quoted attribute selectors', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('quoted-selector-dom-profile');
+
+      try {
+        const openMessages = await invokeRpc(
+          server,
+          'sessionOpen',
+          {
+            profile: profilePath,
+            options: {
+              startUrl: 'about:blank',
+              headless: true,
+              timeout: 300000,
+            },
+          },
+          117,
+        );
+        const openResponse = rpcResponse(openMessages, 117);
+        expect(openResponse.result).toEqual(expect.any(String));
+
+        const selector = '[data-testid="task-details-shell"]';
+        const evalMessages = await invokeRpc(
+          server,
+          'sessionEvalScript',
+          {
+            instance_id: openResponse.result,
+            profile: { name: 'quoted-selector-dom-profile', root: profilePath },
+            script: `await browser.dom({ selector: ${JSON.stringify(selector)} }); return "ok";`,
+            options: { timeoutMs: 1000 },
+          },
+          118,
+        );
+
+        const evalResponse = rpcResponse(evalMessages, 118);
+        expect(evalResponse.result).toMatchObject({ result: 'ok' });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      const selectorScripts = state.executeJavaScriptCalls.filter(source =>
+        source.includes('task-details-shell'),
+      );
+      const scriptText = selectorScripts.join('\n');
+      expect(selectorScripts.length).toBeGreaterThan(0);
+      expect(scriptText).toContain(
+        'document.querySelector("[data-testid=\\"task-details-shell\\"]")',
+      );
+      expect(scriptText).toContain(
+        'throw new Error("selector not found: " + "[data-testid=\\"task-details-shell\\"]")',
+      );
+      expect(scriptText).not.toContain(
+        'throw new Error("selector not found: [data-testid="task-details-shell"]")',
+      );
     });
   });
 

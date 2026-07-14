@@ -1041,14 +1041,16 @@ fn ah_binary_path() -> PathBuf {
 
 /// Build a `Command` for the `ah` binary configured for hermetic test runs:
 /// suppress analytics and suppress onboarding tips. The fallback diagnostic
-/// itself is emitted via `eprintln!` from
-/// `WorkspacePrepareArgs::run` and so reaches stderr regardless of how the
-/// CLI's tracing layer is configured.
+/// itself is emitted via `eprintln!` from `WorkspacePrepareArgs::prepare` and so
+/// reaches stderr regardless of how the CLI's tracing layer is configured.
+///
+/// M17: `ah agent workspace prepare` was removed; `ah branch create` is the
+/// provider-agnostic successor and reuses the same preparation core (and thus
+/// the same fallback diagnostic).
 fn ah_workspace_prepare_cmd(cwd: &Path) -> Command {
     let mut cmd = Command::new(ah_binary_path());
-    cmd.arg("agent")
-        .arg("workspace")
-        .arg("prepare")
+    cmd.arg("branch")
+        .arg("create")
         .arg("--cwd")
         .arg(cwd)
         .env("AH_DISABLE_ANALYTICS", "1")
@@ -1080,12 +1082,12 @@ fn isolated_workspace_with_only_git_provider_emits_fallback_diagnostic() {
         .args(["--fs-snapshots", "git"])
         .arg("--json")
         .output()
-        .expect("spawn ah agent workspace prepare");
+        .expect("spawn ah branch create");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
-        "ah agent workspace prepare should succeed for (isolated, git); stderr was:\n{stderr}"
+        "ah branch create should succeed for (isolated, git); stderr was:\n{stderr}"
     );
     assert!(
         stderr.contains(ISSUE_D_FALLBACK_DIAGNOSTIC),
@@ -1116,12 +1118,12 @@ fn worktree_workspace_with_explicit_git_provider_does_not_warn() {
         .args(["--fs-snapshots", "git"])
         .arg("--json")
         .output()
-        .expect("spawn ah agent workspace prepare");
+        .expect("spawn ah branch create");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
-        "ah agent workspace prepare should succeed for (worktree, git); stderr was:\n{stderr}"
+        "ah branch create should succeed for (worktree, git); stderr was:\n{stderr}"
     );
     assert!(
         !stderr.contains(ISSUE_D_FALLBACK_DIAGNOSTIC),

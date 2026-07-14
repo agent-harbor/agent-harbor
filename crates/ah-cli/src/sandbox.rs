@@ -578,7 +578,7 @@ impl SandboxRunArgs {
         fs_snapshots: Option<FsSnapshotsType>,
         config: Option<&SandboxConfig>,
     ) -> Result<()> {
-        let fs_snapshots = fs_snapshots.unwrap_or(FsSnapshotsType::Auto);
+        let mut fs_snapshots = fs_snapshots.unwrap_or(FsSnapshotsType::Auto);
         let phase_clock = std::time::Instant::now();
         tracing::info!(
             target: "ah::sandbox::phases",
@@ -603,6 +603,41 @@ impl SandboxRunArgs {
 
         // Auto-detect branch ID from environment (set by `ah agent branch enter`)
         let branch_id = branch_id.or_else(|| std::env::var("AH_BRANCH_ID").ok());
+
+        // Branch stacking (M14): when we are launched *inside* an already-prepared
+        // branch, `ah branch create --exec` / `ah agent branch enter` export
+        // `AH_BRANCH_EXEC_PATH` pointing at that branch's isolated view. The
+        // branch view is itself the host-isolated working copy (an AgentFS
+        // CoW branch, a git worktree, …), so the sandbox must run the agent
+        // *directly inside it* rather than preparing a SECOND nested workspace —
+        // which previously failed because the provider tried to resolve the
+        // logical `AH_BRANCH_ID` (`branch-<uuid>`) as a fresh worktree path
+        // ("Git worktree path 'branch-…' does not exist"). Running in-place in
+        // the branch view keeps the agent's writes in the branch (host-isolated)
+        // and, critically, does NOT create or tear down a branch we don't own.
+        if let Some(branch_exec_path) = std::env::var("AH_BRANCH_EXEC_PATH")
+            .ok()
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+        {
+            tracing::info!(
+                branch_exec_path = %branch_exec_path.display(),
+                branch_id = ?branch_id,
+                "Sandbox launched inside an existing branch view; running the agent \
+                 directly in the branch (no nested workspace preparation)"
+            );
+            std::env::set_current_dir(&branch_exec_path).with_context(|| {
+                format!(
+                    "Failed to chdir into branch view {}",
+                    branch_exec_path.display()
+                )
+            })?;
+            // The branch view already provides isolation; disabling nested
+            // snapshotting makes `prepare_writable_workspace` return the branch
+            // view in-place with a no-op cleanup token.
+            fs_snapshots = FsSnapshotsType::Disable;
+        }
 
         if sandbox_type != "local" {
             return Err(anyhow::anyhow!(
@@ -1844,6 +1879,16 @@ impl SandboxRunArgs {
             // would silently leak writes, violating
             // `AgentFS.md`:127-134's no-passthrough invariant.
             let mut _interpose_daemon: Option<WindowsInterposeDaemon> = None;
+            // Overlay-cache list forwarded to the interpose daemon (via
+            // `--overlay-path` CLI args) and the shim
+            // (`AGENTFS_INTERPOSE_OVERLAY` env var).  Both consumers
+            // need the same absolute paths so `classify_path` in the
+            // daemon returns `OverlayBackedCache` for exactly the
+            // paths the shim reroutes through
+            // `nt_fd_open_via_daemon`.  See
+            // `specs/Public/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`
+            // M2.
+            let overlay_paths_for_shim: Vec<String> = effective_config.overlay_paths.clone();
             // The interpose daemon + AGENTFS_INTERPOSE_* env vars must be
             // set up for BOTH `--fs-snapshots agentfs` and
             // `--fs-snapshots agentfs-interpose` whenever the workspace is
@@ -1863,7 +1908,11 @@ impl SandboxRunArgs {
                 )
                 && workspace_path != prepared_workspace.exec_path;
             if needs_interpose_plumbing {
-                let daemon = match spawn_windows_interpose_daemon(&workspace_path, &cleanup_token) {
+                let daemon = match spawn_windows_interpose_daemon(
+                    &workspace_path,
+                    &cleanup_token,
+                    &overlay_paths_for_shim,
+                ) {
                     Ok(d) => d,
                     Err(e) => {
                         prepared_workspace.cleanup(&workspace_path);
@@ -1899,6 +1948,7 @@ impl SandboxRunArgs {
                         && k != "AGENTFS_INTERPOSE_FAIL_FAST"
                         && k != "AGENTFS_INTERPOSE_BLACKLIST"
                         && k != "AGENTFS_INTERPOSE_CARVEOUT"
+                        && k != "AGENTFS_INTERPOSE_OVERLAY"
                 });
                 env_vars.push(("AGENTFS_INTERPOSE_PIPE".to_string(), pipe_name.clone()));
                 env_vars.push((
@@ -1938,6 +1988,21 @@ impl SandboxRunArgs {
                 if !effective_config.rw_paths.is_empty() {
                     let joined = effective_config.rw_paths.join(";");
                     env_vars.push(("AGENTFS_INTERPOSE_CARVEOUT".to_string(), joined));
+                }
+
+                // Milestone M2 (spec §5.2 row 2, `OverlayBackedCache`):
+                // forward the effective `--overlay` list to the shim
+                // so its NT-API hooks REROUTE reads and writes to
+                // those paths through the daemon.  The daemon has
+                // already been spawned with matching `--overlay-path`
+                // arguments so its `classify_path` returns
+                // `OverlayBackedCache` for these paths; the shim's
+                // `is_overlay_cache` predicate short-circuits the M4
+                // write-deny AND the passthrough branch so overlay
+                // opens always land in `nt_fd_open_via_daemon`.
+                if !effective_config.overlay_paths.is_empty() {
+                    let joined = effective_config.overlay_paths.join(";");
+                    env_vars.push(("AGENTFS_INTERPOSE_OVERLAY".to_string(), joined));
                 }
 
                 tracing::info!(
@@ -4627,6 +4692,7 @@ fn spawn_stderr_drain(
 fn spawn_windows_interpose_daemon(
     workspace_path: &std::path::Path,
     cleanup_token: &str,
+    overlay_paths: &[String],
 ) -> anyhow::Result<WindowsInterposeDaemon> {
     let daemon_path = find_agentfs_daemon_binary().ok_or_else(|| {
         anyhow::anyhow!(
@@ -4680,6 +4746,15 @@ fn spawn_windows_interpose_daemon(
         .arg("HostFs")
         .arg("--backstore-root")
         .arg(backstore_root);
+    // Forward the sandbox launcher's `--overlay` set so the daemon's
+    // `classify_path` returns `OverlayBackedCache` for reads/writes to
+    // those paths — the shim's `is_overlay_cache` predicate reroutes
+    // them through `nt_fd_open_via_daemon`, which relies on this
+    // classification for the read (host) / write (backstore) split
+    // per spec §5.2 row 2.
+    for overlay in overlay_paths {
+        cmd.arg("--overlay-path").arg(overlay);
+    }
     // When AH_AGENTFS_DAEMON_DEBUG_LOG is set to a directory path, enable
     // verbose daemon logging into that directory.  This is a diagnostic-only
     // knob — production runs leave it unset and the daemon stays quiet.
@@ -4856,7 +4931,17 @@ fn build_interpose_safety_net(
     let drive_letter = bytes[0].to_ascii_uppercase() as char;
     let drive = format!("{drive_letter}:");
 
-    let session_id = format!("safety-net-{cleanup_token}-{}", std::process::id());
+    let sanitized_token: String = cleanup_token
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let session_id = format!("safety-net-{sanitized_token}-{}", std::process::id());
     let unreachable_target = ah_sandbox_windows::safety_net_unreachable_target(&session_id);
 
     Some(ah_sandbox_windows::InterposeSafetyNet {
@@ -5376,6 +5461,34 @@ mod tests {
             PathBuf::from("/tmp").join("ah-sandbox-chroot"),
             "the CLI and root LaunchDaemon must agree even when the user's TMPDIR differs"
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn interpose_safety_net_sanitizes_cleanup_token_with_path_separators() {
+        // `cleanup_token` from ah-fs-snapshots agentfs paths on Windows commonly
+        // contains `:` and `\` (e.g. `agentfs:fuse:branch-xyz:D:\Users\...`).
+        // The safety-net session_id must reject those characters — see
+        // ah_sandbox_windows::device_map_per_process::sandbox_device_map_directory.
+        // Regression coverage for the bench-nim-bootstrap sandbox-agentfs-interpose
+        // path that failed with "session_id must not contain path separators
+        // or NUL bytes".
+        let raw = r"agentfs:fuse:branch-abc:D:\Users\zahary\AppData\Local\workdir";
+        let plan = build_interpose_safety_net(Path::new(r"D:\ah\dev\agent-harbor"), raw)
+            .expect("safety-net plan must be built for a drive-letter workspace");
+        assert!(
+            !plan.session_id.contains('\\')
+                && !plan.session_id.contains('/')
+                && !plan.session_id.contains('\0'),
+            "session_id must not contain path separators or NUL bytes, got {:?}",
+            plan.session_id
+        );
+        // Sanitized token round-trips through the device-map validator that
+        // gates the actual Windows syscall.
+        let _ = ah_sandbox_windows::device_map_per_process::sandbox_device_map_directory(
+            &plan.session_id,
+        )
+        .expect("session_id must satisfy sandbox_device_map_directory");
     }
 
     #[test]

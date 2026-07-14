@@ -64,7 +64,7 @@ export function TaskDetailsSidebarToggleButton(
 export function TaskDetailsShell(props: TaskDetailsShellProps): JSX.Element {
   return (
     <div
-      class={`flex h-full min-h-0 bg-surface-page ${props.class ?? ''}`}
+      class={`flex h-full min-h-0 min-w-0 overflow-hidden bg-surface-page ${props.class ?? ''}`}
       data-testid={props.testId ?? 'task-details-shell'}
     >
       <Show when={props.layout.isTaskListVisible}>

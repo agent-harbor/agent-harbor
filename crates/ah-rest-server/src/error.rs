@@ -224,11 +224,11 @@ impl ServerError {
                 detail: msg.clone(),
                 errors: Default::default(),
             },
-            ServerError::Internal(msg) => ProblemDetails {
+            ServerError::Internal(_msg) => ProblemDetails {
                 problem_type: "https://docs.example.com/errors/internal".to_string(),
                 title: "Internal Server Error".to_string(),
                 status: Some(StatusCode::INTERNAL_SERVER_ERROR.as_u16()),
-                detail: msg.clone(),
+                detail: "Internal server error".to_string(),
                 errors: Default::default(),
             },
             ServerError::RateLimited => ProblemDetails {
@@ -285,6 +285,12 @@ impl ServerError {
 
 impl IntoResponse for ServerError {
     fn into_response(self) -> Response {
+        if let ServerError::Internal(detail) = &self {
+            tracing::error!(
+                error = %detail,
+                "internal server error suppressed from client response"
+            );
+        }
         let problem = self.to_problem();
         let status = StatusCode::from_u16(problem.status.unwrap_or(500))
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -338,5 +344,31 @@ impl From<crate::acp::AcpError> for ServerError {
 impl From<ah_core::onboard::config::OnboardConfigError> for ServerError {
     fn from(err: ah_core::onboard::config::OnboardConfigError) -> Self {
         ServerError::Internal(format!("Onboarding configuration error: {}", err))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn internal_errors_do_not_expose_diagnostic_detail_to_clients() {
+        let upstream = "POST https://gitlab.internal/oauth/token: connection refused";
+        let problem = ServerError::Internal(upstream.to_string()).to_problem();
+
+        assert_eq!(problem.title, "Internal Server Error");
+        assert_eq!(
+            problem.status,
+            Some(StatusCode::INTERNAL_SERVER_ERROR.as_u16())
+        );
+        assert_eq!(problem.detail, "Internal server error");
+        assert!(
+            !problem.detail.contains("gitlab.internal"),
+            "internal upstream host leaked through ProblemDetails.detail"
+        );
+        assert!(
+            !problem.detail.contains("connection refused"),
+            "internal transport error leaked through ProblemDetails.detail"
+        );
     }
 }

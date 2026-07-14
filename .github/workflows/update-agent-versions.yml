@@ -1,0 +1,303 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Rolling multi-version compatibility for every auto-tracked agent (M8 / M8x).
+#
+# The Multi-Version-Agent-Compatibility milestone requires that every
+# release of every auto-tracked agent published in the last 60 days is
+# enumerated in nix/agent-versions.nix (and, for claude-code/codex, in
+# DIY_{CLAUDE_CODE,CODEX}_VERSIONS), and that newly-fallen-off versions are
+# dropped.  Auto-tracked agents: claude-code, codex (GitHub releases); goose,
+# opencode (GitHub releases); gemini, qwen (npm); copilot (npm per-platform
+# native).  M1/M1x shipped the read half (scripts/discover-agent-versions.py);
+# this workflow is the scheduled write half — it runs the M8/M8x update script
+# and opens a PR whenever the tree drifts from the rolling window.
+#
+# Cron cadence: daily at 06:00 UTC.  Daily (not weekly) because the
+# 60-day cutoff also DROPS versions; a stale drop lingers up to a week
+# under a weekly cron, which the M6 archive-gate would then start
+# flagging on unrelated PRs.
+#
+# The script never auto-bumps the singular DIY_*_VERSION pin.  When a
+# pin falls outside the window, the script exits 3 (WARNING printed to
+# stderr) and this workflow FAILS LOUDLY so someone gets paged.
+
+name: Update rolling agent versions
+
+on:
+  workflow_dispatch:
+    inputs:
+      agents:
+        description: >
+          Comma-separated agent slugs to scan, e.g. "gemini,qwen" or
+          "opencode".  Empty = all auto-tracked agents (claude-code, codex,
+          goose, opencode, gemini, qwen, copilot).  Passed through to the
+          update script's --agents filter; handy for a narrowly-scoped manual
+          run while validating this workflow.
+        required: false
+        default: ''
+      dry_run:
+        description: >
+          Dry-run (print the planned edits, do not touch files, do not
+          open a PR).
+        type: boolean
+        default: false
+
+  schedule:
+    # Daily at 06:00 UTC.  See the M8 context note in the spec for why
+    # a daily cadence is required (60-day cutoff can drop versions).
+    - cron: '0 6 * * *'
+
+concurrency:
+  group: update-agent-versions
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  update:
+    name: Update rolling agent versions
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: Generate cross-repo token
+        id: app-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: agent-harbor
+
+      - name: Checkout repo
+        uses: actions/checkout@v5
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Snapshot before state
+        id: before
+        run: |
+          set -euo pipefail
+          cp scripts/windows-devenv/toolchain-versions.env /tmp/before-versions.env
+          cp nix/agent-versions.nix /tmp/before-agent-versions.nix
+
+      - name: Run update script
+        id: update
+        env:
+          # Optional override for the reference "now" used by the rolling
+          # window cut.  Left unset in normal runs — the script falls back
+          # to system UTC.  Populated only when a scheduled debug run needs
+          # to reproduce a past state.
+          AGENT_HARBOR_NOW: ${{ vars.AGENT_HARBOR_NOW || '' }}
+        run: |
+          set +e
+          # Optional --agents filter (from the workflow_dispatch input). Empty
+          # means "all auto-tracked agents".
+          AGENTS_ARG=()
+          if [[ -n "${{ inputs.agents }}" ]]; then
+            AGENTS_ARG=(--agents "${{ inputs.agents }}")
+          fi
+          # In dry-run mode we exercise the --dry-run flag on top of the
+          # normal invocation so the planned edits print but nothing is
+          # written; exit codes are still 0/2/3 per the M8 spec.
+          if [[ "${{ inputs.dry_run }}" == "true" ]]; then
+            python3 scripts/update-agent-versions.py "${AGENTS_ARG[@]}" --dry-run > /tmp/update.out 2> /tmp/update.err
+          else
+            python3 scripts/update-agent-versions.py "${AGENTS_ARG[@]}" > /tmp/update.out 2> /tmp/update.err
+          fi
+          rc=$?
+          echo "exit_code=$rc" >> "$GITHUB_OUTPUT"
+          echo "----- stdout -----"
+          cat /tmp/update.out
+          echo "----- stderr -----"
+          cat /tmp/update.err
+          # Always succeed here; the branching happens in the next steps.
+          exit 0
+
+      - name: Fail loudly on stale singular pin (exit 3)
+        if: steps.update.outputs.exit_code == '3'
+        run: |
+          echo "::error::update-agent-versions.py exited 3: a DIY_*_VERSION" \
+               "singular pin is outside the 60-day rolling window."
+          echo "::error::A human must roll the pin forward manually: pick a" \
+               "fresh in-window version, update DIY_{CLAUDE_CODE,CODEX}_VERSION" \
+               "plus its matching un-versioned *_SHA256_<TARGET> keys, then" \
+               "re-run this workflow."
+          cat /tmp/update.err
+          exit 1
+
+      - name: Fail on unexpected non-zero exit
+        if: steps.update.outputs.exit_code != '0' && steps.update.outputs.exit_code != '2' && steps.update.outputs.exit_code != '3'
+        run: |
+          echo "::error::update-agent-versions.py exited" \
+               "${{ steps.update.outputs.exit_code }} — see logs above."
+          cat /tmp/update.err
+          exit 1
+
+      - name: No changes needed
+        if: steps.update.outputs.exit_code == '0'
+        run: |
+          echo "toolchain-versions.env + agent-versions.nix already reflect the" \
+               "60-day rolling window; nothing to do."
+
+      # ─────────────────────────────────────────────────────────────
+      # Exit code 2: the script wrote a diff.  Compute the add / remove
+      # summary from the before/after snapshot and open a PR.
+      # ─────────────────────────────────────────────────────────────
+
+      - name: Compute add/remove summary for the PR body
+        if: steps.update.outputs.exit_code == '2' && !inputs.dry_run
+        id: summary
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' > /tmp/pr-body.md
+          import re
+          from pathlib import Path
+
+          # Every agent's rolling list lives in nix/agent-versions.nix as
+          # `<slug> = [ "x" "y" ];`. Parse from there so all channels (env-backed
+          # claude/codex AND nix-only goose/opencode/gemini/qwen/copilot) are
+          # reported uniformly. Keys are the `just record-agent-archive` slugs.
+          AGENTS = ["claude-code", "codex", "goose", "opencode", "gemini", "qwen", "copilot", "cursor"]
+
+          def parse_nix_list(text: str, slug: str) -> set[str]:
+              m = re.search(rf'^\s*{re.escape(slug)}\s*=\s*\[(.*?)\]\s*;', text,
+                            re.MULTILINE | re.DOTALL)
+              if not m:
+                  return set()
+              return set(re.findall(r'"([^"]+)"', m.group(1)))
+
+          before = Path("/tmp/before-agent-versions.nix").read_text(encoding="utf-8")
+          after = Path("nix/agent-versions.nix").read_text(encoding="utf-8")
+
+          def fmt(vs) -> str:
+              return ", ".join(f"`{v}`" for v in sorted(vs)) if vs else "_none_"
+
+          changes = {}
+          for slug in AGENTS:
+              b = parse_nix_list(before, slug)
+              a = parse_nix_list(after, slug)
+              changes[slug] = (sorted(a - b), sorted(b - a))
+
+          print("## Rolling agent-version window update")
+          print()
+          print("This PR was opened by the `update-agent-versions` workflow.")
+          print("It aligns the per-agent version lists in `nix/agent-versions.nix`")
+          print("(and `DIY_{CLAUDE_CODE,CODEX}_VERSIONS` in")
+          print("`scripts/windows-devenv/toolchain-versions.env`) with the last 60")
+          print("days of upstream releases.")
+          print()
+          print("### Changes")
+          print()
+          print("| Agent | Added | Removed |")
+          print("|-------|-------|---------|")
+          for slug in AGENTS:
+              added, removed = changes[slug]
+              if added or removed:
+                  print(f"| {slug} | {fmt(added)} | {fmt(removed)} |")
+          print()
+          print("### Merge checklist")
+          print()
+          any_added = any(added for added, _ in changes.values())
+          if any_added:
+              print("- [ ] For each ADDED version, record the archive:")
+              for slug in AGENTS:
+                  for v in changes[slug][0]:
+                      print(f"    - `just record-agent-archive {slug} {v}`")
+          else:
+              print("- [x] No versions added; no archives to record.")
+          print("- [ ] Run `just check-agent-archive-coverage` locally and confirm exit 0.")
+          print("- [ ] Confirm the per-version record-side sub-tests")
+          print("      (`session_file_agreement_<agent>::v<ver>`) pass on the CI shards")
+          print("      (for agents wired into the matrix; see M4x).")
+          print("- [ ] Confirm the singular pins `DIY_CLAUDE_CODE_VERSION` /")
+          print("      `DIY_CODEX_VERSION` were NOT auto-rolled forward (they're")
+          print("      the interactive-shim resolution target; rolling them")
+          print("      is a separately-reviewed decision).")
+          print()
+          print("### How the archives get recorded")
+          print()
+          print("The workflow does NOT record `agent-requests/<tool>/<ver>/`")
+          print("archives — live capture requires spawning the real CLI against")
+          print("the mock LLM proxy, which is non-trivial in CI.  The M6 archive")
+          print("gate is what forces recording to happen before merge: once this")
+          print("PR is open, `just check-agent-archive-coverage` fails on every")
+          print("commit until the reviewer records each added version locally")
+          print("and pushes the resulting `agent-requests/<tool>/<ver>/tools.json`")
+          print("to this PR branch.  See")
+          print("[docs/contributors/recording-agent-archives.md](../blob/main/docs/contributors/recording-agent-archives.md)")
+          print("for the manual recipe.")
+          PY
+          echo "body_path=/tmp/pr-body.md" >> "$GITHUB_OUTPUT"
+
+      - name: Create PR with the update
+        if: steps.update.outputs.exit_code == '2' && !inputs.dry_run
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          BRANCH="chore/update-agent-versions-$(date -u +%Y%m%d)"
+          git config user.name "agent-harbor-bot"
+          git config user.email "bot@agent-harbor.com"
+
+          # Reset to before-state before checking out a fresh branch — the
+          # update script wrote the modified files onto the working tree in
+          # place, and we want the commit history clean.
+          if git ls-remote --heads origin "$BRANCH" | grep -q "$BRANCH"; then
+            echo "Branch $BRANCH already exists — will force-update it."
+            git fetch origin "$BRANCH":"$BRANCH"
+            git checkout "$BRANCH"
+          else
+            git checkout -b "$BRANCH"
+          fi
+
+          git add \
+            scripts/windows-devenv/toolchain-versions.env \
+            nix/agent-versions.nix
+
+          if git diff --cached --quiet; then
+            echo "no diff staged even though the update script exited 2 — bailing."
+            exit 1
+          fi
+
+          git commit -m "chore(agents): refresh rolling-window versions
+
+          Automated update by .github/workflows/update-agent-versions.yml.
+          Details in the PR body."
+
+          git push -u origin "$BRANCH" --force-with-lease
+
+          # Create the PR (or update the existing one).
+          EXISTING_PR=$(gh pr list --head "$BRANCH" --json number --jq '.[0].number' 2>/dev/null || true)
+          if [[ -n "$EXISTING_PR" ]]; then
+            gh pr edit "$EXISTING_PR" --body-file /tmp/pr-body.md
+            echo "Updated existing PR #${EXISTING_PR}"
+          else
+            gh pr create \
+              --title "chore(agents): refresh rolling-window versions" \
+              --body-file /tmp/pr-body.md \
+              --base main \
+              --head "$BRANCH"
+          fi
+
+      - name: Dry-run summary
+        if: steps.update.outputs.exit_code == '2' && inputs.dry_run
+        run: |
+          {
+            echo "## Dry Run — update-agent-versions"
+            echo ""
+            echo "The update script would produce the following diff:"
+            echo ""
+            echo '```diff'
+            cat /tmp/update.out
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

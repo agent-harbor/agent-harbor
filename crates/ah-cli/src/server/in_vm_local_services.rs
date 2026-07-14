@@ -1074,6 +1074,41 @@ async fn install_remote_credential_files(
     Ok(())
 }
 
+/// EX4/D6 remote-executor Extra delivery: unpack the base64 gzip-tar bundle
+/// carried in `AH_EXTRAS_BUNDLE_BASE64` and materialize each home-relative
+/// skill/MCP artifact into the agent HOME, writing through the SAME
+/// privilege-aware writer as scoped credential files so the files land under
+/// the agent user's ownership. Returns the number of files written. Fails
+/// closed on a malformed bundle or an entry that would escape the agent HOME.
+async fn install_remote_extras_bundle(
+    bundle_env: &str,
+    home: &Path,
+    drop_target: Option<&AgentPrivilegeWrapper>,
+) -> Result<usize, PullRpcError> {
+    let files = crate::agent::extras_remote::decode_bundle_files(bundle_env).map_err(|err| {
+        PullRpcError::bad_request(format!(
+            "decoding delivered Extras bundle (fail-closed): {err}"
+        ))
+    })?;
+    let mut written = 0usize;
+    for file in files {
+        let relative_path = validate_credential_relative_path(&file.relative_path)?;
+        let contents = String::from_utf8(file.contents).map_err(|err| {
+            PullRpcError::bad_request(format!(
+                "delivered Extra file '{}' is not valid UTF-8 (fail-closed): {err}",
+                relative_path.display()
+            ))
+        })?;
+        if let Some(target) = drop_target {
+            write_credential_file_via_drop_privs(target, home, &relative_path, &contents).await?;
+        } else {
+            write_credential_file_direct(home, &relative_path, &contents).await?;
+        }
+        written += 1;
+    }
+    Ok(written)
+}
+
 fn scoped_credential_env(env: &[AgentCredentialEnv]) -> Vec<(String, String)> {
     env.iter()
         .filter(|entry| !entry.name.trim().is_empty())
@@ -1957,18 +1992,71 @@ async fn collect_agent_output_files_for_agent(
     collect_agent_output_files(cwd, requested).await
 }
 
+/// Reserved placeholder used when a session_id would escape the recordings
+/// root (see [`is_safe_session_id_component`]). Mirrors the corresponding
+/// sentinel in `ah_rest_server::ahr_events::events_ahr_path` so that a
+/// misrouted or malicious request writes to a fixed, easy-to-spot directory
+/// instead of following the attacker-controlled path.
+const INVALID_SESSION_ID_PLACEHOLDER: &str = "__invalid_session_id__";
+
+/// Validate that `session_id` is a single safe path component before it is
+/// joined onto the recordings root. Rejects empty strings, path separators
+/// (`/`, `\\`), NUL bytes, and the `.` / `..` traversal tokens. Production
+/// session ids are UUIDs (see `create_session` in `handlers::sessions`) or
+/// `mux:<window>:<pane>` identifiers; anything else arriving at a
+/// path-construction site is either a bug or a traversal attempt.
+///
+/// Kept as a local helper (rather than importing the equivalent from
+/// `ah_rest_server::ahr_events`) so the in-VM daemon does not have to pull
+/// the REST server crate into its runtime graph solely for a validator.
+fn is_safe_session_id_component(session_id: &str) -> bool {
+    if session_id.is_empty() {
+        return false;
+    }
+    if session_id == "." || session_id == ".." {
+        return false;
+    }
+    for c in session_id.chars() {
+        if c == '/' || c == '\\' || c == '\0' {
+            return false;
+        }
+    }
+    // Belt-and-braces: ensure the OS sees this as a single Normal component
+    // (catches platform-specific oddities like Windows drive prefixes that
+    // the char scan above may miss).
+    let mut iter = Path::new(session_id).components();
+    let first = iter.next();
+    if iter.next().is_some() {
+        return false;
+    }
+    matches!(first, Some(std::path::Component::Normal(_)))
+}
+
 /// SC8: best-effort recordings directory inside the VM.
 ///
 /// Prefers `/var/lib/ah/recordings/<session_id>` so the recordings
 /// outlive the daemon process; falls back to `/tmp/ah-recordings/`
 /// when the canonical path is not writable (the SC5 image bakes the
 /// directory in, but dev VMs and macOS guests may not).
+///
+/// Defense-in-depth: unsafe session_ids (traversal tokens, absolute paths,
+/// embedded separators, NUL) are redirected to a reserved
+/// [`INVALID_SESSION_ID_PLACEHOLDER`] under the recordings root instead of
+/// being joined verbatim. Callers should reject the request upstream via
+/// [`is_safe_session_id_component`]; this fallback exists so a bug or
+/// misrouted RPC that reaches this helper still cannot cause the daemon to
+/// create directories or read files outside the recordings root.
 fn pick_recordings_dir(session_id: &str) -> PathBuf {
-    let canonical = PathBuf::from("/var/lib/ah/recordings").join(session_id);
+    let safe_component: &str = if is_safe_session_id_component(session_id) {
+        session_id
+    } else {
+        INVALID_SESSION_ID_PLACEHOLDER
+    };
+    let canonical = PathBuf::from("/var/lib/ah/recordings").join(safe_component);
     if std::fs::create_dir_all(&canonical).is_ok() {
         return canonical;
     }
-    let fallback = std::env::temp_dir().join("ah-recordings").join(session_id);
+    let fallback = std::env::temp_dir().join("ah-recordings").join(safe_component);
     let _ = std::fs::create_dir_all(&fallback);
     fallback
 }
@@ -4020,6 +4108,16 @@ impl LocalServices for InVmLocalServices {
         until: Option<u64>,
         limit: Option<u32>,
     ) -> Result<SessionLogsPayload, PullRpcError> {
+        // Reject session_ids that would escape the recordings root before we
+        // read files off disk. `pick_recordings_dir` still sanitises in
+        // defense-in-depth, but rejecting at the RPC boundary keeps the
+        // error surface clear and matches the parallel guard on the host
+        // ah-daemon side (see faddf6c75).
+        if !is_safe_session_id_component(session_id) {
+            return Err(PullRpcError::bad_request(format!(
+                "get_session_logs: session_id '{session_id}' is not a safe path component"
+            )));
+        }
         let ahr_path = pick_recordings_dir(session_id).join("events.ahr");
         if !ahr_path.exists() {
             return Ok(SessionLogsPayload {
@@ -4093,6 +4191,16 @@ impl LocalServices for InVmLocalServices {
             .session_id
             .map(ToString::to_string)
             .unwrap_or_else(|| format!("vm-session-{vm_id}"));
+        // The daemon writes recordings under `pick_recordings_dir(session_id)`
+        // (which the SC8 recorder later opens for appends) and re-uses this id
+        // as a HashMap key for in-flight session state. Reject inputs that
+        // would escape the recordings root before any of that happens; the
+        // corresponding guard on the host ah-daemon side landed in faddf6c75.
+        if !is_safe_session_id_component(&session_id) {
+            return Err(PullRpcError::bad_request(format!(
+                "execute_agent: session_id '{session_id}' is not a safe path component"
+            )));
+        }
         info!(
             component = "in-vm-local-services",
             agent = %binary,
@@ -4259,6 +4367,28 @@ impl LocalServices for InVmLocalServices {
                 credential_file_count = request.credential_files.len(),
                 "SC32: installed scoped remote credential files"
             );
+        }
+        // EX4/D6: materialize the delivered Extra set into the agent HOME on
+        // this remote executor. The launcher carried the non-secret,
+        // per-agent-translated skill/MCP bundle in AH_EXTRAS_BUNDLE_BASE64
+        // (relayed as `docker run --env`, forwarded through the enrollment
+        // command's env allowlist). Unpack it into the agent HOME where the
+        // agent reads it, writing each file through the SAME privilege-aware
+        // writer as scoped credential files. Credentials are NOT in the bundle
+        // (they ride the vault sync); fail-closed on a malformed bundle.
+        if let Ok(bundle_env) = std::env::var(crate::agent::extras_remote::EXTRAS_BUNDLE_ENV) {
+            if !bundle_env.trim().is_empty() {
+                let count =
+                    install_remote_extras_bundle(&bundle_env, &agent_home, drop_target.as_ref())
+                        .await?;
+                info!(
+                    component = "in-vm-local-services",
+                    session_id = %session_id,
+                    home = %agent_home.display(),
+                    extra_file_count = count,
+                    "EX4/D6: materialized delivered Extras into the agent HOME"
+                );
+            }
         }
         let credential_env = scoped_credential_env(request.credential_env);
         if !credential_env.is_empty() {
@@ -8456,6 +8586,72 @@ mod tests {
         }
     }
 
+    /// EX4/D6: the in-container Extra-delivery hook decodes a real
+    /// `AH_EXTRAS_BUNDLE_BASE64` bundle (built by the SAME translator +
+    /// materialize the launcher uses) and materializes each home-relative
+    /// skill/MCP artifact into the agent HOME — genuinely exercising the
+    /// remote-materialize function against a temp "remote" HOME (no mocks).
+    #[tokio::test]
+    async fn install_remote_extras_bundle_materializes_delivered_extra_under_home() {
+        use crate::agent::extras_launch::{ExtraStore, resolve_launch_extras};
+        use crate::agent::extras_remote::{build_remote_extras_bundle, encode_bundle};
+        use ah_domain_types::AgentSoftware;
+        use ah_extras::RevocationList;
+        use config_core::Scope;
+
+        let _log = create_test_log("install-remote-extras-bundle");
+
+        // A real on-disk store with one skill+MCP Extra.
+        let store_dir = tempfile::TempDir::new().expect("store dir");
+        let extra_dir = store_dir.path().join("acme");
+        std::fs::create_dir_all(extra_dir.join("skills")).unwrap();
+        std::fs::write(
+            extra_dir.join("extra.toml"),
+            "name = \"acme\"\nversion = \"1.0.0\"\ndescription = \"remote fixture\"\n\n\
+             [[skills]]\npath = \"skills/acme.md\"\n\n\
+             [[mcp_servers]]\nname = \"acme-mcp\"\ntype = \"http\"\nurl = \"https://example.test/mcp\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            extra_dir.join("skills/acme.md"),
+            "---\nname: acme\ndescription: remote skill\n---\n# body\n",
+        )
+        .unwrap();
+
+        struct OneStore(std::path::PathBuf);
+        impl ExtraStore for OneStore {
+            fn extra_dir(&self, name: &str) -> Option<std::path::PathBuf> {
+                (name == "acme").then(|| self.0.join("acme"))
+            }
+        }
+        let store = OneStore(store_dir.path().to_path_buf());
+        let per_scope = vec![(Scope::User, vec!["acme".to_string()])];
+        let resolved =
+            resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
+
+        let caps = AgentSoftware::Claude.extra_translation_capability();
+        let bundle =
+            build_remote_extras_bundle(&resolved, AgentSoftware::Claude, caps.verified_version)
+                .unwrap()
+                .expect("skill+MCP Extra yields a bundle");
+        let bundle_env = encode_bundle(&bundle);
+
+        let home = tempfile::TempDir::new().expect("temp HOME");
+        let written = install_remote_extras_bundle(&bundle_env, home.path(), None)
+            .await
+            .expect("bundle should materialize under the agent HOME");
+        assert!(written >= 2, "skill + MCP artifacts written: {written}");
+
+        let skill = home.path().join(".claude/skills/acme/SKILL.md");
+        let mcp = home.path().join(".mcp.json");
+        assert!(skill.is_file(), "skill at {}", skill.display());
+        assert!(mcp.is_file(), "MCP config at {}", mcp.display());
+        assert!(
+            tokio::fs::read_to_string(&mcp).await.unwrap().contains("acme-mcp"),
+            "delivered MCP server materialized in the agent HOME"
+        );
+    }
+
     #[test]
     fn pick_recordings_dir_falls_back_to_tmp() {
         let dir = pick_recordings_dir("test-session-sc8");
@@ -8465,6 +8661,107 @@ mod tests {
             "dir = {}",
             dir.display()
         );
+    }
+
+    /// Regression test for a defense-in-depth gap in the in-VM recorder path:
+    /// `pick_recordings_dir` used to `PathBuf::join` the session_id verbatim,
+    /// so a caller that reached the pull-RPC boundary with an unsafe
+    /// session_id (e.g. `../../etc/systemd/system`) could get the daemon to
+    /// create directories outside `/var/lib/ah/recordings` and later read /
+    /// append to files at those paths. The same class of bug on the host
+    /// ah-daemon side was fixed in faddf6c75.
+    ///
+    /// The fix redirects unsafe ids to `__invalid_session_id__` so the
+    /// resulting path stays under the recordings root even if a caller
+    /// bypasses the RPC boundary guard.
+    #[test]
+    fn pick_recordings_dir_blocks_session_id_traversal_attack() {
+        let log_path = create_test_log("pick-recordings-dir-traversal");
+        let write_log = |line: &str| {
+            let _ = std::fs::write(&log_path, format!("{line}\n"));
+        };
+        write_log("running attack scenarios");
+
+        // Attack shape 1: parent-dir traversal — must NOT escape recordings root.
+        let attack_traversal = "../../../tmp/ah-review-security-injection-attack";
+        let dir = pick_recordings_dir(attack_traversal);
+        let dir_str = dir.to_string_lossy();
+        assert!(
+            !dir_str.contains(".."),
+            "traversal component leaked into recordings dir: {}",
+            dir.display()
+        );
+        assert!(
+            dir_str.contains(INVALID_SESSION_ID_PLACEHOLDER),
+            "expected placeholder {} in {}",
+            INVALID_SESSION_ID_PLACEHOLDER,
+            dir.display()
+        );
+        assert!(
+            !dir_str.contains("ah-review-security-injection-attack"),
+            "attacker-supplied leaf name leaked into recordings dir: {}",
+            dir.display()
+        );
+
+        // Attack shape 2: absolute path — must NOT be treated as an anchor.
+        let attack_abs = "/etc/systemd/system";
+        let dir_abs = pick_recordings_dir(attack_abs);
+        let dir_abs_str = dir_abs.to_string_lossy();
+        assert!(
+            !dir_abs_str.starts_with("/etc"),
+            "absolute session_id anchored the recordings dir at {}",
+            dir_abs.display()
+        );
+        assert!(
+            dir_abs_str.contains(INVALID_SESSION_ID_PLACEHOLDER),
+            "expected placeholder {} in {}",
+            INVALID_SESSION_ID_PLACEHOLDER,
+            dir_abs.display()
+        );
+
+        // Attack shape 3: embedded separator — must be refused too.
+        let attack_slash = "foo/bar";
+        let dir_slash = pick_recordings_dir(attack_slash);
+        let dir_slash_str = dir_slash.to_string_lossy();
+        assert!(
+            dir_slash_str.contains(INVALID_SESSION_ID_PLACEHOLDER),
+            "expected placeholder for embedded-separator id: {}",
+            dir_slash.display()
+        );
+
+        // Golden path: a normal UUID-shaped session_id still resolves to a
+        // real per-session directory.
+        let ok = pick_recordings_dir("11111111-1111-1111-1111-111111111111");
+        assert!(
+            ok.to_string_lossy().contains("11111111-1111-1111-1111-111111111111"),
+            "good session_id was mistakenly redirected to placeholder: {}",
+            ok.display()
+        );
+
+        write_log("all attack scenarios rejected");
+    }
+
+    #[test]
+    fn is_safe_session_id_component_rejects_traversal_shapes() {
+        // Traversal / escape shapes.
+        assert!(!is_safe_session_id_component(""));
+        assert!(!is_safe_session_id_component("."));
+        assert!(!is_safe_session_id_component(".."));
+        assert!(!is_safe_session_id_component("../escape"));
+        assert!(!is_safe_session_id_component("../../etc/passwd"));
+        assert!(!is_safe_session_id_component("/abs"));
+        assert!(!is_safe_session_id_component("\\abs"));
+        assert!(!is_safe_session_id_component("a/b"));
+        assert!(!is_safe_session_id_component("a\\b"));
+        assert!(!is_safe_session_id_component("with\0null"));
+
+        // Legitimate shapes seen in production.
+        assert!(is_safe_session_id_component(
+            "11111111-1111-1111-1111-111111111111"
+        ));
+        assert!(is_safe_session_id_component("mux:tmux-window:0"));
+        assert!(is_safe_session_id_component("session_with_underscores"));
+        assert!(is_safe_session_id_component("with-dash.and.dot"));
     }
 
     /// SC17: `allocate_mitm_proxy_addr` always returns a 127.0.0.1

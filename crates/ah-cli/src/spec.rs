@@ -796,6 +796,19 @@ impl SpecNewArgs {
             .with_context(|| format!("Failed to write {}", spec_path.display()))?;
         eprintln!("  Created: {}", spec_path.display());
 
+        let authoritative_path =
+            project_dir.join(crate::spec_authoritative::AUTHORITATIVE_REQUIREMENTS_FILE);
+        if !authoritative_path.exists() {
+            let ar_path = crate::spec_authoritative::write_authoritative_requirements(
+                project_dir,
+                description,
+                &[],
+                &[],
+            )
+            .with_context(|| "Failed to write Authoritative-Requirements.md")?;
+            eprintln!("  Created: {}", ar_path.display());
+        }
+
         eprintln!(
             "\nSpec generation complete. Output: {}",
             project_dir.display()

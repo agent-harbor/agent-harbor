@@ -70,7 +70,23 @@ pub enum ControlTransport {
 
 impl ControlTransport {
     pub fn new(mount_point: PathBuf) -> Result<Self> {
-        #[cfg(unix)]
+        // macOS carries BOTH the FUSE (macFUSE, ioctl on the control file) and
+        // the FSKit (native AgentHarborFS, xattr RPC) backends. A live FSKit
+        // mount serves a read-only `.agentfs/control` pseudo-file that cannot be
+        // opened `O_RDWR`, so the FUSE ioctl path fails with EACCES against it.
+        // Detect the AgentHarborFS filesystem type and route to the xattr
+        // transport so `ah agent branch {list,create,delete}` work against a
+        // real FSKit mount on this host.
+        #[cfg(target_os = "macos")]
+        {
+            if Self::is_fskit_mount(&mount_point) {
+                Ok(ControlTransport::FSKit { mount_point })
+            } else {
+                Ok(ControlTransport::Fuse { mount_point })
+            }
+        }
+
+        #[cfg(all(unix, not(target_os = "macos")))]
         {
             Ok(ControlTransport::Fuse { mount_point })
         }
@@ -96,6 +112,25 @@ impl ControlTransport {
     #[cfg(target_os = "macos")]
     pub fn new_fskit(mount_point: PathBuf) -> Result<Self> {
         Ok(ControlTransport::FSKit { mount_point })
+    }
+
+    /// Return true when `mount_point` sits on a native AgentHarborFS (FSKit)
+    /// filesystem, as reported by `statfs(2)`'s `f_fstypename`. Used to pick the
+    /// xattr transport over the macFUSE ioctl transport on macOS.
+    #[cfg(target_os = "macos")]
+    fn is_fskit_mount(mount_point: &std::path::Path) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = std::ffi::CString::new(mount_point.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `statfs` fills a zeroed `libc::statfs`; we only read the
+        // NUL-terminated `f_fstypename` field on success.
+        let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(c_path.as_ptr(), &mut sfs) } != 0 {
+            return false;
+        }
+        let fstype = unsafe { std::ffi::CStr::from_ptr(sfs.f_fstypename.as_ptr()) };
+        fstype.to_str() == Ok("AgentHarborFS")
     }
 }
 
@@ -218,14 +253,21 @@ async fn send_fskit_control_request(
 ) -> Result<agentfs_proto::Response> {
     use std::ffi::CString;
 
-    // Path to the control file
-    let control_path = mount_point.join(".agentfs").join("control");
+    // The FSKit extension intercepts the `user.afs.rpc` xattr on ANY item and
+    // routes it through the in-process FsCore (see AgentFsVolume.swift). We use
+    // the mount ROOT directory as the RPC target — matching the working
+    // `FSKitControlClient` in `ah-fs-snapshots` — because the synthetic
+    // `.agentfs/control` pseudo-file is read-only and rejects `setxattr`
+    // (EPERM). We still require `.agentfs/control` to exist as the liveness
+    // signal that the volume is mounted.
+    let liveness_marker = mount_point.join(".agentfs").join("control");
+    let control_path = mount_point.clone();
 
-    if !control_path.exists() {
+    if !liveness_marker.exists() {
         return Err(anyhow!(
             "AgentFS control file not found at {:?}. \
              The filesystem must be mounted before issuing control operations.",
-            control_path
+            liveness_marker
         ));
     }
 

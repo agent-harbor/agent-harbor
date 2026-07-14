@@ -12,11 +12,34 @@ repository.workspace = true
 
 [lib]
 
+# SBI-H1: compile the vendored (nim-stackable-hooks) absolute-jump body-patch +
+# instruction-aware trampoline + x86-64 length-decoder C primitives. See
+# `csrc/VENDORED.md` for provenance/license. The build.rs only compiles on
+# x86_64-linux (the C is x86_64-only) and re-exports the C source path so the
+# same primitives can be injected into a tracee.
+[build-dependencies]
+cc = "1.0"
+
 [dependencies]
+# SBI-H4: the missed-exec notifier renders the caught command with the SHARED
+# renderer and issues the SAME atomic AllowlistMatchConsume RPC the supervisor
+# and the LD_PRELOAD shim use, so its route decision is byte-identical.
+ah-cmdtrace-allowlist.workspace = true
+ah-command-trace-proto.workspace = true
 libc.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
+# SBI-H2: the selective-rewrite test stands up a mock allowlist server speaking
+# the AllowlistMatchConsume wire, and cross-checks the in-tracee hand-rolled SSZ
+# encoding against the canonical proto encoder.
+ah-command-trace-proto.workspace = true
+# SBI-F1: the file-forwarding test stands up the REAL AgentFS interpose FS
+# server (the in-place remote-session backend) so the in-tracee hand-rolled SSZ
+# FsRequest client's bytes land in a real overlay via the authoritative
+# agentfs-proto codec — not a mock string wire.
+ah-remote-session-daemon.workspace = true
 libc.workspace = true
 # The integration test builds and injects into a real static ELF target.
 tempfile.workspace = true

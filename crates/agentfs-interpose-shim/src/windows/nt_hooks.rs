@@ -669,6 +669,29 @@ stackable_hooks::hook! {
         let abs_path = match super::workspace_absolute(&raw_path) {
             Some(p) => p,
             None => {
+                // Spec §5.2 row 2 (`OverlayBackedCache`): `--overlay`
+                // paths sit OUTSIDE the workspace by design but must
+                // route through the daemon so reads see the host
+                // cache and writes copy-up into the session backstore.
+                // This branch fires BEFORE the M4 write-deny below so
+                // the deny never rejects an overlay-cache write, and
+                // BEFORE the passthrough fallback so overlay-cache
+                // reads don't reach real NTFS (which would miss any
+                // previous overlay write on the same path).  The
+                // daemon's `fd_open_windows_resolve` implements the
+                // per-category read/write policy — see
+                // `specs/Public/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`
+                // M2.
+                if super::is_overlay_cache(&raw_path) {
+                    if let Some(abs) = super::canonicalize_for_daemon(&raw_path) {
+                        return nt_fd_open_via_daemon(
+                            "NtCreateFile", &raw_path,
+                            FileHandle, IoStatusBlock, &abs,
+                            DesiredAccess, CreateDisposition, CreateOptions,
+                        );
+                    }
+                }
+
                 // Milestone M4 (spec §5.2 row 3, `ReadOnlyPassthrough`):
                 // deny WRITES to paths that resolve to a real filesystem
                 // target OUTSIDE the workspace.  Reads must still succeed
@@ -769,6 +792,26 @@ stackable_hooks::hook! {
         let abs_path = match super::workspace_absolute(&raw_path) {
             Some(p) => p,
             None => {
+                // Spec §5.2 row 2 (`OverlayBackedCache`): reroute
+                // overlay-cache opens through the daemon so reads see
+                // any prior copy-up in the session upper AND writes
+                // never touch the host cache.  See the corresponding
+                // branch in `NtCreateFile` above for the full rationale
+                // and the M2 milestone reference.
+                if super::is_overlay_cache(&raw_path) {
+                    if let Some(abs) = super::canonicalize_for_daemon(&raw_path) {
+                        // NtOpenFile is by definition open-existing (no
+                        // creation), so hand FILE_OPEN to the daemon
+                        // path resolver — same convention the workspace
+                        // branch below uses.
+                        return nt_fd_open_via_daemon(
+                            "NtOpenFile", &raw_path,
+                            FileHandle, IoStatusBlock, &abs,
+                            DesiredAccess, FILE_OPEN, OpenOptions,
+                        );
+                    }
+                }
+
                 // Milestone M4: same write-deny as `NtCreateFile`.
                 // `NtOpenFile` has no `CreateDisposition` (open-existing
                 // by definition), so only the DesiredAccess mask

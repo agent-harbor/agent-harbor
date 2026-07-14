@@ -498,6 +498,15 @@ async fn probe_claude_credentials(
         debug!("Claude credentials include API key; probing provider");
         probe_claude_api_key(api_key, probe_config).await
     } else {
+        // Current Claude Code releases store OAuth credentials under this exact
+        // native object path. Keep this structural check separate from API-key
+        // probing: an OAuth access token is not an Anthropic API key.
+        let has_oauth_access_token = credential_data
+            .get("claudeAiOauth")
+            .and_then(|oauth| oauth.get("accessToken"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|token| !token.trim().is_empty());
+
         // Check for session token (Claude Code uses this)
         let has_session = credential_data
             .get("sessionKey")
@@ -505,12 +514,17 @@ async fn probe_claude_credentials(
             .map(|v| v.as_str().map(|s| !s.is_empty()).unwrap_or(false))
             .unwrap_or(false);
 
-        if has_session {
+        if has_oauth_access_token {
+            debug!("Claude OAuth credentials structurally validated; API probe not implemented");
+            Ok(ApiProbeTelemetry::default())
+        } else if has_session {
             debug!("Claude session credentials structurally validated; API probe not implemented");
             Ok(ApiProbeTelemetry::default())
         } else {
             Err(ApiProbeError::InvalidCredentials(
-                "Missing required credential fields (api_key or sessionKey)".to_string(),
+                "Missing required credential fields (api_key, claudeAiOauth.accessToken, or \
+                 sessionKey)"
+                    .to_string(),
             ))
         }
     }
@@ -1240,6 +1254,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_claude_session_probe_remains_structural() {
+        let _log = setup_test_logging("claude_session_probe_structural");
         let cred_with_session = serde_json::json!({"sessionKey": "valid-session"});
         let result =
             probe_claude_credentials(&cred_with_session, &ClaudeProbeConfig::default()).await;
@@ -1247,7 +1262,190 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_health_check_accepts_modern_claude_oauth_without_http_probe() {
+        let _log = setup_test_logging("health_check_modern_claude_oauth");
+        let mock_server = MockServer::start().await;
+        let (config, _temp_dir) = create_test_config();
+        let mut account = create_test_account("test-modern-claude-oauth", AgentSoftware::Claude);
+        let access_token = "claude-oauth-access-super-secret";
+        let credential_data = serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": format!("  {access_token}  "),
+                "refreshToken": "claude-oauth-refresh-super-secret",
+                "expiresAt": 4_102_444_800_000_u64
+            },
+            "mcpOAuth": {}
+        });
+        crate::storage::write_account_credentials(&config, &account, &credential_data, None, None)
+            .await
+            .expect("Failed to write test credentials");
+
+        let options = HealthCheckOptions {
+            provider_probe: claude_probe_config_for(&mock_server),
+            ..Default::default()
+        };
+        let result = check_account_health(&config, &mut account, &options).await;
+
+        assert!(
+            result.credential_readable,
+            "credential file should be readable"
+        );
+        assert!(result.credential_valid, "credential JSON should be valid");
+        assert_eq!(result.api_verified, Some(true));
+        assert_eq!(result.new_status, AccountStatus::Active);
+        assert_eq!(account.status, AccountStatus::Active);
+        assert_eq!(
+            result.telemetry.last_verify_result,
+            Some(VerifyResult::Success)
+        );
+        assert!(!result.skipped, "OAuth verification must not be skipped");
+        assert!(result.error.is_none(), "valid OAuth should have no error");
+        assert!(
+            !result
+                .telemetry
+                .verify_notes
+                .as_deref()
+                .unwrap_or_default()
+                .contains(access_token),
+            "telemetry must not expose the OAuth access token"
+        );
+        assert!(
+            mock_server
+                .received_requests()
+                .await
+                .expect("recorded mock requests")
+                .is_empty(),
+            "structural OAuth verification must not make an API-key HTTP probe"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_health_check_rejects_malformed_modern_claude_oauth() {
+        let _log = setup_test_logging("health_check_malformed_modern_claude_oauth");
+        let mock_server = MockServer::start().await;
+        let (config, _temp_dir) = create_test_config();
+        let malformed_credentials = [
+            ("missing", serde_json::json!({"claudeAiOauth": {}})),
+            (
+                "refresh-only",
+                serde_json::json!({
+                    "claudeAiOauth": {"refreshToken": "refresh-only-super-secret"}
+                }),
+            ),
+            (
+                "blank",
+                serde_json::json!({"claudeAiOauth": {"accessToken": "  \t\n  "}}),
+            ),
+            (
+                "null",
+                serde_json::json!({"claudeAiOauth": {"accessToken": null}}),
+            ),
+            (
+                "array",
+                serde_json::json!({
+                    "claudeAiOauth": {"accessToken": ["array-token-super-secret"]}
+                }),
+            ),
+            (
+                "object",
+                serde_json::json!({
+                    "claudeAiOauth": {
+                        "accessToken": {"value": "object-token-super-secret"}
+                    }
+                }),
+            ),
+            (
+                "boolean",
+                serde_json::json!({"claudeAiOauth": {"accessToken": true}}),
+            ),
+            (
+                "number",
+                serde_json::json!({"claudeAiOauth": {"accessToken": 42}}),
+            ),
+            (
+                "wrong-container",
+                serde_json::json!({"claudeAiOauth": [
+                    {"accessToken": "array-container-super-secret"}
+                ]}),
+            ),
+            (
+                "arbitrary-nesting",
+                serde_json::json!({
+                    "unrelated": {"accessToken": "nested-token-super-secret"}
+                }),
+            ),
+        ];
+        let secret_markers = [
+            "refresh-only-super-secret",
+            "array-token-super-secret",
+            "object-token-super-secret",
+            "array-container-super-secret",
+            "nested-token-super-secret",
+        ];
+
+        for (index, (case, credential_data)) in malformed_credentials.into_iter().enumerate() {
+            let mut account = create_test_account(
+                &format!("test-malformed-claude-oauth-{index}"),
+                AgentSoftware::Claude,
+            );
+            crate::storage::write_account_credentials(
+                &config,
+                &account,
+                &credential_data,
+                None,
+                None,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("failed to write {case} credentials: {error}"));
+            let options = HealthCheckOptions {
+                provider_probe: claude_probe_config_for(&mock_server),
+                ..Default::default()
+            };
+
+            let result = check_account_health(&config, &mut account, &options).await;
+
+            assert!(
+                result.credential_readable,
+                "{case}: file should be readable"
+            );
+            assert!(result.credential_valid, "{case}: JSON should be valid");
+            assert_eq!(result.api_verified, Some(false), "{case}");
+            assert_eq!(result.new_status, AccountStatus::Error, "{case}");
+            assert_eq!(account.status, AccountStatus::Error, "{case}");
+            assert_eq!(
+                result.telemetry.last_verify_result,
+                Some(VerifyResult::Invalid),
+                "{case}"
+            );
+            assert!(!result.skipped, "{case}: verification must not be skipped");
+            let error = result.error.as_deref().expect("malformed OAuth error");
+            assert!(
+                error.contains("claudeAiOauth.accessToken"),
+                "{case}: error should identify the required field: {error}"
+            );
+            let notes = result.telemetry.verify_notes.as_deref().unwrap_or_default();
+            for secret in secret_markers {
+                assert!(!error.contains(secret), "{case}: error exposed a secret");
+                assert!(
+                    !notes.contains(secret),
+                    "{case}: telemetry exposed a secret"
+                );
+            }
+        }
+
+        assert!(
+            mock_server
+                .received_requests()
+                .await
+                .expect("recorded mock requests")
+                .is_empty(),
+            "invalid OAuth shapes must not trigger HTTP probes"
+        );
+    }
+
+    #[tokio::test]
     async fn test_claude_credential_probe_invalid() {
+        let _log = setup_test_logging("claude_credential_probe_invalid");
         let empty_cred = serde_json::json!({});
         let result = probe_claude_credentials(&empty_cred, &ClaudeProbeConfig::default()).await;
         assert!(result.is_err(), "Should reject empty credentials");

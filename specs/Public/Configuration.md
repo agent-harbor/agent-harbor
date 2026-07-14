@@ -525,6 +525,49 @@ Behavior:
 - `cow-overlay` requests isolation at the original repo path (Linux: namespaces/binds; macOS/Windows: AgentFS). When impossible, the system falls back to `worktree` with a diagnostic.
 - `in-place` runs the agent directly on the original working copy. Isolation is disabled, but FsSnapshots may still be available when the chosen provider supports in‑place capture (e.g., Git shadow commits, ZFS/Btrfs snapshots). Use `fs-snapshots = "disable"` to turn snapshots off entirely.
 
+### Static syscall interception
+
+Control the mechanism Agent Harbor uses to intercept tool-command `execve`s from
+a **static** (LD_PRELOAD-immune) agent binary under remote command routing. A
+static-PIE agent (e.g. grok, shipped as a static ELF behind Nix `#!` wrappers)
+cannot be intercepted via `LD_PRELOAD`, so its launch is wrapped in one of two
+internal launchers. This is an analogous top-level launch knob alongside
+`fs-snapshots` / `working-copy`.
+
+TOML key (top‑level):
+
+```toml
+static-syscall-interception-method = "supervisor"   # supervisor|hybrid
+```
+
+- `static-syscall-interception-method`: string — `supervisor` (default) |
+  `hybrid`.
+  - `supervisor` — the **default**. A persistent external ptrace
+    execve-supervisor (`ah agent static-supervise`). Robust and
+    linkage-agnostic: it works regardless of how the agent binary is linked, at
+    the cost of a ptrace tracer on the agent's syscall path.
+  - `hybrid` — inject the shim + body-patch the agent's `execve` sites +
+    arm a seccomp PC-range backstop, then **detach** (`ah agent static-hybrid`).
+    Near-zero steady-state overhead because no persistent tracer remains on the
+    agent's syscall path; **x86_64-linux only**; falls back **loudly** to the
+    supervisor (or ACP) if arming fails, so the default path is never silently
+    replaced.
+
+Flag / ENV mapping:
+
+- Flag: `--static-syscall-interception-method <supervisor|hybrid>`. It
+  participates in the precedence chain, so it is declared as `Option<T>` with
+  **no** clap `default_value`; the default (`supervisor`) is applied after all
+  layers merge.
+- ENV: `AH_STATIC_SYSCALL_INTERCEPTION_METHOD`.
+
+**Precedence**: the standard chain — CLI flag > `AH_STATIC_SYSCALL_INTERCEPTION_METHOD`
+env > repo-user > repo > user > system > default `supervisor`. After the merge,
+`ah` resolves the effective method and exports
+`AH_STATIC_SYSCALL_INTERCEPTION_METHOD=<resolved>` into the launched agent/proxy
+child environment, which both the in-process PTY launcher and the LLM-proxy
+subprocess read.
+
 ### `[branch]` Section
 
 Lifecycle hooks for branch/workspace creation. Two optional commands bracket the

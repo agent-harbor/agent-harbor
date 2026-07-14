@@ -1,0 +1,53 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `ah-extras` — the source-format-neutral **Extra** model (EX0 of the
+//! Extras initiative).
+//!
+//! An *Extra* is a named, versioned bundle a user declares once and reuses
+//! across machines, workspaces, and agents. A single Extra can carry skill
+//! files, MCP servers, plugins/extensions, and the credentials those pieces
+//! require. This crate implements the foundation that EX2 (per-agent
+//! translation) and EX3 (layered config) build on:
+//!
+//! - [`schema`] mirrors the `extra.toml` manifest format defined in
+//!   [`specs/Public/Extras.md`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Public/Extras.md)
+//!   (`name`, `version`, `description`, `[[skills]]`, `[[mcp_servers]]`,
+//!   `[[credentials]]`, `[[plugins]]`, `[requires]`). All structs use
+//!   `#[serde(deny_unknown_fields)]` so typos surface as errors, and the
+//!   credential `kind` is constrained to the registered set via
+//!   [`schema::CredentialKind`].
+//! - [`Extra`] is the parsed, validated model plus a blake3 content address
+//!   and a [`VersionIdentity`] combining `name` + `version` + content hash.
+//! - [`load_extra`] is the first-class **add-from-file** primitive: it reads
+//!   an `extra.toml` *plus its payload* (the referenced skill files) from a
+//!   local directory, validating that referenced payload paths exist. EX5
+//!   `--from` and the EX6 Marketplace download both reduce to this.
+//! - [`resolve`] turns a list of Extras into a deduplicated, ordered
+//!   *effective Extra set*, reporting conflicts (a clashing MCP server name
+//!   or credential injection target) rather than silently merging.
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+pub mod audit;
+pub mod floor;
+pub mod manage;
+pub mod market;
+pub mod org;
+pub mod provenance;
+pub mod resolver;
+pub mod revocation;
+pub mod schema;
+pub mod store;
+
+pub use market::{PublishedArtifact, PublisherDesignation, PublisherIdentity, Registry};
+pub use org::OrgContext;
+pub use provenance::{ExtraProvenance, InstallSource, TrustClass};
+pub use resolver::{EffectiveExtraSet, ExtraRef, resolve};
+pub use revocation::{Revocation, RevocationList};
+pub use schema::{
+    Credential, CredentialKind, Extra, ExtraError, ExtraManifest, InjectTarget, McpServer, Plugin,
+    Requires, Skill, VersionIdentity, load_extra,
+};
+pub use store::{DirExtraStore, ExtraStore, extras_store_root, extras_store_roots};

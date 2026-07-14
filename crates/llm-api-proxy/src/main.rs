@@ -1712,17 +1712,36 @@ fn maybe_wrap_static_supervise(command: Vec<String>, allowlist_mode: bool) -> Ve
         .or_else(|| std::env::var("AH_CLI_BIN").ok().filter(|v| !v.trim().is_empty()))
         .unwrap_or_else(|| "ah".to_string());
 
+    // SBI-H4 selection: `AH_STATIC_SYSCALL_INTERCEPTION_METHOD=hybrid` opts into
+    // the hybrid inject+body-patch+backstop launcher (`static-hybrid`); anything
+    // else (incl. unset) keeps the SHIPPED, DEFAULT external ptrace supervisor
+    // (`static-supervise`). The hybrid subcommand falls back loudly to the
+    // supervisor / ACP internally if arming fails, so the default path is never
+    // silently replaced. `ah-cli` resolves the config knob (CLI flag > env >
+    // TOML > default `supervisor`) and exports the canonical env var; this proxy
+    // is an `ah`-launched subprocess and inherits it. The pre-promotion
+    // `AH_STATIC_INTERCEPT` name is kept as a one-line back-compat fallback
+    // (deprecated; never released).
+    let method = std::env::var("AH_STATIC_SYSCALL_INTERCEPTION_METHOD")
+        .ok()
+        .or_else(|| std::env::var("AH_STATIC_INTERCEPT").ok());
+    let subcommand = match method.as_deref() {
+        Some("hybrid") => "static-hybrid",
+        _ => "static-supervise",
+    };
+
     tracing::info!(
         agent = %command[0],
         ah = %ah_bin,
-        "SBI-M4b: agent is LD_PRELOAD-immune under remote+allowlist routing — \
-         wrapping launch in `ah agent static-supervise` (ptrace execve-supervisor)"
+        mode = subcommand,
+        "SBI-M4b/H4: agent is LD_PRELOAD-immune under remote+allowlist routing — \
+         wrapping launch in `ah agent {subcommand}`"
     );
 
     let mut wrapped = Vec::with_capacity(command.len() + 4);
     wrapped.push(ah_bin);
     wrapped.push("agent".to_string());
-    wrapped.push("static-supervise".to_string());
+    wrapped.push(subcommand.to_string());
     wrapped.push("--".to_string());
     wrapped.extend(command);
     wrapped
@@ -2911,6 +2930,31 @@ fn add_cursor_routes(app: Router, state: CursorMockState) -> Router {
         "/aiserver.v1.DashboardService/GetCliDownloadUrl",
         post(handle_cursor_empty_proto),
     )
+    // Interactive native-TUI composer bootstrap: after the workspace-trust check
+    // clears, cursor-agent's TUI (NOT the ACP path) POSTs these three Connect-RPC
+    // Unary calls while mounting the composer. Without routes the mock 404s them
+    // (verified first-hand by decoding the request-capture `captures.ndjson`:
+    // GetManagedSkills/GetGlobalCommands/NameAgent returned 404 while GetMe/
+    // BootstrapStatsig/GetServerConfig etc. were 200). An empty 200 protobuf is a
+    // valid Connect Unary response for each (empty managed-skills list, empty
+    // global-commands list, empty agent name → cursor keeps its default name),
+    // mirroring the other empty-proto dashboard routes. The ACP path never calls
+    // these, which is why only the native-TUI path needs them. (Note: adding these
+    // eliminates the 404s but does NOT by itself complete the round-trip — the
+    // native-TUI RunSSE turn has a separate, deeper blocker; see the RA-Cursor
+    // native-TUI e2e for the tracked residual.)
+    .route(
+        "/aiserver.v1.DashboardService/GetManagedSkills",
+        post(handle_cursor_empty_proto),
+    )
+    .route(
+        "/aiserver.v1.DashboardService/GetGlobalCommands",
+        post(handle_cursor_empty_proto),
+    )
+    .route(
+        "/aiserver.v1.AiService/NameAgent",
+        post(handle_cursor_empty_proto),
+    )
     .route(
         "/aiserver.v1.AiService/GetUsableModels",
         post(handle_cursor_get_usable_models),
@@ -2918,6 +2962,29 @@ fn add_cursor_routes(app: Router, state: CursorMockState) -> Router {
     .route(
         "/aiserver.v1.AiService/GetDefaultModelForCli",
         post(handle_cursor_get_default_model),
+    )
+    // ACP-mode bootstrap analytics: `cursor-agent acp`'s `initSharedServices()`
+    // POSTs `BootstrapStatsig` (twice) before GetMe. Serve empty 200 protobuf so
+    // the session-services init does not abort (verified first-hand: without this
+    // it routed upstream and 401'd, failing `session/new`).
+    // Interactive cursor-agent (native TUI) POSTs `/auth/exchange_user_api_key`
+    // with `Authorization: Bearer <token>` to exchange its API key for a session
+    // token BEFORE it opens the RunSSE turn stream. Without a route the mock 404s,
+    // cursor's auth exchange returns null, and cursor drops into a "Connection
+    // lost. Retry attempted." loop and never reaches RunSSE (verified first-hand by
+    // decoding the request-capture MITM's captures.ndjson: GetMe/BootstrapStatsig
+    // 200 but exchange_user_api_key 404). The ACP path never calls this (it uses
+    // file-credentials directly), which is why only the native-TUI path needs it.
+    // cursor accepts any 200 JSON carrying BOTH `accessToken` and `refreshToken`
+    // (verified from the cursor-cli 2026.04.08 bundle:
+    // `"accessToken" in n && "refreshToken" in n ? n : null`).
+    .route(
+        "/auth/exchange_user_api_key",
+        post(handle_cursor_exchange_user_api_key),
+    )
+    .route(
+        "/aiserver.v1.AnalyticsService/BootstrapStatsig",
+        post(handle_cursor_analytics_json),
     )
     .route(
         "/aiserver.v1.AnalyticsService/TrackEvents",
@@ -2967,6 +3034,27 @@ async fn handle_cursor_get_default_model() -> Response {
 
 async fn handle_cursor_analytics_json() -> Response {
     axum::response::Json(serde_json::json!({})).into_response()
+}
+
+/// Mock `/auth/exchange_user_api_key`: exchange the presented API key/bearer token
+/// for a session token pair. cursor's interactive native-TUI launch calls this
+/// before RunSSE and only accepts a 200 JSON body carrying BOTH `accessToken` and
+/// `refreshToken` (else it treats auth as failed and never opens the turn stream).
+/// The token values are opaque to the mock — the RunSSE/BidiAppend backend is what
+/// serves the scripted turn — so echo a deterministic session token pair.
+async fn handle_cursor_exchange_user_api_key() -> Response {
+    // Return JWT-FORMAT tokens (header.payload.signature, exp far in the future).
+    // Cursor validates the exchanged accessToken as a JWT and reads its `exp`; a
+    // non-JWT opaque string fails that check so cursor refuses to cache it and
+    // re-exchanges on every authenticated request (~37x/turn, every ~2.3s). A
+    // well-formed long-lived JWT lets cursor cache the session token and stop the
+    // re-auth churn. The signature is not verified by the mock backend.
+    const ACCESS_TOKEN: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhaC1tb2NrLWN1cnNvci11c2VyIiwiaXNzIjoiaHR0cHM6Ly9hcGkyLmN1cnNvci5zaCIsImF1ZCI6ImN1cnNvciIsInNjb3BlIjoiY3Vyc29yIiwiZXhwIjo0MTAyNDQ0ODAwLCJpYXQiOjE3MDAwMDAwMDB9.YWgtbW9jay1zaWduYXR1cmUtbm90LXZlcmlmaWVk";
+    axum::response::Json(serde_json::json!({
+        "accessToken": ACCESS_TOKEN,
+        "refreshToken": ACCESS_TOKEN,
+    }))
+    .into_response()
 }
 
 async fn handle_cursor_bidi_append(state: CursorMockState, body: Bytes) -> Response {
@@ -3077,6 +3165,17 @@ impl CursorToolDispatch {
         }
     }
 
+    fn encode_completed_frame(&self) -> Vec<u8> {
+        match self {
+            Self::Write(command) => {
+                llm_api_proxy::cursor_proto::encode_agent_write_tool_completed(command)
+            }
+            Self::Shell(command) => {
+                llm_api_proxy::cursor_proto::encode_agent_shell_tool_completed(command)
+            }
+        }
+    }
+
     fn tool_result_content(&self) -> String {
         match self {
             Self::Write(command) => format!("Created {}", command.path),
@@ -3155,8 +3254,19 @@ async fn drive_cursor_run_sse(
             );
             send_cursor_message(tx, dispatch.encode_server_frame()).await?;
 
+            // Cursor's FULL interactive Ink render loop under the recorder PTY takes
+            // tens of seconds (observed ~45-48s from RunSSE to the on-screen "Run this
+            // command?" dialog) before the user (here: the recorder auto-answer pipe)
+            // can approve and the SAME cursor self-execs the gated shell command and
+            // posts its result back over BidiAppend. A tight 30s wait here would close
+            // the RunSSE stream WHILE the pipe is still working toward the answer — the
+            // stream-end aborts cursor's in-flight turn/exec so the marker never lands
+            // (the intermittent "Timed out waiting for Cursor tool result id=1" +
+            // "RunSSE stream failed" mode). Give the result a generous window that
+            // comfortably exceeds cursor's slow interactive render+approve+exec path
+            // yet stays well inside the nextest per-cell budget (anti-runaway).
             let Some(result) = state
-                .wait_for_write_result(&request_id, bookkeeping.exec_id, Duration::from_secs(30))
+                .wait_for_write_result(&request_id, bookkeeping.exec_id, Duration::from_secs(150))
                 .await
             else {
                 return Err(format!(
@@ -3184,6 +3294,7 @@ async fn drive_cursor_run_sse(
                 ));
             }
             state.remove_pending_tool(&request_id, bookkeeping.exec_id).await;
+            send_cursor_message(tx, dispatch.encode_completed_frame()).await?;
 
             let tool_result_payload = serde_json::json!({
                 "model": "gpt-4o",
@@ -4659,6 +4770,12 @@ async fn handle_openai_responses_websocket(
 
     tracing::info!("WebSocket connection opened for /v1/responses");
 
+    // Codex 0.144 advertises some runtime tools inside named namespaces on its
+    // one-time warmup frame, then omits the catalog from generated turns. The
+    // Responses API requires the same namespace on returned function-call
+    // items so Codex can route the call to the matching local handler.
+    let mut declared_tool_namespaces = std::collections::HashMap::new();
+
     // Process multiple requests on the same WebSocket connection.
     // Codex sends a warmup request (`generate: false`) first, then the real
     // turn request on the same connection. Each request is a text message
@@ -4717,6 +4834,40 @@ async fn handle_openai_responses_websocket(
         let is_warmup = payload.get("generate").and_then(|v| v.as_bool()) == Some(false);
 
         if is_warmup {
+            if let Some(namespaces) = openai_responses_declared_tool_namespaces(&payload) {
+                declared_tool_namespaces = namespaces;
+            }
+
+            // New Codex WebSocket clients send the tool catalog only on this
+            // warmup frame. Observe it without advancing scenario playback so
+            // tool validation and request-fixture capture see the same catalog
+            // that an HTTP request would carry at the top level.
+            let observation = {
+                let proxy_guard = proxy.read().await;
+                if proxy_guard.is_scenario_mode() {
+                    let request = llm_api_proxy::proxy::ProxyRequest {
+                        client_format: llm_api_proxy::converters::ApiFormat::OpenAIResponses,
+                        mode: llm_api_proxy::proxy::ProxyMode::Scenario,
+                        payload: payload.clone(),
+                        headers: upgrade_headers.clone(),
+                        request_id: format!("req-{}", uuid::Uuid::new_v4()),
+                        streaming: true,
+                    };
+                    proxy_guard.observe_scenario_request(&request).await
+                } else {
+                    Ok(())
+                }
+            };
+            if let Err(error) = observation {
+                tracing::error!(%error, "WebSocket warmup observation failed");
+                let error_msg = serde_json::json!({
+                    "type": "error",
+                    "error": { "message": format!("Proxy error: {error}") }
+                });
+                let _ = socket.send(Message::Text(error_msg.to_string().into())).await;
+                continue;
+            }
+
             let response_id = format!("resp-{}", uuid::Uuid::new_v4());
             let created = serde_json::json!({
                 "type": "response.created",
@@ -4824,15 +4975,29 @@ async fn handle_openai_responses_websocket(
                         if json_data.trim() == "[DONE]" {
                             continue;
                         }
-                        if let Err(e) =
-                            socket.send(Message::Text(json_data.to_string().into())).await
-                        {
+                        let mut event = serde_json::from_str(json_data).unwrap_or_else(|error| {
+                            tracing::warn!(%error, "Invalid scenario SSE event for WebSocket");
+                            serde_json::Value::String(json_data.to_string())
+                        });
+                        apply_openai_responses_tool_namespaces(
+                            &mut event,
+                            &declared_tool_namespaces,
+                        );
+                        let event = match event {
+                            serde_json::Value::String(original) => original,
+                            event => event.to_string(),
+                        };
+                        if let Err(e) = socket.send(Message::Text(event.into())).await {
                             tracing::warn!("Failed to send WebSocket message: {}", e);
                             return;
                         }
                     }
                 } else {
-                    for event in openai_responses_payload_to_ws_events(&response.payload) {
+                    for mut event in openai_responses_payload_to_ws_events(&response.payload) {
+                        apply_openai_responses_tool_namespaces(
+                            &mut event,
+                            &declared_tool_namespaces,
+                        );
                         let json = serde_json::to_string(&event).unwrap_or_default();
                         if let Err(e) = socket.send(Message::Text(json.into())).await {
                             tracing::warn!("Failed to send WebSocket message: {}", e);
@@ -4857,6 +5022,72 @@ async fn handle_openai_responses_websocket(
 
         // After sending the response, continue listening for more requests.
         // Codex may send multiple turns on the same WebSocket connection.
+    }
+}
+
+/// Extract function-name to namespace bindings from a Responses tool catalog.
+///
+/// Returning `Some(empty)` is intentional: a newly advertised flat catalog
+/// clears bindings retained from an earlier warmup on the same connection.
+fn openai_responses_declared_tool_namespaces(
+    payload: &serde_json::Value,
+) -> Option<std::collections::HashMap<String, String>> {
+    let tools = llm_api_proxy::scenario::declared_tool_definitions(payload)?;
+    let mut namespaces = std::collections::HashMap::new();
+
+    for namespace in tools {
+        if namespace.get("type").and_then(serde_json::Value::as_str) != Some("namespace") {
+            continue;
+        }
+        let Some(namespace_name) = namespace.get("name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(children) = namespace.get("tools").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        for child in children {
+            let Some(tool_name) = child.get("name").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            namespaces.insert(tool_name.to_string(), namespace_name.to_string());
+        }
+    }
+
+    Some(namespaces)
+}
+
+/// Add the advertised namespace to every function-call item in a Responses
+/// event, including the copy nested under `response.completed.response.output`.
+fn apply_openai_responses_tool_namespaces(
+    value: &mut serde_json::Value,
+    namespaces: &std::collections::HashMap<String, String>,
+) {
+    match value {
+        serde_json::Value::Object(object) => {
+            let namespace = (object.get("type").and_then(serde_json::Value::as_str)
+                == Some("function_call"))
+            .then(|| object.get("name").and_then(serde_json::Value::as_str))
+            .flatten()
+            .and_then(|name| namespaces.get(name))
+            .cloned();
+            if object.get("namespace").is_none() {
+                if let Some(namespace) = namespace {
+                    object.insert(
+                        "namespace".to_string(),
+                        serde_json::Value::String(namespace),
+                    );
+                }
+            }
+            for child in object.values_mut() {
+                apply_openai_responses_tool_namespaces(child, namespaces);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                apply_openai_responses_tool_namespaces(item, namespaces);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -6404,7 +6635,7 @@ mod tests {
     struct WsResponsesTurn {
         response_id: Option<String>,
         text_done: Vec<String>,
-        function_calls: Vec<(String, String)>,
+        function_calls: Vec<(String, String, Option<String>)>,
         completed_output_len: usize,
     }
 
@@ -6452,7 +6683,11 @@ mod tests {
                             .and_then(|value| value.as_str())
                             .expect("function call should include name")
                             .to_string();
-                        turn.function_calls.push((call_id, name));
+                        let namespace = item
+                            .get("namespace")
+                            .and_then(|value| value.as_str())
+                            .map(str::to_string);
+                        turn.function_calls.push((call_id, name, namespace));
                     }
                 }
                 Some("response.completed") => {
@@ -6475,11 +6710,17 @@ mod tests {
         }
     }
 
-    async fn start_responses_ws_test_server(scenario_path: &std::path::Path) -> SocketAddr {
+    async fn start_responses_ws_test_server(
+        scenario_path: &std::path::Path,
+        strict_tools_validation: bool,
+        agent_requests_dir: Option<&std::path::Path>,
+    ) -> SocketAddr {
         let mut config = ProxyConfig::default();
         config.scenario.enabled = true;
         config.scenario.scenario_file = Some(scenario_path.to_string_lossy().to_string());
         config.scenario.agent_type = Some("codex".to_string());
+        config.scenario.strict_tools_validation = strict_tools_validation;
+        config.scenario.agent_requests_dir = agent_requests_dir.map(std::path::Path::to_path_buf);
 
         let proxy = Arc::new(tokio::sync::RwLock::new(
             LlmApiProxy::new(config).await.expect("create proxy"),
@@ -6921,7 +7162,8 @@ timeline:
         )
         .expect("write scenario");
 
-        let addr = start_responses_ws_test_server(&scenario_path).await;
+        let archive_dir = temp_dir.path().join("agent-requests");
+        let addr = start_responses_ws_test_server(&scenario_path, false, Some(&archive_dir)).await;
         let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/responses"))
             .await
             .expect("connect websocket");
@@ -6930,7 +7172,24 @@ timeline:
             &mut socket,
             serde_json::json!({
                 "type": "response.create",
-                "generate": false
+                "generate": false,
+                "input": [{
+                    "type": "additional_tools",
+                    "role": "developer",
+                    "tools": [{
+                        "type": "namespace",
+                        "name": "collaboration",
+                        "tools": [{
+                            "type": "function",
+                            // codex 0.131+ renamed exec_command -> shell_command;
+                            // simulate the current codex WebSocket catalog so the
+                            // mock's Codex profile default matches without needing
+                            // reconciliation to rewrite it.
+                            "name": "shell_command",
+                            "parameters": {"type": "object"}
+                        }]
+                    }]
+                }]
             }),
         )
         .await;
@@ -6959,7 +7218,11 @@ timeline:
         assert_eq!(first.text_done, vec!["Run first command"]);
         assert_eq!(
             first.function_calls,
-            vec![("call_first".to_string(), "exec_command".to_string())]
+            vec![(
+                "call_first".to_string(),
+                "shell_command".to_string(),
+                Some("collaboration".to_string())
+            )]
         );
         assert_eq!(
             first.completed_output_len, 2,
@@ -6983,7 +7246,11 @@ timeline:
         assert_eq!(second.text_done, vec!["Run second command"]);
         assert_eq!(
             second.function_calls,
-            vec![("call_second".to_string(), "exec_command".to_string())]
+            vec![(
+                "call_second".to_string(),
+                "shell_command".to_string(),
+                Some("collaboration".to_string())
+            )]
         );
         assert_eq!(
             second.completed_output_len, 2,
@@ -7010,6 +7277,145 @@ timeline:
             "final response should not request another tool"
         );
         assert_eq!(third.completed_output_len, 1);
+    }
+
+    #[tokio::test]
+    async fn openai_responses_websocket_validates_nested_warmup_tools() {
+        let temp_dir = tempfile::TempDir::new().expect("temp dir");
+        let scenario_path = temp_dir.path().join("codex_ws_warmup.yaml");
+        std::fs::write(
+            &scenario_path,
+            r#"
+name: codex_ws_warmup
+server:
+  mode: mock
+  llmApiStyle: openai
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "unused"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: "unused"
+"#,
+        )
+        .expect("write scenario");
+
+        let archive_dir = temp_dir.path().join("agent-requests");
+        let addr = start_responses_ws_test_server(&scenario_path, true, Some(&archive_dir)).await;
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/responses"))
+            .await
+            .expect("connect websocket");
+        socket
+            .send(WsMessage::Text(
+                serde_json::json!({
+                    "type": "response.create",
+                    "generate": false,
+                    "input": [{
+                        "role": "developer",
+                        "tools": [{
+                            "name": "future_codex_tool",
+                            "description": "A tool unknown to this proxy",
+                            "parameters": {"type": "object"}
+                        }]
+                    }]
+                })
+                .to_string(),
+            ))
+            .await
+            .expect("send warmup");
+
+        let message = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+            .await
+            .expect("warmup response")
+            .expect("websocket should remain open")
+            .expect("websocket frame should be valid");
+        let WsMessage::Text(text) = message else {
+            panic!("expected a text error frame, got {message:?}");
+        };
+        let payload: serde_json::Value =
+            serde_json::from_str(&text).expect("error frame should be JSON");
+        assert_eq!(
+            payload.get("type").and_then(|value| value.as_str()),
+            Some("error")
+        );
+        assert!(
+            payload
+                .pointer("/error/message")
+                .and_then(|value| value.as_str())
+                .is_some_and(|message| message.contains("future_codex_tool")),
+            "strict validation should observe the nested warmup catalog: {payload}"
+        );
+        assert!(
+            archive_dir.join("codex/unknown/tools.json").exists(),
+            "warmup observation should capture nested tools in the isolated archive"
+        );
+    }
+
+    /// Raw fixture capture must retain Codex's metadata-only WebSocket warmup:
+    /// it is the only frame that contains the 0.144+ static tool catalog.
+    #[tokio::test]
+    async fn openai_responses_websocket_logs_warmup_request() {
+        let temp_dir = tempfile::TempDir::new().expect("temp dir");
+        let scenario_path = temp_dir.path().join("codex_ws_warmup_log.yaml");
+        std::fs::write(
+            &scenario_path,
+            r#"
+name: codex_ws_warmup_log
+server:
+  mode: mock
+  llmApiStyle: openai
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "unused"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: "unused"
+"#,
+        )
+        .expect("write scenario");
+
+        let request_log = temp_dir.path().join("requests.ndjson");
+        let previous_log = std::env::var_os("REQUEST_LOG_TEMPLATE");
+        std::env::set_var("REQUEST_LOG_TEMPLATE", &request_log);
+
+        let addr = start_responses_ws_test_server(&scenario_path, false, None).await;
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/responses"))
+            .await
+            .expect("connect websocket");
+        let warmup = send_ws_response_create(
+            &mut socket,
+            serde_json::json!({
+                "type": "response.create",
+                "generate": false,
+                "input": [{
+                    "role": "developer",
+                    "tools": [{
+                        "name": "exec_command",
+                        "parameters": {"type": "object"}
+                    }]
+                }]
+            }),
+        )
+        .await;
+        assert!(warmup.response_id.is_some(), "warmup should complete");
+
+        match previous_log {
+            Some(value) => std::env::set_var("REQUEST_LOG_TEMPLATE", value),
+            None => std::env::remove_var("REQUEST_LOG_TEMPLATE"),
+        }
+
+        let entry = std::fs::read_to_string(&request_log).expect("read request log");
+        let warmup_entry: serde_json::Value =
+            serde_json::from_str(&entry).expect("parse request log entry");
+        assert_eq!(warmup_entry["body"]["generate"], false);
+        assert_eq!(
+            warmup_entry["body"]["input"][0]["tools"][0]["name"],
+            "exec_command"
+        );
     }
 
     #[test]
@@ -8161,7 +8567,7 @@ timeline:
             write_frame
                 .windows(b"cursor-write-test".len())
                 .any(|window| window == b"cursor-write-test"),
-            "write command should stream before the tool result is available"
+            "write timeline entry should stream before the tool result is available"
         );
         assert!(
             !driver.is_finished(),
@@ -8196,6 +8602,148 @@ timeline:
                 .any(|window| window == b"Done. Created test.txt."),
             "final assistant text should stream only after the write result is accepted"
         );
+    }
+
+    #[tokio::test]
+    async fn cursor_real_write_result_advances_to_follow_up_shell() {
+        use std::io::Write as _;
+
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace_root = manifest_dir
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("llm-api-proxy crate must be inside the workspace crates directory");
+        let log_dir = workspace_root.join("target/test-logs/llm-api-proxy");
+        std::fs::create_dir_all(&log_dir).expect("create proxy test log directory");
+        let log_path = log_dir.join(format!(
+            "cursor-real-write-result-progression-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        let mut log = std::fs::File::create(&log_path).expect("create progression test log");
+
+        let scenario = tempfile::NamedTempFile::new().expect("scenario temp file");
+        let witness = "/tmp/isolated-home/consent-witness.txt";
+        std::fs::write(
+            scenario.path(),
+            format!(
+                r#"
+name: cursor_real_write_result_progression
+server:
+  mode: mock
+  llmApiStyle: openai
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Create the marker'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'Requesting approval.'
+  - agentToolUse:
+      toolName: writeFile
+      toolCallId: cursor-protected-write
+      args:
+        path: '{witness}'
+        text: 'approved-by=allow-once'
+      result: 'Created witness'
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'Approval received.'
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: cursor-follow-up-shell
+      args:
+        skip_approval: true
+        cmd: 'printf marker'
+      result: 'marker'
+      status: ok
+"#
+            ),
+        )
+        .expect("write scenario");
+
+        let mut config = ProxyConfig::default();
+        config.scenario.enabled = true;
+        config.scenario.scenario_file = Some(scenario.path().to_string_lossy().to_string());
+        config.scenario.agent_type = Some("cursor".to_string());
+        config.scenario.agent_version = Some("test".to_string());
+        let proxy = Arc::new(tokio::sync::RwLock::new(
+            LlmApiProxy::new(config).await.expect("proxy"),
+        ));
+        let state = CursorMockState::new(proxy, None);
+        let run_request_id = "cursor-run-stream";
+        state.set_prompt(run_request_id, Some("Create the marker".to_string())).await;
+
+        let (mut tx, mut rx) =
+            futures::channel::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(16);
+        let stream_state = state.clone();
+        let driver = tokio::spawn(async move {
+            drive_cursor_run_sse(
+                stream_state,
+                run_request_id.to_string(),
+                HashMap::new(),
+                &mut tx,
+            )
+            .await
+        });
+
+        let mut saw_write_exec = false;
+        for _ in 0..2 {
+            let frame = tokio::time::timeout(Duration::from_secs(2), rx.next())
+                .await
+                .expect("initial frame timeout")
+                .expect("initial frame")
+                .expect("initial frame ok");
+            saw_write_exec |=
+                !llm_api_proxy::cursor_proto::parse_agent_write_commands_from_connect_body(&frame)
+                    .is_empty();
+        }
+        assert!(
+            saw_write_exec,
+            "protected write execution frame must be emitted"
+        );
+
+        let real_result = llm_api_proxy::cursor_proto::encode_bidi_append_write_success(
+            "4f01f153-20cc-481f-87c6-2ab9a6bd05d2",
+            2,
+            1,
+            witness,
+            1,
+            22,
+        );
+        let response = handle_cursor_bidi_append(state, Bytes::from(real_result)).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+        let mut follow_up_shell = None;
+        for _ in 0..4 {
+            let frame = tokio::time::timeout(Duration::from_secs(2), rx.next())
+                .await
+                .expect("follow-up frame timeout")
+                .expect("follow-up frame")
+                .expect("follow-up frame ok");
+            if let Some(shell) =
+                llm_api_proxy::cursor_proto::parse_agent_shell_commands_from_connect_body(&frame)
+                    .into_iter()
+                    .next()
+            {
+                follow_up_shell = Some(shell);
+                break;
+            }
+        }
+        let shell = follow_up_shell.expect("real write result must advance to follow-up shell");
+        assert_eq!(shell.tool_call_id, "cursor-follow-up-shell");
+        assert_eq!(shell.command, "printf marker");
+        writeln!(
+            log,
+            "decoded_write_result=true\nfollow_up_tool={}\nfollow_up_command={}",
+            shell.tool_call_id, shell.command
+        )
+        .expect("write progression test log");
+
+        driver.abort();
+        let _ = driver.await;
     }
 
     #[test]

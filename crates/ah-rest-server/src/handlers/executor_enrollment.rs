@@ -204,7 +204,15 @@ async fn handle_jwt(service: EnrollmentService, req: EnrollRequest) -> axum::res
             );
         }
         Err(BootstrapTokenError::InvalidToken(detail)) => {
-            return err(StatusCode::UNAUTHORIZED, "invalid_token", detail);
+            warn!(
+                error = %detail,
+                "bootstrap enrollment token rejected"
+            );
+            return err(
+                StatusCode::UNAUTHORIZED,
+                "invalid_token",
+                "bootstrap token is invalid",
+            );
         }
     };
 

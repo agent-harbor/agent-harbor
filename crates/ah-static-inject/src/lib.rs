@@ -48,10 +48,26 @@ pub use error::StaticInjectError;
 /// supervisor path it gates is Linux/x86_64-only.
 pub mod elf_sniff;
 
-pub use elf_sniff::{has_pt_interp, is_ld_preload_immune, is_ld_preload_immune_resolving_wrappers};
+pub use elf_sniff::{
+    has_pt_interp, is_ld_preload_immune, is_ld_preload_immune_resolving_wrappers,
+    resolve_terminal_elf,
+};
 
 /// Result alias for this crate.
 pub type Result<T> = std::result::Result<T, StaticInjectError>;
+
+/// SBI-H1 syscall-site scanner: find raw `syscall` (`0f 05`) sites in a `.text`
+/// image and classify each by a preceding `mov eax, <nr>`. Host-agnostic (pure
+/// byte parse), so it compiles everywhere and is unit-testable off-target.
+pub mod syscall_scan;
+
+pub use syscall_scan::{ScanStats, SyscallSite, scan_stats, scan_syscall_sites};
+
+/// SBI-H1 FFI to the vendored (nim-stackable-hooks) absolute-jump body-patch +
+/// instruction-aware trampoline + x86-64 length-decoder C primitives. Only
+/// present on x86_64-linux (the vendored C is x86_64-only).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod bodypatch;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod driver;
@@ -73,8 +89,46 @@ pub use elf_loader::{LoadedImage, RelocStats, inject_runtime, spawn_and_inject};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod supervisor;
 
+/// SBI-H4b exec-chain follower: spawn a wrapped agent (grok's `bin/grok → bwrap
+/// → grok-launcher → libexec/grok/grok`) and trace its execs to the FIRST
+/// LD_PRELOAD-immune (no `PT_INTERP`) binary, returning a [`TraceeSession`]
+/// adopted at THAT exec stop so the hybrid injects at the terminal static grok.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod exec_follow;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use exec_follow::{FollowedExec, spawn_and_follow_to_terminal_exec};
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use supervisor::{ExecDecision, ExecEvent, ExecPolicy, ExecSupervisor, SuperviseOutcome};
+
+/// SBI-H1 hybrid-mode primary interception: driver-side orchestration of scan +
+/// body-patch + trampoline (inject the H1 shim, scan the tracee `.text`,
+/// request in-tracee patching via the vendored C, then the caller detaches).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod hybrid;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use hybrid::{
+    BackstopArmOutcome, HybridInstallOutcome, arm_backstop, install_patches, patchable_sites,
+    resolve_dynsym_vaddr,
+};
+
+/// SBI-H3 external USER_NOTIF notifier: receive the seccomp listener fd the
+/// injected shim exports via `SCM_RIGHTS`, then service
+/// `SECCOMP_IOCTL_NOTIF_RECV` to OBSERVE a missed `execve`/`execveat` at the
+/// kernel boundary (the exec tail the in-process SIGSYS handler cannot survive).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod notifier;
+
+/// SBI-H4 hybrid launcher: the production inject → scan+patch → arm backstop →
+/// DETACH sequence (parallel to [`ExecSupervisor`]) plus the thin external
+/// missed-exec notifier. Behind the hidden `ah agent static-hybrid` subcommand.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod hybrid_launcher;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use hybrid_launcher::{HybridLaunchOutcome, hybrid_shim_path, run_hybrid_launch};
 
 // x86_64 syscall numbers used by the driver's convenience helpers. Kept here
 // (not behind cfg) so callers can reference them in tests regardless of host.

@@ -266,6 +266,65 @@ async fn novnc_proxy_rejects_non_loopback_upstream() {
     handle.abort();
 }
 
+/// SSRF regression via URL authority smuggling: a `web_client_url` such as
+/// `"127.0.0.1:6080@169.254.169.254"` splits at the last colon with an
+/// apparent loopback host but is parsed by `reqwest`/`url` per RFC 3986 as
+/// `userinfo="127.0.0.1:6080"` + `host="169.254.169.254"`, which — without
+/// the authority guard — would let a filesystem-level attacker who planted
+/// the state file redirect the same-origin proxy at the cloud metadata
+/// endpoint. The 503 must come from the proxy's own reject branch, not from
+/// an upstream connect failure that only happens because the smuggled target
+/// is unreachable in the test environment.
+#[tokio::test]
+#[serial(remote_view_state)]
+async fn novnc_proxy_rejects_userinfo_smuggling_ssrf() {
+    let mut log = TestLog::new("userinfo-smuggling");
+    let temp_dir = tempfile::tempdir().expect("temp dir for remote-view state");
+    let state_path = temp_dir.path().join("ah-remote-view-state.json");
+    // A URL authority whose "host" component reads as loopback but whose
+    // effective destination is TEST-NET-3 (RFC 5737) — the same guard shape
+    // as `novnc_proxy_rejects_non_loopback_upstream` uses to stand in for
+    // 169.254.169.254 without requiring network egress.
+    let smuggling_target = "127.0.0.1:6080@203.0.113.1";
+    write_fake_wayvnc_state_with_url(&state_path, smuggling_target);
+    let _env_guard = EnvGuard::set("AH_REMOTE_VIEW_STATE_PATH", &state_path);
+    log.record(format!(
+        "planted state file with SSRF authority {smuggling_target} at {}",
+        state_path.display()
+    ));
+
+    let (bind, handle) = spawn_server_with_api_key().await;
+    let client = Client::new();
+
+    let response = client
+        .get(format!("{}/novnc/vnc.html", bind))
+        .header("Authorization", format!("ApiKey {NOVNC_AUTH_API_KEY}"))
+        .send()
+        .await
+        .expect("authenticated novnc request");
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    log.record(format!(
+        "status={status} body={:?}",
+        body.chars().take(200).collect::<String>()
+    ));
+
+    assert_eq!(
+        status.as_u16(),
+        503,
+        "noVNC proxy must refuse to forward when the state-file authority hides a userinfo@target \
+         payload (SSRF guard); a 502 or 200 here means the outbound URL was parsed as \
+         userinfo + attacker host. body: {body}"
+    );
+    assert!(
+        body.contains("no active remote-view"),
+        "503 body should come from the proxy's own service_unavailable() branch, \
+         not from an upstream bad_gateway(); got: {body}"
+    );
+
+    handle.abort();
+}
+
 /// Defense-in-depth: the server-side state loader must reject symlinks the
 /// same way the CLI writer does. Without this, a local attacker who wins the
 /// create race on the fixed state-file path can point the daemon at

@@ -486,9 +486,9 @@ mod tests {
     /// POSIX login — and fall back to a bare `Command::new("node")` probe
     /// in case a niche PATH still resolves the name.
     ///
-    /// Returns `None` when node is genuinely not available, in which case
-    /// tests should print a `[skip]` line and `return` — the test is not
-    /// meaningful without a JS runtime, but nothing else is broken either.
+    /// Returns `None` when node is genuinely not available. Tests that need a
+    /// JS runtime should fail with a diagnostic so the Nix test environment can
+    /// be fixed instead of silently accepting a weaker check.
     fn find_node_executable() -> Option<std::path::PathBuf> {
         let (locator, target) = if cfg!(windows) {
             ("where", "node.exe")
@@ -755,25 +755,21 @@ mod tests {
         //     rebinds argument quoting; skipping the shim removes that class
         //     of surprises.
         let tsx_cli = repo_root.join("node_modules/tsx/dist/cli.mjs");
-        if !tsx_cli.is_file() {
-            eprintln!(
-                "[skip] test_usage_record_schema_round_trip: tsx cli.mjs not found at {} \
-                 (run `yarn install` at the repo root to materialize it)",
-                tsx_cli.display()
-            );
-            return;
-        }
+        assert!(
+            tsx_cli.is_file(),
+            "tsx cli.mjs not found at {}; run `yarn install` at the repo root to materialize it; log={} size={} bytes",
+            tsx_cli.display(),
+            log.display(),
+            std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
+        );
 
-        let node = match find_node_executable() {
-            Some(p) => p,
-            None => {
-                eprintln!(
-                    "[skip] test_usage_record_schema_round_trip: node executable not found; \
-                     neither `where`/`which node` nor a bare `node --version` succeeded"
-                );
-                return;
-            }
-        };
+        let node = find_node_executable().unwrap_or_else(|| {
+            panic!(
+                "node executable not found; neither `where`/`which node` nor a bare `node --version` succeeded; log={} size={} bytes",
+                log.display(),
+                std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
+            )
+        });
 
         let types_url = format!(
             "file://{}",

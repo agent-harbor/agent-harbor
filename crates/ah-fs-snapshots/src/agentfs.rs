@@ -102,6 +102,8 @@ const META_WORKSPACE_PATH: &str = "agentfs.workspace.path";
 const ENV_INTERPOSE_PRELOADED: &str = "AGENTFS_INTERPOSE_PRELOADED";
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const AGENTFS_INTERPOSE_CLEANUP_PREFIX: &str = "agentfs:interpose:";
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+const AGENTFS_FUSE_CLEANUP_PREFIX: &str = "agentfs:fuse:";
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn interpose_cleanup_token_for_daemon_token(daemon_token: &str) -> String {
@@ -116,6 +118,24 @@ fn daemon_token_from_interpose_cleanup_token(token: &str) -> Option<&str> {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn daemon_cleanup_token_for_interpose_session(token: &str) -> &str {
     daemon_token_from_interpose_cleanup_token(token).unwrap_or(token)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn fuse_cleanup_token(branch_id: &str, mount_root: &Path) -> String {
+    format!(
+        "{AGENTFS_FUSE_CLEANUP_PREFIX}{branch_id}:{}",
+        mount_root.display()
+    )
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn fuse_branch_from_cleanup_token(token: &str) -> Option<(&str, &Path)> {
+    let payload = token.strip_prefix(AGENTFS_FUSE_CLEANUP_PREFIX)?;
+    let (branch_id, mount_root) = payload.split_once(':')?;
+    if branch_id.is_empty() || mount_root.is_empty() {
+        return None;
+    }
+    Some((branch_id, Path::new(mount_root)))
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -178,6 +198,23 @@ mod interpose_cleanup_token_tests {
             daemon_cleanup_token_for_interpose_session("agentfs-session:legacy"),
             "agentfs-session:legacy"
         );
+    }
+
+    #[test]
+    fn fuse_cleanup_token_carries_branch_and_mount_for_cross_process_cleanup() {
+        let mount_root = Path::new("/run/user/1000/agentfs:development");
+        let token = fuse_cleanup_token("53b996fc00000002", mount_root);
+
+        assert_eq!(
+            token,
+            "agentfs:fuse:53b996fc00000002:/run/user/1000/agentfs:development"
+        );
+        assert_eq!(
+            fuse_branch_from_cleanup_token(&token),
+            Some(("53b996fc00000002", mount_root))
+        );
+        assert_eq!(fuse_branch_from_cleanup_token("agentfs:fuse::/mount"), None);
+        assert_eq!(fuse_branch_from_cleanup_token("ah_1234_5678_1"), None);
     }
 }
 
@@ -607,7 +644,7 @@ impl AgentFsProvider {
         let branch_exec_path =
             compute_branch_exec_path(&workspace.mount_root, &workspace.workspace_path, &branch_id);
 
-        let cleanup_token = generate_unique_id();
+        let cleanup_token = fuse_cleanup_token(&branch_id, &workspace.mount_root);
         let session = FuseSession {
             control,
             cleanup_token: cleanup_token.clone(),
@@ -1805,7 +1842,7 @@ impl FsSnapshotProvider for AgentFsProvider {
             let branch_exec_path =
                 compute_branch_exec_path(&mount_root, &workspace_path, &branch.id);
 
-            let cleanup_token = generate_unique_id();
+            let cleanup_token = fuse_cleanup_token(&branch.id, &mount_root);
             let session = FuseSession {
                 control,
                 cleanup_token: cleanup_token.clone(),
@@ -2180,6 +2217,10 @@ impl FsSnapshotProvider for AgentFsProvider {
                 }
             } else if let Some(daemon_token) = daemon_token_from_interpose_cleanup_token(token) {
                 cleanup_interpose_branch_from_env(daemon_token)?;
+            } else if let Some((branch_id, mount_root)) = fuse_branch_from_cleanup_token(token) {
+                let control =
+                    fuse::ControlClient::new(mount_root.join(".agentfs").join("control"))?;
+                control.branch_delete(branch_id)?;
             }
 
             Ok(())
@@ -2230,9 +2271,67 @@ impl FsSnapshotProvider for AgentFsProvider {
                         "Successfully deleted AgentFS branch during cleanup"
                     );
                 }
+            } else if let Some((branch_id, mount_root)) = fuse_branch_from_cleanup_token(token) {
+                let control =
+                    fuse::ControlClient::new(mount_root.join(".agentfs").join("control"))?;
+                control.branch_delete(branch_id)?;
             }
 
             Ok(())
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            let _ = token;
+            Ok(())
+        }
+    }
+
+    fn release_cleanup_ownership(&self, token: &str) -> Result<()> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let session = self
+                ._state
+                .lock()
+                .expect("AgentFS provider state poisoned")
+                .sessions
+                .remove(token);
+
+            match session {
+                Some(MacOsSession::Fuse(_)) => Ok(()),
+                #[cfg(target_os = "macos")]
+                Some(MacOsSession::FSKit(session)) if !session.owns_mount => Ok(()),
+                Some(session) => {
+                    self._state
+                        .lock()
+                        .expect("AgentFS provider state poisoned")
+                        .sessions
+                        .insert(token.to_string(), session);
+                    Err(Error::provider(
+                        "this AgentFS session owns process-local resources and cannot be handed off",
+                    ))
+                }
+                None => Err(Error::provider(format!(
+                    "Unknown AgentFS workspace cleanup token: {token}"
+                ))),
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let removed = self
+                ._state
+                .lock()
+                .expect("AgentFS provider state poisoned")
+                .sessions
+                .remove(token);
+            if removed.is_some() {
+                Ok(())
+            } else {
+                Err(Error::provider(format!(
+                    "Unknown AgentFS workspace cleanup token: {token}"
+                )))
+            }
         }
 
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -2398,7 +2497,7 @@ impl AgentFsProvider {
         let branch_name = format!("branch-{}", generate_unique_id());
         let branch = control.branch_create(snapshot_id, Some(&branch_name))?;
 
-        let cleanup_token = generate_unique_id();
+        let cleanup_token = fuse_cleanup_token(&branch.id, &mount_root);
         let session = FuseSession {
             control,
             cleanup_token: cleanup_token.clone(),
@@ -3065,7 +3164,7 @@ impl AgentFsProvider {
                 path_policy,
             )?;
 
-            let cleanup_token = generate_unique_id();
+            let cleanup_token = fuse_cleanup_token(&branch.id, &workspace.mount_root);
             let session = FuseSession {
                 control,
                 cleanup_token: cleanup_token.clone(),

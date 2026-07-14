@@ -56,7 +56,6 @@ path = "src/bin/deferred_delete_probe.rs"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 agentfs = { workspace = true }
-ah-fs-snapshots-daemon = { workspace = true }
 ah-macos-launcher = { workspace = true }
 ah-sandbox-macos = { workspace = true }
 signal-hook = "0.3"
@@ -73,6 +72,7 @@ sha1 = "0.10"
 
 # Platform-specific dependencies
 [target.'cfg(unix)'.dependencies]
+ah-fs-snapshots-daemon = { workspace = true }
 libc = "0.2"
 nix = { workspace = true, features = ["fs", "ioctl", "user"] }
 
@@ -236,6 +236,9 @@ ah-enroll-config = { workspace = true }
 # M15 — executor-resident pull-RPC protocol (wire types for the dispatcher
 # inside `server::pull_rpc_dispatcher`).
 ah-executor-control-proto = { workspace = true }
+# EX3: Extra model (`ExtraRef` parsing + privilege classification) for the
+# layered-defaults resolver and the monotonic policy floor.
+ah-extras = { workspace = true }
 ah-fleetctl = { workspace = true }
 ah-followerd = { workspace = true }
 ah-fs-snapshots = { workspace = true, default-features = false }
@@ -314,10 +317,18 @@ colored = "2.1"
 config-core = { workspace = true }
 crossterm = { workspace = true }
 dirs = { workspace = true }
+# EX4 D2: the launch-time Extras keychain injector stores `inject_as =
+# { keychain = … }` secrets in the OS keystore when a default store is reachable,
+# reusing the same pure `keyring-core` API `ah-vault` uses for its OS-keystore
+# unlock backend. Pinned to `ah-vault`'s existing version so no new lockfile
+# entry is introduced; without a store installed it falls back to a file-backed
+# session keystore under the isolated home.
+keyring-core = "1.0"
 
 # SSZ serialization (matching agentfs-proto)
 ethereum_ssz = { workspace = true }
 ethereum_ssz_derive = { workspace = true }
+fs2 = { workspace = true }
 futures-util = "0.3"
 gethostname = { workspace = true }
 glob = { workspace = true }
@@ -361,7 +372,9 @@ sqlx = { version = "0.8", default-features = false, features = [
   "sqlite",
   "any",
 ] }
+syn = { workspace = true }
 sysinfo = { workspace = true }
+tar = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -390,6 +403,9 @@ x509-parser = "0.16"
 
 [dev-dependencies]
 ah-credentials-tests = { path = "../ah-credentials-tests" }
+# Task-Resource-Management M12: the live Tart+Incus container substrate for the
+# two-replica non-cooperative-crash cell gate (macOS-via-Tart / Linux-direct).
+ah-m15-substrate = { workspace = true }
 # AR M0: validate the emitted Authoritative-Requirements.md / feature `:origin:`
 # provenance against the Manager-side reader built in MDM M0.
 ah-manager-agent = { workspace = true }

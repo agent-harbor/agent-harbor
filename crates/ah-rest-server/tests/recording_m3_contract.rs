@@ -34,10 +34,10 @@ use ah_recorder::{
     format::{EVENT_TAG_AGENT_MESSAGE, RecAgentEvent, RecData, Record},
     reader::AhrReader,
 };
-use ah_rest_api_contract::{SessionEvent, SessionLogLevel};
+use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionStatus};
 use ah_rest_server::{
     DeploymentMode, Server, ServerConfig, ahr_events::events_ahr_path,
-    dependencies::DefaultServerDependencies,
+    dependencies::DefaultServerDependencies, models::SessionStore,
 };
 use futures::StreamExt;
 use jsonwebtoken::{EncodingKey, Header, encode};
@@ -99,6 +99,7 @@ fn log_failure_hint(path: &Path) -> String {
 struct Harness {
     base_url: String,
     db: Arc<Database>,
+    session_store: Arc<dyn SessionStore>,
     recordings_dir: PathBuf,
     handle: JoinHandle<()>,
 }
@@ -130,6 +131,7 @@ async fn spawn_server(deployment_mode: DeploymentMode, recordings_dir: &Path) ->
         .expect("default server deps");
     let (state, mut abort_handles) = deps.into_state_with_abort_handles();
     let db = state.db.clone();
+    let session_store = Arc::clone(&state.session_store);
     let server = Server::with_state(config, state).await.expect("server build");
     let base_url = format!("http://{addr}");
     let handle = tokio::spawn(async move {
@@ -142,6 +144,7 @@ async fn spawn_server(deployment_mode: DeploymentMode, recordings_dir: &Path) ->
     Harness {
         base_url,
         db,
+        session_store,
         recordings_dir: recordings_dir.to_path_buf(),
         handle,
     }
@@ -797,6 +800,97 @@ async fn recording_finalize_updates_index_row_and_blocks_further_appends() {
     let post_seqs = read_agent_event_indices(&events_path);
     assert_eq!(pre_seqs, post_seqs, "events.ahr contents must be unchanged");
 
+    harness.shutdown().await;
+}
+
+/// A lifecycle status is an observation, not an upload seal. This reproduces
+/// the production race where startup reconciliation emitted Stopped just
+/// before the live recorder emitted Running and uploaded its native transcript.
+#[tokio::test(flavor = "multi_thread")]
+async fn terminal_status_allows_recovery_and_append_until_explicit_finalize() {
+    let log_path = write_test_log(
+        "terminal-status-allows-recovery-and-append",
+        "reproduces premature Stopped followed by Running and native recording upload\n",
+    );
+    let tmp = TempDir::new().unwrap();
+    let harness = spawn_server(DeploymentMode::SingleUser, tmp.path()).await;
+    let client = harness.client();
+    let session_id = create_session_via_rest(&client, &harness).await;
+
+    harness
+        .session_store
+        .add_session_event(
+            &session_id,
+            SessionEvent::status(SessionStatus::Stopped, 1_783_752_798_926),
+        )
+        .await
+        .expect("persist premature stopped status");
+    harness
+        .session_store
+        .add_session_event(
+            &session_id,
+            SessionEvent::status(SessionStatus::Running, 1_783_752_799_008),
+        )
+        .await
+        .expect("persist recovery running status");
+
+    let store = RecordingsIndexStore::new(harness.db.pool());
+    let before_append = store
+        .get(&session_id)
+        .await
+        .expect("query recording index before append")
+        .expect("REST status writes should create recording index row");
+    assert!(
+        !before_append.finalized,
+        "terminal status must not seal recording uploads; {}",
+        log_failure_hint(&log_path)
+    );
+    let append_seq =
+        u32::try_from(before_append.acknowledged_seq + 1).expect("test sequence should fit u32");
+    let response = post_append(
+        &client,
+        &harness,
+        &session_id,
+        &[agent_record(
+            append_seq,
+            b"native transcript after status recovery",
+        )],
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "recording append after terminal-to-running recovery must succeed; {}",
+        log_failure_hint(&log_path)
+    );
+
+    let response = post_finalize(&client, &harness, &session_id, append_seq as u64).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "explicit finalize should seal the recovered recording; {}",
+        log_failure_hint(&log_path)
+    );
+    let response = post_append(
+        &client,
+        &harness,
+        &session_id,
+        &[agent_record(
+            append_seq + 1,
+            b"must be rejected after explicit finalize",
+        )],
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::CONFLICT,
+        "only explicit finalize should block later appends; {}",
+        log_failure_hint(&log_path)
+    );
+
+    let body: Value = response.json().await.expect("post-finalize conflict JSON");
+    assert_eq!(body["error"], "session finalized");
+    assert_eq!(body["acknowledged_seq"], append_seq as u64);
     harness.shutdown().await;
 }
 

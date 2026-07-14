@@ -1701,6 +1701,155 @@ export interface RepositoriesListResponse {
 }
 
 // =============================================================================
+// Extras Management Types (EX5 — `/api/v1/extras`)
+// =============================================================================
+// These mirror the Rust contract types in
+// `crates/ah-rest-api-contract/src/types.rs` (camelCase serde). See
+// `specs/Public/Extras.md` §"REST surface".
+
+/**
+ * A single MCP server contributed by an Extra, summarized for {@link ExtraInfo}.
+ */
+export interface ExtraMcpServerInfo {
+  /** The MCP server name (the key the translator materializes it under). */
+  name: string;
+  /** The transport: `stdio`, `local`, `http`, or `sse`. */
+  transport: string;
+  /** The egress endpoint for `http`/`sse` transports (capability-audit surface). */
+  url?: string;
+  /** The executed command for `stdio`/`local` transports. */
+  command?: string;
+}
+
+/**
+ * A single credential an Extra requires, summarized for {@link ExtraInfo}.
+ */
+export interface ExtraCredentialInfo {
+  /** The credential name (the vault key it is looked up under). */
+  name: string;
+  /** The credential kind (e.g. `bearer_token`, `api_key`). */
+  kind: string;
+  /** The declared capability scopes the credential is limited to. */
+  scopes?: string[];
+  /** Where the resolved secret is injected (`env:FIGMA_API_KEY`, `file:…`, `keychain:…`). */
+  injectAs?: string;
+}
+
+/**
+ * An Extra's parsed manifest summary — the payload of `GET /api/v1/extras/{name}`.
+ */
+export interface ExtraInfo {
+  /** The Extra name. */
+  name: string;
+  /** The semantic version string. */
+  version: string;
+  /** One-line human-readable description. */
+  description: string;
+  /** Whether the Extra is security-critical (obeys the monotonic policy floor). */
+  privileged: boolean;
+  /** The Extra's content address (blake3 over the manifest + payload). */
+  contentAddress: string;
+  /** Skill payload paths (relative to the Extra root). */
+  skills?: string[];
+  /** MCP servers contributed by the Extra. */
+  mcpServers?: ExtraMcpServerInfo[];
+  /** Credentials the Extra requires from the vault. */
+  credentials?: ExtraCredentialInfo[];
+  /** Plugin names the Extra installs. */
+  plugins?: string[];
+}
+
+/**
+ * Response for `GET /api/v1/extras`: the effective default set + installed store.
+ */
+export interface ExtrasListResponse {
+  /** The effective layered default set (after the monotonic policy floor). */
+  default: string[];
+  /** Extra names installed in the local store. */
+  installed: string[];
+  /** Diagnostics for privileged grants clamped by the policy floor. */
+  clamped?: string[];
+}
+
+/**
+ * Request for `POST /api/v1/extras` (add) and `POST /api/v1/extras/install`.
+ */
+export interface AddExtraRequest {
+  /** The Extra reference to add: `name` (add) or `name[@version]` (install). */
+  name: string;
+  /** The config scope to edit: `user` (default), `repo`, or `repo-user`. */
+  scope?: string;
+  /** A local source directory to add-from-file into the store before enabling. */
+  from?: string;
+  /** A signed registry root to fetch+verify from (used by `install`). */
+  marketplace?: string;
+}
+
+/**
+ * Response for a management mutation (`add` / `remove` / `install`).
+ */
+export interface ExtrasMutationResponse {
+  /** The scope that was edited (`user` | `repo` | `repo-user`). */
+  scope: string;
+  /** The Extra reference that was added/removed. */
+  reference: string;
+  /** The resulting `[extras] default` list at the edited scope. */
+  default: string[];
+  /** An honest warning when a privileged Extra is added at an untrusted scope. */
+  floorWarning?: string;
+}
+
+// =============================================================================
+// Marketplace catalog browse surface (D10) — `/api/v1/marketplace/extras`
+// =============================================================================
+// The registry-browse counterpart to the local-store `/api/v1/extras` surface.
+// Mirrors the Rust contract types `MarketplaceExtraSummary` /
+// `MarketplaceBrowseResponse` in
+// `crates/ah-rest-api-contract/src/types.rs` (camelCase serde).
+
+/**
+ * A single published Extra in a Marketplace registry, summarized for the
+ * browse/catalog surface: its name, versions, publisher, and the declared
+ * capability-audit surface (MCP hosts, credential scopes, plugins) a reviewer
+ * inspects before install.
+ */
+export interface MarketplaceExtraSummary {
+  /** The Extra name. */
+  name: string;
+  /** Every published version, sorted ascending (lexical). */
+  versions?: string[];
+  /** The highest published version (the one the capability summary describes). */
+  latestVersion: string;
+  /** The publisher id recorded for the latest version (advisory display/audit). */
+  publisherId: string;
+  /** One-line human-readable description (from the latest manifest). */
+  description: string;
+  /** Whether the Extra is security-critical (obeys the monotonic policy floor). */
+  privileged: boolean;
+  /** The latest version's content address (blake3 over the manifest + payload). */
+  contentAddress: string;
+  /** Skill payload paths (relative to the Extra root). */
+  skills?: string[];
+  /** MCP servers the Extra contributes — the network-egress audit surface. */
+  mcpServers?: ExtraMcpServerInfo[];
+  /** Credentials the Extra requires, with declared scopes — the secret-access audit surface. */
+  credentials?: ExtraCredentialInfo[];
+  /** Plugin names the Extra installs. */
+  plugins?: string[];
+}
+
+/**
+ * Response for `GET /api/v1/marketplace/extras`: the registry that was browsed
+ * plus the published-Extra catalog (already filtered by any `q` search term).
+ */
+export interface MarketplaceBrowseResponse {
+  /** The registry root that was enumerated. */
+  registry: string;
+  /** The published Extras, sorted by name (matching `q` when provided). */
+  extras?: MarketplaceExtraSummary[];
+}
+
+// =============================================================================
 // Draft Types
 // =============================================================================
 

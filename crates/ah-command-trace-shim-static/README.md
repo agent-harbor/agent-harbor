@@ -21,13 +21,13 @@ has zero C-runtime dependencies.
 
 ## What is here (all real, not stubbed)
 
-| Piece | Module | Notes |
-|-------|--------|-------|
+| Piece                                        | Module               | Notes                                                                                                                                    |
+| -------------------------------------------- | -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
 | Raw x86_64 syscall layer (`raw_syscall0..6`) | `src/raw_syscall.rs` | Inline `asm!("syscall")`, correct `r10` 4th-arg + `rcx`/`r11`/memory clobbers. Mirrors the Nim `stackable_linux_raw_syscall6` reference. |
-| Bump allocator over an `mmap`'d arena | `src/alloc.rs` | 1 MiB anonymous arena via raw `mmap`; lock-free `compare_exchange` bump; no `malloc`, no free. |
-| Futex mutex | `src/futex.rs` | Drepper 3-state futex, `FUTEX_PRIVATE`; no `pthread`. |
-| `/proc/self/maps` walker | `src/maps.rs` | Raw `openat`/`read`/`close` + line parser; no `dl_iterate_phdr`. |
-| `.init_array` constructor | `src/lib.rs` | Raw `write(2, "SBI ctor ran\n")` on load, then warms the substrate. This is the seam SBI-M2 drives via `INT3` at `DT_INIT_ARRAY`. |
+| Bump allocator over an `mmap`'d arena        | `src/alloc.rs`       | 1 MiB anonymous arena via raw `mmap`; lock-free `compare_exchange` bump; no `malloc`, no free.                                           |
+| Futex mutex                                  | `src/futex.rs`       | Drepper 3-state futex, `FUTEX_PRIVATE`; no `pthread`.                                                                                    |
+| `/proc/self/maps` walker                     | `src/maps.rs`        | Raw `openat`/`read`/`close` + line parser; no `dl_iterate_phdr`.                                                                         |
+| `.init_array` constructor                    | `src/lib.rs`         | Raw `write(2, "SBI ctor ran\n")` on load, then warms the substrate. This is the seam SBI-M2 drives via `INT3` at `DT_INIT_ARRAY`.        |
 
 ### Deferred with a clear TODO
 

@@ -230,45 +230,126 @@ async fn wait_for_event_any_room(
     (None, current_since)
 }
 
-/// Wait until the dendrite room summary reports the bot as a joined
-/// member of `room_id`.  Used to gate test steps that require the bot's
-/// auto-join to have completed.
+const BOT_JOIN_WAIT_TIMEOUT: Duration = Duration::from_secs(45);
+
+fn is_join_membership_event(ev: &serde_json::Value, bot_mxid: &str) -> bool {
+    let ty = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let state_key = ev.get("state_key").and_then(|v| v.as_str()).unwrap_or("");
+    let mem = ev.pointer("/content/membership").and_then(|v| v.as_str()).unwrap_or("");
+    ty == "m.room.member" && state_key == bot_mxid && mem == "join"
+}
+
+fn state_membership_is_join(state: &serde_json::Value) -> bool {
+    state.pointer("/content/membership").and_then(|v| v.as_str()) == Some("join")
+}
+
+/// Wait until dendrite reports the bot as a joined member of `room_id`.
+/// Used to gate test steps that require the bot's auto-join to have
+/// completed.  The helper checks both `/sync` timeline events and the
+/// room state endpoint because under full-suite load dendrite can
+/// expose the current membership state after the join event has already
+/// scrolled out of the incremental sync window.
 async fn wait_for_bot_join(
     dendrite: &DendriteFixture,
     alice_token: &str,
     bot_mxid: &str,
     room_id: &str,
-) -> bool {
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + BOT_JOIN_WAIT_TIMEOUT;
     let mut since: Option<String> = None;
+    let mut polls = 0u32;
+    let mut last_next_batch: Option<String> = None;
+    let mut last_sync_error: Option<String> = None;
+    let mut last_state_error: Option<String> = None;
+    let mut last_state: Option<serde_json::Value> = None;
     while std::time::Instant::now() < deadline {
-        let resp = dendrite.sync_once(alice_token, since.as_deref(), 500).await;
-        let Ok(resp) = resp else {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            continue;
-        };
-        if let Some(next) = resp.get("next_batch").and_then(|v| v.as_str()) {
-            since = Some(next.to_string());
-        }
-        if let Some(events) = resp.pointer(&format!(
-            "/rooms/join/{}/timeline/events",
-            room_id_pointer(room_id)
-        )) {
-            if let Some(arr) = events.as_array() {
-                for ev in arr {
-                    let ty = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    let state_key = ev.get("state_key").and_then(|v| v.as_str()).unwrap_or("");
-                    let mem =
-                        ev.pointer("/content/membership").and_then(|v| v.as_str()).unwrap_or("");
-                    if ty == "m.room.member" && state_key == bot_mxid && mem == "join" {
-                        return true;
+        polls += 1;
+
+        match dendrite.sync_once(alice_token, since.as_deref(), 500).await {
+            Ok(resp) => {
+                if let Some(next) = resp.get("next_batch").and_then(|v| v.as_str()) {
+                    let next = next.to_string();
+                    last_next_batch = Some(next.clone());
+                    since = Some(next);
+                }
+                if let Some(events) = resp.pointer(&format!(
+                    "/rooms/join/{}/timeline/events",
+                    room_id_pointer(room_id)
+                )) {
+                    if let Some(arr) = events.as_array() {
+                        for ev in arr {
+                            if is_join_membership_event(ev, bot_mxid) {
+                                return Ok(());
+                            }
+                        }
                     }
                 }
+            }
+            Err(err) => {
+                last_sync_error = Some(err.to_string());
+            }
+        }
+
+        match dendrite.room_member_state(alice_token, room_id, bot_mxid).await {
+            Ok(Some(state)) => {
+                if state_membership_is_join(&state) {
+                    return Ok(());
+                }
+                last_state = Some(state);
+            }
+            Ok(None) => {
+                last_state = Some(serde_json::json!({"membership_state": "not_found"}));
+            }
+            Err(err) => {
+                last_state_error = Some(err.to_string());
             }
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    false
+
+    let last_state = last_state
+        .as_ref()
+        .and_then(|state| serde_json::to_string(state).ok())
+        .unwrap_or_else(|| "none".to_string());
+    Err(format!(
+        "timed out after {:?} waiting for {bot_mxid} to join {room_id}; polls={polls}, last_next_batch={last_next_batch:?}, last_sync_error={last_sync_error:?}, last_state_error={last_state_error:?}, last_state={last_state}",
+        BOT_JOIN_WAIT_TIMEOUT
+    ))
+}
+
+#[test]
+fn bot_join_detection_accepts_timeline_member_join() {
+    let ev = serde_json::json!({
+        "type": "m.room.member",
+        "state_key": "@ahbot:test.local",
+        "content": { "membership": "join" }
+    });
+
+    assert!(is_join_membership_event(&ev, "@ahbot:test.local"));
+}
+
+#[test]
+fn bot_join_detection_accepts_current_state_member_join() {
+    let state = serde_json::json!({
+        "content": { "membership": "join" }
+    });
+
+    assert!(state_membership_is_join(&state));
+}
+
+#[test]
+fn bot_join_detection_rejects_invite_membership() {
+    let ev = serde_json::json!({
+        "type": "m.room.member",
+        "state_key": "@ahbot:test.local",
+        "content": { "membership": "invite" }
+    });
+    let state = serde_json::json!({
+        "content": { "membership": "invite" }
+    });
+
+    assert!(!is_join_membership_event(&ev, "@ahbot:test.local"));
+    assert!(!state_membership_is_join(&state));
 }
 
 /// Build a server config with a fresh DB path.
@@ -499,7 +580,9 @@ async fn matrix_user_bind_via_dm_token() {
     let dm_room = create_dm_room(&dendrite, &alice_token, &bot_mxid)
         .await
         .expect("alice creates DM with bot");
-    assert!(wait_for_bot_join(&dendrite, &alice_token, &bot_mxid, &dm_room).await);
+    wait_for_bot_join(&dendrite, &alice_token, &bot_mxid, &dm_room)
+        .await
+        .unwrap_or_else(|err| panic!("bot joins alice DM before /bind: {err}"));
 
     // Alice sends `/bind <token>` in the DM.
     dendrite
@@ -615,7 +698,9 @@ async fn matrix_room_flow_a_token_bind() {
         .await
         .expect("invite bob");
     join_room(&dendrite, &bob_token, &room_id).await.expect("bob joins room");
-    assert!(wait_for_bot_join(&dendrite, &alice_token, &bot_mxid, &room_id).await);
+    wait_for_bot_join(&dendrite, &alice_token, &bot_mxid, &room_id)
+        .await
+        .unwrap_or_else(|err| panic!("bot joins project-bind room before /connect: {err}"));
 
     // Alice posts `@bot /connect <token>`.
     dendrite
@@ -749,7 +834,9 @@ async fn matrix_room_flow_b_workspace_picker() {
         .await
         .expect("invite bob");
     join_room(&dendrite, &bob_token, &room_id).await.expect("bob joins room");
-    assert!(wait_for_bot_join(&dendrite, &alice_token, &bot_mxid, &room_id).await);
+    wait_for_bot_join(&dendrite, &alice_token, &bot_mxid, &room_id)
+        .await
+        .unwrap_or_else(|err| panic!("bot joins workspace-picker room before /connect: {err}"));
 
     // Alice posts bare `@bot /connect`.
     dendrite
@@ -959,7 +1046,9 @@ async fn matrix_cross_homeserver_user() {
     let alice_dm = create_dm_room(&dendrite, &alice_token, &bot_mxid)
         .await
         .expect("alice creates DM");
-    assert!(wait_for_bot_join(&dendrite, &alice_token, &bot_mxid, &alice_dm).await);
+    wait_for_bot_join(&dendrite, &alice_token, &bot_mxid, &alice_dm)
+        .await
+        .unwrap_or_else(|err| panic!("bot joins alice cross-homeserver DM: {err}"));
     dendrite
         .send_message(&alice_dm, &alice_token, &format!("/bind {alice_token_jwt}"))
         .await
@@ -983,7 +1072,9 @@ async fn matrix_cross_homeserver_user() {
 
     // Bob binds via DM.
     let bob_dm = create_dm_room(&dendrite, &bob_token, &bot_mxid).await.expect("bob creates DM");
-    assert!(wait_for_bot_join(&dendrite, &bob_token, &bot_mxid, &bob_dm).await);
+    wait_for_bot_join(&dendrite, &bob_token, &bot_mxid, &bob_dm)
+        .await
+        .unwrap_or_else(|err| panic!("bot joins bob cross-homeserver DM: {err}"));
     dendrite
         .send_message(&bob_dm, &bob_token, &format!("/bind {bob_token_jwt}"))
         .await

@@ -25,14 +25,13 @@
 //! `install_to_org` helpers already read from `extra`, so the rest of
 //! the dispatch path is unchanged.
 //!
-//! ## Back-compat
+//! ## Legacy plaintext rows
 //!
-//! Test fixtures (and the M1 smoke paths) inject plaintext token fields
-//! directly.  [`decrypt_metadata_tokens`] therefore only overwrites a
-//! field when the encrypted pair is present; a row that still carries a
-//! plaintext field with no `*_enc_*` companion is passed through
-//! untouched.  This keeps the existing dispatcher tests green while
-//! production rows written by the OAuth callbacks carry ciphertext only.
+//! Production dispatch rejects plaintext-only sensitive fields. A row that
+//! lacks the `*_enc_*` companion fields is treated as missing the token, which
+//! prevents a downgrade around envelope encryption. Tests that intentionally
+//! exercise old fixture rows may opt in through
+//! [`crate::config::ServerConfig::allow_plaintext_oauth_metadata_tokens`].
 
 use crate::error::ServerError;
 use crate::state::AppState;
@@ -127,11 +126,11 @@ pub async fn encrypt_access_token_enc(
 /// under its plaintext `<field>` name so the existing `install_to_org`
 /// helpers resolve it from `extra`.
 ///
-/// Fields without an `*_enc_*` companion are left as-is (back-compat
-/// with plaintext test fixtures).  A wrapper that fails to decrypt is
-/// skipped with a warning rather than failing the whole dispatch — the
-/// caller surfaces a missing-token error downstream if the token was
-/// actually required.
+/// Fields without an `*_enc_*` companion are removed unless the server
+/// explicitly enables legacy plaintext metadata compatibility. A wrapper that
+/// fails to decrypt is skipped with a warning rather than failing the whole
+/// dispatch — the caller surfaces a missing-token error downstream if the
+/// token was actually required.
 pub async fn decrypt_metadata_tokens(
     state: &AppState,
     tenant: &TenantContext,
@@ -143,12 +142,40 @@ pub async fn decrypt_metadata_tokens(
     };
     let b64 = base64::engine::general_purpose::STANDARD;
     for field in ENCRYPTED_TOKEN_FIELDS {
-        let (Some(nonce_b64), Some(ct_b64)) = (
-            map.get(&nonce_key(field)).and_then(|v| v.as_str()).map(str::to_string),
-            map.get(&ciphertext_key(field)).and_then(|v| v.as_str()).map(str::to_string),
-        ) else {
+        let nonce_field = nonce_key(field);
+        let ciphertext_field = ciphertext_key(field);
+        let nonce_b64 = map.get(&nonce_field).and_then(|v| v.as_str()).map(str::to_string);
+        let ct_b64 = map.get(&ciphertext_field).and_then(|v| v.as_str()).map(str::to_string);
+
+        let has_plaintext = map.contains_key(*field);
+        if nonce_b64.is_none() || ct_b64.is_none() {
+            if has_plaintext && !state.config.allow_plaintext_oauth_metadata_tokens {
+                map.remove(*field);
+                tracing::warn!(
+                    target: "ah_audit",
+                    event = "plaintext_oauth_field_rejected",
+                    field,
+                    tenant_id = %tenant.tenant_id(),
+                    "plaintext OAuth metadata field ignored because encrypted companion is absent"
+                );
+            } else if has_plaintext {
+                tracing::warn!(
+                    target: "ah_audit",
+                    event = "plaintext_oauth_field_accepted",
+                    field,
+                    tenant_id = %tenant.tenant_id(),
+                    "legacy plaintext OAuth metadata field accepted by explicit compatibility setting"
+                );
+            }
             continue;
-        };
+        }
+
+        // Never leave a plaintext fallback in place when an encrypted pair is
+        // present. If decrypt fails, the token is missing downstream rather
+        // than silently using attacker-controlled plaintext.
+        map.remove(*field);
+        let nonce_b64 = nonce_b64.expect("checked above");
+        let ct_b64 = ct_b64.expect("checked above");
         let (Ok(nonce), Ok(ciphertext)) = (b64.decode(&nonce_b64), b64.decode(&ct_b64)) else {
             tracing::warn!(
                 field,
@@ -172,4 +199,83 @@ pub async fn decrypt_metadata_tokens(
         }
     }
     serde_json::Value::Object(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ServerConfig;
+    use crate::dependencies::DefaultServerDependencies;
+
+    async fn test_state(config: ServerConfig) -> AppState {
+        DefaultServerDependencies::new(config).await.expect("deps").into_state()
+    }
+
+    #[tokio::test]
+    async fn decrypt_metadata_tokens_rejects_plaintext_only_sensitive_fields_by_default() {
+        let state = test_state(ServerConfig::default()).await;
+        let tenant = TenantContext::default();
+        let metadata = serde_json::json!({
+            "oauth_access_token": "plaintext-access",
+            "oauth_refresh_token": "plaintext-refresh",
+            "webhook_secret": "non-sensitive-routing-secret",
+        });
+
+        let decrypted = decrypt_metadata_tokens(&state, &tenant, &metadata).await;
+
+        assert!(decrypted.get("oauth_access_token").is_none());
+        assert!(decrypted.get("oauth_refresh_token").is_none());
+        assert_eq!(
+            decrypted.get("webhook_secret").and_then(|v| v.as_str()),
+            Some("non-sensitive-routing-secret")
+        );
+    }
+
+    #[tokio::test]
+    async fn decrypt_metadata_tokens_allows_plaintext_only_fields_when_compat_enabled() {
+        let state = test_state(ServerConfig {
+            allow_plaintext_oauth_metadata_tokens: true,
+            ..ServerConfig::default()
+        })
+        .await;
+        let tenant = TenantContext::default();
+        let metadata = serde_json::json!({
+            "oauth_access_token": "legacy-fixture-access",
+        });
+
+        let decrypted = decrypt_metadata_tokens(&state, &tenant, &metadata).await;
+
+        assert_eq!(
+            decrypted.get("oauth_access_token").and_then(|v| v.as_str()),
+            Some("legacy-fixture-access")
+        );
+    }
+
+    #[tokio::test]
+    async fn decrypt_metadata_tokens_prefers_ciphertext_over_plaintext_fallback() {
+        let state = test_state(ServerConfig::default()).await;
+        let tenant = TenantContext::default();
+        let mut map = serde_json::Map::new();
+        encrypt_token_field(
+            &state,
+            &tenant,
+            &mut map,
+            "oauth_access_token",
+            "ciphertext-value",
+        )
+        .await
+        .expect("encrypt field");
+        map.insert(
+            "oauth_access_token".to_string(),
+            serde_json::Value::String("attacker-plaintext".to_string()),
+        );
+        let metadata = serde_json::Value::Object(map);
+
+        let decrypted = decrypt_metadata_tokens(&state, &tenant, &metadata).await;
+
+        assert_eq!(
+            decrypted.get("oauth_access_token").and_then(|v| v.as_str()),
+            Some("ciphertext-value")
+        );
+    }
 }

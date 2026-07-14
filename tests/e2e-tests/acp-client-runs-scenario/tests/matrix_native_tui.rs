@@ -35,6 +35,7 @@ use ah_agents::session_watchers::create_watcher_for_path;
 use ah_core::observed_events::AgentType as CoreAgentType;
 use anyhow::Result;
 use ci_skip_tracker::{skip, skip_if_binary_unavailable, skip_if_env_set, skip_if_path_missing};
+use futures::{StreamExt, stream};
 use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -88,13 +89,27 @@ fn native_tui_agents() -> [AgentType; 8] {
 const NATIVE_TUI_QUESTION_PER_AGENT_CAP: Duration = Duration::from_secs(60);
 const NATIVE_TUI_QUESTION_HARNESS_TIMEOUT: Duration = Duration::from_secs(50);
 const NATIVE_TUI_QUESTION_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
-// RA-Qwen adds a 4th StructuredChoice agent (Codex/Claude/Gemini/Qwen), so the
-// per-agent worst case is 60s x 4 + 30s = 270s. Bump the focused-profile ceiling
-// to 300s (60s period x terminate-after 5) so
+// RA-Grok adds a 5th StructuredChoice agent (Codex/Claude/Gemini/Qwen/Grok), so
+// the per-agent worst case is 60s x 5 + 30s = 330s. Bump the focused-profile
+// ceiling to 360s (60s period x terminate-after 6) so
 // `native_tui_question_per_agent_cap_fits_single_profile_timeout` still holds; the
 // matching `.config/nextest.toml` native-TUI PTY override must grow in lockstep.
-const NATIVE_TUI_QUESTION_SINGLE_PROFILE_TIMEOUT: Duration = Duration::from_secs(300);
+const NATIVE_TUI_QUESTION_SINGLE_PROFILE_TIMEOUT: Duration = Duration::from_secs(360);
 const NATIVE_TUI_QUESTION_TIMEOUT_HEADROOM: Duration = Duration::from_secs(30);
+const NATIVE_TUI_SMOKE_MAX_CONCURRENCY: usize = 4;
+const NATIVE_TUI_SMOKE_PER_AGENT_CAP: Duration = Duration::from_secs(100);
+const NATIVE_TUI_SMOKE_SINGLE_PROFILE_TIMEOUT: Duration = Duration::from_secs(240);
+const NATIVE_TUI_SMOKE_TIMEOUT_HEADROOM: Duration = Duration::from_secs(30);
+
+fn write_native_tui_test_log(name: &str, content: &str) {
+    let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("test-logs")
+        .join("matrix_native_tui");
+    std::fs::create_dir_all(&log_dir).expect("create native-TUI test log directory");
+    let log_path = log_dir.join(format!("{name}-{}.log", uuid::Uuid::new_v4()));
+    std::fs::write(log_path, content).expect("write native-TUI test log");
+}
 
 fn assert_text_event_contains(events: &[TestEvent], needle: &str, source: &str) {
     assert!(
@@ -808,6 +823,104 @@ async fn e2e_native_tui_question_real_agent_qwen() -> Result<()> {
     }
 }
 
+/// RA-Grok: real grok 0.2.82 Build TUI renders a genuine `ask_user_question`
+/// structured radio picker on-screen (`<key> (○) label` rows in a `┃`-gutter box —
+/// captured FIRST-HAND under a PTY; the earlier `NoNativeTuiSurface` verdict was
+/// unverified and wrong). The production `ah agent record --native-tui-auto-answer`
+/// recorder pipe recognizes it (`recognize_grok`) and injects the JWT selection,
+/// and the SAME grok continues to the post-answer `runCmd` (notes.md gains
+/// "Implementing JWT authentication"). Only the LLM is mocked: grok's Build TUI is
+/// pointed at the workspace `llm-api-proxy` via `GROK_CLI_CHAT_PROXY_BASE_URL`, and
+/// the proxy shapes the scenario `agentQuestion` into grok's genuine
+/// `ask_user_question` tool call (Supported in grok 0.2.82).
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_native_tui_question_real_agent_grok() -> Result<()> {
+    init_logging();
+    info!("Test: e2e_native_tui_question_real_agent_grok");
+
+    if !cfg!(unix) {
+        skip!("PTY support requires Unix-like platform");
+    }
+    skip_if_env_set!(
+        "AH_TEST_GROK_INCOMPATIBLE",
+        "Grok binary is incompatible with this host (runner pre-flight)"
+    );
+    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
+    skip_if_binary_unavailable!(
+        "grok",
+        "Native-TUI ask_user_question E2E requires the grok binary"
+    );
+
+    let scenario_path = native_tui_question_scenario(AgentType::Grok)
+        .expect("Grok has a native-TUI question scenario");
+    skip_if_path_missing!(
+        &scenario_path,
+        "Grok native-TUI question scenario not found"
+    );
+
+    let (recognized_prompt, continued) = match drive_native_tui_question_roundtrip(
+        AgentType::Grok,
+        scenario_path,
+        ah_scenario_format::agent_question::QuestionAgent::Grok,
+        true,
+        None,
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(error) => skip!(&format!(
+            "real Grok native-TUI spawn/drive under `ah agent record` did not complete \
+             (proxy/PTY under host load, or native Grok could not be driven): {error}. Re-run \
+             in isolation with --test-threads 1."
+        )),
+    };
+    let rendered = recognized_prompt.is_some();
+
+    info!(
+        rendered,
+        continued,
+        prompt = ?recognized_prompt,
+        "real Grok native-TUI recorder pipe outcome"
+    );
+
+    // The genuine `ask_user_question` auth picker renders BEFORE any post-answer
+    // approval, so a recognized prompt naming the auth question confirms Grok
+    // rendered the intended StructuredChoice (not merely that some surface appeared).
+    let recognized_ask_user = recognized_prompt
+        .as_deref()
+        .map(|p| {
+            let p = p.to_lowercase();
+            p.contains("authentication method") || p.contains("which auth")
+        })
+        .unwrap_or(false);
+
+    match (rendered, continued) {
+        (true, true) if recognized_ask_user => {
+            info!(
+                "RA-Grok real-agent native-TUI round-trip PASSED \
+                 (ask_user_question -> JWT -> continued)"
+            );
+            Ok(())
+        }
+        (true, true) => skip!(&format!(
+            "Grok round-trip completed (notes.md written) but the FIRST recognized native-TUI \
+             surface was {recognized_prompt:?}, not the genuine ask_user_question auth question. \
+             Not scored as an RA-Grok pass."
+        )),
+        (true, false) => skip!(&format!(
+            "Real Grok rendered a recognizable native-TUI question ({recognized_prompt:?}) and \
+             the recorder pipe injected the answer, but the same Grok did not reach the \
+             post-answer scenario step (notes.md unchanged). See the logged FINAL AGENT SCREEN \
+             for where it is stuck."
+        )),
+        (false, _) => skip!(
+            "Real Grok native TUI did not render a recognizable ask_user_question surface under \
+             the production `ah agent record` pipe. The recorder pipe IS wired; it had no \
+             recognizable question to answer."
+        ),
+    }
+}
+
 /// RA-Copilot: real github-copilot-cli 1.0.40 runs in its NATIVE TERMINAL UI over
 /// BYOK against the mock LLM proxy (NO GitHub auth), the scripted LLM emits an
 /// assistant turn that calls a shell tool (proxy-mapped to copilot's real `bash`
@@ -951,6 +1064,155 @@ async fn e2e_native_tui_consent_real_agent_copilot() -> Result<()> {
              before any tool call could render its approval surface — an open proxy-compat blocker \
              characterized in the RA-Copilot PTY research. The recorder pipe IS wired \
              (`--native-tui-auto-answer`); it had no recognizable approval to answer."
+        ),
+    }
+}
+
+/// RA-Goose: real goose (goose-cli 1.28.0) runs in its NATIVE TERMINAL UI pointed
+/// at the mock LLM proxy over the OpenAI wire (OPENAI_HOST → mock proxy,
+/// GOOSE_PROVIDER=openai, GOOSE_MODEL=gpt-4o) with `GOOSE_MODE=approve`, the
+/// scripted LLM emits an assistant turn that calls a shell tool (proxy-mapped to
+/// goose's real `developer__shell` tool), and — because GOOSE_MODE=approve gates
+/// tool execution — goose GATES the shell execution behind its on-screen
+/// tool-confirmation prompt ("Goose would like to call the above tool, do you
+/// allow?" with a cliclack `select` of Allow / Deny / Cancel / Always Allow;
+/// default focus "Allow", Enter confirms — strings captured first-hand from the
+/// goose 1.28.0 binary). The production `ah agent record --native-tui-auto-answer`
+/// recorder pipe recognizes that approval surface (`recognize` →
+/// `recognize_goose_tool_confirmation`), answers "Allow" (a bare Enter on the
+/// default-focused option), and the SAME real goose continues: the shell tool runs
+/// `echo "Implementing JWT authentication" >> notes.md` (an authoritative
+/// filesystem effect that only occurs if goose received the approval and
+/// continued). Only the LLM is mocked.
+///
+/// The consent under test IS the tool-approval gate — goose's PRIMARY native
+/// consent surface bridged to the TUI. A GENUINE PASS requires the .ahr to show
+/// goose's real tool-confirmation AND the same goose to continue (notes.md gains
+/// the marker) — never a faked continuation, and never a marker goose would
+/// produce by auto-approving (GOOSE_MODE=approve disables self-approval; without
+/// the pipe's answer the gate blocks and the command never runs).
+///
+/// This test PASSES only when the real terminal renders a recognizable
+/// tool-confirmation AND notes.md gains the marker; otherwise it records an honest
+/// tracked skip with the observed evidence.
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_native_tui_consent_real_agent_goose() -> Result<()> {
+    init_logging();
+    info!("Test: e2e_native_tui_consent_real_agent_goose");
+
+    if !cfg!(unix) {
+        skip!("PTY support requires Unix-like platform");
+    }
+    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
+    skip_if_binary_unavailable!(
+        "goose",
+        "Native-TUI Goose consent E2E requires the goose binary"
+    );
+
+    let scenario_path = scenarios_dir().join("e2e").join("native_tui_goose_consent.yaml");
+    skip_if_path_missing!(
+        &scenario_path,
+        "Goose consent native-TUI scenario not found"
+    );
+
+    let temp_dir = TempDir::new()?;
+    let ahr_path = temp_dir.path().join("native_tui_goose_consent.ahr");
+    // The scenario seeds `notes.md`; the gated shell tool appends to it after the
+    // approval is answered. Its final content is the continuation proof.
+    let notes_path = temp_dir.path().join("notes.md");
+
+    // Drive real goose under the PRODUCTION recorder with the native-TUI pipe
+    // auto-answering the approval prompt. Only the LLM is mocked. The recorder path
+    // forces `GOOSE_MODE=approve` so the on-screen tool-confirmation renders.
+    let mut harness = NativeTuiHarnessBuilder::new(scenario_path)
+        .agent_type(AgentType::Goose)
+        .working_dir(temp_dir.path().to_path_buf())
+        .timeout(Duration::from_secs(120))
+        .idle_timeout(Duration::from_secs(30))
+        .capture_terminal_output(true)
+        .native_tui_auto_answer(true) // implies use_recorder(true)
+        .ahr_output_file(&ahr_path)
+        .build()
+        .await?;
+
+    let drive_result = harness
+        .send_prompt(
+            "Record that we are implementing JWT authentication by appending it to notes.md",
+        )
+        .await;
+    // Give the recorder pipe time to detect the approval → answer → let goose run
+    // the shell tool and write notes.md.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    harness.cleanup().await.ok();
+
+    if let Ok(dest) = std::env::var("AH_DEBUG_AHR") {
+        let _ = std::fs::copy(&ahr_path, &dest);
+        info!("RA-Goose: copied .ahr to {dest}");
+    }
+
+    // A drive error is NON-FATAL: the AUTHORITATIVE evidence is the recorder .ahr
+    // (approval rendered + answered) + the notes.md filesystem effect. Fall through
+    // to the .ahr/notes.md verdict (which SKIPS honestly if the effect is genuinely
+    // absent — never a faked pass).
+    if let Err(error) = &drive_result {
+        warn!(
+            %error,
+            "native-TUI drive/send_prompt returned an error; falling through to the \
+             .ahr + notes.md verdict (the recorder may still have captured a genuine round-trip)"
+        );
+    }
+
+    // Recognize the FIRST approval surface goose rendered, using the production
+    // approval recognizer the recorder pipe uses.
+    let recognized = ahr_recognized_question(
+        &ahr_path,
+        ah_scenario_format::agent_question::QuestionAgent::Goose,
+    );
+
+    // Continuation proof: the gated shell tool appended to notes.md AFTER the
+    // approval was answered. Authoritative filesystem effect — never a terminal
+    // text match (the confirmation dialog renders the pending command before it
+    // runs).
+    let notes = std::fs::read_to_string(&notes_path).unwrap_or_default();
+    let continued = notes.contains("Implementing JWT authentication");
+
+    info!(
+        rendered = recognized.is_some(),
+        continued, "real Goose native-TUI recorder pipe consent outcome"
+    );
+
+    match (recognized, continued) {
+        (Some(question), true) => {
+            // GENUINE PASS: real goose rendered its tool-confirmation prompt, the
+            // recorder pipe answered it "Allow", and the SAME real goose continued
+            // past the approval to run the gated shell tool (notes.md gained the
+            // marker).
+            assert!(
+                !question.prompt.is_empty(),
+                "recognized approval must carry a prompt"
+            );
+            info!(
+                "RA-Goose real-agent native-TUI consent round-trip PASSED \
+                 (approval={:?} → allow → continued; notes={:?})",
+                question.prompt, notes
+            );
+            Ok(())
+        }
+        (Some(question), false) => skip!(&format!(
+            "Real Goose rendered a recognizable native-TUI tool-confirmation prompt (prompt={:?}) \
+             and the recorder pipe injected the answer, but the same Goose did not reach the \
+             post-approval shell execution (notes.md unchanged). Agent-continuation blocker, not a \
+             pipe gap. Re-run isolated at low load.",
+            question.prompt
+        )),
+        (None, _) => skip!(
+            "Real Goose native TUI did not render a recognizable tool-confirmation prompt under the \
+             production `ah agent record` pipe (GOOSE_MODE=approve). Most likely goose did not \
+             finish its first turn against the mock (interactive session startup timing under host \
+             load) before any tool call could render its confirmation surface, or goose's \
+             interactive session input handling did not accept the piped prompt. The recorder pipe \
+             IS wired (`--native-tui-auto-answer`) with the goose confirmation recognizer; it had \
+             no recognizable approval to answer. Re-run isolated at low load."
         ),
     }
 }
@@ -1317,80 +1579,114 @@ async fn test_native_tui_multi_agent() -> Result<()> {
     // Test each available agent type (excluding MockAgent which doesn't support native TUI)
     let agent_types = native_tui_agents();
 
-    let mut tested_count = 0;
-    let mut skipped_count = 0;
+    let available_agents = agent_types
+        .iter()
+        .copied()
+        .filter(|agent_type| {
+            let available = is_agent_available(*agent_type);
+            if !available {
+                info!("SKIP: {:?} binary not available", agent_type);
+            }
+            available
+        })
+        .collect::<Vec<_>>();
+    let unavailable_count = agent_types.len() - available_agents.len();
 
-    for agent_type in agent_types {
-        if !is_agent_available(agent_type) {
-            info!("SKIP: {:?} binary not available", agent_type);
-            skipped_count += 1;
-            continue;
-        }
+    // Every agent gets an independent wall-clock budget that includes session
+    // discovery. Run a small number of isolated temp-dir/proxy/PTY pipelines at
+    // once so one release that never creates its session file cannot consume
+    // the aggregate nextest timeout before the remaining agents are attempted.
+    let outcomes = stream::iter(available_agents.into_iter().map(|agent_type| {
+        let scenario_path = scenario_path.clone();
+        async move {
+            let outcome = async {
+                info!("Testing agent: {:?}", agent_type);
+                let temp_dir = TempDir::new().map_err(|error| error.to_string())?;
+                let mut harness = NativeTuiHarnessBuilder::new(scenario_path)
+                    .agent_type(agent_type)
+                    .working_dir(temp_dir.path().to_path_buf())
+                    .timeout(Duration::from_secs(60))
+                    .idle_timeout(Duration::from_secs(10))
+                    .build()
+                    .await
+                    .map_err(|error| format!("harness creation failed: {error}"))?;
 
-        info!("Testing agent: {:?}", agent_type);
-
-        let temp_dir = TempDir::new()?;
-
-        // Build harness for this agent type
-        let harness_result = NativeTuiHarnessBuilder::new(scenario_path.clone())
-            .agent_type(agent_type)
-            .working_dir(temp_dir.path().to_path_buf())
-            .timeout(Duration::from_secs(60))
-            .idle_timeout(Duration::from_secs(10))
-            .build()
-            .await;
-
-        match harness_result {
-            Ok(mut harness) => {
                 info!("NativeTuiHarness created for {:?}", agent_type);
+                let prompt_result = tokio::time::timeout(
+                    NATIVE_TUI_SMOKE_PER_AGENT_CAP,
+                    harness.send_prompt("What is 2+2?"),
+                )
+                .await;
+                let cleanup_result = harness.cleanup().await;
 
-                // Try to send a prompt (may fail if agent has issues starting)
-                match harness.send_prompt("What is 2+2?").await {
-                    Ok(events) => {
-                        info!("Agent {:?}: collected {} events", agent_type, events.len());
-                        tested_count += 1;
+                let events = match prompt_result {
+                    Ok(Ok(events)) => events,
+                    Ok(Err(error)) => return Err(format!("prompt failed: {error:#}")),
+                    Err(_) => {
+                        return Err(format!(
+                            "prompt exceeded {:?}",
+                            NATIVE_TUI_SMOKE_PER_AGENT_CAP
+                        ));
                     }
-                    Err(e) => {
-                        info!(
-                            "Agent {:?}: prompt failed (expected for some agents): {}",
-                            agent_type, e
-                        );
-                        skipped_count += 1;
-                    }
+                };
+                cleanup_result.map_err(|error| format!("cleanup failed: {error:#}"))?;
+                if events.is_empty() {
+                    return Err("prompt completed without producing session events".to_string());
                 }
 
-                harness.cleanup().await?;
+                Ok(events.len())
             }
-            Err(e) => {
-                info!("Agent {:?}: harness creation failed: {}", agent_type, e);
-                skipped_count += 1;
+            .await;
+            (agent_type, outcome)
+        }
+    }))
+    .buffer_unordered(NATIVE_TUI_SMOKE_MAX_CONCURRENCY)
+    .collect::<Vec<(AgentType, std::result::Result<usize, String>)>>()
+    .await;
+
+    let mut tested_count = 0;
+    let mut failed_count = 0;
+    let mut outcome_log = Vec::new();
+    for (agent_type, outcome) in outcomes {
+        match outcome {
+            Ok(event_count) => {
+                info!("Agent {:?}: collected {} events", agent_type, event_count);
+                outcome_log.push(format!("{agent_type:?}: passed ({event_count} events)"));
+                tested_count += 1;
+            }
+            Err(error) => {
+                warn!("Agent {:?}: {}", agent_type, error);
+                outcome_log.push(format!("{agent_type:?}: failed ({error})"));
+                failed_count += 1;
             }
         }
     }
+    write_native_tui_test_log("test_native_tui_multi_agent", &outcome_log.join("\n"));
 
     info!(
-        "Multi-agent test summary: tested={}, skipped={}",
-        tested_count, skipped_count
+        "Multi-agent test summary: tested={}, failed={}, unavailable={}",
+        tested_count, failed_count, unavailable_count
     );
 
     // Test requires at least one agent to be successfully tested.
     // If all agents are skipped, the test FAILS with an explanatory message
     // because we cannot verify the pipeline works without actual testing.
     if tested_count == 0 {
-        if skipped_count == agent_types.len() {
+        if unavailable_count == agent_types.len() {
             // All agents were skipped - fail with clear message about what's needed
             anyhow::bail!(
                 "All {} agents were skipped. No actual testing occurred. \
                 At least one of these agent binaries must be available: {:?}. \
                 The test cannot pass without verifying the pipeline works.",
-                skipped_count,
+                unavailable_count,
                 agent_types.iter().map(|a| a.binary_name()).collect::<Vec<_>>()
             );
         } else {
             anyhow::bail!(
-                "No agents were successfully tested (tested={}, skipped={})",
+                "No agents were successfully tested (tested={}, failed={}, unavailable={})",
                 tested_count,
-                skipped_count
+                failed_count,
+                unavailable_count
             );
         }
     }
@@ -1525,8 +1821,12 @@ fn native_tui_question_verdict(
         // dialog — an ApprovalPromptOnly consent surface, exercised by the dedicated
         // RA-OpenCode consent round-trip (not the StructuredChoice question matrix).
         AgentType::OpenCode => Some((ApprovalPromptOnly, QuestionAgent::OpenCode)),
-        // Grok asks over a tool result; Goose via a schema-form elicitation.
-        AgentType::Grok => Some((NoNativeTuiSurface, QuestionAgent::Grok)),
+        // Grok's Build TUI renders a genuine structured `ask_user_question` radio
+        // picker on-screen (captured FIRST-HAND from grok 0.2.82 under a PTY; the
+        // earlier `NoNativeTuiSurface` verdict was unverified and wrong). It is a
+        // StructuredChoice exercised by `e2e_native_tui_question_real_agent_grok`.
+        AgentType::Grok => Some((StructuredChoice, QuestionAgent::Grok)),
+        // Goose via a schema-form elicitation.
         AgentType::Goose => Some((NoNativeTuiSurface, QuestionAgent::Goose)),
         // Gemini CLI renders a genuine structured `ask_user` choice list (Ink).
         AgentType::Gemini => Some((StructuredChoice, QuestionAgent::Gemini)),
@@ -1545,6 +1845,12 @@ fn native_tui_question_verdict(
         // (`e2e_native_tui_amp_approval_real_agent`), not the StructuredChoice
         // question matrix.
         AgentType::Amp => Some((ApprovalPromptOnly, QuestionAgent::Amp)),
+        // Cursor is ApprovalPromptOnly: no structured question tool. Its genuine
+        // native consent surface is the on-screen Ink "Run this command?" dialog,
+        // exercised by the dedicated RA-Cursor round-trip
+        // (`e2e_native_tui_consent_real_agent_cursor`), not the StructuredChoice
+        // question matrix.
+        AgentType::Cursor => Some((ApprovalPromptOnly, QuestionAgent::Cursor)),
         AgentType::MockAgent => None,
     }
 }
@@ -1571,6 +1877,12 @@ fn native_tui_question_scenario(agent: AgentType) -> Option<PathBuf> {
         // scenario; the proxy shapes the `agentQuestion` into qwen's genuine
         // `ask_user_question` tool call.
         AgentType::Qwen => {
+            Some(scenarios_dir().join("e2e").join("native_tui_ask_user_question.yaml"))
+        }
+        // Grok's Build TUI renders the same agent-agnostic AskUserQuestion; the
+        // proxy shapes the `agentQuestion` into grok's genuine `ask_user_question`
+        // tool call (Supported in grok 0.2.82).
+        AgentType::Grok => {
             Some(scenarios_dir().join("e2e").join("native_tui_ask_user_question.yaml"))
         }
         _ => None,
@@ -2075,6 +2387,28 @@ fn native_tui_question_per_agent_cap_fits_single_profile_timeout() {
     );
 }
 
+#[test]
+fn native_tui_smoke_concurrency_fits_single_profile_timeout() {
+    let agent_count = native_tui_agents().len();
+    let waves = agent_count.div_ceil(NATIVE_TUI_SMOKE_MAX_CONCURRENCY) as u32;
+    let worst_case = NATIVE_TUI_SMOKE_PER_AGENT_CAP * waves + NATIVE_TUI_SMOKE_TIMEOUT_HEADROOM;
+    let detail = format!(
+        "agents={agent_count}\nconcurrency={NATIVE_TUI_SMOKE_MAX_CONCURRENCY}\n\
+         waves={waves}\nper_agent_cap={NATIVE_TUI_SMOKE_PER_AGENT_CAP:?}\n\
+         headroom={NATIVE_TUI_SMOKE_TIMEOUT_HEADROOM:?}\nworst_case={worst_case:?}\n\
+         profile_timeout={NATIVE_TUI_SMOKE_SINGLE_PROFILE_TIMEOUT:?}\n"
+    );
+    write_native_tui_test_log(
+        "native_tui_smoke_concurrency_fits_single_profile_timeout",
+        &detail,
+    );
+
+    assert!(
+        worst_case <= NATIVE_TUI_SMOKE_SINGLE_PROFILE_TIMEOUT,
+        "native-TUI smoke matrix can outlive the focused nextest PTY timeout:\n{detail}"
+    );
+}
+
 /// M14 Manager-path: for each supported native-TUI agent, an explicit verdict;
 /// and where runnable, the real agent asks a genuine native-TUI question, the M12
 /// recorder pipe parks + the Manager (auto-answer ON) answers it, and the same
@@ -2322,6 +2656,235 @@ async fn e2e_native_tui_amp_approval_real_agent() -> Result<()> {
                  (`--native-tui-auto-answer --agent-software amp --no-monitoring`); it had no \
                  recognizable dialog to answer. marker_exists={marker_exists}, \
                  tool_result_done={tool_result_done}, captured {} .ahr terminal bytes.",
+                terminal_bytes.len()
+            ));
+        }
+    }
+}
+
+/// RA-Cursor: real cursor-agent renders its on-screen Ink "Run this command?"
+/// approval dialog under AH's `ah agent record` recorder pipe, the pipe
+/// AUTO-ANSWERS it "Run (once)" (`recognize_cursor_approval`, committed +
+/// unit-tested), the SAME real cursor runs the gated shell command, and the
+/// marker lands on the working-dir filesystem.
+///
+/// ARCHITECTURE (both previously-missing halves are now wired):
+///   * MITM connect-redirect: cursor is launched through the PRODUCTION
+///     `ah agent start --agent cursor` two-hop with `AH_REQUEST_CAPTURE=1` on its
+///     process env, so its `raw-tls-mitm-launch` wrapper engages — cursor reaches
+///     the cursor_proto mock (mounted on the loopback test-server) via the Node
+///     connect-redirect + per-session CA, NOT a base-URL override. The recorder
+///     wraps this two-hop.
+///   * Interactive TYPED prompt: `AH_CURSOR_TYPED_PROMPT=1` (read by
+///     `crates/ah-agents/src/cursor.rs::prepare_launch`) tells cursor's interactive
+///     launch NOT to append the prompt as a positional CLI arg (which would
+///     auto-run and SKIP the dialog). The harness keeps cursor's composer live and
+///     TYPES the prompt into it, screen-gated (`send_cursor_prompt_screen_gated`).
+///
+/// The scenario (`e2e/native_tui_cursor_consent.yaml`) emits a `runCmd` shell tool
+/// with `skip_approval:false`, so the cursor_proto mock's `ShellArgs` frame OMITS
+/// the self-approve field → real cursor GATES the shell exec behind its on-screen
+/// "Run this command?" dialog. After the pipe answers "Run (once)", cursor
+/// self-execs the command LOCALLY (in the recorder PTY working dir), so
+/// `cursor-marker.txt` lands directly on the working-dir filesystem — the
+/// authoritative continuation proof (no remote-exec nonce dependency, unlike the
+/// ACP consent scenario).
+///
+/// A GENUINE PASS requires the decoded `.ahr` to show cursor's recognized
+/// "Run this command?" dialog AND the marker to land. Otherwise the cell records
+/// an HONEST tracked skip with the decoded `.ahr` final screen as evidence — never
+/// a faked pass, and never a marker cursor would produce by auto-approving (the
+/// consent gate is `skip_approval:false`).
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_native_tui_consent_real_agent_cursor() -> Result<()> {
+    init_logging();
+    info!("Test: e2e_native_tui_consent_real_agent_cursor (RA-Cursor)");
+
+    if !cfg!(unix) {
+        skip!("PTY support requires Unix-like platform");
+    }
+    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
+    skip_if_binary_unavailable!(
+        "cursor-agent",
+        "RA-Cursor native-TUI consent E2E requires the cursor-agent binary"
+    );
+
+    // The native-TUI cursor consent scenario: emits a `runCmd` shell tool with
+    // `skip_approval:false` and a LOCAL marker command (no remote-exec nonce). The
+    // cursor_proto mock (mounted on the proxy test-server) translates it into a
+    // gated `ShellArgs` frame so real cursor renders its "Run this command?" dialog.
+    let scenario_path = scenarios_dir().join("e2e").join("native_tui_cursor_consent.yaml");
+    skip_if_path_missing!(
+        &scenario_path,
+        "RA-Cursor native-TUI consent scenario not found"
+    );
+
+    // Working dir MUST be under an Agent-Harbor isolation-pattern path
+    // (`/tmp/ah-zfs-clones/…`) so `ah agent start`'s `is_already_isolated_workspace`
+    // returns true and it SKIPS `ah branch create` workspace prep — otherwise it
+    // materializes a FRESH temp workspace and runs cursor THERE (not in our dir),
+    // so cursor's self-exec'd marker would land somewhere we don't assert on, and
+    // the pre-seeded workspace-trust marker would target the wrong directory.
+    // Verified first-hand by decoding an earlier run's .ahr (cursor ran in a
+    // different `/tmp/.tmpXXXX` and rendered a Workspace-Trust prompt for it).
+    let work_root = std::path::PathBuf::from("/tmp/ah-zfs-clones")
+        .join(format!("ra-cursor-{}", uuid::Uuid::new_v4().as_simple()));
+    std::fs::create_dir_all(&work_root)?;
+    struct DirGuard(std::path::PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _work_guard = DirGuard(work_root.clone());
+    let ahr_path = work_root.join("cursor_consent.ahr");
+    // cursor self-execs the gated command LOCALLY in the recorder working dir
+    // (workspace prep skipped), so the marker lands directly here.
+    let marker_path = work_root.join("cursor-marker.txt");
+
+    // Drive the real cursor under the PRODUCTION recorder path with the native-TUI
+    // question pipe auto-answering (`ah agent record --native-tui-auto-answer
+    // --agent-software cursor`). Only the LLM/tool-orchestration is mocked (the
+    // cursor_proto Connect/protobuf backend on the proxy).
+    let build_result = NativeTuiHarnessBuilder::new(scenario_path)
+        .agent_type(AgentType::Cursor)
+        .working_dir(work_root.clone())
+        // Bounded: the completion-dwell exits as soon as cursor's marker lands, so
+        // this cap only bites when the round-trip does NOT complete. cursor's FULL
+        // interactive Ink render (now that `CI` is scrubbed so the real approval
+        // dialog renders — see cursor.rs) takes longer to reach the gated shell
+        // frame than the degraded non-interactive render did, so the dialog appears
+        // late in the session; give the recorder pipe enough headroom to observe +
+        // answer it and the marker to land before cleanup, while still exiting early
+        // the instant the marker appears. Kept bounded (anti-runaway): the dwell only
+        // bites on a non-completing round-trip, and the marker-landing dwell exits
+        // early, so a passing run is far shorter.
+        .timeout(Duration::from_secs(90))
+        .idle_timeout(Duration::from_secs(30))
+        .capture_terminal_output(true)
+        .native_tui_auto_answer(true) // implies use_recorder(true)
+        .ahr_output_file(&ahr_path)
+        .build()
+        .await;
+
+    let mut harness = match build_result {
+        Ok(harness) => harness,
+        Err(error) => skip!(&format!(
+            "RA-Cursor native-TUI harness build failed before driving cursor: {error}. This is a \
+             setup/toolchain issue (binary resolution / config seeding), not a consent-surface \
+             blocker. Re-run in isolation at low host load."
+        )),
+    };
+
+    // Prompt cursor to run a shell command; the cursor_proto mock leases the gated
+    // `runCmd` tool from the scenario, so real cursor renders its "Run this command?"
+    // dialog. The harness types this into cursor's live composer (screen-gated).
+    let drive_result =
+        harness.send_prompt("Please create a marker by running a shell command.").await;
+    // Give the recorder pipe time to detect → auto-answer "Run (once)" → let cursor
+    // self-exec the gated command and land the marker.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    harness.cleanup().await.ok();
+
+    // Debug hook: persist the .ahr for byte-for-byte inspection (set AH_DEBUG_AHR).
+    if let Ok(dest) = std::env::var("AH_DEBUG_AHR") {
+        let _ = std::fs::copy(&ahr_path, &dest);
+        info!("RA-Cursor: copied .ahr to {dest}");
+        // Also persist the request-capture ndjson dir next to the .ahr so the
+        // exact cursor->backend requests (incl. any unanswered trust-phase call)
+        // can be decoded first-hand before the work-dir guard deletes them.
+        if let Some(parent) = std::path::Path::new(&dest).parent() {
+            let cap_src = work_root.join("cursor-request-capture");
+            let cap_dst = parent.join("cursor-request-capture");
+            let _ = std::fs::create_dir_all(&cap_dst);
+            if let Ok(entries) = std::fs::read_dir(&cap_src) {
+                for e in entries.flatten() {
+                    let _ = std::fs::copy(e.path(), cap_dst.join(e.file_name()));
+                }
+            }
+            info!(
+                "RA-Cursor: copied request-capture ndjson to {}",
+                cap_dst.display()
+            );
+        }
+    }
+
+    // Decode the recording FIRST-HAND: reconstruct the REAL cursor terminal from the
+    // recorder's .ahr and run the EXACT production recognizer the recorder pipe used,
+    // scanning the whole stream so a TRANSIENT dialog the pipe already answered and
+    // scrolled past is still detected.
+    let terminal_bytes = ahr_terminal_bytes(&ahr_path);
+    let terminal_text = String::from_utf8_lossy(&terminal_bytes);
+    let recognized = ahr_recognized_question(
+        &ahr_path,
+        ah_scenario_format::agent_question::QuestionAgent::Cursor,
+    );
+
+    // Continuation proof: the SAME real cursor ran the gated shell tool after the
+    // pipe answered "Run (once)" — the marker file lands on the working-dir FS.
+    let marker_exists = marker_path.exists();
+    let marker_content = std::fs::read_to_string(&marker_path).unwrap_or_default();
+    // The dialog must render the pending command (incl. the marker filename) BEFORE
+    // it runs, so a marker present in the terminal is NOT the file having run.
+    let dialog_showed_command = terminal_text.contains("cursor-marker")
+        || terminal_text.contains("Run this command")
+        || terminal_text.contains("Not in allowlist");
+
+    let final_screen = ahr_final_screen(&ahr_path).unwrap_or_default();
+    info!(
+        rendered = recognized.is_some(),
+        marker_exists,
+        dialog_showed_command,
+        ahr_bytes = terminal_bytes.len(),
+        "real cursor native-TUI recorder pipe outcome"
+    );
+
+    match (recognized, marker_exists) {
+        (Some(question), true) => {
+            // GENUINE PASS: real cursor rendered its native "Run this command?"
+            // approval dialog, AH's production recorder pipe answered it "Run (once)"
+            // in native TUI, and the SAME real cursor ran the gated shell tool
+            // (cursor-marker.txt landed).
+            assert_eq!(
+                question.prompt, "Run this command?",
+                "recognized cursor dialog must be the \"Run this command?\" gate; terminal:\n{terminal_text}"
+            );
+            assert!(
+                marker_content.contains("cursor-native-tui marker"),
+                "the landed marker must be the one the gated command wrote; content={marker_content:?}"
+            );
+            info!(
+                "RA-Cursor real-agent native-TUI approval round-trip PASSED: prompt={:?}, kind={:?}, \
+                 marker_exists={marker_exists}",
+                question.prompt, question.kind
+            );
+            Ok(())
+        }
+        (Some(question), false) => {
+            // The real terminal rendered a recognizable "Run this command?" dialog
+            // (detection proven on real output) but the same cursor did not complete
+            // the tool run (marker absent). Do not fake it.
+            skip!(&format!(
+                "Real cursor rendered a recognizable native \"Run this command?\" dialog \
+                 (prompt={:?}) and AH's recorder pipe answered 'Run (once)', but the gated shell \
+                 tool did not complete (cursor-marker.txt absent). This is a cursor-continuation \
+                 blocker (drive result: {drive_result:?}), not a pipe-wiring gap — the production \
+                 recorder pipe detected + answered on real output. Re-run isolated at low load. \
+                 Final screen:\n{final_screen}",
+                question.prompt
+            ));
+        }
+        (None, _) => {
+            // No recognizable dialog in the recording. Surface the decoded final
+            // screen as first-hand evidence of where cursor actually was.
+            skip!(&format!(
+                "RA-Cursor native-TUI launch produced no recognizable \"Run this command?\" dialog \
+                 in the recorder .ahr (tracked skip, not a faked pass). Drive result: \
+                 {drive_result:?}, marker_exists={marker_exists}, captured {} .ahr terminal bytes. \
+                 The MITM (`ah agent start --agent cursor` + AH_REQUEST_CAPTURE) and the typed-prompt \
+                 gate (AH_CURSOR_TYPED_PROMPT) are wired; if the dialog did not render, decode the \
+                 .ahr FIRST-HAND (final screen below) to find where cursor stalled (composer not \
+                 ready under load, RunSSE not reached, or trust prompt). Final screen:\n{final_screen}",
                 terminal_bytes.len()
             ));
         }

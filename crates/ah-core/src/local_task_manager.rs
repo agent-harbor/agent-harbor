@@ -1672,11 +1672,12 @@ impl GenericLocalTaskManager {
         }
     }
 
-    /// Run `ah agent workspace prepare` for the given launch params,
-    /// returning the resolved working directory and parsed output.
+    /// Run `ah branch create` for the given launch params, returning the
+    /// resolved working directory and parsed output. (M17: `ah branch create`
+    /// supersedes the removed `ah agent workspace prepare`.)
     ///
     /// In `InPlace` mode this returns `(starting_dir.clone(), None)`
-    /// without invoking the prepare command.
+    /// without invoking the branch-create command.
     ///
     /// Errors are returned as `String` so callers (both `prepare_session`
     /// and `launch_task`) can surface them through their respective
@@ -1690,7 +1691,7 @@ impl GenericLocalTaskManager {
             return Ok((starting_dir.to_path_buf(), None));
         }
 
-        tracing::info!("Preparing isolated workspace using ah workspace prepare command");
+        tracing::info!("Preparing isolated workspace using `ah branch create`");
 
         let ah_path = crate::agent_executor::ah_full_path()
             .map_err(|e| format!("Failed to get ah path: {}", e))?;
@@ -1704,9 +1705,8 @@ impl GenericLocalTaskManager {
 
         let mut cmd_args = vec![
             ah_path.clone(),
-            "agent".to_string(),
-            "workspace".to_string(),
-            "prepare".to_string(),
+            "branch".to_string(),
+            "create".to_string(),
             "--json".to_string(),
             "--working-copy".to_string(),
             working_copy_arg.to_string(),
@@ -1748,12 +1748,12 @@ impl GenericLocalTaskManager {
             );
         }
 
-        tracing::debug!("Executing workspace prepare command: {:?}", cmd_args);
+        tracing::debug!("Executing `ah branch create` command: {:?}", cmd_args);
 
         let output = std::process::Command::new(&cmd_args[0])
             .args(&cmd_args[1..])
             .output()
-            .map_err(|e| format!("Failed to execute workspace prepare command: {}", e))?;
+            .map_err(|e| format!("Failed to execute `ah branch create` command: {}", e))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);

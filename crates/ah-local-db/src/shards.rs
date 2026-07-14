@@ -684,6 +684,36 @@ impl<'a> ShardStore<'a> {
         let rows = sqlx::query(&sql).bind(node_id).fetch_all(self.pool).await?;
         rows.iter().map(row_to_shard).collect()
     }
+
+    /// **List crashed-peer shards (§9).** Returns every shard that is owned by a
+    /// node OTHER than `node_id` whose `lease_deadline` has already expired in
+    /// **database time** — i.e. a peer that is no longer renewing (crashed /
+    /// partitioned). This is the enumeration the live crash-recovery loop scans
+    /// each pass to find shards a peer must take over
+    /// ([`crate::take_over_crashed_shard`]).
+    ///
+    /// The expiry comparison is done against database time, never a host clock,
+    /// exactly like the atomic claim's `WHERE`. Shards that are unowned, owned by
+    /// `node_id` itself, or whose owner's lease is still live are excluded.
+    pub async fn list_expired_owned_by_others(&self, node_id: &str) -> ShardResult<Vec<Shard>> {
+        let now = db_now(self.pool).await?;
+        let sql = portable(
+            self.pool,
+            r#"
+            SELECT cell_id, shard_id, org_id, partition_id, owner_node, epoch,
+                   lease_deadline, split_state, split_cutover_epoch
+              FROM shards
+             WHERE owner_node IS NOT NULL
+               AND owner_node <> ?
+               AND lease_deadline IS NOT NULL
+               AND lease_deadline < ?
+             ORDER BY shard_id
+            "#,
+        )
+        .await?;
+        let rows = sqlx::query(&sql).bind(node_id).bind(&now).fetch_all(self.pool).await?;
+        rows.iter().map(row_to_shard).collect()
+    }
 }
 
 /// `db_now + ttl_secs` rendered as the same ISO-8601 string the table stores,

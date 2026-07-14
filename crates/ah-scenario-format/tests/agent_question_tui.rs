@@ -22,7 +22,7 @@ use ah_scenario_format::agent_question::QuestionAgent;
 use ah_scenario_format::agent_question::tui::{
     Keystroke, QuestionDriver, RecognizedKind, drive, keystrokes_to_bytes, recognize,
 };
-use ah_scenario_format::{AgentQuestionData, Scenario};
+use ah_scenario_format::{AgentQuestionData, ExpectedAnswer, QuestionKind, QuestionSpec, Scenario};
 use vt100::Parser;
 
 /// Load a golden screen fixture into a settled 24x80 vt100 screen.
@@ -76,10 +76,75 @@ fn test_tui_question_recognizer_detects_and_drives() {
     claude_multi_choice();
     gemini_multi_choice();
     qwen_single_choice();
+    grok_single_choice();
     no_native_tui_surface_agents_have_no_recognizer();
     copilot_numbered_tool_approval();
     opencode_permission_dialog_approval();
     amp_approval_required_dialog();
+    cursor_run_command_approval();
+    goose_tool_confirmation_dialog();
+}
+
+/// RA-Goose: goose-cli's genuine tool-approval consent surface is a cliclack
+/// `select` prompt goose renders under a gating `GOOSE_MODE` (`approve`) before
+/// running a tool it does not auto-approve. Captured first-hand from the goose
+/// 1.28.0 binary: the question line "Goose would like to call the above tool, do
+/// you allow?" with the vertical option list Allow / Deny / Cancel / Always Allow
+/// (default focus "Allow", Enter confirms). This is NOT a numbered list and has no
+/// y/N marker, so the generic heuristics never match it; the dedicated recognizer
+/// keys on the goose question line + the Allow/Deny option pair, returning a
+/// Confirmation. It must MATCH this approval (so AH can answer it) while still
+/// returning None on a plain choice list (asserted in
+/// `no_native_tui_surface_agents_have_no_recognizer`).
+fn goose_tool_confirmation_dialog() {
+    // The real cliclack approval layout: goose's tool-confirmation question line,
+    // the pending tool, then the vertical option list with the focus glyph.
+    let frame = "\
+◆  Do you allow this tool call?
+│  Goose would like to call the above tool, do you allow?
+│  Tool: developer__shell
+│
+●  Allow
+○  Deny
+○  Cancel
+○  Always Allow
+";
+    let parser = render_sized(frame, 100, 24);
+    let recognized = recognize(QuestionAgent::Goose, parser.screen())
+        .expect("Goose must recognize its tool-confirmation approval dialog");
+    assert_eq!(recognized.agent, QuestionAgent::Goose);
+    assert_eq!(
+        recognized.kind,
+        RecognizedKind::Confirmation,
+        "a tool-approval gate is a Confirmation, not a structured choice"
+    );
+    assert!(
+        recognized.prompt.to_ascii_lowercase().contains("allow"),
+        "the recognized prompt should carry goose's confirmation question; got {:?}",
+        recognized.prompt
+    );
+
+    // The DRIVER answers "allow" for goose via a BARE Enter (goose's cliclack
+    // select default-focuses "Allow", the first option); a negative answer moves
+    // Down once to "Deny". Verify the affirmative keystrokes.
+    let question = QuestionSpec {
+        id: None,
+        prompt: recognized.prompt.clone(),
+        header: None,
+        kind: QuestionKind::Confirmation,
+        placeholder: None,
+        options: None,
+        expected_answer: ExpectedAnswer {
+            confirm: Some(true),
+            ..ExpectedAnswer::default()
+        },
+    };
+    let keystrokes = drive(&recognized, &question);
+    assert_eq!(
+        keystrokes,
+        vec![Keystroke::Enter],
+        "goose 'Allow' is a bare Enter on the default-focused option"
+    );
 }
 
 /// RA-Amp: Amp's genuine tool-approval consent surface is a boxed
@@ -145,6 +210,114 @@ fn amp_approval_required_dialog() {
     );
     let keystrokes = drive(&recognized, &question.questions[0]);
     assert_eq!(keystrokes, vec![Keystroke::Enter]);
+}
+
+/// RA-Cursor: Cursor CLI's genuine tool-approval consent surface is a boxed
+/// "Run this command?" dialog with a "Not in allowlist: <cmd>" detail line and a
+/// VERTICAL option list (`→ Run (once) (y)` / `Add Shell(…) to allowlist? (tab)` /
+/// `Auto-run everything (shift+tab)` / `Skip (esc or n)`). Captured FIRST-HAND from
+/// cursor-cli 2026.04.08-a41fba1 driven to its `shouldBlockShellCommand` gate
+/// inside a real terminal (tmux) against the cursor_proto mock over the
+/// connect-redirected loopback MITM: with cursor launched WITHOUT
+/// `approvalMode: unrestricted`/`Shell(*)` and the scenario emitting the shell tool
+/// with `skip_approval: false`, cursor rendered this exact dialog. Unlike the
+/// generic y/N fallback (which never matches this layout) the dedicated recognizer
+/// keys on the "Run this command?" title + the "Run (once)"/"Skip" option pair and
+/// returns a structured single-select `Choice`. It must MATCH this approval (so AH
+/// can answer allow-once = "Run (once)") while returning None on a plain choice
+/// list (asserted in `no_native_tui_surface_agents_have_no_recognizer`).
+fn cursor_run_command_approval() {
+    // The real approval layout, verbatim from the captured tmux pane (f071.txt).
+    let frame = "\
+┌───────────────────────────────────────────────────────────────────────────┐
+│ $  printf 'edit+command marker %s' \"$AH_REMOTE_EXEC_NONCE\" > 'm12_marker'  │
+└───────────────────────────────────────────────────────────────────────────┘
+┌───────────────────────────────────────────────────────────────────────────┐
+│ Run this command?                                                          │
+│ Not in allowlist: printf 'edit+command marker %s' > 'm12_marker.txt'       │
+│  → Run (once) (y)                                                          │
+│    Add Shell(printf 'edit+command marker') to allowlist? (tab)             │
+│    Auto-run everything (shift+tab)                                         │
+│    Skip (esc or n)                                                         │
+└───────────────────────────────────────────────────────────────────────────┘
+";
+    let parser = render_sized(frame, 120, 30);
+    let recognized = recognize(QuestionAgent::Cursor, parser.screen())
+        .expect("Cursor must recognize its 'Run this command?' approval dialog");
+    assert_eq!(recognized.agent, QuestionAgent::Cursor);
+    assert_eq!(recognized.prompt, "Run this command?");
+    match &recognized.kind {
+        RecognizedKind::Choice {
+            options,
+            multi_select,
+        } => {
+            assert!(!multi_select, "the approval gate is single-select");
+            assert_eq!(options.len(), 4, "four cursor approval options");
+            assert_eq!(options[0].label, "Run (once)");
+            assert_eq!(options[1].label, "Add to allowlist");
+            assert_eq!(options[2].label, "Auto-run everything");
+            assert_eq!(options[3].label, "Skip");
+            // Default focus is the affirmative "Run (once)" (the `→` row).
+            assert_eq!(recognized.focused_index(), Some(0));
+        }
+        other => panic!("expected a structured choice, got {other:?}"),
+    }
+
+    // The DRIVER answers allow-once ("Run (once)"): it is already focused, so a
+    // bare Enter confirms (no navigation). This matches how the live dialog is
+    // answered (the affirmative row is also directly answerable via its `(y)`
+    // hotkey).
+    let question = parse_question(
+        r#"  - agentQuestion:
+      questions:
+        - id: cursor_approval
+          prompt: "Run this command?"
+          kind: single_choice
+          options:
+            - id: run
+              label: "Run (once)"
+            - id: skip
+              label: "Skip"
+          expectedAnswer:
+            optionLabels: ["Run (once)"]"#,
+    );
+    let keystrokes = drive(&recognized, &question.questions[0]);
+    assert_eq!(keystrokes, vec![Keystroke::Enter]);
+
+    // WRAPPED-LABEL variant (verbatim shape from the recorded `.ahr` at 120x40,
+    // Data event #54): the long "Add Shell(<full command>) to allowlist?" label
+    // wraps across TWO terminal rows, so the recognizer must collapse the
+    // continuation row into a SINGLE "Add to allowlist" option — otherwise the
+    // option list would carry a spurious duplicate. This is exactly the frame the
+    // production recorder pipe emulates, so lock the four-logical-option result in.
+    let wrapped = "\
+┌───────────────────────────────────────────────────────────────────────────┐
+│ Run this command?                                                          │
+│ Not in allowlist: printf 'edit+command marker %s answer=allow-once' > 'm12'│
+│  → Run (once) (y)                                                          │
+│    Add Shell(printf 'edit+command marker %s answer=allow-once' > 'm12.txt';│
+│   printf 'READBACK '; cat 'm12.txt') to allowlist? (tab)                   │
+│    Auto-run everything (shift+tab)                                         │
+│    Skip (esc or n)                                                         │
+└───────────────────────────────────────────────────────────────────────────┘
+";
+    let wparser = render_sized(wrapped, 120, 30);
+    let wrec = recognize(QuestionAgent::Cursor, wparser.screen())
+        .expect("Cursor must recognize the wrapped-label 'Run this command?' dialog");
+    match &wrec.kind {
+        RecognizedKind::Choice { options, .. } => {
+            assert_eq!(
+                options.len(),
+                4,
+                "wrapped allowlist label must collapse to four logical options, got {:?}",
+                options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>()
+            );
+            assert_eq!(options[0].label, "Run (once)");
+            assert_eq!(options[3].label, "Skip");
+            assert_eq!(wrec.focused_index(), Some(0));
+        }
+        other => panic!("expected a structured choice, got {other:?}"),
+    }
 }
 
 /// RA-OpenCode: opencode's genuine tool-approval consent surface is a boxed
@@ -401,20 +574,79 @@ fn qwen_single_choice() {
     assert_eq!(keystrokes, vec![Keystroke::Down, Keystroke::Enter]);
 }
 
+/// Grok's Build TUI `ask_user_question` renders a structured radio picker inside a
+/// `┃`-gutter side-bar box: `<key> (○) <label>` rows (a digit/letter key, a `○`/`●`
+/// radio, then the label), with the `?`-prompt at the top and an arrow-navigable
+/// footer. Layout captured FIRST-HAND from grok 0.2.82 driven to its
+/// `ask_user_question` gate under a PTY (mock LLM scripted the question). Focus is
+/// on the first option (`JWT`); the expected answer selects `Sessions` (option 2)
+/// → one Down + Enter. Includes the `┃` gutter to exercise gutter-stripping.
+fn grok_single_choice() {
+    // Rows carry grok's trailing scrollbar block (`█` U+2588) in the last column,
+    // exactly as the real capture paints it — the recognizer must strip it so the
+    // label matches the scenario option label.
+    let frame = "\u{2503}  Which authentication method should I implement?\n\
+                 \u{2503}\n\
+                 \u{2503}  1 (\u{25cb}) JWT (Recommended)                        \u{2588}\n\
+                 \u{2503}  2 (\u{25cb}) Sessions                                 \u{2588}\n\
+                 \u{2503}  z (\u{25cb}) Type your answer here\n\
+                 \u{2503}  \u{2191}/\u{2193} navigate \u{b7} y copy       Enter:submit\n";
+    let parser = render_sized(frame, 120, 40);
+    let recognized =
+        recognize(QuestionAgent::Grok, parser.screen()).expect("grok question detected");
+    assert_eq!(recognized.agent, QuestionAgent::Grok);
+    assert_eq!(
+        recognized.prompt,
+        "Which authentication method should I implement?"
+    );
+    assert_eq!(recognized.focused_index(), Some(0));
+    // Three options: the two scripted choices + the free-form "Type your answer here".
+    match &recognized.kind {
+        RecognizedKind::Choice {
+            options,
+            multi_select,
+        } => {
+            assert!(!multi_select, "grok single_choice is not multi-select");
+            assert_eq!(options.len(), 3, "grok options: {options:?}");
+            assert_eq!(options[0].label, "JWT (Recommended)");
+            assert_eq!(options[1].label, "Sessions");
+            assert_eq!(options[2].label, "Type your answer here");
+        }
+        other => panic!("grok must recognize a Choice list, got {other:?}"),
+    }
+    let question = parse_question(
+        r#"  - agentQuestion:
+      questions:
+        - prompt: "Which authentication method should I implement?"
+          kind: single_choice
+          options:
+            - label: "JWT"
+            - label: "Sessions"
+          expectedAnswer:
+            optionLabels: ["Sessions"]"#,
+    );
+    let keystrokes = drive(&recognized, &question.questions[0]);
+    assert_eq!(keystrokes, vec![Keystroke::Down, Keystroke::Enter]);
+}
+
 /// The honest verdict for agents with no structured multi-option question tool:
 /// NONE of them yields a structured choice list from a choice-style frame. The
-/// tool-result asker Grok and the schema-form elicitor Goose have no native-TUI
-/// layout at all; the approval-gate agents (Copilot/Cursor/Amp, and OpenCode via
-/// its "Permission required" dialog) have only an on-screen approval prompt, which
-/// is NOT a structured choice — so all six return `None` on a choice frame. Never
-/// a faked structured recognizer.
+/// schema-form elicitor Goose has no native-TUI layout at all; the approval-gate
+/// agents (Copilot/Cursor/Amp, and OpenCode via its "Permission required" dialog)
+/// have only an on-screen approval prompt, which is NOT a structured choice — so
+/// they return `None` on a choice frame. Never a faked structured recognizer.
+///
+/// (Grok is NOT in this list any more: its Build TUI DOES render a structured
+/// `ask_user_question` picker on-screen — verified first-hand — recognized by
+/// `grok_single_choice` below. Its picker uses a distinct `N (○) label` row shape,
+/// so it correctly returns `None` on this Codex-style `N. label` frame, which is
+/// why the earlier grouping was possible; but grok's own layout IS recognized.)
 fn no_native_tui_surface_agents_have_no_recognizer() {
     // A Codex-style CHOICE frame that WOULD be recognized for Codex — proving the
     // None below is the agent verdict, not an empty screen.
     let frame = "Which auth method?\n\n  1. JWT (Recommended)\n\u{203a} 2. Session cookies\n";
     let parser = render_sized(frame, 80, 24);
     for agent in [
-        QuestionAgent::Grok,
         QuestionAgent::OpenCode,
         QuestionAgent::Goose,
         QuestionAgent::Copilot,

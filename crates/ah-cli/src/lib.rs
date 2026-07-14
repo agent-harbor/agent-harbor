@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ah_domain_types::ExperimentalFeature;
+use ah_domain_types::StaticSyscallInterceptionMethod;
 use ah_logging::CliLoggingArgs;
 use clap::Subcommand;
 use serde_json::{Map, Value};
@@ -32,6 +33,8 @@ pub mod editor;
 pub mod editor_mux;
 pub mod enroll;
 pub mod executor;
+pub mod extras;
+pub mod extras_resolve;
 pub mod feedback_cmd;
 pub mod gc;
 pub mod health;
@@ -121,6 +124,18 @@ pub struct Cli {
     pub fs_snapshots: Option<tui::FsSnapshotsType>,
     #[arg(long = "experimental-features", value_enum, num_args = 1.., value_delimiter = ',')]
     pub experimental_features: Option<Vec<ExperimentalFeature>>,
+
+    /// Mechanism used to intercept tool-command `execve`s from a static
+    /// (LD_PRELOAD-immune) agent under remote command routing.
+    ///
+    /// `supervisor` (default) is the persistent ptrace exec-supervisor — robust
+    /// and linkage-agnostic. `hybrid` injects a shim + body-patches the agent's
+    /// execve sites + arms a seccomp backstop, then detaches (near-zero
+    /// steady-state overhead; x86_64-linux only; falls back to the supervisor if
+    /// arming fails). Precedence-participating: declared as `Option<T>` with no
+    /// clap default; the default (`supervisor`) is applied after config merge.
+    #[arg(long = "static-syscall-interception-method", value_enum, global = true)]
+    pub static_syscall_interception_method: Option<StaticSyscallInterceptionMethod>,
 
     /// Enable non-interactive mode for agent commands.
     ///
@@ -255,6 +270,11 @@ pub enum Commands {
         /// Set the value in user scope. This is the default for positional sets.
         #[arg(long)]
         user: bool,
+        /// Print, for every security-critical key, the requested value, its
+        /// introducing scope, whether that scope may set it, and the effective
+        /// constrained value (Configuration.md §"Security-critical keys").
+        #[arg(long = "explain-security")]
+        explain_security: bool,
     },
     Health(health::HealthArgs),
     /// Launch the interactive onboarding wizard
@@ -267,6 +287,9 @@ pub enum Commands {
     Logout(logout::LogoutArgs),
     /// Credential management commands
     Credentials(credentials::CredentialsArgs),
+    /// Manage Extras — named bundles of skills + MCP servers + plugins + the
+    /// credentials they require (`ah extras list|info|add|remove|install|publish`).
+    Extras(extras::ExtrasArgs),
     /// Browser profile management commands
     #[command(name = "browser-profiles")]
     BrowserProfiles(browser_profiles::BrowserProfilesArgs),
@@ -478,6 +501,16 @@ CONFIGURATION:
     /// caught and routed to the remote command-exec daemon.
     #[command(hide = true)]
     StaticSupervise(agent::static_supervise::StaticSuperviseArgs),
+    /// (Hidden, internal — SBI-H4) hybrid inject+body-patch+seccomp-backstop
+    /// launcher for a static (LD_PRELOAD-immune) agent. Parallel to
+    /// `static-supervise` but selected only when the resolved
+    /// `static-syscall-interception-method` is `hybrid`
+    /// (`AH_STATIC_SYSCALL_INTERCEPTION_METHOD=hybrid`):
+    /// it injects the hybrid shim, body-patches the agent's execve sites
+    /// in-process, arms a seccomp PC-range backstop, then DETACHES — so there is
+    /// no persistent tracer on the agent's syscall path.
+    #[command(hide = true)]
+    StaticHybrid(agent::static_hybrid::StaticHybridArgs),
 }
 
 impl ToJsonOverrides for Cli {
@@ -497,6 +530,12 @@ impl ToJsonOverrides for Cli {
         }
         if let Some(fs) = &self.fs_snapshots {
             map.insert("fs-snapshots".into(), serde_json::to_value(fs).unwrap());
+        }
+        if let Some(method) = &self.static_syscall_interception_method {
+            map.insert(
+                "static-syscall-interception-method".into(),
+                serde_json::to_value(method).unwrap(),
+            );
         }
         if let Some(features) = &self.experimental_features {
             if !features.is_empty() {
@@ -538,6 +577,7 @@ impl Cli {
             Some(Commands::Login(_)) => {}
             Some(Commands::Logout(_)) => {}
             Some(Commands::Credentials(_)) => {}
+            Some(Commands::Extras(_)) => {}
             Some(Commands::BrowserProfiles(_)) => {}
             Some(Commands::Browser(_)) => {}
             Some(Commands::Daemon(_)) => {}

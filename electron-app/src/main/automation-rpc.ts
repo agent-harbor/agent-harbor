@@ -3487,17 +3487,20 @@ function domHtmlScript(selector?: string): string {
   if (!selector) {
     return 'document.documentElement.outerHTML';
   }
+  const selectorLiteral = JSON.stringify(selector);
   return `(() => {
-    const el = document.querySelector(${JSON.stringify(selector)});
-    if (!el) throw new Error("selector not found: ${selector.replaceAll('"', '\\"')}");
+    const el = document.querySelector(${selectorLiteral});
+    if (!el) throw new Error("selector not found: " + ${selectorLiteral});
     return el.outerHTML;
   })()`;
 }
 
 function accessibilitySnapshotScript(selector?: string): string {
+  const selectorLiteral = selector ? JSON.stringify(selector) : undefined;
+  const errorLabelLiteral = JSON.stringify(selector ?? 'document');
   return `(() => {
-    const root = ${selector ? `document.querySelector(${JSON.stringify(selector)})` : 'document.body || document.documentElement'};
-    if (!root) throw new Error("selector not found: ${selector ?? 'document'}");
+    const root = ${selectorLiteral ? `document.querySelector(${selectorLiteral})` : 'document.body || document.documentElement'};
+    if (!root) throw new Error("selector not found: " + ${errorLabelLiteral});
     const roleFor = element => {
       if (element.getAttribute("role")) return element.getAttribute("role");
       const tag = element.tagName.toLowerCase();

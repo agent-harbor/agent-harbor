@@ -31,6 +31,11 @@ use wait_timeout::ChildExt;
 
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 30 * 60;
 const MAX_IDLE_TIMEOUT_SECS: u64 = 24 * 60 * 60;
+// Keep browser lifecycle startup aligned with desktop-session startup. Five
+// seconds proved too short when a full workspace run delayed the parent after
+// spawning the host, allowing it to publish a registration for an exited PID.
+const DEFAULT_BROWSER_REGISTRATION_TIMEOUT_SECS: u64 = 30;
+const BROWSER_REGISTRATION_TIMEOUT_ENV: &str = "AH_BROWSER_REGISTRATION_TIMEOUT_SECS";
 const PROFILE_LOCK_FILE: &str = ".ah-browser.lock";
 const EXIT_UNAVAILABLE: i32 = 69;
 const EXIT_TEMPFAIL: i32 = 75;
@@ -93,6 +98,8 @@ enum DoctorCanaryMode {
     Electron,
     Local,
 }
+
+const DOCTOR_CANARY_START_URL: &str = "about:blank";
 
 impl DoctorCanaryMode {
     fn from_env() -> Self {
@@ -1191,7 +1198,7 @@ impl HostArgs {
     async fn run(self) -> Result<()> {
         let registry = Registry::open(EntityKind::Browser)?;
         let lock_path = self.profile_root.join(PROFILE_LOCK_FILE);
-        wait_for_registration(&registry, &self.id, Duration::from_secs(5)).await?;
+        wait_for_registration(&registry, &self.id, browser_registration_timeout()?).await?;
 
         loop {
             sleep(Duration::from_millis(250)).await;
@@ -2377,9 +2384,8 @@ async fn create_instance(options: CreateInstanceOptions) -> Result<Entity> {
     let lock_path = profile.path.join(PROFILE_LOCK_FILE);
     let lock = acquire_profile_lock(&lock_path, &id, &profile.name)?;
 
-    let host = spawn_lifecycle_host(&id, &profile.path, options.idle_timeout)?;
+    let mut host = spawn_lifecycle_host(&id, &profile.path, options.idle_timeout)?;
     let host_pid = host.id();
-    std::mem::forget(host);
 
     let host_info = match read_process_info(host_pid)? {
         Some(info) => info,
@@ -2402,6 +2408,12 @@ async fn create_instance(options: CreateInstanceOptions) -> Result<Entity> {
         )),
         idle_timeout: options.idle_timeout,
     })?;
+
+    if let Some(status) = host.try_wait().context("checking browser lifecycle host readiness")? {
+        let _ = registry.remove(&id);
+        bail!("browser lifecycle host exited during registration: {status}");
+    }
+    std::mem::forget(host);
 
     rewrite_profile_lock(
         &lock_path,
@@ -2665,6 +2677,27 @@ async fn wait_for_registration(registry: &Registry, id: &str, timeout: Duration)
         sleep(Duration::from_millis(50)).await;
     }
     bail!("timed out waiting for registration {id}");
+}
+
+fn browser_registration_timeout() -> Result<Duration> {
+    let configured = std::env::var(BROWSER_REGISTRATION_TIMEOUT_ENV).ok();
+    browser_registration_timeout_from(configured.as_deref())
+}
+
+fn browser_registration_timeout_from(configured: Option<&str>) -> Result<Duration> {
+    let seconds = configured
+        .filter(|raw| !raw.trim().is_empty())
+        .map(|raw| {
+            raw.parse::<u64>().with_context(|| {
+                format!("{BROWSER_REGISTRATION_TIMEOUT_ENV} must be a positive integer")
+            })
+        })
+        .transpose()?
+        .unwrap_or(DEFAULT_BROWSER_REGISTRATION_TIMEOUT_SECS);
+    if seconds == 0 {
+        bail!("{BROWSER_REGISTRATION_TIMEOUT_ENV} must be greater than zero");
+    }
+    Ok(Duration::from_secs(seconds))
 }
 
 fn owner_process_ref() -> Result<ProcessRef> {
@@ -3020,7 +3053,7 @@ async fn run_electron_session_open_canary(
         profile_root,
         json!({
             "headless": true,
-            "startUrl": "data:text/html,<title>ah-browser-doctor</title><body>ok</body>",
+            "startUrl": DOCTOR_CANARY_START_URL,
             "timeout": timeout.as_millis() as u64,
             "width": 800,
             "height": 600,
@@ -3212,6 +3245,43 @@ mod tests {
             let size = fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
             format!("log={} size={} bytes", self.path.display(), size)
         }
+    }
+
+    #[test]
+    fn browser_registration_timeout_has_load_tolerant_default() {
+        let mut log = TestLog::new("browser_registration_timeout_has_load_tolerant_default");
+        let default = browser_registration_timeout_from(None).expect("default timeout");
+        let configured = browser_registration_timeout_from(Some("45")).expect("custom timeout");
+        let zero = browser_registration_timeout_from(Some("0")).expect_err("zero must fail");
+        log.record(format!(
+            "default={default:?} configured={configured:?} zero={zero:#}"
+        ));
+
+        assert_eq!(
+            default,
+            Duration::from_secs(DEFAULT_BROWSER_REGISTRATION_TIMEOUT_SECS),
+            "browser startup must retain the workspace-load budget; {}",
+            log.failure_context()
+        );
+        assert_eq!(configured, Duration::from_secs(45));
+        assert!(
+            zero.to_string().contains("must be greater than zero"),
+            "unexpected validation error: {zero:#}; {}",
+            log.failure_context()
+        );
+    }
+
+    #[test]
+    fn doctor_canary_start_url_uses_supported_navigation_scheme() {
+        let mut log = TestLog::new("doctor_canary_start_url_uses_supported_navigation_scheme");
+        log.record(format!("start_url={DOCTOR_CANARY_START_URL}"));
+
+        assert_eq!(
+            DOCTOR_CANARY_START_URL,
+            "about:blank",
+            "browser doctor canary must use a sessionOpen-supported navigation URL; {}",
+            log.failure_context()
+        );
     }
 
     #[test]

@@ -35,6 +35,9 @@ members = [
   "crates/ah-acp-bridge",
   "crates/ah-activation-store",
   "crates/ah-admin-api",
+  # Multi-Version-Agent-Compatibility M5 recorder binary — canonicalises
+  # agent-requests/<tool>/<version>/tools.json from a recorded request body.
+  "crates/ah-agent-archive-recorder",
   # Agent abstraction layer (monolith + facades)
   "crates/ah-agents",
   # AMPA Adapter Manifest parser (Phase E.1 of AMPA v1.1)
@@ -92,6 +95,8 @@ members = [
   # Executor-resident pull-RPC protocol (M15 — Executor-Enrollment)
   "crates/ah-executor-control-proto",
   "crates/ah-executor-features",
+  # Extras — user-defined agent capability bundles (manifest + resolver)
+  "crates/ah-extras",
   "crates/ah-fleet-orchestrator",
   "crates/ah-fleetctl",
   "crates/ah-followerd",
@@ -118,6 +123,10 @@ members = [
   # per-session microVM, and the Postgres failover smoke for the
   # ah-m0-hosted-cell-test NixOS VM test / minimal_hosted_cell_incus_harness).
   "crates/ah-m0-hosted-cell-check",
+  # Task-Resource-Management M15 Tart+Incus local substrate harness — one
+  # portable Incus-container API driving macOS-via-Tart and Linux CI unchanged
+  # (e2e_tart_incus_guest_boots_and_hosts_containers + e2e_incus_harness_portable_macos_and_linux).
+  "crates/ah-m15-substrate",
   # Platform M16 local hosted-cell harness + adversarial-agent penetration tests
   # (drives the REAL forced-RLS / admin-plane / billing / per-session-isolation
   # code through a red-team runner + independent verifier for the
@@ -320,6 +329,7 @@ agentfs-winfsp-host = { path = "./crates/agentfs-winfsp-host" }
 ah-access-pointd = { path = "./crates/ah-access-pointd" }
 ah-acp-bridge = { path = "./crates/ah-acp-bridge" }
 ah-activation-store = { path = "./crates/ah-activation-store" }
+ah-agent-archive-recorder = { path = "./crates/ah-agent-archive-recorder" }
 ah-agents = { path = "./crates/ah-agents" }
 ah-ampa-manifest = { path = "./crates/ah-ampa-manifest" }
 ah-ampa-placement = { path = "./crates/ah-ampa-placement" }
@@ -360,6 +370,7 @@ ah-domain-types = { path = "./crates/ah-domain-types" }
 ah-enroll-config = { path = "./crates/ah-enroll-config" }
 ah-executor-control-proto = { path = "./crates/ah-executor-control-proto" }
 ah-executor-features = { path = "./crates/ah-executor-features" }
+ah-extras = { path = "./crates/ah-extras" }
 ah-fleet-orchestrator = { path = "./crates/ah-fleet-orchestrator" }
 ah-fleetctl = { path = "./crates/ah-fleetctl" }
 ah-followerd = { path = "./crates/ah-followerd" }
@@ -377,6 +388,7 @@ ah-lib-loader = { path = "./crates/ah-lib-loader" }
 ah-local-db = { path = "./crates/ah-local-db" }
 ah-logging = { path = "./crates/ah-logging" }
 ah-loop-detector = { path = "./crates/ah-loop-detector" }
+ah-m15-substrate = { path = "./crates/ah-m15-substrate" }
 ah-macos-launcher = { path = "./crates/ah-macos-launcher" }
 ah-manager-agent = { path = "./crates/ah-manager-agent" }
 ah-mutagen-sync = { path = "./crates/ah-mutagen-sync" }
@@ -650,6 +662,11 @@ vt100 = { git = "https://github.com/blocksense-network/vt100-rust", branch = "ag
 [patch.crates-io]
 agent-client-protocol-schema = { path = "./vendor/agent-client-protocol-schema" }
 detours-rs = { git = "https://github.com/blocksense-network/detours-rs.git", rev = "d2551ceb4dc734f3f4fb36e3e6a0a533cdabd014" }
+# sqlx-core 0.8.0 + backport of launchbadge/sqlx#4289 (unmerged): fixes a num_idle
+# underflow race that wedges the pool maintenance task in a 100%-CPU non-yielding spin
+# (launchbadge/sqlx#3645). Patching sqlx-core covers all sqlx/sqlx-sqlite/sqlx-postgres
+# crates without a version bump. Drop this once #4289 lands upstream.
+sqlx-core = { git = "https://github.com/agent-harbor/sqlx", branch = "v0.8.0-numidle-fix-3645" }
 
 # Optimize cryptographic dependencies even in dev/test builds. Argon2id is a
 # deliberately memory-hard, CPU-heavy KDF; compiled unoptimized it runs ~10-50x

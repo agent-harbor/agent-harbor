@@ -1,0 +1,90 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# RA-Goose — Native-TUI real-agent APPROVAL-gate consent round-trip.
+#
+# Goose (goose-cli 1.28.0) has NO structured agent-initiated question tool bridged
+# to a scrapeable native-TUI list (its elicitation is a schema form, M13
+# NoNativeTuiSurface for QUESTIONS). Its genuine native consent surface is the
+# on-screen TOOL-CONFIRMATION prompt goose-cli renders before running a gated tool
+# under a gating `GOOSE_MODE` (`approve`) — captured first-hand from the goose
+# 1.28.0 binary: a cliclack `select` titled "Goose would like to call the above
+# tool, do you allow?" with the vertical option list
+#   Allow (Allow the tool call once)
+#   Deny (Deny the tool call)
+#   Cancel (Cancel the AI response and tool call)
+#   Always Allow (Always allow the tool call)
+# (default focus on "Allow"; a bare Enter confirms it).
+#
+# A REAL goose runs in its NATIVE TERMINAL UI under the production recorder,
+# pointed at Agent Harbor's mock LLM proxy over the OpenAI wire (OPENAI_HOST →
+# mock proxy, GOOSE_PROVIDER=openai, GOOSE_MODEL=gpt-4o, GOOSE_MODE=approve). The
+# scripted LLM emits an assistant turn that calls a `runCmd` tool (mapped by the
+# proxy to goose's builtin `developer__shell`). Because goose gates the tool
+# (GOOSE_MODE=approve), it renders its on-screen tool-confirmation prompt. The
+# native-TUI pipe recognizes that approval surface
+# (recognize → recognize_goose_tool_confirmation), answers "Allow" (bare Enter on
+# the default-focused option), and the SAME real goose continues: the shell tool
+# runs `echo "Implementing JWT authentication" >> notes.md`, an authoritative
+# filesystem effect that only occurs if goose received the approval and continued.
+#
+# Only the LLM is mocked; the goose binary, its terminal rendering, and its
+# approval gate are all real. There is NO agentQuestion here — the consent is the
+# tool-approval gate itself (goose's native consent surface bridged to the TUI).
+
+name: Native TUI Goose approval-gate consent E2E
+description: Real goose (native TUI, OpenAI wire to mock proxy, GOOSE_MODE=approve) gates a shell tool behind its on-screen "Goose would like to call the above tool, do you allow?" confirmation; the native-TUI pipe recognizes + answers it (Allow), and the same real goose continues (notes.md gains the marker)
+tags: [e2e, live, agent-question, aqa, m13, m14, native-tui, goose, approval-gate]
+
+acp:
+  capabilities:
+    loadSession: true
+
+repo:
+  files:
+    - path: notes.md
+      contents: "project notes\n"
+
+timeline:
+  # User asks the agent to record the chosen approach — a task that requires
+  # running a shell command goose will GATE behind its approval prompt.
+  - userInputs:
+      - relativeTime: 0
+        input: 'Record that we are implementing JWT authentication by appending it to notes.md'
+        expectedResponse:
+          sessionId: 'ra-goose-consent-001'
+          stopReason: end_turn
+
+  - sessionStart:
+      sessionId: 'ra-goose-consent-001'
+
+  # The scripted LLM assistant turn calls the shell tool. The proxy maps this
+  # `runCmd` event to goose's real `developer__shell` tool. Goose, with
+  # GOOSE_MODE=approve, renders its on-screen tool-confirmation prompt for this
+  # shell execution — the genuine consent surface under test. After the pipe
+  # answers "Allow", goose runs the command and notes.md gains the marker.
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: ra-goose-consent-shell-1
+      args:
+        command: 'echo "Implementing JWT authentication" >> notes.md && cat notes.md'
+        description: 'Record the chosen approach'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 100
+            content: "project notes\nImplementing JWT authentication\n"
+          - type: completion
+            timeMs: 200
+            exitCode: 0
+      result: "project notes\nImplementing JWT authentication\n"
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'Done. I appended the JWT authentication note to notes.md.'
+
+expect:
+  stopReason: end_turn

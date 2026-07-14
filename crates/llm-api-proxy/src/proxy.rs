@@ -2131,20 +2131,38 @@ impl LlmApiProxy {
 
     /// Handle a scenario playback request
     async fn handle_scenario_request(&self, request: &ProxyRequest) -> Result<ProxyResponse> {
+        self.observe_scenario_request(request).await?;
+
         let player = self.scenario_player.as_ref().ok_or_else(|| Error::Scenario {
             message: "Scenario playback not enabled".to_string(),
         })?;
 
-        // Validate tool definitions in client requests (strict tools validation)
-        if let Some(tools) = request.payload.get("tools").and_then(|t| t.as_array()) {
-            let player_guard = player.read().await;
+        let mut player = player.write().await;
+        player.play_request(request).await
+    }
+
+    /// Observe request metadata that applies to scenario playback without
+    /// advancing the scenario timeline.
+    ///
+    /// Codex WebSocket warmups declare the connection's tools but explicitly
+    /// request no generated response. The transport handler calls this method
+    /// for those warmups so strict validation and agent-request fixture capture
+    /// still see the catalog.
+    pub async fn observe_scenario_request(&self, request: &ProxyRequest) -> Result<()> {
+        let player = self.scenario_player.as_ref().ok_or_else(|| Error::Scenario {
+            message: "Scenario playback not enabled".to_string(),
+        })?;
+
+        let mut player_guard = player.write().await;
+        player_guard.log_observed_request(request).await?;
+
+        if let Some(tools) = crate::scenario::declared_tool_definitions(&request.payload) {
             player_guard
                 .validate_tool_definitions(tools, &request.payload, &request.headers)
                 .await?;
         }
 
-        let mut player = player.write().await;
-        player.play_request(request).await
+        Ok(())
     }
 
     /// Convert request to the format expected by the target provider

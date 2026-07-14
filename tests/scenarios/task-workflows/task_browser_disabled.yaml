@@ -11,6 +11,8 @@ repo:
 timeline:
   - userCommand:
       args:
+        - --repo
+        - /agent-harbor-test/must-not-resolve-browser-disabled-repository
         - task
         - create
         - browser-block
@@ -21,6 +23,25 @@ timeline:
         - --non-interactive
         - --push-to-remote
         - 'false'
+      expect:
+        exitCode: 1
+        stderrContains: Browser automation is disabled
+        fs:
+          notExists:
+            - .agents
+  - userCommand:
+      args:
+        - task
+        - create
+        - scheduled-browser-block
+        - --prompt
+        - browser path disabled before scheduling
+        - --schedule
+        - 0 * * * *
+        - --browser-automation
+        - 'true'
+        - --remote-server
+        - http://127.0.0.1:9
       expect:
         exitCode: 1
         stderrContains: Browser automation is disabled

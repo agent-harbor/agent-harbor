@@ -213,16 +213,24 @@ Atomic write, stale-detection, and cleanup-on-shutdown follow
   CLI-initiated RPC. The CLI's `TaskManager` client connects here.
   Path follows `ah_acp_bridge::default_uds_path()` conventions
   ([`crates/ah-acp-bridge/src/lib.rs:1041–1066`](../../crates/ah-acp-bridge/src/lib.rs))
-  but uses filename `daemon.sock`.
+  but uses filename `daemon.sock`. When `AH_HOME` is set and
+  `AH_DAEMON_CONTROL_SOCK` is not set, the default control socket is
+  `$AH_HOME/daemon.sock`, matching the AH_HOME-scoped PID file and
+  preventing isolated daemons from sharing the normal per-user socket.
 - **Task-manager socket** (`task_manager_sock`): the existing
   recorder-IPC UDS (`task_manager_socket_path()` in
   [`task_manager_wire.rs:156`](../../crates/ah-core/src/task_manager_wire.rs)).
   Foreground agent processes (recorders) write
-  `TaskManagerMessage::SessionEvent`/`PtyData`/… here.
+  `TaskManagerMessage::SessionEvent`/`PtyData`/… here. AH-managed
+  auto-spawn paths that use an AH_HOME-scoped daemon must also set a
+  private `AH_SOCKET_DIR` so the task-manager socket does not collide
+  with the normal per-user daemon.
 - **ACP socket** (`acp_sock`): the existing
   `ah_acp_bridge::default_uds_path()` path. Reserved for ACP-aware
   IDEs/CLIs; behavior is unchanged from today's
-  [ACP.md](ACP.md).
+  [ACP.md](ACP.md). AH-managed auto-spawn paths that use an AH_HOME-
+  scoped daemon must pass an explicit ACP socket path in the same
+  private namespace as the control socket.
 - **REST + SSE TCP port**: the existing `ah webui` port-discovery
   algorithm (default 3001, sequential probe up to +99) is reused
   ([`webui.rs:95–174`](../../crates/ah-cli/src/webui.rs)).

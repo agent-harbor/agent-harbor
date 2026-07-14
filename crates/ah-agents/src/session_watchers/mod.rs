@@ -85,6 +85,8 @@ use ah_core::observed_events::AgentType;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use tokio::fs::File;
+use tokio::io::{AsyncSeekExt, SeekFrom};
 use tokio::sync::mpsc;
 
 // Re-exports for convenience
@@ -99,6 +101,28 @@ pub const DEFAULT_EVENT_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Polling interval for file size checks when inotify is not available.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Reopen a session pathname when its size no longer matches the open file's
+/// consumed offset.
+///
+/// Agent CLIs may create an empty placeholder and atomically replace it with a
+/// populated JSONL file. An already-open descriptor then remains at EOF on the
+/// old inode forever. Reopening at the last safe offset handles both that case
+/// and ordinary truncation without replaying bytes that were already consumed.
+async fn reopen_session_file_if_size_changed(
+    session_path: &Path,
+    current_offset: u64,
+) -> std::io::Result<Option<(File, u64)>> {
+    let path_len = tokio::fs::metadata(session_path).await?.len();
+    if path_len == current_offset {
+        return Ok(None);
+    }
+
+    let resume_offset = current_offset.min(path_len);
+    let mut reopened = File::open(session_path).await?;
+    reopened.seek(SeekFrom::Start(resume_offset)).await?;
+    Ok(Some((reopened, resume_offset)))
+}
 
 /// An event parsed from an agent session file.
 ///

@@ -456,6 +456,7 @@ fn remote_rest_create_task_request_for_session(
         delivery: None,
         output,
         task_executor: None,
+        extras: None,
         manager: None,
         labels: session.task.labels.clone(),
         webhooks: Vec::new(),
@@ -3550,11 +3551,10 @@ impl TaskExecutor {
             )
         })?;
 
-        // Build the workspace prepare command
+        // Build the branch-create command (M17: supersedes `agent workspace prepare`)
         let mut cmd = tokio::process::Command::new(&ah_path);
-        cmd.arg("agent")
-            .arg("workspace")
-            .arg("prepare")
+        cmd.arg("branch")
+            .arg("create")
             .arg("--json")
             .arg("--working-copy")
             .arg(cli_mode)
@@ -4325,9 +4325,17 @@ impl TaskExecutor {
                                 if let Some(api_event) =
                                     session_file_event_to_api_event(&session_event)
                                 {
-                                    let _ = session_store_for_events
+                                    if let Err(error) = session_store_for_events
                                         .add_session_event(&session_id_for_events, api_event)
-                                        .await;
+                                        .await
+                                    {
+                                        warn!(
+                                            session_id = %session_id_for_events,
+                                            agent = ?agent_sw,
+                                            error = %error,
+                                            "Session file watcher: failed to persist native session event"
+                                        );
+                                    }
                                 }
                             }
                         });
@@ -7011,6 +7019,7 @@ mod tests {
             delivery: None,
             output: ah_rest_api_contract::OutputConfig::default(),
             task_executor: None, // Uses default (native for API)
+            extras: None,
             manager: None,
             labels: HashMap::new(),
             webhooks: vec![],
@@ -7142,6 +7151,7 @@ mod tests {
             delivery: None,
             output: ah_rest_api_contract::OutputConfig::default(),
             task_executor: None,
+            extras: None,
             manager: None,
             labels: HashMap::new(),
             webhooks: vec![],
@@ -7245,6 +7255,7 @@ mod tests {
             delivery: None,
             output: ah_rest_api_contract::OutputConfig::default(),
             task_executor: None,
+            extras: None,
             manager: None,
             labels: HashMap::new(),
             webhooks: vec![],
@@ -7726,6 +7737,7 @@ mod tests {
             delivery: None,
             output: ah_rest_api_contract::OutputConfig::default(),
             task_executor: None, // Uses default (native for API)
+            extras: None,
             manager: None,
             labels: std::collections::HashMap::new(),
             webhooks: Vec::new(),
@@ -9459,6 +9471,7 @@ mod tests {
             delivery: None,
             output: ah_rest_api_contract::OutputConfig::default(),
             task_executor: None,
+            extras: None,
             manager: None,
             labels: HashMap::new(),
             webhooks: vec![],
@@ -9664,6 +9677,7 @@ mod tests {
             delivery: None,
             output: ah_rest_api_contract::OutputConfig::default(),
             task_executor: None,
+            extras: None,
             manager: None,
             labels: HashMap::new(),
             webhooks: vec![],

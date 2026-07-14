@@ -359,6 +359,12 @@ test-nix-home-manager-switch:
 test-nixos-system-switch:
     {{root-dir}}/tests/nix-nixos-system-switch/run-switch-test.sh
 
+# Exercise the exact SC28 devcontainer entrypoint in a NixOS VM, including
+# AgentFS socket permissions, readiness failures, and process cleanup.
+test-devcontainer-agentfs-entrypoint:
+    system=$({{nix}} eval --impure --expr 'builtins.currentSystem' --raw)
+    {{nix}} build -L ".#checks.${system}.ah-devcontainer-agentfs-entrypoint-test"
+
 # Run the nix-darwin N -> N+1 switch-flow integration test on a prepared
 # macOS guest over SSH, or on an explicitly approved dedicated local Darwin host.
 test-nix-darwin-switch:
@@ -436,9 +442,7 @@ reinstall-pre-commit-hooks:
 # Configure the custom merge driver for spell-check dictionaries (.cspell.json, .dic files)
 # This enables automatic merging of dictionary files by unioning words from both branches
 setup-git-spell:
-    git config merge.spell-dict.name "Spell dictionary merge driver"
-    git config merge.spell-dict.driver "python3 scripts/merge-spell-dicts.py %O %A %B %P"
-    @echo "✓ Configured spell-dict merge driver for .cspell.json and .dic files"
+    ./scripts/setup-git-spell-driver.py
 
 # Auto-detect macOS code signing identity and populate user config.
 # Creates ~/.config/agent-harbor-dev/env with CODESIGN_IDENTITY.
@@ -728,6 +732,39 @@ test-in-vm-electron-app:
 # `--`, e.g.  just test-in-vm-tart -- -p ah-tui --no-fail-fast
 test-in-vm-tart *args:
     ./scripts/run-test-suite-in-vm.sh {{args}}
+
+# ============================================================================
+# M15 — Tart + Incus local substrate lane (macOS-runnable container harness)
+# ============================================================================
+# See `specs/Public/Task-Resource-Management.milestones.org §M15` and
+# `tests/m15-tart-incus/README.md`.
+#
+# The `ah-m15-substrate` crate exposes ONE portable Incus-container API
+# (`IncusSubstrate`) that drives Incus OS containers identically on
+# macOS-via-Tart and on Linux CI. These targets front-end the binary's
+# up/status/down/selftest subcommands so the Incus-host guest can be brought
+# up idempotently, inspected, and torn down.
+#
+#   just m15-substrate-up        # boot/verify the substrate (idempotent)
+#   just m15-substrate-status    # show detected substrate + harness containers
+#   just m15-substrate-selftest  # create/exec/destroy a container + leak scan
+#   just m15-substrate-down      # teardown guest + containers, then leak-scan
+#
+# Exit code 78 == "no substrate on this host" (clean skip). On a
+# vm-harness workstation where TART_HOME is root-owned, prefix with
+# `sudo env "PATH=$PATH" TART_HOME=$TART_HOME` (see the README).
+
+m15-substrate-up:
+    cargo run -q -p ah-m15-substrate --bin ah-m15-substrate -- up
+
+m15-substrate-status:
+    cargo run -q -p ah-m15-substrate --bin ah-m15-substrate -- status
+
+m15-substrate-selftest:
+    cargo run -q -p ah-m15-substrate --bin ah-m15-substrate -- selftest
+
+m15-substrate-down:
+    cargo run -q -p ah-m15-substrate --bin ah-m15-substrate -- down
 
 # Bring a macOS Tart VM to a state where the workspace's full test
 # suite can run (FSKit deployed, agentfs-daemon up, helper bins built,
@@ -1165,6 +1202,27 @@ capture-agent-request-fixtures:
     {{CARGO_DEBUG_ENV}} cargo run -p llm-api-proxy --bin capture-agent-request-fixtures -- \
         --corpus "{{root-dir}}/crates/llm-api-proxy/tests/fixtures/recorded-agent-requests" \
         --out "{{root-dir}}/agent-requests"
+
+# Multi-Version-Agent-Compatibility M5: canonicalise the recorded tool
+# definitions of one specific installed agent version into
+# agent-requests/<tool>/<version>/tools.json.
+#
+# tool must be one of: claude-code, codex.
+# The recorder verifies <InstallRoot>/<tool>/<version>/ exists (via M2's
+# AH_INSTALLED_{CLAUDE_CODE,CODEX}_VERSIONS env, or the WINDOWS_DIY_INSTALL_ROOT
+# fallback) and then canonicalises the recorded corpus entry at
+# crates/llm-api-proxy/tests/fixtures/recorded-agent-requests/<tool>/<version>/
+# request.json into the git-tracked archive with an atomic tempfile+rename.
+# When no request body exists yet, the recorder prints a manual-capture
+# recipe (see docs/contributors/recording-agent-archives.md) and exits
+# non-zero.  Idempotent: two consecutive runs against the same input
+# produce byte-identical output.
+[doc('Record a per-version agent-requests archive: just record-agent-archive <claude-code|codex> <version>')]
+record-agent-archive tool version:
+    {{CARGO_DEBUG_ENV}} cargo run --release -p ah-agent-archive-recorder --bin ah-agent-archive-recorder -- \
+        "{{tool}}" "{{version}}" \
+        --output-dir "{{root-dir}}/agent-requests" \
+        --corpus-dir "{{root-dir}}/crates/llm-api-proxy/tests/fixtures/recorded-agent-requests"
 
 # ── Windows Sandbox Test Targets ──────────────────────────────────────
 # These targets exercise the Windows sandbox stack specifically.
@@ -1677,6 +1735,20 @@ lint-specs:
 # Lint all milestone files (with test-name verification enabled)
 lint-milestone-files:
     cargo run -q -p ah-cli --bin ah -- lint --check-tests specs/Public
+
+# Multi-Version-Agent-Compatibility M6 coverage gate: assert every
+# claude-code / codex version listed in DIY_{CLAUDE_CODE,CODEX}_VERSIONS
+# (scripts/windows-devenv/toolchain-versions.env) and in the
+# claude-code / codex attrs of nix/agent-versions.nix has a matching
+# agent-requests/<tool>/<version>/tools.json.  See the M6 section of
+# specs/Public/Multi-Version-Agent-Compatibility.milestones.org.
+#
+# Failing this gate means either:
+#   (a) run `just record-agent-archive <tool> <version>` for each missing
+#       version (preferred — the version is still in the rolling window), or
+#   (b) drop the version from the plural lists in both files.
+check-agent-archive-coverage:
+    python3 "{{root-dir}}/scripts/check-agent-archive-coverage.py"
 
 # Build cgroup enforcement test binaries (fork_bomb, memory_hog, cpu_burner, test_orchestrator)
 build-cgroup-test-binaries:

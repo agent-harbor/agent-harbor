@@ -209,13 +209,13 @@ async fn resolve_branch(
 /// `AgentfsBranch` bucket is instead matched by the control-transport
 /// `AgentFsBranchProvider`, so the obligation is renewed every scan and only
 /// discharged once the branch is actually gone.
-fn branch_ledger_provider() -> LedgerProvider {
+pub(crate) fn branch_ledger_provider() -> LedgerProvider {
     LedgerProvider::AgentfsBranch
 }
 
 /// Mint a fresh ownership-root id for a new branch. The id is embeddable in a
 /// substrate name (`[A-Za-z0-9_.-]`) so it survives the R3 round-trip.
-fn new_branch_owner_id() -> String {
+pub(crate) fn new_branch_owner_id() -> String {
     format!("branch-{}", uuid::Uuid::new_v4())
 }
 
@@ -262,7 +262,7 @@ pub(crate) fn display_name_from_stamp(name: &str) -> Option<String> {
 /// reconciler/reaper uses). Recording the obligation is a precondition for
 /// allocation (R1), so a failure to reach the ledger is fatal rather than
 /// silently skipped.
-async fn open_branch_intent_db() -> Result<Database> {
+pub(crate) async fn open_branch_intent_db() -> Result<Database> {
     Database::open_default()
         .await
         .map_err(|e| anyhow::anyhow!("failed to open resource-intent ledger: {e}"))
@@ -279,7 +279,7 @@ async fn open_branch_intent_db() -> Result<Database> {
 /// returns the concrete resource identity (the AgentFS branch id), which is
 /// written back to the intent (R2). Idempotent by token via
 /// [`ResourceIntentStore::provision`].
-async fn provision_branch_intent<F, Fut>(
+pub(crate) async fn provision_branch_intent<F, Fut>(
     store: &ResourceIntentStore<'_>,
     owner_id: &str,
     provider: LedgerProvider,

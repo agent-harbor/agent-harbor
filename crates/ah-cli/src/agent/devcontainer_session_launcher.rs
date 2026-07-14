@@ -321,6 +321,7 @@ fn enrollment_agent_command() -> Vec<String> {
              AH_NIX_DEVSHELL=\"${{AH_NIX_DEVSHELL:-}}\" \
              AH_AGENT_NIX_DEVELOP=\"${{AH_AGENT_NIX_DEVELOP:-}}\" \
              AGENTFS_INTERPOSE_SOCKET=\"${{AGENTFS_INTERPOSE_SOCKET:-}}\" \
+             AH_EXTRAS_BUNDLE_BASE64=\"${{AH_EXTRAS_BUNDLE_BASE64:-}}\" \
              ah server enrollment-agent --state-dir {ENROLLMENT_STATE_DIR}"
         ),
     ]

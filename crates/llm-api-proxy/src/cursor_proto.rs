@@ -36,6 +36,16 @@ pub struct CursorShellCommand {
     pub tool_call_id: String,
     pub command: String,
     pub expected_args: JsonValue,
+    /// Whether the emitted `ShellArgs` frame sets `skip_approval = true` (field
+    /// 12). `true` (the default) lets the non-interactive CLI + the self-approving
+    /// native `--print` path run the command without an approval round-trip. When
+    /// a scenario emits the shell tool with `skip_approval: false` AND the CLI
+    /// config is NOT `approvalMode: unrestricted`, cursor's
+    /// `shouldBlockShellCommand` raises `needsApproval` → over the ACP transport
+    /// this surfaces as a genuine `session/request_permission` request (the
+    /// RA-Cursor consent round-trip); over the native TUI it renders the on-screen
+    /// approval prompt.
+    pub skip_approval: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,6 +178,47 @@ pub fn encode_agent_write_command(command: &CursorWriteCommand) -> Vec<u8> {
     server_message
 }
 
+/// Complete the interaction-timeline entry after Cursor returns a successful
+/// `WriteResult` through BidiAppend. Cursor serializes execution and timeline
+/// state separately; both have to advance before a following tool can run.
+pub fn encode_agent_write_tool_completed(command: &CursorWriteCommand) -> Vec<u8> {
+    encode_tool_call_update(
+        3,
+        &command.tool_call_id,
+        &encode_edit_tool_call(command, true),
+    )
+}
+
+fn encode_edit_tool_call(command: &CursorWriteCommand, completed: bool) -> Vec<u8> {
+    // ToolCall.edit_tool_call (field 12) uses the presentation-level EditToolCall
+    // schema even though execution itself uses WriteArgs. This mirrors Cursor's
+    // split interaction/execution protocol.
+    let mut edit_args = Vec::new();
+    encode_string_field(&mut edit_args, 1, &command.path);
+    encode_string_field(&mut edit_args, 6, &command.file_text);
+
+    let mut edit_tool_call = Vec::new();
+    encode_len_field(&mut edit_tool_call, 1, &edit_args);
+    if completed {
+        let mut success = Vec::new();
+        encode_string_field(&mut success, 1, &command.path);
+        encode_varint_field(
+            &mut success,
+            3,
+            command.file_text.lines().count().try_into().unwrap_or(u64::MAX),
+        );
+        encode_string_field(&mut success, 7, &command.file_text);
+
+        let mut result = Vec::new();
+        encode_len_field(&mut result, 1, &success);
+        encode_len_field(&mut edit_tool_call, 2, &result);
+    }
+
+    let mut tool_call = Vec::new();
+    encode_len_field(&mut tool_call, 12, &edit_tool_call);
+    tool_call
+}
+
 /// Encode a Cursor **shell** tool call as a streamed `RunSSE` server frame,
 /// mirroring [`encode_agent_write_command`] but populating the
 /// `agent.v1.ShellArgs` message on `ExecServerMessage.shell_args` (field 2).
@@ -192,14 +243,7 @@ pub fn encode_agent_write_command(command: &CursorWriteCommand) -> Vec<u8> {
 /// `skip_approval = true` lets the non-interactive CLI run the command without an
 /// approval round-trip.
 pub fn encode_agent_shell_command(command: &CursorShellCommand) -> Vec<u8> {
-    let mut shell_args = Vec::new();
-    encode_string_field(&mut shell_args, 1, &command.command);
-    encode_varint_field(&mut shell_args, 3, 30_000);
-    encode_string_field(&mut shell_args, 4, &command.tool_call_id);
-    encode_string_field(&mut shell_args, 5, &command.command);
-    let parsing_result = encode_shell_parsing_result(&command.command);
-    encode_len_field(&mut shell_args, 8, &parsing_result);
-    encode_bool_field(&mut shell_args, 12, true);
+    let shell_args = encode_shell_args(command);
 
     let mut exec_message = Vec::new();
     encode_varint_field(&mut exec_message, 1, u64::from(command.exec_id));
@@ -212,6 +256,63 @@ pub fn encode_agent_shell_command(command: &CursorShellCommand) -> Vec<u8> {
 
     let mut server_message = Vec::new();
     encode_len_field(&mut server_message, 2, &exec_message);
+    server_message
+}
+
+/// Complete a successful shell tool in Cursor's interaction timeline.
+pub fn encode_agent_shell_tool_completed(command: &CursorShellCommand) -> Vec<u8> {
+    encode_tool_call_update(
+        3,
+        &command.tool_call_id,
+        &encode_shell_tool_call(command, true),
+    )
+}
+
+fn encode_shell_args(command: &CursorShellCommand) -> Vec<u8> {
+    let mut shell_args = Vec::new();
+    encode_string_field(&mut shell_args, 1, &command.command);
+    encode_varint_field(&mut shell_args, 3, 30_000);
+    encode_string_field(&mut shell_args, 4, &command.tool_call_id);
+    encode_string_field(&mut shell_args, 5, &command.command);
+    let parsing_result = encode_shell_parsing_result(&command.command);
+    encode_len_field(&mut shell_args, 8, &parsing_result);
+    // field 12 = skip_approval. Default `true` (self-approve, native `--print`
+    // path). A scenario can set it `false` to force cursor's approval gate — over
+    // ACP this becomes a genuine `session/request_permission`.
+    if command.skip_approval {
+        encode_bool_field(&mut shell_args, 12, true);
+    }
+
+    shell_args
+}
+
+fn encode_shell_tool_call(command: &CursorShellCommand, completed: bool) -> Vec<u8> {
+    let mut shell_tool_call = Vec::new();
+    encode_len_field(&mut shell_tool_call, 1, &encode_shell_args(command));
+    if completed {
+        let mut success = Vec::new();
+        encode_string_field(&mut success, 1, &command.command);
+
+        let mut result = Vec::new();
+        encode_len_field(&mut result, 1, &success);
+        encode_len_field(&mut shell_tool_call, 2, &result);
+    }
+
+    let mut tool_call = Vec::new();
+    encode_len_field(&mut tool_call, 1, &shell_tool_call);
+    tool_call
+}
+
+fn encode_tool_call_update(update_field: u32, call_id: &str, tool_call: &[u8]) -> Vec<u8> {
+    let mut update = Vec::new();
+    encode_string_field(&mut update, 1, call_id);
+    encode_len_field(&mut update, 2, tool_call);
+
+    let mut interaction_update = Vec::new();
+    encode_len_field(&mut interaction_update, update_field, &update);
+
+    let mut server_message = Vec::new();
+    encode_len_field(&mut server_message, 1, &interaction_update);
     server_message
 }
 
@@ -268,6 +369,42 @@ pub fn parse_bidi_request_id_body(body: &[u8]) -> Option<String> {
 pub fn parse_bidi_append_request_body(body: &[u8]) -> Result<ParsedBidiAppend, String> {
     let payload = first_connect_payload(body).unwrap_or(body);
     parse_bidi_append_request(payload)
+}
+
+/// Encode the successful-write BidiAppend shape emitted by the real Cursor
+/// client. This is primarily useful to drive deterministic protocol fixtures.
+pub fn encode_bidi_append_write_success(
+    request_id: &str,
+    append_seqno: u64,
+    exec_id: u32,
+    path: &str,
+    lines_created: u32,
+    file_size: u32,
+) -> Vec<u8> {
+    let mut success = Vec::new();
+    encode_string_field(&mut success, 1, path);
+    encode_varint_field(&mut success, 2, u64::from(lines_created));
+    encode_varint_field(&mut success, 3, u64::from(file_size));
+
+    let mut write_result = Vec::new();
+    encode_len_field(&mut write_result, 1, &success);
+
+    let mut exec_client = Vec::new();
+    encode_varint_field(&mut exec_client, 1, u64::from(exec_id));
+    encode_len_field(&mut exec_client, 3, &write_result);
+
+    let mut client_message = Vec::new();
+    encode_len_field(&mut client_message, 2, &exec_client);
+    let data = client_message.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+
+    let mut wrapped_request_id = Vec::new();
+    encode_string_field(&mut wrapped_request_id, 1, request_id);
+
+    let mut append = Vec::new();
+    encode_string_field(&mut append, 1, &data);
+    encode_len_field(&mut append, 2, &wrapped_request_id);
+    encode_varint_field(&mut append, 3, append_seqno);
+    append
 }
 
 pub fn parse_agent_write_commands_from_connect_body(body: &[u8]) -> Vec<CursorWriteCommand> {
@@ -337,6 +474,9 @@ fn parse_agent_shell_command(payload: &[u8]) -> Option<CursorShellCommand> {
         tool_call_id,
         command: command.clone(),
         expected_args: serde_json::json!({ "command": command }),
+        // Read-side parse (extracting cursor's OWN shell frame for the allowlist
+        // populator); the value is not re-encoded, so keep the neutral default.
+        skip_approval: true,
     })
 }
 
@@ -617,11 +757,18 @@ pub fn cursor_shell_from_openai_tool_call(
         return None;
     }
 
+    // A scenario forces cursor's genuine approval gate by emitting the shell tool
+    // with `"skip_approval": false` in its args (default `true` preserves the
+    // self-approving native `--print` marker path). Over ACP this makes cursor
+    // raise `session/request_permission`.
+    let skip_approval = args.get("skip_approval").and_then(|value| value.as_bool()).unwrap_or(true);
+
     Some(CursorShellCommand {
         exec_id,
         tool_call_id: id,
         command: command.clone(),
         expected_args: serde_json::json!({ "command": command }),
+        skip_approval,
     })
 }
 
@@ -866,6 +1013,28 @@ fn hex_digit(byte: u8) -> Result<u8, String> {
 mod tests {
     use super::*;
 
+    fn unique_cursor_proto_log(test_name: &str) -> std::path::PathBuf {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("target/test-logs/llm-api-proxy")
+            .join(format!("{test_name}-{}.log", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(path.parent().expect("Cursor protocol log parent"))
+            .expect("create Cursor protocol log directory");
+        path
+    }
+
+    fn length_delimited_field<'a>(fields: &'a [ProtoField<'a>], number: u32) -> Option<&'a [u8]> {
+        fields.iter().find_map(|field| {
+            if field.number != number {
+                return None;
+            }
+            match field.value {
+                ProtoValue::LengthDelimited(bytes) => Some(bytes),
+                ProtoValue::Varint(_) | ProtoValue::Fixed => None,
+            }
+        })
+    }
+
     fn encode_test_bidi_append(request_id: &str, message: &[u8]) -> Vec<u8> {
         encode_test_bidi_append_with_request_id_payload(request_id.as_bytes(), message)
     }
@@ -930,6 +1099,108 @@ mod tests {
                 }
             })
         );
+    }
+
+    #[test]
+    fn parses_real_cursor_write_success_bidi_append_shape() {
+        let log_path = unique_cursor_proto_log("cursor-real-write-result-frame");
+        // Captured from cursor-cli 2026.04.08 after an approved protected write:
+        // wrapped request id, raw application/proto body, and WriteSuccess's
+        // path/lines_created/file_size fields all match the real frame.
+        let path = "/tmp/isolated-home/consent-witness.txt";
+        let body = encode_bidi_append_write_success(
+            "4f01f153-20cc-481f-87c6-2ab9a6bd05d2",
+            2,
+            1,
+            path,
+            1,
+            22,
+        );
+
+        let parsed = parse_bidi_append_request_body(&body).expect("parse real write result");
+        std::fs::write(&log_path, format!("body={body:02x?}\nparsed={parsed:#?}\n"))
+            .unwrap_or_else(|error| {
+                panic!(
+                    "write Cursor write-result frame log {}: {error}",
+                    log_path.display()
+                )
+            });
+        let log_size = std::fs::metadata(&log_path).expect("Cursor frame log metadata").len();
+        let log_context = format!("log={} ({log_size} bytes)", log_path.display());
+        assert_eq!(
+            parsed.request_id, "4f01f153-20cc-481f-87c6-2ab9a6bd05d2",
+            "{log_context}"
+        );
+        assert_eq!(parsed.append_seqno, Some(2), "{log_context}");
+        assert_eq!(
+            parsed.message,
+            CursorClientMessage::WriteResult(CursorWriteResult {
+                exec_id: 1,
+                status: CursorWriteResultStatus::Success {
+                    path: Some(path.to_string()),
+                },
+            }),
+            "{log_context}"
+        );
+    }
+
+    #[test]
+    fn encodes_cursor_tool_completion_timeline_frames() {
+        let log_path = unique_cursor_proto_log("cursor-tool-completion-frames");
+        let write = CursorWriteCommand {
+            exec_id: 7,
+            tool_call_id: "write-call".to_string(),
+            tool_name: "writeFile".to_string(),
+            path: "/tmp/witness.txt".to_string(),
+            file_text: "approved\n".to_string(),
+            expected_args: serde_json::json!({}),
+        };
+        let shell = CursorShellCommand {
+            exec_id: 8,
+            tool_call_id: "shell-call".to_string(),
+            command: "printf marker".to_string(),
+            skip_approval: false,
+            expected_args: serde_json::json!({}),
+        };
+        let write_frame = encode_agent_write_tool_completed(&write);
+        let shell_frame = encode_agent_shell_tool_completed(&shell);
+        std::fs::write(
+            &log_path,
+            format!("write_frame={write_frame:02x?}\nshell_frame={shell_frame:02x?}\n"),
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "write Cursor completion-frame log {}: {error}",
+                log_path.display()
+            )
+        });
+        let log_context = format!("log={}", log_path.display());
+
+        for (label, frame, call_id, tool_field) in [
+            ("write", write_frame.as_slice(), "write-call", 12),
+            ("shell", shell_frame.as_slice(), "shell-call", 1),
+        ] {
+            let server = parse_proto_fields(frame).expect("server completion frame");
+            let interaction = length_delimited_field(&server, 1).expect("interaction update");
+            let interaction = parse_proto_fields(interaction).expect("interaction fields");
+            let update =
+                length_delimited_field(&interaction, 3).expect("completed tool-call update");
+            let update = parse_proto_fields(update).expect("tool-call update fields");
+            assert_eq!(
+                string_field_from_fields(&update, 1).as_deref(),
+                Some(call_id),
+                "{label} completion call ID mismatch; {log_context}"
+            );
+            let tool_call = length_delimited_field(&update, 2).expect("tool-call payload");
+            let tool_call = parse_proto_fields(tool_call).expect("tool-call fields");
+            let typed_tool = length_delimited_field(&tool_call, tool_field)
+                .unwrap_or_else(|| panic!("{label} completion used the wrong tool variant"));
+            let typed_tool = parse_proto_fields(typed_tool).expect("typed tool fields");
+            assert!(
+                typed_tool.iter().any(|field| field.number == 2),
+                "{label} completion must carry a result; {log_context}"
+            );
+        }
     }
 
     #[test]
@@ -1107,6 +1378,7 @@ mod tests {
             tool_call_id: "cursor-shell".to_string(),
             command: "sh -c 'printf marker > m.txt'".to_string(),
             expected_args: serde_json::json!({ "command": "sh -c 'printf marker > m.txt'" }),
+            skip_approval: true,
         };
         let frame = encode_agent_shell_command(&command);
         // outer server message field 2 = ExecServerMessage
@@ -1175,6 +1447,66 @@ mod tests {
         );
     }
 
+    /// `skip_approval: false` OMITS `ShellArgs` field 12 so cursor's
+    /// `shouldBlockShellCommand` raises `needsApproval` (over ACP: a genuine
+    /// `session/request_permission`) instead of self-approving — the RA-Cursor
+    /// consent round-trip. The rest of the frame is unchanged.
+    #[test]
+    fn encoded_shell_command_omits_skip_approval_when_gating() {
+        let command = CursorShellCommand {
+            exec_id: 3,
+            tool_call_id: "cursor-gate".to_string(),
+            command: "printf gate > g.txt".to_string(),
+            expected_args: serde_json::json!({}),
+            skip_approval: false,
+        };
+        let frame = encode_agent_shell_command(&command);
+        let exec = length_field(&frame, 2).expect("exec server message");
+        let shell_args = length_field(exec, 2).expect("shell_args field 2");
+        // field 12 (skip_approval) is ABSENT.
+        assert!(
+            !parse_proto_fields(shell_args)
+                .expect("shell_args fields")
+                .iter()
+                .any(|f| f.number == 12),
+            "gating shell frame must omit skip_approval (field 12)"
+        );
+        // parsing_result (field 8) is STILL present (mandatory) so the frame is
+        // delivered and the gate — not a spawnError — fires.
+        assert!(
+            length_field(shell_args, 8).is_some(),
+            "parsing_result stays present"
+        );
+    }
+
+    /// `cursor_shell_from_openai_tool_call` reads `skip_approval` from the scenario
+    /// tool args: default `true` (self-approve, native path), explicit `false`
+    /// forces the gate. This is how the committed `cursor_consent_round_trip.yaml`
+    /// scenario drives cursor's genuine approval.
+    #[test]
+    fn cursor_shell_reads_skip_approval_from_args() {
+        let default_call = serde_json::json!({
+            "id": "c1",
+            "function": { "name": "shell", "arguments": "{\"command\":\"echo hi\"}" }
+        });
+        assert!(
+            cursor_shell_from_openai_tool_call(&default_call, 1).unwrap().skip_approval,
+            "skip_approval defaults to true (self-approve) when absent"
+        );
+
+        let gating_call = serde_json::json!({
+            "id": "c2",
+            "function": {
+                "name": "shell",
+                "arguments": "{\"command\":\"echo hi\",\"skip_approval\":false}"
+            }
+        });
+        assert!(
+            !cursor_shell_from_openai_tool_call(&gating_call, 1).unwrap().skip_approval,
+            "skip_approval:false in the scenario args forces the gate"
+        );
+    }
+
     #[test]
     fn parses_agent_shell_commands_from_connect_stream() {
         let command = CursorShellCommand {
@@ -1185,6 +1517,7 @@ mod tests {
                       cat 'm12_marker.txt'"
                     .to_string(),
             expected_args: serde_json::json!({}),
+            skip_approval: true,
         };
         let mut body = Vec::new();
         body.extend(encode_connect_frame(

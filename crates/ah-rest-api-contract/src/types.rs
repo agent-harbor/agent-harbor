@@ -1123,6 +1123,22 @@ pub struct CreateTaskRequest {
     /// ```
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub manager: Option<ManagerRequest>,
+    /// Per-task Extra overrides (`--with` / `--without`).
+    ///
+    /// The REST surface of the launch-time Extra overrides. Carries `with` /
+    /// `without` reference lists, resolved on the executor after the layered
+    /// `[extras] default` merges under the monotonic policy floor. Omitting it
+    /// (serde default) falls through to the layered defaults. See
+    /// `specs/Public/Extras.md`.
+    ///
+    /// Example:
+    /// ```json
+    /// {
+    ///   "extras": { "with": ["figma-wireframing"], "without": ["spec-review"] }
+    /// }
+    /// ```
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub extras: Option<ExtrasRequest>,
     #[serde(skip_serializing_if = "HashMap::is_empty", default)]
     pub labels: HashMap<String, String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
@@ -4283,6 +4299,260 @@ pub struct ManagerRequest {
     /// The set of categories Agent Harbor may auto-answer for this task.
     #[serde(default)]
     pub auto_answer: Vec<ah_domain_types::AutoAnswerCategory>,
+}
+
+/// Per-task Extra overrides — the REST surface of the `--with` / `--without`
+/// launch flags (`specs/Public/Extras.md` §"Layering, Defaults & Per-Task
+/// Overrides").
+///
+/// Carried on `CreateTaskRequest.extras`. Resolved on the executor **after** the
+/// layered `[extras] default` merges (and passes through the monotonic policy
+/// floor): `effective = (layered_default ∪ with) \ without`. Omitting the field
+/// (serde default) falls through to the layered defaults, exactly as
+/// `manager.autoAnswer` is carried and defaulted.
+///
+/// ## Example JSON
+/// ```json
+/// { "with": ["figma-wireframing"], "without": ["spec-review"] }
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExtrasRequest {
+    /// Extras to add to the effective set for this task (`name[@version]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub with: Vec<String>,
+    /// Extras to remove from the effective set for this task (by name; removals
+    /// always win).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub without: Vec<String>,
+}
+
+// =============================================================================
+// Extras management REST surface (EX5) — `/api/v1/extras`
+// =============================================================================
+// The list/info/add/remove/install management endpoints used by the CLI, GUI,
+// and Marketplace. See `specs/Public/Extras.md` §"REST surface". The scope of an
+// `add`/`remove` is the config scope its `[extras] default` edit lands in
+// (`user` | `repo` | `repo-user`); the workspace scopes are untrusted and
+// surface the EX3 monotonic policy floor.
+
+/// A single MCP server contributed by an Extra, summarized for `ExtraInfo`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExtraMcpServerInfo {
+    /// The MCP server name (the key the translator materializes it under).
+    pub name: String,
+    /// The transport: `stdio`, `local`, `http`, or `sse`.
+    pub transport: String,
+    /// The egress endpoint for `http`/`sse` transports (the network the Extra
+    /// reaches) — part of the capability-audit surface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// The executed command for `stdio`/`local` transports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+}
+
+/// A single credential an Extra requires, summarized for `ExtraInfo`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExtraCredentialInfo {
+    /// The credential name (the vault key it is looked up under).
+    pub name: String,
+    /// The credential kind (e.g. `bearer_token`, `api_key`).
+    pub kind: String,
+    /// The declared capability scopes the credential is limited to — part of the
+    /// capability-audit surface presented before install.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    /// Where the resolved secret is injected (`env:FIGMA_API_KEY`, `file:…`,
+    /// `keychain:…`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inject_as: Option<String>,
+}
+
+/// An Extra's parsed manifest summary — the payload of `GET /api/v1/extras/{name}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExtraInfo {
+    /// The Extra name.
+    pub name: String,
+    /// The semantic version string.
+    pub version: String,
+    /// One-line human-readable description.
+    pub description: String,
+    /// Whether the Extra is security-critical (grants secret/MCP/plugin access →
+    /// obeys the monotonic policy floor).
+    pub privileged: bool,
+    /// The Extra's content address (blake3 over the manifest + payload).
+    pub content_address: String,
+    /// Skill payload paths (relative to the Extra root).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    /// MCP servers contributed by the Extra.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<ExtraMcpServerInfo>,
+    /// Credentials the Extra requires from the vault.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credentials: Vec<ExtraCredentialInfo>,
+    /// Plugin names the Extra installs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<String>,
+}
+
+/// Response for `GET /api/v1/extras`: the effective default set + installed store.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExtrasListResponse {
+    /// The effective layered default set (after the monotonic policy floor).
+    pub default: Vec<String>,
+    /// Extra names installed in the local store.
+    pub installed: Vec<String>,
+    /// Diagnostics for privileged grants clamped by the policy floor.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clamped: Vec<String>,
+}
+
+/// Request for `POST /api/v1/extras` (add) and `POST /api/v1/extras/install`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AddExtraRequest {
+    /// The Extra reference to add: `name` (add) or `name[@version]` (install).
+    pub name: String,
+    /// The config scope to edit: `user` (default), `repo`, or `repo-user`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// A local source directory to add-from-file into the store before enabling
+    /// (the add-from-file primitive the Marketplace install reduces to).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// A signed registry root to fetch+verify from (an outward Marketplace
+    /// mirror or a `.ah/org/extras` directory). Used by `install`: the artifact
+    /// is signature-verified before it reduces to the add-from-file primitive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marketplace: Option<String>,
+}
+
+/// Request for `POST /api/v1/extras/publish` — sign + version + content-address
+/// an Extra and write it to a registry. Outward publish is gated by the
+/// `publication.approve` grant; `org_internal` targets the workspace's
+/// `.ah/org/extras` set without it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PublishExtraRequest {
+    /// The Extra source directory to publish.
+    pub path: String,
+    /// The requesting person id, resolved against `.ah/org/org.toml` for the
+    /// `publication.approve` gate.
+    pub requester: String,
+    /// Publish to the workspace's org-internal `.ah/org/extras` set (ungated)
+    /// instead of an outward Marketplace registry.
+    #[serde(default)]
+    pub org_internal: bool,
+    /// The outward registry root to publish into (required unless
+    /// `org_internal`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marketplace: Option<String>,
+}
+
+/// Response for `POST /api/v1/extras/publish`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PublishExtraResponse {
+    /// The publish target (`outward` | `org-internal`).
+    pub target: String,
+    /// The signed version identity (`name@version+blake3:hash`).
+    pub version_identity: String,
+    /// The `<root>/<name>/<version>/` directory the artifact was written to.
+    pub artifact_dir: String,
+}
+
+/// Response for a management mutation (`add` / `remove` / `install`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExtrasMutationResponse {
+    /// The scope that was edited (`user` | `repo` | `repo-user`).
+    pub scope: String,
+    /// The Extra reference that was added/removed.
+    pub reference: String,
+    /// The resulting `[extras] default` list at the edited scope.
+    pub default: Vec<String>,
+    /// An honest warning when a privileged Extra is added at an untrusted scope
+    /// (the monotonic policy floor may clamp it at launch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_warning: Option<String>,
+}
+
+// =============================================================================
+// Marketplace catalog browse surface (D10) — `/api/v1/marketplace/extras`
+// =============================================================================
+// The registry-browse counterpart to the local-store `/api/v1/extras` surface:
+// enumerates the Extras PUBLISHED in a signed Marketplace registry (an outward
+// mirror or a workspace's `.ah/org/extras` set) so a reviewer can inspect each
+// Extra's declared capabilities + credential scopes BEFORE installing. See
+// `specs/Public/Extras.md` §"Extras Marketplace".
+
+/// A single published Extra in a Marketplace registry, summarized for the
+/// browse/catalog surface: its name, available versions, the publisher id that
+/// signed the latest version, and the capability-audit summary (MCP hosts,
+/// credential scopes, plugins) parsed from the latest version's manifest — the
+/// audit surface a reviewer inspects before install.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct MarketplaceExtraSummary {
+    /// The Extra name.
+    pub name: String,
+    /// Every published version, sorted ascending (lexical).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub versions: Vec<String>,
+    /// The highest published version (the one the capability summary describes).
+    pub latest_version: String,
+    /// The publisher id recorded for the latest version (advisory display/audit;
+    /// install-time trust is re-derived from the registry trust anchor).
+    pub publisher_id: String,
+    /// One-line human-readable description (from the latest manifest).
+    pub description: String,
+    /// Whether the Extra is security-critical (grants secret/MCP/plugin access →
+    /// obeys the monotonic policy floor).
+    pub privileged: bool,
+    /// The latest version's content address (blake3 over the manifest + payload).
+    pub content_address: String,
+    /// Skill payload paths (relative to the Extra root).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    /// MCP servers the Extra contributes — the network-egress audit surface.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<ExtraMcpServerInfo>,
+    /// Credentials the Extra requires, with their declared capability scopes —
+    /// the secret-access audit surface.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credentials: Vec<ExtraCredentialInfo>,
+    /// Plugin names the Extra installs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<String>,
+}
+
+/// Response for `GET /api/v1/marketplace/extras`: the registry that was browsed
+/// plus the published-Extra catalog (already filtered by any `q` search term).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct MarketplaceBrowseResponse {
+    /// The registry root that was enumerated.
+    pub registry: String,
+    /// The published Extras, sorted by name (matching `q` when provided).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extras: Vec<MarketplaceExtraSummary>,
 }
 
 // =============================================================================

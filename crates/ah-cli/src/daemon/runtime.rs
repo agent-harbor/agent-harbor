@@ -25,7 +25,7 @@ use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ah_rest_server::enrollment::svid::SvidIssuer;
 
@@ -135,6 +135,38 @@ fn nonempty_env(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
         .and_then(|value| (!value.trim().is_empty()).then_some(value))
+}
+
+fn resolve_presence_tick_interval() -> Duration {
+    std::env::var("AH_PRESENCE_TICK_INTERVAL_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| Duration::from_millis(500))
+        .max(Duration::from_millis(25))
+}
+
+fn spawn_executor_presence_tick_loop(
+    presence: Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>,
+    interval: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let outcomes = presence.tick_all(Instant::now()).await;
+            for outcome in outcomes {
+                tracing::debug!(
+                    executor_id = %outcome.executor_id,
+                    from = %outcome.from.as_str(),
+                    to = %outcome.to.as_str(),
+                    action_count = outcome.actions.len(),
+                    "executor presence tick advanced executor state"
+                );
+            }
+        }
+    })
 }
 
 #[cfg(unix)]
@@ -750,6 +782,15 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         if let Some(shared_presence) = executor_presence.clone() {
             state.executor_presence = shared_presence;
         }
+        let presence_tick_interval = resolve_presence_tick_interval();
+        let _presence_tick_loop = spawn_executor_presence_tick_loop(
+            state.executor_presence.clone(),
+            presence_tick_interval,
+        );
+        tracing::info!(
+            interval_ms = presence_tick_interval.as_millis(),
+            "executor presence tick loop running"
+        );
         // LR1: install the platform-default service activator so the
         // REST dispatch path can materialize a currently-offline
         // enrolled executor before forwarding the request. Also share
@@ -1198,6 +1239,92 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                         error = %err,
                         "M4: could not open the lease DB; operations worker not started"
                     );
+                }
+            }
+        }
+
+        // Task-Resource-Management M12 (§9): spawn the LIVE non-cooperative
+        // crash-recovery loop. This closes M9's deferred live-wiring gap: it calls
+        // `take_over_crashed_shard` from a running daemon loop when a PEER's shard
+        // lease is observed expired in DB time (a crashed/partitioned replica that
+        // published no successor), bumps the shard epoch (fencing the revived owner
+        // at the executor-side accepted-epoch gate), runs the production
+        // reconcile/salvage pass under the returned window over the SAME presence
+        // registry (re-adopting agents that re-heartbeat within the window, reaping
+        // those unreachable past it), and triggers the §8 RestartCoordinator fence
+        // for each recovered session — durably bumping the session epoch so a
+        // revived owner's stale-epoch session outputs are rejected too. Leaderless:
+        // any replica runs it. Opt out via `AH_CRASH_RECOVERY_ENABLED=0`.
+        {
+            let crash_recovery_enabled = std::env::var("AH_CRASH_RECOVERY_ENABLED")
+                .ok()
+                .map(|v| !matches!(v.trim(), "0" | "false" | "no" | "off"))
+                .unwrap_or(true);
+            if !crash_recovery_enabled {
+                tracing::info!(
+                    "M12: non-cooperative crash-recovery loop disabled via AH_CRASH_RECOVERY_ENABLED"
+                );
+            } else {
+                let presence = state.executor_presence.clone();
+                match ah_local_db::Database::open(
+                    &format!("sqlite:{lease_db_path}"),
+                    &Default::default(),
+                )
+                .await
+                {
+                    Ok(db) => {
+                        // The cloned pool is an Arc-backed handle that keeps the
+                        // file-backed connections alive after `db` drops — same
+                        // pattern the M4/M5/M7 workers use.
+                        let pool = db.pool().clone();
+                        let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
+                            .unwrap_or_else(|_| "ah-local".to_string());
+                        let node_id = std::env::var("AH_NODE_ID").unwrap_or_else(|_| {
+                            format!(
+                                "{}-{}",
+                                gethostname::gethostname().to_string_lossy(),
+                                std::process::id()
+                            )
+                        });
+                        let interval_secs = std::env::var("AH_CRASH_RECOVERY_INTERVAL_SECS")
+                            .ok()
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .unwrap_or(15);
+                        let lease_ttl_secs = std::env::var("AH_SHARD_LEASE_TTL_SECS")
+                            .ok()
+                            .and_then(|s| s.parse::<i64>().ok())
+                            .filter(|s| *s > 0)
+                            .unwrap_or(300);
+                        // The non-cooperative crash takes over at the DEFAULT salvage
+                        // window == the presence reattach_window (the exact §9 rule).
+                        let default_salvage_window = presence.cfg().reattach_window;
+                        let orchestrators: std::collections::HashMap<
+                            String,
+                            Arc<dyn ah_cloud_vm::CloudOrchestrator>,
+                        > = resolve_operations_worker_orchestrators().await.into_iter().collect();
+                        crate::agent::crash_recovery::spawn_crash_recovery_loop(
+                            pool,
+                            ah_local_db::DEFAULT_CELL_ID.to_string(),
+                            node_id,
+                            deployment_id,
+                            presence,
+                            orchestrators,
+                            lease_ttl_secs,
+                            default_salvage_window,
+                            Duration::from_secs(interval_secs.max(1)),
+                        );
+                        tracing::info!(
+                            interval_secs,
+                            "M12: non-cooperative crash-recovery loop running (peer lease-expiry \
+                             takeover + reconcile/salvage + session-epoch fence)"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "M12: could not open the lease DB; crash-recovery loop not started"
+                        );
+                    }
                 }
             }
         }
@@ -2079,6 +2206,39 @@ mod tests {
             "unexpected error: {err:#}; log={}",
             log.display()
         );
+    }
+
+    #[tokio::test]
+    async fn executor_presence_tick_loop_reaps_stale_executor() {
+        let log = create_test_log("executor-presence-tick-loop-reaps-stale-executor");
+        let presence = Arc::new(
+            ah_rest_server::executor_presence::ExecutorPresenceRegistry::new(
+                ah_rest_server::executor_presence::PresenceConfig::tight_for_tests(),
+            ),
+        );
+        presence.register("executor-stale", "vm-stale", Instant::now()).await;
+
+        let handle = spawn_executor_presence_tick_loop(presence.clone(), Duration::from_millis(25));
+        let wait = async {
+            loop {
+                if matches!(
+                    presence.snapshot("executor-stale").await.map(|row| row.state.presence),
+                    Some(ah_rest_server::executor_presence::ExecutorPresence::Reaped)
+                ) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        };
+
+        tokio::time::timeout(Duration::from_secs(3), wait).await.unwrap_or_else(|_| {
+            handle.abort();
+            panic!(
+                "presence tick loop did not reap stale executor; log={}",
+                log.display()
+            )
+        });
+        handle.abort();
     }
 
     #[tokio::test]

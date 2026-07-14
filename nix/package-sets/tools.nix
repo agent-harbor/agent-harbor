@@ -30,6 +30,420 @@
     let
       inherit (pkgs.stdenv.hostPlatform) isDarwin isLinux;
 
+      # Rolling multi-version compatibility. The version lists and vendor
+      # checksums live together so changing a declared version cannot silently
+      # select a different nixpkgs binary.
+      agentVersions = import ../agent-versions.nix;
+      agentPlatformKey = "${pkgs.stdenv.hostPlatform.node.platform}-${pkgs.stdenv.hostPlatform.node.arch}";
+
+      mkClaudeCodeVersionEntry =
+        version:
+        if version == pkgs.claude-code.version then
+          pkgs.claude-code
+        else
+          let
+            checksum =
+              agentVersions.claude-code-sha256.${version}.${agentPlatformKey} or (throw ''
+                claude-code ${version} has no ${agentPlatformKey} checksum in
+                nix/agent-versions.nix
+              '');
+          in
+          pkgs.claude-code.overrideAttrs (previous: {
+            inherit version;
+            src = pkgs.fetchurl {
+              url = "https://downloads.claude.ai/claude-code-releases/${version}/${agentPlatformKey}/claude";
+              sha256 = checksum;
+            };
+            passthru = (previous.passthru or { }) // {
+              agentHarborVersionOverride = true;
+            };
+          });
+
+      mkCodexVersionEntry =
+        version:
+        if version == pkgs.codex.version then
+          pkgs.codex
+        else
+          let
+            source =
+              agentVersions.codex-sources.${version}.${agentPlatformKey} or (throw ''
+                codex ${version} has no ${agentPlatformKey} source in
+                nix/agent-versions.nix
+              '');
+          in
+          pkgs.stdenvNoCC.mkDerivation {
+            pname = "codex";
+            inherit version;
+            src = pkgs.fetchurl {
+              url = "https://github.com/openai/codex/releases/download/rust-v${version}/codex-${source.target}.tar.gz";
+              sha256 = source.sha256;
+            };
+            sourceRoot = ".";
+            dontBuild = true;
+            dontStrip = true;
+            strictDeps = true;
+            nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
+            installPhase = ''
+              runHook preInstall
+              install -Dm755 codex-${source.target} "$out/bin/codex"
+              wrapProgram "$out/bin/codex" --prefix PATH : ${
+                lib.makeBinPath ([ pkgs.ripgrep ] ++ lib.optionals isLinux [ pkgs.bubblewrap ])
+              }
+              runHook postInstall
+            '';
+            doInstallCheck = true;
+            installCheckPhase = ''
+              export HOME="$TMPDIR/home"
+              mkdir -p "$HOME"
+              actual="$($out/bin/codex --version)"
+              case "$actual" in
+                *"${version}"*) ;;
+                *)
+                  echo "expected Codex ${version}, got: $actual" >&2
+                  exit 1
+                  ;;
+              esac
+            '';
+            passthru = (pkgs.codex.passthru or { }) // {
+              agentHarborVersionOverride = true;
+            };
+            meta = pkgs.codex.meta;
+          };
+
+      # Cursor CLI has no public release feed (vendor CDN); each version is a
+      # per-platform `agent-cli-package.tar.gz` under downloads.cursor.com/lab/.
+      # Override the base cursor-cli src per version (checksums in
+      # nix/agent-versions.nix). The download layout uses `linux/x64`, while
+      # agentPlatformKey is `linux-x64`, so map the dash to a slash.
+      mkCursorVersionEntry =
+        version:
+        let
+          checksum =
+            agentVersions.cursor-sha256.${version}.${agentPlatformKey} or (throw ''
+              cursor-cli ${version} has no ${agentPlatformKey} checksum in
+              nix/agent-versions.nix
+            '');
+          urlPath = lib.replaceStrings [ "-" ] [ "/" ] agentPlatformKey;
+        in
+        pkgs.cursor-cli.overrideAttrs (previous: {
+          inherit version;
+          src = pkgs.fetchurl {
+            url = "https://downloads.cursor.com/lab/${version}/${urlPath}/agent-cli-package.tar.gz";
+            sha256 = checksum;
+          };
+          # Newer cursor builds bundle extra prebuilt native node modules (e.g.
+          # `file_service.*.node` needs libz). Extend the base package's inputs so
+          # autoPatchelf can satisfy them across the version window.
+          buildInputs =
+            (previous.buildInputs or [ ]) ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.zlib ];
+          passthru = (previous.passthru or { }) // {
+            agentHarborVersionOverride = true;
+          };
+        });
+
+      claude-code-versions = builtins.listToAttrs (
+        map (version: {
+          name = version;
+          value = mkClaudeCodeVersionEntry version;
+        }) agentVersions.claude-code
+      );
+
+      codex-versions = builtins.listToAttrs (
+        map (version: {
+          name = version;
+          value = mkCodexVersionEntry version;
+        }) agentVersions.codex
+      );
+
+      claude-code-default-package =
+        assert builtins.elem agentVersions.claude-code-default agentVersions.claude-code;
+        claude-code-versions.${agentVersions.claude-code-default};
+      codex-default-package =
+        assert builtins.elem agentVersions.codex-default agentVersions.codex;
+        codex-versions.${agentVersions.codex-default};
+
+      cursor-versions = builtins.listToAttrs (
+        map (version: {
+          name = version;
+          value = mkCursorVersionEntry version;
+        }) agentVersions.cursor
+      );
+      cursor-default-package =
+        assert builtins.elem agentVersions.cursor-default agentVersions.cursor;
+        cursor-versions.${agentVersions.cursor-default};
+
+      # ─────────────────────────────────────────────────────────────────────
+      # Rolling multi-version support for additional third-party agents.
+      #
+      # Two packaging channels beyond claude-code/codex (see
+      # scripts/agent_versions_common.py TOOLS + nix/agent-versions.nix):
+      #
+      #   * npm  — self-contained CLIs published to the npm registry. We
+      #     fetchurl the exact published tarball (the SRI integrity from the
+      #     packument is the fetch hash, so no lockfile / npmDepsHash dance)
+      #     and wrap `node <bin>`. Only works for packages that bundle/vendor
+      #     their deps (gemini-cli: bundle/gemini.js; qwen-code: vendored).
+      #     `@github/copilot` ships a runtime loader with an external dep and
+      #     is NOT self-contained → handled separately (not here).
+      #
+      #   * github-release — prebuilt binaries. Linux gnu binaries are ELF-
+      #     patched with autoPatchelfHook (as opencode-baseline already does);
+      #     macOS archives are unpacked as-is. The per-version, per-platform
+      #     asset name + sha256 come from `<slug>-sources` in agent-versions.nix.
+      #     OpenCode's linux-x64 asset is the AVX2-free `-baseline` variant.
+      # ─────────────────────────────────────────────────────────────────────
+
+      # npm: fetch the published tarball and wrap its bin with node. `integrity`
+      # is the packument's SRI string (sha512-…), consumed by fetchurl directly.
+      mkNpmAgentVersion =
+        {
+          pname,
+          scope,
+          npmName,
+          binName,
+          version,
+          integrity,
+        }:
+        pkgs.stdenvNoCC.mkDerivation {
+          inherit pname version;
+          src = pkgs.fetchurl {
+            # Scoped npm tarball layout:
+            #   registry.npmjs.org/<@scope/name>/-/<name>-<version>.tgz
+            url = "https://registry.npmjs.org/${scope}/${npmName}/-/${npmName}-${version}.tgz";
+            hash = integrity;
+          };
+          # npm tarballs unpack to a top-level `package/` directory.
+          sourceRoot = "package";
+          nativeBuildInputs = [
+            pkgs.makeWrapper
+            pkgs.jq
+          ];
+          dontBuild = true;
+          # Resolve the bin entry from THIS version's package.json rather than
+          # hard-coding it: upstreams rename their entry point across releases
+          # (e.g. qwen-code cli.js -> cli-entry.js), which would otherwise break
+          # older versions in the rolling window.
+          installPhase = ''
+            runHook preInstall
+            binrel="$(jq -r 'if (.bin | type) == "string" then .bin else .bin["${binName}"] end' package.json)"
+            if [ -z "$binrel" ] || [ "$binrel" = "null" ]; then
+              echo "no bin '${binName}' in ${pname} ${version} package.json" >&2
+              exit 1
+            fi
+            mkdir -p "$out/lib/${pname}" "$out/bin"
+            cp -R . "$out/lib/${pname}/"
+            makeWrapper ${pkgs.nodejs}/bin/node "$out/bin/${binName}" \
+              --add-flags "$out/lib/${pname}/$binrel"
+            runHook postInstall
+          '';
+          passthru.agentHarborVersionOverride = true;
+          meta = {
+            description = "${pname} ${version} (npm, agent-harbor multi-version)";
+            mainProgram = binName;
+          };
+        };
+
+      # Static per-agent npm metadata (scope/name/bin) that is NOT version-
+      # specific; the version + integrity come from agent-versions.nix.
+      npmAgentMeta = {
+        gemini = {
+          pname = "gemini-cli";
+          scope = "@google";
+          npmName = "gemini-cli";
+          binName = "gemini";
+        };
+        qwen = {
+          pname = "qwen-code";
+          scope = "@qwen-code";
+          npmName = "qwen-code";
+          binName = "qwen";
+        };
+      };
+
+      mkNpmVersions =
+        slug:
+        let
+          meta = npmAgentMeta.${slug};
+          integrity = agentVersions."${slug}-npm";
+        in
+        builtins.listToAttrs (
+          map (version: {
+            name = version;
+            value = mkNpmAgentVersion (
+              meta
+              // {
+                inherit version;
+                integrity = integrity.${version};
+              }
+            );
+          }) agentVersions.${slug}
+        );
+
+      gemini-versions = mkNpmVersions "gemini";
+      qwen-versions = mkNpmVersions "qwen";
+
+      # github-release prebuilt binary for one (agent, version). Picks the
+      # current host platform's asset from `<slug>-sources`.
+      githubAgentPlatformKey =
+        if system == "x86_64-linux" then
+          "linux-x64"
+        else if system == "aarch64-linux" then
+          "linux-arm64"
+        else if system == "x86_64-darwin" then
+          "darwin-x64"
+        else if system == "aarch64-darwin" then
+          "darwin-arm64"
+        else
+          throw "unsupported system for github agent packaging: ${system}";
+
+      mkGithubAgentVersion =
+        {
+          pname,
+          binName,
+          urlTemplate,
+          version,
+          source, # { asset; sha256; }
+        }:
+        pkgs.stdenv.mkDerivation {
+          inherit pname version;
+          src = pkgs.fetchurl {
+            url = builtins.replaceStrings [ "{version}" "{asset}" ] [ version source.asset ] urlTemplate;
+            sha256 = source.sha256;
+          };
+          sourceRoot = ".";
+          # macOS assets are .zip (need unzip); linux gnu binaries are ELF-
+          # patched via autoPatchelfHook.
+          nativeBuildInputs = [ pkgs.unzip ] ++ lib.optionals isLinux [ pkgs.autoPatchelfHook ];
+          buildInputs = lib.optionals isLinux [
+            pkgs.stdenv.cc.cc.lib
+            pkgs.glibc
+          ];
+          dontConfigure = true;
+          dontBuild = true;
+          # These are prebuilt release binaries (opencode is a Bun single-file
+          # executable whose JS payload trails the ELF); never strip/rewrite.
+          dontStrip = true;
+          dontPatchELF = true;
+          installPhase = ''
+            runHook preInstall
+            # The unpacked tree contains the CLI binary (sometimes nested).
+            bin="$(find . -type f -name '${binName}' -perm -u+x 2>/dev/null | head -1)"
+            if [ -z "$bin" ]; then
+              bin="$(find . -type f -name '${binName}' 2>/dev/null | head -1)"
+            fi
+            if [ -z "$bin" ]; then
+              echo "could not locate '${binName}' in ${pname} ${version} archive" >&2
+              find . -maxdepth 3 -type f >&2
+              exit 1
+            fi
+            install -Dm755 "$bin" "$out/bin/${binName}"
+            runHook postInstall
+          '';
+          passthru.agentHarborVersionOverride = true;
+          meta = {
+            description = "${pname} ${version} (github-release, agent-harbor multi-version)";
+            mainProgram = binName;
+          };
+        };
+
+      githubAgentMeta = {
+        goose = {
+          pname = "goose";
+          binName = "goose";
+          urlTemplate = "https://github.com/block/goose/releases/download/v{version}/{asset}";
+        };
+        opencode = {
+          pname = "opencode";
+          binName = "opencode";
+          urlTemplate = "https://github.com/anomalyco/opencode/releases/download/v{version}/{asset}";
+        };
+      };
+
+      mkGithubVersions =
+        slug:
+        let
+          meta = githubAgentMeta.${slug};
+          sources = agentVersions."${slug}-sources";
+        in
+        builtins.listToAttrs (
+          lib.concatMap (
+            version:
+            let
+              perPlatform = sources.${version} or { };
+              source = perPlatform.${githubAgentPlatformKey} or null;
+            in
+            # Only expose a version whose CURRENT-platform asset is recorded;
+            # agent-versions.nix may carry a representative slice per platform.
+            lib.optional (source != null) {
+              name = version;
+              value = mkGithubAgentVersion (meta // { inherit version source; });
+            }
+          ) agentVersions.${slug}
+        );
+
+      goose-versions = mkGithubVersions "goose";
+      opencode-versions = mkGithubVersions "opencode";
+
+      # copilot: the runnable CLI is a ~140 MB self-contained native binary
+      # shipped in a per-platform npm package (@github/copilot-<platform>-<arch>).
+      # We fetch that package (SRI integrity from copilot-sources), keep its
+      # whole tree (the binary spawns sibling ripgrep/prebuilds relative to its
+      # own path), and expose bin/copilot as a symlink to the native binary so
+      # its self-path resolution still finds those siblings.
+      mkCopilotVersionAgent =
+        {
+          version,
+          source, # { package; integrity; }
+        }:
+        let
+          unscoped = lib.last (lib.splitString "/" source.package);
+        in
+        pkgs.stdenv.mkDerivation {
+          pname = "copilot";
+          inherit version;
+          src = pkgs.fetchurl {
+            url = "https://registry.npmjs.org/${source.package}/-/${unscoped}-${version}.tgz";
+            hash = source.integrity;
+          };
+          sourceRoot = "package";
+          # Linux ships an ELF native binary (+ .node prebuilds) → ELF-patch it;
+          # macOS ships a Mach-O binary that needs no patching.
+          nativeBuildInputs = lib.optionals isLinux [ pkgs.autoPatchelfHook ];
+          buildInputs = lib.optionals isLinux [
+            pkgs.stdenv.cc.cc.lib
+            pkgs.glibc
+          ];
+          dontConfigure = true;
+          dontBuild = true;
+          dontStrip = true;
+          installPhase = ''
+            runHook preInstall
+            mkdir -p "$out/lib/copilot" "$out/bin"
+            cp -R . "$out/lib/copilot/"
+            chmod +x "$out/lib/copilot/copilot"
+            ln -s "$out/lib/copilot/copilot" "$out/bin/copilot"
+            runHook postInstall
+          '';
+          passthru.agentHarborVersionOverride = true;
+          meta = {
+            description = "GitHub Copilot CLI ${version} (npm per-platform native, agent-harbor multi-version)";
+            mainProgram = "copilot";
+          };
+        };
+
+      copilot-versions = builtins.listToAttrs (
+        lib.concatMap (
+          version:
+          let
+            source = (agentVersions.copilot-sources.${version} or { }).${githubAgentPlatformKey} or null;
+          in
+          lib.optional (source != null) {
+            name = version;
+            value = mkCopilotVersionAgent { inherit version source; };
+          }
+        ) agentVersions.copilot
+      );
+
       # nixpkgs renamed this package from `claude-code-acp` to
       # `claude-agent-acp`. Keep accepting the old name so older nixpkgs
       # revisions remain evaluable while newer revisions pick up the renamed
@@ -48,7 +462,7 @@
       # ProcessTransport.write crash with EPIPE during session/new.
       #
       # Re-wrap explicitly with `--set` so the SDK always finds the patched
-      # `claude` from `pkgs.claude-code` (whose `.interp` points into the
+      # `claude` from the declared default package (whose `.interp` points into the
       # Nix store).
       # Keep the upstream version in the package name so callers that parse
       # the binary path for a version string (e.g. the matrix harness's
@@ -71,7 +485,7 @@
               real=$(readlink -f "$out/bin/$prog")
               rm "$out/bin/$prog"
               makeWrapper "$real" "$out/bin/$prog" \
-                --set CLAUDE_CODE_EXECUTABLE ${pkgs.claude-code}/bin/claude
+                --set CLAUDE_CODE_EXECUTABLE ${claude-code-default-package}/bin/claude
             fi
           done
         '';
@@ -211,7 +625,7 @@
         trap "rm -f $CONFIG_FILE" EXIT
 
         # Run Claude Code with the MCP configuration
-        exec ${pkgs.claude-code}/bin/claude --mcp-config "$CONFIG_FILE" "$@"
+        exec ${claude-code-default-package}/bin/claude --mcp-config "$CONFIG_FILE" "$@"
       '';
 
       # Patched wf-recorder for headless Wayland recording
@@ -250,6 +664,13 @@
       # 1.3.13 and misbehaves). See ./opencode-baseline.nix.
       opencode-baseline = pkgs.callPackage ./opencode-baseline.nix { };
 
+      # The baseline artifact is a prebuilt x86_64-linux binary (its meta only
+      # lists that platform), so it cannot be evaluated on other systems. Only
+      # x86_64-linux hosts risk the AVX2/BMI2 SIGILL that motivates the baseline
+      # repackage; on every other platform the nixpkgs `opencode` runs fine and
+      # comes from the official binary cache.
+      opencode-package = if system == "x86_64-linux" then opencode-baseline else pkgs.opencode;
+
       # Compatibility alias for E2E harnesses and ACP docs that historically
       # launched the locally-built OpenCode binary as `opencode-local`.
       #
@@ -257,7 +678,7 @@
       # official binary cache, but keeping the command name avoids forcing all
       # ACP fixtures to learn about the packaging source.
       opencode-local = pkgs.writeShellScriptBin "opencode-local" ''
-        exec ${opencode-baseline}/bin/opencode "$@"
+        exec ${opencode-package}/bin/opencode "$@"
       '';
 
       # Compatibility alias for E2E harnesses that historically launched the
@@ -291,10 +712,154 @@
         exit 1
       '';
 
+      # ─────────────────────────────────────────────────────────────────────
+      # Rolling multi-version compatibility (Multi-Version-Agent-Compatibility
+      # M3). Version lists mirror DIY_CLAUDE_CODE_VERSIONS /
+      # DIY_CODEX_VERSIONS from scripts/windows-devenv/toolchain-versions.env
+      # via nix/agent-versions.nix. See the header of that file for the
+      # "keep in sync" contract.
+      #
+      # For each version in the list, the derivation is chosen as follows:
+      #   - If the requested version equals the version the pinned nixpkgs
+      #     input provides (pkgs.<tool>.version), reuse the upstream pkg
+      #     directly. This is the common case and keeps the binary-cache
+      #     path fast.
+      #   - Claude versions that differ from nixpkgs reuse nixpkgs's package
+      #     logic with a vendor URL and checksum from agent-versions.nix.
+      #   - Other unmatched tools fail evaluation until an equivalent verified
+      #     override is implemented. Silently building the wrong version would
+      #     defeat the whole matrix, so this is deliberately loud.
+      #
+      # This mirrors the Windows DIY side (M2): every version listed there
+      # is installed under <InstallRoot>/{tool}/<version>/ and surfaced
+      # through AH_INSTALLED_*_VERSIONS.
+      # ─────────────────────────────────────────────────────────────────────
+      # Per-version binary symlinks: `bin/claude-<ver>` and `bin/codex-<ver>`
+      # in a single derivation that the dev shell adds to $PATH alongside
+      # the pinned-default `claude` / `codex`. The M4 test matrix consumes
+      # these via AH_INSTALLED_*_VERSIONS (below).
+      # Per-agent `bin/<binName>-<version>` symlinks. For github agents whose
+      # agent-versions.nix currently carries only a representative slice per
+      # platform, iterate the actually-built `<slug>-versions` attrset (whose
+      # keys are the versions available on THIS platform) rather than the full
+      # declared list, so a partially-populated agent doesn't break evaluation.
+      mkAgentVersionSymlinkBlock =
+        binName: versionsAttr:
+        lib.concatMapStringsSep "\n" (version: ''
+          if [ -x "${versionsAttr.${version}}/bin/${binName}" ]; then
+            ln -s "${versionsAttr.${version}}/bin/${binName}" "$out/bin/${binName}-${version}"
+          fi
+        '') (builtins.attrNames versionsAttr);
+
+      # Interactive dev-shell symlinks: ONLY the pinned-window agents that were
+      # already force-built at `nix develop` before the all-agents extension
+      # (claude-code, codex). The additional agents (goose/opencode are large
+      # prebuilt binaries — tens of MB each, dozens of versions) are deliberately
+      # NOT built at shell entry; they live in `agentVersionMatrix` below, which
+      # CI / the test matrix realizes on demand. This keeps `nix develop` from
+      # downloading gigabytes of per-version agent binaries.
+      agentVersionSymlinks =
+        pkgs.runCommand "agent-version-symlinks"
+          {
+            passthru = {
+              claudeCodeVersions = claude-code-versions;
+              codexVersions = codex-versions;
+            };
+          }
+          ''
+            mkdir -p "$out/bin"
+            ${mkAgentVersionSymlinkBlock "claude" claude-code-versions}
+            ${mkAgentVersionSymlinkBlock "codex" codex-versions}
+          '';
+
+      # On-demand FULL per-version matrix across every rolling-window agent.
+      # Not part of the interactive dev shell (see agentVersionSymlinks); CI and
+      # the acp-client-runs-scenario matrix build THIS derivation to realize all
+      # versions and can read the per-agent version dirs from its passthru.
+      agentVersionMatrix =
+        pkgs.runCommand "agent-version-matrix"
+          {
+            passthru = {
+              claudeCodeVersions = claude-code-versions;
+              codexVersions = codex-versions;
+              gooseVersions = goose-versions;
+              opencodeVersions = opencode-versions;
+              geminiVersions = gemini-versions;
+              qwenVersions = qwen-versions;
+              copilotVersions = copilot-versions;
+              cursorVersions = cursor-versions;
+            };
+          }
+          ''
+            mkdir -p "$out/bin"
+            ${mkAgentVersionSymlinkBlock "claude" claude-code-versions}
+            ${mkAgentVersionSymlinkBlock "codex" codex-versions}
+            ${mkAgentVersionSymlinkBlock "goose" goose-versions}
+            ${mkAgentVersionSymlinkBlock "opencode" opencode-versions}
+            ${mkAgentVersionSymlinkBlock "gemini" gemini-versions}
+            ${mkAgentVersionSymlinkBlock "qwen" qwen-versions}
+            ${mkAgentVersionSymlinkBlock "copilot" copilot-versions}
+            ${mkAgentVersionSymlinkBlock "cursor-agent" cursor-versions}
+          '';
+
+      # Build-time regression check for the exact failure mode that otherwise
+      # makes every dev shell unevaluable: every declared version must resolve
+      # to a real package, its versioned shim must target that package, and the
+      # packaged executable must report the declared version. Checking the
+      # complete lists (rather than only their defaults) also proves that the
+      # side-by-side compatibility surface remains usable.
+      agentVersionPackagingCheck = pkgs.runCommand "agent-version-packaging-check" { } ''
+        export HOME="$TMPDIR/home"
+        mkdir -p "$HOME"
+        mkdir -p "$out"
+        ${lib.concatMapStringsSep "\n" (version: ''
+          claude_actual="$(${claude-code-versions.${version}}/bin/claude --version)"
+          case "$claude_actual" in
+            "${version} "*) ;;
+            *)
+              echo "expected Claude ${version}, got: $claude_actual" >&2
+              exit 1
+              ;;
+          esac
+          test "$(readlink ${agentVersionSymlinks}/bin/claude-${version})" = \
+            "${claude-code-versions.${version}}/bin/claude"
+          printf '%s\n' "$claude_actual" > "$out/claude-${version}-version"
+        '') agentVersions.claude-code}
+        ${lib.concatMapStringsSep "\n" (version: ''
+          codex_actual="$(${codex-versions.${version}}/bin/codex --version)"
+          case "$codex_actual" in
+            *"${version}"*) ;;
+            *)
+              echo "expected Codex ${version}, got: $codex_actual" >&2
+              exit 1
+              ;;
+          esac
+          test "$(readlink ${agentVersionSymlinks}/bin/codex-${version})" = \
+            "${codex-versions.${version}}/bin/codex"
+          printf '%s\n' "$codex_actual" > "$out/codex-${version}-version"
+        '') agentVersions.codex}
+      '';
+
     in
     {
       legacyPackages = rec {
         inherit wf-recorder-patched;
+
+        # Multi-Version-Agent-Compatibility M3: see the block above the
+        # `legacyPackages` attrset for the semantics of these attributes.
+        inherit
+          agentVersions
+          claude-code-versions
+          codex-versions
+          goose-versions
+          opencode-versions
+          gemini-versions
+          qwen-versions
+          copilot-versions
+          cursor-versions
+          agentVersionSymlinks
+          agentVersionMatrix
+          ;
 
         # AI-powered coding assistants reused by the full developer and CI
         # package sets.
@@ -307,13 +872,13 @@
           lib.optional (pkgs ? goose-cli) pkgs.goose-cli
           ++ lib.optional (pkgs ? goose-cli) goose-local
           ++ [
-            pkgs.claude-code
+            claude-code-default-package
             pkgs.gemini-cli
-            opencode-baseline
+            opencode-package
             opencode-local
             pkgs.qwen-code
-            pkgs.cursor-cli
-            pkgs.codex
+            cursor-default-package
+            codex-default-package
             claude-with-playwright
             pkgs.github-copilot-cli
             # The REAL Sourcegraph coding agent (`bin/amp`), NOT `pkgs.amp` — that
@@ -516,5 +1081,7 @@
           pkgs.zlib.dev
         ];
       };
+
+      checks.agent-version-packaging = agentVersionPackagingCheck;
     };
 }

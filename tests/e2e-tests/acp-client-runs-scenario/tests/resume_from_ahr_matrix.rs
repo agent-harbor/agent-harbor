@@ -38,6 +38,7 @@
 //! - Skips if `mock-agent` binary is not found.
 
 use acp_client_runs_scenario::agent_types::AgentType;
+use acp_client_runs_scenario::native_tui_harness::write_claude_onboarding_skip;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
 use acp_client_runs_scenario::port_allocator::allocate_port;
 use ah_agents::claude_code::{ClaudeContent, ClaudeContentBlock, ClaudeSessionEntry};
@@ -80,6 +81,7 @@ const REQUIRED_HISTORY_MARKERS: &[&str] = &[
     "format_greeting",
     "wrap_error",
 ];
+const CLAUDE_RESUME_MODEL: &str = "claude-sonnet-4-20250514";
 
 fn init() {
     let _ = tracing_subscriber::fmt()
@@ -89,6 +91,35 @@ fn init() {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("debug")),
         )
         .try_init();
+}
+
+fn prepare_claude_resume_config(
+    resume_home: &Path,
+    project_dir: &Path,
+    api_key: &str,
+) -> Result<PathBuf> {
+    let config_dir = resume_home.join(".claude");
+
+    // Claude Code's configuration location changed across the rolling matrix.
+    // Seed the legacy HOME-relative file and the modern CLAUDE_CONFIG_DIR file
+    // so every installed release starts non-interactively while sharing the
+    // same isolated session store under `<resume_home>/.claude/projects`.
+    write_claude_onboarding_skip(resume_home, project_dir, api_key)
+        .context("seed legacy Claude HOME onboarding state")?;
+    write_claude_onboarding_skip(&config_dir, project_dir, api_key)
+        .context("seed Claude config-dir onboarding state")?;
+
+    Ok(config_dir)
+}
+
+fn write_resume_test_log(name: &str, content: &str) {
+    let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("test-logs")
+        .join("resume_from_ahr_matrix");
+    std::fs::create_dir_all(&log_dir).expect("create resume test log directory");
+    let log_path = log_dir.join(format!("{name}-{}.log", Uuid::new_v4()));
+    std::fs::write(log_path, content).expect("write resume test log");
 }
 
 async fn wait_for_child_output(
@@ -117,12 +148,18 @@ async fn wait_for_child_output(
     });
 
     let deadline = tokio::time::Instant::now() + timeout;
-    let status = tokio::select! {
-        status = child.wait() => status.with_context(|| format!("{label} wait failed"))?,
+    let (status, timed_out) = tokio::select! {
+        status = child.wait() => (
+            status.with_context(|| format!("{label} wait failed"))?,
+            false,
+        ),
         _ = tokio::time::sleep_until(deadline) => {
             tracing::warn!("{label} did not exit within {:?}, killing", timeout);
-            let _ = child.kill().await;
-            anyhow::bail!("{label} did not exit within {:?}", timeout);
+            child.kill().await.with_context(|| format!("kill timed-out {label}"))?;
+            (
+                child.wait().await.with_context(|| format!("reap timed-out {label}"))?,
+                true,
+            )
         }
     };
 
@@ -135,11 +172,46 @@ async fn wait_for_child_output(
         .with_context(|| format!("{label} stderr reader task failed"))?
         .with_context(|| format!("{label} stderr read failed"))?;
 
+    if timed_out {
+        let stdout = String::from_utf8_lossy(&stdout);
+        let stderr = String::from_utf8_lossy(&stderr);
+        anyhow::bail!(
+            "{label} did not exit within {timeout:?}\nstdout:\n{}\nstderr:\n{}",
+            bounded_output_excerpt(&stdout),
+            bounded_output_excerpt(&stderr),
+        );
+    }
+
     Ok(std::process::Output {
         status,
         stdout,
         stderr,
     })
+}
+
+// Versioned resume clients can spend substantial wall time starting and
+// draining while the proxy remains healthy and the full workspace competes
+// for CPU and I/O. Keep this below the matrix's 480-second nextest budget while
+// allowing the observed 45-second saturated wait to complete.
+const RESUME_AGENT_EXIT_TIMEOUT: Duration = Duration::from_secs(180);
+const RESUME_MATRIX_NEXTEST_TIMEOUT: Duration = Duration::from_secs(480);
+
+#[test]
+fn resume_agent_exit_timeout_preserves_nextest_headroom() {
+    assert!(RESUME_AGENT_EXIT_TIMEOUT >= Duration::from_secs(180));
+    assert!(RESUME_AGENT_EXIT_TIMEOUT < RESUME_MATRIX_NEXTEST_TIMEOUT);
+}
+
+fn bounded_output_excerpt(output: &str) -> &str {
+    const MAX_BYTES: usize = 4_000;
+    if output.len() <= MAX_BYTES {
+        return output;
+    }
+    let mut end = MAX_BYTES;
+    while !output.is_char_boundary(end) {
+        end -= 1;
+    }
+    &output[..end]
 }
 
 /// Locate the mock-agent binary.
@@ -404,6 +476,7 @@ async fn record_ahr_session(
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
+        extras: None,
         manager: None,
         labels: Default::default(),
         webhooks: vec![],
@@ -497,7 +570,7 @@ fn ahr_events_to_claude_session_entries(
                     version.clone(),
                     None,
                     parent_uuid,
-                    None,
+                    Some(CLAUDE_RESUME_MODEL.to_string()),
                 ));
             }
 
@@ -524,7 +597,7 @@ fn ahr_events_to_claude_session_entries(
                     version.clone(),
                     None,
                     parent_uuid,
-                    None,
+                    Some(CLAUDE_RESUME_MODEL.to_string()),
                 ));
             }
 
@@ -641,7 +714,7 @@ fn insert_claude_ahr_continuity_summary(
         version.to_string(),
         None,
         parent_uuid,
-        None,
+        Some(CLAUDE_RESUME_MODEL.to_string()),
     );
     let summary_uuid = summary_entry.uuid.clone();
 
@@ -707,6 +780,94 @@ fn assert_claude_entries_contain_required_history(entries: &[ClaudeSessionEntry]
 }
 
 #[test]
+fn claude_resume_config_seeds_legacy_and_modern_locations() {
+    let temp_dir = tempfile::tempdir().expect("resume config tempdir");
+    let resume_home = temp_dir.path().join("home");
+    let project_dir = temp_dir.path().join("project");
+    std::fs::create_dir_all(&resume_home).expect("resume home");
+    std::fs::create_dir_all(&project_dir).expect("project directory");
+
+    let api_key = "test-ahr-resume-key";
+    let config_dir = prepare_claude_resume_config(&resume_home, &project_dir, api_key)
+        .expect("seed Claude resume config");
+    let config_paths = [
+        resume_home.join(".claude.json"),
+        config_dir.join(".claude.json"),
+    ];
+    let project_key = project_dir
+        .canonicalize()
+        .expect("canonical project path")
+        .to_string_lossy()
+        .to_string();
+
+    let mut logged_configs = Vec::new();
+    for config_path in config_paths {
+        let raw = std::fs::read_to_string(&config_path).expect("read Claude resume config");
+        let config: serde_json::Value = serde_json::from_str(&raw).expect("parse Claude config");
+        logged_configs.push(format!("{}\n{}", config_path.display(), raw));
+
+        assert_eq!(
+            config.get("theme").and_then(serde_json::Value::as_str),
+            Some("dark")
+        );
+        assert_eq!(
+            config.get("hasCompletedOnboarding").and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            config.get("bypassPermissionsModeAccepted").and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert!(
+            config["customApiKeyResponses"]["approved"]
+                .as_array()
+                .is_some_and(|approved| approved.iter().any(|value| value == api_key)),
+            "the isolated API key must be pre-approved"
+        );
+        assert_eq!(
+            config["projects"][&project_key]["hasTrustDialogAccepted"].as_bool(),
+            Some(true),
+            "the resume workspace must be trusted"
+        );
+    }
+
+    write_resume_test_log(
+        "claude_resume_config_seeds_legacy_and_modern_locations",
+        &logged_configs.join("\n---\n"),
+    );
+    assert_eq!(config_dir, resume_home.join(".claude"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn timed_out_child_reports_partial_stdout_and_stderr() {
+    let mut command = tokio::process::Command::new("sh");
+    command
+        .args([
+            "-c",
+            "printf 'startup stdout'; printf 'startup stderr' >&2; sleep 30",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = command.spawn().expect("spawn diagnostic child");
+
+    let error = wait_for_child_output(child, "diagnostic child", Duration::from_millis(100))
+        .await
+        .expect_err("child should time out");
+    let detail = format!("{error:#}");
+    write_resume_test_log("timed_out_child_reports_partial_stdout_and_stderr", &detail);
+
+    assert!(
+        detail.contains("startup stdout"),
+        "stdout must survive timeout: {detail}"
+    );
+    assert!(
+        detail.contains("startup stderr"),
+        "stderr must survive timeout: {detail}"
+    );
+}
+
+#[test]
 fn ahr_to_claude_session_entries_maps_scenario_tools_to_native_schema() {
     let temp_dir = tempfile::tempdir().expect("workspace tempdir");
     let workspace = temp_dir.path().join("project");
@@ -720,6 +881,11 @@ fn ahr_to_claude_session_entries_maps_scenario_tools_to_native_schema() {
             None,
             1,
         ),
+        ApiSessionEvent::thought(
+            "Plan the native Claude tool call".to_string(),
+            None,
+            2,
+        ),
         ApiSessionEvent::tool_use(
             "writeFile".to_string(),
             serde_json::json!({
@@ -729,14 +895,14 @@ fn ahr_to_claude_session_entries_maps_scenario_tools_to_native_schema() {
             .to_string(),
             "claude-write-utils".to_string(),
             ah_rest_api_contract::SessionToolStatus::Started,
-            2,
+            3,
         ),
         ApiSessionEvent::tool_result(
             "writeFile".to_string(),
             "File written: src/utils.rs".to_string(),
             "claude-write-utils".to_string(),
             ah_rest_api_contract::SessionToolStatus::Completed,
-            3,
+            4,
         ),
     ];
 
@@ -745,6 +911,14 @@ fn ahr_to_claude_session_entries_maps_scenario_tools_to_native_schema() {
         "resume-session",
         &workspace.to_string_lossy(),
     );
+
+    for entry in entries.iter().filter(|entry| entry.message.role == "assistant") {
+        assert_eq!(
+            entry.message.model.as_deref(),
+            Some(CLAUDE_RESUME_MODEL),
+            "every reconstructed assistant turn needs model metadata so Claude Code can restore the transcript"
+        );
+    }
 
     let tool_entry = entries
         .iter()
@@ -906,6 +1080,11 @@ fn claude_ahr_continuity_summary_is_inserted_only_from_history() {
         Some(entries[1].uuid.as_str())
     );
     let summary_text = serde_json::to_string(&entries[1]).expect("serialize summary entry");
+    assert_eq!(
+        entries[1].message.model.as_deref(),
+        Some(CLAUDE_RESUME_MODEL),
+        "the inserted assistant summary needs the same resumable model metadata"
+    );
     for marker in REQUIRED_HISTORY_MARKERS {
         assert!(
             summary_text.contains(marker),
@@ -1780,18 +1959,137 @@ fn first_request_payload(log_content: &str) -> std::result::Result<serde_json::V
 }
 
 // ---------------------------------------------------------------------------
-// Test: Resume Claude Code from AHR
+// Multi-Version-Agent-Compatibility M7 — resume matrix
 // ---------------------------------------------------------------------------
+//
+// The next helpers implement the resume-side counterpart of M4's record-arm
+// matrix. `build.rs` reads `AH_INSTALLED_CLAUDE_CODE_VERSIONS` /
+// `AH_INSTALLED_CODEX_VERSIONS` and emits one `#[tokio::test]` per installed
+// version that dispatches to `run_resume_from_ahr_{claude_code,codex}_for_
+// install`. When the env var is empty (developers running `cargo test`
+// outside the DIY / Nix shell), the generator emits a single `fallback`
+// sub-test that dispatches to the `_via_which` helper — the pre-M7
+// `which::which` lookup path, tracked as a soft skip in
+// `ci_skip_tracker`.
+//
+// The archive-missing diagnostic ("record via `just record-agent-archive
+// <tool> <version>`") is emitted by
+// `version_matrix::assert_agent_archive_recorded` so BOTH arms share one
+// wording — that invariant is enforced offline by the M6 coverage gate
+// (`scripts/check-agent-archive-coverage.py`).
+//
+// Only the version discovery + binary resolution changes here; the resume
+// assertion body (record → convert → seed → launch → verify first LLM
+// request) is identical to the pre-M7 tests.
 
-/// Level 3 test: record a session via AHR, generate a Claude Code native
-/// session file, resume Claude Code from it, and verify the first LLM request
-/// contains conversation history from the original recording.
-#[tokio::test(flavor = "multi_thread")]
-async fn resume_from_ahr_claude_code() -> Result<()> {
-    init();
-    tracing::info!("Test: resume_from_ahr_claude_code");
+/// Locate the Claude Code CLI resolved via `which::which`.
+///
+/// Kept as a fallback helper for the `fallback` sub-test when the DIY / Nix
+/// shell has NOT published `AH_INSTALLED_CLAUDE_CODE_VERSIONS`. This is the
+/// pre-M7 behaviour and is tracked as a soft skip so CI can still detect the
+/// degraded matrix state.
+#[allow(dead_code)]
+async fn run_resume_from_ahr_claude_code_via_which(env_var: &str) -> Result<()> {
+    let test_name = ci_skip_tracker::current_test_name();
+    let reason = format!(
+        "{env_var} not set — resume_from_ahr_claude_code matrix degraded to a \
+         single `which::which(\"claude\")` fallback. Populate \
+         AH_INSTALLED_CLAUDE_CODE_VERSIONS via the DIY / Nix dev shell \
+         (M2 / M3) to run the full per-version matrix."
+    );
+    tracing::warn!(test = %test_name, reason = %reason, "M7 fallback");
+    ci_skip_tracker::record_skipped_test(&test_name, &reason);
 
     assert_agent_binary("claude");
+    let binary = which::which("claude").context("claude binary not on PATH")?;
+    run_resume_from_ahr_claude_code_impl(binary, None, None).await
+}
+
+/// Locate the Codex CLI resolved via `which::which`.
+#[allow(dead_code)]
+async fn run_resume_from_ahr_codex_via_which(env_var: &str) -> Result<()> {
+    let test_name = ci_skip_tracker::current_test_name();
+    let reason = format!(
+        "{env_var} not set — resume_from_ahr_codex matrix degraded to a \
+         single `which::which(\"codex\")` fallback. Populate \
+         AH_INSTALLED_CODEX_VERSIONS via the DIY / Nix dev shell \
+         (M2 / M3) to run the full per-version matrix."
+    );
+    tracing::warn!(test = %test_name, reason = %reason, "M7 fallback");
+    ci_skip_tracker::record_skipped_test(&test_name, &reason);
+
+    assert_agent_binary("codex");
+    let binary = which::which("codex").context("codex binary not on PATH")?;
+    run_resume_from_ahr_codex_impl(binary, None, None).await
+}
+
+/// Multi-Version-Agent-Compatibility M7 per-install entry point for Claude
+/// Code. `install_dir` is the absolute path to
+/// `<InstallRoot>/claude-code/<version>/` (or the Nix per-version symlink);
+/// this helper resolves the versioned binary inside it and drives the same
+/// resume assertion the pre-M7 test used.
+#[allow(dead_code)]
+async fn run_resume_from_ahr_claude_code_for_install(
+    version: &str,
+    install_dir: &str,
+) -> Result<()> {
+    let install_path = PathBuf::from(install_dir);
+    let binary = acp_client_runs_scenario::version_matrix::resolve_agent_binary_in_install(
+        &install_path,
+        "claude",
+    )?;
+    let archive_dir = acp_client_runs_scenario::version_matrix::require_agent_archive_dir(
+        "claude-code",
+        version,
+    )?;
+    run_resume_from_ahr_claude_code_impl(binary, Some(version.to_string()), Some(archive_dir)).await
+}
+
+/// Multi-Version-Agent-Compatibility M7 per-install entry point for Codex.
+#[allow(dead_code)]
+async fn run_resume_from_ahr_codex_for_install(version: &str, install_dir: &str) -> Result<()> {
+    let install_path = PathBuf::from(install_dir);
+    let binary = acp_client_runs_scenario::version_matrix::resolve_agent_binary_in_install(
+        &install_path,
+        "codex",
+    )?;
+    let archive_dir =
+        acp_client_runs_scenario::version_matrix::require_agent_archive_dir("codex", version)?;
+    run_resume_from_ahr_codex_impl(binary, Some(version.to_string()), Some(archive_dir)).await
+}
+
+/// Level 3 test body: record a session via AHR, generate a Claude Code
+/// native session file, resume Claude Code from it, and verify the first
+/// LLM request contains conversation history from the original recording.
+///
+/// The `binary` is the Claude Code CLI to spawn — resolved either from a
+/// per-version install dir (M7 matrix path) or via `which::which` (the
+/// `fallback` sub-test). `version` and `archive_dir` are `Some` on the
+/// matrix path and `None` on the fallback path — they only influence
+/// logging.
+async fn run_resume_from_ahr_claude_code_impl(
+    binary: PathBuf,
+    version: Option<String>,
+    archive_dir: Option<PathBuf>,
+) -> Result<()> {
+    init();
+    match (&version, &archive_dir) {
+        (Some(ver), Some(dir)) => {
+            tracing::info!(
+                "Test: resume_from_ahr_claude_code (version {}, binary {}, archive {})",
+                ver,
+                binary.display(),
+                dir.display(),
+            );
+        }
+        _ => {
+            tracing::info!(
+                "Test: resume_from_ahr_claude_code (fallback — no per-version binary pinned; binary {})",
+                binary.display(),
+            );
+        }
+    }
+
     let _ = assert_mock_agent_binary();
 
     // ------------------------------------------------------------------ //
@@ -1813,6 +2111,8 @@ async fn resume_from_ahr_claude_code() -> Result<()> {
     let project_dir = resume_dir.path().join("project");
     std::fs::create_dir_all(&project_dir)?;
     init_git_repo(&project_dir)?;
+    let claude_config_dir =
+        prepare_claude_resume_config(&resume_home, &project_dir, "test-ahr-resume-key")?;
     let claude_project_dir = claude_code_project_path(&project_dir);
     let claude_project_cwd = claude_project_dir.to_string_lossy().to_string();
 
@@ -1888,9 +2188,9 @@ async fn resume_from_ahr_claude_code() -> Result<()> {
 
     let base_url = format!("http://localhost:{}", proxy.port());
 
-    // Resolve via `which::which` so the Windows `.cmd` shim is found.
-    let claude_path = which::which("claude").context("claude binary not on PATH")?;
-    let mut cmd = tokio::process::Command::new(claude_path);
+    // Spawn the resolved Claude binary (per-version install or `which::which`
+    // fallback, depending on which caller reached us).
+    let mut cmd = tokio::process::Command::new(&binary);
     cmd.arg("--resume")
         .arg(&resume_session_id)
         .arg("--print")
@@ -1903,6 +2203,7 @@ async fn resume_from_ahr_claude_code() -> Result<()> {
         // profile and reports "No conversation found with session ID".
         .env("HOME", &resume_home)
         .env("USERPROFILE", &resume_home)
+        .env("CLAUDE_CONFIG_DIR", &claude_config_dir)
         .env("ANTHROPIC_BASE_URL", &base_url)
         .env("ANTHROPIC_API_KEY", "test-ahr-resume-key")
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
@@ -1911,7 +2212,8 @@ async fn resume_from_ahr_claude_code() -> Result<()> {
         .stderr(std::process::Stdio::piped());
 
     tracing::info!(
-        "Launching: claude --resume {} --print ...",
+        "Launching: {} --resume {} --print ...",
+        binary.display(),
         resume_session_id
     );
 
@@ -1920,7 +2222,7 @@ async fn resume_from_ahr_claude_code() -> Result<()> {
     match child {
         Ok(child) => {
             let output =
-                wait_for_child_output(child, "Claude Code", Duration::from_secs(45)).await?;
+                wait_for_child_output(child, "Claude Code", RESUME_AGENT_EXIT_TIMEOUT).await?;
             tracing::info!("Claude Code exited with status: {}", output.status);
 
             let stdout_text = String::from_utf8_lossy(&output.stdout);
@@ -1976,19 +2278,32 @@ async fn resume_from_ahr_claude_code() -> Result<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Test: Resume Codex from AHR
-// ---------------------------------------------------------------------------
-
-/// Level 3 test: record a session via AHR, generate a Codex native rollout
-/// session file, resume Codex from it, and verify the first LLM request
-/// contains conversation history from the original recording.
-#[tokio::test(flavor = "multi_thread")]
-async fn resume_from_ahr_codex() -> Result<()> {
+/// Level 3 test body: record a session via AHR, generate a Codex native
+/// rollout session file, resume Codex from it, and verify the first LLM
+/// request contains conversation history from the original recording.
+async fn run_resume_from_ahr_codex_impl(
+    binary: PathBuf,
+    version: Option<String>,
+    archive_dir: Option<PathBuf>,
+) -> Result<()> {
     init();
-    tracing::info!("Test: resume_from_ahr_codex");
+    match (&version, &archive_dir) {
+        (Some(ver), Some(dir)) => {
+            tracing::info!(
+                "Test: resume_from_ahr_codex (version {}, binary {}, archive {})",
+                ver,
+                binary.display(),
+                dir.display(),
+            );
+        }
+        _ => {
+            tracing::info!(
+                "Test: resume_from_ahr_codex (fallback — no per-version binary pinned; binary {})",
+                binary.display(),
+            );
+        }
+    }
 
-    assert_agent_binary("codex");
     let _ = assert_mock_agent_binary();
 
     // ------------------------------------------------------------------ //
@@ -2098,9 +2413,9 @@ async fn resume_from_ahr_codex() -> Result<()> {
     // Codex's top-level `resume` command is interactive and requires a TTY.
     // `codex exec resume` is the non-interactive resume path that still loads
     // the native rollout file and sends a continuation prompt to the model.
-    // Resolve via `which::which` so the Windows `.cmd` shim is found.
-    let codex_path = which::which("codex").context("codex binary not on PATH")?;
-    let mut cmd = tokio::process::Command::new(codex_path);
+    // Spawn the resolved Codex binary (per-version install or `which::which`
+    // fallback, depending on which caller reached us).
+    let mut cmd = tokio::process::Command::new(&binary);
     cmd.arg("-c")
         .arg(format!("openai_base_url=\"{}\"", base_url))
         .arg("-c")
@@ -2140,13 +2455,17 @@ async fn resume_from_ahr_codex() -> Result<()> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
-    tracing::info!("Launching: codex exec resume {} ...", resume_session_id);
+    tracing::info!(
+        "Launching: {} exec resume {} ...",
+        binary.display(),
+        resume_session_id
+    );
 
     let child = cmd.spawn();
 
     match child {
         Ok(child) => {
-            let output = wait_for_child_output(child, "Codex", Duration::from_secs(45)).await?;
+            let output = wait_for_child_output(child, "Codex", RESUME_AGENT_EXIT_TIMEOUT).await?;
             tracing::info!("Codex exited with status: {}", output.status);
 
             let stdout_text = String::from_utf8_lossy(&output.stdout);
@@ -2200,6 +2519,21 @@ async fn resume_from_ahr_codex() -> Result<()> {
     );
 
     Ok(())
+}
+
+/// M7 resume matrix for Claude Code — one sub-test per version listed in
+/// `AH_INSTALLED_CLAUDE_CODE_VERSIONS`, or a single `fallback` sub-test when
+/// the env var is unset. See `build.rs`. The generated tests reach back
+/// through `super::` so no bulk import is needed here.
+mod resume_from_ahr_claude_code {
+    include!(concat!(env!("OUT_DIR"), "/claude_code_resume_matrix.rs"));
+}
+
+/// M7 resume matrix for Codex — one sub-test per version listed in
+/// `AH_INSTALLED_CODEX_VERSIONS`, or a single `fallback` sub-test when the
+/// env var is unset. See `build.rs`.
+mod resume_from_ahr_codex {
+    include!(concat!(env!("OUT_DIR"), "/codex_resume_matrix.rs"));
 }
 
 // ---------------------------------------------------------------------------

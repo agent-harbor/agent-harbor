@@ -111,8 +111,8 @@ Downstream functionality affected:
 
 - **Command-provenance assertions** — any consumer that reads the recorded
   `command_signature` (e.g. a matrix cell asserting it is non-empty) cannot be
-  satisfied with codex. The *side effect* on the remote filesystem is correct and
-  deterministic; only the *recorded evidence of which command produced it* is
+  satisfied with codex. The _side effect_ on the remote filesystem is correct and
+  deterministic; only the _recorded evidence of which command produced it_ is
   missing.
 
 This is strictly an observability gap, **not** a command-routing failure — routing,

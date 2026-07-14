@@ -43,8 +43,9 @@ pub mod fake_imap;
 pub use fake_imap::FakeImapServer;
 
 use std::net::TcpListener;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use tempfile::TempDir;
@@ -69,6 +70,7 @@ pub struct MailpitFixture {
     /// Kept alive for the lifetime of the fixture so the database file
     /// is removed only after `Drop` kills the subprocess.
     _database_dir: TempDir,
+    log_path: PathBuf,
 }
 
 impl MailpitFixture {
@@ -121,6 +123,14 @@ impl MailpitFixture {
             .tempdir()
             .expect("create mailpit fixture tempdir");
         let database_path = database_dir.path().join("mailpit.db");
+        let log_dir = std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join("target")
+            .join("test-logs")
+            .join("mailpit-fixture");
+        std::fs::create_dir_all(&log_dir).expect("create mailpit fixture log dir");
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let log_path = log_dir.join(format!("mailpit-{http_port}-{stamp}.log"));
 
         let child = Command::new(&bin)
             .arg("--smtp")
@@ -129,8 +139,14 @@ impl MailpitFixture {
             .arg(&http_bind)
             .arg("--database")
             .arg(&database_path)
+            // Avoid extra SQLite WAL side files in heavily concurrent test
+            // runs. The fixture database is per-test and disposable, so WAL
+            // throughput is not useful here.
+            .arg("--disable-wal")
             // Disable upgrade-check chatter on stderr.
             .arg("--disable-version-check")
+            .arg("--log-file")
+            .arg(&log_path)
             // Mailpit's SMTP listener accepts unauthenticated SMTP by
             // default — no auth flags are needed.  The dispatcher's
             // outbound SMTP (via lettre's `builder_dangerous`) connects
@@ -147,16 +163,35 @@ impl MailpitFixture {
             http_api,
             child: Some(child),
             _database_dir: database_dir,
+            log_path,
         };
 
-        // Poll until the HTTP API responds; cap at 10 s.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // Poll until the HTTP API responds. Under full-package runs, fixture
+        // startup can contend with many other subprocesses and SQLite users; a
+        // longer readiness budget keeps the assertion on "Mailpit becomes
+        // usable" without turning load spikes into false negatives.
+        let readiness_timeout = Duration::from_secs(30);
+        let deadline = Instant::now() + readiness_timeout;
         let probe_url = format!("{}/api/v1/info", fixture.http_api);
+        let mut fixture = fixture;
         loop {
             if Instant::now() > deadline {
+                let child_status = fixture
+                    .child
+                    .as_mut()
+                    .and_then(|child| child.try_wait().ok())
+                    .flatten()
+                    .map(|status| status.to_string())
+                    .unwrap_or_else(|| "still running".to_string());
+                let log_size = std::fs::metadata(&fixture.log_path).map(|m| m.len()).unwrap_or(0);
                 panic!(
-                    "mailpit subprocess did not become ready within 10s (HTTP API at {})",
-                    fixture.http_api
+                    "mailpit subprocess did not become ready within {:?} \
+                     (HTTP API at {}, child status: {}, log: {} ({} bytes))",
+                    readiness_timeout,
+                    fixture.http_api,
+                    child_status,
+                    fixture.log_path.display(),
+                    log_size
                 );
             }
             let ok = reqwest::Client::new()

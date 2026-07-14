@@ -6230,18 +6230,21 @@ impl<'a> StartingPointStore<'a> {
             "reference": params.provider_reference.clone(),
         })
         .to_string();
-        self.insert(&CreateStartingPointParams {
-            id: Some(artifact.id.as_str().to_string()),
-            kind: "clean-build".to_string(),
-            repo_url: params.repo_url.clone(),
-            base_commit: params.resolved_source_commit.clone(),
-            working_copy_patch: None,
-            storage_json,
-            disk_usage_bytes: i64::try_from(params.size_bytes).unwrap_or(i64::MAX),
-            creation_duration_ms: i64::try_from(params.build_duration.as_millis())
-                .unwrap_or(i64::MAX),
-            artifact: Some(artifact_params),
-        })
+        self.insert_or_get_existing_artifact(
+            &CreateStartingPointParams {
+                id: Some(artifact.id.as_str().to_string()),
+                kind: "clean-build".to_string(),
+                repo_url: params.repo_url.clone(),
+                base_commit: params.resolved_source_commit.clone(),
+                working_copy_patch: None,
+                storage_json,
+                disk_usage_bytes: i64::try_from(params.size_bytes).unwrap_or(i64::MAX),
+                creation_duration_ms: i64::try_from(params.build_duration.as_millis())
+                    .unwrap_or(i64::MAX),
+                artifact: Some(artifact_params),
+            },
+            artifact.id.as_str(),
+        )
         .await
     }
 
@@ -6347,18 +6350,21 @@ impl<'a> StartingPointStore<'a> {
             "clean-build"
         };
 
-        self.insert(&CreateStartingPointParams {
-            id: Some(artifact.id.as_str().to_string()),
-            kind: kind.to_string(),
-            repo_url: params.repo_url.clone(),
-            base_commit: params.resolved_source_commit.clone(),
-            working_copy_patch: None,
-            storage_json,
-            disk_usage_bytes: i64::try_from(params.size_bytes).unwrap_or(i64::MAX),
-            creation_duration_ms: i64::try_from(params.build_duration.as_millis())
-                .unwrap_or(i64::MAX),
-            artifact: Some(artifact_params),
-        })
+        self.insert_or_get_existing_artifact(
+            &CreateStartingPointParams {
+                id: Some(artifact.id.as_str().to_string()),
+                kind: kind.to_string(),
+                repo_url: params.repo_url.clone(),
+                base_commit: params.resolved_source_commit.clone(),
+                working_copy_patch: None,
+                storage_json,
+                disk_usage_bytes: i64::try_from(params.size_bytes).unwrap_or(i64::MAX),
+                creation_duration_ms: i64::try_from(params.build_duration.as_millis())
+                    .unwrap_or(i64::MAX),
+                artifact: Some(artifact_params),
+            },
+            artifact.id.as_str(),
+        )
         .await
     }
 
@@ -6389,6 +6395,26 @@ impl<'a> StartingPointStore<'a> {
         match row {
             Some(row) => Ok(Some(Self::map_row(&row)?)),
             None => Ok(None),
+        }
+    }
+
+    async fn insert_or_get_existing_artifact(
+        &self,
+        params: &CreateStartingPointParams,
+        artifact_identity: &str,
+    ) -> crate::Result<StartingPointRecord> {
+        match self.insert(params).await {
+            Ok(record) => Ok(record),
+            Err(error) if is_unique_constraint_error(&error) => {
+                if let Some(existing) =
+                    self.get_by_artifact_identity_including_tombstoned(artifact_identity).await?
+                {
+                    Ok(existing)
+                } else {
+                    Err(error)
+                }
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -6903,6 +6929,113 @@ impl<'a> StartingPointStore<'a> {
         .await?;
 
         Ok(())
+    }
+}
+
+fn is_unique_constraint_error(error: &crate::Error) -> bool {
+    let crate::Error::Database(sqlx::Error::Database(db_error)) = error else {
+        return false;
+    };
+
+    if matches!(db_error.code().as_deref(), Some("23505" | "1555" | "2067")) {
+        return true;
+    }
+
+    let message = db_error.message().to_ascii_lowercase();
+    message.contains("unique constraint")
+        || message.contains("unique violation")
+        || message.contains("duplicate key")
+}
+
+#[cfg(test)]
+mod starting_point_store_tests {
+    use super::*;
+    use crate::{Database, tenant::TenantContext};
+
+    #[tokio::test]
+    async fn starting_point_artifact_insert_recovers_from_duplicate_primary_key_race() {
+        let temp = tempfile::tempdir().unwrap();
+        let log_path = temp
+            .path()
+            .join("starting_point_artifact_insert_recovers_from_duplicate_primary_key_race.log");
+        let db = Database::open_in_memory().await.unwrap();
+        let tenant_ctx = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant_ctx);
+        let artifact_identity = "sp-artifact-sha256-race";
+        let params = CreateStartingPointParams {
+            id: Some(artifact_identity.to_string()),
+            kind: "clean-build".to_string(),
+            repo_url: "https://github.com/agent-harbor/agent-harbor.git".to_string(),
+            base_commit: "1234567890abcdef".to_string(),
+            working_copy_patch: None,
+            storage_json: serde_json::json!({
+                "type": "image-artifact",
+                "artifact_identity": artifact_identity,
+            })
+            .to_string(),
+            disk_usage_bytes: 8192,
+            creation_duration_ms: 250,
+            artifact: Some(CreateStartingPointArtifactParams {
+                artifact_json: serde_json::json!({
+                    "id": artifact_identity,
+                    "kind": "oci-image",
+                })
+                .to_string(),
+                artifact_kind: "oci-image".to_string(),
+                artifact_identity: artifact_identity.to_string(),
+                parent_artifact_identity: Some("sp-artifact-sha256-parent".to_string()),
+                recipe_cache_key: Some("recipe-cache-key-race".to_string()),
+                resolved_source_commit: "1234567890abcdef".to_string(),
+                source_ref: Some("refs/heads/dev".to_string()),
+                execution_environment_json: serde_json::json!({
+                    "kind": "devcontainer",
+                    "name": "default",
+                })
+                .to_string(),
+                architecture_json: serde_json::json!({
+                    "os": "linux",
+                    "arch": "x86_64",
+                })
+                .to_string(),
+                provider_artifact_ref_json: serde_json::json!({
+                    "provider": "oci",
+                    "reference": "agent-harbor:test",
+                })
+                .to_string(),
+                artifact_size_bytes: 8192,
+                artifact_build_duration_ms: 250,
+                artifact_created_at: "2026-07-10T00:00:00Z".to_string(),
+                artifact_last_used_at: None,
+                artifact_use_count: 0,
+                retention_class: "cache".to_string(),
+            }),
+        };
+
+        let initial = store.insert(&params).await.unwrap();
+        let recovered =
+            store.insert_or_get_existing_artifact(&params, artifact_identity).await.unwrap();
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "initial_id={}\nrecovered_id={}\nartifact_identity={:?}\n",
+                initial.id, recovered.id, recovered.artifact_identity
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(
+            recovered.id,
+            initial.id,
+            "duplicate insert should recover the existing artifact row; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            recovered.artifact_identity.as_deref(),
+            Some(artifact_identity),
+            "recovered row must be selected by artifact identity; log={}",
+            log_path.display()
+        );
     }
 }
 
