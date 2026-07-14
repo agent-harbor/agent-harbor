@@ -196,6 +196,10 @@ impl FsSnapshotHealthStatus {
 pub struct AgentHealthStatus {
     /// Agent name (e.g., "Cursor CLI", "Gemini CLI")
     pub name: String,
+    /// Stable machine key for the agent (e.g. "claude", "codex"), used for
+    /// preference matching and provider selection — distinct from the
+    /// human-facing `name` ("Claude CLI"). Set by `collect_agent_health`.
+    pub agent_key: String,
     /// Whether the agent binary/tool is available
     pub available: bool,
     /// Version information if available
@@ -221,6 +225,7 @@ impl AgentHealthStatus {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
+            agent_key: String::new(),
             available: false,
             version: None,
             authenticated: false,
@@ -231,6 +236,12 @@ impl AgentHealthStatus {
             notes: Vec::new(),
             metadata: HashMap::new(),
         }
+    }
+
+    /// Set the stable machine key (agent type, e.g. "claude").
+    pub fn with_agent_key(mut self, key: impl Into<String>) -> Self {
+        self.agent_key = key.into();
+        self
     }
 
     /// Mark the agent as available with optional version

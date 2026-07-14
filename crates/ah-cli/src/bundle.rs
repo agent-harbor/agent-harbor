@@ -6,7 +6,9 @@
 //! A named bundle is declared under `[bundles.<name>]` in configuration
 //! (include globs, optional primer, header, format, max-tokens) and packs
 //! into a single review/context artifact: primer files in declared order,
-//! then the include set. The packer backend is `repomix`.
+//! then the include set. Packing is implemented natively in Rust (glob-expand
+//! the patterns, then concatenate the files with per-file headers) — there is
+//! no external `repomix` dependency.
 //!
 //! `ah bundle --list` enumerates all configured bundles.
 
@@ -256,9 +258,9 @@ fn glob_match_impl(pattern: &[u8], name: &[u8]) -> bool {
 
 /// Pack a bundle (primer then includes).
 ///
-/// Tries repomix first; falls back to the native packer when repomix is not
-/// installed. `format_override` and `max_tokens_override` let callers override
-/// config-declared values (e.g. from CLI flags).
+/// Packs natively in Rust (glob-expand → concatenate with per-file headers) —
+/// no external `repomix` dependency. `format_override` and `max_tokens_override`
+/// let callers override config-declared values (e.g. from CLI flags).
 ///
 /// Returns the packed content as a string.
 pub fn pack_bundle(
@@ -270,32 +272,21 @@ pub fn pack_bundle(
 ) -> Result<String> {
     let format = format_override.or(config.format).unwrap_or_default();
     let header = config.header.as_deref().unwrap_or(name);
-    let use_repomix = should_use_repomix();
 
     let mut parts: Vec<String> = Vec::new();
 
     // Pack primer files first, in declared order.
     if !config.primer.is_empty() {
         let primer_label = format!("{header} — primer");
-        let primer_content = if use_repomix {
-            pack_with_repomix(repo_root, &config.primer, &primer_label, format)
-                .context("failed to pack primer with repomix")?
-        } else {
-            pack_native(repo_root, &config.primer, &primer_label, format)
-                .context("failed to pack primer")?
-        };
+        let primer_content = pack_native(repo_root, &config.primer, &primer_label, format)
+            .context("failed to pack primer")?;
         parts.push(primer_content);
     }
 
     // Pack the include set.
     if !config.include.is_empty() {
-        let body_content = if use_repomix {
-            pack_with_repomix(repo_root, &config.include, header, format)
-                .context("failed to pack include set with repomix")?
-        } else {
-            pack_native(repo_root, &config.include, header, format)
-                .context("failed to pack include set")?
-        };
+        let body_content = pack_native(repo_root, &config.include, header, format)
+            .context("failed to pack include set")?;
         parts.push(body_content);
     }
 
@@ -318,22 +309,12 @@ pub fn pack_bundle(
     Ok(parts.join("\n\n"))
 }
 
-fn should_use_repomix() -> bool {
-    #[cfg(test)]
-    {
-        false
-    }
-    #[cfg(not(test))]
-    {
-        which::which("repomix").is_ok()
-    }
-}
-
 /// Native packer: expand globs relative to `repo_root` and concatenate files.
 ///
 /// Primer and include sets are each passed through this function separately so
 /// the caller (pack_bundle) can join them in the correct order (primer first).
-/// Used when repomix is not installed and in tests.
+/// This is the sole packer: it glob-expands the patterns and concatenates the
+/// matched files with per-file headers.
 pub fn pack_native(
     repo_root: &Path,
     globs: &[String],
@@ -407,62 +388,6 @@ fn render_files(
         }
     }
     Ok(output)
-}
-
-/// Invoke `repomix` to pack a set of glob patterns from the repo root.
-fn pack_with_repomix(
-    repo_root: &Path,
-    globs: &[String],
-    header: &str,
-    format: BundleFormat,
-) -> Result<String> {
-    use std::process::Command;
-
-    let repomix_bin = which::which("repomix")
-        .context("repomix not found; install it with `npm install -g repomix`")?;
-
-    let style = match format {
-        BundleFormat::Markdown => "markdown",
-        BundleFormat::Xml => "xml",
-    };
-
-    // Write output to a temp file so we can capture it.
-    let tmp = tempfile::NamedTempFile::new().context("failed to create temp file")?;
-    let tmp_path = tmp.path().to_path_buf();
-
-    let include_arg = globs.join(",");
-
-    let mut cmd = Command::new(repomix_bin);
-    cmd.current_dir(repo_root)
-        .args(repomix_args(&tmp_path, style, header, &include_arg))
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-
-    let status = cmd.status().context("failed to run repomix")?;
-    if !status.success() {
-        anyhow::bail!("repomix exited with status {status}");
-    }
-
-    std::fs::read_to_string(&tmp_path).context("failed to read repomix output")
-}
-
-fn repomix_args(
-    output_path: &Path,
-    style: &str,
-    header: &str,
-    include_arg: &str,
-) -> Vec<std::ffi::OsString> {
-    vec![
-        ".".into(),
-        "--output".into(),
-        output_path.as_os_str().to_os_string(),
-        "--style".into(),
-        style.into(),
-        "--header-text".into(),
-        header.into(),
-        "--include".into(),
-        include_arg.into(),
-    ]
 }
 
 /// Rough token estimate: 1 token ≈ 4 chars (OpenAI heuristic).
@@ -613,36 +538,6 @@ mod tests {
         // verify the invariant holds via pack_native above since the join order
         // in pack_bundle is identical to what we assembled above.
         // (Integration tests against repomix live in tests/e2e-tests/.)
-    }
-
-    #[test]
-    fn repomix_args_do_not_use_version_specific_progress_flag() {
-        let args = repomix_args(
-            Path::new("/tmp/out.md"),
-            "markdown",
-            "Demo bundle",
-            "src/**/*.rs,README.md",
-        );
-        let args = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>();
-
-        assert!(
-            !args.iter().any(|arg| arg == "--no-progress-bar"),
-            "repomix 1.14 rejects --no-progress-bar; args={args:?}"
-        );
-        assert_eq!(
-            args,
-            vec![
-                ".",
-                "--output",
-                "/tmp/out.md",
-                "--style",
-                "markdown",
-                "--header-text",
-                "Demo bundle",
-                "--include",
-                "src/**/*.rs,README.md",
-            ]
-        );
     }
 
     #[test]

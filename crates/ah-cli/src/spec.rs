@@ -19,7 +19,6 @@
 use crate::cloud_coding::ChatService;
 use crate::cloud_coding::ProviderResult;
 use crate::config::Config;
-use crate::implement::LoopMode;
 use crate::parallel_query::{self, QueryConfig};
 use crate::provider_discovery::{self, SelectionMode};
 use ah_config_types::ask::ThinkingLevel;
@@ -66,6 +65,10 @@ pub enum SpecCommand {
     New(SpecNewArgs),
     /// Start or resume the spec refinement campaign.
     Refine(SpecRefineArgs),
+    /// Run a standalone consolidation pass (remove redundancy, resolve contradictions).
+    Consolidate(SpecConsolidateArgs),
+    /// Render the spec refinement ledger status dashboard.
+    Status(SpecStatusArgs),
 }
 
 impl SpecArgs {
@@ -74,6 +77,8 @@ impl SpecArgs {
         match self.command {
             Some(SpecCommand::New(args)) => args.run(config, ah_lib).await,
             Some(SpecCommand::Refine(args)) => args.run(config).await,
+            Some(SpecCommand::Consolidate(args)) => args.run(config).await,
+            Some(SpecCommand::Status(args)) => args.run().await,
             None => self.bare_new.run(config, ah_lib).await,
         }
     }
@@ -195,9 +200,35 @@ pub struct SpecRefineArgs {
     #[arg(value_name = "BUNDLE_GLOB")]
     pub bundle_glob: Option<String>,
 
-    /// Refinement loop mode.
-    #[arg(long = "loop", value_enum, default_value_t = SpecRefineLoopMode::Rigid)]
+    /// Refinement loop mode (default `agentic`: a supervising agent drives the
+    /// campaign, calling rigid sub-tools for mechanical steps).
+    #[arg(long = "loop", value_enum, default_value_t = SpecRefineLoopMode::Agentic)]
     pub loop_mode: SpecRefineLoopMode,
+
+    /// Campaign agent for the agentic supervisor (and inner review sub-rounds).
+    #[arg(long, env = "AH_AGENT", default_value = "claude")]
+    pub agent: String,
+
+    /// Pin the campaign agent as a HARD restriction (exports `AH_FORCE_AGENT`).
+    #[arg(long)]
+    pub pin_agent: bool,
+
+    /// Optional model override for the agentic supervisor.
+    #[arg(long)]
+    pub model: Option<String>,
+
+    /// Working-copy isolation mode for the agentic supervisor campaign.
+    /// Accepted values: `auto|cow-overlay|worktree|in-place`.
+    #[arg(long, value_enum, default_value = "in-place")]
+    pub working_copy: ah_fs_snapshots::WorkingCopyMode,
+
+    /// Remote/campaign REST server URL (skips auto-start of a local one).
+    #[arg(long)]
+    pub remote_server: Option<String>,
+
+    /// Render the agentic driver prompt and exit without launching a supervisor.
+    #[arg(long)]
+    pub dry_run: bool,
 
     /// Output directory where spec suites live.
     #[arg(long, default_value = "specs")]
@@ -230,6 +261,185 @@ pub struct SpecRefineArgs {
     /// Use instant mode for all review dispatches.
     #[arg(long, conflicts_with_all = ["deep_research", "deep_think"])]
     pub instant: bool,
+
+    /// Continue refining until every selected subsystem satisfies the convergence gate.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub until_converged: bool,
+
+    /// Maximum number of campaign rounds to run before stopping.
+    #[arg(long, value_name = "N")]
+    pub rounds: Option<usize>,
+
+    /// Which refinement domain the shared runtime is driving. Not a CLI flag —
+    /// `ah spec refine` leaves it `Spec`; `ah research refine` sets it `Research`
+    /// so the same round/gate/ledger machinery writes the `.feature-discovery`
+    /// ledger and dispatches completeness (facet) reviews. See
+    /// [`RefinementDomain`].
+    #[arg(skip)]
+    pub(crate) domain: RefinementDomain,
+}
+
+/// Arguments for `ah spec consolidate`.
+///
+/// Runs a single removal/simplification/contradiction-resolution pass over the
+/// selected subsystem(s): collapse duplicated authority to one source of truth
+/// and resolve any internal contradiction. This is the standalone form of the
+/// consolidation step the refine loop runs every N rounds and before
+/// convergence. `--loop smart` is the (reserved) intelligent driver; the
+/// mechanical pass here is what it calls.
+#[derive(Args, Clone)]
+#[command(about = "Run a consolidation pass (remove redundancy, resolve contradictions)")]
+pub struct SpecConsolidateArgs {
+    /// Optional subsystem bundle selector.
+    #[arg(value_name = "BUNDLE_GLOB")]
+    pub bundle_glob: Option<String>,
+
+    /// Consolidation loop mode (`smart` is the reserved intelligent driver;
+    /// `rigid` runs the mechanical pass directly).
+    #[arg(long = "loop", value_enum, default_value_t = SpecRefineLoopMode::Smart)]
+    pub loop_mode: SpecRefineLoopMode,
+
+    /// Output directory where spec suites live.
+    #[arg(long, default_value = "specs")]
+    pub output_dir: PathBuf,
+
+    /// Project name whose subsystem(s) should be consolidated.
+    #[arg(long)]
+    pub project_name: Option<String>,
+
+    /// Consolidation model/agent candidates (defaults to the discovered set).
+    #[arg(long, value_delimiter = ',', value_name = "SPEC")]
+    pub reviewers: Option<Vec<String>>,
+
+    /// Also consider local agents.
+    #[arg(long)]
+    pub with_agents: bool,
+
+    /// Only use local agents.
+    #[arg(long, conflicts_with = "with_agents")]
+    pub only_agents: bool,
+
+    /// Refinement domain (see [`RefinementDomain`]). `ah spec consolidate` leaves
+    /// it `Spec`; `ah research consolidate` sets it `Research`.
+    #[arg(skip)]
+    pub(crate) domain: RefinementDomain,
+}
+
+impl SpecConsolidateArgs {
+    pub async fn run(self, config: &Config) -> Result<()> {
+        let project_name = self.project_name.clone().ok_or_else(|| {
+            anyhow::anyhow!(
+                "`ah spec consolidate` requires --project-name so it can locate the spec suite \
+                 and refinement ledger."
+            )
+        })?;
+        let project_dir = self.output_dir.join(&project_name);
+        if !project_dir.exists() {
+            anyhow::bail!("Spec directory does not exist: {}", project_dir.display());
+        }
+
+        // Reuse the refine bootstrap + provider resolution so the standalone
+        // command records into the same durable ledger and picks reviewers the
+        // same way. A consolidation-only run reuses `--loop smart` as the driver;
+        // `rigid` runs the mechanical pass directly (both call the same core).
+        let refine_args = SpecRefineArgs {
+            bundle_glob: self.bundle_glob.clone(),
+            loop_mode: self.loop_mode,
+            agent: "claude".to_string(),
+            pin_agent: false,
+            model: None,
+            working_copy: ah_fs_snapshots::WorkingCopyMode::InPlace,
+            remote_server: None,
+            dry_run: false,
+            output_dir: self.output_dir.clone(),
+            project_name: Some(project_name.clone()),
+            reviewers: self.reviewers.clone(),
+            with_agents: self.with_agents,
+            only_agents: self.only_agents,
+            deep_research: false,
+            deep_think: false,
+            instant: true,
+            until_converged: false,
+            rounds: Some(1),
+            domain: self.domain,
+        };
+        let ledger_path = refine_args.bootstrap_refinement(&project_dir, None).await?;
+
+        let ask_config = config.ask().cloned().unwrap_or_default();
+        let research_config = config.research().cloned().unwrap_or_default();
+        let browser_profile = ask_config.browser_profile.as_deref();
+        let chat_services = provider_discovery::discover_chat_services(browser_profile);
+        let agents = if self.with_agents || self.only_agents {
+            provider_discovery::discover_agents().await
+        } else {
+            Vec::new()
+        };
+        let providers = refine_args.resolve_review_providers(
+            chat_services,
+            agents,
+            &ask_config.service_preference_or_default(),
+            &ask_config.agent_preference_or_default(),
+        )?;
+        if providers.is_empty() {
+            anyhow::bail!("No available providers found for `ah spec consolidate`.");
+        }
+        let apply_providers =
+            providers.iter().map(|reviewer| reviewer.provider.clone()).collect::<Vec<_>>();
+
+        let query_config = QueryConfig {
+            timeout_secs: research_config.timeout.unwrap_or(SpecNewArgs::SPEC_TIMEOUT),
+            stream: research_config.stream_enabled(),
+            deep_research: false,
+            thinking_level: ThinkingLevel::Instant,
+            continuation: Default::default(),
+            browser_engine: Default::default(),
+            incognito: true,
+            non_interactive: false,
+        };
+
+        let bundles = config.bundles().cloned().unwrap_or_default();
+        refine_args
+            .run_consolidate_with_query(
+                &project_dir,
+                &ledger_path,
+                bundles,
+                &apply_providers,
+                &query_config,
+                &|prompt, providers, query_config| {
+                    let prompt = prompt.to_string();
+                    let providers = providers.to_vec();
+                    let query_config = query_config.clone();
+                    async move {
+                        parallel_query::query_parallel(&prompt, &providers, &query_config).await
+                    }
+                },
+                &default_git_commit,
+            )
+            .await
+    }
+}
+
+/// Arguments for `ah spec status`.
+#[derive(Args, Clone)]
+#[command(about = "Render the spec refinement ledger status dashboard")]
+pub struct SpecStatusArgs {
+    /// Optional subsystem bundle selector.
+    #[arg(value_name = "BUNDLE_GLOB")]
+    pub bundle_glob: Option<String>,
+
+    /// Output directory where spec suites live.
+    #[arg(long, default_value = "specs")]
+    pub output_dir: PathBuf,
+
+    /// Project name whose refinement ledger should be rendered.
+    #[arg(long)]
+    pub project_name: Option<String>,
+
+    /// Refinement domain (see [`RefinementDomain`]). `ah spec status` leaves it
+    /// `Spec`; `ah research status` sets it `Research` to locate the
+    /// `.feature-discovery` coverage ledger.
+    #[arg(skip)]
+    pub(crate) domain: RefinementDomain,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -239,12 +449,75 @@ pub enum SpecRefineLoopMode {
     Smart,
 }
 
-impl SpecRefineLoopMode {
-    fn as_loop_mode(self) -> LoopMode {
+/// The refinement domain the shared runtime is driving.
+///
+/// M7 generalizes the `ah spec refine` runtime to `ah research refine`:
+/// **completeness (research) is the analogue of soundness (specs)**. The ledger
+/// machinery, four-signal gate, per-round checkpoint discipline, consolidation,
+/// and contradiction detection are all domain-agnostic — they operate over
+/// generic "subsystems", "reviewers", "must-fix findings", and "convergence".
+/// Only three things vary by domain, all captured here:
+///
+/// - the durable ledger root (`.spec-refinement` vs `.feature-discovery`) and
+///   ledger title;
+/// - the review-dispatch prompt persona/lens (an external design *reviewer*
+///   probing for soundness gaps vs a *facet angle* probing for completeness /
+///   feature-coverage gaps);
+/// - the agentic driver workflow file (`subagent-spec-refinement.md` vs
+///   `subagent-feature-discovery.md`).
+///
+/// The gate mapping is exact: feature-gap ↔ must-fix, facet ↔ reviewer,
+/// completeness ↔ convergence. A round that surfaces a new feature/coverage gap
+/// is the completeness analogue of a round that surfaces a new must-fix; a facet
+/// angle going clean is the analogue of a reviewer going clean; the completeness
+/// gate is the same four-signal convergence gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum RefinementDomain {
+    /// `ah spec refine`: drive a spec suite to the soundness convergence gate.
+    #[default]
+    Spec,
+    /// `ah research refine`: drive a feature catalog to the completeness gate.
+    Research,
+}
+
+impl RefinementDomain {
+    /// Directory (relative to the spec/features parent) holding the ledger.
+    pub(crate) fn ledger_dir(self) -> &'static str {
         match self {
-            Self::Rigid => LoopMode::Rigid,
-            Self::Agentic => LoopMode::Agentic,
-            Self::Smart => LoopMode::Smart,
+            Self::Spec => ".spec-refinement",
+            Self::Research => ".feature-discovery",
+        }
+    }
+
+    /// Human title for a freshly-created ledger.
+    fn ledger_title(self) -> &'static str {
+        match self {
+            Self::Spec => "Spec Refinement Ledger",
+            Self::Research => "Feature Discovery Coverage Ledger",
+        }
+    }
+
+    /// The command name printed in the ledger `:generated_by:` field.
+    fn generated_by(self) -> &'static str {
+        match self {
+            Self::Spec => "ah spec refine",
+            Self::Research => "ah research refine",
+        }
+    }
+
+    /// Default review persona/lens when the caller supplies none.
+    fn default_reviewer_persona(self) -> &'static str {
+        match self {
+            Self::Spec => "design reviewer",
+            Self::Research => "completeness facet angle",
+        }
+    }
+
+    /// The agentic driver workflow file under `ah-lib/workflows/`.
+    fn driver_workflow(self) -> &'static str {
+        match self {
+            Self::Spec => "ah-lib/workflows/subagent-spec-refinement.md",
+            Self::Research => "ah-lib/workflows/subagent-feature-discovery.md",
         }
     }
 }
@@ -296,40 +569,17 @@ impl SpecNewArgs {
             String::new()
         };
 
-        // Emit the Tier-1 Authoritative-Requirements.md at the project spec
-        // root, populated from the developer's description and (when a feature
-        // catalog is provided) the developer-origin features. Agent proposals
-        // are listed separately as unconfirmed. This is the file the Manager
-        // Agent reads (deliverables 1, 3, 4).
-        let (developer_features, proposals) = if let Some(ref features_dir) = self.from_features {
-            crate::spec_authoritative::read_catalog_provenance(features_dir).with_context(|| {
-                format!(
-                    "Failed to read feature provenance from {}",
-                    features_dir.display()
-                )
-            })?
-        } else {
-            (Vec::new(), Vec::new())
-        };
         std::fs::create_dir_all(&project_dir).with_context(|| {
             format!(
                 "Failed to create output directory: {}",
                 project_dir.display()
             )
         })?;
-        let ar_path = crate::spec_authoritative::write_authoritative_requirements(
-            &project_dir,
-            description,
-            &developer_features,
-            &proposals,
-        )
-        .with_context(|| "Failed to write Authoritative-Requirements.md")?;
-        eprintln!(
-            "Wrote {} ({} developer-authoritative feature(s), {} agent proposal(s))",
-            ar_path.display(),
-            developer_features.len(),
-            proposals.len()
-        );
+        // The Tier-1 Authoritative-Requirements.md is emitted by the selected
+        // mode itself (see `emit_authoritative_requirements`, called from
+        // `run_quick_with_query` / `run_deep_with_query`) so that each mode's
+        // "core suite" is self-contained. Emitting it here as well would write
+        // the file twice.
 
         // Determine selection mode
         let mode = if self.only_agents {
@@ -434,6 +684,45 @@ impl SpecNewArgs {
         }
     }
 
+    /// Emit the Tier-1 `Authoritative-Requirements.md` at the project spec
+    /// root, populated from the developer's description and (when a feature
+    /// catalog is provided) the developer-origin features. Agent proposals are
+    /// listed separately as unconfirmed. This is the file the Manager Agent
+    /// reads (deliverables 1, 3, 4). Both quick and deep modes call this so
+    /// their "core suite" is self-contained; it is emitted exactly once.
+    fn emit_authoritative_requirements(&self, description: &str, project_dir: &Path) -> Result<()> {
+        let (developer_features, proposals) = if let Some(ref features_dir) = self.from_features {
+            crate::spec_authoritative::read_catalog_provenance(features_dir).with_context(|| {
+                format!(
+                    "Failed to read feature provenance from {}",
+                    features_dir.display()
+                )
+            })?
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        std::fs::create_dir_all(project_dir).with_context(|| {
+            format!(
+                "Failed to create output directory: {}",
+                project_dir.display()
+            )
+        })?;
+        let ar_path = crate::spec_authoritative::write_authoritative_requirements(
+            project_dir,
+            description,
+            &developer_features,
+            &proposals,
+        )
+        .with_context(|| "Failed to write Authoritative-Requirements.md")?;
+        eprintln!(
+            "Wrote {} ({} developer-authoritative feature(s), {} agent proposal(s))",
+            ar_path.display(),
+            developer_features.len(),
+            proposals.len()
+        );
+        Ok(())
+    }
+
     /// Quick mode: generate a single combined spec document.
     #[allow(clippy::disallowed_methods)]
     async fn run_quick(
@@ -481,6 +770,10 @@ impl SpecNewArgs {
             "Using provider(s): {}",
             providers.iter().map(|p| p.name()).collect::<Vec<_>>().join(", ")
         );
+
+        // The Tier-1 authoritative-requirements document is part of quick
+        // mode's core suite.
+        self.emit_authoritative_requirements(description, project_dir)?;
 
         let template = ah_lib
             .workflow("spec-generation.md")
@@ -577,6 +870,10 @@ impl SpecNewArgs {
             providers.iter().map(|p| p.name()).collect::<Vec<_>>().join(", ")
         );
 
+        // The Tier-1 authoritative-requirements document is part of deep
+        // mode's core suite.
+        self.emit_authoritative_requirements(description, project_dir)?;
+
         // Phase 1: Generate individual spec documents
         let spec_templates = [
             ("PRD.md", "spec-prd.md"),
@@ -629,6 +926,12 @@ impl SpecNewArgs {
         let refine_args = SpecRefineArgs {
             bundle_glob: None,
             loop_mode: SpecRefineLoopMode::Rigid,
+            agent: "claude".to_string(),
+            pin_agent: false,
+            model: None,
+            working_copy: ah_fs_snapshots::WorkingCopyMode::InPlace,
+            remote_server: None,
+            dry_run: false,
             output_dir: self.output_dir.clone(),
             project_name: Some(project_name.to_string()),
             reviewers: None,
@@ -637,6 +940,9 @@ impl SpecNewArgs {
             deep_research: true,
             deep_think: false,
             instant: false,
+            until_converged: true,
+            rounds: None,
+            domain: RefinementDomain::Spec,
         };
         refine_args.bootstrap_refinement(project_dir, ledger_root_override).await?;
 
@@ -660,18 +966,90 @@ impl SpecRefineArgs {
         })?;
         let project_dir = self.output_dir.join(&project_name);
         let ledger_path = self.bootstrap_refinement(&project_dir, None).await?;
-        match self.loop_mode.as_loop_mode() {
-            LoopMode::Rigid => self.run_rigid_round(config, &project_dir, &ledger_path).await,
-            other => anyhow::bail!(
-                "`ah spec refine --loop {}` is not implemented yet; use `--loop rigid`.",
-                match other {
-                    LoopMode::Rigid => "rigid",
-                    LoopMode::Smart => "smart",
-                    LoopMode::Agentic => "agentic",
-                    LoopMode::Program => "program",
-                }
+        match self.loop_mode {
+            SpecRefineLoopMode::Rigid => {
+                self.run_rigid_round(config, &project_dir, &ledger_path).await
+            }
+            SpecRefineLoopMode::Agentic => self.run_agentic(&project_dir, &ledger_path).await,
+            SpecRefineLoopMode::Smart => anyhow::bail!(
+                "`ah spec refine --loop smart` is reserved and not implemented yet; \
+                 use `--loop agentic` (default) or `--loop rigid`."
             ),
         }
+    }
+
+    /// `--loop agentic` (default): reuse the `ah implement` agentic runtime to
+    /// launch a supervising agent that drives the refinement campaign live via
+    /// `ah spec` sub-tools, calling the rigid round machinery for mechanical
+    /// steps. The runtime supplies a shared campaign REST server, per-round
+    /// checkpoint discipline (each rigid round commits before the next), and an
+    /// external relaunch watchdog that resumes from the ledger after a crash.
+    async fn run_agentic(&self, project_dir: &Path, ledger_path: &Path) -> Result<()> {
+        let project_name = self
+            .project_name
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("missing project name for agentic refinement"))?;
+        let repo_root = infer_refinement_repo_root(project_dir)?;
+        let workspace = repo_root.canonicalize().unwrap_or_else(|_| repo_root.clone());
+        let ledger_abs = ledger_path.canonicalize().unwrap_or_else(|_| ledger_path.to_path_buf());
+
+        let prompt = render_spec_refinement_driver_prompt(
+            &repo_root,
+            &project_name,
+            &ledger_abs,
+            &workspace,
+            &self.agent,
+            self.pin_agent,
+            self.domain,
+        )?;
+
+        if self.dry_run {
+            println!("=== Dry Run: agentic spec-refinement campaign ===\n");
+            println!("Loop mode: agentic");
+            println!("Project: {project_name}");
+            println!("Ledger: {}", ledger_abs.display());
+            println!("Workspace: {}", workspace.display());
+            println!("Supervising agent: {}", self.agent);
+            println!("Working copy mode: {}", self.working_copy.as_str());
+            println!("\n--- BEGIN SPEC-REFINEMENT DRIVER PROMPT ---\n");
+            println!("{prompt}");
+            println!("\n--- END SPEC-REFINEMENT DRIVER PROMPT ---");
+            println!("\n=== End of dry run (no supervisor was launched) ===");
+            return Ok(());
+        }
+
+        // Ensure a shared campaign REST server (reused from the implement runtime)
+        // and drive the supervisor under the relaunch watchdog + per-round
+        // checkpoint discipline. The watchdog consults the ledger for terminal
+        // state, so a crashed supervisor is only relaunched while the campaign has
+        // not yet converged.
+        let (campaign_api_url, campaign_server) =
+            crate::implement::ensure_campaign_server(self.remote_server.as_deref())?;
+
+        let ledger_for_probe = ledger_abs.clone();
+        let is_complete = move || refinement_ledger_fully_converged(&ledger_for_probe);
+
+        let result = crate::implement::launch_agentic_supervisor(
+            &crate::implement::AgenticSupervisorLaunch {
+                agent: &self.agent,
+                model: self.model.as_deref(),
+                working_copy: self.working_copy,
+                pin_agent: self.pin_agent,
+                workspace: &workspace,
+                campaign_label: &format!("project={project_name}"),
+                campaign_api_url: &campaign_api_url,
+                prompt: &prompt,
+                is_campaign_complete: Some(&is_complete),
+                max_relaunches: SPEC_REFINE_MAX_RELAUNCHES,
+            },
+        );
+
+        if let Some(mut child) = campaign_server {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        result
     }
 
     async fn bootstrap_refinement(
@@ -686,21 +1064,25 @@ impl SpecRefineArgs {
         let project_name = self.project_name.as_deref().ok_or_else(|| {
             anyhow::anyhow!("missing project name for refinement ledger bootstrap")
         })?;
-        let ledger_root = ledger_root_override
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from(".spec-refinement"));
-        std::fs::create_dir_all(&ledger_root).with_context(|| {
+        // Root the ledger at `<project_dir>/../<ledger_dir>/` — a sibling one
+        // level up from the project's spec directory. Use `project_dir` (not
+        // `self.output_dir`, which is the projects-*parent*), so this matches
+        // where the `ah plan` gate looks (`plan.rs` passes the project dir too).
+        let ledger_path =
+            refinement_ledger_path(project_name, project_dir, ledger_root_override, self.domain);
+        let ledger_root = ledger_path.parent().ok_or_else(|| {
+            anyhow::anyhow!("invalid refinement ledger path: {}", ledger_path.display())
+        })?;
+        std::fs::create_dir_all(ledger_root).with_context(|| {
             format!(
                 "Failed to create refinement ledger directory: {}",
                 ledger_root.display()
             )
         })?;
-
-        let ledger_path = ledger_root.join(format!("{project_name}.milestones.org"));
         if !ledger_path.exists() {
             std::fs::write(
                 &ledger_path,
-                initial_refinement_ledger(project_name, project_dir),
+                initial_refinement_ledger(project_name, project_dir, self.domain),
             )
             .with_context(|| format!("Failed to write {}", ledger_path.display()))?;
             eprintln!("  Created: {}", ledger_path.display());
@@ -790,6 +1172,8 @@ impl SpecRefineArgs {
         Fut: Future<Output = Vec<ProviderResult>>,
         C: Fn(&Path, &str, &[&Path]) -> Result<String>,
     {
+        let selected_bundles =
+            resolve_refinement_bundles(self.bundle_glob.as_deref(), &bundles, project_dir)?;
         let artifact_root = ledger_path.parent().unwrap_or_else(|| Path::new("."));
         let apply_providers =
             providers.iter().map(|reviewer| reviewer.provider.clone()).collect::<Vec<_>>();
@@ -800,76 +1184,431 @@ impl SpecRefineArgs {
         std::fs::create_dir_all(&review_dir)?;
         std::fs::create_dir_all(&triage_dir)?;
 
-        for (bundle_name, bundle_content) in
-            resolve_refinement_bundles(self.bundle_glob.as_deref(), &bundles, project_dir)?
-        {
-            let bundle_path = bundle_dir.join(format!("{bundle_name}.md"));
-            std::fs::write(&bundle_path, &bundle_content)?;
+        let max_rounds = self.rounds.unwrap_or(usize::MAX);
+        for _campaign_round in 0..max_rounds {
+            let mut ran_any_bundle = false;
 
-            let bundle_topic = bundle_topic(&bundle_name, &bundle_content);
-            let mut all_findings = Vec::new();
-            let mut clean_reviewers = BTreeSet::new();
+            for (bundle_name, bundle_content) in &selected_bundles {
+                if subsystem_is_converged(ledger_path, bundle_name)? {
+                    continue;
+                }
+                ran_any_bundle = true;
+                let bundle_path = bundle_dir.join(format!("{bundle_name}.md"));
+                std::fs::write(&bundle_path, bundle_content)?;
 
-            for reviewer in providers {
-                let review = query_reviewer_with_retry(
-                    &bundle_name,
-                    &bundle_content,
-                    &bundle_topic,
-                    reviewer,
-                    query_config,
-                    query,
-                    &review_dir,
-                )
-                .await?;
+                let bundle_topic = bundle_topic(bundle_name, bundle_content);
+                // Single-source-of-truth snapshot BEFORE this round mutates the
+                // docs. Comparing against the post-apply snapshot lets the
+                // checker attribute any *newly* contradictory key to this round.
+                let contradictions_before =
+                    subsystem_contradictory_keys(project_dir, &bundle_topic);
+                let mut all_findings = Vec::new();
+                let mut clean_reviewers = BTreeSet::new();
 
-                let triage_prompt = render_unprimed_triage_prompt(&bundle_content, &review.content);
-                let triage_results = query(
-                    &triage_prompt,
-                    std::slice::from_ref(&reviewer.provider),
-                    query_config,
-                )
-                .await;
-                let triage = first_successful_result(&triage_results)?;
-                let triage_path =
-                    triage_dir.join(format!("{bundle_name}--{}.md", reviewer.artifact_slug));
-                std::fs::write(&triage_path, &triage.content)?;
+                for reviewer in providers {
+                    let review = query_reviewer_with_retry(
+                        bundle_name,
+                        bundle_content,
+                        &bundle_topic,
+                        reviewer,
+                        query_config,
+                        query,
+                        &review_dir,
+                        self.domain,
+                    )
+                    .await?;
 
-                let findings = parse_triaged_findings(&triage.content)?;
-                if findings.is_empty() {
-                    clean_reviewers.insert(reviewer.distinct_perspective_key.clone());
-                } else {
-                    all_findings.extend(findings);
+                    let triage_prompt =
+                        render_unprimed_triage_prompt(bundle_content, &review.content);
+                    let triage_results = query(
+                        &triage_prompt,
+                        std::slice::from_ref(&reviewer.provider),
+                        query_config,
+                    )
+                    .await;
+                    let triage = first_successful_result(&triage_results)?;
+                    let triage_path =
+                        triage_dir.join(format!("{bundle_name}--{}.md", reviewer.artifact_slug));
+                    std::fs::write(&triage_path, &triage.content)?;
+
+                    let findings = parse_triaged_findings(&triage.content)?;
+                    if findings.is_empty() {
+                        clean_reviewers.insert(reviewer.distinct_perspective_key.clone());
+                    } else {
+                        all_findings.extend(findings);
+                    }
+                }
+
+                let mut ledger_record = LedgerRoundRecord {
+                    reviewers: providers
+                        .iter()
+                        .map(|reviewer| reviewer.distinct_perspective_key.clone())
+                        .collect(),
+                    new_must_fix_count: all_findings.len(),
+                    contradictions_introduced: 0,
+                    frame_challenge_open_count: 0,
+                    consolidation_passes: 1,
+                    convergence_verdict: "needs_changes".to_string(),
+                    checkpoint_commit: None,
+                    accepted_summaries: all_findings
+                        .iter()
+                        .map(|finding| finding.summary.clone())
+                        .collect(),
+                };
+
+                if all_findings.is_empty() && clean_reviewers.len() < 2 {
+                    match self.domain {
+                        RefinementDomain::Spec => anyhow::bail!(
+                            "refinement round for {bundle_name} is not convergence-eligible: need at least 2 distinct reviewers, got {}",
+                            clean_reviewers.len()
+                        ),
+                        RefinementDomain::Research => anyhow::bail!(
+                            "completeness claim for {bundle_name} refused: a single facet angle cannot certify completeness — need at least 2 independent facet angles, got {}",
+                            clean_reviewers.len()
+                        ),
+                    }
+                }
+
+                if !all_findings.is_empty() {
+                    let touched = apply_findings_with_query(
+                        project_dir,
+                        &all_findings,
+                        &apply_providers,
+                        query_config,
+                        query,
+                    )
+                    .await?;
+                    let touched_refs: Vec<&Path> = touched.iter().map(PathBuf::as_path).collect();
+                    let commit_sha = commit(
+                        project_dir,
+                        &format!("spec(refine): checkpoint rigid round for {bundle_name}"),
+                        &touched_refs,
+                    )?;
+                    ledger_record.checkpoint_commit = Some(commit_sha);
+                }
+
+                // Single-source-of-truth checker: after the round's apply, count
+                // the keys that became contradictory *because of this round*. Any
+                // count >= 1 is recorded as a regression on the round and, via the
+                // M4 gate (`contradictions_introduced == 0`), blocks convergence
+                // until a later consolidation round resolves it.
+                let contradictions_after = subsystem_contradictory_keys(project_dir, &bundle_topic);
+                ledger_record.contradictions_introduced =
+                    newly_introduced_contradictions(&contradictions_before, &contradictions_after);
+
+                record_round_in_ledger(ledger_path, bundle_name, bundle_content, &ledger_record)?;
+
+                // Consolidation cadence: run a removal/simplification/
+                // contradiction-resolution pass every N rounds and — crucially —
+                // whenever this subsystem would otherwise be about to converge, so
+                // the gate never certifies a spec that still carries redundancy or
+                // an unresolved contradiction. The pass is folded INTO the round
+                // just recorded (bumping its `consolidation_passes` and updating
+                // its contradiction reading), so it never inflates the round count.
+                //
+                // The pass only dispatches when there is something to collapse:
+                // this round applied additive work (which can introduce redundancy
+                // or a contradiction) or the subsystem currently carries a
+                // contradiction. A clean re-review over an already-single-source-
+                // of-truth doc set needs no pass, so we skip the model call.
+                let has_consolidation_work = ledger_record.new_must_fix_count > 0
+                    || !contradictions_after.is_empty()
+                    || !contradictions_before.is_empty();
+                let this_round = subsystem_round_count(ledger_path, bundle_name)?;
+                let due_by_cadence = this_round % CONSOLIDATION_EVERY_N_ROUNDS == 0;
+                let pre_convergence = subsystem_is_convergence_eligible_pending_consolidation(
+                    ledger_path,
+                    bundle_name,
+                )?;
+                if has_consolidation_work && (due_by_cadence || pre_convergence) {
+                    let outcome = self
+                        .apply_consolidation_to_docs(
+                            project_dir,
+                            bundle_name,
+                            &bundle_topic,
+                            &apply_providers,
+                            query_config,
+                            query,
+                            commit,
+                        )
+                        .await?;
+                    fold_consolidation_into_last_round(ledger_path, bundle_name, &outcome)?;
                 }
             }
 
-            if all_findings.is_empty() {
-                if clean_reviewers.len() < 2 {
-                    anyhow::bail!(
-                        "refinement round for {bundle_name} is not convergence-eligible: need at least 2 distinct reviewers, got {}",
-                        clean_reviewers.len()
-                    );
-                }
-                continue;
+            if !self.until_converged
+                || all_selected_bundles_converged(ledger_path, &selected_bundles)?
+            {
+                break;
             }
-
-            let touched = apply_findings_with_query(
-                project_dir,
-                &all_findings,
-                &apply_providers,
-                query_config,
-                query,
-            )
-            .await?;
-            let touched_refs: Vec<&Path> = touched.iter().map(PathBuf::as_path).collect();
-            let commit_sha = commit(
-                project_dir,
-                &format!("spec(refine): checkpoint rigid round for {bundle_name}"),
-                &touched_refs,
-            )?;
-            append_round_to_ledger(ledger_path, &bundle_name, &all_findings, &commit_sha)?;
+            if !ran_any_bundle {
+                break;
+            }
         }
 
         Ok(())
+    }
+
+    /// Run one consolidation pass over a single subsystem, invoked by the refine
+    /// Mechanical core of a consolidation pass: dispatch the consolidation model
+    /// over each of the subsystem's documents, apply the returned (redundancy-
+    /// removed, contradiction-resolved) text, commit any diff, and report the
+    /// single-source-of-truth contradiction delta the pass produced.
+    ///
+    /// This does NOT touch the ledger — callers decide whether to fold the pass
+    /// into the current round (the in-loop cadence) or append a dedicated
+    /// consolidation round (the standalone `ah spec consolidate` command).
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_consolidation_to_docs<F, Fut, C>(
+        &self,
+        project_dir: &Path,
+        bundle_name: &str,
+        bundle_topic: &BundleTopic,
+        providers: &[provider_discovery::Provider],
+        query_config: &QueryConfig,
+        query: &F,
+        commit: &C,
+    ) -> Result<ConsolidationOutcome>
+    where
+        F: Fn(&str, &[provider_discovery::Provider], &QueryConfig) -> Fut,
+        Fut: Future<Output = Vec<ProviderResult>>,
+        C: Fn(&Path, &str, &[&Path]) -> Result<String>,
+    {
+        let contradictions_before = subsystem_contradictory_keys(project_dir, bundle_topic);
+
+        let mut touched = Vec::new();
+        let mut ordered_files = bundle_topic.files.iter().cloned().collect::<Vec<_>>();
+        ordered_files.sort();
+        for file in ordered_files {
+            let doc_path = project_dir.join(&file);
+            let Ok(original) = std::fs::read_to_string(&doc_path) else {
+                continue;
+            };
+            let prompt = render_consolidation_prompt(&file, &original);
+            let results = query(&prompt, providers, query_config).await;
+            let consolidated = first_successful_result(&results)?;
+            // A consolidation model that has nothing to collapse returns the
+            // document unchanged; only rewrite (and touch for commit) on a real
+            // diff so idempotent passes do not create empty checkpoints.
+            if consolidated.content.trim() == original.trim() {
+                continue;
+            }
+            lint_design_as_planned_voice(&original, &consolidated.content)?;
+            std::fs::write(&doc_path, &consolidated.content)
+                .with_context(|| format!("Failed to write {}", doc_path.display()))?;
+            touched.push(doc_path);
+        }
+
+        let contradictions_after = subsystem_contradictory_keys(project_dir, bundle_topic);
+        let checkpoint_commit = if touched.is_empty() {
+            None
+        } else {
+            let touched_refs: Vec<&Path> = touched.iter().map(PathBuf::as_path).collect();
+            Some(commit(
+                project_dir,
+                &format!("spec(consolidate): collapse redundancy for {bundle_name}"),
+                &touched_refs,
+            )?)
+        };
+
+        Ok(ConsolidationOutcome {
+            changed: !touched.is_empty(),
+            contradictions_introduced: newly_introduced_contradictions(
+                &contradictions_before,
+                &contradictions_after,
+            ),
+            checkpoint_commit,
+        })
+    }
+
+    /// Standalone consolidation pass over one subsystem: run the mechanical core
+    /// and record a dedicated consolidation round in the ledger (the durable
+    /// marker is the incremented `consolidation_passes` counter). Used by
+    /// `ah spec consolidate`, which is its own campaign invocation.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_consolidation_pass<F, Fut, C>(
+        &self,
+        project_dir: &Path,
+        ledger_path: &Path,
+        bundle_name: &str,
+        bundle_content: &str,
+        bundle_topic: &BundleTopic,
+        providers: &[provider_discovery::Provider],
+        query_config: &QueryConfig,
+        query: &F,
+        commit: &C,
+    ) -> Result<()>
+    where
+        F: Fn(&str, &[provider_discovery::Provider], &QueryConfig) -> Fut,
+        Fut: Future<Output = Vec<ProviderResult>>,
+        C: Fn(&Path, &str, &[&Path]) -> Result<String>,
+    {
+        let outcome = self
+            .apply_consolidation_to_docs(
+                project_dir,
+                bundle_name,
+                bundle_topic,
+                providers,
+                query_config,
+                query,
+                commit,
+            )
+            .await?;
+
+        let record = LedgerRoundRecord {
+            reviewers: providers.iter().map(provider_perspective_key).collect(),
+            new_must_fix_count: 0,
+            contradictions_introduced: outcome.contradictions_introduced,
+            frame_challenge_open_count: 0,
+            consolidation_passes: 1,
+            // The subsystem-progress refresh normalizes the round verdict to
+            // converged/needs_changes off the gate; a consolidation pass alone is
+            // never "converged", so the durable marker of the pass is the
+            // incremented `consolidation_passes` counter above.
+            convergence_verdict: "needs_changes".to_string(),
+            checkpoint_commit: outcome.checkpoint_commit,
+            accepted_summaries: Vec::new(),
+        };
+        record_round_in_ledger(ledger_path, bundle_name, bundle_content, &record)?;
+        Ok(())
+    }
+
+    /// Standalone consolidation core for `ah spec consolidate`: resolve the
+    /// selected subsystem bundles and run one consolidation pass over each,
+    /// recording each pass in the durable ledger. Shares the mechanical
+    /// `run_consolidation_pass` the refine loop uses, so both surfaces collapse
+    /// duplication / resolve contradictions identically.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_consolidate_with_query<F, Fut, C>(
+        &self,
+        project_dir: &Path,
+        ledger_path: &Path,
+        bundles: BundlesConfig,
+        providers: &[provider_discovery::Provider],
+        query_config: &QueryConfig,
+        query: &F,
+        commit: &C,
+    ) -> Result<()>
+    where
+        F: Fn(&str, &[provider_discovery::Provider], &QueryConfig) -> Fut,
+        Fut: Future<Output = Vec<ProviderResult>>,
+        C: Fn(&Path, &str, &[&Path]) -> Result<String>,
+    {
+        let selected_bundles =
+            resolve_refinement_bundles(self.bundle_glob.as_deref(), &bundles, project_dir)?;
+        for (bundle_name, bundle_content) in &selected_bundles {
+            let bundle_topic = bundle_topic(bundle_name, bundle_content);
+            self.run_consolidation_pass(
+                project_dir,
+                ledger_path,
+                bundle_name,
+                bundle_content,
+                &bundle_topic,
+                providers,
+                query_config,
+                query,
+                commit,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// The agentic supervisor's mechanical loop core: drive the campaign one
+    /// checkpointed round at a time until the normative convergence gate is met,
+    /// resuming from the durable ledger each iteration.
+    ///
+    /// This models what the launched supervisor does — decide open-ended choices,
+    /// then call the rigid round tool (`ah spec refine --loop rigid --rounds 1`)
+    /// for each mechanical step — but with the LLM mocked, so higher-layer tests
+    /// can exercise the real bundle→review→triage→apply→consolidate rounds,
+    /// per-round checkpoint discipline, ledger-based resume, and the four-signal
+    /// convergence stop without launching a real agent subprocess.
+    ///
+    /// Each iteration runs exactly ONE mechanical round (via
+    /// `run_rigid_round_with_query` with `rounds = Some(1)`), which commits its own
+    /// checkpoint before returning. Between rounds the loop consults the ledger
+    /// convergence gate: it STOPS only when every selected subsystem satisfies all
+    /// four gate signals — not merely because a reviewer returned fewer items.
+    ///
+    /// `kill_after` simulates an external supervisor crash: when the number of
+    /// COMPLETED mechanical rounds reaches it, the function returns early with the
+    /// ledger checkpointed at that point. Re-invoking the function resumes from the
+    /// ledger (converged subsystems are skipped, prior commits intact), which is
+    /// exactly what the external relaunch watchdog does in production.
+    ///
+    /// Test-gated: production drives these same mechanical rounds through the
+    /// launched supervisor subprocess (which shells out to `ah spec refine --loop
+    /// rigid --rounds 1`); this in-process core lets higher-layer tests exercise
+    /// the identical round machinery, checkpoint discipline, and ledger resume
+    /// with only the LLM mocked (no agent subprocess).
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    async fn run_agentic_campaign_with_query<F, Fut, C>(
+        &self,
+        project_dir: &Path,
+        ledger_path: &Path,
+        bundles: BundlesConfig,
+        providers: &[ResolvedReviewer],
+        query_config: &QueryConfig,
+        query: &F,
+        commit: &C,
+        max_rounds: usize,
+        kill_after: Option<usize>,
+    ) -> Result<AgenticCampaignOutcome>
+    where
+        F: Fn(&str, &[provider_discovery::Provider], &QueryConfig) -> Fut,
+        Fut: Future<Output = Vec<ProviderResult>>,
+        C: Fn(&Path, &str, &[&Path]) -> Result<String>,
+    {
+        // Precompute the selected bundle set once so the terminal-state check and
+        // the "no actionable subsystem" break match the round machinery's view.
+        let selected_bundles =
+            resolve_refinement_bundles(self.bundle_glob.as_deref(), &bundles, project_dir)?;
+
+        // One mechanical round per iteration. Cloning `self` with `rounds =
+        // Some(1)` and `until_converged = false` makes `run_rigid_round_with_query`
+        // execute exactly one round and commit its checkpoint before returning.
+        let mut single_round = self.clone();
+        single_round.rounds = Some(1);
+        single_round.until_converged = false;
+
+        let mut rounds_completed = 0usize;
+        loop {
+            if all_selected_bundles_converged(ledger_path, &selected_bundles)? {
+                return Ok(AgenticCampaignOutcome {
+                    rounds_completed,
+                    converged: true,
+                });
+            }
+            if rounds_completed >= max_rounds {
+                return Ok(AgenticCampaignOutcome {
+                    rounds_completed,
+                    converged: false,
+                });
+            }
+            if kill_after == Some(rounds_completed) {
+                // Simulated external crash: the ledger is checkpointed; a later
+                // relaunch resumes from here.
+                return Ok(AgenticCampaignOutcome {
+                    rounds_completed,
+                    converged: false,
+                });
+            }
+
+            single_round
+                .run_rigid_round_with_query(
+                    project_dir,
+                    ledger_path,
+                    bundles.clone(),
+                    providers,
+                    query_config,
+                    query,
+                    commit,
+                )
+                .await?;
+            rounds_completed += 1;
+        }
     }
 
     fn resolve_review_modality(&self) -> RefineReviewModality {
@@ -934,7 +1673,10 @@ impl SpecRefineArgs {
                         reviewer.provider_name
                     )
                 })?;
-            let persona = reviewer.persona.clone().unwrap_or_else(|| "design reviewer".to_string());
+            let persona = reviewer
+                .persona
+                .clone()
+                .unwrap_or_else(|| self.domain.default_reviewer_persona().to_string());
             resolved.push(ResolvedReviewer {
                 distinct_perspective_key: match &reviewer.persona {
                     Some(persona) => format!("{}:{persona}", reviewer.provider_name),
@@ -949,6 +1691,32 @@ impl SpecRefineArgs {
             });
         }
         Ok(resolved)
+    }
+}
+
+impl SpecStatusArgs {
+    pub async fn run(self) -> Result<()> {
+        println!("{}", self.render_status_dashboard()?);
+        Ok(())
+    }
+
+    pub(crate) fn render_status_dashboard(&self) -> Result<String> {
+        let project_name = self.project_name.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "`ah spec status` requires --project-name so it can locate the refinement ledger."
+            )
+        })?;
+        // Match `bootstrap_refinement`/`ah plan`: the ledger is rooted at the
+        // project dir's parent, so pass the project dir (`output_dir/<project>`).
+        let project_dir = self.output_dir.join(project_name);
+        let ledger_path = refinement_ledger_path(project_name, &project_dir, None, self.domain);
+        let ledger = read_refinement_ledger(&ledger_path)?;
+        Ok(render_refinement_status(
+            &ledger_path,
+            &ledger,
+            self.bundle_glob.as_deref(),
+            self.domain,
+        ))
     }
 }
 
@@ -989,6 +1757,76 @@ struct ResolvedReviewer {
 #[derive(Debug, Clone)]
 struct AcceptedReview {
     content: String,
+}
+
+/// Outcome of an agentic mechanical campaign core run (a slice of the campaign
+/// between supervisor launches). `rounds_completed` counts mechanical rounds this
+/// invocation actually ran; `converged` is the ledger's terminal-state verdict.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AgenticCampaignOutcome {
+    rounds_completed: usize,
+    converged: bool,
+}
+
+/// Result of one consolidation pass's mechanical core (doc rewrite + commit),
+/// independent of how the caller records it in the ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConsolidationOutcome {
+    /// Whether the pass produced any document diff.
+    changed: bool,
+    /// New internal contradictions the pass itself introduced (a resolution pass
+    /// should keep this zero; any positive count is a regression).
+    contradictions_introduced: usize,
+    /// Commit SHA of the consolidation checkpoint, if a diff was committed.
+    checkpoint_commit: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LedgerRoundRecord {
+    pub(crate) reviewers: Vec<String>,
+    pub(crate) new_must_fix_count: usize,
+    pub(crate) contradictions_introduced: usize,
+    pub(crate) frame_challenge_open_count: usize,
+    pub(crate) consolidation_passes: usize,
+    pub(crate) convergence_verdict: String,
+    pub(crate) checkpoint_commit: Option<String>,
+    pub(crate) accepted_summaries: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RefinementLedger {
+    subsystems: Vec<RefinementSubsystem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RefinementSubsystem {
+    milestone_id: String,
+    bundle_name: String,
+    status: String,
+    rounds: Vec<RecordedLedgerRound>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecordedLedgerRound {
+    round_number: usize,
+    reviewers: Vec<String>,
+    new_must_fix_count: usize,
+    contradictions_introduced: usize,
+    frame_challenge_open_count: usize,
+    rounds_since_new_must_fix: usize,
+    consolidation_passes: usize,
+    convergence_verdict: String,
+    checkpoint_commit: Option<String>,
+    accepted_summaries: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConvergenceSignals {
+    clean_independent_reviewers: usize,
+    contradictions_introduced: usize,
+    frame_challenge_open_count: usize,
+    survived_re_reviews: usize,
 }
 
 // =============================================================================
@@ -1160,27 +1998,68 @@ fn generate_spec_index(description: &str, docs: &[(&str, String)]) -> String {
     out
 }
 
-fn initial_refinement_ledger(project_name: &str, project_dir: &Path) -> String {
+pub(crate) fn initial_refinement_ledger(
+    project_name: &str,
+    project_dir: &Path,
+    domain: RefinementDomain,
+) -> String {
+    let today = chrono::Utc::now().format("%Y-%m-%d");
     format!(
-        "#+TITLE: Spec Refinement Ledger — {project_name}\n\n\
+        "#+TITLE: {ledger_title} — {project_name}\n\n\
 * Document\n\
   :PROPERTIES:\n\
+  :next_steps: Run the first refinement round and create subsystem milestones in this ledger\n\
+  :last_updated: {today}\n\
+  :current_milestone: M0\n\
   :status: in_progress\n\
   :project: {project_name}\n\
   :spec_dir: {spec_dir}\n\
-  :generated_by: ah spec refine\n\
+  :generated_by: {generated_by}\n\
   :END:\n\n\
+* Introduction\n\
+  :PROPERTIES:\n\
+  :initiative_goals: Track durable per-subsystem spec refinement rounds until convergence\n\
+  :related_specs: [[file:{spec_dir}/Spec-Index.md][Spec Index]] ; [[file:{spec_dir}/Authoritative-Requirements.md][Authoritative Requirements]]\n\
+  :END:\n\n\
+  This ledger persists subsystem-by-subsystem refinement progress so `ah spec refine`\n\
+  can resume from durable state and later surface status dashboards off the same file.\n\n\
 * Milestones\n\n\
-** M1: Initial refinement bootstrap\n\
+** M0: Initial refinement bootstrap\n\
    :PROPERTIES:\n\
    :status: in_progress\n\
+   :depends_on:\n\
    :END:\n\
 \n\
-The generation pipeline completed and handed control to `ah spec refine`.\n\
+*** Deliverables\n\
+    - [ ] Run the first refinement round\n\
+    - [ ] Create tracked subsystem milestones in this ledger\n\
 \n\
-- [ ] Run the first refinement round\n",
+*** Verification\n\
+    - test_name: refinement_ledger_bootstrap_created\n\
+      description: The durable refinement ledger exists in milestone-file format.\n\
+      status: pending\n\
+\n\
+*** Implementation Details\n\
+    The generation pipeline completed and handed control to `ah spec refine`.\n\
+\n\
+*** Outstanding Tasks\n\
+    - [ ] Start subsystem review rounds and persist them here\n",
+        ledger_title = domain.ledger_title(),
+        generated_by = domain.generated_by(),
         spec_dir = project_dir.display()
     )
+}
+
+pub(crate) fn refinement_ledger_path(
+    project_name: &str,
+    output_dir: &Path,
+    ledger_root_override: Option<&Path>,
+    domain: RefinementDomain,
+) -> PathBuf {
+    let ledger_root = ledger_root_override.map(Path::to_path_buf).unwrap_or_else(|| {
+        output_dir.parent().unwrap_or_else(|| Path::new(".")).join(domain.ledger_dir())
+    });
+    ledger_root.join(format!("{project_name}.milestones.org"))
 }
 
 const EXTERNAL_DESIGN_REVIEW_PROMPT: &str = r#"# External Design Review
@@ -1216,6 +2095,28 @@ Return one item per finding in this exact format:
 {{REVIEW_OUTPUT}}
 "#;
 
+const CONSOLIDATION_PROMPT: &str = r#"# Specification Consolidation
+
+Run a removal / simplification / contradiction-resolution pass over ONE document.
+Do NOT add new requirements. Your job is to make the document leaner and
+internally consistent:
+
+- Remove redundant and superseded text; state each fact exactly once.
+- Establish a SINGLE SOURCE OF TRUTH per concept: when the same authority,
+  limit, mode, or schema is defined in two places, keep one authoritative
+  definition and delete the duplicate.
+- Resolve internal contradictions: when a value is specified two mutually-
+  exclusive ways, pick one consistent value and make the document agree.
+- Question whether sections can be simplified or merged.
+
+Provide the complete consolidated document in design-as-planned voice. Do not use
+history wording such as previously, now, changed from, fixed, updated, removed,
+or changelog. If nothing needs consolidating, return the document unchanged.
+
+## Document: {{DOCUMENT_NAME}}
+{{DOCUMENT_CONTENT}}
+"#;
+
 const APPLY_PROMPT: &str = r#"# Specification Refinement
 
 Provide the complete updated document in design-as-planned voice. Do not use history wording such
@@ -1246,6 +2147,18 @@ fn render_unprimed_triage_prompt(bundle_content: &str, review_output: &str) -> S
     UNPRIMED_TRIAGE_PROMPT
         .replace("{{SUBSYSTEM_BUNDLE}}", bundle_content)
         .replace("{{REVIEW_OUTPUT}}", review_output)
+}
+
+fn render_consolidation_prompt(document_name: &str, document_content: &str) -> String {
+    CONSOLIDATION_PROMPT
+        .replace("{{DOCUMENT_NAME}}", document_name)
+        .replace("{{DOCUMENT_CONTENT}}", document_content)
+}
+
+/// Stable perspective key for a provider used in ledger round records (mirrors
+/// `ResolvedReviewer::distinct_perspective_key` for a bare provider).
+fn provider_perspective_key(provider: &provider_discovery::Provider) -> String {
+    provider.name().to_string()
 }
 
 fn parse_reviewer_spec(raw: &str) -> Result<ReviewerSpec> {
@@ -1282,9 +2195,24 @@ fn sanitize_artifact_slug(value: &str) -> String {
 }
 
 fn bundle_topic(bundle_name: &str, bundle_content: &str) -> BundleTopic {
+    // Bundle content reaches us in two header formats: `synthesize_project_bundle`
+    // emits `# File: <name>`, while the native bundle packer (`pack_native`) emits
+    // ``## `<repo-relative-path>` ``. Accept both and reduce each to the bare file
+    // name so reviewer references — which cite the plain doc name (e.g. `API.md`),
+    // not the include path — match regardless of how the bundle was assembled.
     let files = bundle_content
         .lines()
-        .filter_map(|line| line.strip_prefix("# File: ").map(|value| value.trim().to_string()))
+        .filter_map(|line| {
+            let line = line.trim();
+            let path = line
+                .strip_prefix("# File: ")
+                .or_else(|| line.strip_prefix("## `").and_then(|rest| rest.strip_suffix('`')))?;
+            let name = std::path::Path::new(path.trim())
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or_else(|| path.trim());
+            name.ends_with(".md").then(|| name.to_string())
+        })
         .collect::<BTreeSet<_>>();
     BundleTopic {
         bundle_name: bundle_name.to_string(),
@@ -1320,8 +2248,24 @@ fn review_is_on_topic(review_output: &str, topic: &BundleTopic) -> bool {
         || referenced_files.iter().any(|file| topic.files.contains(file))
 }
 
-fn render_review_prompt(bundle_content: &str, reviewer: &ResolvedReviewer) -> String {
+fn render_review_prompt(
+    bundle_content: &str,
+    reviewer: &ResolvedReviewer,
+    domain: RefinementDomain,
+) -> String {
     let mut prompt = render_external_design_review_prompt(bundle_content, &reviewer.persona);
+    // In the research (completeness) domain the "review" is a facet angle probing
+    // for MISSING features/coverage rather than soundness defects. Frame the angle
+    // toward completeness so a clean angle means "no new feature/coverage gap".
+    if matches!(domain, RefinementDomain::Research) {
+        prompt.push_str(
+            "\nThis is a COMPLETENESS review from the facet angle above: surface FEATURE and \
+             COVERAGE GAPS the catalog is MISSING (features, edge cases, personas, market/\
+             technical/competitive/user angles), not soundness defects. Report each missing \
+             capability as a finding; if the catalog is complete from your facet, say so with no \
+             findings.\n",
+        );
+    }
     if matches!(
         reviewer.provider,
         provider_discovery::Provider::Agent { .. }
@@ -1341,12 +2285,13 @@ async fn query_reviewer_with_retry<F, Fut>(
     query_config: &QueryConfig,
     query: &F,
     review_dir: &Path,
+    domain: RefinementDomain,
 ) -> Result<AcceptedReview>
 where
     F: Fn(&str, &[provider_discovery::Provider], &QueryConfig) -> Fut,
     Fut: Future<Output = Vec<ProviderResult>>,
 {
-    let review_prompt = render_review_prompt(bundle_content, reviewer);
+    let review_prompt = render_review_prompt(bundle_content, reviewer, domain);
     let mut review_query_config = query_config.clone();
     review_query_config.incognito = true;
     for attempt in 1..=2 {
@@ -1565,19 +2510,906 @@ fn added_lines(original: &str, updated: &str) -> Vec<String> {
     added
 }
 
-fn append_round_to_ledger(
+/// Test-only seeding helper: record one round into a coverage/refinement ledger
+/// from plain values, without exposing the private `LedgerRoundRecord`. Used by
+/// the `ah research status` renderer test to seed a `.feature-discovery` ledger
+/// exactly as a real campaign round would.
+#[cfg(test)]
+pub(crate) fn seed_ledger_round(
     ledger_path: &Path,
     bundle_name: &str,
-    findings: &[TriagedFinding],
-    commit_sha: &str,
+    bundle_content: &str,
+    reviewers: &[&str],
+    new_must_fix_count: usize,
+    contradictions_introduced: usize,
+    checkpoint_commit: Option<&str>,
+    accepted_summaries: &[&str],
+) -> Result<()> {
+    record_round_in_ledger(
+        ledger_path,
+        bundle_name,
+        bundle_content,
+        &LedgerRoundRecord {
+            reviewers: reviewers.iter().map(|s| s.to_string()).collect(),
+            new_must_fix_count,
+            contradictions_introduced,
+            frame_challenge_open_count: 0,
+            consolidation_passes: 1,
+            convergence_verdict: "needs_changes".to_string(),
+            checkpoint_commit: checkpoint_commit.map(ToString::to_string),
+            accepted_summaries: accepted_summaries.iter().map(|s| s.to_string()).collect(),
+        },
+    )
+}
+
+pub(crate) fn record_round_in_ledger(
+    ledger_path: &Path,
+    bundle_name: &str,
+    bundle_content: &str,
+    record: &LedgerRoundRecord,
 ) -> Result<()> {
     let mut ledger = std::fs::read_to_string(ledger_path)?;
-    ledger.push_str(&format!(
-        "\n*** Round: {bundle_name}\n- commit: {commit_sha}\n- accepted-findings: {}\n",
-        findings.len()
-    ));
+    let milestone_id = ensure_subsystem_milestone(&mut ledger, bundle_name, bundle_content);
+    refresh_document_metadata(&mut ledger, &milestone_id);
+    append_round_to_subsystem(&mut ledger, bundle_name, record)?;
+    refresh_subsystem_progress(&mut ledger, bundle_name)?;
+    refresh_ledger_progress(&mut ledger)?;
     std::fs::write(ledger_path, ledger)?;
     Ok(())
+}
+
+/// Fold an in-loop consolidation pass into a subsystem's most-recent round:
+/// bump its `consolidation_passes` counter and record any contradiction the pass
+/// itself introduced (a resolution pass keeps this zero, and resolving the
+/// round's own contradiction updates the gate reading). This keeps the round
+/// count stable — the consolidation is part of the round, not a new one.
+fn fold_consolidation_into_last_round(
+    ledger_path: &Path,
+    bundle_name: &str,
+    outcome: &ConsolidationOutcome,
+) -> Result<()> {
+    let mut ledger = std::fs::read_to_string(ledger_path)?;
+    let (_, section_start, section_end) = find_subsystem_section(&ledger, bundle_name)
+        .ok_or_else(|| anyhow::anyhow!("missing subsystem milestone for bundle {bundle_name}"))?;
+    let mut section = ledger[section_start..section_end].to_string();
+
+    let subsystem = parse_subsystem_from_section(&section)?
+        .ok_or_else(|| anyhow::anyhow!("failed to re-parse subsystem section for {bundle_name}"))?;
+    let latest = subsystem
+        .rounds
+        .last()
+        .ok_or_else(|| anyhow::anyhow!("no round to fold consolidation into for {bundle_name}"))?;
+
+    let passes = latest.consolidation_passes + 1;
+    // A consolidation pass either leaves the round's contradiction reading
+    // unchanged or resolves it. If the pass itself introduced a contradiction
+    // (a regression), keep the round flagged; otherwise recompute against the
+    // post-consolidation single-source-of-truth state.
+    let contradictions = if outcome.contradictions_introduced > 0 {
+        latest.contradictions_introduced + outcome.contradictions_introduced
+    } else if outcome.changed {
+        // The pass ran and did not add a contradiction: any contradiction the
+        // round carried is now resolved (its docs are the single source of truth).
+        0
+    } else {
+        latest.contradictions_introduced
+    };
+
+    replace_last_property_value(&mut section, ":consolidation_passes:", &passes.to_string());
+    replace_last_property_value(
+        &mut section,
+        ":contradictions_introduced:",
+        &contradictions.to_string(),
+    );
+
+    ledger.replace_range(section_start..section_end, &section);
+    refresh_subsystem_progress(&mut ledger, bundle_name)?;
+    refresh_ledger_progress(&mut ledger)?;
+    std::fs::write(ledger_path, ledger)?;
+    Ok(())
+}
+
+fn read_refinement_ledger(ledger_path: &Path) -> Result<RefinementLedger> {
+    parse_refinement_ledger(&std::fs::read_to_string(ledger_path)?)
+}
+
+fn subsystem_is_converged(ledger_path: &Path, bundle_name: &str) -> Result<bool> {
+    let ledger = read_refinement_ledger(ledger_path)?;
+    Ok(ledger
+        .subsystems
+        .iter()
+        .find(|subsystem| subsystem.bundle_name == bundle_name)
+        .is_some_and(subsystem_has_converged))
+}
+
+/// How many refinement rounds have been recorded for a subsystem so far. Used to
+/// drive the every-N-rounds consolidation cadence.
+fn subsystem_round_count(ledger_path: &Path, bundle_name: &str) -> Result<usize> {
+    let ledger = read_refinement_ledger(ledger_path)?;
+    Ok(ledger
+        .subsystems
+        .iter()
+        .find(|subsystem| subsystem.bundle_name == bundle_name)
+        .map(|subsystem| subsystem.rounds.len())
+        .unwrap_or(0))
+}
+
+/// Whether a subsystem satisfies every convergence signal EXCEPT possibly the
+/// zero-contradiction one — i.e. it is on the cusp of the gate. This is the
+/// pre-convergence trigger: run a consolidation pass before letting such a
+/// subsystem converge so redundancy/contradictions are collapsed first (and a
+/// contradiction introduced by the round that would otherwise converge blocks
+/// the gate until resolved).
+fn subsystem_is_convergence_eligible_pending_consolidation(
+    ledger_path: &Path,
+    bundle_name: &str,
+) -> Result<bool> {
+    let ledger = read_refinement_ledger(ledger_path)?;
+    Ok(ledger
+        .subsystems
+        .iter()
+        .find(|subsystem| subsystem.bundle_name == bundle_name)
+        .and_then(convergence_signals)
+        .is_some_and(|signals| {
+            signals.clean_independent_reviewers >= 2
+                && signals.frame_challenge_open_count == 0
+                && signals.survived_re_reviews >= 2
+        }))
+}
+
+/// Maximum number of external relaunches the watchdog performs after an
+/// unclean supervisor exit before giving up on the spec-refinement campaign.
+const SPEC_REFINE_MAX_RELAUNCHES: u32 = 8;
+
+/// Consolidation cadence: the refine loop runs a removal/simplification/
+/// contradiction-resolution pass every this-many recorded rounds (and always
+/// before declaring convergence). Matches the spec's "every few rounds" rule.
+const CONSOLIDATION_EVERY_N_ROUNDS: usize = 3;
+
+/// Whether EVERY subsystem tracked in the ledger has met the convergence gate.
+///
+/// Used by the agentic relaunch watchdog as the campaign's terminal-state probe:
+/// once the ledger reports full convergence, a crashed supervisor is treated as
+/// complete rather than relaunched. Returns `false` if the ledger is missing,
+/// unparseable, or empty (an empty ledger has not converged anything yet).
+pub(crate) fn refinement_ledger_fully_converged(ledger_path: &Path) -> bool {
+    let Ok(ledger) = read_refinement_ledger(ledger_path) else {
+        return false;
+    };
+    !ledger.subsystems.is_empty() && ledger.subsystems.iter().all(subsystem_has_converged)
+}
+
+/// Render the `subagent-spec-refinement.md` driver prompt with campaign vars
+/// substituted. Reuses the shared workflow-file extraction + substitution helpers
+/// from the `ah implement` agentic runtime so both driver prompts stay canonical.
+fn render_spec_refinement_driver_prompt(
+    repo_root: &Path,
+    project_name: &str,
+    ledger_path: &Path,
+    workspace: &Path,
+    agent: &str,
+    pin_agent: bool,
+    domain: RefinementDomain,
+) -> Result<String> {
+    let workflow_path =
+        crate::implement::resolve_workflow_path(repo_root, domain.driver_workflow())?;
+    let raw = std::fs::read_to_string(&workflow_path).with_context(|| {
+        format!(
+            "failed to read refinement driver workflow at {}",
+            workflow_path.display()
+        )
+    })?;
+    let body = crate::implement::extract_workflow_prompt(&raw).ok_or_else(|| {
+        anyhow::anyhow!(
+            "refinement driver workflow {} has no fenced ``` prompt block under `## Prompt`",
+            workflow_path.display()
+        )
+    })?;
+
+    let agent_policy = crate::implement::agent_policy_line(agent, pin_agent);
+    // The shared substitution helper maps `${milestone_file_path}` → the ledger
+    // path and `${workspace}` → the repo. Spec refinement additionally uses
+    // `${project_name}`, which we substitute here before delegating.
+    let body = body.replace("${project_name}", project_name);
+    Ok(crate::implement::substitute_driver_vars(
+        &body,
+        &ledger_path.display().to_string(),
+        &workspace.display().to_string(),
+        agent,
+        &agent_policy,
+    ))
+}
+
+fn all_selected_bundles_converged(
+    ledger_path: &Path,
+    selected_bundles: &[(String, String)],
+) -> Result<bool> {
+    let ledger = read_refinement_ledger(ledger_path)?;
+    Ok(selected_bundles.iter().all(|(bundle_name, _)| {
+        ledger
+            .subsystems
+            .iter()
+            .find(|subsystem| subsystem.bundle_name == *bundle_name)
+            .is_some_and(subsystem_has_converged)
+    }))
+}
+
+fn ensure_subsystem_milestone(
+    ledger: &mut String,
+    bundle_name: &str,
+    bundle_content: &str,
+) -> String {
+    if let Some((milestone_id, _, _)) = find_subsystem_section(ledger, bundle_name) {
+        return milestone_id;
+    }
+
+    let milestone_id = format!("M{}", next_milestone_number(ledger));
+    let files = extract_bundle_files(bundle_content);
+    let key_source_files = if files.is_empty() {
+        "    - (bundle pack did not enumerate source files)\n".to_string()
+    } else {
+        files
+            .iter()
+            .map(|path| {
+                format!(
+                    "    - {} - Included in the subsystem refinement bundle\n",
+                    path
+                )
+            })
+            .collect::<String>()
+    };
+
+    ledger.push_str(&format!(
+        "\n** {milestone_id}: {bundle_name}\n\
+   :PROPERTIES:\n\
+   :status: in_progress\n\
+   :depends_on: M0\n\
+   :subsystem: {bundle_name}\n\
+   :latest_round: 0\n\
+   :latest_reviewers: none\n\
+   :latest_new_must_fix_count: 0\n\
+   :latest_contradictions_introduced: 0\n\
+   :latest_rounds_since_new_must_fix: 0\n\
+   :latest_consolidation_passes: 0\n\
+   :latest_convergence_verdict: pending\n\
+   :END:\n\
+\n\
+*** Deliverables\n\
+    - [ ] Reach convergence for subsystem `{bundle_name}`\n\
+\n\
+*** Verification\n\
+    - test_name: refinement_rounds_recorded_{bundle_slug}\n\
+      description: Durable refinement ledger captures per-round review metrics for subsystem `{bundle_name}`.\n\
+      status: pending\n\
+\n\
+*** Implementation Details\n\
+    Round history for subsystem `{bundle_name}`.\n\
+\n\
+*** Key Source Files\n\
+{key_source_files}\n\
+*** Outstanding Tasks\n\
+    - [ ] Continue refinement rounds until the convergence gate marks this subsystem completed\n",
+        bundle_slug = sanitize_artifact_slug(bundle_name),
+    ));
+    milestone_id
+}
+
+fn append_round_to_subsystem(
+    ledger: &mut String,
+    bundle_name: &str,
+    record: &LedgerRoundRecord,
+) -> Result<()> {
+    let (_, section_start, section_end) = find_subsystem_section(ledger, bundle_name)
+        .ok_or_else(|| anyhow::anyhow!("missing subsystem milestone for bundle {bundle_name}"))?;
+    let section = &ledger[section_start..section_end];
+    let round_number = count_rounds(section) + 1;
+    let rounds_since_new_must_fix = if record.new_must_fix_count > 0 {
+        0
+    } else {
+        last_rounds_since_new_must_fix(section).unwrap_or(0) + 1
+    };
+    let accepted_summaries = if record.accepted_summaries.is_empty() {
+        "     - none\n".to_string()
+    } else {
+        record
+            .accepted_summaries
+            .iter()
+            .map(|summary| format!("     - {}\n", summary))
+            .collect::<String>()
+    };
+    let checkpoint_commit = record.checkpoint_commit.as_deref().unwrap_or("none");
+
+    let round_block = format!(
+        "**** Round {round_number}\n\
+     :PROPERTIES:\n\
+     :reviewers: {reviewers}\n\
+     :new_must_fix_count: {new_must_fix_count}\n\
+     :contradictions_introduced: {contradictions_introduced}\n\
+     :frame_challenge_open_count: {frame_challenge_open_count}\n\
+     :rounds_since_new_must_fix: {rounds_since_new_must_fix}\n\
+     :consolidation_passes: {consolidation_passes}\n\
+     :convergence_verdict: {convergence_verdict}\n\
+     :checkpoint_commit: {checkpoint_commit}\n\
+     :END:\n\
+\n\
+     Accepted finding summaries:\n\
+{accepted_summaries}\n",
+        reviewers = record.reviewers.join(", "),
+        new_must_fix_count = record.new_must_fix_count,
+        contradictions_introduced = record.contradictions_introduced,
+        frame_challenge_open_count = record.frame_challenge_open_count,
+        rounds_since_new_must_fix = rounds_since_new_must_fix,
+        consolidation_passes = record.consolidation_passes,
+        convergence_verdict = record.convergence_verdict,
+    );
+
+    let insert_at = if let Some(relative) = section.find("\n*** Outstanding Tasks") {
+        section_start + relative + 1
+    } else {
+        section_end
+    };
+    ledger.insert_str(insert_at, &round_block);
+    Ok(())
+}
+
+fn refresh_subsystem_progress(ledger: &mut String, bundle_name: &str) -> Result<()> {
+    let (_, section_start, section_end) = find_subsystem_section(ledger, bundle_name)
+        .ok_or_else(|| anyhow::anyhow!("missing subsystem milestone for bundle {bundle_name}"))?;
+    let mut section = ledger[section_start..section_end].to_string();
+    let subsystem = parse_subsystem_from_section(&section)?
+        .ok_or_else(|| anyhow::anyhow!("failed to re-parse subsystem section for {bundle_name}"))?;
+    let latest = subsystem.rounds.last();
+    let converged = subsystem_has_converged(&subsystem);
+    replace_last_property_value(
+        &mut section,
+        ":convergence_verdict:",
+        if converged {
+            "converged"
+        } else {
+            "needs_changes"
+        },
+    );
+
+    replace_property_value(
+        &mut section,
+        ":status:",
+        if converged {
+            "completed"
+        } else {
+            "in_progress"
+        },
+    );
+    replace_property_value(
+        &mut section,
+        ":latest_round:",
+        &latest
+            .map(|round| round.round_number.to_string())
+            .unwrap_or_else(|| "0".to_string()),
+    );
+    replace_property_value(
+        &mut section,
+        ":latest_reviewers:",
+        &latest
+            .map(|round| {
+                if round.reviewers.is_empty() {
+                    "none".to_string()
+                } else {
+                    round.reviewers.join(", ")
+                }
+            })
+            .unwrap_or_else(|| "none".to_string()),
+    );
+    replace_property_value(
+        &mut section,
+        ":latest_new_must_fix_count:",
+        &latest
+            .map(|round| round.new_must_fix_count.to_string())
+            .unwrap_or_else(|| "0".to_string()),
+    );
+    replace_property_value(
+        &mut section,
+        ":latest_contradictions_introduced:",
+        &latest
+            .map(|round| round.contradictions_introduced.to_string())
+            .unwrap_or_else(|| "0".to_string()),
+    );
+    replace_property_value(
+        &mut section,
+        ":latest_rounds_since_new_must_fix:",
+        &latest
+            .map(|round| round.rounds_since_new_must_fix.to_string())
+            .unwrap_or_else(|| "0".to_string()),
+    );
+    replace_property_value(
+        &mut section,
+        ":latest_consolidation_passes:",
+        &latest
+            .map(|round| round.consolidation_passes.to_string())
+            .unwrap_or_else(|| "0".to_string()),
+    );
+    replace_property_value(
+        &mut section,
+        ":latest_convergence_verdict:",
+        if converged {
+            "converged"
+        } else {
+            latest.map(|round| round.convergence_verdict.as_str()).unwrap_or("pending")
+        },
+    );
+    replace_checkbox_line(
+        &mut section,
+        &format!("Reach convergence for subsystem `{bundle_name}`"),
+        converged,
+    );
+    replace_checkbox_line(
+        &mut section,
+        "Continue refinement rounds until the convergence gate marks this subsystem completed",
+        converged,
+    );
+
+    ledger.replace_range(section_start..section_end, &section);
+    Ok(())
+}
+
+fn refresh_ledger_progress(ledger: &mut String) -> Result<()> {
+    let parsed = parse_refinement_ledger(ledger)?;
+    let tracked_subsystems = parsed.subsystems;
+    let has_round_history = tracked_subsystems.iter().any(|subsystem| !subsystem.rounds.is_empty());
+    let first_open =
+        tracked_subsystems.iter().find(|subsystem| !subsystem_has_converged(subsystem));
+
+    replace_property_value(
+        ledger,
+        ":status:",
+        if !tracked_subsystems.is_empty() && tracked_subsystems.iter().all(subsystem_has_converged)
+        {
+            "completed"
+        } else {
+            "in_progress"
+        },
+    );
+    replace_property_value(
+        ledger,
+        ":next_steps:",
+        &if tracked_subsystems.is_empty() {
+            "Run the first refinement round and create subsystem milestones in this ledger"
+                .to_string()
+        } else {
+            let remaining = tracked_subsystems
+                .iter()
+                .filter(|subsystem| !subsystem_has_converged(subsystem))
+                .map(|subsystem| subsystem.bundle_name.clone())
+                .collect::<Vec<_>>();
+            if remaining.is_empty() {
+                "All tracked subsystems converged; refinement ledger is complete.".to_string()
+            } else {
+                format!(
+                    "Continue refinement for subsystem(s): {}",
+                    remaining.join(", ")
+                )
+            }
+        },
+    );
+    if let Some(active) = first_open {
+        replace_property_value(ledger, ":current_milestone:", &active.milestone_id);
+    }
+
+    refresh_bootstrap_milestone(ledger, !tracked_subsystems.is_empty(), has_round_history);
+    Ok(())
+}
+
+fn refresh_document_metadata(ledger: &mut String, current_milestone: &str) {
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    replace_property_value(ledger, ":last_updated:", &today);
+    replace_property_value(ledger, ":current_milestone:", current_milestone);
+}
+
+fn refresh_bootstrap_milestone(ledger: &mut String, has_subsystems: bool, has_round_history: bool) {
+    let Some(section_start) = ledger.find("** M0: Initial refinement bootstrap") else {
+        return;
+    };
+    let section_end = ledger[section_start + 1..]
+        .find("\n** ")
+        .map(|offset| section_start + 1 + offset)
+        .unwrap_or_else(|| ledger.len());
+    let mut section = ledger[section_start..section_end].to_string();
+
+    replace_property_value(
+        &mut section,
+        ":status:",
+        if has_subsystems && has_round_history {
+            "completed"
+        } else {
+            "in_progress"
+        },
+    );
+    replace_checkbox_line(
+        &mut section,
+        "Run the first refinement round",
+        has_round_history,
+    );
+    replace_checkbox_line(
+        &mut section,
+        "Create tracked subsystem milestones in this ledger",
+        has_subsystems,
+    );
+    replace_checkbox_line(
+        &mut section,
+        "Start subsystem review rounds and persist them here",
+        has_subsystems && has_round_history,
+    );
+    replace_verification_status(
+        &mut section,
+        "refinement_ledger_bootstrap_created",
+        if has_subsystems { "passing" } else { "pending" },
+    );
+
+    ledger.replace_range(section_start..section_end, &section);
+}
+
+fn replace_property_value(ledger: &mut String, property: &str, value: &str) {
+    if let Some(line_start) = ledger.find(property) {
+        let line_end = ledger[line_start..]
+            .find('\n')
+            .map(|offset| line_start + offset)
+            .unwrap_or_else(|| ledger.len());
+        ledger.replace_range(line_start..line_end, &format!("{property} {value}"));
+    }
+}
+
+fn replace_last_property_value(section: &mut String, property: &str, value: &str) {
+    if let Some(line_start) = section.rfind(property) {
+        let line_end = section[line_start..]
+            .find('\n')
+            .map(|offset| line_start + offset)
+            .unwrap_or_else(|| section.len());
+        section.replace_range(line_start..line_end, &format!("{property} {value}"));
+    }
+}
+
+fn replace_checkbox_line(ledger: &mut String, line_suffix: &str, completed: bool) {
+    let target = format!("- [ ] {line_suffix}");
+    let replacement = format!("- [{}] {line_suffix}", if completed { "x" } else { " " });
+    if let Some(line_start) = ledger.find(&target) {
+        let line_end = ledger[line_start..]
+            .find('\n')
+            .map(|offset| line_start + offset)
+            .unwrap_or_else(|| ledger.len());
+        ledger.replace_range(line_start..line_end, &replacement);
+        return;
+    }
+
+    let target = format!("- [x] {line_suffix}");
+    let replacement = format!("- [{}] {line_suffix}", if completed { "x" } else { " " });
+    if let Some(line_start) = ledger.find(&target) {
+        let line_end = ledger[line_start..]
+            .find('\n')
+            .map(|offset| line_start + offset)
+            .unwrap_or_else(|| ledger.len());
+        ledger.replace_range(line_start..line_end, &replacement);
+    }
+}
+
+fn replace_verification_status(section: &mut String, test_name: &str, status: &str) {
+    let needle = format!("test_name: {test_name}");
+    let Some(test_pos) = section.find(&needle) else {
+        return;
+    };
+    let tail = &section[test_pos..];
+    let Some(status_rel) = tail.find("\n      status: ") else {
+        return;
+    };
+    let line_start = test_pos + status_rel + 1;
+    let line_end = section[line_start..]
+        .find('\n')
+        .map(|offset| line_start + offset)
+        .unwrap_or_else(|| section.len());
+    section.replace_range(line_start..line_end, &format!("      status: {status}"));
+}
+
+fn find_subsystem_section(ledger: &str, bundle_name: &str) -> Option<(String, usize, usize)> {
+    let needle = format!(":subsystem: {bundle_name}");
+    let property_pos = ledger.find(&needle)?;
+    let section_start = ledger[..property_pos].rfind("\n** ")? + 1;
+    let section_end = ledger[property_pos..]
+        .find("\n** ")
+        .map(|offset| property_pos + offset)
+        .unwrap_or(ledger.len());
+    let heading_end = ledger[section_start..]
+        .find('\n')
+        .map(|offset| section_start + offset)
+        .unwrap_or(ledger.len());
+    let heading = &ledger[section_start..heading_end];
+    let milestone_id = heading
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("M?")
+        .trim_end_matches(':')
+        .to_string();
+    Some((milestone_id, section_start, section_end))
+}
+
+fn parse_refinement_ledger(content: &str) -> Result<RefinementLedger> {
+    let mut subsystems = Vec::new();
+    for section in milestone_sections(content) {
+        let Some(subsystem) = parse_subsystem_from_section(section)? else {
+            continue;
+        };
+        subsystems.push(subsystem);
+    }
+    Ok(RefinementLedger { subsystems })
+}
+
+fn milestone_sections(content: &str) -> Vec<&str> {
+    let mut sections = Vec::new();
+    let mut current_start = None;
+
+    for (offset, _) in content.match_indices("\n** M") {
+        if let Some(start) = current_start.replace(offset + 1) {
+            sections.push(&content[start..offset + 1]);
+        }
+    }
+
+    if let Some(start) = current_start {
+        sections.push(&content[start..]);
+    }
+
+    sections
+}
+
+fn parse_subsystem_from_section(section: &str) -> Result<Option<RefinementSubsystem>> {
+    let heading_line = section.lines().next().unwrap_or_default();
+    let heading = heading_line.trim_start();
+    let Some(rest) = heading.strip_prefix("** M") else {
+        return Ok(None);
+    };
+    let Some((id_part, _title_part)) = rest.split_once(':') else {
+        anyhow::bail!("malformed subsystem milestone heading: {heading_line}");
+    };
+    let milestone_id = format!("M{}", id_part.trim());
+    let Some(subsystem_name) = property_value(section, ":subsystem:") else {
+        return Ok(None);
+    };
+    let status = property_value(section, ":status:").unwrap_or_else(|| "planned".to_string());
+    let rounds = parse_recorded_rounds(section)?;
+
+    Ok(Some(RefinementSubsystem {
+        milestone_id,
+        bundle_name: subsystem_name,
+        status,
+        rounds,
+    }))
+}
+
+fn parse_recorded_rounds(section: &str) -> Result<Vec<RecordedLedgerRound>> {
+    let mut rounds = Vec::new();
+    let mut current_start = None;
+
+    for (offset, _) in section.match_indices("\n**** Round ") {
+        if let Some(start) = current_start.replace(offset + 1) {
+            rounds.push(parse_recorded_round(&section[start..offset + 1])?);
+        }
+    }
+
+    if let Some(start) = current_start {
+        rounds.push(parse_recorded_round(&section[start..])?);
+    }
+
+    Ok(rounds)
+}
+
+fn parse_recorded_round(section: &str) -> Result<RecordedLedgerRound> {
+    let heading_line = section.lines().next().unwrap_or_default();
+    let round_number = heading_line
+        .trim_start()
+        .strip_prefix("**** Round ")
+        .ok_or_else(|| anyhow::anyhow!("malformed round heading: {heading_line}"))?
+        .trim()
+        .parse::<usize>()
+        .with_context(|| format!("invalid round number in heading: {heading_line}"))?;
+    let reviewers = property_value(section, ":reviewers:")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+
+    Ok(RecordedLedgerRound {
+        round_number,
+        reviewers,
+        new_must_fix_count: numeric_property_value(section, ":new_must_fix_count:")?,
+        contradictions_introduced: numeric_property_value(section, ":contradictions_introduced:")?,
+        frame_challenge_open_count: numeric_property_value(
+            section,
+            ":frame_challenge_open_count:",
+        )?,
+        rounds_since_new_must_fix: numeric_property_value(section, ":rounds_since_new_must_fix:")?,
+        consolidation_passes: numeric_property_value(section, ":consolidation_passes:")?,
+        convergence_verdict: property_value(section, ":convergence_verdict:")
+            .unwrap_or_else(|| "needs_changes".to_string()),
+        checkpoint_commit: property_value(section, ":checkpoint_commit:")
+            .and_then(|value| (value != "none").then_some(value)),
+        accepted_summaries: parse_accepted_summaries(section),
+    })
+}
+
+fn property_value(section: &str, key: &str) -> Option<String> {
+    section.lines().find_map(|line| {
+        line.trim_start().strip_prefix(key).map(str::trim).map(ToString::to_string)
+    })
+}
+
+fn numeric_property_value(section: &str, key: &str) -> Result<usize> {
+    let value = property_value(section, key)
+        .ok_or_else(|| anyhow::anyhow!("missing property {key} in refinement ledger round"))?;
+    value
+        .parse::<usize>()
+        .with_context(|| format!("invalid numeric value for {key}: {value}"))
+}
+
+fn parse_accepted_summaries(section: &str) -> Vec<String> {
+    let Some((_, tail)) = section.split_once("Accepted finding summaries:\n") else {
+        return Vec::new();
+    };
+
+    tail.lines()
+        .take_while(|line| {
+            let trimmed = line.trim_start();
+            !trimmed.starts_with("**** ")
+                && !trimmed.starts_with("*** ")
+                && !trimmed.starts_with("** ")
+                && !trimmed.starts_with(":PROPERTIES:")
+        })
+        .filter_map(|line| line.trim_start().strip_prefix("- ").map(str::trim))
+        .filter(|summary| *summary != "none")
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn next_milestone_number(ledger: &str) -> usize {
+    ledger
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim_start();
+            let rest = trimmed.strip_prefix("** M")?;
+            rest.split(':').next()?.parse::<usize>().ok()
+        })
+        .max()
+        .map_or(0, |max_id| max_id + 1)
+}
+
+fn extract_bundle_files(bundle_content: &str) -> Vec<String> {
+    bundle_content
+        .lines()
+        .filter_map(|line| line.strip_prefix("# File: ").map(|value| value.trim().to_string()))
+        .collect()
+}
+
+fn count_rounds(section: &str) -> usize {
+    section
+        .lines()
+        .filter(|line| line.trim_start().starts_with("**** Round "))
+        .count()
+}
+
+fn last_rounds_since_new_must_fix(section: &str) -> Option<usize> {
+    section
+        .lines()
+        .filter_map(|line| {
+            line.trim_start()
+                .strip_prefix(":rounds_since_new_must_fix: ")
+                .and_then(|value| value.parse::<usize>().ok())
+        })
+        .next_back()
+}
+
+fn convergence_signals(subsystem: &RefinementSubsystem) -> Option<ConvergenceSignals> {
+    let latest = subsystem.rounds.last()?;
+    let clean_independent_reviewers = if latest.new_must_fix_count == 0 {
+        latest.reviewers.iter().collect::<BTreeSet<_>>().len()
+    } else {
+        0
+    };
+    let survived_re_reviews = if latest.new_must_fix_count == 0 {
+        subsystem
+            .rounds
+            .iter()
+            .rev()
+            .take_while(|round| round.new_must_fix_count == 0)
+            .count()
+    } else {
+        0
+    };
+    Some(ConvergenceSignals {
+        clean_independent_reviewers,
+        contradictions_introduced: latest.contradictions_introduced,
+        frame_challenge_open_count: latest.frame_challenge_open_count,
+        survived_re_reviews,
+    })
+}
+
+fn subsystem_has_converged(subsystem: &RefinementSubsystem) -> bool {
+    let Some(signals) = convergence_signals(subsystem) else {
+        return false;
+    };
+    signals.clean_independent_reviewers >= 2
+        && signals.contradictions_introduced == 0
+        && signals.frame_challenge_open_count == 0
+        && signals.survived_re_reviews >= 2
+}
+
+fn render_refinement_status(
+    ledger_path: &Path,
+    ledger: &RefinementLedger,
+    bundle_glob: Option<&str>,
+    domain: RefinementDomain,
+) -> String {
+    let filtered = ledger
+        .subsystems
+        .iter()
+        .filter(|subsystem| {
+            bundle_glob.is_none_or(|glob| bundle_matches(glob, &subsystem.bundle_name))
+        })
+        .collect::<Vec<_>>();
+
+    // The underlying ledger fields are domain-agnostic; only the column labels
+    // change so the completeness view reads in research vocabulary (features-added,
+    // rounds-since-new-feature, completeness) while the spec view keeps its
+    // soundness vocabulary. The mapping is exact: feature-gap ↔ must-fix,
+    // completeness ↔ convergence.
+    let (new_col, since_col, verdict_col) = match domain {
+        RefinementDomain::Spec => ("NewMustFix", "RoundsSinceNewMustFix", "Convergence"),
+        RefinementDomain::Research => ("FeaturesAdded", "RoundsSinceNewFeature", "Completeness"),
+    };
+
+    let mut output = String::new();
+    output.push_str(&format!("Refinement ledger: {}\n", ledger_path.display()));
+    output.push_str(&format!(
+        "{:<8} {:<12} {:<20} {:<14} {:<18} {:<24} {}\n",
+        "ID", "Status", "Subsystem", new_col, "Contradictions", since_col, verdict_col
+    ));
+    output.push_str(&format!("{}\n", "-".repeat(115)));
+
+    for subsystem in filtered {
+        let latest = subsystem.rounds.last();
+        let new_must_fix = latest
+            .map(|round| round.new_must_fix_count.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let contradictions = latest
+            .map(|round| round.contradictions_introduced.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let rounds_since = latest
+            .map(|round| round.rounds_since_new_must_fix.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let convergence = if subsystem_has_converged(subsystem) {
+            "converged"
+        } else {
+            latest.map(|round| round.convergence_verdict.as_str()).unwrap_or("pending")
+        };
+        output.push_str(&format!(
+            "{:<8} {:<12} {:<20} {:<14} {:<18} {:<24} {}\n",
+            subsystem.milestone_id,
+            subsystem.status,
+            subsystem.bundle_name,
+            new_must_fix,
+            contradictions,
+            rounds_since,
+            convergence
+        ));
+    }
+
+    output.trim_end().to_string()
+}
+
+fn bundle_matches(glob: &str, bundle_name: &str) -> bool {
+    if glob == "*" {
+        return true;
+    }
+    if let Some((prefix, suffix)) = glob.split_once('*') {
+        return bundle_name.starts_with(prefix) && bundle_name.ends_with(suffix);
+    }
+    bundle_name == glob
 }
 
 fn default_git_commit(repo: &Path, message: &str, paths: &[&Path]) -> Result<String> {
@@ -1614,6 +3446,130 @@ fn default_git_commit(repo: &Path, message: &str, paths: &[&Path]) -> Result<Str
         .context("git rev-parse HEAD output is not valid UTF-8")?
         .trim()
         .to_string())
+}
+
+// =============================================================================
+// Single-source-of-truth contradiction detection (M6)
+// =============================================================================
+//
+// "Single source of truth" here means: every declared *value assignment*
+// (a named authority/limit/mode/schema fact) is stated exactly once across a
+// subsystem's documents. A **contradiction** is one normalized key that is
+// assigned two or more mutually-exclusive values. This is the concrete failure
+// mode the spec calls out (`specs/Public/Spec-Writing.md § "Consolidation is not
+// optional"`): a seat charge specified in two mutually-exclusive Stripe modes,
+// the same authority defined in two places, one control-log table defined twice
+// with incompatible schemas.
+//
+// A value assignment is any line of the shape `KEY: VALUE`, `KEY = VALUE`, or a
+// bulleted/bold variant (`- **KEY**: VALUE`, `- KEY = VALUE`). Keys and values
+// are normalized (case/whitespace-folded, markdown emphasis stripped) so the
+// same fact stated with cosmetic differences is *not* a false contradiction —
+// only genuinely different values collide.
+
+/// One normalized `key -> value` assertion parsed from a spec document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SourceOfTruthAssignment {
+    key: String,
+    value: String,
+}
+
+/// Parse all `key: value` / `key = value` value-assignments from one document's
+/// text, normalizing keys and values so cosmetic differences do not register as
+/// contradictions. Prose sentences (which merely *contain* a colon) are excluded
+/// by requiring a short, identifier-like key with no sentence punctuation.
+fn parse_source_of_truth_assignments(text: &str) -> Vec<SourceOfTruthAssignment> {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        // Strip leading list markers and bold/emphasis so `- **Seat charge**: X`
+        // and `Seat charge: X` normalize to the same key.
+        let line = raw
+            .trim()
+            .trim_start_matches(['-', '*', '+', '#'])
+            .trim()
+            .trim_start_matches('`')
+            .trim();
+        // Prefer `:` but accept `=` when there is no colon on the line.
+        let (key_raw, value_raw) = match line.split_once(':') {
+            Some(parts) => parts,
+            None => match line.split_once('=') {
+                Some(parts) => parts,
+                None => continue,
+            },
+        };
+        let key = normalize_sot_key(key_raw);
+        let value = normalize_sot_value(value_raw);
+        // A genuine assignment has a compact identifier-like key and a
+        // non-empty value. Reject prose: keys with sentence-like length or
+        // trailing sentence punctuation are ignored.
+        if key.is_empty() || value.is_empty() {
+            continue;
+        }
+        if key.split_whitespace().count() > 4 {
+            continue;
+        }
+        if key_raw.contains(['.', '!', '?']) {
+            continue;
+        }
+        out.push(SourceOfTruthAssignment { key, value });
+    }
+    out
+}
+
+fn normalize_sot_key(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace() || *c == '-' || *c == '_')
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn normalize_sot_value(raw: &str) -> String {
+    raw.trim()
+        .trim_matches(['`', '"', '\'', '.', '*', ' '])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+/// The set of normalized keys that are assigned two-or-more distinct values
+/// across the supplied document texts. This is the "not a single source of
+/// truth" set — every key here is an internal contradiction.
+fn contradictory_keys(documents: &[String]) -> BTreeSet<String> {
+    let mut values_by_key: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for doc in documents {
+        for assignment in parse_source_of_truth_assignments(doc) {
+            values_by_key.entry(assignment.key).or_default().insert(assignment.value);
+        }
+    }
+    values_by_key
+        .into_iter()
+        .filter_map(|(key, values)| (values.len() >= 2).then_some(key))
+        .collect()
+}
+
+/// Pure arithmetic core of the contradiction checker: how many keys became
+/// contradictory *because of this round*. A regression is a key that is a
+/// contradiction AFTER the round but was NOT one BEFORE — pre-existing
+/// contradictions are not re-counted, and resolving a contradiction never counts
+/// as introducing one.
+fn newly_introduced_contradictions(before: &BTreeSet<String>, after: &BTreeSet<String>) -> usize {
+    after.difference(before).count()
+}
+
+/// Snapshot the current contradictory-key set for the documents a subsystem
+/// bundle names. Reads the on-disk docs (post-apply state) so the checker sees
+/// exactly what a round wrote. Unreadable/missing docs are skipped.
+fn subsystem_contradictory_keys(project_dir: &Path, topic: &BundleTopic) -> BTreeSet<String> {
+    let documents = topic
+        .files
+        .iter()
+        .filter_map(|file| std::fs::read_to_string(project_dir.join(file)).ok())
+        .collect::<Vec<_>>();
+    contradictory_keys(&documents)
 }
 
 // =============================================================================
@@ -1661,11 +3617,497 @@ mod tests {
 
     #[test]
     fn test_initial_refinement_ledger_contains_project_metadata() {
-        let ledger = initial_refinement_ledger("my-project", Path::new("specs/my-project"));
+        let ledger = initial_refinement_ledger(
+            "my-project",
+            Path::new("specs/my-project"),
+            RefinementDomain::Spec,
+        );
         assert!(ledger.contains("Spec Refinement Ledger"));
         assert!(ledger.contains(":project: my-project"));
         assert!(ledger.contains(":spec_dir: specs/my-project"));
         assert!(ledger.contains("ah spec refine"));
+    }
+
+    #[test]
+    fn test_record_round_in_ledger_creates_parseable_subsystem_milestone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ledger_path = tmp.path().join("demo.milestones.org");
+        std::fs::write(
+            &ledger_path,
+            initial_refinement_ledger("demo", Path::new("specs/demo"), RefinementDomain::Spec),
+        )
+        .unwrap();
+
+        record_round_in_ledger(
+            &ledger_path,
+            "payments",
+            "# File: Architecture.md\n\n# Architecture\n\n# File: API.md\n\n# API\n",
+            &LedgerRoundRecord {
+                reviewers: vec!["mock:security".to_string(), "mock:sre".to_string()],
+                new_must_fix_count: 2,
+                contradictions_introduced: 0,
+                frame_challenge_open_count: 0,
+                consolidation_passes: 1,
+                convergence_verdict: "needs_changes".to_string(),
+                checkpoint_commit: Some("abc123".to_string()),
+                accepted_summaries: vec![
+                    "Bound retries around remote dependencies.".to_string(),
+                    "Define an idempotency contract for payment retries.".to_string(),
+                ],
+            },
+        )
+        .unwrap();
+
+        let ledger = std::fs::read_to_string(&ledger_path).unwrap();
+        let milestones = crate::milestone::parse_milestones(&ledger);
+        let payments = milestones
+            .iter()
+            .find(|milestone| milestone.id == "M1")
+            .expect("payments milestone should be parseable");
+
+        assert!(ledger.contains("** M1: payments"));
+        assert!(ledger.contains(":subsystem: payments"));
+        assert!(ledger.contains("**** Round 1"));
+        assert!(ledger.contains(":new_must_fix_count: 2"));
+        assert!(ledger.contains(":rounds_since_new_must_fix: 0"));
+        assert!(ledger.contains(":convergence_verdict: needs_changes"));
+        assert!(ledger.contains(":latest_round: 1"));
+        assert!(ledger.contains(":latest_reviewers: mock:security, mock:sre"));
+        assert!(ledger.contains(":latest_new_must_fix_count: 2"));
+        assert!(ledger.contains(":latest_rounds_since_new_must_fix: 0"));
+        assert!(ledger.contains(":latest_convergence_verdict: needs_changes"));
+        assert!(ledger.contains("Architecture.md - Included in the subsystem refinement bundle"));
+        assert!(ledger.contains("** M0: Initial refinement bootstrap"));
+        assert!(ledger.contains(":status: completed"));
+        assert!(ledger.contains("- [x] Run the first refinement round"));
+        assert!(ledger.contains("- [x] Create tracked subsystem milestones in this ledger"));
+        assert_eq!(payments.status, "in_progress");
+    }
+
+    #[test]
+    fn test_record_round_in_ledger_reuses_subsystem_and_marks_converged_completed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ledger_path = tmp.path().join("demo.milestones.org");
+        std::fs::write(
+            &ledger_path,
+            initial_refinement_ledger("demo", Path::new("specs/demo"), RefinementDomain::Spec),
+        )
+        .unwrap();
+
+        let bundle_content = "# File: Architecture.md\n\n# Architecture\n";
+
+        record_round_in_ledger(
+            &ledger_path,
+            "core",
+            bundle_content,
+            &LedgerRoundRecord {
+                reviewers: vec!["mock:security".to_string(), "mock:sre".to_string()],
+                new_must_fix_count: 1,
+                contradictions_introduced: 0,
+                frame_challenge_open_count: 0,
+                consolidation_passes: 1,
+                convergence_verdict: "needs_changes".to_string(),
+                checkpoint_commit: Some("deadbeef".to_string()),
+                accepted_summaries: vec!["Add retry budgets.".to_string()],
+            },
+        )
+        .unwrap();
+
+        record_round_in_ledger(
+            &ledger_path,
+            "core",
+            bundle_content,
+            &LedgerRoundRecord {
+                reviewers: vec!["mock:security".to_string(), "mock:sre".to_string()],
+                new_must_fix_count: 0,
+                contradictions_introduced: 0,
+                frame_challenge_open_count: 0,
+                consolidation_passes: 1,
+                convergence_verdict: "converged".to_string(),
+                checkpoint_commit: None,
+                accepted_summaries: Vec::new(),
+            },
+        )
+        .unwrap();
+        record_round_in_ledger(
+            &ledger_path,
+            "core",
+            bundle_content,
+            &LedgerRoundRecord {
+                reviewers: vec!["mock:security".to_string(), "mock:sre".to_string()],
+                new_must_fix_count: 0,
+                contradictions_introduced: 0,
+                frame_challenge_open_count: 0,
+                consolidation_passes: 1,
+                convergence_verdict: "converged".to_string(),
+                checkpoint_commit: None,
+                accepted_summaries: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let ledger = std::fs::read_to_string(&ledger_path).unwrap();
+        let milestones = crate::milestone::parse_milestones(&ledger);
+        let core = milestones
+            .iter()
+            .find(|milestone| milestone.id == "M1")
+            .expect("core milestone should be parseable");
+
+        assert_eq!(ledger.matches("** M1: core").count(), 1);
+        assert!(ledger.contains("**** Round 3"));
+        assert!(ledger.contains(":rounds_since_new_must_fix: 2"));
+        assert!(ledger.contains(":convergence_verdict: converged"));
+        assert!(ledger.contains(":latest_round: 3"));
+        assert!(ledger.contains(":latest_new_must_fix_count: 0"));
+        assert!(ledger.contains(":latest_rounds_since_new_must_fix: 2"));
+        assert!(ledger.contains(":latest_convergence_verdict: converged"));
+        assert!(ledger.contains(":checkpoint_commit: none"));
+        assert!(ledger.contains(":current_milestone: M1"));
+        assert!(ledger.contains(
+            ":next_steps: All tracked subsystems converged; refinement ledger is complete."
+        ));
+        assert!(ledger.contains("- [x] Reach convergence for subsystem `core`"));
+        assert_eq!(core.status, "completed");
+    }
+
+    #[test]
+    fn test_read_refinement_ledger_preserves_round_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ledger_path = tmp.path().join("demo.milestones.org");
+        std::fs::write(
+            &ledger_path,
+            initial_refinement_ledger("demo", Path::new("specs/demo"), RefinementDomain::Spec),
+        )
+        .unwrap();
+
+        let bundle_content = "# File: Architecture.md\n\n# Architecture\n";
+
+        record_round_in_ledger(
+            &ledger_path,
+            "core",
+            bundle_content,
+            &LedgerRoundRecord {
+                reviewers: vec!["mock:security".to_string(), "mock:sre".to_string()],
+                new_must_fix_count: 2,
+                contradictions_introduced: 1,
+                frame_challenge_open_count: 0,
+                consolidation_passes: 2,
+                convergence_verdict: "needs_changes".to_string(),
+                checkpoint_commit: Some("deadbeef".to_string()),
+                accepted_summaries: vec![
+                    "Add retry budgets.".to_string(),
+                    "Define a single timeout authority.".to_string(),
+                ],
+            },
+        )
+        .unwrap();
+
+        record_round_in_ledger(
+            &ledger_path,
+            "core",
+            bundle_content,
+            &LedgerRoundRecord {
+                reviewers: vec!["mock:security".to_string(), "mock:sre".to_string()],
+                new_must_fix_count: 0,
+                contradictions_introduced: 0,
+                frame_challenge_open_count: 0,
+                consolidation_passes: 1,
+                convergence_verdict: "converged".to_string(),
+                checkpoint_commit: None,
+                accepted_summaries: Vec::new(),
+            },
+        )
+        .unwrap();
+        record_round_in_ledger(
+            &ledger_path,
+            "core",
+            bundle_content,
+            &LedgerRoundRecord {
+                reviewers: vec!["mock:security".to_string(), "mock:sre".to_string()],
+                new_must_fix_count: 0,
+                contradictions_introduced: 0,
+                frame_challenge_open_count: 0,
+                consolidation_passes: 1,
+                convergence_verdict: "converged".to_string(),
+                checkpoint_commit: None,
+                accepted_summaries: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let ledger = read_refinement_ledger(&ledger_path).unwrap();
+        assert_eq!(ledger.subsystems.len(), 1);
+
+        let subsystem = &ledger.subsystems[0];
+        assert_eq!(subsystem.milestone_id, "M1");
+        assert_eq!(subsystem.bundle_name, "core");
+        assert_eq!(subsystem.status, "completed");
+        assert_eq!(subsystem.rounds.len(), 3);
+
+        let first_round = &subsystem.rounds[0];
+        assert_eq!(first_round.round_number, 1);
+        assert_eq!(first_round.reviewers, vec!["mock:security", "mock:sre"]);
+        assert_eq!(first_round.new_must_fix_count, 2);
+        assert_eq!(first_round.contradictions_introduced, 1);
+        assert_eq!(first_round.frame_challenge_open_count, 0);
+        assert_eq!(first_round.rounds_since_new_must_fix, 0);
+        assert_eq!(first_round.consolidation_passes, 2);
+        assert_eq!(first_round.convergence_verdict, "needs_changes");
+        assert_eq!(first_round.checkpoint_commit.as_deref(), Some("deadbeef"));
+        assert_eq!(
+            first_round.accepted_summaries,
+            vec!["Add retry budgets.", "Define a single timeout authority."]
+        );
+
+        let second_round = &subsystem.rounds[1];
+        assert_eq!(second_round.round_number, 2);
+        assert_eq!(second_round.new_must_fix_count, 0);
+        assert_eq!(second_round.contradictions_introduced, 0);
+        assert_eq!(second_round.frame_challenge_open_count, 0);
+        assert_eq!(second_round.rounds_since_new_must_fix, 1);
+        assert_eq!(second_round.consolidation_passes, 1);
+        assert_eq!(second_round.convergence_verdict, "needs_changes");
+        assert_eq!(second_round.checkpoint_commit, None);
+        assert!(second_round.accepted_summaries.is_empty());
+
+        let third_round = &subsystem.rounds[2];
+        assert_eq!(third_round.round_number, 3);
+        assert_eq!(third_round.new_must_fix_count, 0);
+        assert_eq!(third_round.contradictions_introduced, 0);
+        assert_eq!(third_round.frame_challenge_open_count, 0);
+        assert_eq!(third_round.rounds_since_new_must_fix, 2);
+        assert_eq!(third_round.consolidation_passes, 1);
+        assert_eq!(third_round.convergence_verdict, "converged");
+        assert_eq!(third_round.checkpoint_commit, None);
+        assert!(third_round.accepted_summaries.is_empty());
+    }
+
+    #[test]
+    fn test_convergence_requires_all_four_signals() {
+        let must_fix_round = RecordedLedgerRound {
+            round_number: 1,
+            reviewers: vec!["mock:security".to_string(), "mock:sre".to_string()],
+            new_must_fix_count: 1,
+            contradictions_introduced: 0,
+            frame_challenge_open_count: 0,
+            rounds_since_new_must_fix: 0,
+            consolidation_passes: 1,
+            convergence_verdict: "needs_changes".to_string(),
+            checkpoint_commit: Some("abc123".to_string()),
+            accepted_summaries: vec!["Add retry budgets.".to_string()],
+        };
+        let clean_round = RecordedLedgerRound {
+            round_number: 2,
+            reviewers: vec!["mock:security".to_string(), "mock:sre".to_string()],
+            new_must_fix_count: 0,
+            contradictions_introduced: 0,
+            frame_challenge_open_count: 0,
+            rounds_since_new_must_fix: 1,
+            consolidation_passes: 1,
+            convergence_verdict: "needs_changes".to_string(),
+            checkpoint_commit: None,
+            accepted_summaries: Vec::new(),
+        };
+        let converged = RefinementSubsystem {
+            milestone_id: "M1".to_string(),
+            bundle_name: "core".to_string(),
+            status: "completed".to_string(),
+            rounds: vec![
+                must_fix_round.clone(),
+                clean_round.clone(),
+                RecordedLedgerRound {
+                    round_number: 3,
+                    rounds_since_new_must_fix: 2,
+                    ..clean_round.clone()
+                },
+            ],
+        };
+        assert!(subsystem_has_converged(&converged));
+
+        let cases = [
+            (
+                "latest clean round must have at least two distinct reviewers",
+                RefinementSubsystem {
+                    rounds: vec![
+                        must_fix_round.clone(),
+                        clean_round.clone(),
+                        RecordedLedgerRound {
+                            round_number: 3,
+                            reviewers: vec!["mock:security".to_string()],
+                            rounds_since_new_must_fix: 2,
+                            ..clean_round.clone()
+                        },
+                    ],
+                    ..converged.clone()
+                },
+            ),
+            (
+                "latest round must not introduce contradictions",
+                RefinementSubsystem {
+                    rounds: vec![
+                        must_fix_round.clone(),
+                        clean_round.clone(),
+                        RecordedLedgerRound {
+                            round_number: 3,
+                            contradictions_introduced: 1,
+                            rounds_since_new_must_fix: 2,
+                            ..clean_round.clone()
+                        },
+                    ],
+                    ..converged.clone()
+                },
+            ),
+            (
+                "frame challenge lens must be empty on the latest round",
+                RefinementSubsystem {
+                    rounds: vec![
+                        must_fix_round.clone(),
+                        clean_round.clone(),
+                        RecordedLedgerRound {
+                            round_number: 3,
+                            frame_challenge_open_count: 1,
+                            rounds_since_new_must_fix: 2,
+                            ..clean_round.clone()
+                        },
+                    ],
+                    ..converged.clone()
+                },
+            ),
+            (
+                "at least two clean re-reviews must survive after the last must-fix round",
+                RefinementSubsystem {
+                    rounds: vec![must_fix_round.clone(), clean_round.clone()],
+                    ..converged.clone()
+                },
+            ),
+            (
+                "stored counters alone cannot manufacture convergence without the clean history",
+                RefinementSubsystem {
+                    rounds: vec![RecordedLedgerRound {
+                        round_number: 1,
+                        rounds_since_new_must_fix: 2,
+                        ..clean_round.clone()
+                    }],
+                    ..converged.clone()
+                },
+            ),
+            (
+                "a fresh must-fix round resets convergence immediately",
+                RefinementSubsystem {
+                    rounds: vec![
+                        must_fix_round.clone(),
+                        RecordedLedgerRound {
+                            round_number: 2,
+                            rounds_since_new_must_fix: 1,
+                            ..clean_round.clone()
+                        },
+                        RecordedLedgerRound {
+                            round_number: 3,
+                            new_must_fix_count: 1,
+                            rounds_since_new_must_fix: 0,
+                            ..must_fix_round.clone()
+                        },
+                    ],
+                    ..converged.clone()
+                },
+            ),
+        ];
+
+        for (message, subsystem) in cases {
+            assert!(!subsystem_has_converged(&subsystem), "{message}");
+        }
+    }
+
+    #[test]
+    fn test_status_renders_ledger_signals() {
+        let tmp = tempfile::tempdir().unwrap();
+        let output_dir = tmp.path().join("custom-specs");
+        // Ledger is rooted a level up from the project dir (`<output_dir>/demo`),
+        // i.e. at `<output_dir>/.spec-refinement/` — where `render_status` reads.
+        let ledger_root = output_dir.join(".spec-refinement");
+        let project_dir = output_dir.join("demo");
+        std::fs::create_dir_all(&output_dir).unwrap();
+        std::fs::create_dir_all(&ledger_root).unwrap();
+        let ledger_path = ledger_root.join("demo.milestones.org");
+        std::fs::write(
+            &ledger_path,
+            initial_refinement_ledger("demo", &project_dir, RefinementDomain::Spec),
+        )
+        .unwrap();
+
+        record_round_in_ledger(
+            &ledger_path,
+            "core",
+            "# File: core.md\n\n# core\n",
+            &LedgerRoundRecord {
+                reviewers: vec!["mock:security".to_string(), "mock:sre".to_string()],
+                new_must_fix_count: 1,
+                contradictions_introduced: 0,
+                frame_challenge_open_count: 0,
+                consolidation_passes: 1,
+                convergence_verdict: "needs_changes".to_string(),
+                checkpoint_commit: Some("abc123".to_string()),
+                accepted_summaries: vec!["Add retry budgets.".to_string()],
+            },
+        )
+        .unwrap();
+        record_round_in_ledger(
+            &ledger_path,
+            "api",
+            "# File: api.md\n\n# api\n",
+            &LedgerRoundRecord {
+                reviewers: vec!["mock:security".to_string(), "mock:sre".to_string()],
+                new_must_fix_count: 1,
+                contradictions_introduced: 0,
+                frame_challenge_open_count: 0,
+                consolidation_passes: 1,
+                convergence_verdict: "needs_changes".to_string(),
+                checkpoint_commit: Some("def456".to_string()),
+                accepted_summaries: vec!["Clarify idempotency.".to_string()],
+            },
+        )
+        .unwrap();
+        for _ in 0..2 {
+            record_round_in_ledger(
+                &ledger_path,
+                "api",
+                "# File: api.md\n\n# api\n",
+                &LedgerRoundRecord {
+                    reviewers: vec!["mock:security".to_string(), "mock:sre".to_string()],
+                    new_must_fix_count: 0,
+                    contradictions_introduced: 0,
+                    frame_challenge_open_count: 0,
+                    consolidation_passes: 1,
+                    convergence_verdict: "needs_changes".to_string(),
+                    checkpoint_commit: None,
+                    accepted_summaries: Vec::new(),
+                },
+            )
+            .unwrap();
+        }
+
+        let rendered = SpecStatusArgs {
+            bundle_glob: None,
+            output_dir,
+            project_name: Some("demo".to_string()),
+            domain: RefinementDomain::Spec,
+        }
+        .render_status_dashboard()
+        .unwrap();
+        assert!(rendered.contains(&format!("Refinement ledger: {}", ledger_path.display())));
+        assert!(rendered.contains("ID"));
+        assert!(rendered.contains("NewMustFix"));
+        assert!(rendered.contains("M1       in_progress  core"));
+        assert!(
+            rendered.contains(
+                "1              0                  0                        needs_changes"
+            )
+        );
+        assert!(rendered.contains("M2       completed    api"));
+        assert!(
+            rendered
+                .contains("0              0                  2                        converged")
+        );
     }
 
     #[test]
@@ -1731,13 +4173,786 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_refine_resumes_from_ledger() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+
+        let project_dir = tmp.path().join("specs").join("demo");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("Architecture.md"),
+            "# Architecture\n\n## Reliability\n\n- Keep the first release simple.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project_dir.join("API.md"),
+            "# API\n\n## Contracts\n\n- Keep the first release simple.\n",
+        )
+        .unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["add", "specs/demo/Architecture.md", "specs/demo/API.md"])
+                .current_dir(tmp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["commit", "-m", "chore: seed demo specs"])
+                .current_dir(tmp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let mut bundles = BundlesConfig::new();
+        bundles.insert(
+            "alpha".to_string(),
+            ah_config_types::bundles::BundleConfig {
+                include: vec!["specs/demo/Architecture.md".to_string()],
+                ..Default::default()
+            },
+        );
+        bundles.insert(
+            "beta".to_string(),
+            ah_config_types::bundles::BundleConfig {
+                include: vec!["specs/demo/API.md".to_string()],
+                ..Default::default()
+            },
+        );
+
+        let ledger_root = tmp.path().join(".spec-refinement");
+        let args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        record_round_in_ledger(
+            &ledger_path,
+            "alpha",
+            "# File: Architecture.md\n\n# Architecture\n",
+            &LedgerRoundRecord {
+                reviewers: vec!["mock:security".to_string(), "mock:sre".to_string()],
+                new_must_fix_count: 1,
+                contradictions_introduced: 0,
+                frame_challenge_open_count: 0,
+                consolidation_passes: 1,
+                convergence_verdict: "needs_changes".to_string(),
+                checkpoint_commit: Some("alpha1".to_string()),
+                accepted_summaries: vec!["Add retry budgets.".to_string()],
+            },
+        )
+        .unwrap();
+        record_round_in_ledger(
+            &ledger_path,
+            "alpha",
+            "# File: Architecture.md\n\n# Architecture\n",
+            &LedgerRoundRecord {
+                reviewers: vec!["mock:security".to_string(), "mock:sre".to_string()],
+                new_must_fix_count: 0,
+                contradictions_introduced: 0,
+                frame_challenge_open_count: 0,
+                consolidation_passes: 1,
+                convergence_verdict: "needs_changes".to_string(),
+                checkpoint_commit: None,
+                accepted_summaries: Vec::new(),
+            },
+        )
+        .unwrap();
+        record_round_in_ledger(
+            &ledger_path,
+            "alpha",
+            "# File: Architecture.md\n\n# Architecture\n",
+            &LedgerRoundRecord {
+                reviewers: vec!["mock:security".to_string(), "mock:sre".to_string()],
+                new_must_fix_count: 0,
+                contradictions_introduced: 0,
+                frame_challenge_open_count: 0,
+                consolidation_passes: 1,
+                convergence_verdict: "needs_changes".to_string(),
+                checkpoint_commit: None,
+                accepted_summaries: Vec::new(),
+            },
+        )
+        .unwrap();
+        record_round_in_ledger(
+            &ledger_path,
+            "beta",
+            "# File: API.md\n\n# API\n",
+            &LedgerRoundRecord {
+                reviewers: vec!["mock:security".to_string(), "mock:sre".to_string()],
+                new_must_fix_count: 1,
+                contradictions_introduced: 0,
+                frame_challenge_open_count: 0,
+                consolidation_passes: 1,
+                convergence_verdict: "needs_changes".to_string(),
+                checkpoint_commit: Some("beta1".to_string()),
+                accepted_summaries: vec!["Clarify idempotency.".to_string()],
+            },
+        )
+        .unwrap();
+
+        let seen_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_prompts_for_query = Arc::clone(&seen_prompts);
+        let responses = Arc::new(Mutex::new(VecDeque::from([
+            String::from(
+                "SEVERITY: LOW\nLocation: API.md / Contracts\nProblem: No additional issues found in API.md.\n",
+            ),
+            String::from(
+                "- STATUS: ALREADY_PRESENT\n  LOCATION: API.md\n  SECTION: Contracts\n  SUMMARY: No new findings.\n  INSTRUCTION: None.\n",
+            ),
+            String::from(
+                "SEVERITY: LOW\nLocation: API.md / Contracts\nProblem: No additional issues found in API.md.\n",
+            ),
+            String::from(
+                "- STATUS: ALREADY_PRESENT\n  LOCATION: API.md\n  SECTION: Contracts\n  SUMMARY: No new findings.\n  INSTRUCTION: None.\n",
+            ),
+            String::from(
+                "SEVERITY: LOW\nLocation: API.md / Contracts\nProblem: No additional issues found in API.md.\n",
+            ),
+            String::from(
+                "- STATUS: ALREADY_PRESENT\n  LOCATION: API.md\n  SECTION: Contracts\n  SUMMARY: No new findings.\n  INSTRUCTION: None.\n",
+            ),
+            String::from(
+                "SEVERITY: LOW\nLocation: API.md / Contracts\nProblem: No additional issues found in API.md.\n",
+            ),
+            String::from(
+                "- STATUS: ALREADY_PRESENT\n  LOCATION: API.md\n  SECTION: Contracts\n  SUMMARY: No new findings.\n  INSTRUCTION: None.\n",
+            ),
+        ])));
+
+        args.run_rigid_round_with_query(
+            &project_dir,
+            &ledger_path,
+            bundles,
+            &test_reviewers(&["mock:security", "mock:sre"]),
+            &test_query_config(),
+            &move |prompt, _providers, _config| {
+                let responses = Arc::clone(&responses);
+                let seen_prompts = Arc::clone(&seen_prompts_for_query);
+                let prompt = prompt.to_string();
+                async move {
+                    seen_prompts.lock().unwrap().push(prompt);
+                    vec![mock_result(responses.lock().unwrap().pop_front().unwrap())]
+                }
+            },
+            &default_git_commit,
+        )
+        .await
+        .unwrap();
+
+        let seen_prompts = seen_prompts.lock().unwrap();
+        assert!(!seen_prompts.is_empty());
+        assert!(seen_prompts.iter().all(|prompt| !prompt.contains("Architecture.md")));
+        assert!(seen_prompts.iter().any(|prompt| prompt.contains("API.md")));
+
+        let ledger = read_refinement_ledger(&ledger_path).unwrap();
+        let alpha = ledger
+            .subsystems
+            .iter()
+            .find(|subsystem| subsystem.bundle_name == "alpha")
+            .unwrap();
+        let beta = ledger
+            .subsystems
+            .iter()
+            .find(|subsystem| subsystem.bundle_name == "beta")
+            .unwrap();
+        assert_eq!(alpha.rounds.len(), 3);
+        assert_eq!(beta.rounds.len(), 3);
+        assert!(subsystem_has_converged(alpha));
+        assert!(subsystem_has_converged(beta));
+    }
+
+    /// A content-aware mock LLM for the agentic-refinement campaign tests.
+    ///
+    /// It inspects each dispatched prompt (review vs triage vs apply — the three
+    /// prompts carry distinct `#` headers) and returns a self-consistent response:
+    /// - the `security` reviewer raises a real HIGH finding on `Architecture.md`
+    ///   for the first `security_findings_rounds` rounds, then goes clean;
+    /// - the `sre` reviewer is always clean (the independent second reviewer);
+    /// - triage ACCEPTs a HIGH review and marks a clean review ALREADY_PRESENT;
+    /// - apply returns the base document plus a round-numbered bounded-retry line
+    ///   so every applied round produces a real diff (and thus a real commit).
+    ///
+    /// This lets the higher-layer campaign run REAL bundle→review→triage→apply→
+    /// consolidate rounds with only the model text mocked.
+    #[allow(clippy::type_complexity)]
+    fn agentic_campaign_mock(
+        security_findings_rounds: usize,
+    ) -> impl Fn(
+        &str,
+        &[provider_discovery::Provider],
+        &QueryConfig,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Vec<ProviderResult>> + Send>>
+    + Clone {
+        let security_reviews = Arc::new(Mutex::new(0usize));
+        let apply_calls = Arc::new(Mutex::new(0usize));
+        move |prompt: &str, _providers: &[provider_discovery::Provider], _config: &QueryConfig| {
+            let prompt = prompt.to_string();
+            let security_reviews = Arc::clone(&security_reviews);
+            let apply_calls = Arc::clone(&apply_calls);
+            Box::pin(async move {
+                let response = if prompt.contains("# External Design Review") {
+                    // A review dispatch. The persona was substituted into the
+                    // prompt, so we can tell the two reviewers apart.
+                    let is_security = prompt.contains("security");
+                    if is_security {
+                        let mut n = security_reviews.lock().unwrap();
+                        *n += 1;
+                        if *n <= security_findings_rounds {
+                            "SEVERITY: HIGH\nLocation: Architecture.md / Reliability\n\
+                             Problem: Architecture.md omits bounded retries.\n\
+                             External dependencies I could not verify: none.\n"
+                                .to_string()
+                        } else {
+                            "SEVERITY: LOW\nLocation: Architecture.md / Reliability\n\
+                             Problem: No additional issues found in Architecture.md.\n\
+                             External dependencies I could not verify: none.\n"
+                                .to_string()
+                        }
+                    } else {
+                        "SEVERITY: LOW\nLocation: Architecture.md / Reliability\n\
+                         Problem: No additional issues found in Architecture.md.\n\
+                         External dependencies I could not verify: none.\n"
+                            .to_string()
+                    }
+                } else if prompt.contains("# Un-primed Triage") {
+                    // Triage: ACCEPT a HIGH review, else ALREADY_PRESENT. The review
+                    // output is embedded in the triage prompt, so this stays
+                    // consistent with whatever review it is judging.
+                    if prompt.contains("SEVERITY: HIGH") {
+                        "- STATUS: ACCEPT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n  \
+                         SUMMARY: Define retry budgets.\n  \
+                         INSTRUCTION: Specify bounded retries with exponential backoff.\n"
+                            .to_string()
+                    } else {
+                        "- STATUS: ALREADY_PRESENT\n  LOCATION: Architecture.md\n  \
+                         SECTION: Reliability\n  SUMMARY: No new findings.\n  INSTRUCTION: None.\n"
+                            .to_string()
+                    }
+                } else {
+                    // Apply: return the base doc plus a round-numbered line so the
+                    // applied document always differs from the prior round (a real
+                    // diff → a real per-round checkpoint commit).
+                    let mut n = apply_calls.lock().unwrap();
+                    *n += 1;
+                    let mut doc = String::from("# Architecture\n\n## Reliability\n\n");
+                    doc.push_str("- Keep the first release simple.\n");
+                    for i in 1..=*n {
+                        doc.push_str(&format!(
+                            "- Bound retries with exponential backoff (budget {i}).\n"
+                        ));
+                    }
+                    doc
+                };
+                vec![mock_result(response)]
+            })
+        }
+    }
+
+    /// M5 e2e: the agentic supervisor drives real bundle→review→triage→apply→
+    /// consolidate rounds via the shared runtime's mechanical round tool and STOPS
+    /// exactly when the ledger's four convergence-gate signals are all satisfied —
+    /// not merely when a reviewer returns fewer items.
+    #[tokio::test]
+    async fn e2e_agentic_refine_drives_rounds_to_convergence() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        // Commit the seeded spec so per-round apply commits have a clean base.
+        assert!(
+            std::process::Command::new("git")
+                .args(["add", "specs/demo/Architecture.md"])
+                .current_dir(tmp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["commit", "-m", "chore: seed demo spec"])
+                .current_dir(tmp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let ledger_root = tmp.path().join(".spec-refinement");
+        let args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        // security raises a finding for 2 rounds, then goes clean; sre is always
+        // clean. Convergence therefore needs 4 rounds: 2 dirty + 2 clean re-reviews.
+        let mock = agentic_campaign_mock(2);
+        let outcome = args
+            .run_agentic_campaign_with_query(
+                &project_dir,
+                &ledger_path,
+                BundlesConfig::new(),
+                &test_reviewers(&["mock:security", "mock:sre"]),
+                &test_query_config(),
+                &mock,
+                &default_git_commit,
+                20,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            outcome.converged,
+            "campaign must stop at the convergence gate"
+        );
+        assert_eq!(
+            outcome.rounds_completed, 4,
+            "should take 2 dirty rounds + 2 clean re-reviews to satisfy the gate"
+        );
+
+        // The STOP must coincide with ALL FOUR gate signals in the ledger — assert
+        // each signal directly, not merely that the reviewer returned fewer items.
+        let ledger = read_refinement_ledger(&ledger_path).unwrap();
+        let subsystem = ledger
+            .subsystems
+            .iter()
+            .find(|s| s.bundle_name == "full-spec")
+            .expect("full-spec subsystem recorded");
+        assert_eq!(subsystem.rounds.len(), 4);
+        let signals = convergence_signals(subsystem).unwrap();
+        assert!(
+            signals.clean_independent_reviewers >= 2,
+            "gate signal 1: ≥2 independent reviewers found no new must-fix"
+        );
+        assert_eq!(
+            signals.contradictions_introduced, 0,
+            "gate signal 2: last round introduced zero contradictions"
+        );
+        assert_eq!(
+            signals.frame_challenge_open_count, 0,
+            "gate signal 3: frame-challenge lens empty"
+        );
+        assert!(
+            signals.survived_re_reviews >= 2,
+            "gate signal 4: ≥2 re-reviews survived"
+        );
+        assert!(subsystem_has_converged(subsystem));
+
+        // The first two rounds recorded real must-fix work with a checkpoint commit;
+        // the last two are clean re-reviews. This proves the stop is gate-driven,
+        // not item-count-driven.
+        assert_eq!(subsystem.rounds[0].new_must_fix_count, 1);
+        assert_eq!(subsystem.rounds[1].new_must_fix_count, 1);
+        assert_eq!(subsystem.rounds[2].new_must_fix_count, 0);
+        assert_eq!(subsystem.rounds[3].new_must_fix_count, 0);
+        assert!(subsystem.rounds[0].checkpoint_commit.is_some());
+        assert!(subsystem.rounds[1].checkpoint_commit.is_some());
+    }
+
+    /// M5: kill the supervising campaign mid-flight after N committed rounds; the
+    /// external relaunch watchdog restarts it and it resumes from the durable
+    /// ledger with all N rounds' commits intact — no lost or duplicated rounds.
+    #[tokio::test]
+    async fn test_agentic_refine_checkpoints_and_relaunches() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        assert!(
+            std::process::Command::new("git")
+                .args(["add", "specs/demo/Architecture.md"])
+                .current_dir(tmp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["commit", "-m", "chore: seed demo spec"])
+                .current_dir(tmp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let ledger_root = tmp.path().join(".spec-refinement");
+        let args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        // Share ONE content-aware mock across the kill and the relaunch so the
+        // security reviewer's round counter (and apply counter) persist exactly as
+        // a durable campaign would — the relaunch must NOT reset campaign state.
+        let mock = agentic_campaign_mock(2);
+
+        // FIRST launch: run the campaign but simulate an external kill after 2
+        // committed rounds (the watchdog's crash point).
+        let first = args
+            .run_agentic_campaign_with_query(
+                &project_dir,
+                &ledger_path,
+                BundlesConfig::new(),
+                &test_reviewers(&["mock:security", "mock:sre"]),
+                &test_query_config(),
+                &mock,
+                &default_git_commit,
+                20,
+                Some(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.rounds_completed, 2, "killed after 2 committed rounds");
+        assert!(!first.converged);
+
+        // The two rounds' checkpoint commits must be intact in the ledger AND in
+        // git history — nothing lost by the kill.
+        let after_kill = read_refinement_ledger(&ledger_path).unwrap();
+        let subsystem = after_kill
+            .subsystems
+            .iter()
+            .find(|s| s.bundle_name == "full-spec")
+            .expect("subsystem recorded before kill");
+        assert_eq!(
+            subsystem.rounds.len(),
+            2,
+            "exactly 2 rounds committed pre-kill"
+        );
+        let commits_before: Vec<String> =
+            subsystem.rounds.iter().filter_map(|r| r.checkpoint_commit.clone()).collect();
+        assert_eq!(
+            commits_before.len(),
+            2,
+            "both pre-kill rounds carry a commit"
+        );
+        let head_log = git_output(tmp.path(), &["log", "--oneline"]);
+        for sha in &commits_before {
+            let short = &sha[..sha.len().min(7)];
+            assert!(
+                head_log.contains(short),
+                "pre-kill checkpoint commit {short} must survive in git history"
+            );
+        }
+
+        // RELAUNCH (the external watchdog restarting the supervisor): resume from
+        // the ledger and drive to convergence. Converged subsystems/rounds are
+        // read from the ledger; no round is re-run or duplicated.
+        let resumed = args
+            .run_agentic_campaign_with_query(
+                &project_dir,
+                &ledger_path,
+                BundlesConfig::new(),
+                &test_reviewers(&["mock:security", "mock:sre"]),
+                &test_query_config(),
+                &mock,
+                &default_git_commit,
+                20,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(resumed.converged, "relaunched campaign reaches the gate");
+        // Only the remaining rounds run on relaunch (2 dirty already done → 2 clean
+        // re-reviews remain), proving resume-from-ledger, not a restart.
+        assert_eq!(
+            resumed.rounds_completed, 2,
+            "relaunch runs only the remaining rounds, resuming off the ledger"
+        );
+
+        let final_ledger = read_refinement_ledger(&ledger_path).unwrap();
+        let subsystem =
+            final_ledger.subsystems.iter().find(|s| s.bundle_name == "full-spec").unwrap();
+        // 2 pre-kill + 2 post-relaunch = 4 rounds total, no duplication.
+        assert_eq!(
+            subsystem.rounds.len(),
+            4,
+            "no lost or duplicated rounds across the relaunch"
+        );
+        // The two pre-kill checkpoint commits are still present and unchanged.
+        let commits_after: Vec<String> = subsystem
+            .rounds
+            .iter()
+            .take(2)
+            .filter_map(|r| r.checkpoint_commit.clone())
+            .collect();
+        assert_eq!(
+            commits_after, commits_before,
+            "pre-kill rounds' commits are intact and unchanged after relaunch"
+        );
+        assert!(subsystem_has_converged(subsystem));
+        assert!(refinement_ledger_fully_converged(&ledger_path));
+    }
+
+    // ---------------------------------------------------------------------
+    // M6: consolidation + contradiction detection
+    // ---------------------------------------------------------------------
+
+    /// Pure unit assertion for the contradiction checker's core arithmetic:
+    /// `newly_introduced_contradictions` is the set difference `after \ before`,
+    /// so pre-existing contradictions are never re-counted and resolving one
+    /// never registers as introducing one.
+    #[test]
+    fn test_newly_introduced_contradictions_arithmetic() {
+        let before = BTreeSet::from(["seat charge".to_string()]);
+        let after = BTreeSet::from(["seat charge".to_string(), "log schema".to_string()]);
+        // One key (log schema) is newly contradictory; seat charge was already so.
+        assert_eq!(newly_introduced_contradictions(&before, &after), 1);
+        // Resolving a contradiction (after ⊂ before) introduces nothing.
+        assert_eq!(newly_introduced_contradictions(&after, &before), 0);
+        // No change introduces nothing.
+        assert_eq!(newly_introduced_contradictions(&after, &after), 0);
+    }
+
+    /// The single-source-of-truth scanner flags exactly the keys assigned two
+    /// mutually-exclusive values, and does not flag cosmetic-only differences.
+    #[test]
+    fn test_contradictory_keys_detects_mutually_exclusive_values() {
+        let docs = vec![
+            "# Billing\n\n## Plans\n\n- Seat charge: $10\n- Pricing authority: Billing service\n"
+                .to_string(),
+            "# Billing addendum\n\n## Enterprise\n\n- Seat charge: $20\n- Pricing authority: `Billing service`\n"
+                .to_string(),
+        ];
+        let contradictions = contradictory_keys(&docs);
+        // `seat charge` is $10 vs $20 → a contradiction. `pricing authority` is the
+        // same value stated twice (one backticked) → normalized identical, NOT a
+        // contradiction — that is redundancy, not a mutually-exclusive value.
+        assert!(contradictions.contains("seat charge"));
+        assert!(!contradictions.contains("pricing authority"));
+        assert_eq!(contradictions.len(), 1);
+    }
+
+    /// A consolidation model that identifies a duplicated authority and a
+    /// contradiction; the REAL apply collapses the duplication to a single source
+    /// of truth, resolves the contradiction, and the ledger records the pass.
+    #[tokio::test]
+    async fn test_consolidate_removes_redundancy_and_resolves_contradiction() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+
+        let project_dir = tmp.path().join("specs").join("demo");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        // Seed a spec that has BOTH failure modes the spec calls out:
+        //  - a duplicated authority (`Pricing authority` defined twice), and
+        //  - a contradiction (`Seat charge` specified two mutually-exclusive ways).
+        let seeded = "# Billing\n\n\
+             ## Plans\n\n\
+             - Pricing authority: Billing service\n\
+             - Seat charge: $10 per seat\n\n\
+             ## Enterprise\n\n\
+             - Pricing authority: Billing service\n\
+             - Seat charge: $20 per seat\n";
+        std::fs::write(project_dir.join("Billing.md"), seeded).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["add", "specs/demo/Billing.md"])
+                .current_dir(tmp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["commit", "-m", "chore: seed billing spec"])
+                .current_dir(tmp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        // Before consolidation, the checker already sees the contradiction.
+        let topic = bundle_topic(
+            "full-spec",
+            &synthesize_project_bundle(&project_dir).unwrap(),
+        );
+        assert!(subsystem_contradictory_keys(&project_dir, &topic).contains("seat charge"));
+
+        let ledger_root = tmp.path().join(".spec-refinement");
+        let args = test_refine_args(tmp.path(), vec!["mock:consolidator", "mock:sre"]);
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        // The scripted consolidation model returns the collapsed document: one
+        // authoritative `Pricing authority` line and one consistent `Seat charge`.
+        let consolidated = "# Billing\n\n\
+             ## Plans\n\n\
+             - Pricing authority: Billing service\n\
+             - Seat charge: $10 per seat\n\n\
+             ## Enterprise\n\n\
+             - Enterprise plans use the Plans pricing.\n";
+        let responses = Arc::new(Mutex::new(VecDeque::from([consolidated.to_string()])));
+
+        args.run_consolidate_with_query(
+            &project_dir,
+            &ledger_path,
+            BundlesConfig::new(),
+            &[provider_discovery::Provider::Agent {
+                name: "mock".to_string(),
+            }],
+            &test_query_config(),
+            &move |_prompt, _providers, _config| {
+                let responses = Arc::clone(&responses);
+                async move { vec![mock_result(responses.lock().unwrap().pop_front().unwrap())] }
+            },
+            &default_git_commit,
+        )
+        .await
+        .unwrap();
+
+        // REAL apply collapsed the duplication and resolved the contradiction.
+        let written = std::fs::read_to_string(project_dir.join("Billing.md")).unwrap();
+        assert_eq!(written, consolidated);
+        // Single source of truth: `Seat charge` now has exactly one value; the
+        // checker reports no contradiction over the consolidated docs.
+        assert!(subsystem_contradictory_keys(&project_dir, &topic).is_empty());
+        assert_eq!(written.matches("Seat charge: $").count(), 1);
+        assert_eq!(
+            written.matches("Pricing authority: Billing service").count(),
+            1
+        );
+
+        // The ledger records the consolidation pass.
+        let ledger = read_refinement_ledger(&ledger_path).unwrap();
+        let subsystem = ledger.subsystems.iter().find(|s| s.bundle_name == "full-spec").unwrap();
+        let round = subsystem.rounds.last().unwrap();
+        assert!(
+            round.consolidation_passes >= 1,
+            "consolidation pass recorded"
+        );
+        // The consolidation pass resolved (did not introduce) the contradiction.
+        assert_eq!(round.contradictions_introduced, 0);
+        assert!(
+            round.checkpoint_commit.is_some(),
+            "consolidation committed a checkpoint"
+        );
+    }
+
+    /// Drive a round whose applied change introduces a NEW internal contradiction;
+    /// assert the single-source-of-truth checker flags it, the ledger records
+    /// `contradictions_introduced >= 1` for that round, and the gate refuses
+    /// convergence until it is resolved.
+    #[tokio::test]
+    async fn test_introduced_contradiction_marked_regression() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+
+        let project_dir = tmp.path().join("specs").join("demo");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        // A subsystem that already states an authoritative seat charge exactly once.
+        let seeded = "# Billing\n\n## Plans\n\n- Seat charge: $10 per seat\n";
+        std::fs::write(project_dir.join("Billing.md"), seeded).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["add", "specs/demo/Billing.md"])
+                .current_dir(tmp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["commit", "-m", "chore: seed billing spec"])
+                .current_dir(tmp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let ledger_root = tmp.path().join(".spec-refinement");
+        // Only a single mechanical round so the introduced contradiction stays on
+        // the latest round (a later consolidation pass would resolve it — this test
+        // asserts the gate BEFORE that resolution).
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        args.rounds = Some(1);
+        args.until_converged = false;
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        // A content-aware mock: two independent reviewers both go CLEAN (so the
+        // round is convergence-eligible on the other three signals), but the APPLY
+        // step introduces a SECOND, mutually-exclusive seat charge — a regression
+        // the reviewers did not ask for but the checker must catch.
+        let mock =
+            |prompt: &str, _providers: &[provider_discovery::Provider], _config: &QueryConfig| {
+                let prompt = prompt.to_string();
+                async move {
+                    let response = if prompt.contains("# External Design Review") {
+                        "SEVERITY: MEDIUM\nLocation: Billing.md / Plans\n\
+                     Problem: Enterprise pricing is under-specified.\n\
+                     External dependencies I could not verify: none.\n"
+                            .to_string()
+                    } else if prompt.contains("# Un-primed Triage") {
+                        "- STATUS: ACCEPT\n  LOCATION: Billing.md\n  SECTION: Plans\n  \
+                     SUMMARY: Document enterprise seat pricing.\n  \
+                     INSTRUCTION: Add an enterprise seat charge.\n"
+                            .to_string()
+                    } else {
+                        // Apply: additive round that INTRODUCES a contradiction — a
+                        // second, mutually-exclusive value for the same `Seat charge`.
+                        "# Billing\n\n## Plans\n\n- Seat charge: $10 per seat\n\n\
+                     ## Enterprise\n\n- Seat charge: $25 per seat\n"
+                            .to_string()
+                    };
+                    vec![mock_result(response)]
+                }
+            };
+
+        args.run_rigid_round_with_query(
+            &project_dir,
+            &ledger_path,
+            BundlesConfig::new(),
+            &test_reviewers(&["mock:security", "mock:sre"]),
+            &test_query_config(),
+            &mock,
+            &default_git_commit,
+        )
+        .await
+        .unwrap();
+
+        // The checker flagged the introduced contradiction on the applied docs.
+        let topic = bundle_topic(
+            "full-spec",
+            &synthesize_project_bundle(&project_dir).unwrap(),
+        );
+        assert!(subsystem_contradictory_keys(&project_dir, &topic).contains("seat charge"));
+
+        let ledger = read_refinement_ledger(&ledger_path).unwrap();
+        let subsystem = ledger.subsystems.iter().find(|s| s.bundle_name == "full-spec").unwrap();
+        let latest = subsystem.rounds.last().unwrap();
+        // Ledger records the regression on that round.
+        assert!(
+            latest.contradictions_introduced >= 1,
+            "the applied round introduced a new internal contradiction"
+        );
+        // The gate refuses convergence while the contradiction stands, even though
+        // the reviewer signals would otherwise pass.
+        assert!(
+            !subsystem_has_converged(subsystem),
+            "gate must refuse convergence until the contradiction is resolved"
+        );
+        let signals = convergence_signals(subsystem).unwrap();
+        assert!(
+            signals.contradictions_introduced >= 1,
+            "gate signal 2 (zero contradictions) is violated"
+        );
+
+        // Resolving it (single source of truth restored) clears the gate signal.
+        std::fs::write(
+            project_dir.join("Billing.md"),
+            "# Billing\n\n## Plans\n\n- Seat charge: $10 per seat\n\n\
+             ## Enterprise\n\n- Enterprise plans use the Plans pricing.\n",
+        )
+        .unwrap();
+        assert!(subsystem_contradictory_keys(&project_dir, &topic).is_empty());
+    }
+
+    #[tokio::test]
     async fn test_refine_rejects_off_topic_review() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
 
         let project_dir = seed_refine_project(tmp.path());
         let ledger_root = tmp.path().join(".spec-refinement");
-        let args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        // Single rigid round: this test seeds exactly one round of mock responses.
+        args.until_converged = false;
         let ledger_path =
             args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
 
@@ -1799,7 +5014,9 @@ mod tests {
 
         let project_dir = seed_refine_project(tmp.path());
         let ledger_root = tmp.path().join(".spec-refinement");
-        let args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        // Single rigid round: this test seeds exactly one round of mock responses.
+        args.until_converged = false;
         let ledger_path =
             args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
 
@@ -1871,6 +5088,8 @@ mod tests {
         let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
         args.deep_research = false;
         args.deep_think = true;
+        // Single rigid round: this test seeds exactly one round of mock responses.
+        args.until_converged = false;
         let ledger_path =
             args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
 
@@ -1939,6 +5158,12 @@ mod tests {
         let args = SpecRefineArgs {
             bundle_glob: None,
             loop_mode: SpecRefineLoopMode::Rigid,
+            agent: "claude".to_string(),
+            pin_agent: false,
+            model: None,
+            working_copy: ah_fs_snapshots::WorkingCopyMode::InPlace,
+            remote_server: None,
+            dry_run: false,
             output_dir: tmp.path().join("specs"),
             project_name: Some("demo".to_string()),
             reviewers: Some(vec!["mock:security".to_string(), "mock:sre".to_string()]),
@@ -1947,6 +5172,9 @@ mod tests {
             deep_research: true,
             deep_think: false,
             instant: false,
+            until_converged: true,
+            rounds: None,
+            domain: RefinementDomain::Spec,
         };
         let ledger_path =
             args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
@@ -2179,6 +5407,272 @@ mod tests {
         assert!(ledger.contains("Initial refinement bootstrap"));
     }
 
+    // ---------------------------------------------------------------------
+    // M7: `ah research refine` — completeness is the analogue of soundness.
+    //
+    // These reuse the SAME shared runtime (`run_agentic_campaign_with_query`,
+    // `run_rigid_round_with_query`, the four-signal gate, the ledger) through
+    // `RefinementDomain::Research`, proving the generalization: facet ↔ reviewer,
+    // feature-gap ↔ must-fix, completeness ↔ convergence. Only the LLM is mocked.
+    // ---------------------------------------------------------------------
+
+    /// Build `SpecRefineArgs` in the RESEARCH domain (the shape
+    /// `ResearchRefineArgs::into_spec_refine` produces): `--facets` occupy the
+    /// shared `reviewers` slot and the ledger goes to `.feature-discovery`.
+    fn test_research_refine_args(root: &Path, facets: Vec<&str>) -> SpecRefineArgs {
+        let mut args = test_refine_args(root, facets);
+        args.domain = RefinementDomain::Research;
+        args
+    }
+
+    /// Content-aware mock for the completeness campaign. It inspects each
+    /// dispatched prompt (facet-angle review vs completeness-critic triage vs
+    /// apply) and returns a self-consistent response:
+    /// - the `market` facet angle surfaces a real MISSING FEATURE on
+    ///   `Architecture.md` for the first `market_gap_rounds` rounds, then reports
+    ///   the catalog complete from its angle (no findings);
+    /// - the `technical` facet angle always reports complete (the independent
+    ///   second angle);
+    /// - the completeness critic ACCEPTs a surfaced gap and marks a clean angle
+    ///   ALREADY_PRESENT;
+    /// - apply returns the base catalog plus a round-numbered feature line so each
+    ///   applied round produces a real diff (and a real per-round checkpoint).
+    #[allow(clippy::type_complexity)]
+    fn research_campaign_mock(
+        market_gap_rounds: usize,
+    ) -> impl Fn(
+        &str,
+        &[provider_discovery::Provider],
+        &QueryConfig,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Vec<ProviderResult>> + Send>>
+    + Clone {
+        let market_angles = Arc::new(Mutex::new(0usize));
+        let apply_calls = Arc::new(Mutex::new(0usize));
+        move |prompt: &str, _providers: &[provider_discovery::Provider], _config: &QueryConfig| {
+            let prompt = prompt.to_string();
+            let market_angles = Arc::clone(&market_angles);
+            let apply_calls = Arc::clone(&apply_calls);
+            Box::pin(async move {
+                let response = if prompt.contains("# External Design Review") {
+                    // A facet-angle dispatch. The facet was substituted as the
+                    // persona in the review header, so we tell the two angles apart
+                    // by the persona line — NOT by a bare `contains("market")`,
+                    // because the appended research framing text itself lists
+                    // "market/technical/…" and would match both angles.
+                    let is_market = prompt.contains("skeptical market")
+                        && !prompt.contains("skeptical technical");
+                    if is_market {
+                        let mut n = market_angles.lock().unwrap();
+                        *n += 1;
+                        if *n <= market_gap_rounds {
+                            "SEVERITY: HIGH\nLocation: Architecture.md / Reliability\n\
+                             Problem: The catalog is MISSING a bulk-import feature the market expects.\n\
+                             External dependencies I could not verify: none.\n"
+                                .to_string()
+                        } else {
+                            "SEVERITY: LOW\nLocation: Architecture.md / Reliability\n\
+                             Problem: No missing features from the market angle.\n\
+                             External dependencies I could not verify: none.\n"
+                                .to_string()
+                        }
+                    } else {
+                        "SEVERITY: LOW\nLocation: Architecture.md / Reliability\n\
+                         Problem: No missing features from the technical angle.\n\
+                         External dependencies I could not verify: none.\n"
+                            .to_string()
+                    }
+                } else if prompt.contains("# Un-primed Triage") {
+                    if prompt.contains("SEVERITY: HIGH") {
+                        "- STATUS: ACCEPT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n  \
+                         SUMMARY: Add a bulk-import feature.\n  \
+                         INSTRUCTION: Document a bulk-import capability for the catalog.\n"
+                            .to_string()
+                    } else {
+                        "- STATUS: ALREADY_PRESENT\n  LOCATION: Architecture.md\n  \
+                         SECTION: Reliability\n  SUMMARY: No new coverage gap.\n  INSTRUCTION: None.\n"
+                            .to_string()
+                    }
+                } else {
+                    let mut n = apply_calls.lock().unwrap();
+                    *n += 1;
+                    let mut doc = String::from("# Architecture\n\n## Reliability\n\n");
+                    doc.push_str("- Keep the first release simple.\n");
+                    for i in 1..=*n {
+                        doc.push_str(&format!("- Support bulk import (catalog area {i}).\n"));
+                    }
+                    doc
+                };
+                vec![mock_result(response)]
+            })
+        }
+    }
+
+    /// M7 e2e: `ah research refine` drives real bundle→angle-review→completeness-
+    /// critic→apply→consolidate rounds via the shared runtime and STOPS exactly
+    /// when the coverage ledger's four completeness-gate signals are all satisfied
+    /// — not merely when a facet angle returned fewer items. Mock LLM only.
+    #[tokio::test]
+    async fn test_research_refine_reaches_completeness_gate() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        assert!(
+            std::process::Command::new("git")
+                .args(["add", "specs/demo/Architecture.md"])
+                .current_dir(tmp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["commit", "-m", "chore: seed demo catalog"])
+                .current_dir(tmp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        // Root the coverage ledger where `ah research status` (output_dir
+        // `tmp/specs`, project `demo`) looks for it: `<output_dir>/.feature-discovery`,
+        // a sibling one level up from the project dir `tmp/specs/demo`.
+        let ledger_root = tmp.path().join("specs").join(".feature-discovery");
+        let args = test_research_refine_args(tmp.path(), vec!["mock:market", "mock:technical"]);
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        // market surfaces a missing feature for 2 rounds, then goes clean;
+        // technical is always clean. Completeness therefore needs 4 rounds:
+        // 2 with a new-feature gap + 2 clean re-sweeps.
+        let mock = research_campaign_mock(2);
+        let outcome = args
+            .run_agentic_campaign_with_query(
+                &project_dir,
+                &ledger_path,
+                BundlesConfig::new(),
+                &test_reviewers(&["mock:market", "mock:technical"]),
+                &test_query_config(),
+                &mock,
+                &default_git_commit,
+                20,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            outcome.converged,
+            "completeness campaign must stop at the completeness gate"
+        );
+        assert_eq!(
+            outcome.rounds_completed, 4,
+            "should take 2 new-feature rounds + 2 clean re-sweeps to satisfy the gate"
+        );
+
+        // The STOP must coincide with ALL FOUR gate signals in the coverage ledger
+        // (the completeness analogue of the convergence gate) — assert each
+        // directly, not merely that a facet angle returned fewer items.
+        let ledger = read_refinement_ledger(&ledger_path).unwrap();
+        let area = ledger
+            .subsystems
+            .iter()
+            .find(|s| s.bundle_name == "full-spec")
+            .expect("catalog area recorded in the coverage ledger");
+        assert_eq!(area.rounds.len(), 4);
+        let signals = convergence_signals(area).unwrap();
+        assert!(
+            signals.clean_independent_reviewers >= 2,
+            "gate signal 1: ≥2 independent facet angles surfaced no new feature gap"
+        );
+        assert_eq!(
+            signals.contradictions_introduced, 0,
+            "gate signal 2: last round introduced zero contradictions"
+        );
+        assert_eq!(
+            signals.frame_challenge_open_count, 0,
+            "gate signal 3: completeness critic empty"
+        );
+        assert!(
+            signals.survived_re_reviews >= 2,
+            "gate signal 4: ≥2 re-sweeps survived"
+        );
+        assert!(subsystem_has_converged(area));
+
+        // The first two rounds recorded a real new-feature gap + checkpoint commit;
+        // the last two are clean re-sweeps. Proves the stop is gate-driven, not
+        // sweep-count-driven.
+        assert_eq!(area.rounds[0].new_must_fix_count, 1);
+        assert_eq!(area.rounds[1].new_must_fix_count, 1);
+        assert_eq!(area.rounds[2].new_must_fix_count, 0);
+        assert_eq!(area.rounds[3].new_must_fix_count, 0);
+        assert!(area.rounds[0].checkpoint_commit.is_some());
+        assert!(area.rounds[1].checkpoint_commit.is_some());
+
+        // The coverage ledger lives under `.feature-discovery`, not
+        // `.spec-refinement`, and reads in completeness vocabulary.
+        assert!(ledger_path.to_string_lossy().contains(".feature-discovery"));
+        let rendered = SpecStatusArgs {
+            bundle_glob: None,
+            output_dir: tmp.path().join("specs"),
+            project_name: Some("demo".to_string()),
+            domain: RefinementDomain::Research,
+        }
+        .render_status_dashboard()
+        .unwrap();
+        assert!(rendered.contains("FeaturesAdded"));
+        assert!(rendered.contains("Completeness"));
+    }
+
+    /// M7: a single facet angle cannot certify completeness — the round is
+    /// REFUSED, mirroring the single-reviewer refusal in spec refine. Mock LLM only.
+    #[tokio::test]
+    async fn test_research_refine_refuses_single_facet_completeness() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        let ledger_root = tmp.path().join(".feature-discovery");
+        let args = test_research_refine_args(tmp.path(), vec!["mock:market"]);
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        // A single facet angle immediately reports the catalog complete. With only
+        // ONE independent angle, the completeness claim must be refused.
+        let responses = Arc::new(Mutex::new(VecDeque::from([
+            String::from(
+                "SEVERITY: LOW\nLocation: Architecture.md / Reliability\nProblem: No missing features from the market angle.\n",
+            ),
+            String::from(
+                "- STATUS: ALREADY_PRESENT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n  SUMMARY: No new coverage gap.\n  INSTRUCTION: None.\n",
+            ),
+        ])));
+
+        let err = args
+            .run_rigid_round_with_query(
+                &project_dir,
+                &ledger_path,
+                BundlesConfig::new(),
+                &test_reviewers(&["mock:market"]),
+                &test_query_config(),
+                &move |_prompt, _providers, _config| {
+                    let responses = Arc::clone(&responses);
+                    async move { vec![mock_result(responses.lock().unwrap().pop_front().unwrap())] }
+                },
+                &default_git_commit,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.to_string().contains("single facet angle cannot certify completeness"),
+            "single-facet completeness claim must be refused: {err}"
+        );
+        // The catalog is untouched — no completeness was certified.
+        assert_eq!(
+            std::fs::read_to_string(project_dir.join("Architecture.md")).unwrap(),
+            "# Architecture\n\n## Reliability\n\n- Keep the first release simple.\n"
+        );
+    }
+
     fn test_query_config() -> QueryConfig {
         QueryConfig {
             timeout_secs: 1,
@@ -2196,6 +5690,12 @@ mod tests {
         SpecRefineArgs {
             bundle_glob: None,
             loop_mode: SpecRefineLoopMode::Rigid,
+            agent: "claude".to_string(),
+            pin_agent: false,
+            model: None,
+            working_copy: ah_fs_snapshots::WorkingCopyMode::InPlace,
+            remote_server: None,
+            dry_run: false,
             output_dir: root.join("specs"),
             project_name: Some("demo".to_string()),
             reviewers: Some(reviewers.into_iter().map(str::to_string).collect()),
@@ -2204,6 +5704,9 @@ mod tests {
             deep_research: true,
             deep_think: false,
             instant: false,
+            until_converged: true,
+            rounds: None,
+            domain: RefinementDomain::Spec,
         }
     }
 

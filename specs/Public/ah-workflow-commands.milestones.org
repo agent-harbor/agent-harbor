@@ -95,13 +95,15 @@ a feature catalog (collection of small org-mode files).
 :END:
 
 New =ah spec= command that generates a complete specification suite for a project.
-Two modes: =ah spec --quick= (quickspec, 1 iteration) and =ah spec --deep=
-(deepspec, 3-5 iterations with coherence refinement).
+Two modes: =ah spec --quick= (quickspec) generates the suite in a single pass and
+skips refinement; =ah spec --deep= (deepspec) generates the suite then chains into
+=ah spec refine=, driving the campaign to the convergence gate (not a fixed round
+count).
 
 *** Deliverables
 - [ ] =ah spec "Build me a clone of product P with features X, Y, Z"= generates specification files
-- [ ] =--quick= mode: 1 research iteration, produces minimal spec
-- [ ] =--deep= mode: 3-5 iterations with coherence refinement
+- [ ] =--quick= mode: single-pass generation, skips refinement, produces minimal spec
+- [ ] =--deep= mode: generation then refinement to the convergence gate
 - [ ] Produces: PRD, Architecture doc, API contracts
 - [ ] Uses feature catalog from =ah research= as input if available
 - [ ] Generates =Spec-Index.md= listing all produced spec files

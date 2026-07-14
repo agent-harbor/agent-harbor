@@ -18,6 +18,149 @@ use clap::Args;
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
+// =============================================================================
+// Build-from-scratch phase gate (SW-M8)
+// =============================================================================
+
+/// One unmet phase-gate precondition for `ah plan`.
+///
+/// SW-M8 makes the refinement campaigns first-class phases of the
+/// build-from-scratch pipeline (research → spec → plan → implement) with the
+/// gates as the phase transitions: `ah plan` is the entry into the planning
+/// phase, so a `--from-features` catalog must have passed its completeness
+/// gate and a `--from-spec` suite its convergence gate before planning may
+/// begin. Each unmet gate is reported as one of these.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnmetGate {
+    /// Which refinement domain the unmet gate belongs to (feature
+    /// discovery vs. spec refinement).
+    pub domain: crate::spec::RefinementDomain,
+    /// The input directory (`--from-features` / `--from-spec`) whose
+    /// companion ledger has not passed.
+    pub input_dir: PathBuf,
+    /// The ledger file that was consulted.
+    pub ledger_path: PathBuf,
+}
+
+impl UnmetGate {
+    /// Human-readable one-line description of the unmet gate.
+    pub fn message(&self) -> String {
+        match self.domain {
+            crate::spec::RefinementDomain::Research => format!(
+                "feature catalog {} has not passed its completeness gate \
+                 (ledger {} reports no fully-complete coverage)",
+                self.input_dir.display(),
+                self.ledger_path.display(),
+            ),
+            crate::spec::RefinementDomain::Spec => format!(
+                "spec suite {} has not passed its convergence gate \
+                 (ledger {} reports unconverged subsystems)",
+                self.input_dir.display(),
+                self.ledger_path.display(),
+            ),
+        }
+    }
+}
+
+/// Resolve the refinement ledger for an input directory in a given domain,
+/// then return whether that ledger's gate is unmet.
+///
+/// Reuses the M4/M7 gate machinery verbatim:
+/// [`crate::spec::refinement_ledger_path`] to locate the companion ledger and
+/// [`crate::spec::refinement_ledger_fully_converged`] to evaluate the gate
+/// (the ledger fields are domain-agnostic, so the same "fully converged" check
+/// expresses spec convergence and feature-catalog completeness — see the
+/// `render_refinement_status` mapping comment in `spec.rs`).
+///
+/// Returns `Ok(None)` when no ledger exists for the directory (a manually
+/// authored spec/feature directory that never ran a refinement campaign is not
+/// gated), and `Ok(Some(UnmetGate))` when a ledger exists but has not passed.
+fn evaluate_gate_for_dir(
+    input_dir: &Path,
+    domain: crate::spec::RefinementDomain,
+) -> Option<UnmetGate> {
+    // The ledger lives at `<input_dir>/../<ledger_dir>/<project>.milestones.org`
+    // where `<project>` is the input directory's own file name — this mirrors
+    // how `ah spec`/`ah research` place the ledger a sibling level up from the
+    // spec/features output directory (see `refinement_ledger_path`).
+    let project_name = input_dir.file_name().and_then(|s| s.to_str())?;
+    let ledger_path = crate::spec::refinement_ledger_path(project_name, input_dir, None, domain);
+    if !ledger_path.exists() {
+        return None;
+    }
+    if crate::spec::refinement_ledger_fully_converged(&ledger_path) {
+        return None;
+    }
+    Some(UnmetGate {
+        domain,
+        input_dir: input_dir.to_path_buf(),
+        ledger_path,
+    })
+}
+
+/// Collect every unmet build-from-scratch phase gate for a plan invocation.
+///
+/// Checks the `--from-features` directory against its feature-discovery
+/// completeness gate and the `--from-spec` directory against its
+/// spec-refinement convergence gate. Directories that were never refined
+/// (no companion ledger) are skipped.
+pub(crate) fn collect_unmet_gates(
+    from_features: Option<&Path>,
+    from_spec: Option<&Path>,
+) -> Vec<UnmetGate> {
+    let mut unmet = Vec::new();
+    if let Some(dir) = from_features {
+        if let Some(gate) = evaluate_gate_for_dir(dir, crate::spec::RefinementDomain::Research) {
+            unmet.push(gate);
+        }
+    }
+    if let Some(dir) = from_spec {
+        if let Some(gate) = evaluate_gate_for_dir(dir, crate::spec::RefinementDomain::Spec) {
+            unmet.push(gate);
+        }
+    }
+    unmet
+}
+
+/// Enforce the build-from-scratch phase gate before planning.
+///
+/// Policy: `ah plan` **refuses** (returns an error) when any input directory's
+/// refinement ledger exists and has not passed its gate — the planning phase
+/// may not begin until research completeness and spec convergence are reached.
+/// `--skip-gate` downgrades the refusal to a warning so a plan can still be
+/// produced from not-yet-converged inputs.
+pub(crate) fn enforce_plan_gate(
+    from_features: Option<&Path>,
+    from_spec: Option<&Path>,
+    skip_gate: bool,
+) -> Result<()> {
+    let unmet = collect_unmet_gates(from_features, from_spec);
+    if unmet.is_empty() {
+        return Ok(());
+    }
+
+    if skip_gate {
+        for gate in &unmet {
+            warn!(
+                "phase gate not met (continuing due to --skip-gate): {}",
+                gate.message()
+            );
+        }
+        return Ok(());
+    }
+
+    let details = unmet.iter().map(|g| format!("  - {}", g.message())).collect::<Vec<_>>();
+    anyhow::bail!(
+        "ah plan refuses to enter the planning phase: the build-from-scratch \
+         gate has not been cleared.\n{}\n\n\
+         Drive each phase to its gate first:\n  \
+         ah research refine   # to the completeness gate\n  \
+         ah spec refine       # to the convergence gate\n\n\
+         Or pass --skip-gate to plan from not-yet-converged inputs.",
+        details.join("\n"),
+    )
+}
+
 /// Arguments for the `ah plan` command.
 #[derive(Args, Clone)]
 #[command(
@@ -196,6 +339,16 @@ pub struct PlanArgs {
         value_name = "SET"
     )]
     pub auto_answer: Option<Vec<ah_domain_types::AutoAnswerCategory>>,
+
+    /// Bypass the build-from-scratch phase gate. By default `ah plan`
+    /// refuses to plan when a `--from-features` feature catalog has not
+    /// passed its completeness gate or a `--from-spec` spec suite has not
+    /// passed its convergence gate (checked against the
+    /// `.feature-discovery` / `.spec-refinement` ledgers). This flag
+    /// downgrades that hard refusal to a warning so a plan can still be
+    /// produced from not-yet-converged inputs.
+    #[arg(long = "skip-gate")]
+    pub skip_gate: bool,
 }
 
 impl PlanArgs {
@@ -718,6 +871,17 @@ impl PlanArgs {
                  ah plan --from-features specs/features/ --milestones 8 \"My project\""
             );
         }
+
+        // Build-from-scratch phase gate (SW-M8): refuse to enter the
+        // planning phase until the feature catalog has passed its
+        // completeness gate and the specs have passed their convergence
+        // gate. Ledger-checked, no LLM. `--skip-gate` downgrades the
+        // refusal to a warning.
+        enforce_plan_gate(
+            self.from_features.as_deref(),
+            self.from_spec.as_deref(),
+            self.skip_gate,
+        )?;
 
         let ask_config = config.ask().cloned().unwrap_or_default();
         let research_config = config.research().cloned().unwrap_or_default();
@@ -2624,6 +2788,7 @@ mod tests {
             directory: PathBuf::from("specs/Public"),
             force: false,
             auto_answer: None,
+            skip_gate: false,
         };
 
         let result = plan.prompt_goal_via_editor();
@@ -2683,6 +2848,7 @@ mod tests {
             directory: PathBuf::from("specs/Public"),
             force: false,
             auto_answer: None,
+            skip_gate: false,
         };
 
         let result = plan.prompt_goal_via_editor();
@@ -2854,5 +3020,157 @@ mod tests {
             bak_contents, "previous plan contents",
             ".bak must preserve the prior file contents",
         );
+    }
+
+    // =========================================================================
+    // SW-M8 — build-from-scratch phase gate
+    // =========================================================================
+
+    use crate::spec::{
+        LedgerRoundRecord, RefinementDomain, initial_refinement_ledger, record_round_in_ledger,
+        refinement_ledger_path,
+    };
+
+    /// Seed a refinement ledger for `project` (living at `parent/project`) in
+    /// the given domain. When `converged` is true, two clean rounds (no new
+    /// must-fix, two independent reviewers) are recorded so the ledger passes
+    /// its gate; otherwise a single unclean round is recorded so the gate is
+    /// unmet. Returns the input directory (`parent/project`) that `ah plan`
+    /// would receive as `--from-features` / `--from-spec`.
+    ///
+    /// This is the exact ledger machinery the M4/M7 refine loop writes — the
+    /// gate check under test never touches an LLM.
+    fn seed_ledger(
+        parent: &Path,
+        project: &str,
+        domain: RefinementDomain,
+        converged: bool,
+    ) -> PathBuf {
+        let input_dir = parent.join(project);
+        std::fs::create_dir_all(&input_dir).unwrap();
+        let ledger_path = refinement_ledger_path(project, &input_dir, None, domain);
+        std::fs::create_dir_all(ledger_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &ledger_path,
+            initial_refinement_ledger(project, &input_dir, domain),
+        )
+        .unwrap();
+
+        let bundle = "full-suite";
+        let content = "# File: Overview.md\n\n# Overview\n";
+        if converged {
+            // Two consecutive clean rounds with two independent reviewers each
+            // satisfies clean_independent_reviewers>=2, survived_re_reviews>=2,
+            // zero contradictions, zero open frame challenges => converged.
+            for _ in 0..2 {
+                record_round_in_ledger(
+                    &ledger_path,
+                    bundle,
+                    content,
+                    &LedgerRoundRecord {
+                        reviewers: vec!["mock:alpha".to_string(), "mock:beta".to_string()],
+                        new_must_fix_count: 0,
+                        contradictions_introduced: 0,
+                        frame_challenge_open_count: 0,
+                        consolidation_passes: 1,
+                        convergence_verdict: "converged".to_string(),
+                        checkpoint_commit: Some("deadbeef".to_string()),
+                        accepted_summaries: vec![],
+                    },
+                )
+                .unwrap();
+            }
+        } else {
+            record_round_in_ledger(
+                &ledger_path,
+                bundle,
+                content,
+                &LedgerRoundRecord {
+                    reviewers: vec!["mock:alpha".to_string(), "mock:beta".to_string()],
+                    new_must_fix_count: 3,
+                    contradictions_introduced: 0,
+                    frame_challenge_open_count: 1,
+                    consolidation_passes: 0,
+                    convergence_verdict: "needs_changes".to_string(),
+                    checkpoint_commit: Some("cafef00d".to_string()),
+                    accepted_summaries: vec!["Bound retries.".to_string()],
+                },
+            )
+            .unwrap();
+        }
+        input_dir
+    }
+
+    #[test]
+    fn test_plan_gated_on_convergence_and_completeness() {
+        let tmp = tempfile::tempdir().unwrap();
+        let features_root = tmp.path().join("features-root");
+        let specs_root = tmp.path().join("specs-root");
+
+        // Phase 1: seed both ledgers as NOT passed. The feature catalog has
+        // not reached completeness and the spec suite has not converged.
+        let features_dir =
+            seed_ledger(&features_root, "catalog", RefinementDomain::Research, false);
+        let spec_dir = seed_ledger(&specs_root, "product", RefinementDomain::Spec, false);
+
+        let unmet = collect_unmet_gates(Some(&features_dir), Some(&spec_dir));
+        assert_eq!(
+            unmet.len(),
+            2,
+            "both the completeness and convergence gates must be reported unmet"
+        );
+        assert!(
+            unmet.iter().any(|g| g.domain == RefinementDomain::Research),
+            "the feature-catalog completeness gate must be reported unmet"
+        );
+        assert!(
+            unmet.iter().any(|g| g.domain == RefinementDomain::Spec),
+            "the spec convergence gate must be reported unmet"
+        );
+
+        // Policy: refuse. `enforce_plan_gate` returns an error when gates are
+        // unmet and `--skip-gate` is off.
+        let refused = enforce_plan_gate(Some(&features_dir), Some(&spec_dir), false);
+        assert!(
+            refused.is_err(),
+            "ah plan must refuse to proceed while either gate is unmet"
+        );
+        let msg = format!("{:#}", refused.unwrap_err());
+        assert!(
+            msg.contains("refuses to enter the planning phase"),
+            "the refusal must name the planning-phase gate: {msg}"
+        );
+
+        // `--skip-gate` downgrades the refusal to a warning (Ok).
+        assert!(
+            enforce_plan_gate(Some(&features_dir), Some(&spec_dir), true).is_ok(),
+            "--skip-gate must downgrade the refusal to a warning"
+        );
+
+        // Phase 2: flip BOTH ledgers to passed by seeding converged ledgers
+        // (overwriting the same paths). Now the gate is clear.
+        let features_dir = seed_ledger(&features_root, "catalog", RefinementDomain::Research, true);
+        let spec_dir = seed_ledger(&specs_root, "product", RefinementDomain::Spec, true);
+
+        assert!(
+            collect_unmet_gates(Some(&features_dir), Some(&spec_dir)).is_empty(),
+            "no gate should remain unmet once both ledgers report passed"
+        );
+        assert!(
+            enforce_plan_gate(Some(&features_dir), Some(&spec_dir), false).is_ok(),
+            "ah plan must proceed once both ledgers show passed"
+        );
+    }
+
+    #[test]
+    fn test_plan_gate_absent_ledger_is_not_gated() {
+        // A spec/features directory that never ran a refinement campaign
+        // (no companion ledger) is not gated: manually authored inputs are
+        // allowed straight into planning.
+        let tmp = tempfile::tempdir().unwrap();
+        let plain_dir = tmp.path().join("specs").join("hand-written");
+        std::fs::create_dir_all(&plain_dir).unwrap();
+        assert!(collect_unmet_gates(None, Some(&plain_dir)).is_empty());
+        assert!(enforce_plan_gate(None, Some(&plain_dir), false).is_ok());
     }
 }

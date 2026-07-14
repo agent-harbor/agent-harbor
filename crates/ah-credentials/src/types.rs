@@ -736,6 +736,9 @@ mod tests {
     /// Verifies TypeScript UsageRecord JSON deserializes into the Rust mirror
     /// without losing stable fields.
     #[test]
+    // Skip-path diagnostics go straight to stderr so nextest surfaces them when
+    // the JS toolchain isn't materialized; tracing is not wired for this probe.
+    #[allow(clippy::disallowed_methods)]
     fn test_usage_record_schema_round_trip() {
         let log = crate::test_utils::setup_test_logging("test_usage_record_schema_round_trip");
         let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));

@@ -51,14 +51,22 @@ high level without specifying implementation details.
 **Cues:** "build me", "create a", "I want a tool that", "like Slack but",
 "clone of", descriptions in terms of user outcomes not code.
 
-**Execute:**
+**Execute — chained through the gates:**
 
 ```
-ah research "build a project management tool with kanban boards"
-ah spec --from-features specs/features/
+ah research discover "build a project management tool with kanban boards"
+ah research refine                       # → completeness gate
+ah spec new --from-features specs/features/
+ah spec refine                           # → convergence gate
 ah plan --from-features specs/features/ --from-spec specs/project-name/
 ah implement
 ```
+
+Each `refine` step runs until its ledger gate passes — the gate is the
+transition into the next phase, not a fixed iteration count. `ah plan` refuses
+to enter the planning phase until the `.feature-discovery` catalog has passed
+completeness AND the `.spec-refinement` suite has passed convergence
+(`--skip-gate` forces a plan from not-yet-converged inputs).
 
 The research step is critical here — it discovers the dozens of "table stakes"
 features the user expects but didn't mention. See the research philosophy in
@@ -78,9 +86,13 @@ spec would lead to rework.
 
 ```
 ah spec new --deep "real-time collaboration engine with CRDTs"
+ah spec refine                           # → convergence gate (chained by --deep)
 ah plan --from-spec specs/collaboration-engine/
 ah implement
 ```
+
+`--deep` chains `ah spec new` straight into `ah spec refine` and drives it to
+the convergence gate; `--quick` skips refinement entirely.
 
 ### ITERATIVE LOOP — Repeat until done (Ralph Loop pattern)
 

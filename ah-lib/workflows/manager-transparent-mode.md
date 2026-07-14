@@ -32,13 +32,24 @@ Analyze the user's prompt to determine the execution strategy:
 or at a high level. The research step fills knowledge gaps — discovering
 table-stakes features the user expects but didn't mention.
 **Cues:** "build me", "create a", "I want a tool that", "clone of".
-**Execute:** `ah research` → `ah spec` → `ah plan` → `ah implement`
+**Execute — chained through the gates:**
+`ah research discover` → `ah research refine` (to the **completeness gate**)
+→ `ah spec new` → `ah spec refine` (to the **convergence gate**)
+→ `ah plan` → `ah implement`
+
+Each `refine` step runs until its ledger gate passes; the gate is the
+transition into the next phase. `ah plan` refuses to start planning until the
+`.feature-discovery` catalog has passed completeness AND the `.spec-refinement`
+suite has passed convergence (pass `--skip-gate` only to force a plan from
+not-yet-converged inputs).
 
 ### SPEC_WRITING — Complex feature needing specification first
 
 **Recognize:** Significant new capability needing architectural decisions.
 **Cues:** "design", "architect", "spec out", API design, data models.
-**Execute:** `ah spec new --deep` → `ah plan` → `ah implement`
+**Execute:** `ah spec new --deep` (generation + refinement to the convergence
+gate) → `ah plan` → `ah implement`. `--deep` chains `ah spec new` into
+`ah spec refine` and drives it to the gate; `--quick` skips refinement.
 
 ### ITERATIVE LOOP — Repeat until done (Ralph Loop pattern)
 
@@ -63,18 +74,28 @@ done
 
 ## Available Commands
 
-### ah research "description"
+### ah research discover / refine / status
 
-Feature discovery. Runs iteratively. `--iterations N` controls depth.
+Feature discovery lifecycle. `ah research discover "description"` seeds the
+catalog (bare `ah research "description"` is a shortcut for `discover`).
+`ah research refine` drives the catalog to the **completeness gate** against
+the `.feature-discovery` ledger. `ah research status` renders the coverage
+ledger.
 
-### ah spec new "description" [--from-features DIR] [--quick|--deep]
+### ah spec new / refine / consolidate / status
 
-Spec generation. `ah spec "description"` remains a shortcut to this command.
-`--deep` generates the suite then hands off to `ah spec refine`.
+Spec lifecycle. `ah spec new "description" [--from-features DIR] [--quick|--deep]`
+generates the suite (bare `ah spec "description"` is a shortcut for `new`).
+`--quick` skips refinement; `--deep` chains straight into `ah spec refine`.
+`ah spec refine` drives the suite to the **convergence gate** against the
+`.spec-refinement` ledger.
 
-### ah plan [--from-spec DIR] [--from-features DIR] [--parallel-tracks]
+### ah plan [--from-spec DIR] [--from-features DIR] [--parallel-tracks] [--skip-gate]
 
-Milestone planning. `--review` checks feasibility. `--fix-format` cleans up.
+Milestone planning. Refuses to plan until the `--from-features` catalog has
+passed completeness and the `--from-spec` suite has passed convergence
+(ledger-checked); `--skip-gate` downgrades that refusal to a warning.
+`--review` checks feasibility. `--fix-format` cleans up.
 
 ### ah implement [--file FILE] [MILESTONES] [--mode opaque|transparent]
 

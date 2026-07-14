@@ -6,7 +6,29 @@
 //! `specs/Public/Auto-Daemonization.md` §_Daemon identity, sockets, and
 //! discovery_.
 
+use ah_domain_types::workspace::get_worktree_suffix;
 use std::path::{Path, PathBuf};
+
+/// Insert the dev-mode worktree-isolation subdirectory into an app-state dir.
+///
+/// In dev mode (`AH_DEV_MODE=1`) inside a git worktree, `get_worktree_suffix()`
+/// returns a per-worktree identifier (e.g. `agent-harbor-a1b2c3d4`) and this
+/// yields `<app_dir>/<suffix>/`. That gives each worktree its own daemon PID
+/// file and control socket instead of contending on one shared path under
+/// `${XDG_STATE_HOME}/agent-harbor/` — the contention that surfaced as stale
+/// PID locks and "daemon exited during initialisation before signalling
+/// readiness" when multiple worktrees ran daemons at once.
+///
+/// In production (`AH_DEV_MODE` unset) or outside a worktree it is a no-op, so
+/// the single well-known shared path is preserved. Explicit overrides
+/// (`AH_HOME`, `AH_DAEMON_PID_FILE`, `AH_DAEMON_CONTROL_SOCK`) still take
+/// precedence over this default and are unaffected.
+pub(crate) fn with_worktree_isolation(app_dir: PathBuf) -> PathBuf {
+    match get_worktree_suffix() {
+        Some(suffix) => app_dir.join(suffix),
+        None => app_dir,
+    }
+}
 
 /// Returns the default path for the unified daemon/server PID file.
 ///
@@ -54,14 +76,14 @@ pub fn pid_file_path_from_env_or_default() -> PathBuf {
 
 #[cfg(target_os = "linux")]
 fn platform_default_pid_path() -> PathBuf {
-    // ${XDG_STATE_HOME:-~/.local/state}/agent-harbor/server.pid
+    // ${XDG_STATE_HOME:-~/.local/state}/agent-harbor[/<worktree>]/server.pid
     let base = std::env::var("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|_| {
         dirs::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join(".local")
             .join("state")
     });
-    base.join("agent-harbor").join("server.pid")
+    with_worktree_isolation(base.join("agent-harbor")).join("server.pid")
 }
 
 #[cfg(target_os = "macos")]
@@ -70,19 +92,19 @@ fn platform_default_pid_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Library")
         .join("Application Support");
-    base.join("agent-harbor").join("server.pid")
+    with_worktree_isolation(base.join("agent-harbor")).join("server.pid")
 }
 
 #[cfg(target_os = "windows")]
 fn platform_default_pid_path() -> PathBuf {
     let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(r"C:\\tmp"));
-    base.join("agent-harbor").join("server.pid")
+    with_worktree_isolation(base.join("agent-harbor")).join("server.pid")
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn platform_default_pid_path() -> PathBuf {
     let base = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    base.join(".agent-harbor").join("server.pid")
+    with_worktree_isolation(base.join(".agent-harbor")).join("server.pid")
 }
 
 #[cfg(target_os = "linux")]
@@ -93,7 +115,7 @@ fn legacy_platform_default_pid_path() -> PathBuf {
             .join(".local")
             .join("state")
     });
-    base.join("agent-harbor").join("daemon.pid")
+    with_worktree_isolation(base.join("agent-harbor")).join("daemon.pid")
 }
 
 #[cfg(target_os = "macos")]
@@ -102,19 +124,19 @@ fn legacy_platform_default_pid_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Library")
         .join("Application Support");
-    base.join("agent-harbor").join("daemon.pid")
+    with_worktree_isolation(base.join("agent-harbor")).join("daemon.pid")
 }
 
 #[cfg(target_os = "windows")]
 fn legacy_platform_default_pid_path() -> PathBuf {
     let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(r"C:\\tmp"));
-    base.join("agent-harbor").join("daemon.pid")
+    with_worktree_isolation(base.join("agent-harbor")).join("daemon.pid")
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn legacy_platform_default_pid_path() -> PathBuf {
     let base = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    base.join(".agent-harbor").join("daemon.pid")
+    with_worktree_isolation(base.join(".agent-harbor")).join("daemon.pid")
 }
 
 /// Returns the default path for the unified daemon control socket.
@@ -134,27 +156,27 @@ pub fn default_control_socket_path() -> PathBuf {
 
     #[cfg(target_os = "macos")]
     {
-        dirs::home_dir()
+        let app_dir = dirs::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("Library")
             .join("Caches")
-            .join("io.agentharbor")
-            .join("daemon.sock")
+            .join("io.agentharbor");
+        with_worktree_isolation(app_dir).join("daemon.sock")
     }
     #[cfg(target_os = "windows")]
     {
-        dirs::data_local_dir()
+        let app_dir = dirs::data_local_dir()
             .unwrap_or_else(|| PathBuf::from(r"C:\\tmp"))
-            .join("AgentHarbor")
-            .join("daemon.sock")
+            .join("AgentHarbor");
+        with_worktree_isolation(app_dir).join("daemon.sock")
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
-        dirs::runtime_dir()
+        let app_dir = dirs::runtime_dir()
             .or_else(dirs::data_local_dir)
             .unwrap_or_else(|| PathBuf::from("/tmp"))
-            .join("agentharbor")
-            .join("daemon.sock")
+            .join("agentharbor");
+        with_worktree_isolation(app_dir).join("daemon.sock")
     }
 }
 
@@ -263,6 +285,68 @@ mod tests {
         match prev_control {
             Some(v) => std::env::set_var("AH_DAEMON_CONTROL_SOCK", v),
             None => std::env::remove_var("AH_DAEMON_CONTROL_SOCK"),
+        }
+    }
+
+    /// In dev mode the default PID and control-socket paths are isolated under
+    /// a per-worktree subdirectory, so concurrent worktrees stop contending on
+    /// one shared `${XDG_STATE_HOME}/agent-harbor/server.pid`. In production the
+    /// shared path is preserved.
+    #[test]
+    #[serial_test::serial]
+    fn dev_mode_isolates_default_daemon_paths_per_worktree() {
+        let prev_dev = std::env::var("AH_DEV_MODE").ok();
+        let prev_home = std::env::var("AH_HOME").ok();
+        let prev_pid = std::env::var("AH_DAEMON_PID_FILE").ok();
+        let prev_sock = std::env::var("AH_DAEMON_CONTROL_SOCK").ok();
+        std::env::remove_var("AH_HOME");
+        std::env::remove_var("AH_DAEMON_PID_FILE");
+        std::env::remove_var("AH_DAEMON_CONTROL_SOCK");
+
+        std::env::set_var("AH_DEV_MODE", "1");
+        let dev_pid = default_pid_file_path();
+        let dev_sock = default_control_socket_path();
+        // Captured while dev mode is active (it gates on `AH_DEV_MODE`).
+        let suffix = get_worktree_suffix();
+
+        std::env::remove_var("AH_DEV_MODE");
+        let prod_pid = default_pid_file_path();
+
+        match prev_dev {
+            Some(v) => std::env::set_var("AH_DEV_MODE", v),
+            None => std::env::remove_var("AH_DEV_MODE"),
+        }
+        match prev_home {
+            Some(v) => std::env::set_var("AH_HOME", v),
+            None => std::env::remove_var("AH_HOME"),
+        }
+        match prev_pid {
+            Some(v) => std::env::set_var("AH_DAEMON_PID_FILE", v),
+            None => std::env::remove_var("AH_DAEMON_PID_FILE"),
+        }
+        match prev_sock {
+            Some(v) => std::env::set_var("AH_DAEMON_CONTROL_SOCK", v),
+            None => std::env::remove_var("AH_DAEMON_CONTROL_SOCK"),
+        }
+
+        assert_eq!(dev_pid.file_name().unwrap(), "server.pid");
+        assert_eq!(dev_sock.file_name().unwrap(), "daemon.sock");
+        // Only assert isolation when we can actually detect a worktree (i.e. the
+        // test runs inside a git repo, which it does in CI/dev).
+        if let Some(suffix) = suffix {
+            assert!(
+                dev_pid.parent().unwrap().ends_with(&suffix),
+                "dev pid {dev_pid:?} should nest under worktree suffix {suffix}"
+            );
+            assert!(
+                dev_sock.parent().unwrap().ends_with(&suffix),
+                "dev sock {dev_sock:?} should nest under worktree suffix {suffix}"
+            );
+            assert_ne!(dev_pid, prod_pid, "dev and prod pid paths must differ");
+            assert_eq!(
+                prod_pid.parent().unwrap().file_name().unwrap(),
+                "agent-harbor"
+            );
         }
     }
 
