@@ -119,6 +119,54 @@ At launch the resolved credential is materialized into the sandbox as the
 Extra declares (`inject_as = { env = … }`, a keychain entry, or a config
 file), never persisted in the repo.
 
+### Migrating the Figma setup off a plaintext `.mcp.json`
+
+The repo-root `.mcp.json` historically wired Figma the hand-rolled way — a
+`figma-context` server with a plaintext env field:
+
+```jsonc
+// .mcp.json (the pre-Extras hand-wiring)
+"figma-context": {
+  "command": "npx",
+  "args": ["-y", "figma-developer-mcp", "--stdio"],
+  "env": { "FIGMA_API_KEY": "${FIGMA_API_KEY}" }
+}
+```
+
+That entry carries **no secret in the repo** — `${FIGMA_API_KEY}` is an
+env _reference_ that resolves from each developer's shell. The Extras path
+replaces the reference (and the per-machine `export FIGMA_API_KEY=…` it
+depends on) with a synced, sealed vault credential:
+
+1. **Seal the token into the vault** (EX1). The token is taken from you
+   here; it is never written to the repo:
+
+   ```sh
+   ah credentials add --service figma --credential figma-pat --kind bearer_token
+   ```
+
+2. **Add the shipped `figma-wireframing` Extra** (EX5). `ah` ships this
+   Extra in its standard library at `ah-lib/extras/figma-wireframing/`
+   (embedded in the binary), so it is installable from the shipped
+   directory:
+
+   ```sh
+   ah extras add figma-wireframing --from ah-lib/extras/figma-wireframing
+   ```
+
+At launch (EX4) `ah` translates the Extra into each agent's native format
+and injects the sealed `figma-pat` as the `FIGMA_API_KEY` env var into the
+agent-spawned MCP — the same variable the `.mcp.json` entry named, now
+sourced from the vault instead of a plaintext env field.
+
+**Non-breaking transition.** The `.mcp.json` `figma-context` entry is kept
+as-is (`.mcp.json` is strict JSON and cannot carry an inline comment), so
+developers who still `export FIGMA_API_KEY` in their shell keep working
+during the transition; the vault-backed Extra is the recommended path
+going forward. (The Extra's `figma` MCP is the official remote Dev-Mode
+server at `https://mcp.figma.com/mcp`, which reads+writes; the legacy
+`figma-context`/Framelink stdio server was read-only.)
+
 ## Layering, Defaults & Per-Task Overrides
 
 Default Extras are declared as config-layer sections, mirroring

@@ -278,3 +278,75 @@ fn verify_launch_flags_override_after_merge() {
         "a `--without` beats a simultaneous `--with` of the same Extra: {removal_wins:?}"
     );
 }
+
+/// D8: the FIRST-CLASS `figma-wireframing` Extra that `ah` ships in its
+/// standard library (`ah-lib/extras/figma-wireframing/`) installs through the
+/// REAL `ah extras add --from` binary path — the same add-from-file primitive
+/// the Marketplace install reduces to. This proves the shipped worked-example
+/// Extra (official Figma MCP + `figma-pat` credential + skill) genuinely
+/// replaces the hand-wired plaintext `.mcp.json` setup: it lands the store
+/// tree AND appends to the `[extras] default` set. No real Figma token or
+/// network is involved — the credential is sealed into the vault out-of-band.
+#[test]
+fn verify_shipped_figma_wireframing_extra_installs_via_add_from() {
+    // The shipped Extra directory, relative to this crate (crates/ah-cli).
+    let shipped = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../ah-lib/extras/figma-wireframing")
+        .canonicalize()
+        .expect("shipped figma-wireframing Extra exists under ah-lib/");
+
+    let temp = tempfile::TempDir::new().unwrap();
+    let ah_home = temp.path().join("ah-home");
+    fs::create_dir_all(&ah_home).unwrap();
+
+    // `add --from` the shipped dir. The Extra is PRIVILEGED (MCP + credential),
+    // so pass `--yes` to auto-approve the EX7 confirm-before-install gate
+    // deterministically in this non-interactive context.
+    let (ok, _out, err) = run_extras(
+        &ah_home,
+        &[
+            "extras",
+            "add",
+            "figma-wireframing",
+            "--from",
+            shipped.to_str().unwrap(),
+            "--yes",
+        ],
+    );
+    assert!(
+        ok,
+        "add --from the shipped Extra should succeed; stderr: {err}"
+    );
+
+    // The Extra tree (manifest + skill payload) lands in the store.
+    let stored = ah_home.join("extras").join("figma-wireframing");
+    assert!(
+        stored.join("extra.toml").is_file(),
+        "the shipped Extra must land in the store at {}",
+        stored.display()
+    );
+    assert!(
+        stored.join("skills").join("figma-wireframing.md").is_file(),
+        "the shipped Extra's skill payload must be copied into the store"
+    );
+
+    // The name is appended to the `[extras] default` set.
+    assert_eq!(
+        read_user_default(&ah_home),
+        vec!["figma-wireframing".to_string()],
+        "add --from must append the shipped Extra to the user [extras] default set"
+    );
+
+    // `info --json` reports the parsed manifest, including the figma MCP + the
+    // figma-pat credential injected as env FIGMA_API_KEY (the capability-audit
+    // surface EX7 exposes).
+    let (ok, out, err) = run_extras(&ah_home, &["extras", "--json", "info", "figma-wireframing"]);
+    assert!(ok, "info should succeed; stderr: {err}");
+    let info: Value = serde_json::from_str(&out).expect("info emits JSON");
+    assert_eq!(info["name"], "figma-wireframing");
+    let text = out.to_ascii_lowercase();
+    assert!(
+        text.contains("figma") && text.contains("figma-pat"),
+        "info surfaces the figma MCP + figma-pat credential: {out}"
+    );
+}
