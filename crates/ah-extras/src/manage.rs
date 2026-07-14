@@ -23,6 +23,7 @@ use crate::floor::{
 };
 use crate::market::{PublisherIdentity, Registry};
 use crate::org::OrgContext;
+use crate::revocation::RevocationList;
 use crate::schema::VersionIdentity;
 use crate::store::{DirExtraStore, ExtraStore, extras_store_root, extras_store_roots, ref_name};
 use crate::{Extra, ExtraRef, load_extra};
@@ -595,7 +596,30 @@ pub fn install_extra(
             )
         })?;
         let trust_warning = policy.enforce(true, &name)?;
-        (add_from_file(&name, temp.path())?, trust_warning)
+        let staged = add_from_file(&name, temp.path())?;
+
+        // D4: propagate the source registry's revocations FOR THIS EXTRA NAME
+        // into the LOCAL launch revocation list (`$AH_HOME/extras/revocations.toml`,
+        // the file `resolve_launch_extras` consults). A Marketplace publisher who
+        // revokes a version is then refused at launch too, without a separate
+        // local `ah extras revoke`. Scoped to the installed name so an install of
+        // one Extra never imports revocations for unrelated Extras; de-duplicating
+        // and non-clobbering so a re-install adds no duplicate and a local
+        // `ah extras revoke` entry always survives. `fetch_verified` already
+        // refused the *installed* version if it was revoked, so this carries the
+        // registry's revocations for that name's OTHER (sibling) versions.
+        let registry_revocations = registry.revocations().with_context(|| {
+            format!(
+                "failed to read revocation list of registry {}",
+                market_root.display()
+            )
+        })?;
+        RevocationList::merge_entries_for_name(&extras_store_root(), &registry_revocations, &name)
+            .context(
+                "failed to propagate registry revocations to the local launch revocation list",
+            )?;
+
+        (staged, trust_warning)
     } else {
         bail!(
             "no install source: provide `--from <path>` to install '{spec}' from a local source, \

@@ -12,7 +12,7 @@ use std::path::Path;
 
 use ah_extras::audit::{CollectingAuditSink, PublishDecision};
 use ah_extras::manage::{self, PublishError, PublishRequest, PublishTarget, install_extra};
-use ah_extras::{OrgContext, PublisherIdentity, Registry, load_extra};
+use ah_extras::{OrgContext, PublisherIdentity, Registry, RevocationList, load_extra};
 use config_core::paths::Paths;
 
 /// A minimal org context: a founder (wildcard), a product-owner (holds
@@ -281,5 +281,122 @@ fn test_install_verifies_signature_before_add() {
     assert!(
         chain.contains("signature verification failed"),
         "expected verification failure, got: {chain}"
+    );
+}
+
+/// Write a valid Extra source tree at `dir` pinned to `version`.
+fn write_extra_versioned(dir: &Path, name: &str, version: &str) {
+    std::fs::create_dir_all(dir.join("skills")).unwrap();
+    std::fs::write(
+        dir.join("extra.toml"),
+        format!(
+            "name = \"{name}\"\nversion = \"{version}\"\ndescription = \"a test extra\"\n\n\
+             [[skills]]\npath = \"skills/{name}.md\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(dir.join(format!("skills/{name}.md")), "# skill\n").unwrap();
+}
+
+/// D4: a Marketplace install PROPAGATES the source registry's revocations (for
+/// the installed Extra name) into the LOCAL launch revocation list
+/// (`$AH_HOME/extras/revocations.toml`, the file the launch path consults). A
+/// publisher-side revocation of a sibling version is thereby carried to the
+/// local list so it is enforced at launch — without a separate local
+/// `ah extras revoke`. Propagation is scoped to the installed name (unrelated
+/// Extras are not imported), idempotent (re-install adds no duplicate), and
+/// non-clobbering (a pre-existing local revocation survives).
+#[test]
+fn install_propagates_registry_revocations_to_local_list() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Isolate the on-disk Extra store (and its local revocations.toml) to this
+    // scratch dir. Each nextest test runs in its own process.
+    std::env::set_var("AH_HOME", tmp.path());
+
+    // Publish two sibling versions of `demo`, plus an unrelated Extra `other`.
+    let market = tmp.path().join("market");
+    let registry = Registry::new(&market);
+    let publisher = PublisherIdentity::generate("metacraft");
+    for version in ["1.0.0", "2.0.0"] {
+        let src = tmp.path().join(format!("demo-{version}"));
+        write_extra_versioned(&src, "demo", version);
+        registry.publish(&load_extra(&src).unwrap(), &src, &publisher).unwrap();
+    }
+    let other_src = tmp.path().join("other-src");
+    write_extra_versioned(&other_src, "other", "1.0.0");
+    registry
+        .publish(&load_extra(&other_src).unwrap(), &other_src, &publisher)
+        .unwrap();
+
+    // The registry revokes the OLD demo build (1.0.0) and the unrelated `other`.
+    registry.revoke("demo", "1.0.0", None, Some("compromised".into())).unwrap();
+    registry.revoke("other", "1.0.0", None, Some("unrelated".into())).unwrap();
+
+    // A pre-existing LOCAL revocation (e.g. an operator's `ah extras revoke`)
+    // the propagation must never clobber.
+    RevocationList::revoke_and_save(
+        &ah_extras::extras_store_root(),
+        "demo",
+        "0.5.0",
+        None,
+        Some("local".into()),
+    )
+    .unwrap();
+
+    let cfg_root = tmp.path().join("cfg");
+    let paths = scratch_paths(&cfg_root);
+
+    // Install the CURRENT demo build (2.0.0) — NOT revoked, so install succeeds.
+    install_extra(
+        &paths,
+        "demo@2.0.0",
+        None,
+        manage::ExtrasScope::User,
+        Some(&market),
+        &manage::TrustPolicy::default(),
+    )
+    .expect("installing the non-revoked sibling version succeeds");
+
+    // The local launch revocation list now carries the registry's demo@1.0.0
+    // revocation (propagated), keeps the local demo@0.5.0 entry, and did NOT
+    // import the unrelated `other` revocation.
+    let local = RevocationList::load_from_root(&ah_extras::extras_store_root()).unwrap();
+    let names: Vec<(&str, &str)> = local
+        .revocations
+        .iter()
+        .map(|r| (r.name.as_str(), r.version.as_str()))
+        .collect();
+    assert!(
+        names.contains(&("demo", "1.0.0")),
+        "registry revocation propagated: {names:?}"
+    );
+    assert!(
+        names.contains(&("demo", "0.5.0")),
+        "local revocation preserved: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|(n, _)| *n == "other"),
+        "unrelated Extra not imported: {names:?}"
+    );
+
+    // Re-install is idempotent: the demo@1.0.0 entry is not duplicated.
+    install_extra(
+        &paths,
+        "demo@2.0.0",
+        None,
+        manage::ExtrasScope::User,
+        Some(&market),
+        &manage::TrustPolicy::default(),
+    )
+    .expect("re-install succeeds");
+    let reloaded = RevocationList::load_from_root(&ah_extras::extras_store_root()).unwrap();
+    let demo_1_0_0 = reloaded
+        .revocations
+        .iter()
+        .filter(|r| r.name == "demo" && r.version == "1.0.0")
+        .count();
+    assert_eq!(
+        demo_1_0_0, 1,
+        "re-install must not duplicate the propagated entry"
     );
 }

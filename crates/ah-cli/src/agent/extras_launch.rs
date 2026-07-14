@@ -2102,4 +2102,93 @@ mod tests {
             TrustTier::ThirdParty
         );
     }
+
+    /// D4 full chain: a Marketplace-side revocation is enforced at LAUNCH after an
+    /// install propagates it to the local launch revocation list — with no
+    /// separate `ah extras revoke`. Publish demo@1.0.0 + demo@2.0.0 to a hermetic
+    /// registry, revoke the OLD demo@1.0.0 in the registry, then install the
+    /// non-revoked demo@2.0.0 (a genuine install, not blocked by `fetch_verified`).
+    /// The install propagates the registry's demo@1.0.0 revocation into the local
+    /// list (`$AH_HOME/extras/revocations.toml`). We then load THAT SAME file and
+    /// prove `resolve_launch_extras` — the real launch check — REFUSES demo@1.0.0
+    /// fail-closed for a local store that still holds that revoked build.
+    #[test]
+    fn d4_marketplace_revocation_propagates_and_launch_refuses() {
+        use ah_extras::manage::{self, ExtrasScope, TrustPolicy};
+        use ah_extras::{PublisherIdentity, Registry, load_extra};
+        use config_core::paths::Paths;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        // Isolate the on-disk store + its local revocations.toml to this scratch
+        // dir (nextest runs each test in its own process, so this does not leak).
+        std::env::set_var("AH_HOME", temp.path());
+
+        // A hermetic registry with two sibling demo versions.
+        let market = temp.path().join("market");
+        let registry = Registry::new(&market);
+        let publisher = PublisherIdentity::generate("metacraft");
+        for version in ["1.0.0", "2.0.0"] {
+            let src = temp.path().join(format!("demo-src-{version}"));
+            std::fs::create_dir_all(src.join("skills")).unwrap();
+            std::fs::write(
+                src.join("extra.toml"),
+                format!(
+                    "name = \"demo\"\nversion = \"{version}\"\ndescription = \"d\"\n\n\
+                     [[skills]]\npath = \"skills/demo.md\"\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(src.join("skills/demo.md"), "# skill\n").unwrap();
+            registry.publish(&load_extra(&src).unwrap(), &src, &publisher).unwrap();
+        }
+
+        // The registry revokes the OLD build. The CURRENT build (2.0.0) installs.
+        registry
+            .revoke("demo", "1.0.0", None, Some("compromised payload".into()))
+            .unwrap();
+
+        let cfg_root = temp.path().join("cfg");
+        let paths = Paths {
+            system: cfg_root.join("system.toml"),
+            user: cfg_root.join("user.toml"),
+            repo: Some(cfg_root.join(".agents/config.toml")),
+            repo_user: Some(cfg_root.join(".agents/config.user.toml")),
+            cli_config: None,
+        };
+        manage::install_extra(
+            &paths,
+            "demo@2.0.0",
+            None,
+            ExtrasScope::User,
+            Some(&market),
+            &TrustPolicy::default(),
+        )
+        .expect("installing the non-revoked sibling version succeeds");
+
+        // Propagation reached the LOCAL launch revocation list — the exact file the
+        // launch path loads.
+        let local_root = ah_extras::extras_store_root();
+        let local = RevocationList::load_from_root(&local_root).unwrap();
+        assert!(
+            local.revocations.iter().any(|r| r.name == "demo" && r.version == "1.0.0"),
+            "install propagated the registry's demo@1.0.0 revocation to the local list"
+        );
+
+        // Launch check: a local store still holding the revoked demo@1.0.0 build is
+        // REFUSED fail-closed by the propagated revocation — with no separate
+        // `ah extras revoke`. (The launch-time store is arranged to hold the 1.0.0
+        // build: the real case this defends — a previously-installed compromised
+        // version the Marketplace has since revoked.)
+        let launch_store_root = temp.path().join("launch-store");
+        let mut launch_store = TempStore::new(launch_store_root);
+        launch_store.add("demo", &skills_only_manifest("demo")); // manifest version 1.0.0
+        let per_scope = vec![(Scope::User, v(&["demo"]))];
+        let err = resolve_launch_extras(&per_scope, &[], &[], &launch_store, &local)
+            .expect_err("the propagated revocation must refuse the revoked build at launch");
+        let chain = format!("{err:#}");
+        assert!(
+            chain.contains("REVOKED") && chain.contains("compromised payload"),
+            "launch refusal names the propagated revocation reason: {chain}"
+        );
+    }
 }

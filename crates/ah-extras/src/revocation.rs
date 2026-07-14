@@ -144,6 +144,65 @@ impl RevocationList {
             .with_context(|| format!("failed to write {}", path.display()))?;
         Ok(list)
     }
+
+    /// Merge the `incoming` entries **for a single Extra `name`** into the
+    /// revocation list at `dir` (`<dir>/revocations.toml`), returning the number
+    /// of entries newly added.
+    ///
+    /// This is the D4 install-time propagation primitive: after a Marketplace
+    /// install, the source registry's revocations for the *installed Extra name*
+    /// are folded into the LOCAL launch revocation list (the file
+    /// [`crate::market::Registry::revocations`] / launch resolution consult), so
+    /// a Marketplace-side revocation is refused at launch without a separate
+    /// local `ah extras revoke`. It is deliberately **scoped to `name`** (not the
+    /// whole registry) so an install of one Extra never imports revocations for
+    /// unrelated Extras.
+    ///
+    /// The merge is:
+    /// - **de-duplicating** — an incoming entry equal to an existing one by the
+    ///   match key `(name, version, content_hash)` is skipped, so re-installing
+    ///   the same revoked version adds nothing (idempotent);
+    /// - **non-clobbering** — existing local entries are never removed or
+    ///   rewritten, so a revocation added by `ah extras revoke` (or a prior
+    ///   propagation) always survives;
+    /// - **write-only-on-change** — the file is left untouched when nothing new
+    ///   is added, so a re-install performs no spurious write.
+    pub fn merge_entries_for_name(
+        dir: &Path,
+        incoming: &RevocationList,
+        name: &str,
+    ) -> Result<usize> {
+        let candidates: Vec<&Revocation> =
+            incoming.revocations.iter().filter(|r| r.name == name).collect();
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+
+        let path = dir.join(REVOCATIONS_FILE);
+        let mut list = Self::load(&path)?;
+        let mut added = 0usize;
+        for candidate in candidates {
+            let already = list.revocations.iter().any(|existing| {
+                existing.name == candidate.name
+                    && existing.version == candidate.version
+                    && existing.content_hash == candidate.content_hash
+            });
+            if !already {
+                list.revocations.push(candidate.clone());
+                added += 1;
+            }
+        }
+        if added == 0 {
+            return Ok(0);
+        }
+
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("failed to create store root {}", dir.display()))?;
+        let text = toml::to_string_pretty(&list).context("failed to serialize revocations.toml")?;
+        std::fs::write(&path, text)
+            .with_context(|| format!("failed to write {}", path.display()))?;
+        Ok(added)
+    }
 }
 
 #[cfg(test)]
@@ -209,5 +268,58 @@ mod tests {
         // Reloading from disk sees the persisted entry.
         let reloaded = RevocationList::load_from_root(tmp.path()).unwrap();
         assert!(reloaded.is_revoked(&identity("foo", "1.0.0", "whatever")));
+    }
+
+    #[test]
+    fn merge_entries_for_name_scopes_dedups_and_preserves_local() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // A pre-existing LOCAL revocation (e.g. via `ah extras revoke`) that the
+        // merge must never clobber.
+        RevocationList::revoke_and_save(tmp.path(), "foo", "0.9.0", None, Some("local".into()))
+            .unwrap();
+
+        // A registry list carrying revocations for foo AND an unrelated Extra.
+        let mut incoming = RevocationList::empty();
+        incoming.revocations.push(Revocation {
+            name: "foo".into(),
+            version: "1.0.0".into(),
+            content_hash: None,
+            reason: Some("compromised".into()),
+        });
+        incoming.revocations.push(Revocation {
+            name: "bar".into(),
+            version: "2.0.0".into(),
+            content_hash: None,
+            reason: Some("unrelated".into()),
+        });
+
+        // First merge for `foo` adds only the foo@1.0.0 entry (bar is out of scope).
+        let added = RevocationList::merge_entries_for_name(tmp.path(), &incoming, "foo").unwrap();
+        assert_eq!(added, 1, "only the in-scope foo entry is merged");
+
+        let list = RevocationList::load_from_root(tmp.path()).unwrap();
+        assert!(
+            list.is_revoked(&identity("foo", "0.9.0", "x")),
+            "local entry preserved"
+        );
+        assert!(
+            list.is_revoked(&identity("foo", "1.0.0", "x")),
+            "propagated entry present"
+        );
+        assert!(
+            !list.is_revoked(&identity("bar", "2.0.0", "x")),
+            "unrelated Extra not imported"
+        );
+
+        // Re-merging the same source is idempotent: nothing new is added.
+        let again = RevocationList::merge_entries_for_name(tmp.path(), &incoming, "foo").unwrap();
+        assert_eq!(again, 0, "re-merge adds no duplicate");
+        let reloaded = RevocationList::load_from_root(tmp.path()).unwrap();
+        assert_eq!(
+            reloaded.revocations.len(),
+            2,
+            "no duplicate entries after re-merge"
+        );
     }
 }

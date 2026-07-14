@@ -1392,9 +1392,38 @@
     - [ ] Track Marketplace-publisher provenance through the on-disk store so
       the launch trust tier can distinguish a known-publisher install from an
       unknown one (today the tier signal is the introducing config scope).
-    - [ ] Propagate a registry `revocations.toml` to the local launch
+    - [X] Propagate a registry `revocations.toml` to the local launch
       revocation list on install, so a Marketplace-side revocation is
       enforced at launch without a separate local `ah extras revoke`.
+      RESOLVED (D4): a successful `--marketplace` install
+      (`manage::install_extra`) now reads the source registry's
+      `revocations.toml` (`Registry::revocations`) and MERGES its entries FOR
+      THE INSTALLED EXTRA NAME into the LOCAL launch revocation list
+      (`$AH_HOME/extras/revocations.toml` — the exact file
+      `resolve_launch_extras` loads via `RevocationList::load_from_root` at the
+      `start.rs` launch seam) through the new
+      `RevocationList::merge_entries_for_name(dir, incoming, name)` primitive.
+      Scope: only the installed Extra's name is propagated (an install of one
+      Extra never imports revocations for unrelated Extras — no surprising
+      cross-Extra effects). Dedup + idempotency: the merge skips any entry
+      already present by the match key `(name, version, content_hash)` and
+      writes only when something new is added, so a re-install adds no
+      duplicate. Non-clobber: existing local entries are never removed, so a
+      revocation added via `ah extras revoke` always survives. Because
+      `fetch_verified` already refuses a revoked *installed* version at install,
+      the propagation carries that name's OTHER (sibling) versions' revocations
+      forward so they are refused at launch. Org-internal `.ah/org/extras`
+      installs go through the same `--marketplace` branch (a `.ah/org/extras`
+      dir is just another registry root), so they propagate identically — no
+      separate code path. Full chain proven end-to-end by
+      `d4_marketplace_revocation_propagates_and_launch_refuses`
+      (`crates/ah-cli/src/agent/extras_launch.rs`): publish demo@1.0.0 +
+      demo@2.0.0 → revoke demo@1.0.0 in the registry → install the non-revoked
+      demo@2.0.0 → assert the local list now contains demo@1.0.0 → assert
+      `resolve_launch_extras` REFUSES demo@1.0.0 fail-closed. Plus
+      `install_propagates_registry_revocations_to_local_list`
+      (`crates/ah-extras/tests/marketplace.rs`, scope + dedup/idempotency +
+      non-clobber) and a `merge_entries_for_name` unit test.
 
 * References
   - [[file:Extras.md][Extras — Design]] — the design this plan implements.
