@@ -365,6 +365,50 @@ fn linux_sandbox_agentfs_interpose_does_not_leak_writes() {
 }
 
 #[test]
+fn linux_sandbox_agentfs_interpose_supports_large_bash_here_strings() {
+    let daemon = ensure_agentfs_daemon();
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let _ = std::fs::remove_dir_all(test_interpose_runtime_dir());
+
+    // Bash materializes sufficiently large here-strings through `mkstemp` in
+    // the sandbox's native temporary directory. Exercise a payload large
+    // enough to use that path instead of Bash's in-memory pipe fast path.
+    let bash_cmd = r#"set -euo pipefail
+export TMPDIR=/tmp
+payload=$(head -c 100000 /dev/zero | tr '\0' x)
+grep -q '^x' <<<"$payload"
+printf 'large-here-string-ok %s\n' "${#payload}"
+"#;
+    let (rc, stdout, stderr) = run_sandbox(
+        &ah,
+        workspace.path(),
+        "agentfs-interpose",
+        bash_cmd,
+        daemon.socket_path(),
+    );
+    let log_path = write_sandbox_output_log(
+        "linux_sandbox_agentfs_interpose_supports_large_bash_here_strings",
+        &stdout,
+        &stderr,
+    );
+
+    assert_eq!(
+        rc,
+        0,
+        "large Bash here-string exited non-zero ({rc}); log: {}",
+        log_path.display()
+    );
+    assert!(
+        stdout.contains("large-here-string-ok 100000"),
+        "large Bash here-string did not preserve its complete payload; log: {}",
+        log_path.display()
+    );
+
+    let _ = std::fs::remove_dir_all(test_interpose_runtime_dir());
+}
+
+#[test]
 fn linux_sandbox_agentfs_interpose_access_sees_overlay_git_config() {
     let daemon = ensure_agentfs_daemon();
     let ah = ah_binary_path();

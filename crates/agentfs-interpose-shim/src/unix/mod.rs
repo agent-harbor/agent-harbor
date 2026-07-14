@@ -4391,6 +4391,15 @@ mod interpose {
             }
 
             let c_template = unsafe { CStr::from_ptr(template as *const c_char) };
+            // Native temp roots must preserve libc's `mkstemp` contract: the
+            // callee receives the trailing `XXXXXX` template and replaces it
+            // in place. In particular, Bash uses this path for large here-docs
+            // and here-strings. Passing an already-generated suffix through to
+            // libc makes the real `mkstemp` reject the template with EINVAL.
+            if is_sandbox_tmp_passthrough_path(&absolute_process_path(c_template)) {
+                return stackable_hooks::call_next!(template);
+            }
+
             let template_bytes = c_template.to_bytes();
             if template_bytes.len() < 6 || &template_bytes[template_bytes.len() - 6..] != b"XXXXXX" {
                 unsafe { set_errno(libc::EINVAL) };
