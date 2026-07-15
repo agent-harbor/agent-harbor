@@ -216,6 +216,14 @@ jobs:
         # above continues to compile the complete workspace.
         run: just test-rust-unit-shard ${{ matrix.shard }} ${{ matrix.total }}
 
+      # The shared setup action currently exports the devshell loader path
+      # job-wide. Clear it before JavaScript actions so the runner's host Node
+      # does not load Nix GCC libraries built against a newer glibc. The shared
+      # action fix retains this path for Bash run steps via BASH_ENV.
+      - name: Restore host loader environment for Actions runtime
+        if: ${{ always() && runner.os == 'Linux' }}
+        run: echo 'LD_LIBRARY_PATH=' >> "$GITHUB_ENV"
+
       - name: Upload skipped tests report
         if: always()
         uses: actions/upload-artifact@v4

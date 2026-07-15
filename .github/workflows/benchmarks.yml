@@ -46,6 +46,11 @@ jobs:
           cargo build --release -p ah-cli --features "agentfs zfs git btrfs"
           cargo build --release -p llm-api-proxy
 
+      - name: Run Rust throughput contracts
+        run: |
+          cargo test --release -p ah-cli --lib cloud_coding::performance_tests -- \
+            --test-threads=1 --nocapture
+
       - name: Run benchmarks
         run: |
           ARGS="--tier ci --mode sandbox"
