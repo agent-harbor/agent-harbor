@@ -297,6 +297,10 @@ impl DisplaySession {
     /// whenever `--no-zygote` is used, so this narrowly scoped launcher receives
     /// the pair. User-facing Chromium callers must use [`Self::chromium_flags`]
     /// and therefore retain the sandbox for untrusted login pages.
+    // The `return` inside the linux cfg block is required: the `#[cfg(not(linux))]`
+    // block below is a separate arm, so this is not a tail expression on Linux —
+    // clippy's needless_return is a false positive under the cfg split.
+    #[allow(clippy::needless_return)]
     pub(crate) fn electron_automation_flags(&self) -> Vec<String> {
         #[cfg(target_os = "linux")]
         {

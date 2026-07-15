@@ -526,83 +526,140 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
     fs.writeFileSync(tmpPath, text, 'utf8');
 
     const page = frame.page();
+    const uploadFileName = 'review.md';
     try {
-      // First choice: a Playwright-interceptable file chooser. Gemini's "Upload
-      // files" item usually opens a native/File-System-Access dialog that does
-      // NOT surface as a Playwright 'filechooser' event, so this often times out
-      // — we fall through to a synthetic drag-drop, which the composer's drop
-      // zone accepts without any OS dialog.
       let attached = false;
-      const plus = await frame.$('button[aria-label*="upload" i], button[aria-label*="add" i]');
-      if (plus) {
-        const viaChooser = await Promise.all([
-          page
-            .waitForEvent('filechooser', { timeout: 4000 })
-            .then(async c => {
-              await c.setFiles(tmpPath);
-              return true;
-            })
-            .catch(() => false),
-          (async () => {
-            await plus.click();
-            await page.waitForTimeout(400);
-            const fileInput = await frame.$('input[type="file"]');
-            if (fileInput) {
-              await fileInput.setInputFiles(tmpPath).catch(() => undefined);
-              return;
-            }
-            await frame.evaluate(() => {
-              const items = Array.from(
-                document.querySelectorAll('[role="menuitem"], gem-menu-item, button'),
-              ) as HTMLElement[];
-              const it = items.find(e =>
-                /^upload files/i.test((e.textContent || '').replace(/\s+/g, ' ').trim()),
+
+      // Primary: synthetic drag-drop of a real File onto Gemini's dropzone. The
+      // current composer wraps the input in an `xap-uploader-dropzone` whose drop
+      // handler reads `dataTransfer.files`, so we build a File in-page and fire
+      // dragenter/dragover/drop at the dropzone element itself (the pre-2026-07
+      // code targeted the composer form, which the new dropzone ignores). This
+      // needs no OS file-chooser dialog.
+      await frame
+        .evaluate(
+          ({ payload, name }) => {
+            const dz =
+              document.querySelector('xap-uploader-dropzone') ??
+              document.querySelector('[class*="uploader-dropzone" i]') ??
+              document.querySelector('div.ql-editor[contenteditable="true"]')?.closest('form') ??
+              document.querySelector('div.ql-editor[contenteditable="true"]');
+            if (!dz) return false;
+            const dt = new DataTransfer();
+            const file = new File([payload], name, { type: 'text/markdown' });
+            dt.items.add(file);
+            for (const type of ['dragenter', 'dragover', 'drop']) {
+              dz.dispatchEvent(
+                new DragEvent(type, { dataTransfer: dt, bubbles: true, cancelable: true }),
               );
-              (it ?? undefined)?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-            });
-          })(),
-        ]);
-        attached = viaChooser[0] === true;
-        // Close any lingering menu before trying the drop fallback.
-        await page.keyboard.press('Escape').catch(() => undefined);
-      }
+            }
+            return true;
+          },
+          { payload: text, name: uploadFileName },
+        )
+        .catch(() => false);
 
-      // Fallback: synthetic drag-drop of a real File onto the composer. Gemini's
-      // dropzone reads dataTransfer.files, so we hand it a File built in-page.
-      if (!attached) {
-        const builder = this.inputSelector() as SelectorBuilder;
-        const input = await builder.waitOn(frame);
-        await input.evaluate((el, payload) => {
-          const elem = el as Element;
-          const target = (elem.closest('[data-node-type], form, main') as HTMLElement) || elem;
-          const dt = new DataTransfer();
-          const file = new File([payload as string], 'review.md', { type: 'text/markdown' });
-          dt.items.add(file);
-          for (const type of ['dragenter', 'dragover', 'drop']) {
-            target.dispatchEvent(
-              new DragEvent(type, { dataTransfer: dt, bubbles: true, cancelable: true }),
+      // Secondary (if the drop did not take): open "Upload & tools" and drive a
+      // real <input type=file> if the menu reveals one, or intercept a filechooser.
+      const chipVisible = async () =>
+        frame
+          .evaluate(fname => {
+            const sel =
+              '[data-test-id*="file" i], [class*="file-preview" i], [class*="attachment" i], ' +
+              'xap-filed-preview, uploader-file-preview, [class*="uploader-file" i], ' +
+              'button[aria-label*="Remove" i]';
+            if (document.querySelector(sel)) return true;
+            // Filename-based fallback: the attachment chip shows the file name.
+            return Array.from(document.querySelectorAll('*')).some(
+              e =>
+                e.children.length === 0 &&
+                (e.textContent || '').replace(/\s+/g, ' ').trim() === fname,
             );
-          }
-        }, text);
+          }, uploadFileName)
+          .catch(() => false);
+
+      if (!(await chipVisible())) {
+        const tools = await frame.$(
+          'button[aria-label="Upload & tools"], button[aria-label*="Upload" i], ' +
+            'button[aria-label*="add" i]',
+        );
+        if (tools) {
+          const viaChooser = await Promise.all([
+            page
+              .waitForEvent('filechooser', { timeout: 4000 })
+              .then(async c => {
+                await c.setFiles(tmpPath);
+                return true;
+              })
+              .catch(() => false),
+            (async () => {
+              await tools.click().catch(() => undefined);
+              await page.waitForTimeout(500);
+              // Click an "Upload files" / "Files" menu item if present, which
+              // usually reveals or triggers the hidden <input type=file>.
+              await frame
+                .evaluate(() => {
+                  const items = Array.from(
+                    document.querySelectorAll('[role="menuitem"], gem-menu-item, button'),
+                  ) as HTMLElement[];
+                  const it = items.find(e =>
+                    /upload files|^files$|upload from|computer/i.test(
+                      (e.textContent || '').replace(/\s+/g, ' ').trim(),
+                    ),
+                  );
+                  it?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+                })
+                .catch(() => undefined);
+              await page.waitForTimeout(400);
+              const fileInput = await frame.$('input[type="file"]');
+              if (fileInput) await fileInput.setInputFiles(tmpPath).catch(() => undefined);
+            })(),
+          ]);
+          if (viaChooser[0] === true) attached = true;
+          await page.keyboard.press('Escape').catch(() => undefined);
+        }
       }
 
-      // Wait for the attachment chip to appear and the upload spinner to clear.
+      // Wait for the attachment chip / filename to appear (upload processing).
       const attachDeadline = Date.now() + 60000;
-      const attachmentSelector =
-        '[data-test-id*="file"], [class*="file-preview"], [class*="attachment"], ' +
-        'uploader-file-preview, button[aria-label*="Remove" i]';
       while (Date.now() < attachDeadline) {
-        const ok = await frame
-          .evaluate(sel => !!document.querySelector(sel), attachmentSelector)
-          .catch(() => false);
-        if (ok) {
+        if (attached || (await chipVisible())) {
           attached = true;
           break;
         }
         await page.waitForTimeout(500);
       }
       if (!attached) {
-        throw ChatError.elementNotFound('Gemini upload attachment chip', attachmentSelector);
+        const postDrop = await frame
+          .evaluate(fname => {
+            const fileish = Array.from(
+              document.querySelectorAll(
+                '[class*="file" i], [class*="attach" i], [class*="upload" i], [class*="preview" i]',
+              ),
+            )
+              .slice(0, 25)
+              .map(e => ({
+                tag: e.tagName.toLowerCase(),
+                cls: (e.getAttribute('class') || '').slice(0, 50),
+                text: (e.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 40),
+              }));
+            return {
+              hasFileInput: !!document.querySelector('input[type="file"]'),
+              filenameVisible: Array.from(document.querySelectorAll('*')).some(
+                e =>
+                  e.children.length === 0 &&
+                  (e.textContent || '').replace(/\s+/g, ' ').trim() === fname,
+              ),
+              fileish,
+            };
+          }, uploadFileName)
+          .catch(e => ({ error: String(e) }));
+        throw new ChatError(
+          'ElementNotFound',
+          `Gemini upload attachment chip not found after drop onto the dropzone. ` +
+            `Post-drop DOM: ${JSON.stringify(postDrop)}`,
+          { selector: 'attachment chip / filename' },
+        );
       }
       // Let the upload/processing finish before we send.
       await page.waitForTimeout(3000);
@@ -757,8 +814,14 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
     // Calculate duration
     const durationMs = Date.now() - startTime;
 
-    // Step 5: Yield 'completed' event
-    yield { event: 'completed', durationMs } as ChatStreamEvent;
+    // Step 5: Yield 'completed' with the last full snapshot as the authoritative
+    // response. Polling yields `text_delta` events for live display, but a slow
+    // response (especially Deep Think) re-renders such that a later snapshot is
+    // NOT a prefix of the earlier one — e.g. markdown tables reflow and citation
+    // chips get inserted — so accumulating the deltas duplicates the whole answer.
+    // The consumer prefers `content` over the accumulated deltas (matches the
+    // ChatGPT adapter). Without this, `--no-stream` reviews came out 2-3× repeated.
+    yield { event: 'completed', durationMs, content: lastContent } as ChatStreamEvent;
   }
 
   /**

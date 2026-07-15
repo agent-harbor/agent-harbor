@@ -1,6 +1,8 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#[cfg(unix)]
+use std::time::Instant;
 use std::{
     collections::HashMap,
     fs::{self, File},
@@ -11,8 +13,6 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-#[cfg(unix)]
-use std::time::Instant;
 
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{

@@ -98,12 +98,13 @@ ah claude --allow-dynamic-domains "add the new payments SDK"
   │  → NXDOMAIN   │       │   │   EX8b in-netns filtering resolver│   │
   │  (deny signal)│       │   │   (mutable AllowlistMatcher)      │   │
   └───────────────┘       │   │        ▲  AddHost{host}           │   │
-  ┌───────────────┐  unix │   │        │  (control channel, fd)   │   │
-  │ ah agent      │  sock │   │  ┌─────┴────────────────────────┐ │   │
-  │ request-domain│──────────▶│  │   Egress Broker              │ │   │
-  └───────────────┘       │   │  │   (ah-egress-broker)         │ │   │
-                          │   │  │  - verify peer creds         │ │   │
-                          │   │  │  - raise DomainApprovalReq   │ │   │
+  ┌───────────────┐  the  │   │        │  (control channel, fd)   │   │
+  │ ah agent      │  ONE  │   │  ┌─────┴────────────────────────┐ │   │
+  │ request-domain│  sudo │   │  │   Request Broker             │ │   │
+  │  (Domain kind)│  sock │   │  │   (ah-sudo-broker, one sock) │ │   │
+  └───────────────┘──────────▶│  │  - verify peer creds         │ │   │
+                          │   │  │  - RequestKind::Domain →     │ │   │
+                          │   │  │    raise DomainApprovalReq   │ │   │
                           │   │  │        │                     │ │   │
                           │   │  │        ▼ (reused approval bus)│ │   │
                           │   │  │  ┌───────────────────┐        │ │   │  TUI dialog
@@ -127,10 +128,27 @@ channel is a **capability** — an inherited fd the guest never holds — so the
 guest cannot self-grant egress even if it could reach the broker socket. Every
 transport/decider/grant error **fails closed** (deny).
 
+### One request socket (EG2a)
+
+There is exactly **one** guest↔host request socket per session — the sudo
+broker's `AH_SUDO_SOCKET` (a 0600 socket in a 0700 runtime dir). A domain request
+rides that socket as a tagged `ah_sudo_broker::RequestKind::Domain` (a sudo
+request is `RequestKind::Sudo`); the server dispatches on the discriminant. A
+domain request passes **no** file descriptors, skips the FD-count check and the
+sudo policy engine, raises a `DomainApprovalRequest` on a
+`PendingRegistry<DomainApprovalRequest>`, and applies an approval via an
+`EgressGrantSink`. There is **no** separate `AH_NET_REQUEST_SOCKET` and no
+separate egress broker process — `ah-egress-broker` is now only the thin
+sandbox-aware bridge (the `ControlSocketGrantSink` + the `request-domain`
+client). The broker is armed when the sudo vertical **or** the domain knob is on;
+a domain-only session binds the socket, serves only domain requests (sudo is
+denied by the empty policy), and never takes a sudo credential.
+
 ### Reused subsystems
 
 | Need                      | Reused component                                                                                                      |
 | ------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| Request transport/socket  | `ah_sudo_broker` transport: the ONE `AH_SUDO_SOCKET`, `RequestKind::{Sudo,Domain}`, and the peer-cred capture.        |
 | Approval request/decision | `ah_sudo_broker::approval`: the request-type-generic `ApprovalDecider` / `PendingRegistry` / `ApprovalOutcome`.       |
 | Peer verification         | `ah_sudo_broker::peer_identity` (`SO_PEERCRED` / `getpeereid`).                                                       |
 | Enforcement point         | EX8b `sandbox_core::process::dns_filter` — the in-netns filtering resolver, nftables dynamic sets, and matcher.       |
@@ -170,11 +188,14 @@ stricter than the sudo broker.
 
 ## Session modification
 
-When the broker is armed (`ArmedDomainBroker::arm`), the agent launch path:
+When the broker is armed (the domain knob is on, via the unified
+`ArmedBroker::arm`), the agent launch path:
 
-- **Env**: exports `AH_NET_REQUEST_SOCKET` (the broker's Unix socket) and
-  `AH_NET_SESSION_ACTIVE=1` into the agent's environment, injected by the same
-  last-wins env mechanism the sudo broker uses.
+- **Env**: exports the ONE request socket `AH_SUDO_SOCKET` (shared with the sudo
+  broker; `ah agent request-domain` resolves it from there) and
+  `AH_NET_ALLOW_DYNAMIC_DOMAINS=1` as the domain-knob marker, injected by the same
+  last-wins env mechanism the sudo broker uses. There is no separate
+  `AH_NET_REQUEST_SOCKET` (removed in EG2a).
 - **Prompt preamble**: prepends a "Network access:" block, assembled by the same
   preamble mechanism the sudo broker uses:
 
@@ -204,10 +225,11 @@ A new `AgentCommands::RequestDomain` subcommand:
 ah agent request-domain --host <fqdn> --reason <text> [--cwd <dir>] [--json]
 ```
 
-- Resolves the broker socket from `AH_NET_REQUEST_SOCKET` (set in the agent env
-  when armed). If unset/disabled, exits non-zero with a clear message.
-- Sends the request (carrying the human-facing `--reason`), which the broker
-  raises as a `DomainApprovalRequest` on the approval bus and **blocks**.
+- Resolves the ONE request broker socket from `AH_SUDO_SOCKET` (set in the agent
+  env when armed). If unset/disabled, exits non-zero with a clear message.
+- Sends a `RequestKind::Domain` (carrying the human-facing `--reason`) over that
+  socket, which the broker raises as a `DomainApprovalRequest` on the approval bus
+  and **blocks**.
 - Returns when the user decides:
   - Approved → exit `0`, prints the grant note. The broker has applied the grant,
     so the agent's **retried** connection succeeds. (`request-domain` grants
@@ -272,6 +294,46 @@ the authorization; only the broker/supervisor holding the peer end may send
 `AddHost`. A grant-application failure fails closed: the broker denies the request
 rather than telling the agent egress is open when it is not.
 
+## Base allowlist: the agent's own LLM endpoint is always included (EG3)
+
+The deny-by-default egress firewall must not break the very agent it protects. Its
+base nftables ruleset (`policy drop`) permits only netns loopback, the resolver's
+marked upstream DNS, and granted IPs — so on its own it would also block the
+agent's LLM traffic, leaving a sandboxed agent unable to reach its model and
+non-functional.
+
+Therefore, whenever the egress firewall is active — a third-party Extra clamp, OR
+`--allow-dynamic-domains`, which forces deny-by-default even with an empty
+Extra-declared host list — the launcher (`agent::start`) **always seeds the base
+egress allowlist (`ProcessConfig::egress_allowlist_hosts`) with the agent's own
+LLM endpoint host**, alongside any Extra-declared MCP hosts. The in-netns
+filtering resolver then resolves that host and admits its IPs into the nftables
+set exactly as it does for a runtime-granted host — the mechanism is the base
+allowlist, not a special-case IP rule, so it tracks CDN/IP rotation on every
+re-resolution.
+
+The LLM endpoint host is determined from the launch config, first authoritative
+source wins:
+
+1. An explicit endpoint override (`--llm-api`, `--llm-api-proxy-url`, or an
+   account whose provider sets `api_server` — e.g. the LLM API Proxy URL in tests,
+   a custom gateway in production): that URL is exactly where the agent connects.
+2. Otherwise a base-URL env var the launcher injected for a non-default provider
+   (`ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` / `OPENAI_API_BASE` / `CODEX_API_BASE`
+   / the Gemini base-url envs).
+3. Otherwise the agent's default provider endpoint (`api.anthropic.com` for
+   Claude, `api.openai.com` for Codex, ...).
+
+This stays **minimal and does not weaken confinement**: only the agent's own LLM
+endpoint is always-allowed. Every OTHER host still requires an Extra declaration
+or a runtime domain grant. The LLM host is added **only when the firewall is
+active** — a plain open-network launch is never silently forced onto the
+deny-by-default dynamic path (a non-empty host list is one of the two triggers for
+that path). And it is **fail-closed**: if the LLM endpoint host cannot be
+determined while the firewall is active, egress is NOT opened to a fallback wide
+network — the launcher logs a warning and the agent surfaces the reachability
+failure honestly.
+
 ## Security considerations
 
 - **Peer verification**: every request is checked with `SO_PEERCRED` /
@@ -285,6 +347,11 @@ rather than telling the agent egress is open when it is not.
   `allow-dynamic-domains` capability, never raise it above the user/org floor.
 - **Add-only allowlist**: grants can only widen egress; a dropped control channel
   never narrows the allowlist, and a still-non-allowlisted host stays `NXDOMAIN`.
+- **Minimal base allowlist (EG3)**: the only host the base allowlist always adds
+  is the agent's OWN LLM endpoint (so a sandboxed agent can function); every other
+  host still requires an Extra declaration or a runtime grant. The LLM host is
+  added only when the firewall is active, and its absence fails closed (egress is
+  not opened to a wide-network fallback).
 - **Fail-closed**: any broker/decider/grant/transport error denies the request.
 
 ## UI routing (EG1)

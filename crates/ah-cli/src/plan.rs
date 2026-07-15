@@ -3248,6 +3248,10 @@ mod tests {
     /// non-dry-run launch uses) and that plan refinement now uses a positive
     /// max-relaunch budget (`SPEC_REFINE_MAX_RELAUNCHES`), not 0.
     #[tokio::test]
+    // Asserts on `SPEC_REFINE_MAX_RELAUNCHES > 0` — a compile-time constant used
+    // deliberately to document/guard the design invariant that plan refinement
+    // reuses a positive relaunch budget.
+    #[allow(clippy::assertions_on_constants)]
     async fn test_plan_refine_bootstraps_ledger_and_wires_convergence_probe() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path();

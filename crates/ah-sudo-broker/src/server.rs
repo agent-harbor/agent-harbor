@@ -25,12 +25,21 @@ use std::time::Duration;
 use crate::approval::{ApprovalDecider, ApprovalOutcome, RequestIdSource, SudoApprovalRequest};
 use crate::arming::{self, Keepalive};
 use crate::audit::{AuditDecision, AuditEntry, AuditLog};
+use crate::domain::{DomainApprovalRequest, EgressGrantSink, normalize_host};
 use crate::store::{SessionStore, UserStore};
 use crate::transport::{
-    BrokerRequest, BrokerResponse, FD_COUNT, close_fds, peer_identity, recv_request_with_fds,
-    send_response,
+    BrokerRequest, BrokerResponse, DomainRequest, FD_COUNT, RequestKind, close_fds, peer_identity,
+    recv_request_with_fds, send_response,
 };
 use crate::{Decision, ElevationKind, PeerIdentity, PolicyEngine, PolicyOutcome, SudoInvocation};
+
+/// The domain-egress wiring layered onto a broker by [`Broker::bind_with_domain`]:
+/// the decider a `RequestKind::Domain` blocks on, paired with the sink an approved
+/// grant is applied through.
+pub type DomainWiring = (
+    Arc<dyn ApprovalDecider<DomainApprovalRequest>>,
+    Arc<dyn EgressGrantSink>,
+);
 
 /// Configuration for a broker server instance.
 pub struct BrokerConfig {
@@ -54,6 +63,11 @@ pub struct BrokerConfig {
     /// Explicit `ah-fs-snapshots-daemon` socket path override. When `None`, the
     /// standard `AH_FS_SNAPSHOTS_DAEMON_SOCKET` / default resolution is used.
     pub daemon_socket: Option<PathBuf>,
+    /// Whether to arm the sudo credential (`sudo -v` at bind + keepalive). `true`
+    /// for a sudo session. Set to `false` for a domain-only session: the broker
+    /// still binds the socket and serves `RequestKind::Domain`, but never touches
+    /// the sudo credential (any sudo request is denied by the empty policy).
+    pub arm_sudo: bool,
 }
 
 impl BrokerConfig {
@@ -68,6 +82,7 @@ impl BrokerConfig {
             session_id: default_session_id(),
             use_daemon: true,
             daemon_socket: None,
+            arm_sudo: true,
         }
     }
 }
@@ -103,6 +118,13 @@ pub struct BrokerContext {
     pub use_daemon: bool,
     /// Explicit daemon socket path override (M7); `None` = standard resolution.
     pub daemon_socket: Option<PathBuf>,
+    /// The decider a domain (egress) request blocks on. `None` ⇒ dynamic domain
+    /// requests are not enabled for this session (a `RequestKind::Domain` is
+    /// denied fail-closed). Set via [`BrokerContext::with_domain_support`].
+    pub domain_decider: Option<Arc<dyn ApprovalDecider<DomainApprovalRequest>>>,
+    /// Where an approved domain grant is applied (opens egress to the host).
+    /// `None` ⇒ an approved domain request cannot be applied (fail-closed deny).
+    pub grant_sink: Option<Arc<dyn EgressGrantSink>>,
 }
 
 impl BrokerContext {
@@ -127,7 +149,22 @@ impl BrokerContext {
             armed: true,
             use_daemon: config.use_daemon,
             daemon_socket: config.daemon_socket.clone(),
+            domain_decider: None,
+            grant_sink: None,
         })
+    }
+
+    /// Layer domain-egress support onto this context: register the decider a
+    /// `RequestKind::Domain` blocks on and the sink an approved grant is applied
+    /// through. Without this, domain requests fail closed (deny).
+    pub fn with_domain_support(
+        mut self,
+        decider: Arc<dyn ApprovalDecider<DomainApprovalRequest>>,
+        grant_sink: Arc<dyn EgressGrantSink>,
+    ) -> Self {
+        self.domain_decider = Some(decider);
+        self.grant_sink = Some(grant_sink);
+        self
     }
 
     /// Build a context with an explicit audit log (used by tests / e2e).
@@ -150,6 +187,8 @@ impl BrokerContext {
             armed: true,
             use_daemon: config.use_daemon,
             daemon_socket: config.daemon_socket.clone(),
+            domain_decider: None,
+            grant_sink: None,
         })
     }
 }
@@ -176,6 +215,22 @@ impl Broker {
     /// decider that an out-of-process surface resolves. For full control over
     /// the decider / stores / audit sink, use [`Broker::bind_with`].
     pub fn bind(config: BrokerConfig) -> std::io::Result<Self> {
+        Self::bind_with_domain(config, None)
+    }
+
+    /// Bind the standard sudo context (as [`Broker::bind`]) with optional
+    /// domain-egress support layered on. When `domain` is `Some((decider, sink))`
+    /// the SAME socket also serves `RequestKind::Domain` requests: the decider is
+    /// what a domain request blocks on and `sink` applies an approved grant.
+    ///
+    /// This is the consolidation entry point: one broker, one socket, both the
+    /// sudo and the egress verticals. A domain-only session (`config.arm_sudo ==
+    /// false`, empty allowlist, `allow_dynamic == false`) binds and serves only
+    /// domain requests; sudo requests are denied by the empty policy as before.
+    pub fn bind_with_domain(
+        config: BrokerConfig,
+        domain: Option<DomainWiring>,
+    ) -> std::io::Result<Self> {
         let decider: Option<Arc<dyn ApprovalDecider>> = if config.allow_dynamic {
             Some(Arc::new(crate::approval::PendingRegistry::new()))
         } else {
@@ -186,7 +241,10 @@ impl Broker {
         } else {
             None
         };
-        let ctx = BrokerContext::new(&config, decider, user_store)?;
+        let mut ctx = BrokerContext::new(&config, decider, user_store)?;
+        if let Some((domain_decider, grant_sink)) = domain {
+            ctx = ctx.with_domain_support(domain_decider, grant_sink);
+        }
         Self::bind_with(config, ctx)
     }
 
@@ -202,19 +260,29 @@ impl Broker {
             std::fs::remove_file(&config.socket_path)?;
         }
 
-        // Validate/cache the session credential before accepting any client.
-        arming::validate_sudo()?;
+        // Validate/cache the session credential before accepting any client —
+        // but only when the sudo vertical is armed. A domain-only broker never
+        // touches the sudo credential (there is no privileged command to run).
+        if config.arm_sudo {
+            arming::validate_sudo()?;
+        }
 
         let listener = UnixListener::bind(&config.socket_path)?;
         std::fs::set_permissions(&config.socket_path, std::fs::Permissions::from_mode(0o600))?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let expired = Arc::new(AtomicBool::new(false));
-        let keepalive = Keepalive::spawn(
-            Duration::from_secs(config.keepalive_secs.max(1)),
-            Arc::clone(&expired),
-            arming::refresh_sudo,
-        );
+        // The keepalive refreshes the sudo credential; a domain-only broker has
+        // none, so it runs without a keepalive (nothing to expire).
+        let keepalive = if config.arm_sudo {
+            Some(Keepalive::spawn(
+                Duration::from_secs(config.keepalive_secs.max(1)),
+                Arc::clone(&expired),
+                arming::refresh_sudo,
+            ))
+        } else {
+            None
+        };
 
         if let Some(ready) = &config.ready_file {
             std::fs::write(ready, format!("{}\n", std::process::id()))?;
@@ -227,7 +295,7 @@ impl Broker {
             ctx: Arc::new(ctx),
             stop,
             expired,
-            keepalive: Some(keepalive),
+            keepalive,
         })
     }
 
@@ -298,9 +366,102 @@ pub fn handle_connection(mut stream: UnixStream, ctx: &BrokerContext) {
         }
     };
 
-    let resp = evaluate_and_run(ctx, &request, &peer, &fds);
+    // Dispatch on the request discriminant: sudo runs a command with the passed
+    // stdio FDs; domain grants egress and passes no FDs.
+    let resp = match request {
+        RequestKind::Sudo(req) => evaluate_and_run(ctx, &req, &peer, &fds),
+        RequestKind::Domain(req) => evaluate_domain(ctx, &req, &peer),
+    };
     close_fds(&fds);
     let _ = send_response(&mut stream, &resp);
+}
+
+/// Core domain-egress decision path (the analog of [`evaluate_and_run`] for the
+/// egress vertical), factored out so tests can drive it directly. Verify the
+/// peer, normalize the host, raise the approval request on the domain decider,
+/// block until a human decides, and apply the grant on approval. A domain
+/// request SKIPS the FD-count check and the sudo policy engine entirely. Any
+/// error — unverified peer, missing decider/sink, decider error, grant failure —
+/// fails closed (deny), never falsely claiming egress opened.
+fn evaluate_domain(
+    ctx: &BrokerContext,
+    request: &DomainRequest,
+    peer: &PeerIdentity,
+) -> BrokerResponse {
+    // 1. Fail closed on an unverifiable peer — never trust the agent's claim.
+    if !peer.is_verified() {
+        return BrokerResponse::domain_denied(
+            "egress denied: requester identity could not be verified",
+        );
+    }
+
+    // 2. Normalize/validate the host (rejects bogus/injected values before they
+    //    could reach the resolver control channel).
+    let Some(host) = normalize_host(&request.host) else {
+        return BrokerResponse::domain_denied(format!(
+            "egress denied: '{}' is not a valid hostname",
+            request.host
+        ));
+    };
+
+    // 3. Fail closed when dynamic domain requests are not enabled for this
+    //    session (no decider registered).
+    let Some(decider) = &ctx.domain_decider else {
+        return BrokerResponse::domain_denied(format!(
+            "egress denied: '{host}' — dynamic domain requests are not enabled for this session"
+        ));
+    };
+
+    // 4. Raise the approval request and BLOCK until a human decides.
+    let approval = DomainApprovalRequest {
+        id: ctx.ids.next(),
+        session_id: ctx.session_id.clone(),
+        requester: peer.clone(),
+        host: host.clone(),
+        reason: if request.reason.trim().is_empty() {
+            None
+        } else {
+            Some(request.reason.clone())
+        },
+        cwd: request.cwd.clone(),
+    };
+
+    let outcome = match decider.decide(&approval) {
+        Ok(o) => o,
+        Err(e) => {
+            return BrokerResponse::domain_denied(format!(
+                "egress denied: approval request failed ({e})"
+            ));
+        }
+    };
+
+    // 5. Apply the decision.
+    if !outcome.decision.is_allow() {
+        return BrokerResponse::domain_denied(format!("egress to '{host}' denied by approver"));
+    }
+
+    // 6. Approved → apply the grant (open egress). A missing sink or a grant
+    //    failure fails closed: never tell the agent egress is open when it is not.
+    let Some(sink) = &ctx.grant_sink else {
+        return BrokerResponse::domain_denied(format!(
+            "egress to '{host}' approved but no grant sink is configured for this session"
+        ));
+    };
+    if let Err(e) = sink.grant(&host) {
+        return BrokerResponse::domain_denied(format!(
+            "egress to '{host}' approved but could not be applied: {e}"
+        ));
+    }
+
+    let scope_note = match &outcome.decision {
+        Decision::AllowPersist { scope } | Decision::DenyPersist { scope } => {
+            format!(" (scope: {scope:?})")
+        }
+        _ => String::new(),
+    };
+    BrokerResponse::domain_granted(format!(
+        "granted: egress to '{host}' is now allowed{scope_note}; retry the connection"
+    ))
 }
 
 /// Core decision + execution path, factored out so tests can drive it directly.
@@ -623,6 +784,7 @@ fn run_and_audit(
             BrokerResponse {
                 status: code,
                 error: None,
+                granted: None,
             }
         }
         Err(e) => {
@@ -650,6 +812,7 @@ fn grant_response(inv: &SudoInvocation) -> BrokerResponse {
             inv.canonical_command(),
             inv.run_as.display()
         )),
+        granted: None,
     }
 }
 
@@ -822,5 +985,176 @@ mod tests {
             1,
             "second identical invocation must be auto-denied without prompting"
         );
+    }
+}
+
+/// Domain (egress) request-path tests: the same broker socket serves
+/// `RequestKind::Domain` via [`evaluate_domain`]. These prove the consolidated
+/// vertical — deny-by-default, fail-closed on every error, grant on approve —
+/// exactly as the standalone egress broker did before consolidation.
+#[cfg(test)]
+mod domain_tests {
+    use super::*;
+    use crate::approval::{MockDecider, PendingRegistry};
+    use crate::domain::RecordingGrantSink;
+    use crate::{ApprovalOutcome, PolicyScope};
+
+    fn verified_peer() -> PeerIdentity {
+        PeerIdentity {
+            uid: Some(1000),
+            gid: Some(1000),
+            sid: None,
+        }
+    }
+
+    fn unverified_peer() -> PeerIdentity {
+        PeerIdentity {
+            uid: None,
+            gid: None,
+            sid: None,
+        }
+    }
+
+    fn ctx_with(
+        decider: Arc<dyn ApprovalDecider<DomainApprovalRequest>>,
+        sink: Arc<dyn EgressGrantSink>,
+    ) -> BrokerContext {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = BrokerConfig::new(dir.path().join("socket"), String::new(), false);
+        config.session_id = "test-sess".to_string();
+        config.arm_sudo = false;
+        let audit = AuditLog::to_file(dir.path().join("audit.jsonl"));
+        BrokerContext::with_audit(&config, None, None, audit)
+            .unwrap()
+            .with_domain_support(decider, sink)
+    }
+
+    fn req(host: &str) -> DomainRequest {
+        DomainRequest {
+            host: host.to_string(),
+            reason: "need it".to_string(),
+            cwd: "/tmp".to_string(),
+        }
+    }
+
+    #[test]
+    fn unverified_peer_denied() {
+        let sink = Arc::new(RecordingGrantSink::new());
+        let decider: Arc<dyn ApprovalDecider<DomainApprovalRequest>> =
+            Arc::new(MockDecider::new(ApprovalOutcome::allow()));
+        let ctx = ctx_with(decider, sink.clone());
+        let resp = evaluate_domain(&ctx, &req("api.example.com"), &unverified_peer());
+        assert_eq!(resp.granted, Some(false));
+        assert!(resp.error.unwrap().contains("could not be verified"));
+        assert!(sink.granted().is_empty(), "no grant on an unverified peer");
+    }
+
+    #[test]
+    fn approved_request_applies_grant() {
+        let sink = Arc::new(RecordingGrantSink::new());
+        let decider: Arc<dyn ApprovalDecider<DomainApprovalRequest>> =
+            Arc::new(MockDecider::new(ApprovalOutcome::allow()));
+        let ctx = ctx_with(decider, sink.clone());
+        let resp = evaluate_domain(&ctx, &req("API.Example.com."), &verified_peer());
+        assert_eq!(resp.granted, Some(true), "message: {:?}", resp.error);
+        // The grant was applied with the NORMALIZED host.
+        assert_eq!(sink.granted(), vec!["api.example.com"]);
+    }
+
+    #[test]
+    fn denied_request_applies_no_grant() {
+        let sink = Arc::new(RecordingGrantSink::new());
+        let decider: Arc<dyn ApprovalDecider<DomainApprovalRequest>> =
+            Arc::new(MockDecider::new(ApprovalOutcome::deny()));
+        let ctx = ctx_with(decider, sink.clone());
+        let resp = evaluate_domain(&ctx, &req("api.example.com"), &verified_peer());
+        assert_eq!(resp.granted, Some(false));
+        assert!(sink.granted().is_empty());
+    }
+
+    #[test]
+    fn failing_decider_fails_closed() {
+        let sink = Arc::new(RecordingGrantSink::new());
+        let decider: Arc<dyn ApprovalDecider<DomainApprovalRequest>> =
+            Arc::new(MockDecider::failing());
+        let ctx = ctx_with(decider, sink.clone());
+        let resp = evaluate_domain(&ctx, &req("api.example.com"), &verified_peer());
+        assert_eq!(resp.granted, Some(false));
+        assert!(resp.error.unwrap().contains("approval request failed"));
+        assert!(sink.granted().is_empty());
+    }
+
+    #[test]
+    fn grant_failure_fails_closed() {
+        let sink = Arc::new(RecordingGrantSink::failing());
+        let decider: Arc<dyn ApprovalDecider<DomainApprovalRequest>> =
+            Arc::new(MockDecider::new(ApprovalOutcome::allow()));
+        let ctx = ctx_with(decider, sink.clone());
+        let resp = evaluate_domain(&ctx, &req("api.example.com"), &verified_peer());
+        assert_eq!(
+            resp.granted,
+            Some(false),
+            "approved but grant failed → deny"
+        );
+        assert!(resp.error.unwrap().contains("could not be applied"));
+    }
+
+    #[test]
+    fn bogus_host_denied() {
+        let sink = Arc::new(RecordingGrantSink::new());
+        let decider: Arc<dyn ApprovalDecider<DomainApprovalRequest>> =
+            Arc::new(MockDecider::new(ApprovalOutcome::allow()));
+        let ctx = ctx_with(decider, sink.clone());
+        let resp = evaluate_domain(&ctx, &req("http://evil.com/path"), &verified_peer());
+        assert_eq!(resp.granted, Some(false));
+        assert!(sink.granted().is_empty());
+    }
+
+    #[test]
+    fn no_decider_fails_closed() {
+        // A domain request with no domain decider registered must fail closed.
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = BrokerConfig::new(dir.path().join("socket"), String::new(), false);
+        config.arm_sudo = false;
+        let audit = AuditLog::to_file(dir.path().join("audit.jsonl"));
+        let ctx = BrokerContext::with_audit(&config, None, None, audit).unwrap();
+        let resp = evaluate_domain(&ctx, &req("api.example.com"), &verified_peer());
+        assert_eq!(resp.granted, Some(false));
+        assert!(resp.error.unwrap().contains("not enabled"));
+    }
+
+    // The focused broker + approval-bus + grant-application proof: a request
+    // parks on the PendingRegistry; resolving it Allow drives the grant.
+    #[test]
+    fn pending_registry_request_resolve_grants() {
+        let sink = Arc::new(RecordingGrantSink::new());
+        let registry: PendingRegistry<DomainApprovalRequest> = PendingRegistry::new();
+        let decider: Arc<dyn ApprovalDecider<DomainApprovalRequest>> = Arc::new(registry.clone());
+        let ctx = Arc::new(ctx_with(decider, sink.clone()));
+
+        let ctx_bg = Arc::clone(&ctx);
+        let handle = std::thread::spawn(move || {
+            evaluate_domain(&ctx_bg, &req("granted.test"), &verified_peer())
+        });
+
+        // Wait for the request to show up as pending, then approve it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while registry.list_pending().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let pending = registry.list_pending();
+        assert_eq!(pending.len(), 1, "request should be pending");
+        assert_eq!(pending[0].host, "granted.test");
+
+        assert!(registry.resolve(
+            pending[0].id,
+            ApprovalOutcome::decision(Decision::AllowPersist {
+                scope: PolicyScope::Session
+            })
+        ));
+
+        let resp = handle.join().unwrap();
+        assert_eq!(resp.granted, Some(true), "message: {:?}", resp.error);
+        assert_eq!(sink.granted(), vec!["granted.test"]);
     }
 }

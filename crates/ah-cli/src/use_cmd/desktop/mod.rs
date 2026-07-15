@@ -13,6 +13,7 @@ pub mod elements;
 pub mod lifecycle;
 pub mod linux_substrate;
 pub mod login_session_cmd;
+pub mod login_surface_registry;
 pub mod mcp_server;
 pub mod mcp_tools;
 pub mod ocr;

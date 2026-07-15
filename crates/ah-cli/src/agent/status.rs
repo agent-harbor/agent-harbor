@@ -490,6 +490,15 @@ impl AgentStatusArgs {
                     timestamp, e.kind, prompt, request
                 );
             }
+            SessionEvent::LoginRequired(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let provider = String::from_utf8_lossy(&e.provider);
+                let request = String::from_utf8_lossy(&e.request);
+                println!(
+                    "[{}] LOGIN_REQUIRED ({}) [request {}]",
+                    timestamp, provider, request
+                );
+            }
             SessionEvent::LinkSpans(e) => {
                 let timestamp = format_timestamp(e.timestamp);
                 println!("[{}] LINK_SPANS ({} span(s))", timestamp, e.spans.len());
