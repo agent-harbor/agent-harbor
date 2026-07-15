@@ -477,5 +477,7 @@ fn event_type_name(event: &ah_scenario_format::TimelineEvent) -> &'static str {
         TimelineEvent::ShareRevoke { .. } => "ShareRevoke",
         TimelineEvent::ParticipantJoin { .. } => "ParticipantJoin",
         TimelineEvent::ParticipantControl { .. } => "ParticipantControl",
+        TimelineEvent::SuggestPropose { .. } => "SuggestPropose",
+        TimelineEvent::SuggestResolve { .. } => "SuggestResolve",
     }
 }

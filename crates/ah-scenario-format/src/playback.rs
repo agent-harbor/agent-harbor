@@ -318,6 +318,11 @@ impl TimelineBuilder {
             | TimelineEvent::ShareRevoke { .. }
             | TimelineEvent::ParticipantJoin { .. }
             | TimelineEvent::ParticipantControl { .. } => {}
+            // Moderated Driving (Session-Sharing M9): propose / resolve drive the
+            // real approval queue + delivery through the REST suggestion
+            // endpoints in the moderated-driving harness, not the mock-agent
+            // playback stream. No-op here.
+            TimelineEvent::SuggestPropose { .. } | TimelineEvent::SuggestResolve { .. } => {}
         }
         Ok(())
     }

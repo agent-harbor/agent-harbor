@@ -1494,6 +1494,7 @@ fn test_scenario_format_exhaustive_coverage() {
                 redacted: None,
                 roster: None,
                 audit: None,
+                suggestions: None,
             },
         },
         TimelineEvent::Complete { complete: true },

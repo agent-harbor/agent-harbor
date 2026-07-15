@@ -1566,7 +1566,12 @@ fn push_actions_for_event(
         | TimelineEvent::ShareCreate { .. }
         | TimelineEvent::ShareRevoke { .. }
         | TimelineEvent::ParticipantJoin { .. }
-        | TimelineEvent::ParticipantControl { .. } => {}
+        | TimelineEvent::ParticipantControl { .. }
+        // Moderated Driving (Session-Sharing M9): propose / resolve drive the
+        // real approval queue + delivery through the REST suggestion endpoints
+        // in the moderated-driving harness — no-op for the ACP mock agent.
+        | TimelineEvent::SuggestPropose { .. }
+        | TimelineEvent::SuggestResolve { .. } => {}
     }
 }
 

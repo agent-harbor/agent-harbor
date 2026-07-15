@@ -938,9 +938,78 @@ pub enum TimelineEvent {
         #[serde(rename = "participantControl")]
         participant_control: ParticipantControlData,
     },
+    /// Moderated Driving (Session-Sharing M9): a suggester proposes a message
+    /// for approval. The proposal enters the approval queue and is **not**
+    /// delivered to the agent. Maps to `POST /api/v1/sessions/{id}/suggestions`.
+    SuggestPropose {
+        #[serde(rename = "suggestPropose")]
+        suggest_propose: SuggestProposeData,
+    },
+    /// Moderated Driving (Session-Sharing M9): an approver resolves a pending
+    /// proposal — approve / edit-and-approve (deliver with nested attribution)
+    /// or dismiss (never delivered). Maps to
+    /// `POST /api/v1/sessions/{id}/suggestions/{sid}/{approve|dismiss}`.
+    SuggestResolve {
+        #[serde(rename = "suggestResolve")]
+        suggest_resolve: SuggestResolveData,
+    },
     Complete {
         complete: bool,
     },
+}
+
+/// `suggestPropose` event data (Session-Sharing M9, Scenario-Format
+/// §"Moderated driving — propose / edit / submit").
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SuggestProposeData {
+    /// The suggester participant id.
+    #[serde(default, rename = "as")]
+    pub as_actor: Option<String>,
+    /// The proposed message content.
+    pub input: String,
+    /// Optional stable handle a later `suggestResolve.proposal` references.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// When `true`, the scenario expects the approval policy to auto-approve
+    /// this proposal on submit (delivered immediately without a
+    /// `suggestResolve`).
+    #[serde(default)]
+    pub expect_auto_approve: bool,
+}
+
+/// The decision an approver renders on a pending proposal (Session-Sharing M9).
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SuggestDecisionKind {
+    /// Deliver the proposal verbatim.
+    #[default]
+    Approve,
+    /// Deliver an edited version (`editedInput`).
+    EditAndApprove,
+    /// Reject the proposal; never delivered.
+    Dismiss,
+}
+
+/// `suggestResolve` event data (Session-Sharing M9). An approver resolves a
+/// pending proposal referenced by its `suggestPropose` handle.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SuggestResolveData {
+    /// The approver participant id.
+    #[serde(default, rename = "as")]
+    pub as_actor: Option<String>,
+    /// The `suggestPropose` handle whose proposal is resolved.
+    pub proposal: String,
+    /// Approve / edit-and-approve / dismiss.
+    #[serde(default)]
+    pub decision: SuggestDecisionKind,
+    /// The edited message to deliver (required for `edit_and_approve`).
+    #[serde(default)]
+    pub edited_input: Option<String>,
+    /// Optional dismiss reason returned to the suggester.
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 /// The capability mode a `shareCreate` grant confers (Session-Sharing M7).
@@ -1409,6 +1478,28 @@ pub struct AssertionData {
     /// Share Control (Session-Sharing M7): assert the audit trail contains the
     /// expected share lifecycle records (mint / revoke / open).
     pub audit: Option<Vec<AuditAssertion>>,
+    /// Moderated Driving (Session-Sharing M9): assert the approval-queue state —
+    /// each expected proposal's suggester and status.
+    pub suggestions: Option<Vec<SuggestionAssertion>>,
+}
+
+/// One expected proposal in the approval queue (Session-Sharing M9). Drives the
+/// `assert.suggestions` check against `GET /api/v1/sessions/{id}/suggestions`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SuggestionAssertion {
+    /// The suggester participant id the proposal is attributed to.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// The `suggestPropose` handle this assertion refers to, when checked.
+    #[serde(default)]
+    pub proposal: Option<String>,
+    /// The expected status (`pending` | `approved` | `dismissed` | `expired`).
+    #[serde(default)]
+    pub status: Option<String>,
+    /// A substring the proposal body must contain, when checked.
+    #[serde(default)]
+    pub contains: Option<String>,
 }
 
 /// One expected roster entry (Session-Sharing M7). Drives the `assert.roster`

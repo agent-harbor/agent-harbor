@@ -994,6 +994,34 @@ impl Server {
                 "/shared/:session_id/drive",
                 post(handlers::sharing::drive_shared),
             )
+            // Session-Sharing M9 — Moderated Driving (Suggest-and-Approve): the
+            // proposal queue (submit / list / approve / edit-and-approve /
+            // dismiss + batch) and the M3 cross-agent inbound advisor seam.
+            .route(
+                "/sessions/:id/suggestions",
+                post(handlers::suggestions::submit_suggestion)
+                    .get(handlers::suggestions::list_suggestions),
+            )
+            .route(
+                "/sessions/:id/suggestions/approve-batch",
+                post(handlers::suggestions::approve_suggestions_batch),
+            )
+            .route(
+                "/sessions/:id/suggestions/dismiss-batch",
+                post(handlers::suggestions::dismiss_suggestions_batch),
+            )
+            .route(
+                "/sessions/:id/suggestions/:sid/approve",
+                post(handlers::suggestions::approve_suggestion),
+            )
+            .route(
+                "/sessions/:id/suggestions/:sid/dismiss",
+                post(handlers::suggestions::dismiss_suggestion),
+            )
+            .route(
+                "/sessions/:id/messages",
+                post(handlers::suggestions::post_agent_message),
+            )
             .route(
                 "/sessions/:id/pty",
                 get(handlers::sessions::stream_session_pty),

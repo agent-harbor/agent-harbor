@@ -477,6 +477,7 @@ fn test_filesystem_exists_assertion_pass() {
         redacted: None,
         roster: None,
         audit: None,
+        suggestions: None,
     };
 
     let results = runner.run(&assertion_data).unwrap();
@@ -504,6 +505,7 @@ fn test_filesystem_exists_assertion_fail() {
         redacted: None,
         roster: None,
         audit: None,
+        suggestions: None,
     };
 
     let results = runner.run(&assertion_data).unwrap();
@@ -532,6 +534,7 @@ fn test_filesystem_not_exists_assertion() {
         redacted: None,
         roster: None,
         audit: None,
+        suggestions: None,
     };
 
     let results = runner.run(&assertion_data).unwrap();

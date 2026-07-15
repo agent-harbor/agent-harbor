@@ -2878,6 +2878,18 @@ pub struct AppState {
     pub cost_budget_notifier:
         Option<std::sync::Arc<dyn ah_notification_routing::NotificationRouter>>,
 
+    /// Session-Sharing M9 (Moderated Driving) — optional Notification-Routing
+    /// router the moderated-driving proposal queue publishes a
+    /// `DraftApproval`-kind notification through when a suggestion is submitted
+    /// for a human decision (the approver's inline card + inbox item, per
+    /// `Session-Sharing.md` §"The proposal → approval → deliver pipeline"). `None`
+    /// keeps the OSS default (the proposal is persisted + listable but no live
+    /// approver alert is pushed). Set by production wiring to a
+    /// [`ah_notification_routing::BasicNotificationRouter`]; tests inject a
+    /// recording mock to assert the publish.
+    pub suggestion_notifier:
+        Option<std::sync::Arc<dyn ah_notification_routing::NotificationRouter>>,
+
     /// Scheduled Tasks subsystem (Phase S.4) — wakeup channel into the
     /// background [`ah_scheduled_tasks_runtime::Runner`].  PATCH
     /// handlers that change a row's `schedule` field send `()` on this

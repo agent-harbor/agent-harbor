@@ -164,5 +164,7 @@ fn describe_event(event: &TimelineEvent) -> String {
         TimelineEvent::ShareRevoke { .. } => "shareRevoke".to_string(),
         TimelineEvent::ParticipantJoin { .. } => "participantJoin".to_string(),
         TimelineEvent::ParticipantControl { .. } => "participantControl".to_string(),
+        TimelineEvent::SuggestPropose { .. } => "suggestPropose".to_string(),
+        TimelineEvent::SuggestResolve { .. } => "suggestResolve".to_string(),
     }
 }

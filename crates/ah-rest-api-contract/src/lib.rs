@@ -14,6 +14,7 @@ pub mod recording;
 pub mod redaction;
 pub mod sharing;
 pub mod sudo;
+pub mod suggestions;
 pub mod types;
 pub mod validation;
 

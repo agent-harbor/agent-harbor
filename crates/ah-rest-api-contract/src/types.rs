@@ -920,6 +920,43 @@ pub fn render_manager_relay(upstream: &Participant, body: &str) -> String {
     format!("{header}\n{}", render_attributed_message(upstream, body))
 }
 
+/// Render an **approved suggestion** for delivery to the agent, with **nested
+/// attribution** that preserves the originator and names the approver — e.g.
+/// `[from: Carol (suggested), approved by Alice]` — followed by the (escaped)
+/// message body (Session-Sharing.md §"Moderated Driving (Suggest-and-Approve)"
+/// step 3).
+///
+/// This is the moderated-driving **trust-elevation gate** made visible in the
+/// framing: an un-approved proposal never reaches the agent at all; once a
+/// driver approves, the suggestion becomes an owner-vouched, *trusted* message,
+/// so the body is delivered as trusted text — but the framing is still
+/// host-generated and the body passes through [`escape_participant_framing`] so
+/// a hostile suggester can neither forge another header nor break the frame. The
+/// outer header names both the originating suggester (with a `(suggested)` role
+/// marker) and the approver who let it through, so the agent and the audit log
+/// both see who proposed it and who vouched for it. Precedent:
+/// [`render_manager_relay`]'s nested attribution.
+pub fn render_suggestion_delivery(
+    suggester: &Participant,
+    approver_name: &str,
+    body: &str,
+) -> String {
+    let suggester_name = sanitize_inline(&suggester.display_name);
+    let approver = sanitize_inline(approver_name);
+    let header = format!("[from: {suggester_name} (suggested), approved by {approver}]");
+    format!("{header}\n{}", escape_participant_framing(body))
+}
+
+/// The host-generated framing marker recorded on the moderated-driving approval
+/// audit / [`ContextInjectionTag::Attribution`] event: the nested
+/// `[from: X (suggested), approved by Y]` header line, without duplicating the
+/// whole body into the timeline.
+pub fn suggestion_framing_marker(suggester: &Participant, approver_name: &str) -> String {
+    let suggester_name = sanitize_inline(&suggester.display_name);
+    let approver = sanitize_inline(approver_name);
+    format!("[from: {suggester_name} (suggested), approved by {approver}]")
+}
+
 /// One buffered ambient group message paired with its resolved sender
 /// [`Participant`], for [`render_group_ambient_buffer`].
 #[derive(Clone, Debug, PartialEq, Eq)]

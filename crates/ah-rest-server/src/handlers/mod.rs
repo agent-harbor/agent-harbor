@@ -65,6 +65,7 @@ pub mod slack_oauth;
 pub mod snapshots;
 pub mod starting_points;
 pub mod sudo_approvals;
+pub mod suggestions;
 pub mod tasks;
 pub mod telegram_branded;
 pub mod user;

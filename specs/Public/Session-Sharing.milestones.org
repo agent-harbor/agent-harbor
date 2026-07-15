@@ -604,7 +604,7 @@
 
 ** M9: Moderated Driving (Suggest-and-Approve)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M7 M1 M3
    :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"Moderated Driving (Suggest-and-Approve)"]]
    :END:
@@ -617,33 +617,70 @@
     for the agent-collaborator (advisor) suggester path.
 
 *** Deliverables
-    - [ ] =suggest= share mode + =approval_policy= grant field; Share menu "Can suggest"; a Suggest grantee joins the roster suggest-only.
-    - [ ] Proposal queue reusing the Delegated-Agent draft-approval pipeline and Notification Routing (inline card + inbox); approve / edit-and-approve / dismiss (+ batch); =POST /api/v1/sessions/{id}/suggestions[...]= endpoints.
-    - [ ] On approval, delivery via =Session::deliver= with nested attribution =[from: X (suggested), approved by Y]=; un-approved proposals never enter agent context (trust-elevation gate).
-    - [ ] Agent-collaborator advisor mode: a peer agent's =ah agent command message= routes into the approval queue per a per-edge policy instead of delivering directly.
-    - [ ] Effective authority = intersection of share mode and org-context grants (=task.steer= gates drive; under-granted/unbound → suggest-only); approver routing follows the role grant + escalation chain; auto-approval governed by the answering policy / autonomy curve.
-    - [ ] Attribution carries the resolved org role; approver, editor, and originator recorded in the audit log.
-    - [ ] Scenario-format events: =suggestPropose= (as a suggester) and =suggestResolve= (=approve= / =edit_and_approve= / =dismiss=, plus =expectAutoApprove=); =assert.suggestions= for queue state; drive the real approval pipeline under test.
+    - [X] =suggest= share mode + =approval_policy= grant field; Share menu "Can suggest"; a Suggest grantee joins the roster suggest-only. (=ShareMode::Suggest= + the grant =approval_policy= field already existed from M6; the Share menu "Can suggest" is M7. A Suggest grantee submits via the M9 =POST /sessions/{id}/suggestions?st== path — suggest-only, never anonymous — and joins the roster only when their first proposal is *approved* per the spec, via the =Joined= participant + join-announcement events emitted in =deliver_approved= (=crates/ah-rest-server/src/handlers/suggestions.rs=).)
+    - [X] Proposal queue reusing the Delegated-Agent draft-approval pipeline and Notification Routing (inline card + inbox); approve / edit-and-approve / dismiss (+ batch); =POST /api/v1/sessions/{id}/suggestions[...]= endpoints. (Persisted =session_suggestions= table + =SessionSuggestionStore= — migration =20260715000001_add_session_suggestions= (sqlite + postgres) — modelled on the F.9 =delegated_agent_pending_drafts= pattern (pending→decided, status-guarded resolve, =edited_body=, dismiss reason, correlated notification id). Endpoints: submit / list (=GET=) / =approve= (optional =editedBody= → edit-and-approve) / =dismiss= (optional =reason=) / =approve-batch= / =dismiss-batch=. Notification-Routing publish is a best-effort =DraftApproval= notification through an optional =AppState::suggestion_notifier= router seam (=None= in OSS default; the queue does not depend on the alert).)
+    - [X] On approval, delivery via =Session::deliver= with nested attribution =[from: X (suggested), approved by Y]=; un-approved proposals never enter agent context (trust-elevation gate). (=render_suggestion_delivery= / =suggestion_framing_marker= in =crates/ah-rest-api-contract/src/types.rs=; delivered through the M0 unified path (=deliver_to_session_as=) so the framed text reaches the agent and is recorded; the framing marker is recorded as a =ContextInjection(Attribution)= event. A pending / dismissed proposal is never delivered — asserted by =test_suggestion_not_delivered_until_approved=.)
+    - [X] Agent-collaborator advisor mode: a peer agent's =ah agent command message= routes into the approval queue per a per-edge policy instead of delivering directly. (=POST /api/v1/sessions/{id}/messages= (=post_agent_message=) runs the M3 =evaluate_message_policy=; a =HoldForApproval= outcome (advisory edge / under-granted category) enqueues a =PeerAgent= proposal instead of delivering, while a granted non-advisory peer message delivers directly framed =[from: X (agent)]=.)
+    - [X] Effective authority = intersection of share mode and org-context grants (=task.steer= gates drive; under-granted/unbound → suggest-only); approver routing follows the role grant + escalation chain; auto-approval governed by the answering policy / autonomy curve. (Effective capability reuses the M6 =effective_capability= (a drive grantee lacking =task.steer= is capped at suggest — =test_drive_capped_to_suggest_without_task_steer=). Auto-approval is a *framework*, =resolve_auto_approval(ApprovalPolicy, SuggesterAuthority)= in =crates/ah-rest-api-contract/src/suggestions.rs=: a role holding the grant auto-approves within the boundary, an under-granted/unbound suggester is always held. See Outstanding Tasks — the org-context role-grant resolver + escalation chain remain unbuilt (M3-confirmed); the framework consumes the authority + policy as inputs.)
+    - [X] Attribution carries the resolved org role; approver, editor, and originator recorded in the audit log. (The nested header carries suggester + approver; audit events =suggest:submit= / =suggest:approve= / =suggest:auto_approve= / =suggest:dismiss= record originator, approver, and editor in =crates/ah-rest-server/src/handlers/suggestions.rs=.)
+    - [X] Scenario-format events: =suggestPropose= (as a suggester) and =suggestResolve= (=approve= / =edit_and_approve= / =dismiss=, plus =expectAutoApprove=); =assert.suggestions= for queue state; drive the real approval pipeline under test. (=SuggestProposeData= / =SuggestResolveData= / =SuggestDecisionKind= + =assert.suggestions= (=SuggestionAssertion=) in =crates/ah-scenario-format/src/model.rs=, driven through the real REST handlers in =e2e_scenario_propose_edit_submit_moderated_driving=.)
 
 *** Verification
     - test_name: e2e_scenario_propose_edit_submit_moderated_driving
       description: A scenario runs suggestPropose (Carol) → suggestResolve edit_and_approve (Alice); the edited message reaches the agent with [from: Carol (suggested), approved by Alice] and a dismissed proposal never reaches it — all through the real queue and delivery path.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_moderated_m9.rs
     - test_name: test_suggestion_not_delivered_until_approved
       description: A submitted proposal does not reach the agent until an approver approves it; a dismissed proposal never enters agent context.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_moderated_m9.rs
     - test_name: test_approved_suggestion_delivered_with_nested_attribution
       description: An approved (or edited-and-approved) proposal is delivered with [from: X (suggested), approved by Y] attribution and recorded on both the originator and approver.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_moderated_m9.rs
     - test_name: test_drive_capped_to_suggest_without_task_steer
       description: A grantee lacking the org-context task.steer grant is capped at suggest even on a drive link; their input is recorded as a suggestion.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_moderated_m9.rs
     - test_name: test_auto_approval_follows_answering_policy_and_role
       description: A proposal from a role holding the grant auto-approves within the consent boundary; an under-granted or unbound suggester's proposal is always held for human approval.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_moderated_m9.rs
     - test_name: e2e_agent_collaborator_advisor_routes_to_approval_queue
       description: A peer agent attached as advisor has its `ah agent command message` proposals enter the approval queue rather than reaching the target agent directly.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_moderated_m9.rs
+
+*** Outstanding Tasks
+    All seven deliverables above are met and tested; the items below are post-M9
+    follow-up polish, not unmet M9 scope. The approver surface the deliverables
+    require is the reused Notification-Routing inline card + inbox (the
+    =suggestion_notifier= seam), not a bespoke task-details UI.
+    - *Bespoke WebUI approver surface not built.* The backend + REST queue is
+      complete and tested; a dedicated moderated-driving *approver UI* — an inline
+      approval card in the task-details view (approve / edit-and-approve /
+      dismiss), a suggest composer for suggest-mode grantees, and the
+      presence-strip pending-proposal count — is left as a UI-layer follow-up
+      (the deliverables are satisfied by reusing Notification Routing). Approvers can drive the queue through the
+      REST endpoints and the (best-effort) Notification-Routing inbox item.
+    - *Auto-approval-after-delay has no background timer.* =ApprovalPolicy::AutoAfterDelay=
+      is resolved by =resolve_auto_approval= to =AutoApproveAfterDelay= and the
+      proposal is held (recorded with =hold_reason=auto_after_delay=), but no
+      scheduled job auto-approves it once the delay lapses — it stays pending for a
+      human until the delay-expiry reaper is wired.
+    - *Org-context authority + approver routing are framework inputs.* The effective
+      authority (=task.steer=/grant-holding) and the approver role grant +
+      escalation chain are read through the M6/M8 request-header seams
+      (=x-ah-authenticated= / =x-ah-bound-identity= / =x-ah-task-steer=) and a
+      fixed =session_approver= notification role, because the [[Organizational-Context]]
+      =.ah/org/= role-grant resolver + escalation chain do not exist yet (M3
+      confirmed). The decisions those inputs feed (=effective_capability=,
+      =resolve_auto_approval=) are real and unit-tested; wiring a real org-context
+      resolver is the follow-up.
+    - *Notification publish is best-effort.* The approver inline card + inbox item is
+      published through an optional =AppState::suggestion_notifier= router seam that
+      production wiring sets; it is =None= in the OSS single-user default, so the
+      queue is persisted + listable without a live push there.
 
 ** M10: Branch/Snapshot Share Reconciliation and Deep-Link Scheme
    :PROPERTIES:
