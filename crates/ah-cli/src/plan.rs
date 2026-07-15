@@ -14,7 +14,7 @@ use crate::provider_discovery::{self, SelectionMode};
 use ah_core::editor::{EditorError, edit_content_interactive_with_hint};
 use ah_lib_loader::AhLib;
 use anyhow::{Context, Result};
-use clap::Args;
+use clap::{Args, Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
@@ -161,7 +161,82 @@ pub(crate) fn enforce_plan_gate(
     )
 }
 
-/// Arguments for the `ah plan` command.
+/// Arguments for the `ah plan` lifecycle command.
+///
+/// Mirrors the `ah spec` shape: a thin wrapper that dispatches to
+/// `ah plan new` / `ah plan refine` / `ah plan status`, with a flattened
+/// `bare_new` carrier so bare `ah plan "<goal>"` remains a shortcut for
+/// `ah plan new "<goal>"` (the generation surface).
+#[derive(Args, Clone)]
+#[command(
+    about = "Milestone plan lifecycle commands",
+    args_conflicts_with_subcommands = true,
+    subcommand_negates_reqs = true,
+    after_help = r#"EXAMPLES:
+    # Generate a plan from a project idea (shortcut for `ah plan new`)
+    ah plan "Build me a clone of product P with features X, Y, Z"
+
+    # Explicit generation subcommand
+    ah plan new --milestones 8 "Build a task app"
+
+    # Drive an existing milestone plan to its coherence gate
+    ah plan refine --output specs/Public/my.milestones.org
+
+BARE FORM:
+    `ah plan <description>` remains a shortcut for `ah plan new <description>`.
+"#
+)]
+pub struct PlanArgs {
+    #[command(subcommand)]
+    pub command: Option<PlanCommand>,
+
+    #[command(flatten)]
+    pub bare_new: PlanNewArgs,
+}
+
+/// The `ah plan` lifecycle subcommands.
+#[derive(Subcommand, Clone)]
+pub enum PlanCommand {
+    /// Generate a milestone plan from specs and features.
+    New(PlanNewArgs),
+    /// Start or resume an agentic plan-refinement campaign (coherence gate).
+    Refine(PlanRefineArgs),
+    /// Render the plan-refinement status (no ledger yet — informational).
+    Status(PlanStatusArgs),
+}
+
+impl PlanArgs {
+    /// The execution engine this command runs on — always `agent-harbor`.
+    /// Delegates to the flattened bare-new carrier so callers that inspect
+    /// the wrapper (e.g. the auto-answer precedence tests) resolve the same
+    /// engine as `ah plan new`.
+    pub fn effective_engine(&self) -> ah_domain_types::TaskExecutorEngine {
+        self.bare_new.effective_engine()
+    }
+
+    /// The resolved `--auto-answer` set for the bare/new path.
+    pub fn resolved_auto_answer(&self) -> Vec<ah_domain_types::AutoAnswerCategory> {
+        self.bare_new.resolved_auto_answer()
+    }
+
+    /// Execute the `ah plan` command, dispatching to the selected subcommand
+    /// (or the bare-new generation path when no subcommand is given).
+    pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
+        match self.command {
+            Some(PlanCommand::New(args)) => args.run(config, ah_lib).await,
+            Some(PlanCommand::Refine(args)) => args.run().await,
+            Some(PlanCommand::Status(args)) => args.run().await,
+            None => self.bare_new.run(config, ah_lib).await,
+        }
+    }
+}
+
+/// Arguments for `ah plan new` — the milestone-plan generation surface.
+///
+/// This is the former flat `PlanArgs` body verbatim: all generation flags
+/// (`--from-spec`, `--from-features`, `--milestones`, `--output`,
+/// `--parallel-tracks`, `--review`, `--iterations {1|auto|N}`, `--dry-run`,
+/// the phase gate, …) and the generation `run()` live here unchanged.
 #[derive(Args, Clone)]
 #[command(
     about = "Generate a milestone plan from specs and features",
@@ -170,33 +245,33 @@ pub(crate) fn enforce_plan_gate(
                   multi-line input (saving an empty file aborts).",
     after_help = r#"EXAMPLES:
     # Generate a plan from a project description
-    ah plan "Build me a clone of product P with features X, Y, Z"
+    ah plan new "Build me a clone of product P with features X, Y, Z"
 
     # Generate from existing specs
-    ah plan --from-spec specs/my-project/ "Build me a clone of product P with features X, Y, Z"
+    ah plan new --from-spec specs/my-project/ "Build me a clone of product P with features X, Y, Z"
 
     # Generate from feature catalog
-    ah plan --from-features specs/features/ "Build me a clone of product P with features X, Y, Z"
+    ah plan new --from-features specs/features/ "Build me a clone of product P with features X, Y, Z"
 
     # Both specs and features
-    ah plan --from-spec specs/my-project/ --from-features specs/features/ \
+    ah plan new --from-spec specs/my-project/ --from-features specs/features/ \
         "Build me a clone of product P with features X, Y, Z"
 
     # Control number of milestones and output path
-    ah plan --milestones 8 --output my-project.milestones.org "Build a task app"
+    ah plan new --milestones 8 --output my-project.milestones.org "Build a task app"
 
     # Use a specific AI provider
-    ah plan --service gemini "Build a task management app"
+    ah plan new --service gemini "Build a task management app"
 
     # Without a goal argument, $EDITOR opens with a template for free-form input
-    ah plan
+    ah plan new
 
 OUTPUT:
     Produces an org-mode milestone file:
       plan.milestones.org (default) or the path given by --output
 "#
 )]
-pub struct PlanArgs {
+pub struct PlanNewArgs {
     /// Project or task description. If omitted, $EDITOR is opened for
     /// multi-line input (saving an empty file aborts).
     #[arg(trailing_var_arg = true)]
@@ -351,7 +426,7 @@ pub struct PlanArgs {
     pub skip_gate: bool,
 }
 
-impl PlanArgs {
+impl PlanNewArgs {
     /// The execution engine this command runs on — always `agent-harbor`
     /// (the task-command default).
     pub fn effective_engine(&self) -> ah_domain_types::TaskExecutorEngine {
@@ -691,7 +766,7 @@ pub fn parse_iteration_mode(iterations: Option<&str>) -> Result<IterationMode> {
     }
 }
 
-impl PlanArgs {
+impl PlanNewArgs {
     /// Resolve the iteration mode from the parsed flag values.
     pub fn iteration_mode(&self) -> Result<IterationMode> {
         parse_iteration_mode(self.iterations.as_deref())
@@ -734,11 +809,11 @@ impl PlanArgs {
     }
 }
 
-impl PlanArgs {
+impl PlanNewArgs {
     /// Default timeout for plan generation (10 minutes).
     const PLAN_TIMEOUT: u64 = 600;
 
-    /// Execute the `ah plan` command.
+    /// Execute the `ah plan new` command.
     #[allow(clippy::disallowed_methods)]
     pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
         if let Some(ref file_path) = self.fix_format {
@@ -1375,6 +1450,335 @@ impl PlanArgs {
 }
 
 // =============================================================================
+// `ah plan refine` — agentic plan-refinement campaign
+// =============================================================================
+
+/// Loop mode for `ah plan refine`.
+///
+/// Mirrors the `--loop` surface of `ah spec refine` but only the two
+/// implemented modes: `agentic` (default — a supervising agent drives the
+/// campaign to the milestone-graph coherence gate) and `rigid` (reserved
+/// deterministic fallback; there is no plan-refinement ledger yet, so this
+/// currently errors with a clear message).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum PlanRefineLoopMode {
+    /// The deterministic fallback (reserved — not implemented yet).
+    Rigid,
+    /// A supervising agent drives the refinement live (default).
+    Agentic,
+}
+
+/// Maximum external relaunches for the agentic plan-refinement supervisor.
+/// There is no plan-refinement ledger yet, so a single supervisor run is
+/// authoritative (`max_relaunches: 0`), matching the milestone campaign in
+/// `ah implement --loop agentic`.
+const PLAN_REFINE_MAX_RELAUNCHES: u32 = 0;
+
+/// Arguments for `ah plan refine`.
+///
+/// Mirrors [`crate::spec::SpecRefineArgs`] but minimal: it drives an existing
+/// milestone plan to its coherence gate by rendering the
+/// `plan-refinement-driver.md` prompt and reusing the shared agentic-supervisor
+/// runtime (`ensure_campaign_server` + `launch_agentic_supervisor`). There is
+/// no plan-refinement ledger yet, so it uses the simpler campaign form
+/// (`is_campaign_complete: None`, `max_relaunches: 0`).
+#[derive(Args, Clone)]
+#[command(
+    about = "Start or resume an agentic plan-refinement campaign (coherence gate)",
+    after_help = r#"EXAMPLES:
+    # Drive an existing milestone plan to its coherence gate (agentic default)
+    ah plan refine --output specs/Public/my.milestones.org
+
+    # Inspect the rendered driver prompt without launching a supervisor
+    ah plan refine --output specs/Public/my.milestones.org --dry-run
+"#
+)]
+pub struct PlanRefineArgs {
+    /// Optional milestone-glob selector (reserved for future per-milestone
+    /// rounds; currently informational).
+    #[arg(value_name = "MILESTONE_GLOB")]
+    pub bundle_glob: Option<String>,
+
+    /// Refinement loop mode (default `agentic`: a supervising agent drives the
+    /// campaign, driving mechanical steps through `ah` sub-tools).
+    #[arg(long = "loop", value_enum, default_value_t = PlanRefineLoopMode::Agentic)]
+    pub loop_mode: PlanRefineLoopMode,
+
+    /// Continue refining until the milestone graph satisfies the coherence gate.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub until_converged: bool,
+
+    /// Maximum number of campaign rounds to run before stopping.
+    #[arg(long, value_name = "N")]
+    pub rounds: Option<usize>,
+
+    /// Path to the milestone plan file to refine. Defaults to
+    /// `plan.milestones.org` when omitted.
+    #[arg(short, long, value_name = "FILE")]
+    pub output: Option<PathBuf>,
+
+    /// Project name (informational — used only in campaign labels/logs).
+    #[arg(long)]
+    pub project_name: Option<String>,
+
+    /// Working-copy isolation mode for the agentic supervisor campaign.
+    /// Accepted values: `auto|cow-overlay|worktree|in-place`.
+    #[arg(long, value_enum, default_value = "in-place")]
+    pub working_copy: ah_fs_snapshots::WorkingCopyMode,
+
+    /// Run under a filesystem sandbox (reserved; forwarded to the supervisor's
+    /// isolation selection alongside `--working-copy`).
+    #[arg(long)]
+    pub sandbox: bool,
+
+    /// Campaign agent for the agentic supervisor.
+    #[arg(long, env = "AH_AGENT", default_value = "claude")]
+    pub agent: String,
+
+    /// Optional model override for the agentic supervisor.
+    #[arg(long)]
+    pub model: Option<String>,
+
+    /// Pin the campaign agent as a HARD restriction (exports `AH_FORCE_AGENT`).
+    #[arg(long)]
+    pub pin_agent: bool,
+
+    /// Remote/campaign REST server URL (skips auto-start of a local one).
+    #[arg(long)]
+    pub remote_server: Option<String>,
+
+    /// Render the agentic driver prompt and exit without launching a supervisor.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Manager consent boundary for the agentic campaign — the categories the
+    /// Manager may auto-answer instead of escalating to a human
+    /// (`questions,permissions,feedback,product-decisions | all | none`).
+    /// Bridged to the supervisor via `AH_AUTO_ANSWER`. Precedence-participating
+    /// (`Option<Vec<_>>`, no clap default); `ah plan refine` runs the
+    /// orchestrated campaign (engine `agent-harbor`), so the engine-derived
+    /// default is `all`.
+    #[arg(long = "auto-answer", value_delimiter = ',', value_name = "SET")]
+    pub auto_answer: Option<Vec<ah_domain_types::AutoAnswerCategory>>,
+}
+
+impl PlanRefineArgs {
+    /// The execution engine governing the auto-answer default (agent-harbor).
+    pub fn effective_engine(&self) -> ah_domain_types::TaskExecutorEngine {
+        crate::auto_answer::TASK_COMMAND_DEFAULT_ENGINE
+    }
+
+    /// The effective auto-answer set after applying the engine-derived default.
+    pub fn resolved_auto_answer(&self) -> Vec<ah_domain_types::AutoAnswerCategory> {
+        crate::auto_answer::resolve_auto_answer(self.auto_answer.clone(), self.effective_engine())
+    }
+
+    /// Resolve the plan file path this campaign refines.
+    fn plan_path(&self) -> PathBuf {
+        self.output.clone().unwrap_or_else(|| PathBuf::from("plan.milestones.org"))
+    }
+
+    /// Execute the `ah plan refine` command.
+    #[allow(clippy::disallowed_methods)]
+    pub async fn run(self) -> Result<()> {
+        match self.loop_mode {
+            PlanRefineLoopMode::Agentic => self.run_agentic().await,
+            PlanRefineLoopMode::Rigid => anyhow::bail!(
+                "`ah plan refine --loop rigid` is reserved and not implemented yet \
+                 (there is no plan-refinement ledger); use `--loop agentic` (default)."
+            ),
+        }
+    }
+
+    /// `--loop agentic` (default): render the plan-refinement driver prompt and
+    /// drive it with the shared agentic-supervisor runtime.
+    #[allow(clippy::disallowed_methods)]
+    async fn run_agentic(&self) -> Result<()> {
+        let plan_path = self.plan_path();
+        let plan_abs = plan_path.canonicalize().unwrap_or_else(|_| plan_path.clone());
+        let repo_root = infer_plan_repo_root(&plan_abs)?;
+        let workspace = repo_root.canonicalize().unwrap_or_else(|_| repo_root.clone());
+        let project_name = self
+            .project_name
+            .clone()
+            .or_else(|| {
+                plan_abs
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.trim_end_matches(MILESTONES_SUFFIX).to_string())
+            })
+            .unwrap_or_else(|| "plan".to_string());
+
+        let prompt = render_plan_refinement_driver_prompt(
+            &repo_root,
+            &plan_abs,
+            &workspace,
+            &self.agent,
+            self.pin_agent,
+        )?;
+
+        if self.dry_run {
+            println!("=== Dry Run: agentic plan-refinement campaign ===\n");
+            println!("Loop mode: agentic");
+            println!("Project: {project_name}");
+            println!("Plan file: {}", plan_abs.display());
+            println!("Workspace: {}", workspace.display());
+            println!("Supervising agent: {}", self.agent);
+            println!("Working copy mode: {}", self.working_copy.as_str());
+            println!("Until converged: {}", self.until_converged);
+            if let Some(n) = self.rounds {
+                println!("Rounds cap: {n}");
+            }
+            println!("\n--- BEGIN PLAN-REFINEMENT DRIVER PROMPT ---\n");
+            println!("{prompt}");
+            println!("\n--- END PLAN-REFINEMENT DRIVER PROMPT ---");
+            println!("\n=== End of dry run (no supervisor was launched) ===");
+            return Ok(());
+        }
+
+        // Ensure a shared campaign REST server (reused from the implement
+        // runtime) and drive the supervisor. There is no plan-refinement
+        // ledger yet, so a single supervisor run is authoritative:
+        // `is_campaign_complete: None`, `max_relaunches: 0`.
+        let (campaign_api_url, campaign_server) =
+            crate::implement::ensure_campaign_server(self.remote_server.as_deref())?;
+
+        let result = crate::implement::launch_agentic_supervisor(
+            &crate::implement::AgenticSupervisorLaunch {
+                agent: &self.agent,
+                model: self.model.as_deref(),
+                working_copy: self.working_copy,
+                pin_agent: self.pin_agent,
+                workspace: &workspace,
+                campaign_label: &format!("plan={}", plan_abs.display()),
+                campaign_api_url: &campaign_api_url,
+                prompt: &prompt,
+                is_campaign_complete: None,
+                max_relaunches: PLAN_REFINE_MAX_RELAUNCHES,
+                auto_answer: self.auto_answer.as_deref(),
+            },
+        );
+
+        if let Some(mut child) = campaign_server {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        result
+    }
+}
+
+/// Arguments for `ah plan status`.
+///
+/// Minimal by design: there is no plan-refinement ledger feature in this
+/// milestone, so `run()` prints a graceful informational message. The surface
+/// exists so the CLI shape matches the unified lifecycle (`ah plan status`).
+#[derive(Args, Clone)]
+#[command(about = "Render the plan-refinement status (no ledger yet — informational)")]
+pub struct PlanStatusArgs {
+    /// Optional milestone-glob selector.
+    #[arg(value_name = "MILESTONE_GLOB")]
+    pub bundle_glob: Option<String>,
+
+    /// Path to the milestone plan file.
+    #[arg(short, long, value_name = "FILE")]
+    pub output: Option<PathBuf>,
+
+    /// Project name whose plan-refinement status would be rendered.
+    #[arg(long)]
+    pub project_name: Option<String>,
+}
+
+impl PlanStatusArgs {
+    /// Execute the `ah plan status` command.
+    #[allow(clippy::disallowed_methods)]
+    pub async fn run(self) -> Result<()> {
+        let plan = self
+            .output
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .or_else(|| self.project_name.clone())
+            .unwrap_or_else(|| "plan.milestones.org".to_string());
+        println!(
+            "ah plan status: no plan-refinement ledger yet for `{plan}`.\n\
+             Plan refinement drives an existing milestone plan to its coherence \
+             gate via `ah plan refine`; a durable status ledger is not yet \
+             recorded, so there is nothing to render."
+        );
+        Ok(())
+    }
+}
+
+/// Locate the git repository root that contains `plan_path`.
+///
+/// Mirrors the spec-refinement repo-root inference: try
+/// `git rev-parse --show-toplevel`, then walk ancestors for a `.git`/`.agents`
+/// marker, then fall back to the current directory.
+#[allow(clippy::disallowed_methods)]
+fn infer_plan_repo_root(plan_path: &Path) -> Result<PathBuf> {
+    let start = plan_path.parent().unwrap_or(plan_path);
+    let output = std::process::Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(start)
+        .output();
+    if let Ok(output) = output {
+        if output.status.success() {
+            if let Ok(s) = String::from_utf8(output.stdout) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Ok(PathBuf::from(trimmed));
+                }
+            }
+        }
+    }
+    for ancestor in start.ancestors() {
+        if ancestor.join(".git").exists() || ancestor.join(".agents").exists() {
+            return Ok(ancestor.to_path_buf());
+        }
+    }
+    std::env::current_dir().context("cannot determine current directory for plan refinement")
+}
+
+/// Render the `plan-refinement-driver.md` driver prompt with campaign vars
+/// substituted. Reuses the shared workflow-file extraction + substitution
+/// helpers from the `ah implement` agentic runtime so every driver prompt stays
+/// canonical. The plan file path is passed through the shared
+/// `${milestone_file_path}` slot.
+fn render_plan_refinement_driver_prompt(
+    repo_root: &Path,
+    plan_path: &Path,
+    workspace: &Path,
+    agent: &str,
+    pin_agent: bool,
+) -> Result<String> {
+    let workflow_path = crate::implement::resolve_workflow_path(
+        repo_root,
+        "ah-lib/workflows/plan-refinement-driver.md",
+    )?;
+    let raw = std::fs::read_to_string(&workflow_path).with_context(|| {
+        format!(
+            "failed to read plan-refinement driver workflow at {}",
+            workflow_path.display()
+        )
+    })?;
+    let body = crate::implement::extract_workflow_prompt(&raw).ok_or_else(|| {
+        anyhow::anyhow!(
+            "plan-refinement driver workflow {} has no fenced ``` prompt block under `## Prompt`",
+            workflow_path.display()
+        )
+    })?;
+
+    let agent_policy = crate::implement::agent_policy_line(agent, pin_agent);
+    Ok(crate::implement::substitute_driver_vars(
+        &body,
+        &plan_path.display().to_string(),
+        &workspace.display().to_string(),
+        agent,
+        &agent_policy,
+    ))
+}
+
+// =============================================================================
 // Context Loaders
 // =============================================================================
 
@@ -1660,9 +2064,19 @@ mod tests {
     use super::*;
     use clap::Parser;
 
-    /// Wrapper to test PlanArgs parsing via clap.
+    /// Wrapper to test the `ah plan new` generation surface (`PlanNewArgs`)
+    /// parsing via clap. The bare-form flags all live on `PlanNewArgs`.
     #[derive(Parser)]
     struct TestCli {
+        #[command(flatten)]
+        plan: PlanNewArgs,
+    }
+
+    /// Wrapper to test the full `ah plan` lifecycle wrapper (`PlanArgs`),
+    /// exercising the bare-new shortcut and the `new`/`refine`/`status`
+    /// subcommands.
+    #[derive(Parser)]
+    struct LifecycleCli {
         #[command(flatten)]
         plan: PlanArgs,
     }
@@ -2661,6 +3075,130 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
+    // PCC-M2: `ah plan` subcommand shape (new/refine/status)
+    // ------------------------------------------------------------------
+
+    /// Bare `ah plan <goal>` is the shortcut for `ah plan new <goal>` (parses
+    /// into the flattened `bare_new` carrier, no subcommand), `ah plan new
+    /// --iterations {1|auto|N}` resolves to the existing `IterationMode`, and
+    /// `--iterations 0` still errors.
+    #[test]
+    fn test_plan_new_bare_shortcut_and_iterations_alias() {
+        // Bare form: no subcommand, goal lands on the flattened bare-new args.
+        let bare = LifecycleCli::try_parse_from(["plan", "build a thing"])
+            .expect("bare `ah plan <goal>` should parse");
+        assert!(
+            bare.plan.command.is_none(),
+            "bare `ah plan <goal>` must NOT select a subcommand"
+        );
+        assert_eq!(bare.plan.bare_new.description, vec!["build a thing"]);
+        assert_eq!(
+            bare.plan.bare_new.iteration_mode().expect("mode resolves"),
+            IterationMode::Auto,
+            "omitting --iterations defaults to Auto"
+        );
+
+        // Explicit `ah plan new` selects the New subcommand and the
+        // `--iterations {1|auto|N}` alias resolves to the same IterationMode.
+        let cases = [
+            ("1", IterationMode::Single),
+            ("auto", IterationMode::Auto),
+            ("3", IterationMode::Fixed(3)),
+        ];
+        for (value, expected) in cases {
+            let cli = LifecycleCli::try_parse_from([
+                "plan",
+                "new",
+                &format!("--iterations={value}"),
+                "goal",
+            ])
+            .expect("`ah plan new --iterations=…` should parse");
+            let new_args = match cli.plan.command {
+                Some(PlanCommand::New(a)) => a,
+                other => panic!("expected PlanCommand::New, got {:?}", other.is_some()),
+            };
+            assert_eq!(
+                new_args.iteration_mode().expect("mode resolves"),
+                expected,
+                "--iterations={value} must resolve to {expected:?}"
+            );
+        }
+
+        // `--iterations 0` still errors at resolution time.
+        let cli = LifecycleCli::try_parse_from(["plan", "new", "--iterations=0", "goal"])
+            .expect("--iterations=0 is accepted by the parser surface");
+        let new_args = match cli.plan.command {
+            Some(PlanCommand::New(a)) => a,
+            _ => panic!("expected PlanCommand::New"),
+        };
+        assert!(
+            new_args.iteration_mode().is_err(),
+            "--iterations=0 must be rejected at resolution time"
+        );
+    }
+
+    /// `ah plan refine --until-converged --dry-run` renders the
+    /// plan-refinement driver prompt and returns Ok WITHOUT launching a
+    /// supervisor. The `--dry-run` seam is the testable boundary (no real
+    /// agent is spawned). Also asserts `resolved_auto_answer()` defaults to
+    /// `all` under agent-harbor.
+    #[tokio::test]
+    async fn test_plan_refine_dry_run_renders_prompt() {
+        // Parse the refine subcommand with an explicit plan file under a
+        // fresh temp git repo so repo-root inference is deterministic.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        // A `.git` marker is enough for the ancestor-walk fallback in
+        // `infer_plan_repo_root` even without a real git repo.
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let specs_dir = repo.join("specs/Public");
+        std::fs::create_dir_all(&specs_dir).unwrap();
+        let plan_file = specs_dir.join("my.milestones.org");
+        std::fs::write(&plan_file, "#+TITLE: My Plan\n* Milestones\n").unwrap();
+        // The driver template must resolve relative to the repo root; copy the
+        // embedded workflow into the temp repo so `resolve_workflow_path` finds
+        // it there (the CWD copy is the real repo when tests run in-tree, but
+        // the temp repo is authoritative here).
+        let wf_dir = repo.join("ah-lib/workflows");
+        std::fs::create_dir_all(&wf_dir).unwrap();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../ah-lib/workflows/plan-refinement-driver.md");
+        std::fs::copy(&src, wf_dir.join("plan-refinement-driver.md"))
+            .expect("copy plan-refinement-driver.md into temp repo");
+
+        let cli = LifecycleCli::try_parse_from([
+            "plan",
+            "refine",
+            "--until-converged=true",
+            "--dry-run",
+            "--output",
+            plan_file.to_str().unwrap(),
+        ])
+        .expect("`ah plan refine --until-converged=true --dry-run` should parse");
+
+        let refine = match cli.plan.command {
+            Some(PlanCommand::Refine(a)) => a,
+            _ => panic!("expected PlanCommand::Refine"),
+        };
+
+        assert!(refine.until_converged, "--until-converged must be set");
+        assert_eq!(refine.loop_mode, PlanRefineLoopMode::Agentic);
+        // Auto-answer defaults to `all` under the agent-harbor engine.
+        assert_eq!(
+            refine.effective_engine(),
+            ah_domain_types::TaskExecutorEngine::AgentHarbor
+        );
+        assert_eq!(
+            refine.resolved_auto_answer(),
+            vec![ah_domain_types::AutoAnswerCategory::All]
+        );
+
+        // The dry-run seam: run() renders the prompt and returns Ok without
+        // contacting any server or launching a supervisor.
+        refine.run().await.expect("dry-run refine should render prompt and return Ok");
+    }
+
+    // ------------------------------------------------------------------
     // IP-M2: Editor flow for the no-argument invocation
     // ------------------------------------------------------------------
 
@@ -2759,7 +3297,7 @@ mod tests {
         // Tests in this block run serially via `#[serial]`.
         std::env::set_var("EDITOR", &script);
 
-        let plan = PlanArgs {
+        let plan = PlanNewArgs {
             description: Vec::new(),
             from_spec: None,
             from_features: None,
@@ -2819,7 +3357,7 @@ mod tests {
         let prev_editor = std::env::var("EDITOR").ok();
         std::env::set_var("EDITOR", &script);
 
-        let plan = PlanArgs {
+        let plan = PlanNewArgs {
             description: Vec::new(),
             from_spec: None,
             from_features: None,

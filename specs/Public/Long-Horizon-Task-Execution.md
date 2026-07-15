@@ -143,7 +143,7 @@ The loop driver assigns roles to sessions it creates. These roles are conceptual
 
 When the Manager Agent recognizes a task as a request to build a new project (e.g., "Build me a clone of product P with features X, Y, Z"), it selects the SPEC_WRITING strategy and initiates a structured research-first workflow. The goal is to discover all features the project needs and organize them into a navigable **Feature Catalog** before planning implementation milestones.
 
-The phases below map onto the [`ah research`](CLI.md#ah-research-feature-discovery-lifecycle) command surface: Phases 1–2 are the rigid `ah research discover` fan-out; Phase 3 is the agentic `ah research refine` campaign (mirroring `ah spec refine`), which reuses the `ah implement --loop` runtime, named bundles, and workspace isolation modes, and is resumable via its coverage ledger.
+The phases below map onto the [`ah research`](CLI.md#ah-research-feature-discovery-lifecycle) command surface: Phases 1–2 are the rigid `ah research new` fan-out; Phase 3 is the agentic `ah research refine` campaign (mirroring `ah spec refine`), which reuses the `ah implement --loop` runtime, named bundles, and workspace isolation modes, and is resumable via its coverage ledger.
 
 #### Phase 1: Broad Feature Discovery
 
@@ -758,14 +758,19 @@ For complex tasks requiring structured development with milestones and iterative
 When the Manager Agent selects the PLANNING strategy and the task
 requests milestone-file generation, the planning step is implemented
 by the `ah plan` workflow described in
-[Iterative-Planning.md](Iterative-Planning.md). Architecturally
-`ah plan` is a _prompt generator_: it substitutes a goal and an
-iterations setting (`auto`, `1`, or `N`) into the outer-agent prompt
-template and launches a single agent invocation against the standard
-task contract. The agent runs the discovery → draft → review → fix
-flow itself using its built-in Read / Edit / Write / Bash / Task
+[Iterative-Planning.md](Iterative-Planning.md). Architecturally the
+generation surface `ah plan new` is a _prompt generator_: it substitutes
+a goal and an iterations setting (`auto`, `1`, or `N`) into the
+outer-agent prompt template and launches a single agent invocation against
+the standard task contract. The agent runs the discovery → draft → review
+→ fix flow itself using its built-in Read / Edit / Write / Bash / Task
 tools and decides when to stop iterating; no special REST mode is
-involved. The produced milestone file then feeds a subsequent
+involved. Driving an _existing_ plan to its coherence gate is the job of
+`ah plan refine`, which — like `ah spec refine` / `ah research refine` —
+reuses the `ah implement --loop agentic` campaign runtime. (The
+`--iterations` knob is the backward-compatible shorthand: `1` == `new`
+only, `auto` == generate then refine to the gate, `N` == `--rounds N`.)
+The produced milestone file then feeds a subsequent
 PLANNING-strategy execution session that implements the milestones.
 See
 [Iterative-Planning.milestones.org](Iterative-Planning.milestones.org)
@@ -868,7 +873,7 @@ interface CuratedBacklogConfig extends CustomLoopConfig {
 For new products or complex features that require comprehensive specification before implementation. This strategy invokes the automated specification writing process described in [Spec-Writing.md](Spec-Writing.md).
 
 The from-scratch pipeline is **chained through its gates**: the Manager runs
-`ah research discover` → `ah research refine` (driving the feature catalog to its
+`ah research new` → `ah research refine` (driving the feature catalog to its
 **completeness gate**), then `ah spec new` → `ah spec refine` (driving the spec
 suite to its **convergence gate**), and only then enters `ah plan`. Each gate is
 the phase transition into the next stage — not a fixed iteration count. `ah plan`
@@ -878,7 +883,7 @@ passed completeness and the `.spec-refinement` suite has passed convergence
 
 **Characteristics:**
 
-- Chains `ah research discover→refine` (completeness gate) then `ah spec new→refine` (convergence gate) as first-class phases, with the gates as the transitions
+- Chains `ah research new→refine` (completeness gate) then `ah spec new→refine` (convergence gate) as first-class phases, with the gates as the transitions
 - `/quickspec` skips refinement (single-pass generation); `/deepspec` generates then refines to the convergence gate
 - Performs market research and technical research using external AI services (Perplexity, ChatGPT, Gemini)
 - Generates a complete specification suite (PRD, Architecture, API Contracts, etc.)
@@ -904,7 +909,7 @@ passed completeness and the `.spec-refinement` suite has passed convergence
 │     - Identify project scope (new product, subsystem, or feature)        │
 │     - Find related documents and potential conflicts                     │
 │                                                                          │
-│  2. Feature Discovery (rigid seed — `ah research discover`)              │
+│  2. Feature Discovery (rigid seed — `ah research new`)                   │
 │     - Discover table-stakes features via external deep research          │
 │     - Seed the .feature-discovery coverage ledger                        │
 │                                                                          │
@@ -1118,13 +1123,13 @@ checks). See [CLI.md](CLI.md) for the command specification.
 The execution phases can be driven manually via CLI commands, each producing
 a well-defined set of output files:
 
-| Phase          | Command                           | Input                                          | Output Files                                                                                                                                                              |
-| -------------- | --------------------------------- | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Research       | `ah research discover` / `refine` | Project description                            | Feature map files (`specs/features/*.org`), `Feature-Index.org`, coverage ledger (`.feature-discovery/<project>.milestones.org`). `refine` runs to the completeness gate. |
-| Specification  | `ah spec new` / `refine`          | Description + feature catalog                  | PRD.md, Architecture.md, API.md, Spec-Index.md, refinement ledger (`.spec-refinement/<project>.milestones.org`). `refine` runs to the convergence gate.                   |
-| Planning       | `ah plan`                         | Converged specs + complete catalog             | `.milestones.org` with deliverables and verification                                                                                                                      |
-| Implementation | `ah implement`                    | `.milestones.org` or split milestone directory | Code changes, test results, milestone status updates (one milestone-campaign; Level 2 — see [Execution Levels](#execution-levels-and-the-rigiddynamic-spectrum))          |
-| Review         | `ah review`                       | Code changes (git diff)                        | Review JSON per reviewer type                                                                                                                                             |
+| Phase          | Command                      | Input                                          | Output Files                                                                                                                                                              |
+| -------------- | ---------------------------- | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Research       | `ah research new` / `refine` | Project description                            | Feature map files (`specs/features/*.org`), `Feature-Index.org`, coverage ledger (`.feature-discovery/<project>.milestones.org`). `refine` runs to the completeness gate. |
+| Specification  | `ah spec new` / `refine`     | Description + feature catalog                  | PRD.md, Architecture.md, API.md, Spec-Index.md, refinement ledger (`.spec-refinement/<project>.milestones.org`). `refine` runs to the convergence gate.                   |
+| Planning       | `ah plan new` / `refine`     | Converged specs + complete catalog             | `.milestones.org` with deliverables and verification. `refine` runs to the milestone-graph coherence gate.                                                                |
+| Implementation | `ah implement`               | `.milestones.org` or split milestone directory | Code changes, test results, milestone status updates (one milestone-campaign; Level 2 — see [Execution Levels](#execution-levels-and-the-rigiddynamic-spectrum))          |
+| Review         | `ah review`                  | Code changes (git diff)                        | Review JSON per reviewer type                                                                                                                                             |
 
 ### Workflow Pipeline
 
@@ -1135,7 +1140,7 @@ past its **completeness gate** and specs past their **convergence gate**, never 
 one-shot draft:
 
 ```text
-ah research discover "Build me a clone of product P with features X, Y, Z"
+ah research new "Build me a clone of product P with features X, Y, Z"
     -> specs/Public/<project>/features/*.org        # initial catalog (rigid fan-out)
 ah research refine                                  # agentic; runs to the COMPLETENESS gate
     -> refined catalog + .feature-discovery/<project>.milestones.org (coverage ledger)
@@ -1145,10 +1150,11 @@ ah spec new --from-features specs/Public/<project>/features/
 ah spec refine                                      # agentic; runs to the CONVERGENCE gate
     -> refined suite + .spec-refinement/<project>.milestones.org (refinement ledger)
 
-ah plan --from-spec specs/Public/<project>/ --from-features specs/Public/<project>/features/
+ah plan new --from-spec specs/Public/<project>/ --from-features specs/Public/<project>/features/
     -> REFUSES until both ledgers show passed (completeness + convergence);
        --skip-gate downgrades the refusal to a warning
-    -> plan.milestones.org
+    -> plan.milestones.org                          # bare `ah plan` == `ah plan new`
+ah plan refine                                      # agentic; runs to the COHERENCE gate
 
 ah implement
     -> executes milestones, runs ah review at boundaries

@@ -262,6 +262,17 @@ Because `ah task` / `ah implement` / `ah plan` / `ah research` now default their
 commands default to `--auto-answer all`. `ah agent start` and the direct `ah <agent>` launchers
 keep the `native` engine (and therefore `--auto-answer none`) unless `--task-executor` is given.
 
+**All modes, including one-shot generation.** The consent boundary is not limited to the
+long-horizon agentic `refine` campaigns. It applies uniformly to the one-shot generation
+phases too — `ah spec new`, `ah research new`, `ah plan new` — and to any single-invocation
+task. These phases do not run a standing Manager loop, so there is nothing to answer _until_ a
+question actually arises; when one does, the Manager's [`DecisionContext`](Manager-Agent.md)
+is **assembled on demand** at that moment (from the task, the raised question, and the
+authoritative requirements) and the `--auto-answer` boundary is applied to that single
+decision. The practical effect: `--auto-answer none` makes even a one-shot `new` escalate its
+first blocking question to a human, while the default `all` lets it proceed autonomously — the
+same boundary, evaluated lazily rather than on a heartbeat.
+
 ### Interaction with the autonomy curve
 
 `--auto-answer` is the **hard capability gate** — it decides _whether_ a category may be
