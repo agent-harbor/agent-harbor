@@ -11,6 +11,18 @@ view of the same history going forward.
 
 ### Added
 
+- Phase-command consistency — the workflow phase commands now share one
+  shape and one knob vocabulary. `ah research discover` is renamed to
+  `ah research new` (with `ah research refine` unchanged), the research
+  stopping flag `--until-complete` is unified to `--until-converged`, and
+  `ah plan` gains the `new` / `refine` shape (bare `ah plan` == `ah plan
+new`; `ah plan refine` drives an existing plan to its coherence gate,
+  reusing the `ah implement --loop agentic` runtime). `--auto-answer`
+  applies uniformly across all modes, including one-shot generation, via an
+  on-demand Manager context. See
+  [specs/Public/Phase-Command-Consistency.milestones.org](specs/Public/Phase-Command-Consistency.milestones.org)
+  and the "Uniform command shape" note in
+  [specs/Public/CLI.md](specs/Public/CLI.md).
 - `ah plan` iterative mode — `ah plan` now drives a discovery →
   draft → review → fix loop instead of the prior single-pass
   generation. Architecturally the feature is a _prompt generator_:

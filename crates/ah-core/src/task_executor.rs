@@ -264,6 +264,13 @@ pub struct ExecutorConfig {
     /// are automatically broadcast to the parent session.
     pub parent_session_id: Option<String>,
 
+    /// Manager consent boundary — the `--auto-answer` categories the loop
+    /// driver's Manager may answer autonomously instead of escalating to a
+    /// human. Sourced from `CreateTaskRequest.manager.auto_answer`. Empty means
+    /// unspecified (the loop driver falls back to its legacy permissive
+    /// behaviour); a non-empty set is forwarded verbatim as `--auto-answer`.
+    pub auto_answer: Vec<ah_domain_types::AutoAnswerCategory>,
+
     /// Additional environment variables to pass to the executor.
     pub env_vars: Vec<(String, String)>,
 }
@@ -293,6 +300,7 @@ pub struct ExecutorConfigBuilder {
     llm_provider: Option<LlmProviderConfig>,
     acp_agent_cmd: Option<String>,
     parent_session_id: Option<String>,
+    auto_answer: Vec<ah_domain_types::AutoAnswerCategory>,
     env_vars: Vec<(String, String)>,
 }
 
@@ -392,6 +400,14 @@ impl ExecutorConfigBuilder {
         self
     }
 
+    /// Set the Manager consent boundary (the `--auto-answer` categories the loop
+    /// driver may answer autonomously). An empty set leaves the loop driver in
+    /// its legacy permissive mode.
+    pub fn auto_answer(mut self, categories: Vec<ah_domain_types::AutoAnswerCategory>) -> Self {
+        self.auto_answer = categories;
+        self
+    }
+
     /// Add an environment variable.
     pub fn env_var(mut self, key: String, value: String) -> Self {
         self.env_vars.push((key, value));
@@ -436,6 +452,7 @@ impl ExecutorConfigBuilder {
             llm_provider: self.llm_provider,
             acp_agent_cmd: self.acp_agent_cmd,
             parent_session_id: self.parent_session_id,
+            auto_answer: self.auto_answer,
             env_vars: self.env_vars,
         })
     }
@@ -895,6 +912,16 @@ impl AgentHarborExecutor {
         if let Some(ref parent_id) = config.parent_session_id {
             args.push(OsString::from("--parent-session-id"));
             args.push(OsString::from(parent_id));
+        }
+
+        // Manager consent boundary: forward the resolved `--auto-answer` category
+        // set so the loop driver's Manager enforces the same boundary the CLI /
+        // REST caller requested. Empty = unspecified → legacy permissive mode.
+        if !config.auto_answer.is_empty() {
+            let joined =
+                config.auto_answer.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(",");
+            args.push(OsString::from("--auto-answer"));
+            args.push(OsString::from(joined));
         }
 
         args
@@ -1508,6 +1535,59 @@ mod tests {
                 .find(|pair| pair[0] == "--parent-session-id")
                 .map(|pair| pair[1].as_str()),
             Some("startup-session")
+        );
+    }
+
+    /// The resolved `--auto-answer` category set is forwarded to the loop driver
+    /// so its Manager enforces the requested consent boundary; an empty set omits
+    /// the flag entirely (legacy permissive mode).
+    #[test]
+    fn agent_harbor_executor_forwards_auto_answer_categories() {
+        use ah_domain_types::AutoAnswerCategory;
+
+        let executor = AgentHarborExecutor {
+            nodejs_command: NodejsCommand::new(PathBuf::from("node")),
+            server_port: None,
+        };
+
+        let with_boundary = ExecutorConfig::builder()
+            .working_dir(PathBuf::from("/repo"))
+            .task_prompt("Do the thing.".to_string())
+            .agent(AgentSoftware::Claude)
+            .auto_answer(vec![
+                AutoAnswerCategory::Questions,
+                AutoAnswerCategory::Feedback,
+            ])
+            .build()
+            .expect("executor config");
+        let args = executor
+            .build_loop_driver_args(&with_boundary, Path::new("lib/loop-driver/cli.js"), 3001)
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            args.windows(2)
+                .find(|pair| pair[0] == "--auto-answer")
+                .map(|pair| pair[1].as_str()),
+            Some("questions,feedback"),
+            "resolved auto-answer categories must reach the loop driver"
+        );
+
+        // An empty set (unspecified boundary) must not emit the flag at all.
+        let no_boundary = ExecutorConfig::builder()
+            .working_dir(PathBuf::from("/repo"))
+            .task_prompt("Do the thing.".to_string())
+            .agent(AgentSoftware::Claude)
+            .build()
+            .expect("executor config");
+        let args = executor
+            .build_loop_driver_args(&no_boundary, Path::new("lib/loop-driver/cli.js"), 3001)
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(
+            !args.iter().any(|arg| arg == "--auto-answer"),
+            "an empty auto-answer set must leave the loop driver in legacy permissive mode"
         );
     }
 

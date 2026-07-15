@@ -102,8 +102,10 @@ This:
 `ah plan` is a first-class entry point for creating milestone-driven
 branches. Run inside (or alongside) a branch to generate a
 `*.milestones.org` file that the Manager Agent and Loop Driver can
-execute against. The command defaults to the iterative discovery →
-draft → review → fix loop documented in
+execute against. Like `ah spec` and `ah research`, `ah plan` has a
+`new` / `refine` shape (bare `ah plan` == `ah plan new`; `ah plan refine`
+drives an existing plan to its coherence gate). The command defaults to
+the iterative discovery → draft → review → fix loop documented in
 [Iterative-Planning.md](Iterative-Planning.md); pass
 `--iterations=1` to fall back to the legacy single-pass generation
 template. The produced milestone file lives in the branch and is the

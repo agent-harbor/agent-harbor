@@ -270,6 +270,16 @@ pub struct SpecRefineArgs {
     #[arg(long, value_name = "N")]
     pub rounds: Option<usize>,
 
+    /// Manager consent boundary for the agentic campaign — the categories the
+    /// Manager may auto-answer instead of escalating to a human
+    /// (`questions,permissions,feedback,product-decisions | all | none`).
+    /// Bridged to the supervisor (and every inner `ah implement` it spawns) via
+    /// `AH_AUTO_ANSWER` so the boundary governs the whole campaign. Only the
+    /// explicit set is propagated; unset lets each inner command resolve through
+    /// its own precedence chain. See [`crate::auto_answer`].
+    #[arg(long, value_delimiter = ',', value_name = "SET")]
+    pub auto_answer: Option<Vec<ah_domain_types::AutoAnswerCategory>>,
+
     /// Which refinement domain the shared runtime is driving. Not a CLI flag —
     /// `ah spec refine` leaves it `Spec`; `ah research refine` sets it `Research`
     /// so the same round/gate/ledger machinery writes the `.feature-discovery`
@@ -277,6 +287,19 @@ pub struct SpecRefineArgs {
     /// [`RefinementDomain`].
     #[arg(skip)]
     pub(crate) domain: RefinementDomain,
+}
+
+impl SpecRefineArgs {
+    /// The execution engine that governs the auto-answer default (agent-harbor,
+    /// so the campaign defaults to `all` unless the user narrows it).
+    pub fn effective_engine(&self) -> ah_domain_types::TaskExecutorEngine {
+        crate::auto_answer::TASK_COMMAND_DEFAULT_ENGINE
+    }
+
+    /// The effective auto-answer set after applying the engine-derived default.
+    pub fn resolved_auto_answer(&self) -> Vec<ah_domain_types::AutoAnswerCategory> {
+        crate::auto_answer::resolve_auto_answer(self.auto_answer.clone(), self.effective_engine())
+    }
 }
 
 /// Arguments for `ah spec consolidate`.
@@ -361,6 +384,7 @@ impl SpecConsolidateArgs {
             instant: true,
             until_converged: false,
             rounds: Some(1),
+            auto_answer: None,
             domain: self.domain,
         };
         let ledger_path = refine_args.bootstrap_refinement(&project_dir, None).await?;
@@ -942,6 +966,7 @@ impl SpecNewArgs {
             instant: false,
             until_converged: true,
             rounds: None,
+            auto_answer: None,
             domain: RefinementDomain::Spec,
         };
         refine_args.bootstrap_refinement(project_dir, ledger_root_override).await?;
@@ -1041,6 +1066,7 @@ impl SpecRefineArgs {
                 prompt: &prompt,
                 is_campaign_complete: Some(&is_complete),
                 max_relaunches: SPEC_REFINE_MAX_RELAUNCHES,
+                auto_answer: self.auto_answer.as_deref(),
             },
         );
 
@@ -5174,6 +5200,7 @@ mod tests {
             instant: false,
             until_converged: true,
             rounds: None,
+            auto_answer: None,
             domain: RefinementDomain::Spec,
         };
         let ledger_path =
@@ -5706,6 +5733,7 @@ mod tests {
             instant: false,
             until_converged: true,
             rounds: None,
+            auto_answer: None,
             domain: RefinementDomain::Spec,
         }
     }
