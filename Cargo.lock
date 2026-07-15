@@ -31,6 +31,7 @@ dependencies = [
  "ah-config-types",
  "ah-core",
  "ah-domain-types",
+ "ah-egress-broker",
  "ah-extras",
  "ah-fs-snapshots",
  "ah-fs-snapshots-daemon",
@@ -45,6 +46,7 @@ dependencies = [
  "ah-rest-server",
  "ah-running-agent",
  "ah-scenario-format",
+ "ah-sudo-broker",
  "ah-tui",
  "ah-tui-multiplexer",
  "ah-vault",
@@ -67,6 +69,7 @@ dependencies = [
  "portpicker",
  "reqwest 0.12.28",
  "rusqlite",
+ "sandbox-core",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -1740,15 +1743,7 @@ name = "ah-egress-broker"
 version = "0.4.0"
 dependencies = [
  "ah-sudo-broker",
- "anyhow",
- "libc",
- "nix 0.30.1",
  "sandbox-proto",
- "serde",
- "serde_json",
- "shlex 1.3.0",
- "tempfile",
- "tracing",
 ]
 
 [[package]]
@@ -15297,6 +15292,7 @@ name = "sandbox-core"
 version = "0.4.0"
 dependencies = [
  "ah-egress-broker",
+ "ah-sudo-broker",
  "anyhow",
  "ci-skip-tracker",
  "nix 0.27.1",
