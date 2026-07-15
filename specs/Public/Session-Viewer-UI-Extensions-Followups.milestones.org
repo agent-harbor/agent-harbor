@@ -1,0 +1,156 @@
+#+TITLE: Session Viewer UI Extensions Follow-ups Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement FM1 — wire ah agent record's session-file watcher into the EventFusionBuffer so real recordings' AHR carries tool/thought/message RecAgentEvents (not just SESSION_INFO), the dependency the M7 dual-UI parity work uncovered.
+  :last_updated: 2026-07-15
+  :current_milestone: FM1
+  :executive_summary: Planned: close the four honestly-tracked follow-ups the M1–M8 campaign surfaced — recorder→fusion session-event wiring, the Activity RAN card command display, WebUI production agent-thought link emission, and WebUI terminal-buffer click-to-open.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Close the follow-up gaps the landed Session Viewer UI Extensions campaign (M1–M8) surfaced and honestly documented, so the feature set is complete in production: (1) real agent recordings carry fused structured events; (2) the Agent Activity RAN card shows the actual command; (3) WebUI activity-thought text linkifies in production; (4) file paths in the WebUI xterm terminal are clickable.
+  :related_specs: [[file:Session-Viewer-UI-Extensions.milestones.org][Session-Viewer-UI-Extensions.milestones.org]], [[file:AHR-Event-Fusion.md][AHR-Event-Fusion.md]], [[file:Click-To-Open-File.md][Click-To-Open-File.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]], [[file:WebUI-PRD.md][WebUI-PRD.md]], [[file:ah-agent-record.md][ah-agent-record.md]], [[file:../../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]], [[file:Milestones-Files.md][Milestones-Files.md]]
+  :END:
+
+  Each milestone is verifiable end-to-end by automated tests and is executed with
+  the same implement → independent-verify → fix → review → land process as M1–M8.
+
+* Milestones
+
+** FM1: Recorder → EventFusionBuffer session-event wiring
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Wire =ah agent record= to feed the agent's native session-file events
+      into the recorder's =EventFusionBuffer= so a real recording's AHR carries
+      tool/thought/message =RecAgentEvent= records, not just =SESSION_INFO=
+      metadata. Root cause (found during M7): =RecordingSession::feed_session_event=
+      has no production caller and the recorder's TaskManager socket reader ignores
+      =TaskManagerMessage::SessionFileEvent=; the per-agent watchers
+      (=crates/ah-agents/src/session_watchers/{codex,claude_code}.rs=) are wired only
+      into the REST executor and the e2e harness, not the recorder.
+    - [ ] Run the per-agent session-file watcher during recording (or accept
+      =SessionFileEvent= over the task-manager socket) and route parsed contract
+      =SessionEvent=s through the fusion buffer's correlation, emitting correlated
+      =RecSnapshot=+=RecAgentEvent= per AHR-Event-Fusion.md.
+    - [ ] Set the session capability event to =event_fusion: "full"= (not
+      =degraded=) when the watcher/fusion is active.
+    - [ ] Regenerate the M7 dual-UI parity fixtures directly from a real recording
+      (replacing the manual session-file → watcher → fusion splice) once the
+      recorder produces the events itself.
+
+*** Verification
+    - test_name: test_recorder_fuses_session_file_events_into_ahr
+      description: A recorded session (mock-agent or real agent through ah agent record) produces tool/thought RecAgentEvents in the AHR, not only SESSION_INFO.
+      status: pending
+    - test_name: e2e_recorded_session_ahr_carries_fused_tool_events
+      description: End-to-end, a recording's events surface fused tool_use/tool_result/thought RecAgentEvents readable via reconstruct_session_events.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-tui/src/record.rs - ah agent record; enable the session-file watcher + feed fusion
+    - crates/ah-recorder/src/event_fusion.rs - EventFusionBuffer
+    - crates/ah-recorder/src/passthrough_recorder.rs - recorder socket reader (handles SessionFileEvent)
+    - crates/ah-agents/src/session_watchers - per-agent session-file parsers
+
+** FM2: Agent Activity RAN card renders the actual command
+   :PROPERTIES:
+   :status: planned
+   :complexity: small
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] The Agent Activity RAN card (TUI and WebUI) displays the actual command
+      line (e.g. =$ echo "hello from terminal" > terminal-output.txt=) instead of
+      the tool name (=$ Bash=), surfaced by the M7 parity goldens. Investigate
+      whether the command string is missing from the =tool_use= event args
+      (fusion/contract population) or is present but not rendered by the RAN card.
+    - [ ] Fix at the correct layer: populate the command in the tool_use event if
+      absent, and/or render it in the RAN card view.
+    - [ ] Update the M7 dual-UI activity goldens to show the command once fixed.
+
+*** Verification
+    - test_name: test_activity_ran_card_renders_command_line
+      description: The RAN card renders the tool_use command string (the real command), not just the tool name.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-tui/src/view/card_rendering.rs - RAN card rendering
+    - crates/ah-tui/src/view_model/task_execution.rs - AgentActivityRow tool mapping
+    - webui/shared/src/components/task-details/cards/RanCard.tsx - WebUI RAN card
+
+** FM3: WebUI production agent-thought link emission
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Activate =SessionEvent::LinkSpans= emission for agent *thought* / message
+      text in production =ah serve= (the M6 deferral): run the executor-side link
+      resolver over outgoing agent-thought/message text at the ACP-bridge seam and
+      emit link spans, reconciling the card taxonomy (the bridge emits
+      =SessionEvent::log "assistant: …"= while the WebUI attaches spans to
+      thought/ran cards).
+    - [ ] Keep the executor-side-only resolution constraint (the broker does not
+      resolve). Command-output linkification is already production-active; this adds
+      the thought/message surface.
+    - [ ] The M6 WebUI client already consumes the spans — no client change beyond
+      any taxonomy reconciliation.
+
+*** Verification
+    - test_name: test_ah_serve_emits_link_spans_for_agent_thought_text
+      description: A production ah-serve activity session emits SessionEvent::LinkSpans for a file path cited in agent thought/message text.
+      status: pending
+    - test_name: e2e_webui_thought_text_path_is_clickable_in_production_path
+      description: A file path in agent thought text renders as a link in the WebUI activity timeline via the production emission path.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-rest-server/src/executor.rs - forwarder resolver / emission seam
+    - crates/ah-acp-bridge - ACP bridge thought/tool_result emission
+    - crates/ah-rest-server/src/acp - acp transport event mapping
+
+** FM4: WebUI terminal-buffer click-to-open
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Emit terminal-grid link spans for WebUI-viewed sessions (the M8 deferral):
+      the recorder's terminal link scanner produces =source=terminal= spans mapped
+      by =anchor_byte= across the vt100 grid; deliver them to the browser over the
+      existing =/events= stream so the xterm.js buffer can overlay them.
+    - [ ] Add the xterm.js clickable-link overlay: map link spans onto the terminal
+      grid by =anchor_byte= and register clickable ranges whose handler opens the
+      file in the files/diff sidebar (reuse the M6 sidebar-open path), respecting
+      the no-client-side-detection rule.
+
+*** Verification
+    - test_name: test_terminal_link_spans_emitted_for_webui_session
+      description: A WebUI-viewed session's terminal produces anchor_byte-mapped link spans over the events stream.
+      status: pending
+    - test_name: e2e_webui_terminal_path_click_opens_sidebar
+      description: Playwright — clicking a file path in the xterm.js terminal buffer opens the file in the diff sidebar.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-recorder/src/link_resolver.rs - TerminalLinkScanner (terminal spans)
+    - crates/ah-rest-server/src/handlers/sessions.rs - terminal WS + events delivery
+    - webui/app/src/components/task-details/TerminalPanel.tsx - xterm.js link overlay
+
+* References
+  - [[file:Session-Viewer-UI-Extensions.milestones.org][Session-Viewer-UI-Extensions.milestones.org]] — the landed M1–M8 campaign that surfaced these follow-ups
+  - [[file:AHR-Event-Fusion.md][AHR-Event-Fusion.md]] — the recorder event-fusion machinery (FM1)
+  - [[file:Click-To-Open-File.md][Click-To-Open-File.md]] — resolution + source map + hit-test (FM3, FM4)
+  - [[file:../../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]] — testing policy
