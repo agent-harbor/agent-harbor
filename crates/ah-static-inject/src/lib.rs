@@ -93,6 +93,17 @@ mod driver;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use driver::{RunBlobOutcome, SyscallInjectOutcome, TraceeSession};
 
+/// SBI-A2 aarch64 sibling of [`driver`] (`PTRACE_GETREGSET`/`NT_PRSTATUS`
+/// registers, `svc #0` syscall injection, `brk #0` landing trap, `x30` link
+/// register returns, `NT_ARM_TLS` thread pointer). Mapped to the `driver` path
+/// so the rest of the crate is arch-agnostic.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[path = "driver_aarch64.rs"]
+mod driver;
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub use driver::{RunBlobOutcome, SyscallInjectOutcome, TraceeSession};
+
 /// SBI-M3 static ELF loader: parse the SBI-M1 `.so`, map + relocate it into a
 /// tracee, set up TLS, and run its `DT_INIT_ARRAY`.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -148,13 +159,38 @@ pub mod hybrid_launcher;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use hybrid_launcher::{HybridLaunchOutcome, hybrid_shim_path, run_hybrid_launch};
 
-// x86_64 syscall numbers used by the driver's convenience helpers. Kept here
-// (not behind cfg) so callers can reference them in tests regardless of host.
+// Syscall numbers used by the driver's convenience helpers. cfg-gated per arch
+// (x86_64 and aarch64 differ) so `mmap_anon_args` works on both; other arches
+// fall back to the x86_64 values purely so the off-target stub build compiles.
+// Kept public so callers can reference them in tests regardless of host.
 /// `mmap(2)` syscall number on x86_64-linux.
+#[cfg(target_arch = "x86_64")]
 pub const SYS_MMAP: u64 = 9;
 /// `mprotect(2)` syscall number on x86_64-linux.
+#[cfg(target_arch = "x86_64")]
 pub const SYS_MPROTECT: u64 = 10;
 /// `munmap(2)` syscall number on x86_64-linux.
+#[cfg(target_arch = "x86_64")]
+pub const SYS_MUNMAP: u64 = 11;
+
+/// `mmap(2)` syscall number on aarch64-linux.
+#[cfg(target_arch = "aarch64")]
+pub const SYS_MMAP: u64 = 222;
+/// `mprotect(2)` syscall number on aarch64-linux.
+#[cfg(target_arch = "aarch64")]
+pub const SYS_MPROTECT: u64 = 226;
+/// `munmap(2)` syscall number on aarch64-linux.
+#[cfg(target_arch = "aarch64")]
+pub const SYS_MUNMAP: u64 = 215;
+
+/// `mmap(2)` syscall number (fallback for the off-target stub build).
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub const SYS_MMAP: u64 = 9;
+/// `mprotect(2)` syscall number (fallback for the off-target stub build).
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub const SYS_MPROTECT: u64 = 10;
+/// `munmap(2)` syscall number (fallback for the off-target stub build).
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub const SYS_MUNMAP: u64 = 11;
 
 // mmap prot/flags mirrored so callers do not have to pull in `libc` directly.
@@ -191,12 +227,19 @@ pub fn mmap_anon_args(len: u64, prot: u64) -> (u64, [u64; 6]) {
     )
 }
 
-/// On non-Linux/x86_64 hosts, the driver type is unavailable; this stub keeps
-/// the public surface discoverable and returns a loud error.
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+/// On hosts without a real ptrace driver (neither Linux/x86_64 nor
+/// Linux/aarch64), the driver type is unavailable; this stub keeps the public
+/// surface discoverable and returns a loud error.
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
 pub struct TraceeSession;
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
 impl TraceeSession {
     /// Always fails on unsupported platforms.
     ///
