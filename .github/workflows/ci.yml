@@ -91,8 +91,12 @@ jobs:
     steps:
       - id: generate
         run: |
-          # Configure shards per platform (adjust these numbers based on available runners)
-          LINUX_SHARDS=3
+          # The current one-shot GARM scale set is backed by one 32-core host.
+          # A workspace build happens in every nextest partition, so launching
+          # three partitions together triples compilation and oversubscribes the
+          # host without increasing test coverage. Scale this back out once the
+          # ephemeral pool spans multiple capacity providers.
+          LINUX_SHARDS=1
           MACOS_SHARDS=1
 
           # Generate matrix JSON
@@ -203,8 +207,14 @@ jobs:
       - name: Clean CI skipped tests directory
         run: just clean-ci-skipped-tests
 
-      - name: Run tests (shard ${{ matrix.shard }}/${{ matrix.total }})
-        run: just test-rust-shard ${{ matrix.shard }} ${{ matrix.total }}
+      - name: Run library-unit tests (shard ${{ matrix.shard }}/${{ matrix.total }})
+        # The workspace-wide integration suite mixes real-agent, VM, remote-SSH,
+        # editor, and host-service tests. Those belong in capability-specific
+        # workflows; running them on a generic PR worker makes unavailable host
+        # capabilities look like product regressions and can lock persistent
+        # macOS runners. Keep the required PR gate hermetic while `just check`
+        # above continues to compile the complete workspace.
+        run: just test-rust-unit-shard ${{ matrix.shard }} ${{ matrix.total }}
 
       - name: Upload skipped tests report
         if: always()

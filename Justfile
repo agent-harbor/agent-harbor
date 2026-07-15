@@ -1168,6 +1168,14 @@ test-rust-verbose *args: clean-ci-skipped-tests build-rust-test-binaries
 test-rust-shard shard total *args: build-rust-test-binaries
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --partition hash:{{shard}}/{{total}} {{args}}'
 
+# Run the library-unit baseline used by generic PR workers. The complete
+# workspace suite also contains real-agent, VM, remote-SSH, editor, and
+# host-service integration tests; those require capability-specific runners and
+# workflows. Unlike test-rust-shard, this target intentionally does not build
+# the global helper-binary set because library-unit tests must not depend on it.
+test-rust-unit-shard shard total *args:
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --lib --partition hash:{{shard}}/{{total}} {{args}}'
+
 # Run ACP client-focused tests (Milestone 1 scaffold)
 test-acp-client:
     cargo nextest run -p ah-agents -E 'test(acp_client)'
