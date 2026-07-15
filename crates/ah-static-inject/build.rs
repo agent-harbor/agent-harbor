@@ -38,6 +38,7 @@ fn main() {
         "csrc/h1_installer_aarch64.c",
         "csrc/agentfs_fs_client.c",
         "csrc/h3_backstop.c",
+        "csrc/h3_backstop_aarch64.c",
         "csrc/h1_freestanding.c",
         "csrc/VENDORED.md",
     ] {
@@ -53,9 +54,11 @@ fn main() {
     // (h1_installer_aarch64.c — the A64 scan → body-patch → exec-route core)
     // with the same freestanding recipe as x86_64 (0 DT_NEEDED). Its path is
     // exported as `AH_HYBRID_SHIM_SO` so the aarch64 hybrid test + launcher use
-    // the real shim. The H3 seccomp backstop / H5 non-exec / AgentFS ports are
-    // still x86_64-only and are NOT part of this shim. The x86_64 path below is
-    // untouched (byte-identical).
+    // the real shim. SBI-A5b additionally folds in the aarch64 seccomp PC-range
+    // backstop (h3_backstop_aarch64.c — the seccomp filter + in-process SIGSYS
+    // backstop for scan-missed `svc` sites). The H5 non-exec / AgentFS / external
+    // USER_NOTIF notifier ports are still x86_64-only and are NOT part of this
+    // shim. The x86_64 path below is untouched (byte-identical).
     if target_os == "linux" && target_arch == "aarch64" {
         cc::Build::new()
             .file("csrc/stackable_linux_bodypatch_aarch64.c")
@@ -84,6 +87,7 @@ fn main() {
             .arg(&shim_so)
             .arg(csrc.join("h1_installer_aarch64.c"))
             .arg(csrc.join("stackable_linux_bodypatch_aarch64.c"))
+            .arg(csrc.join("h3_backstop_aarch64.c"))
             .arg(csrc.join("h1_freestanding.c"))
             .status();
 
