@@ -116,6 +116,13 @@ async fn run_probe_with_args(
     extra_args: &[&str],
 ) -> Output {
     let helper = connect_probe_path();
+    // `shim` is only consumed on linux/macos where the shim is injected
+    // via LD_PRELOAD / DYLD_INSERT_LIBRARIES; on Windows the shim ships
+    // in a separate DLL install and no env var carries its path.
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos")),
+        allow(unused_variables)
+    )]
     let shim = ah_command_trace_e2e_tests::find_shim_path();
     let mut command = Command::new(helper);
     command

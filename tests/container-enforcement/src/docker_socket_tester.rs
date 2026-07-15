@@ -15,16 +15,25 @@
 //! If the Docker socket does not exist on the host at all, the test passes trivially
 //! with an informational message -- there is nothing to protect against.
 
+// `env`, `Path`, `Command`, `error!`, `warn!`, and the two test-helper fns
+// are only exercised by the unix `main`; on other platforms the fn just
+// logs an `info!` skip line.
+#[cfg(unix)]
 use std::env;
+#[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
 use std::process::Command;
-use tracing::{error, info, warn};
+#[cfg(unix)]
+use tracing::{error, warn};
+use tracing::info;
 
 /// Locate the `sbx-helper` binary relative to the current executable.
 ///
 /// The test binaries and `sbx-helper` are placed in the same Cargo target
 /// directory (`target/debug/` by default), so we can derive the path from
 /// our own executable location.
+#[cfg(unix)]
 fn find_sbx_helper() -> anyhow::Result<std::path::PathBuf> {
     let exe_path = env::current_exe()?;
     let exe_dir = exe_path.parent().unwrap_or(exe_path.as_path());
@@ -64,6 +73,7 @@ fn find_sbx_helper() -> anyhow::Result<std::path::PathBuf> {
 ///
 /// Returns `true` if the socket is properly hidden (test passes).
 /// Returns `false` if the socket is still accessible as a socket (test fails).
+#[cfg(unix)]
 fn test_socket_hidden_in_sandbox(sbx_helper: &Path, socket_path: &str) -> bool {
     info!(
         "Testing that {} is not a socket inside sandbox",

@@ -4885,6 +4885,9 @@ async fn pause_session_core(
     }
 
     let has_running_task = running_tasks.read().await.contains_key(session_id);
+    // Only consumed by the `#[cfg(unix)]` SIGSTOP branch below (non-unix
+    // has no runtime signal path yet — see `#[cfg(not(unix))]` no-op).
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let requires_runtime_signal = has_running_task
         || matches!(
             session.session.status,
