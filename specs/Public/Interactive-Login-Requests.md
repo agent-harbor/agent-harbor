@@ -1,7 +1,7 @@
 ---
 title: Interactive Login Requests
 status: Draft
-last_updated: 2026-07-06
+last_updated: 2026-07-15
 ---
 
 # Interactive Login Requests
@@ -356,8 +356,21 @@ just like the "AGENT QUESTION" card:
   precedent. The surface is live for as long as the card's request is `Pending`.
 - The card shows the target provider and a short "sign in to `<provider>` to
   continue" prompt, plus a **Cancel** action that withdraws the request.
-- On `verifyLogin`-detected completion the card resolves and the modal advances
-  to the next input-required item, exactly like answering a feedback request.
+- **Explicit success indication (on the same card).** When the request reaches
+  `Completed` — that is, **after** the automation-profile re-verification
+  succeeds (§Credential carry) — the card renders an unmistakable success state
+  **in place**: the embedded surface is replaced by a "✓ Signed in to
+  `<provider>` — login complete" confirmation on the very card the user drove.
+  The user sees the task succeed where they were working; the surface never
+  simply vanishes into a bare "no active session" empty state (the failure mode
+  of the standalone `/remote-view` route). The card then resolves and the modal
+  advances to the next input-required item, exactly like answering a feedback
+  request.
+- **Carry failure stays visible.** If the automation-profile re-verify fails
+  (the user appears signed in inside the surface but the automation profile does
+  not confirm), the card **stays `Pending`** and surfaces the carry error inline
+  (§Credential carry) with a retry affordance — it never silently tears the
+  surface down or falsely reports success.
 
 Routing uses the existing `SessionAwaitingInput` → blocked-bucket / `webui_inbox`
 path in [Notification-Routing](Notification-Routing.md); the `LoginRequired`
@@ -396,6 +409,18 @@ current failure mode:
    is re-encoded into the Electron automation profile and re-verified there
    before resume, so a login that succeeds in the surface can never resume a
    session the automation still sees as logged-out.
+   _(Observed 2026-07-15: the pre-spec `ah desktop login-session` flow tore its
+   surface down on a login-profile `authenticated` signal — reporting "Login
+   result: authenticated" and exiting — while `ah ask --service gemini` against
+   the same managed profile still returned `not_authenticated`. The window
+   collapsed to "No active remote-view session" mid-login. This is the exact
+   false-positive completion this guarantee forbids: completion is gated on the
+   automation profile confirming, not on the login surface looking signed-in.)_
+6. **Completion is shown on the task.** The card that hosted the login renders an
+   explicit "✓ signed in — login complete" confirmation **in place** on
+   completion; the surface never collapses into a bare "no active session" empty
+   state the way the standalone `/remote-view` route did. Success is visible on
+   the same task the user was driving.
 
 ## Refactor Targets
 
