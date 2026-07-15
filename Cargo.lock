@@ -3230,6 +3230,7 @@ dependencies = [
  "nucleo",
  "nucleo-matcher",
  "once_cell",
+ "portable-pty",
  "proptest",
  "ratatui 0.29.0",
  "ratatui-image",

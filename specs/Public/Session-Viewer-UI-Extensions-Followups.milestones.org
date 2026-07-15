@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement FM1 — wire ah agent record's session-file watcher into the EventFusionBuffer so real recordings' AHR carries tool/thought/message RecAgentEvents (not just SESSION_INFO), the dependency the M7 dual-UI parity work uncovered.
+  :next_steps: Implement FM2 — make the Agent Activity RAN card (TUI + WebUI) render the actual command line instead of the tool name, and update the M7 dual-UI activity goldens.
   :last_updated: 2026-07-15
-  :current_milestone: FM1
-  :executive_summary: Planned: close the four honestly-tracked follow-ups the M1–M8 campaign surfaced — recorder→fusion session-event wiring, the Activity RAN card command display, WebUI production agent-thought link emission, and WebUI terminal-buffer click-to-open.
+  :current_milestone: FM2
+  :executive_summary: FM1 landed: ah agent record now runs the per-agent native session-file watcher and routes parsed SessionEvents through the recorder's EventFusionBuffer, so real recordings' AHR carry fused tool/thought/message RecAgentEvents (event_fusion="full"), and the M7 dual-UI fixtures are recorder-produced. Remaining: the Activity RAN card command display, WebUI production agent-thought link emission, and WebUI terminal-buffer click-to-open.
   :END:
 
 * Introduction
@@ -21,43 +21,55 @@
 
 ** FM1: Recorder → EventFusionBuffer session-event wiring
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :depends_on:
    :END:
 
 *** Deliverables
-    - [ ] Wire =ah agent record= to feed the agent's native session-file events
+    - [x] Wire =ah agent record= to feed the agent's native session-file events
       into the recorder's =EventFusionBuffer= so a real recording's AHR carries
       tool/thought/message =RecAgentEvent= records, not just =SESSION_INFO=
       metadata. Root cause (found during M7): =RecordingSession::feed_session_event=
-      has no production caller and the recorder's TaskManager socket reader ignores
+      had no production caller and the recorder's TaskManager socket reader ignored
       =TaskManagerMessage::SessionFileEvent=; the per-agent watchers
-      (=crates/ah-agents/src/session_watchers/{codex,claude_code}.rs=) are wired only
-      into the REST executor and the e2e harness, not the recorder.
-    - [ ] Run the per-agent session-file watcher during recording (or accept
-      =SessionFileEvent= over the task-manager socket) and route parsed contract
-      =SessionEvent=s through the fusion buffer's correlation, emitting correlated
-      =RecSnapshot=+=RecAgentEvent= per AHR-Event-Fusion.md.
-    - [ ] Set the session capability event to =event_fusion: "full"= (not
-      =degraded=) when the watcher/fusion is active.
-    - [ ] Regenerate the M7 dual-UI parity fixtures directly from a real recording
-      (replacing the manual session-file → watcher → fusion splice) once the
-      recorder produces the events itself.
+      (=crates/ah-agents/src/session_watchers/{codex,claude_code}.rs=) were wired only
+      into the REST executor and the e2e harness, not the recorder. Fixed: the
+      recorder now spawns the per-agent session-file watcher
+      (=ah_agents::spawn_recorder_session_watcher=) and a =tokio::select!= arm feeds
+      each parsed event through =RecordingSession::feed_session_event= into the
+      fusion buffer (=crates/ah-tui/src/record.rs=).
+    - [x] Run the per-agent session-file watcher during recording and route parsed
+      contract =SessionEvent=s through the fusion buffer's correlation, emitting
+      correlated =RecSnapshot=+=RecAgentEvent= per AHR-Event-Fusion.md (ToolUse
+      buffers awaiting its shim/hook snapshot; message/thought/tool_result flush
+      immediately; timed-out + session-end flushes drain the rest).
+    - [x] Set the session capability event to =event_fusion: "full"= (not
+      =degraded=) when the watcher/fusion is active
+      (=monitoring_capabilities_value= gains a =session_watcher_active= input).
+    - [x] Regenerate the M7 dual-UI parity fixtures via the PRODUCTION recorder
+      fusion path (=RecordingSession::feed_session_event=), replacing the raw
+      =EventFusionBuffer= splice in
+      =tests/e2e-tests/acp-client-runs-scenario/tests/dual_ui_fixture_gen.rs=; the
+      M7 parity tests + goldens stay green with recorder-produced activity events.
 
 *** Verification
     - test_name: test_recorder_fuses_session_file_events_into_ahr
-      description: A recorded session (mock-agent or real agent through ah agent record) produces tool/thought RecAgentEvents in the AHR, not only SESSION_INFO.
-      status: pending
+      description: A codex rollout sample parsed by the real CodexSessionWatcher and fed through the production RecordingSession fusion path produces tool_use/tool_result/thought RecAgentEvents in the AHR, not only SESSION_INFO.
+      status: passing
+      file: [[file:../../crates/ah-tui/src/record.rs::9829]]
     - test_name: e2e_recorded_session_ahr_carries_fused_tool_events
-      description: End-to-end, a recording's events surface fused tool_use/tool_result/thought RecAgentEvents readable via reconstruct_session_events.
-      status: pending
+      description: End-to-end through a real `ah agent record` subprocess (deterministic mock agent dropping a codex rollout into its native CODEX_HOME), the recording's AHR surfaces fused tool_use/tool_result/thought RecAgentEvents readable via AhrReader.
+      status: passing
+      file: [[file:../../crates/ah-cli/tests/fm1_recorder_fusion_e2e.rs::51]]
 
 *** Key Source Files
-    - crates/ah-tui/src/record.rs - ah agent record; enable the session-file watcher + feed fusion
+    - crates/ah-tui/src/record.rs - ah agent record; spawns the session-file watcher + feeds fusion (select! arm) + event_fusion="full"
+    - crates/ah-agents/src/session_watchers/recorder_ingest.rs - recorder-side watch-root discovery + watcher spawn (spawn_recorder_session_watcher)
     - crates/ah-recorder/src/event_fusion.rs - EventFusionBuffer
-    - crates/ah-recorder/src/passthrough_recorder.rs - recorder socket reader (handles SessionFileEvent)
+    - crates/ah-recorder/src/pty.rs - RecordingSession::feed_session_event / enable_fusion_buffer
     - crates/ah-agents/src/session_watchers - per-agent session-file parsers
+    - tests/e2e-tests/acp-client-runs-scenario/tests/dual_ui_fixture_gen.rs - M7 fixtures regenerated via the production recorder fusion path
 
 ** FM2: Agent Activity RAN card renders the actual command
    :PROPERTIES:
