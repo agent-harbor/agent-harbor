@@ -344,6 +344,16 @@ allowlist** running entirely inside the session's network namespace (the
   refreshes the set with the current IPs and a fresh timeout — the exact
   brittleness of resolving hostnames to IPs once at launch.
 
+The base allowlist that seeds this resolver is NOT only the Extra-declared MCP
+hosts: whenever the egress firewall is active it **always also includes the
+agent's own LLM endpoint host** (the `--llm-api`/proxy URL when set, otherwise the
+agent's provider endpoint — `api.anthropic.com`, `api.openai.com`, ...). Without
+it the deny-by-default ruleset would block the agent's own model traffic and the
+sandboxed agent could not function. This is minimal — only the LLM endpoint is
+always-allowed; every other host still requires an Extra declaration or a runtime
+domain grant — and is documented under EG3 in
+[Egress-Broker](Sandboxing/Egress-Broker.md).
+
 Everything runs in-netns (resolver + nftables + guest share the netns), so the
 slirp4netns guest→host-loopback restriction (which blocked an out-of-netns SNI
 broker) does not apply, and no TLS MITM is required. Setup is **fail-closed**:

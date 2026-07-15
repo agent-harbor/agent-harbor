@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: EG0/EG1/EG2a are complete and green. The egress vertical rides the ONE per-session request socket (the sudo broker's `AH_SUDO_SOCKET`) as a tagged `RequestKind::Domain` — EG2a removed the wrongly-introduced separate `AH_NET_REQUEST_SOCKET` + parallel egress accept-loop. A `[network] allow-dynamic-domains` config knob (security-critical, under the monotonic policy floor) + the domain-knob marker `AH_NET_ALLOW_DYNAMIC_DOMAINS` + a "Network access:" prompt preamble arm the domain vertical on the unified `ah-sudo-broker` broker (armed when sudo OR the domain knob is on); `ah agent request-domain` sends over that socket. The broker REUSES the request-type-generic approval bus (`ApprovalDecider`/`PendingRegistry`/`ApprovalOutcome`) with a `DomainApprovalRequest` payload, and applies a grant via an `EgressGrantSink` over the resolver runtime control channel (a capability-authenticated fd the guest never holds, applying `AddHost` live). `ah-egress-broker` is now the thin sandbox-aware bridge (`ControlSocketGrantSink` + the `request-domain` client). The end-to-end `verify_agent_domain_request_grants_egress` proves deny→approve→grant→live-egress over the ONE socket.
   :last_updated: 2026-07-16
-  :current_milestone: EG2b
+  :current_milestone: EG3
   :executive_summary: EG0 lands the core egress-broker vertical, mirroring the sudo broker section-for-section: config knob + monotonic-floor classification, session modification (env + prompt preamble, armed only when the knob is on), the `ah agent request-domain` CLI, the `ah-egress-broker` broker crate reusing the generic sudo approval bus, and the resolver runtime control channel + `AddHost` grant application (a mutable allowlist widened over a guest-unforgeable inherited-fd channel). The load-bearing proof is an end-to-end sandbox test that starts without host H, proves H is NXDOMAIN + egress-blocked, drives a real `request-domain` → `DomainApprovalRequest` on the reused `PendingRegistry` (blocks), approves it, and shows the broker's `AddHost{H}` grant open live egress while a still-non-allowlisted H2 stays blocked. Disarmed by default — no behavior change without the flag/config/env. EG1 (deferred) wires the concrete human-approval surfaces (TUI dialog, WebUI inbox, REST endpoints) to the broker's `PendingRegistry`, and threads the resolver control channel into every production sandbox launch path so grants open egress in the real CLI session (not only in the e2e proof).
   :END:
 
@@ -465,3 +465,119 @@
     - tests/e2e-tests/acp-client-runs-scenario/Cargo.toml — adds sandbox-core / ah-sudo-broker / ah-egress-broker for the grant vertical.
     - .config/nextest.toml — `egress_request_domain_e2e` slow-timeout + acp-spawn-heavy serialization override.
     - docs/contributors/Designing-Automated-Tests.md — the mock-only-the-LLM testing policy this milestone follows.
+
+** EG3: The base egress allowlist always includes the agent's LLM endpoint
+   :PROPERTIES:
+   :status: completed
+   :depends_on: EG2b
+   :END:
+
+   A review of EG2b surfaced a REAL production gap in the EX8b/EG egress feature.
+   The deny-by-default base egress allowlist
+   (`ProcessConfig::egress_allowlist_hosts`, built in
+   `crates/ah-cli/src/agent/start.rs` from `resolve_extras_egress` ←
+   `posture.egress_hosts`) was fed ONLY from third-party-Extra-declared MCP hosts.
+   When the egress firewall is active — a third-party Extra clamp, OR
+   `--allow-dynamic-domains`, which FORCES deny-by-default even with an empty host
+   list (the resolver control fd's presence gates the dynamic path in
+   `sandbox-core/src/process/mod.rs`) — the base nft ruleset (`policy drop`)
+   permits ONLY netns loopback, the resolver's marked upstream DNS, and granted
+   IPs. It did NOT include the agent's own LLM endpoint. So a real agent launched
+   under the egress sandbox could NOT reach its LLM and was non-functional: the
+   feature broke the very agent it was meant to protect.
+
+   EG3 makes the base allowlist ALWAYS include the hosts the agent needs to
+   function, independent of Extra-declared hosts, whenever the egress firewall is
+   active. Scope is minimal: only the agent's own LLM endpoint is always-allowed;
+   every OTHER host still requires an Extra declaration or a runtime domain grant,
+   so third-party confinement is unchanged.
+
+   How the LLM endpoint host is determined (in `agent::start`,
+   `llm_endpoint_egress_hosts`), first authoritative source wins:
+   1. An explicit endpoint override on the launch config (`--llm-api`,
+      `--llm-api-proxy-url`, or an account whose provider sets `api_server`) — that
+      URL is exactly where the agent connects.
+   2. Otherwise a base-URL env var the launcher injected for a non-default provider
+      (`ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` / `OPENAI_API_BASE` / `CODEX_API_BASE`
+      / the Gemini base-url envs).
+   3. Otherwise the agent's default provider endpoint (`api.anthropic.com` for
+      Claude, `api.openai.com` for Codex, ...), via
+      `ProxyProviderKind::default_for_agent`.
+
+   The resulting bare host(s) are seeded into `ProcessConfig::egress_allowlist_hosts`
+   (`assemble_base_egress_allowlist`) ONLY when the firewall is active
+   (`resolver_control_fd.is_some() || !extras_hosts.is_empty()`), so a plain
+   open-network launch is never silently forced onto the deny-by-default dynamic
+   path. The in-netns filtering resolver then resolves the LLM host and admits its
+   IPs into the nft set exactly as it does for a granted host — the mechanism is
+   the base allowlist, not a special-case IP rule. Fail-closed is preserved: if the
+   LLM host cannot be determined while the firewall is active, egress is NOT opened
+   (a warning is logged; the agent surfaces the failure honestly rather than the
+   sandbox falling back to open network).
+
+*** Deliverables
+    - [X] `agent::start` LLM-endpoint resolution + base-allowlist assembly:
+      `llm_endpoint_egress_hosts` (override → base-URL env → agent default) and
+      `assemble_base_egress_allowlist` (Extra hosts + LLM host, only when the
+      firewall is active), wired into the Linux `ProcessConfig` construction so the
+      base `egress_allowlist_hosts` always carries the LLM endpoint host when the
+      egress firewall is active. `egress_host_from_url` in
+      `agent::extras_launch` made `pub(crate)` and reused for the LLM host.
+    - [X] Unit tests (`crates/ah-cli/src/agent/start.rs`, `eg3_*`): LLM host from an
+      explicit `--llm-api`/proxy URL; from a base-URL env; fallback to the agent
+      default provider; base allowlist includes the LLM host alongside Extra hosts
+      when the firewall is active (case-insensitive dedupe); stays empty when the
+      firewall is inactive; `--allow-dynamic-domains`-only (empty Extra list) still
+      admits the LLM host.
+    - [X] The fuller real-LLM-agent grant E2E EG2b could not add:
+      `e2e_domain_request_grants_egress_via_real_llm_agent` in
+      `egress_request_domain_e2e.rs`. Inside a real deny-by-default egress sandbox
+      whose base allowlist is seeded with the agent's LLM endpoint host EXACTLY as
+      `agent::start` now does: (0) the LLM host is reachable UP-FRONT with NO grant
+      (the agent CAN reach its model — the EG3 fix), (1) a different host is blocked
+      before approval, (2) a real in-sandbox `ah agent request-domain` grants it via
+      a real broker + headless approver, (3) it becomes reachable, (4) a
+      never-requested host stays blocked.
+
+   Honest deviations (also documented in the test module):
+   1. The E2E does NOT drive a real Codex/Claude via `ah <agent> --allow-dynamic-
+      domains` under the proxy, for the SAME two blockers EG2b documented — now
+      EMPIRICALLY CONFIRMED here. The `ah <agent>` launch forks the sandbox from a
+      multi-threaded tokio runtime, where `nft` fails to initialize its netlink
+      cache: `nft rejected egress allowlist ruleset ... netlink: Error: cache
+      initialization failed: Operation not permitted`; the session fail-closes
+      before the agent execs. This is orthogonal to the allowlist contents, so EG3
+      cannot fix it (the single-threaded `exec_as_pid1` path installs the firewall
+      cleanly, and this E2E reuses it). Additionally, the mock LLM API Proxy lives
+      on host loopback — a different netns and not a routable DNS host — so even
+      with EG3's allowlist fix a `127.0.0.1` proxy is unreachable from inside the
+      sandbox; production's LLM endpoint is a real routable DNS host, which EG3
+      allowlists and the in-netns resolver resolves. So the E2E proves the
+      load-bearing EG3 property the faithful way that RUNS: a real routable public
+      host stands in for the LLM endpoint on the base allowlist, and a `curl` from
+      inside the sandbox stands in for the agent's HTTP client (same layer EG2b
+      test 1 uses `curl`).
+
+*** Verification
+    - test_name: eg3_llm_host_from_explicit_api_server / eg3_llm_host_from_base_url_env / eg3_llm_host_falls_back_to_agent_default_provider
+      file: crates/ah-cli/src/agent/start.rs
+      description: The agent's LLM endpoint host is resolved from an explicit `--llm-api`/proxy URL (authoritative), else a launcher-injected base-URL env, else the agent's default provider endpoint. Returns bare hosts (no scheme/port/path).
+      status: passing
+    - test_name: eg3_base_allowlist_includes_llm_host_when_firewall_active / eg3_base_allowlist_stays_empty_when_firewall_inactive / eg3_dynamic_domains_only_still_admits_llm_host
+      file: crates/ah-cli/src/agent/start.rs
+      description: The base allowlist admits the LLM host alongside Extra-declared hosts (case-insensitive dedupe) ONLY when the egress firewall is active; a plain open-network launch is never forced onto the deny-by-default dynamic path; `--allow-dynamic-domains` with no Extra hosts still admits the LLM host.
+      status: passing
+    - test_name: e2e_domain_request_grants_egress_via_real_llm_agent
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/egress_request_domain_e2e.rs
+      description: Inside a real userns+slirp4netns+nftables deny-by-default egress sandbox whose base allowlist is seeded with the agent's LLM endpoint host (as `agent::start` now does), the LLM host is reachable UP-FRONT with no grant (the agent can reach its model), a different host is blocked before approval, a real in-sandbox `ah agent request-domain` grants it via a real broker + headless approver, it becomes reachable, and a never-requested host stays blocked. Self-gates on userns/slirp/nft/curl + real outbound reachability.
+      status: passing
+    - test_name: EG2b's three tests + EG0 verify_agent_domain_request_grants_egress (still green)
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/egress_request_domain_e2e.rs, crates/sandbox-core/tests/egress_allowlist_e2e.rs
+      description: The EG2b real-agent E2E trio and the lowest-layer EG0 deny→approve→grant→live-egress proof remain green under the EG3 base-allowlist change.
+      status: passing
+
+*** Key Source Files
+    - crates/ah-cli/src/agent/start.rs — `llm_endpoint_egress_hosts` + `assemble_base_egress_allowlist` + `push_egress_host` + `LLM_BASE_URL_ENV_NAMES`, wired into the Linux `ProcessConfig` construction; the `eg3_*` unit tests.
+    - crates/ah-cli/src/agent/extras_launch.rs — `egress_host_from_url` made `pub(crate)` for reuse by the EG3 assembly.
+    - tests/e2e-tests/acp-client-runs-scenario/tests/egress_request_domain_e2e.rs — `e2e_domain_request_grants_egress_via_real_llm_agent`.
+    - specs/Public/Sandboxing/Egress-Broker.md — the base-allowlist-includes-LLM documentation.

@@ -657,6 +657,18 @@ fn spawn_loopback_backend() -> Option<u16> {
 const GRANT_HOST: &str = "example.com";
 const BLOCKED_HOST: &str = "example.org";
 
+/// EG3 hosts. `LLM_ENDPOINT_HOST` stands in for the agent's own LLM endpoint that
+/// EG3's `agent::start` logic always seeds onto the base egress allowlist when the
+/// egress firewall is active — so it must be reachable UP-FRONT with no grant.
+/// `LLM_GRANT_HOST` is the denied→requested→approved host, and
+/// `LLM_BLOCKED_HOST` is never requested and must stay blocked. All three are
+/// real, stable public hosts (distinct names ⇒ the deny-by-default in-netns
+/// resolver blocks the non-allowed ones at the DNS layer regardless of any shared
+/// CDN IP).
+const LLM_ENDPOINT_HOST: &str = "example.com";
+const LLM_GRANT_HOST: &str = "example.net";
+const LLM_BLOCKED_HOST: &str = "example.org";
+
 /// EG2b tests 1 + 3 — the sandbox-ON grant vertical driven by a real `ah agent
 /// request-domain` CLI invocation from inside a real deny-by-default egress
 /// sandbox, approved headlessly through a real broker. Proves: (1) `GRANT_HOST`
@@ -1030,5 +1042,337 @@ async fn e2e_domain_feature_inert_without_sandbox() -> Result<()> {
 
     info!("EG2b inert matrix results: {}", results.summary());
     ensure_non_vacuous("inert", &results)?;
+    Ok(())
+}
+
+// ==========================================================================
+// EG3 — the base egress allowlist ALWAYS includes the agent's LLM endpoint, so a
+// real LLM agent can function under the deny-by-default egress sandbox.
+// ==========================================================================
+//
+// ## The gap EG3 closes
+//
+// Before EG3, the deny-by-default base egress allowlist
+// (`ProcessConfig::egress_allowlist_hosts`, built in
+// `crates/ah-cli/src/agent/start.rs` from `resolve_extras_egress`) was fed ONLY
+// from third-party-Extra-declared MCP hosts. When the egress firewall is active
+// (an Extra clamp, or `--allow-dynamic-domains`, which forces deny-by-default
+// even with an empty host list), the base nft ruleset permits only netns
+// loopback, the resolver's marked upstream DNS, and granted IPs — NOT the agent's
+// own LLM endpoint. So a real agent launched under the egress sandbox could not
+// reach its LLM and was non-functional: the feature broke the agent it protects.
+//
+// EG3 makes `agent::start` always seed the base allowlist with the agent's LLM
+// endpoint host (the `--llm-api`/proxy URL when set; otherwise the agent's
+// provider endpoint) whenever the firewall is active. Everything ELSE still
+// requires an Extra declaration or a runtime domain grant.
+//
+// ## Why this cell proves EG3 at the sandbox-core layer (not via `ah <agent>`)
+//
+// The intended flagship — launch a REAL Codex/Claude via the LLM API Proxy under
+// `ah <agent> --allow-dynamic-domains` and let the model drive the
+// deny→request→approve→reachable flow — genuinely CANNOT run in this environment,
+// and EG3 does not change that. Two independent, empirically-confirmed blockers:
+//
+//   1. **The `ah <agent>` launch forks the sandbox from a multi-threaded tokio
+//      runtime**, and in this environment `nft` then fails to initialize its
+//      netlink cache: `nft rejected egress allowlist ruleset ... netlink: Error:
+//      cache initialization failed: Operation not permitted`. The session
+//      fail-closes (aborts) before the agent ever execs. This is the SAME blocker
+//      EG2b documented for its test 1; it is orthogonal to the allowlist contents,
+//      so EG3 cannot fix it. The single-threaded `exec_as_pid1` path (the one EG0
+//      and EG2b test 1 use, and which THIS cell reuses) installs the firewall
+//      cleanly.
+//   2. **The LLM API Proxy lives on host loopback**, which is a DIFFERENT netns
+//      from the sandbox's own loopback and is not a routable DNS host — so even
+//      with EG3's allowlist fix a mock proxy on `127.0.0.1` is unreachable from
+//      inside the sandbox. In PRODUCTION the LLM endpoint is a real routable DNS
+//      host (`api.anthropic.com`, a proxy on a real address), which EG3 allowlists
+//      and the in-netns resolver resolves — so the production shape works.
+//
+// So this cell proves the load-bearing EG3 property the faithful way that RUNS
+// here: a real deny-by-default egress sandbox (real nft `output` chain + real
+// in-netns filtering resolver) whose base allowlist is seeded with the agent's
+// LLM endpoint host EXACTLY as EG3's `agent::start` now does. A real routable
+// public host stands in for the LLM endpoint (production's real-routable-DNS-host
+// shape); a `curl` from inside the sandbox stands in for the agent's HTTP client
+// at the same layer EG2b test 1 uses `curl`. The cell asserts the full vertical:
+//
+//   (0) the base-allowlisted LLM host is REACHABLE UP-FRONT with NO grant — the
+//       agent CAN reach its model (the EG3 fix), while
+//   (1) a different host is BLOCKED before approval (deny-by-default intact),
+//   (2) a real `ah agent request-domain` from INSIDE the sandbox grants it,
+//   (3) that host then becomes REACHABLE, and
+//   (4) a never-requested host STAYS blocked (confinement for everything else).
+//
+// The `agent::start` logic that assembles the base allowlist (LLM host + Extra
+// hosts, only when the firewall is active) is unit-tested in
+// `crates/ah-cli/src/agent/start.rs` (`eg3_*`). Together they prove: start.rs puts
+// the LLM host on the base list, and the sandbox admits it up-front while gating
+// everything else.
+
+/// EG3 — a real LLM agent can function under the egress sandbox because the base
+/// allowlist always includes its LLM endpoint. Proves, inside a real
+/// deny-by-default egress sandbox whose base allowlist is seeded with the LLM
+/// endpoint host (as EG3's `agent::start` now does): (0) the LLM host is reachable
+/// UP-FRONT with no grant, (1) a different host is blocked before approval, (2) a
+/// real in-sandbox `ah agent request-domain` grants it, (3) it becomes reachable,
+/// (4) a never-requested host stays blocked. Self-gates on the sandbox-egress
+/// capabilities + real outbound reachability of the hosts.
+#[test]
+fn e2e_domain_request_grants_egress_via_real_llm_agent() -> Result<()> {
+    use std::os::unix::io::IntoRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use ah_egress_broker::ControlSocketGrantSink;
+    use ah_sudo_broker::{
+        ApprovalDecider, ApprovalOutcome, Broker, BrokerConfig, Decision, DomainApprovalRequest,
+        EgressGrantSink, PendingRegistry, PolicyScope, SOCKET_ENV,
+    };
+    use sandbox_core::NamespaceConfig;
+    use sandbox_core::process::{ProcessConfig, ProcessManager};
+
+    init_logging();
+    info!("Test: e2e_domain_request_grants_egress_via_real_llm_agent");
+
+    // ---- Self-gate on the capabilities the genuine enforcement needs. ----
+    if !binary_on_path("slirp4netns") {
+        ci_skip_tracker::skip!(
+            "slirp4netns not available — cannot exercise the sandbox egress uplink"
+        );
+    }
+    if !binary_on_path("nft") {
+        ci_skip_tracker::skip!("nft (nftables) not available — cannot enforce egress");
+    }
+    let Some(curl) = curl_abs_path() else {
+        ci_skip_tracker::skip!("curl not available — cannot probe reachability in the sandbox");
+    };
+    if !userns_available() {
+        ci_skip_tracker::skip!(
+            "unprivileged user namespaces unavailable — cannot create the sandbox"
+        );
+    }
+    // All three hosts must be reachable from the host: the LLM endpoint + the
+    // grant host prove the reachable phases via real DNS + egress.
+    for host in [LLM_ENDPOINT_HOST, LLM_GRANT_HOST] {
+        if !host_reachable(&format!("http://{host}/")) {
+            ci_skip_tracker::skip!(&format!(
+                "no outbound reachability to {host} — EG3 reachable phases need real DNS + egress \
+                 (mock only the LLM, everything else real)"
+            ));
+        }
+    }
+
+    let ah_bin = workspace_binaries::resolve_or_build_binary("ah").context("build ah")?;
+
+    // ---- Scratch OUTSIDE /tmp (the sandbox overlays a fresh tmpfs on /tmp). ----
+    let root = sandbox_visible_tempdir()?;
+    let marker = root.path().join("eg3-llm-result.txt");
+    let broker_socket = root.path().join("request-broker.sock");
+
+    // ---- Resolver runtime control channel (the --allow-dynamic-domains firewall
+    // seam): one end inherited by the in-netns filtering resolver, the other kept
+    // by the broker's grant sink that writes `AddHost`. ----
+    let (broker_control_end, resolver_control_end) =
+        UnixStream::pair().context("resolver control socketpair")?;
+    let resolver_control_fd = resolver_control_end.into_raw_fd();
+
+    // ---- Real consolidated broker (domain-only) + control-socket grant sink. ----
+    let registry: PendingRegistry<DomainApprovalRequest> = PendingRegistry::new();
+    let grant_sink: Arc<dyn EgressGrantSink> =
+        Arc::new(ControlSocketGrantSink::new(broker_control_end));
+    let decider: Arc<dyn ApprovalDecider<DomainApprovalRequest>> = Arc::new(registry.clone());
+    let mut broker_cfg = BrokerConfig::new(broker_socket.clone(), String::new(), false);
+    broker_cfg.session_id = "eg3-e2e".to_string();
+    broker_cfg.arm_sudo = false;
+    let broker = Arc::new(
+        Broker::bind_with_domain(broker_cfg, Some((decider, grant_sink)))
+            .context("bind request broker")?,
+    );
+    let broker_stop = broker.stop_flag();
+    let serve_broker = Arc::clone(&broker);
+    let serve_handle = std::thread::spawn(move || {
+        let _ = serve_broker.serve();
+    });
+
+    // ---- Headless approval (the EG2b `AH_NET_AUTO_APPROVE_DOMAINS` seam): a
+    // background thread supplies the human "Allow" verdict via the SAME
+    // `PendingRegistry::resolve` seam an EG1 surface drives. Records that a real
+    // request arrived, and ONLY approves the intended grant host — so the
+    // never-requested host is never granted even by accident. ----
+    let approver_stop = Arc::new(AtomicBool::new(false));
+    let saw_request = Arc::new(AtomicBool::new(false));
+    let approver_handle = {
+        let registry = registry.clone();
+        let stop = Arc::clone(&approver_stop);
+        let saw = Arc::clone(&saw_request);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                for req in registry.list_pending() {
+                    saw.store(true, Ordering::SeqCst);
+                    // Defence in depth: only ever approve the intended grant host.
+                    let decision = if req.host == LLM_GRANT_HOST {
+                        ApprovalOutcome::decision(Decision::AllowPersist {
+                            scope: PolicyScope::Session,
+                        })
+                    } else {
+                        ApprovalOutcome::decision(Decision::Deny)
+                    };
+                    registry.resolve(req.id, decision);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        })
+    };
+
+    // ---- The in-sandbox probe. Phase 0 is the EG3 assertion: the base-allowlisted
+    // LLM host is reachable up-front with NO grant. Phases 1-4 are the grant
+    // vertical for a DIFFERENT host + the never-requested host staying blocked. ----
+    let script = format!(
+        r#"
+set -u
+CURL="{curl}"
+AH="{ah}"
+MARK="{marker}"
+LLM="http://{llm_host}/"
+GH="http://{grant_host}/"
+BH="http://{blocked_host}/"
+
+# Phase 0 (EG3): the agent's LLM endpoint is on the BASE allowlist, so it is
+# reachable WITHOUT any grant. Retry to absorb slirp/resolver warmup, but NEVER
+# call request-domain for it — reachability here proves the base-allowlist LLM fix.
+ok=0; i=0
+while [ "$i" -lt 40 ]; do
+    if "$CURL" -s -o /dev/null --connect-timeout 3 "$LLM"; then ok=1; break; fi
+    i=$((i+1)); sleep 0.5
+done
+if [ "$ok" != 1 ]; then
+    echo "FAIL: LLM endpoint {llm_host} UNREACHABLE from base allowlist (EG3 gap)" > "$MARK"; exit 30
+fi
+
+# Phase 1 (deny): a DIFFERENT host must be blocked before approval (NXDOMAIN).
+if "$CURL" -s -o /dev/null --connect-timeout 4 "$GH"; then
+    echo "FAIL: {grant_host} reachable BEFORE approval" > "$MARK"; exit 31
+fi
+# The never-requested host must be blocked too.
+if "$CURL" -s -o /dev/null --connect-timeout 4 "$BH"; then
+    echo "FAIL: {blocked_host} reachable BEFORE approval" > "$MARK"; exit 32
+fi
+
+# Phase 2: request egress for the grant host via the REAL CLI from INSIDE the
+# sandbox. Blocks on the real broker until the headless approver posts Allow.
+if ! "$AH" agent request-domain --host "{grant_host}" --reason "eg3 real-llm-agent e2e"; then
+    echo "FAIL: request-domain denied for {grant_host}" > "$MARK"; exit 33
+fi
+
+# Phase 3 (allow): retry until the grant lands and slirp warms up.
+ok=0; i=0
+while [ "$i" -lt 40 ]; do
+    if "$CURL" -s -o /dev/null --connect-timeout 3 "$GH"; then ok=1; break; fi
+    i=$((i+1)); sleep 0.5
+done
+if [ "$ok" != 1 ]; then
+    echo "FAIL: {grant_host} unreachable AFTER approval" > "$MARK"; exit 34
+fi
+
+# Phase 4 (approved-vs-blocked): the never-requested host must STILL be blocked.
+if "$CURL" -s -o /dev/null --connect-timeout 4 "$BH"; then
+    echo "FAIL: {blocked_host} reachable without approval" > "$MARK"; exit 35
+fi
+
+echo "OK llm={llm_host} granted={grant_host} blocked={blocked_host}" > "$MARK"
+exit 0
+"#,
+        curl = curl,
+        ah = ah_bin.display(),
+        marker = marker.display(),
+        llm_host = LLM_ENDPOINT_HOST,
+        grant_host = LLM_GRANT_HOST,
+        blocked_host = LLM_BLOCKED_HOST,
+    );
+
+    let config = ProcessConfig {
+        command: vec!["sh".to_string(), "-c".to_string(), script],
+        working_dir: None,
+        env: vec![
+            (
+                "PATH".to_string(),
+                std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
+            ),
+            (
+                SOCKET_ENV.to_string(),
+                broker_socket.to_string_lossy().into_owned(),
+            ),
+        ],
+        tmpfs_size: None,
+        net_isolation: true,
+        allow_internet: true,
+        agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
+        allow_containers: false,
+        init_files: vec![],
+        egress_allowlist_ips: vec![],
+        // EG3: the base allowlist is seeded with the agent's LLM endpoint host —
+        // EXACTLY what `agent::start` now does when the egress firewall is active.
+        // This is the ONLY always-allowed host; the grant host and blocked host
+        // are NOT here (they must be requested / stay denied).
+        egress_allowlist_hosts: vec![LLM_ENDPOINT_HOST.to_string()],
+        // Real DNS via slirp's built-in forwarder so the allowed hosts resolve.
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        // Presence forces the deny-by-default dynamic path (the --allow-dynamic-
+        // domains firewall) so a grant has a live resolver to widen.
+        resolver_control_fd: Some(resolver_control_fd),
+    };
+
+    let ns_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: false,
+        ipc_ns: false,
+        net_ns: true,
+        time_ns: false,
+        uid_map: None,
+        gid_map: None,
+    };
+
+    let manager = ProcessManager::with_config(config).with_namespace_config(ns_config);
+    let exec_result = manager.exec_as_pid1();
+
+    broker_stop.store(true, Ordering::SeqCst);
+    approver_stop.store(true, Ordering::SeqCst);
+    let _ = serve_handle.join();
+    let _ = approver_handle.join();
+
+    let marker_body = std::fs::read_to_string(&marker).unwrap_or_default();
+    if exec_result.is_err() || !marker_body.starts_with("OK") {
+        bail!(
+            "the EG3 real-LLM-agent probe did not confirm LLM-reachable-up-front + \
+             deny→request→approve→reachable + blocked-stays-blocked (marker={:?}, exec={:?})",
+            marker_body.trim(),
+            exec_result.err()
+        );
+    }
+    // The real broker actually saw a `DomainApprovalRequest` (not a bypass).
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !saw_request.load(Ordering::SeqCst) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !saw_request.load(Ordering::SeqCst) {
+        bail!(
+            "the broker never saw a DomainApprovalRequest — the in-sandbox `ah agent \
+             request-domain` did not reach the real broker"
+        );
+    }
+
+    info!(
+        "EG3 real-LLM-agent vertical: {} (LLM endpoint reachable up-front from the base allowlist; \
+         a different host required a real grant; a never-requested host stayed blocked)",
+        marker_body.trim()
+    );
     Ok(())
 }

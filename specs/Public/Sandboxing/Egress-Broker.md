@@ -294,6 +294,46 @@ the authorization; only the broker/supervisor holding the peer end may send
 `AddHost`. A grant-application failure fails closed: the broker denies the request
 rather than telling the agent egress is open when it is not.
 
+## Base allowlist: the agent's own LLM endpoint is always included (EG3)
+
+The deny-by-default egress firewall must not break the very agent it protects. Its
+base nftables ruleset (`policy drop`) permits only netns loopback, the resolver's
+marked upstream DNS, and granted IPs — so on its own it would also block the
+agent's LLM traffic, leaving a sandboxed agent unable to reach its model and
+non-functional.
+
+Therefore, whenever the egress firewall is active — a third-party Extra clamp, OR
+`--allow-dynamic-domains`, which forces deny-by-default even with an empty
+Extra-declared host list — the launcher (`agent::start`) **always seeds the base
+egress allowlist (`ProcessConfig::egress_allowlist_hosts`) with the agent's own
+LLM endpoint host**, alongside any Extra-declared MCP hosts. The in-netns
+filtering resolver then resolves that host and admits its IPs into the nftables
+set exactly as it does for a runtime-granted host — the mechanism is the base
+allowlist, not a special-case IP rule, so it tracks CDN/IP rotation on every
+re-resolution.
+
+The LLM endpoint host is determined from the launch config, first authoritative
+source wins:
+
+1. An explicit endpoint override (`--llm-api`, `--llm-api-proxy-url`, or an
+   account whose provider sets `api_server` — e.g. the LLM API Proxy URL in tests,
+   a custom gateway in production): that URL is exactly where the agent connects.
+2. Otherwise a base-URL env var the launcher injected for a non-default provider
+   (`ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` / `OPENAI_API_BASE` / `CODEX_API_BASE`
+   / the Gemini base-url envs).
+3. Otherwise the agent's default provider endpoint (`api.anthropic.com` for
+   Claude, `api.openai.com` for Codex, ...).
+
+This stays **minimal and does not weaken confinement**: only the agent's own LLM
+endpoint is always-allowed. Every OTHER host still requires an Extra declaration
+or a runtime domain grant. The LLM host is added **only when the firewall is
+active** — a plain open-network launch is never silently forced onto the
+deny-by-default dynamic path (a non-empty host list is one of the two triggers for
+that path). And it is **fail-closed**: if the LLM endpoint host cannot be
+determined while the firewall is active, egress is NOT opened to a fallback wide
+network — the launcher logs a warning and the agent surfaces the reachability
+failure honestly.
+
 ## Security considerations
 
 - **Peer verification**: every request is checked with `SO_PEERCRED` /
@@ -307,6 +347,11 @@ rather than telling the agent egress is open when it is not.
   `allow-dynamic-domains` capability, never raise it above the user/org floor.
 - **Add-only allowlist**: grants can only widen egress; a dropped control channel
   never narrows the allowlist, and a still-non-allowlisted host stays `NXDOMAIN`.
+- **Minimal base allowlist (EG3)**: the only host the base allowlist always adds
+  is the agent's OWN LLM endpoint (so a sandboxed agent can function); every other
+  host still requires an Extra declaration or a runtime grant. The LLM host is
+  added only when the firewall is active, and its absence fails closed (egress is
+  not opened to a wide-network fallback).
 - **Fail-closed**: any broker/decider/grant/transport error denies the request.
 
 ## UI routing (EG1)
