@@ -83,7 +83,7 @@ impl ResourcePool {
         #[cfg(windows)]
         {
             dirs::cache_dir()
-                .unwrap_or_else(|| PathBuf::from(std::env::temp_dir()))
+                .unwrap_or_else(std::env::temp_dir)
                 .join("agent-harbor")
                 .join("resource-pool")
         }

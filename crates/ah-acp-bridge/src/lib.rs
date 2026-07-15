@@ -183,6 +183,9 @@ pub fn session_event_to_notification(
             evt.tag,
             bytes_to_string(&evt.text)
         )),
+        // Click-to-open link spans are a client-side source map (M4); ACP has
+        // no surface for them, so emit an empty agent chunk (no visible text).
+        ApiSessionEvent::LinkSpans(_) => agent_chunk(""),
     };
 
     SessionNotification {
@@ -1207,6 +1210,12 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "tag": evt.tag,
             "participantId": evt.participant_id.as_ref().map(|p| bytes_to_string(p)),
             "text": bytes_to_string(&evt.text),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::LinkSpans(evt) => json!({
+            "type": "link_spans",
+            "source": evt.source,
+            "spanCount": evt.spans.len(),
             "timestamp": evt.timestamp,
         }),
     }

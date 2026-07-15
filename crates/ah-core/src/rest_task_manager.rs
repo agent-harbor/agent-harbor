@@ -126,492 +126,494 @@ where
     pub fn client(&self) -> &C {
         &self.client
     }
+}
 
-    /// Convert REST API event to SessionEvent
-    fn convert_session_event(event: ah_rest_api_contract::SessionEvent) -> SessionEvent {
-        // Convert u64 timestamp to DateTime<Utc)
-        let datetime_ts = chrono::DateTime::from_timestamp(event.timestamp() as i64, 0)
-            .unwrap_or_else(chrono::Utc::now);
+/// Convert a contract [`ah_rest_api_contract::SessionEvent`] into the core
+/// [`SessionEvent`] that drives the TUI's
+/// `AgentSessionViewModel::handle_session_event` and the Agent Activity
+/// hydration / catch-up path (Session-Viewer-UI-Extensions M1).
+///
+/// This is the single, reusable contract → core boundary. Both the live SSE
+/// stream (`RestApiClient::stream_session_events`) and the offline catch-up
+/// path (events.ahr replay via
+/// `ah_rest_server::ahr_events::reconstruct_session_events`, or the daemon
+/// paginated events API) reconstruct contract `SessionEvent`s and lower them
+/// through this function into the core `SessionEvent` the activity view model
+/// consumes. Because both paths funnel through the same conversion, a hydrated
+/// timeline is identical to the one produced by consuming the same events live.
+pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) -> SessionEvent {
+    // Convert u64 timestamp to DateTime<Utc)
+    let datetime_ts = chrono::DateTime::from_timestamp(event.timestamp() as i64, 0)
+        .unwrap_or_else(chrono::Utc::now);
 
-        match event {
-            ah_rest_api_contract::SessionEvent::Status(event) => {
-                let status = match event.status {
-                    ah_rest_api_contract::SessionStatus::Queued => TaskState::Queued,
-                    ah_rest_api_contract::SessionStatus::Provisioning => TaskState::Provisioning,
-                    ah_rest_api_contract::SessionStatus::Running => TaskState::Running,
-                    ah_rest_api_contract::SessionStatus::Pausing => TaskState::Pausing,
-                    ah_rest_api_contract::SessionStatus::Paused => TaskState::Paused,
-                    ah_rest_api_contract::SessionStatus::Resuming => TaskState::Resuming,
-                    ah_rest_api_contract::SessionStatus::Stopping => TaskState::Stopping,
-                    ah_rest_api_contract::SessionStatus::Stopped => TaskState::Stopped,
-                    ah_rest_api_contract::SessionStatus::Completed => TaskState::Completed,
-                    ah_rest_api_contract::SessionStatus::Failed => TaskState::Failed,
-                    ah_rest_api_contract::SessionStatus::Cancelled => TaskState::Cancelled,
-                };
-                SessionEvent::Status {
-                    status,
-                    ts: datetime_ts,
-                }
-            }
-            ah_rest_api_contract::SessionEvent::Log(event) => {
-                let level = match event.level {
-                    ah_rest_api_contract::SessionLogLevel::Debug => LogLevel::Debug,
-                    ah_rest_api_contract::SessionLogLevel::Info => LogLevel::Info,
-                    ah_rest_api_contract::SessionLogLevel::Warn => LogLevel::Warn,
-                    ah_rest_api_contract::SessionLogLevel::Error => LogLevel::Error,
-                };
-                let message = String::from_utf8_lossy(&event.message).to_string();
-                let tool_execution_id = event
-                    .tool_execution_id
-                    .as_ref()
-                    .map(|bytes| String::from_utf8_lossy(bytes).to_string());
-                SessionEvent::Log {
-                    level,
-                    message,
-                    tool_execution_id,
-                    ts: datetime_ts,
-                }
-            }
-            ah_rest_api_contract::SessionEvent::Error(event) => {
-                let message = String::from_utf8_lossy(&event.message).to_string();
-                SessionEvent::Log {
-                    level: LogLevel::Error,
-                    message,
-                    tool_execution_id: None, // Agent errors don't have tool execution IDs
-                    ts: datetime_ts,
-                }
-            }
-            ah_rest_api_contract::SessionEvent::Thought(event) => {
-                let thought = String::from_utf8_lossy(&event.thought).to_string();
-                let reasoning = event
-                    .reasoning
-                    .as_ref()
-                    .map(|bytes| String::from_utf8_lossy(bytes).to_string());
-                SessionEvent::Thought {
-                    thought,
-                    reasoning,
-                    ts: datetime_ts,
-                }
-            }
-            ah_rest_api_contract::SessionEvent::ToolUse(event) => {
-                let tool_name = String::from_utf8_lossy(&event.tool_name).to_string();
-                let tool_args_str = String::from_utf8_lossy(&event.tool_args).to_string();
-                let tool_args =
-                    serde_json::from_str(&tool_args_str).unwrap_or(serde_json::Value::Null);
-                let tool_execution_id =
-                    String::from_utf8_lossy(&event.tool_execution_id).to_string();
-                let status = match event.status {
-                    ah_rest_api_contract::SessionToolStatus::Started => ToolStatus::Started,
-                    ah_rest_api_contract::SessionToolStatus::Completed => ToolStatus::Completed,
-                    ah_rest_api_contract::SessionToolStatus::Failed => ToolStatus::Failed,
-                };
-                SessionEvent::ToolUse {
-                    tool_name,
-                    tool_args,
-                    tool_execution_id,
-                    status,
-                    ts: datetime_ts,
-                }
-            }
-            ah_rest_api_contract::SessionEvent::ToolResult(event) => {
-                let tool_name = String::from_utf8_lossy(&event.tool_name).to_string();
-                let tool_output = String::from_utf8_lossy(&event.tool_output).to_string();
-                let tool_execution_id =
-                    String::from_utf8_lossy(&event.tool_execution_id).to_string();
-                let status = match event.status {
-                    ah_rest_api_contract::SessionToolStatus::Started => ToolStatus::Started,
-                    ah_rest_api_contract::SessionToolStatus::Completed => ToolStatus::Completed,
-                    ah_rest_api_contract::SessionToolStatus::Failed => ToolStatus::Failed,
-                };
-                SessionEvent::ToolResult {
-                    tool_name,
-                    tool_output,
-                    tool_execution_id,
-                    status,
-                    ts: datetime_ts,
-                }
-            }
-            ah_rest_api_contract::SessionEvent::FileEdit(event) => {
-                let file_path = String::from_utf8_lossy(&event.file_path).to_string();
-                let description = event
-                    .description
-                    .as_ref()
-                    .map(|bytes| String::from_utf8_lossy(bytes).to_string());
-                SessionEvent::FileEdit {
-                    file_path,
-                    lines_added: event.lines_added,
-                    lines_removed: event.lines_removed,
-                    description,
-                    ts: datetime_ts,
-                }
-            }
-            ah_rest_api_contract::SessionEvent::FileRead(event) => {
-                let file_path = String::from_utf8_lossy(&event.file_path).to_string();
-                SessionEvent::FileRead {
-                    file_path,
-                    ts: datetime_ts,
-                }
-            }
-            ah_rest_api_contract::SessionEvent::Diff(event) => {
-                let message = format!("[diff] {}", String::from_utf8_lossy(&event.path));
-                let tool_execution_id = event
-                    .tool_execution_id
-                    .as_ref()
-                    .map(|b| String::from_utf8_lossy(b).to_string());
-                SessionEvent::Log {
-                    level: LogLevel::Info,
-                    message,
-                    tool_execution_id,
-                    ts: datetime_ts,
-                }
-            }
-            ah_rest_api_contract::SessionEvent::UserInput(event) => {
-                let content = String::from_utf8_lossy(&event.content).to_string();
-                let author = event
-                    .user_name
-                    .as_ref()
-                    .map(|b| String::from_utf8_lossy(b).to_string())
-                    .unwrap_or_else(|| "User".to_string());
-                SessionEvent::UserInput {
-                    author,
-                    content,
-                    ts: datetime_ts,
-                }
-            }
-            ah_rest_api_contract::SessionEvent::Plan(event) => {
-                let entries = event
-                    .entries
-                    .iter()
-                    .map(|e| {
-                        let content = String::from_utf8_lossy(&e.content).to_string();
-                        // Parse status from bytes - "pending", "in_progress", "completed"
-                        let status_str = String::from_utf8_lossy(&e.status).to_lowercase();
-                        let status = match status_str.as_str() {
-                            "in_progress" => PlanEntryStatus::InProgress,
-                            "completed" => PlanEntryStatus::Completed,
-                            _ => PlanEntryStatus::Pending,
-                        };
-                        // Parse priority from bytes - "high", "medium", "low" -> 1, 2, 3
-                        let priority_str = String::from_utf8_lossy(&e.priority).to_lowercase();
-                        let priority = match priority_str.as_str() {
-                            "high" | "1" => Some(1),
-                            "medium" | "2" => Some(2),
-                            "low" | "3" => Some(3),
-                            _ => None,
-                        };
-                        PlanEntry {
-                            content,
-                            priority,
-                            status,
-                        }
-                    })
-                    .collect();
-                SessionEvent::Plan {
-                    entries,
-                    is_update: event.is_update,
-                    ts: datetime_ts,
-                }
-            }
-            ah_rest_api_contract::SessionEvent::TurnComplete(event) => SessionEvent::TurnComplete {
-                stop_reason: String::from_utf8_lossy(&event.stop_reason).to_string(),
-                input_tokens: event.input_tokens,
-                output_tokens: event.output_tokens,
+    match event {
+        ah_rest_api_contract::SessionEvent::Status(event) => {
+            let status = match event.status {
+                ah_rest_api_contract::SessionStatus::Queued => TaskState::Queued,
+                ah_rest_api_contract::SessionStatus::Provisioning => TaskState::Provisioning,
+                ah_rest_api_contract::SessionStatus::Running => TaskState::Running,
+                ah_rest_api_contract::SessionStatus::Pausing => TaskState::Pausing,
+                ah_rest_api_contract::SessionStatus::Paused => TaskState::Paused,
+                ah_rest_api_contract::SessionStatus::Resuming => TaskState::Resuming,
+                ah_rest_api_contract::SessionStatus::Stopping => TaskState::Stopping,
+                ah_rest_api_contract::SessionStatus::Stopped => TaskState::Stopped,
+                ah_rest_api_contract::SessionStatus::Completed => TaskState::Completed,
+                ah_rest_api_contract::SessionStatus::Failed => TaskState::Failed,
+                ah_rest_api_contract::SessionStatus::Cancelled => TaskState::Cancelled,
+            };
+            SessionEvent::Status {
+                status,
                 ts: datetime_ts,
-            },
-            ah_rest_api_contract::SessionEvent::Workspace(event) => {
-                // Convert workspace events based on status
-                match event.status {
-                    ah_rest_api_contract::types::WorkspaceStatus::Ready => {
-                        let working_dir = event
-                            .mount_path
-                            .as_ref()
-                            .map(|b| PathBuf::from(String::from_utf8_lossy(b).to_string()))
-                            .unwrap_or_default();
-                        let working_copy = event
-                            .working_copy_mode
-                            .as_ref()
-                            .map(|b| String::from_utf8_lossy(b).to_string())
-                            .unwrap_or_default();
-                        let provider = event
-                            .provider
-                            .as_ref()
-                            .map(|b| String::from_utf8_lossy(b).to_string())
-                            .unwrap_or_default();
-                        SessionEvent::WorkspacePrepared {
-                            working_dir,
-                            working_copy,
-                            provider,
-                            ts: datetime_ts,
-                        }
-                    }
-                    ah_rest_api_contract::types::WorkspaceStatus::Provisioning => {
-                        let mode = event
-                            .working_copy_mode
-                            .as_ref()
-                            .map(|b| String::from_utf8_lossy(b).to_string())
-                            .unwrap_or_else(|| "unknown".to_string());
-                        SessionEvent::Log {
-                            level: LogLevel::Info,
-                            message: format!("Workspace provisioning started (mode: {})", mode),
-                            tool_execution_id: None,
-                            ts: datetime_ts,
-                        }
-                    }
-                    ah_rest_api_contract::types::WorkspaceStatus::Error => {
-                        let error_msg = event
-                            .error
-                            .as_ref()
-                            .map(|b| String::from_utf8_lossy(b).to_string())
-                            .unwrap_or_else(|| "Unknown error".to_string());
-                        SessionEvent::Log {
-                            level: LogLevel::Error,
-                            message: format!("Workspace provisioning failed: {}", error_msg),
-                            tool_execution_id: None,
-                            ts: datetime_ts,
-                        }
-                    }
-                }
             }
-            ah_rest_api_contract::SessionEvent::SubAgent(event) => {
-                let sub_agent_id = String::from_utf8_lossy(&event.sub_agent_id).to_string();
-                let parent_session_id =
-                    String::from_utf8_lossy(&event.parent_session_id).to_string();
-                let inner_json = String::from_utf8_lossy(&event.inner_event).to_string();
-                let inner_event: SessionEvent = match serde_json::from_str(&inner_json) {
-                    Ok(e) => e,
-                    Err(_) => {
-                        // If we can't deserialize, create a log event with the raw JSON
-                        SessionEvent::Log {
-                            level: ah_domain_types::LogLevel::Warn,
-                            message: format!("Undeserializable sub-agent event: {}", inner_json),
-                            tool_execution_id: None,
-                            ts: datetime_ts,
-                        }
-                    }
-                };
-                SessionEvent::SubAgent {
-                    sub_agent_id,
-                    parent_session_id,
-                    event: Box::new(inner_event),
-                    ts: datetime_ts,
-                }
-            }
-            ah_rest_api_contract::SessionEvent::Delegation(event) => {
-                let kind_str = String::from_utf8_lossy(&event.kind).to_string();
-                let kind = crate::task_manager::DelegationKind::from_str_lossy(&kind_str);
-                let description =
-                    event.description.as_ref().map(|b| String::from_utf8_lossy(b).to_string());
-                let payload = event.payload.as_ref().and_then(|b| serde_json::from_slice(b).ok());
-                SessionEvent::Delegation {
-                    kind,
-                    description,
-                    active_sub_agents: event.active_sub_agents,
-                    total_sub_agents: event.total_sub_agents,
-                    payload,
-                    ts: datetime_ts,
-                }
-            }
-            ah_rest_api_contract::SessionEvent::Orchestration(event) => {
-                let kind_str = String::from_utf8_lossy(&event.kind).to_string();
-                let kind = crate::task_manager::OrchestrationKind::from_str_lossy(&kind_str);
-                let target_session_id = event
-                    .target_session_id
-                    .as_ref()
-                    .map(|b| String::from_utf8_lossy(b).to_string());
-                let description =
-                    event.description.as_ref().map(|b| String::from_utf8_lossy(b).to_string());
-                let payload = event.payload.as_ref().and_then(|b| serde_json::from_slice(b).ok());
-                SessionEvent::Orchestration {
-                    kind,
-                    target_session_id,
-                    description,
-                    payload,
-                    ts: datetime_ts,
-                }
-            }
-            ah_rest_api_contract::SessionEvent::LlmRequest(event) => SessionEvent::LlmRequest {
-                model: String::from_utf8_lossy(&event.model).to_string(),
-                message_count: event.message_count,
-                response_summary: String::from_utf8_lossy(&event.response_summary).to_string(),
-                has_tool_calls: event.has_tool_calls,
-                usage: event
-                    .usage
-                    .as_ref()
-                    .map(crate::task_manager::TokenUsage::from)
-                    .map(Box::new),
-                serving_credential_account: event
-                    .serving_credential_account
-                    .as_ref()
-                    .map(|a| String::from_utf8_lossy(a).to_string()),
-                is_session_tied: event.is_session_tied,
-                ts: datetime_ts,
-            },
-            ah_rest_api_contract::SessionEvent::ContextFiles(event) => {
-                let kind = String::from_utf8_lossy(&event.kind).to_string();
-                let files_json = String::from_utf8_lossy(&event.files).to_string();
-                SessionEvent::ContextFiles {
-                    kind,
-                    files_json,
-                    total_count: event.total_count,
-                    ts: datetime_ts,
-                }
-            }
-            // Fleet events do not yet have a dedicated TaskManager-side
-            // representation; surface them as info-level log lines so REST
-            // clients can still observe them in the standard event stream.
-            // The TUI and REST SSE consumers receive the original
-            // FleetFence/FleetHost variants directly.
-            ah_rest_api_contract::SessionEvent::FleetFence(event) => {
-                let kind = String::from_utf8_lossy(&event.kind).to_string();
-                SessionEvent::Log {
-                    level: LogLevel::Info,
-                    message: format!("fleet fence {kind}"),
-                    tool_execution_id: None,
-                    ts: datetime_ts,
-                }
-            }
-            ah_rest_api_contract::SessionEvent::FleetHost(event) => {
-                let kind = String::from_utf8_lossy(&event.kind).to_string();
-                let host = String::from_utf8_lossy(&event.host).to_string();
-                SessionEvent::Log {
-                    level: LogLevel::Info,
-                    message: format!("fleet host {host} {kind}"),
-                    tool_execution_id: None,
-                    ts: datetime_ts,
-                }
-            }
-            // Session-lifecycle transition events have no dedicated core
-            // SessionEvent representation; surface them as info-level log lines
-            // so REST clients can still observe them in the standard event
-            // stream (mirroring the FleetFence/FleetHost handling above).
-            ah_rest_api_contract::SessionEvent::SessionStarted(_) => SessionEvent::Log {
-                level: LogLevel::Info,
-                message: "session started".to_string(),
-                tool_execution_id: None,
-                ts: datetime_ts,
-            },
-            ah_rest_api_contract::SessionEvent::SessionAwaitingInput(event) => {
-                let request = String::from_utf8_lossy(&event.request).to_string();
-                SessionEvent::Log {
-                    level: LogLevel::Info,
-                    message: format!("session awaiting input: {request}"),
-                    tool_execution_id: None,
-                    ts: datetime_ts,
-                }
-            }
-            ah_rest_api_contract::SessionEvent::SessionResumed(event) => SessionEvent::Log {
-                level: LogLevel::Info,
-                message: format!("session resumed by {:?}", event.deliverer),
-                tool_execution_id: None,
-                ts: datetime_ts,
-            },
-            ah_rest_api_contract::SessionEvent::SessionEnded(event) => SessionEvent::Log {
-                level: LogLevel::Info,
-                message: format!("session ended: {:?}", event.outcome),
-                tool_execution_id: None,
-                ts: datetime_ts,
-            },
-            ah_rest_api_contract::SessionEvent::ProxyCredentialRotated(event) => {
-                SessionEvent::Log {
-                    level: LogLevel::Info,
-                    message: format!(
-                        "proxy rotated credentials to {} (trigger {})",
-                        String::from_utf8_lossy(&event.account_rotated_to),
-                        event.trigger_status
-                    ),
-                    tool_execution_id: None,
-                    ts: datetime_ts,
-                }
-            }
-            ah_rest_api_contract::SessionEvent::ProxyRateLimitAbsorbed(event) => {
-                SessionEvent::Log {
-                    level: LogLevel::Info,
-                    message: format!(
-                        "proxy absorbed rate limit ({} attempts, {} ms)",
-                        event.attempts, event.cumulative_wait_ms
-                    ),
-                    tool_execution_id: None,
-                    ts: datetime_ts,
-                }
-            }
-            ah_rest_api_contract::SessionEvent::DispatcherRestarted(event) => SessionEvent::Log {
-                level: LogLevel::Info,
-                message: format!(
-                    "dispatcher restarted (campaign {}, seq {})",
-                    String::from_utf8_lossy(&event.campaign_id),
-                    event.restart_seq
-                ),
-                tool_execution_id: None,
-                ts: datetime_ts,
-            },
-            ah_rest_api_contract::SessionEvent::AntiHaltingResumeConfirmed(event) => {
-                SessionEvent::Log {
-                    level: LogLevel::Info,
-                    message: format!(
-                        "anti-halting resume confirmed (intervention {}, stall {})",
-                        String::from_utf8_lossy(&event.intervention_id),
-                        String::from_utf8_lossy(&event.stall_type)
-                    ),
-                    tool_execution_id: None,
-                    ts: datetime_ts,
-                }
-            }
-            ah_rest_api_contract::SessionEvent::SessionLeadershipMigrated(event) => {
-                SessionEvent::Log {
-                    level: LogLevel::Info,
-                    message: format!(
-                        "session leadership migrated: {} -> {} (os {}, flushed seq {})",
-                        String::from_utf8_lossy(&event.source_executor),
-                        String::from_utf8_lossy(&event.target_executor),
-                        String::from_utf8_lossy(&event.target_os),
-                        event.flushed_seq
-                    ),
-                    tool_execution_id: None,
-                    ts: datetime_ts,
-                }
-            }
-            ah_rest_api_contract::SessionEvent::AgentQuestion(event) => {
-                // Bridge the contract's blocking-question timeline event 1:1 into
-                // the ah-core event so the TUI can render an inline, answerable
-                // "AGENT QUESTION" card with the blocked accent (Agent-Question-
-                // Automation M7). The options are JSON-decoded from the SSZ byte
-                // string; a malformed payload degrades to no options rather than
-                // dropping the event.
-                let options = serde_json::from_slice(&event.options_json).unwrap_or_default();
-                SessionEvent::AgentQuestion {
-                    request: String::from_utf8_lossy(&event.request).into_owned(),
-                    kind: event.kind,
-                    prompt: String::from_utf8_lossy(&event.prompt).into_owned(),
-                    options,
-                    ts: datetime_ts,
-                }
-            }
-            ah_rest_api_contract::SessionEvent::Participant(event) => SessionEvent::Log {
-                level: LogLevel::Info,
-                message: format!(
-                    "participant {} ({}): {:?}",
-                    String::from_utf8_lossy(&event.display_name),
-                    String::from_utf8_lossy(&event.participant_id),
-                    event.transition
-                ),
-                tool_execution_id: None,
-                ts: datetime_ts,
-            },
-            // Multi-participant framing the host injected (preamble / join-leave
-            // announcement / attribution). Surfaced as an info log so the audit
-            // trail is visible; the framing itself already rides on the delivered
-            // message (Multi-Participant-Sessions M1).
-            ah_rest_api_contract::SessionEvent::ContextInjection(event) => SessionEvent::Log {
-                level: LogLevel::Info,
-                message: format!(
-                    "context injection ({:?}): {}",
-                    event.tag,
-                    String::from_utf8_lossy(&event.text)
-                ),
-                tool_execution_id: None,
-                ts: datetime_ts,
-            },
         }
+        ah_rest_api_contract::SessionEvent::Log(event) => {
+            let level = match event.level {
+                ah_rest_api_contract::SessionLogLevel::Debug => LogLevel::Debug,
+                ah_rest_api_contract::SessionLogLevel::Info => LogLevel::Info,
+                ah_rest_api_contract::SessionLogLevel::Warn => LogLevel::Warn,
+                ah_rest_api_contract::SessionLogLevel::Error => LogLevel::Error,
+            };
+            let message = String::from_utf8_lossy(&event.message).to_string();
+            let tool_execution_id = event
+                .tool_execution_id
+                .as_ref()
+                .map(|bytes| String::from_utf8_lossy(bytes).to_string());
+            SessionEvent::Log {
+                level,
+                message,
+                tool_execution_id,
+                ts: datetime_ts,
+            }
+        }
+        ah_rest_api_contract::SessionEvent::Error(event) => {
+            let message = String::from_utf8_lossy(&event.message).to_string();
+            SessionEvent::Log {
+                level: LogLevel::Error,
+                message,
+                tool_execution_id: None, // Agent errors don't have tool execution IDs
+                ts: datetime_ts,
+            }
+        }
+        ah_rest_api_contract::SessionEvent::Thought(event) => {
+            let thought = String::from_utf8_lossy(&event.thought).to_string();
+            let reasoning =
+                event.reasoning.as_ref().map(|bytes| String::from_utf8_lossy(bytes).to_string());
+            SessionEvent::Thought {
+                thought,
+                reasoning,
+                ts: datetime_ts,
+            }
+        }
+        ah_rest_api_contract::SessionEvent::ToolUse(event) => {
+            let tool_name = String::from_utf8_lossy(&event.tool_name).to_string();
+            let tool_args_str = String::from_utf8_lossy(&event.tool_args).to_string();
+            let tool_args = serde_json::from_str(&tool_args_str).unwrap_or(serde_json::Value::Null);
+            let tool_execution_id = String::from_utf8_lossy(&event.tool_execution_id).to_string();
+            let status = match event.status {
+                ah_rest_api_contract::SessionToolStatus::Started => ToolStatus::Started,
+                ah_rest_api_contract::SessionToolStatus::Completed => ToolStatus::Completed,
+                ah_rest_api_contract::SessionToolStatus::Failed => ToolStatus::Failed,
+            };
+            SessionEvent::ToolUse {
+                tool_name,
+                tool_args,
+                tool_execution_id,
+                status,
+                ts: datetime_ts,
+            }
+        }
+        ah_rest_api_contract::SessionEvent::ToolResult(event) => {
+            let tool_name = String::from_utf8_lossy(&event.tool_name).to_string();
+            let tool_output = String::from_utf8_lossy(&event.tool_output).to_string();
+            let tool_execution_id = String::from_utf8_lossy(&event.tool_execution_id).to_string();
+            let status = match event.status {
+                ah_rest_api_contract::SessionToolStatus::Started => ToolStatus::Started,
+                ah_rest_api_contract::SessionToolStatus::Completed => ToolStatus::Completed,
+                ah_rest_api_contract::SessionToolStatus::Failed => ToolStatus::Failed,
+            };
+            SessionEvent::ToolResult {
+                tool_name,
+                tool_output,
+                tool_execution_id,
+                status,
+                ts: datetime_ts,
+            }
+        }
+        ah_rest_api_contract::SessionEvent::FileEdit(event) => {
+            let file_path = String::from_utf8_lossy(&event.file_path).to_string();
+            let description = event
+                .description
+                .as_ref()
+                .map(|bytes| String::from_utf8_lossy(bytes).to_string());
+            SessionEvent::FileEdit {
+                file_path,
+                lines_added: event.lines_added,
+                lines_removed: event.lines_removed,
+                description,
+                ts: datetime_ts,
+            }
+        }
+        ah_rest_api_contract::SessionEvent::FileRead(event) => {
+            let file_path = String::from_utf8_lossy(&event.file_path).to_string();
+            SessionEvent::FileRead {
+                file_path,
+                ts: datetime_ts,
+            }
+        }
+        ah_rest_api_contract::SessionEvent::Diff(event) => {
+            let message = format!("[diff] {}", String::from_utf8_lossy(&event.path));
+            let tool_execution_id =
+                event.tool_execution_id.as_ref().map(|b| String::from_utf8_lossy(b).to_string());
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message,
+                tool_execution_id,
+                ts: datetime_ts,
+            }
+        }
+        ah_rest_api_contract::SessionEvent::UserInput(event) => {
+            let content = String::from_utf8_lossy(&event.content).to_string();
+            let author = event
+                .user_name
+                .as_ref()
+                .map(|b| String::from_utf8_lossy(b).to_string())
+                .unwrap_or_else(|| "User".to_string());
+            SessionEvent::UserInput {
+                author,
+                content,
+                ts: datetime_ts,
+            }
+        }
+        ah_rest_api_contract::SessionEvent::Plan(event) => {
+            let entries = event
+                .entries
+                .iter()
+                .map(|e| {
+                    let content = String::from_utf8_lossy(&e.content).to_string();
+                    // Parse status from bytes - "pending", "in_progress", "completed"
+                    let status_str = String::from_utf8_lossy(&e.status).to_lowercase();
+                    let status = match status_str.as_str() {
+                        "in_progress" => PlanEntryStatus::InProgress,
+                        "completed" => PlanEntryStatus::Completed,
+                        _ => PlanEntryStatus::Pending,
+                    };
+                    // Parse priority from bytes - "high", "medium", "low" -> 1, 2, 3
+                    let priority_str = String::from_utf8_lossy(&e.priority).to_lowercase();
+                    let priority = match priority_str.as_str() {
+                        "high" | "1" => Some(1),
+                        "medium" | "2" => Some(2),
+                        "low" | "3" => Some(3),
+                        _ => None,
+                    };
+                    PlanEntry {
+                        content,
+                        priority,
+                        status,
+                    }
+                })
+                .collect();
+            SessionEvent::Plan {
+                entries,
+                is_update: event.is_update,
+                ts: datetime_ts,
+            }
+        }
+        ah_rest_api_contract::SessionEvent::TurnComplete(event) => SessionEvent::TurnComplete {
+            stop_reason: String::from_utf8_lossy(&event.stop_reason).to_string(),
+            input_tokens: event.input_tokens,
+            output_tokens: event.output_tokens,
+            ts: datetime_ts,
+        },
+        ah_rest_api_contract::SessionEvent::Workspace(event) => {
+            // Convert workspace events based on status
+            match event.status {
+                ah_rest_api_contract::types::WorkspaceStatus::Ready => {
+                    let working_dir = event
+                        .mount_path
+                        .as_ref()
+                        .map(|b| PathBuf::from(String::from_utf8_lossy(b).to_string()))
+                        .unwrap_or_default();
+                    let working_copy = event
+                        .working_copy_mode
+                        .as_ref()
+                        .map(|b| String::from_utf8_lossy(b).to_string())
+                        .unwrap_or_default();
+                    let provider = event
+                        .provider
+                        .as_ref()
+                        .map(|b| String::from_utf8_lossy(b).to_string())
+                        .unwrap_or_default();
+                    SessionEvent::WorkspacePrepared {
+                        working_dir,
+                        working_copy,
+                        provider,
+                        ts: datetime_ts,
+                    }
+                }
+                ah_rest_api_contract::types::WorkspaceStatus::Provisioning => {
+                    let mode = event
+                        .working_copy_mode
+                        .as_ref()
+                        .map(|b| String::from_utf8_lossy(b).to_string())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    SessionEvent::Log {
+                        level: LogLevel::Info,
+                        message: format!("Workspace provisioning started (mode: {})", mode),
+                        tool_execution_id: None,
+                        ts: datetime_ts,
+                    }
+                }
+                ah_rest_api_contract::types::WorkspaceStatus::Error => {
+                    let error_msg = event
+                        .error
+                        .as_ref()
+                        .map(|b| String::from_utf8_lossy(b).to_string())
+                        .unwrap_or_else(|| "Unknown error".to_string());
+                    SessionEvent::Log {
+                        level: LogLevel::Error,
+                        message: format!("Workspace provisioning failed: {}", error_msg),
+                        tool_execution_id: None,
+                        ts: datetime_ts,
+                    }
+                }
+            }
+        }
+        ah_rest_api_contract::SessionEvent::SubAgent(event) => {
+            let sub_agent_id = String::from_utf8_lossy(&event.sub_agent_id).to_string();
+            let parent_session_id = String::from_utf8_lossy(&event.parent_session_id).to_string();
+            let inner_json = String::from_utf8_lossy(&event.inner_event).to_string();
+            let inner_event: SessionEvent = match serde_json::from_str(&inner_json) {
+                Ok(e) => e,
+                Err(_) => {
+                    // If we can't deserialize, create a log event with the raw JSON
+                    SessionEvent::Log {
+                        level: ah_domain_types::LogLevel::Warn,
+                        message: format!("Undeserializable sub-agent event: {}", inner_json),
+                        tool_execution_id: None,
+                        ts: datetime_ts,
+                    }
+                }
+            };
+            SessionEvent::SubAgent {
+                sub_agent_id,
+                parent_session_id,
+                event: Box::new(inner_event),
+                ts: datetime_ts,
+            }
+        }
+        ah_rest_api_contract::SessionEvent::Delegation(event) => {
+            let kind_str = String::from_utf8_lossy(&event.kind).to_string();
+            let kind = crate::task_manager::DelegationKind::from_str_lossy(&kind_str);
+            let description =
+                event.description.as_ref().map(|b| String::from_utf8_lossy(b).to_string());
+            let payload = event.payload.as_ref().and_then(|b| serde_json::from_slice(b).ok());
+            SessionEvent::Delegation {
+                kind,
+                description,
+                active_sub_agents: event.active_sub_agents,
+                total_sub_agents: event.total_sub_agents,
+                payload,
+                ts: datetime_ts,
+            }
+        }
+        ah_rest_api_contract::SessionEvent::Orchestration(event) => {
+            let kind_str = String::from_utf8_lossy(&event.kind).to_string();
+            let kind = crate::task_manager::OrchestrationKind::from_str_lossy(&kind_str);
+            let target_session_id =
+                event.target_session_id.as_ref().map(|b| String::from_utf8_lossy(b).to_string());
+            let description =
+                event.description.as_ref().map(|b| String::from_utf8_lossy(b).to_string());
+            let payload = event.payload.as_ref().and_then(|b| serde_json::from_slice(b).ok());
+            SessionEvent::Orchestration {
+                kind,
+                target_session_id,
+                description,
+                payload,
+                ts: datetime_ts,
+            }
+        }
+        ah_rest_api_contract::SessionEvent::LlmRequest(event) => SessionEvent::LlmRequest {
+            model: String::from_utf8_lossy(&event.model).to_string(),
+            message_count: event.message_count,
+            response_summary: String::from_utf8_lossy(&event.response_summary).to_string(),
+            has_tool_calls: event.has_tool_calls,
+            usage: event.usage.as_ref().map(crate::task_manager::TokenUsage::from).map(Box::new),
+            serving_credential_account: event
+                .serving_credential_account
+                .as_ref()
+                .map(|a| String::from_utf8_lossy(a).to_string()),
+            is_session_tied: event.is_session_tied,
+            ts: datetime_ts,
+        },
+        ah_rest_api_contract::SessionEvent::ContextFiles(event) => {
+            let kind = String::from_utf8_lossy(&event.kind).to_string();
+            let files_json = String::from_utf8_lossy(&event.files).to_string();
+            SessionEvent::ContextFiles {
+                kind,
+                files_json,
+                total_count: event.total_count,
+                ts: datetime_ts,
+            }
+        }
+        // Fleet events do not yet have a dedicated TaskManager-side
+        // representation; surface them as info-level log lines so REST
+        // clients can still observe them in the standard event stream.
+        // The TUI and REST SSE consumers receive the original
+        // FleetFence/FleetHost variants directly.
+        ah_rest_api_contract::SessionEvent::FleetFence(event) => {
+            let kind = String::from_utf8_lossy(&event.kind).to_string();
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: format!("fleet fence {kind}"),
+                tool_execution_id: None,
+                ts: datetime_ts,
+            }
+        }
+        ah_rest_api_contract::SessionEvent::FleetHost(event) => {
+            let kind = String::from_utf8_lossy(&event.kind).to_string();
+            let host = String::from_utf8_lossy(&event.host).to_string();
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: format!("fleet host {host} {kind}"),
+                tool_execution_id: None,
+                ts: datetime_ts,
+            }
+        }
+        // Session-lifecycle transition events have no dedicated core
+        // SessionEvent representation; surface them as info-level log lines
+        // so REST clients can still observe them in the standard event
+        // stream (mirroring the FleetFence/FleetHost handling above).
+        ah_rest_api_contract::SessionEvent::SessionStarted(_) => SessionEvent::Log {
+            level: LogLevel::Info,
+            message: "session started".to_string(),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        ah_rest_api_contract::SessionEvent::SessionAwaitingInput(event) => {
+            let request = String::from_utf8_lossy(&event.request).to_string();
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: format!("session awaiting input: {request}"),
+                tool_execution_id: None,
+                ts: datetime_ts,
+            }
+        }
+        ah_rest_api_contract::SessionEvent::SessionResumed(event) => SessionEvent::Log {
+            level: LogLevel::Info,
+            message: format!("session resumed by {:?}", event.deliverer),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        ah_rest_api_contract::SessionEvent::SessionEnded(event) => SessionEvent::Log {
+            level: LogLevel::Info,
+            message: format!("session ended: {:?}", event.outcome),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        ah_rest_api_contract::SessionEvent::ProxyCredentialRotated(event) => SessionEvent::Log {
+            level: LogLevel::Info,
+            message: format!(
+                "proxy rotated credentials to {} (trigger {})",
+                String::from_utf8_lossy(&event.account_rotated_to),
+                event.trigger_status
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        ah_rest_api_contract::SessionEvent::ProxyRateLimitAbsorbed(event) => SessionEvent::Log {
+            level: LogLevel::Info,
+            message: format!(
+                "proxy absorbed rate limit ({} attempts, {} ms)",
+                event.attempts, event.cumulative_wait_ms
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        ah_rest_api_contract::SessionEvent::DispatcherRestarted(event) => SessionEvent::Log {
+            level: LogLevel::Info,
+            message: format!(
+                "dispatcher restarted (campaign {}, seq {})",
+                String::from_utf8_lossy(&event.campaign_id),
+                event.restart_seq
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        ah_rest_api_contract::SessionEvent::AntiHaltingResumeConfirmed(event) => {
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: format!(
+                    "anti-halting resume confirmed (intervention {}, stall {})",
+                    String::from_utf8_lossy(&event.intervention_id),
+                    String::from_utf8_lossy(&event.stall_type)
+                ),
+                tool_execution_id: None,
+                ts: datetime_ts,
+            }
+        }
+        ah_rest_api_contract::SessionEvent::SessionLeadershipMigrated(event) => SessionEvent::Log {
+            level: LogLevel::Info,
+            message: format!(
+                "session leadership migrated: {} -> {} (os {}, flushed seq {})",
+                String::from_utf8_lossy(&event.source_executor),
+                String::from_utf8_lossy(&event.target_executor),
+                String::from_utf8_lossy(&event.target_os),
+                event.flushed_seq
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        ah_rest_api_contract::SessionEvent::AgentQuestion(event) => {
+            // Bridge the contract's blocking-question timeline event 1:1 into
+            // the ah-core event so the TUI can render an inline, answerable
+            // "AGENT QUESTION" card with the blocked accent (Agent-Question-
+            // Automation M7). The options are JSON-decoded from the SSZ byte
+            // string; a malformed payload degrades to no options rather than
+            // dropping the event.
+            let options = serde_json::from_slice(&event.options_json).unwrap_or_default();
+            SessionEvent::AgentQuestion {
+                request: String::from_utf8_lossy(&event.request).into_owned(),
+                kind: event.kind,
+                prompt: String::from_utf8_lossy(&event.prompt).into_owned(),
+                options,
+                ts: datetime_ts,
+            }
+        }
+        ah_rest_api_contract::SessionEvent::Participant(event) => SessionEvent::Log {
+            level: LogLevel::Info,
+            message: format!(
+                "participant {} ({}): {:?}",
+                String::from_utf8_lossy(&event.display_name),
+                String::from_utf8_lossy(&event.participant_id),
+                event.transition
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        // Multi-participant framing the host injected (preamble / join-leave
+        // announcement / attribution). Surfaced as an info log so the audit
+        // trail is visible; the framing itself already rides on the delivered
+        // message (Multi-Participant-Sessions M1).
+        ah_rest_api_contract::SessionEvent::ContextInjection(event) => SessionEvent::Log {
+            level: LogLevel::Info,
+            message: format!(
+                "context injection ({:?}): {}",
+                event.tag,
+                String::from_utf8_lossy(&event.text)
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        // Click-to-open link spans are a client-side source map (M4); the core
+        // task-manager model has no visible card for them. Represent them as a
+        // trace-level log so hydration stays lossless without cluttering the
+        // Activity UI. M5/M6 consume the spans directly on the client.
+        ah_rest_api_contract::SessionEvent::LinkSpans(event) => SessionEvent::Log {
+            level: LogLevel::Trace,
+            message: format!("link-spans({} span(s))", event.spans.len()),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
     }
 }
 
@@ -764,7 +766,7 @@ where
                     while let Some(result) = stream.next().await {
                         match result {
                             Ok(api_event) => {
-                                let task_event = Self::convert_session_event(api_event);
+                                let task_event = session_event_from_contract(api_event);
                                 let _ = tx.send(task_event);
                             }
                             Err(e) => {
@@ -1388,5 +1390,106 @@ mod tests {
             let _ = std::mem::size_of::<Option<&'static dyn super::RestApiClient>>();
         }
         _test_trait_compilation();
+    }
+
+    /// Session-Viewer-UI-Extensions M1: the contract → core `SessionEvent`
+    /// conversion ([`session_event_from_contract`]) that drives the Agent
+    /// Activity hydration path must lower the four activity-bearing variants —
+    /// thought / tool_use / tool_result / file_edit — into the matching core
+    /// variants without losing their payload. This pins the boundary the TUI's
+    /// `handle_session_event` consumes so a hydrated timeline reproduces what
+    /// the live SSE stream produces.
+    #[test]
+    fn test_contract_session_event_to_core_conversion_roundtrip() {
+        use ah_rest_api_contract::{SessionEvent as Contract, SessionToolStatus};
+
+        // --- thought ---
+        let contract_thought = Contract::thought(
+            "analyze the code".to_string(),
+            Some("reason".to_string()),
+            1_000,
+        );
+        match session_event_from_contract(contract_thought) {
+            SessionEvent::Thought {
+                thought, reasoning, ..
+            } => {
+                assert_eq!(thought, "analyze the code");
+                assert_eq!(reasoning.as_deref(), Some("reason"));
+            }
+            other => panic!("thought did not convert to core Thought: {other:?}"),
+        }
+
+        // --- tool_use ---
+        let contract_tool_use = Contract::tool_use(
+            "bash".to_string(),
+            "{\"cmd\":\"ls -la\"}".to_string(),
+            "exec-1".to_string(),
+            SessionToolStatus::Started,
+            2_000,
+        );
+        match session_event_from_contract(contract_tool_use) {
+            SessionEvent::ToolUse {
+                tool_name,
+                tool_args,
+                tool_execution_id,
+                status,
+                ..
+            } => {
+                assert_eq!(tool_name, "bash");
+                assert_eq!(tool_execution_id, "exec-1");
+                assert_eq!(status, ToolStatus::Started);
+                // tool_args is parsed from the JSON byte string without loss.
+                assert_eq!(tool_args["cmd"], serde_json::json!("ls -la"));
+            }
+            other => panic!("tool_use did not convert to core ToolUse: {other:?}"),
+        }
+
+        // --- tool_result ---
+        let contract_tool_result = Contract::tool_result(
+            "bash".to_string(),
+            "total 0\n".to_string(),
+            "exec-1".to_string(),
+            SessionToolStatus::Completed,
+            3_000,
+        );
+        match session_event_from_contract(contract_tool_result) {
+            SessionEvent::ToolResult {
+                tool_name,
+                tool_output,
+                tool_execution_id,
+                status,
+                ..
+            } => {
+                assert_eq!(tool_name, "bash");
+                assert_eq!(tool_output, "total 0\n");
+                assert_eq!(tool_execution_id, "exec-1");
+                assert_eq!(status, ToolStatus::Completed);
+            }
+            other => panic!("tool_result did not convert to core ToolResult: {other:?}"),
+        }
+
+        // --- file_edit ---
+        let contract_file_edit = Contract::file_edit(
+            "src/main.rs".to_string(),
+            12,
+            3,
+            Some("refactor entrypoint".to_string()),
+            4_000,
+        );
+        match session_event_from_contract(contract_file_edit) {
+            SessionEvent::FileEdit {
+                file_path,
+                lines_added,
+                lines_removed,
+                description,
+                ..
+            } => {
+                assert_eq!(file_path, "src/main.rs");
+                assert_eq!(lines_added, 12);
+                assert_eq!(lines_removed, 3);
+                assert_eq!(description.as_deref(), Some("refactor entrypoint"));
+            }
+            other => panic!("file_edit did not convert to core FileEdit: {other:?}"),
+        }
     }
 }

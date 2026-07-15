@@ -258,6 +258,7 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         admission: None,
         safety_controller: None,
         sudo_approvals: ah_rest_server::sudo_approvals::SudoApprovalBridge::new(),
+        domain_approvals: ah_rest_server::domain_approvals::DomainApprovalBridge::new(),
     };
 
     let server = Server::with_state(config, state).await?;

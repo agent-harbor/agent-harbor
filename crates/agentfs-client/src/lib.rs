@@ -42,7 +42,11 @@ pub struct ClientConfig {
     process: ProcessConfig,
     allowlist: Option<AllowlistConfig>,
     session_id: String,
+    // Timeouts are consulted only in the Unix connect path; the Windows
+    // SyncNamedPipeStream implementation does not surface per-op timeouts yet.
+    #[cfg_attr(not(unix), allow(dead_code))]
     read_timeout: Option<Duration>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     write_timeout: Option<Duration>,
 }
 

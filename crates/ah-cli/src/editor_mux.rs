@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use ah_mux_core::{CommandOptions, Multiplexer, SplitDirection, WindowOptions};
+use ah_tui::click_to_open::EditorPlacement;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 
@@ -37,6 +38,11 @@ pub struct OpenNewArgs {
     /// Optional host title/tab/window name.
     #[arg(long)]
     pub title: Option<String>,
+    /// Where the editor opens (`editor.placement`): `new-window` (default),
+    /// `new-pane`, `split-horizontal`, or `split-vertical`. Split/pane
+    /// placements dispatch through the multiplexer's `split_pane`.
+    #[arg(long, default_value = "new-window")]
+    pub placement: String,
     /// Command and arguments to run in the new instance.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     pub command: Vec<String>,
@@ -52,6 +58,9 @@ pub enum EditorMuxHost {
     Kitty,
     Iterm2,
     Bare,
+    /// Agent Harbor's built-in multiplexer — opened files are hosted in-viewer,
+    /// not through this dispatch.
+    Ah,
 }
 
 impl EditorMuxArgs {
@@ -78,6 +87,32 @@ impl OpenNewArgs {
         let command_line = shell_words::join(self.command.iter().map(String::as_str));
         let title = self.title.as_deref().unwrap_or("Agent Harbor");
 
+        // Resolve the requested placement (`editor.placement`). Split / new-pane
+        // placements dispatch through the multiplexer's `split_pane`; anything
+        // else opens a new window (the historical behaviour).
+        let placement =
+            EditorPlacement::parse(&self.placement).unwrap_or(EditorPlacement::NewWindow);
+
+        if let Some(direction) = placement.split_direction() {
+            // new-pane / split-horizontal / split-vertical → split a pane.
+            let mux_name = match host {
+                EditorMuxHost::Tmux => "tmux",
+                EditorMuxHost::Zellij => "zellij",
+                EditorMuxHost::Wezterm => "wezterm",
+                EditorMuxHost::Screen => "screen",
+                EditorMuxHost::Kitty => "kitty",
+                EditorMuxHost::Iterm2 => "iterm2",
+                EditorMuxHost::Ah => {
+                    bail!(
+                        "the built-in `ah` multiplexer opens files in-viewer, not via `editor-mux`"
+                    )
+                }
+                EditorMuxHost::Bare => return open_bare_terminal(&self.cwd, title, &command_line),
+                EditorMuxHost::Auto => unreachable!("auto host resolved before dispatch"),
+            };
+            return open_split(mux_name, &self.cwd, direction, &command_line);
+        }
+
         match host {
             EditorMuxHost::Auto => unreachable!("auto host should be resolved before dispatch"),
             EditorMuxHost::Tmux => open_tmux(&self.cwd, title, &command_line),
@@ -87,8 +122,30 @@ impl OpenNewArgs {
             EditorMuxHost::Kitty => open_with_mux("kitty", &self.cwd, title, &command_line),
             EditorMuxHost::Iterm2 => open_with_mux("iterm2", &self.cwd, title, &command_line),
             EditorMuxHost::Bare => open_bare_terminal(&self.cwd, title, &command_line),
+            EditorMuxHost::Ah => {
+                bail!("the built-in `ah` multiplexer opens files in-viewer, not via `editor-mux`")
+            }
         }
     }
+}
+
+/// Split a pane in the named external multiplexer, running `command_line` in it.
+fn open_split(host: &str, cwd: &Path, direction: SplitDirection, command_line: &str) -> Result<()> {
+    let mux = ah_mux::multiplexer_by_name(host)
+        .with_context(|| format!("creating {host} mux adapter"))?;
+    mux.split_pane(
+        None,
+        None,
+        direction,
+        None,
+        &CommandOptions {
+            cwd: Some(cwd),
+            env: None,
+        },
+        Some(command_line),
+    )
+    .map(|_| ())
+    .map_err(|err| anyhow::anyhow!(err))
 }
 
 pub fn detect_editor_mux_host() -> EditorMuxHost {

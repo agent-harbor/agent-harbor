@@ -8,8 +8,10 @@
 //! the mock server, production server, and REST client implementations.
 
 pub mod cross_agent_messaging;
+pub mod domain;
 pub mod error;
 pub mod fleet;
+pub mod link_map;
 pub mod recording;
 pub mod redaction;
 pub mod sharing;
@@ -20,8 +22,13 @@ pub mod validation;
 
 pub use ah_domain_types::{AcpLaunchCommand, AgentCatalog, AgentChoice, AgentMetadata, LogLevel};
 pub use cross_agent_messaging::*;
+pub use domain::*;
 pub use error::*;
 pub use fleet::*;
+pub use link_map::{
+    LinkResolution, LinkSpan, LinkTarget, ResolvePathRequest, ResolvePathResponse, SPAN_ACTIVITY,
+    SPAN_TERMINAL, SessionLinkSpansEvent,
+};
 pub use recording::*;
 pub use sudo::*;
 pub use types::*;
@@ -126,6 +133,13 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionAgentQuestionOption,
             SessionAgentQuestionEvent,
             SessionEvent,
+            // M4 click-to-open source map + resolve-path fallback
+            LinkTarget,
+            LinkSpan,
+            LinkResolution,
+            SessionLinkSpansEvent,
+            ResolvePathRequest,
+            ResolvePathResponse,
             StartingPointSelection,
             StartingPointSelectionKind,
             HostResult,
@@ -216,6 +230,16 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             FeedbackContentFile,
             FeedbackContentListResponse,
             FeedbackContentPutResponse,
+            // Interactive login request types
+            LoginStatus,
+            CreateLoginRequest,
+            LoginRequestLinks,
+            CreateLoginResponse,
+            LoginRequest,
+            LoginRequestListResponse,
+            TransitionLoginRequest,
+            TransitionLoginResponse,
+            LoginRequestFilterQuery,
             // Fleet shape types
             FleetMode,
             OsRequirement,
@@ -378,7 +402,15 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             sharing::MintShareRequest,
             sharing::MintShareResponse,
             sharing::ShareListResponse,
-            sharing::SharePreviewResponse
+            sharing::SharePreviewResponse,
+            // Egress (Domain) Broker EG1 — REST integration
+            DomainPolicyScope,
+            DomainDecision,
+            DomainRequester,
+            DomainApproval,
+            DomainApprovalListResponse,
+            ResolveDomainApprovalRequest,
+            ResolveDomainApprovalResponse
         ))
     )]
     struct ApiDoc;

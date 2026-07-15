@@ -787,6 +787,16 @@ pub async fn create_task(
                 executor_config = executor_config.parent_session_id(parent_id.clone());
             }
 
+            // Manager consent boundary: forward the per-task `--auto-answer`
+            // categories (CreateTaskRequest.manager.auto_answer) so the loop
+            // driver's Manager enforces the boundary the caller requested. Empty
+            // / absent leaves the loop driver in its legacy permissive mode.
+            if let Some(manager) = request.manager.as_ref() {
+                if !manager.auto_answer.is_empty() {
+                    executor_config = executor_config.auto_answer(manager.auto_answer.clone());
+                }
+            }
+
             let executor_config = executor_config.build().map_err(|e| {
                 ServerError::Internal(format!("Failed to build executor config: {e}"))
             })?;
@@ -992,6 +1002,16 @@ pub async fn create_task(
             // parentSessionId in all sub-session creation requests.
             if let Some(parent_id) = startup_session_ids.first() {
                 executor_config = executor_config.parent_session_id(parent_id.clone());
+            }
+
+            // Manager consent boundary: forward the per-task `--auto-answer`
+            // categories (CreateTaskRequest.manager.auto_answer) so the loop
+            // driver's Manager enforces the boundary the caller requested. Empty
+            // / absent leaves the loop driver in its legacy permissive mode.
+            if let Some(manager) = request.manager.as_ref() {
+                if !manager.auto_answer.is_empty() {
+                    executor_config = executor_config.auto_answer(manager.auto_answer.clone());
+                }
             }
 
             let executor_config = executor_config.build().map_err(|e| {

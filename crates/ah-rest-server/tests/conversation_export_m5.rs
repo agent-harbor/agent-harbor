@@ -227,6 +227,7 @@ async fn spawn_export_server(
         admission: None,
         safety_controller: None,
         sudo_approvals: ah_rest_server::sudo_approvals::SudoApprovalBridge::new(),
+        domain_approvals: ah_rest_server::domain_approvals::DomainApprovalBridge::new(),
     };
 
     let server = Server::with_state(config, state).await?;

@@ -271,6 +271,7 @@ ah-rest-client = { workspace = true }
 ah-workspace-delta = { workspace = true }
 
 # Mock REST client for testing
+ah-egress-broker = { workspace = true }
 ah-rest-mock-client = { workspace = true }
 ah-rest-server = { workspace = true }
 # M7 predictive warm pool: reads the Scheduled-Tasks queue + the injectable

@@ -276,7 +276,9 @@ impl MockServerDependencies {
             config,
             session_store,
             agentfs_snapshots: Arc::new(crate::agentfs_snapshots::AgentFsSnapshotService::new()),
-            task_controller: Some(Arc::new(MockTaskController::default())),
+            task_controller: Some(Arc::new(MockTaskController::with_terminal_bridge(
+                mock_control_state.terminal_bridge(),
+            ))),
             agent_catalog: Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog()),
             mock_control_state: Some(mock_control_state.clone()),
             starting_point_provider: None,
@@ -471,6 +473,7 @@ impl MockServerDependencies {
             admission: None,
             safety_controller: None,
             sudo_approvals: crate::sudo_approvals::SudoApprovalBridge::new(),
+            domain_approvals: crate::domain_approvals::DomainApprovalBridge::new(),
         };
 
         Ok(Self {
@@ -488,6 +491,22 @@ impl MockServerDependencies {
 struct MockTaskController {
     // Track injected prompts/bytes per session for test diagnostics
     injected_messages: tokio::sync::Mutex<std::collections::HashMap<String, Vec<Vec<u8>>>>,
+    /// Shared live-terminal (M8) bridge: PTY fan-out for `subscribe_pty` and the
+    /// capture sink for terminal-WS input. When present (mock server path), it is
+    /// the same bridge the `/__mock__/push-pty` and `/__mock__/terminal-input`
+    /// endpoints use, so the E2E can feed output and verify input round-trips.
+    terminal_bridge: Option<std::sync::Arc<crate::mock_control::MockTerminalBridge>>,
+}
+
+impl MockTaskController {
+    fn with_terminal_bridge(
+        bridge: std::sync::Arc<crate::mock_control::MockTerminalBridge>,
+    ) -> Self {
+        Self {
+            injected_messages: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            terminal_bridge: Some(bridge),
+        }
+    }
 }
 
 #[async_trait]
@@ -514,9 +533,34 @@ impl TaskController for MockTaskController {
     }
 
     async fn inject_bytes(&self, session_id: &str, bytes: &[u8]) -> anyhow::Result<()> {
-        let mut guard = self.injected_messages.lock().await;
-        guard.entry(session_id.to_string()).or_default().push(bytes.to_vec());
+        {
+            let mut guard = self.injected_messages.lock().await;
+            guard.entry(session_id.to_string()).or_default().push(bytes.to_vec());
+        }
+        if let Some(bridge) = &self.terminal_bridge {
+            bridge.record_bytes(session_id, bytes).await;
+        }
         Ok(())
+    }
+
+    async fn inject_resize(&self, session_id: &str, cols: u16, rows: u16) -> anyhow::Result<()> {
+        if let Some(bridge) = &self.terminal_bridge {
+            bridge.record_resize(session_id, cols, rows).await;
+        }
+        Ok(())
+    }
+
+    async fn subscribe_pty(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<(
+        Vec<ah_core::task_manager_wire::TaskManagerMessage>,
+        tokio::sync::broadcast::Receiver<ah_core::task_manager_wire::TaskManagerMessage>,
+    )> {
+        match &self.terminal_bridge {
+            Some(bridge) => Ok(bridge.subscribe_pty(session_id).await),
+            None => Err(anyhow::anyhow!("mock terminal bridge not configured")),
+        }
     }
 
     async fn session_socket_path(
@@ -1918,6 +1962,7 @@ impl RealAgentDependencies {
             admission: None,
             safety_controller: None,
             sudo_approvals: crate::sudo_approvals::SudoApprovalBridge::new(),
+            domain_approvals: crate::domain_approvals::DomainApprovalBridge::new(),
         };
 
         Ok(Self {

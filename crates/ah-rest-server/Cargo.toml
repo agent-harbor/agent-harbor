@@ -63,6 +63,9 @@ ah-delegated-agent-session = { workspace = true }
 ah-delegated-agent-workspace = { workspace = true }
 ah-devcontainer = { workspace = true }
 ah-domain-types = { workspace = true, features = ["clap"] }
+# Egress (domain) broker: the domain-approval endpoints bridge to the reused
+# PendingRegistry<DomainApprovalRequest> seam (EG1).
+ah-egress-broker = { workspace = true }
 # Executor pull-RPC protocol (Milestone M15 — Executor-Enrollment).  Used
 # by the REST handlers that route to executor-resident services via the
 # enrollment QUIC channel.

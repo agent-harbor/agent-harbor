@@ -158,6 +158,8 @@ async fn main() -> anyhow::Result<()> {
         live_activity_rx: None,
         prompt_tx: None,
         show_task_entry: true,
+        terminal_link_spans: Vec::new(),
+        workspace_root: None,
     };
 
     run_session_viewer(deps).await

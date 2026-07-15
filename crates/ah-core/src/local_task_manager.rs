@@ -2353,6 +2353,9 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::ContextInjection(_) => {
                             "ContextInjection".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::LinkSpans(_) => {
+                            "LinkSpans".to_string()
+                        }
                     };
                     tracing::trace!(
                         "Received session event from recorder for session {}: {}",
@@ -3690,7 +3693,8 @@ fn convert_api_session_event(
         | ApiSessionEvent::SessionLeadershipMigrated(_)
         | ApiSessionEvent::AgentQuestion(_)
         | ApiSessionEvent::Participant(_)
-        | ApiSessionEvent::ContextInjection(_) => None,
+        | ApiSessionEvent::ContextInjection(_)
+        | ApiSessionEvent::LinkSpans(_) => None,
     }
 }
 

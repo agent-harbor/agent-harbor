@@ -18,6 +18,10 @@ path = "src/bin.rs"
 name = "test-guest"
 path = "src/tools/test_guest.rs"
 
+[[bin]]
+name = "mouse-echo"
+path = "src/tools/mouse_echo.rs"
+
 [dependencies]
 anyhow = { workspace = true }
 async-trait = { workspace = true }

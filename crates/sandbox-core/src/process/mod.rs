@@ -38,7 +38,7 @@ use crate::namespaces::NamespaceConfig;
 
 /// DNS-informed dynamic egress allowlist (EX8b): the in-netns filtering
 /// resolver and the deny-by-default dynamic-set nftables ruleset.
-mod dns_filter;
+pub mod dns_filter;
 
 /// Parsed subordinate UID/GID range from /etc/subuid or /etc/subgid.
 ///
@@ -190,6 +190,19 @@ pub struct ProcessConfig {
     /// between a short upstream TTL expiring and the next re-resolution. `None`
     /// ⇒ [`DEFAULT_DNS_MIN_TTL_SECS`].
     pub dns_min_ttl_secs: Option<u32>,
+    /// **EG0 — the egress-broker grant control channel.** An optional raw file
+    /// descriptor for one end of a pre-connected `socketpair` whose *other* end
+    /// is held by the trusted egress broker / supervisor. When set (and the
+    /// DNS-informed allowlist is active), the in-netns filtering resolver spawns
+    /// a control thread that applies runtime `AddHost` grants to a **mutable**
+    /// allowlist (see [`dns_filter::ResolverControlMessage`]), so an approved
+    /// domain request opens egress live.
+    ///
+    /// The fd is a *capability*: it is inherited by the resolver (which forks,
+    /// never `exec`s) but never by the guest (which `exec`s with only
+    /// stdin/stdout/stderr), so the untrusted guest cannot reach it and cannot
+    /// self-grant egress. `None` ⇒ the session allowlist is fixed (EX8b default).
+    pub resolver_control_fd: Option<std::os::unix::io::RawFd>,
 }
 
 /// Default minimum element-timeout floor (seconds) for dynamically admitted
@@ -294,6 +307,7 @@ impl Default for ProcessConfig {
             egress_allowlist_hosts: Vec::new(),  // No DNS-informed allowlist by default (EX8b)
             dns_upstream: None,                  // Default to slirp's 10.0.2.3:53
             dns_min_ttl_secs: None,              // Default floor (DEFAULT_DNS_MIN_TTL_SECS)
+            resolver_control_fd: None, // No egress-broker control channel by default (EG0)
         }
     }
 }
@@ -746,7 +760,15 @@ impl ProcessManager {
                                 // the EX8 static-IP path remains as the fallback
                                 // for a launch that passed only pre-resolved IPs.
                                 if self.config.allow_internet {
-                                    let dynamic = !self.config.egress_allowlist_hosts.is_empty();
+                                    // EG1: an armed egress broker wires a resolver
+                                    // control channel (`resolver_control_fd`). Its
+                                    // presence forces the deny-by-default dynamic
+                                    // path — even with an initially-empty host
+                                    // allowlist — so the in-netns filtering
+                                    // resolver runs and an approved `AddHost` grant
+                                    // can widen it live.
+                                    let dynamic = !self.config.egress_allowlist_hosts.is_empty()
+                                        || self.config.resolver_control_fd.is_some();
                                     let static_ip =
                                         !dynamic && !self.config.egress_allowlist_ips.is_empty();
                                     let outcome = if dynamic {
@@ -2560,6 +2582,9 @@ impl ProcessManager {
             upstream,
             allow_hosts: self.config.egress_allowlist_hosts.clone(),
             min_ttl_secs: min_ttl,
+            // EG0: hand the resolver the egress-broker grant control channel (if
+            // the trusted launcher wired one) so approved domains open live.
+            control_fd: self.config.resolver_control_fd,
         };
         self.spawn_filtering_resolver(resolver_cfg)?;
 
@@ -3001,6 +3026,7 @@ mod tests {
             egress_allowlist_hosts: vec![],
             dns_upstream: None,
             dns_min_ttl_secs: None,
+            resolver_control_fd: None,
         };
         let manager = ProcessManager::with_config(config.clone());
         assert_eq!(manager.config().command, config.command);
@@ -3034,6 +3060,7 @@ mod tests {
             egress_allowlist_hosts: vec![],
             dns_upstream: None,
             dns_min_ttl_secs: None,
+            resolver_control_fd: None,
         };
         let manager = ProcessManager::with_config(config);
         let overlay = manager.config().agentfs_overlay.as_ref().unwrap();
@@ -3063,6 +3090,7 @@ mod tests {
             egress_allowlist_hosts: vec![],
             dns_upstream: None,
             dns_min_ttl_secs: None,
+            resolver_control_fd: None,
         };
 
         assert!(
@@ -3092,6 +3120,7 @@ mod tests {
             egress_allowlist_hosts: vec![],
             dns_upstream: None,
             dns_min_ttl_secs: None,
+            resolver_control_fd: None,
         };
 
         assert!(

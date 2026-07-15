@@ -35,6 +35,32 @@ use ah_recorder::{
 };
 use ah_rest_api_contract::types::{SessionEvent, SessionToolStatus};
 use anyhow::{Context, Result};
+
+/// Scan a recorded terminal for file-path links (Session-Viewer-UI-Extensions
+/// M5). Builds the workspace filename index at `root` and resolves each
+/// in-memory terminal line with the M4 [`ah_recorder::LinkResolver`], producing
+/// `SPAN_TERMINAL` [`ah_rest_api_contract::LinkSpan`]s keyed by absolute vt100
+/// line index (the same coordinate the viewer renders with). This is
+/// executor-side eager resolution — the recorder owns the workspace.
+fn scan_recorded_terminal_links(
+    state: &std::rc::Rc<std::cell::RefCell<ah_recorder::TerminalState>>,
+    root: &std::path::Path,
+) -> Vec<ah_rest_api_contract::LinkSpan> {
+    let index = match ah_recorder::WorkspaceIndex::build(root) {
+        Ok(index) => index,
+        Err(_) => return Vec::new(),
+    };
+    let resolver = ah_recorder::LinkResolver::new(index, None, std::collections::HashSet::new());
+    let ts = state.borrow();
+    let total = ts.total_output_lines_in_memory();
+    let mut spans = Vec::new();
+    for i in 0..total {
+        if let Some(content) = ts.line_content_by_line_index(ah_recorder::LineIndex(i)) {
+            spans.append(&mut resolver.resolve_terminal_line(&content, i as u32, 0));
+        }
+    }
+    spans
+}
 use clap::Parser;
 use crossterm::event::{Event, MouseButton, MouseEventKind};
 use ratatui;
@@ -70,6 +96,15 @@ type RatatuiTerminal = ratatui::Terminal<ratatui::backend::CrosstermBackend<std:
 static SNAPSHOT_TRACE_LOG_LOCK: Mutex<()> = Mutex::new(());
 const NOTIFICATION_SOCKET_CONNECT_RETRIES: usize = 120;
 const NOTIFICATION_SOCKET_CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Bound on the in-memory Agent Activity retain-tail maintained during a
+/// recording (Session-Viewer-UI-Extensions M1). The recorder keeps the most
+/// recent `ACTIVITY_RETAIN_TAIL_MAX` activity rows for *every* recorded session
+/// regardless of the active UI, so the Agent Activity UI can be opened for an
+/// already-running session and catch up from this tail (in addition to the
+/// durable `events.ahr` catch-up path). Older rows are evicted from the front so
+/// the buffer stays bounded on long sessions.
+const ACTIVITY_RETAIN_TAIL_MAX: usize = 500;
 
 fn with_snapshot_trace_log_lock<R>(f: impl FnOnce() -> R) -> R {
     let _guard = SNAPSHOT_TRACE_LOG_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -3626,6 +3661,27 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
     let failure_capture: std::sync::Arc<std::sync::Mutex<Vec<u8>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(8 * 1024)));
 
+    // M5 (Session-Viewer-UI-Extensions): activate the M4 executor-side file-link
+    // emission for click-to-open. When `session-viewer.click-to-open` is on
+    // (default), point the recorder's eager link scanner at the workspace root
+    // so the recording produces `EVENT_TAG_LINK_SPANS` records alongside the
+    // PTY data — the source map the terminal SessionViewer consumes. Computed
+    // before `args.command`/`args.args` are moved into the config below.
+    let link_resolver_root: Option<PathBuf> = {
+        let click_to_open = crate::settings::Settings::from_config()
+            .map(|s| s.click_to_open())
+            .unwrap_or(true);
+        if click_to_open {
+            args.repo
+                .as_deref()
+                .map(PathBuf::from)
+                .or_else(|| std::env::current_dir().ok())
+                .and_then(|p| p.canonicalize().ok())
+        } else {
+            None
+        }
+    };
+
     // Configure the passthrough recorder
     let config = ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
         command: args.command,
@@ -3637,6 +3693,7 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
         out_file: args.out_file,
         brotli_q: args.brotli_q,
         output_buffer: Some(std::sync::Arc::clone(&failure_capture)),
+        link_resolver_root,
         ..Default::default()
     };
 
@@ -6718,23 +6775,28 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             }
                         }
 
-                        // Capture lightweight activity rows for the Agent Activity UI mode
-                        if args.agent_activity_ui {
-                            if let PtyEvent::Data(data) = &pty_event {
-                                if let Ok(text) = std::str::from_utf8(data) {
-                                    let snippet = text.trim();
-                                    if !snippet.is_empty() {
-                                        let elapsed = activity_started_at.elapsed().as_millis() as u64;
-                                        activity_entries.push((
-                                            elapsed,
-                                            AgentActivityRow::AgentThought {
-                                                thought: snippet.to_string(),
-                                            },
-                                        ));
-                                        if activity_entries.len() > 500 {
-                                            let drop = activity_entries.len().saturating_sub(500);
-                                            activity_entries.drain(0..drop);
-                                        }
+                        // Maintain the Agent Activity retain-tail for EVERY recorded
+                        // session, regardless of the active UI (Session-Viewer-UI-
+                        // Extensions M1). Decoupled from `args.agent_activity_ui` so the
+                        // Activity UI can be opened for an already-running session and
+                        // catch up from this bounded tail. The buffer is bounded to
+                        // `ACTIVITY_RETAIN_TAIL_MAX`, evicting oldest rows from the front.
+                        if let PtyEvent::Data(data) = &pty_event {
+                            if let Ok(text) = std::str::from_utf8(data) {
+                                let snippet = text.trim();
+                                if !snippet.is_empty() {
+                                    let elapsed = activity_started_at.elapsed().as_millis() as u64;
+                                    activity_entries.push((
+                                        elapsed,
+                                        AgentActivityRow::AgentThought {
+                                            thought: snippet.to_string(),
+                                        },
+                                    ));
+                                    if activity_entries.len() > ACTIVITY_RETAIN_TAIL_MAX {
+                                        let drop = activity_entries
+                                            .len()
+                                            .saturating_sub(ACTIVITY_RETAIN_TAIL_MAX);
+                                        activity_entries.drain(0..drop);
                                     }
                                 }
                             }
@@ -7104,9 +7166,23 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         }
     }
 
-    // Optional Agent Activity UI playback after recording completes.
-    // Skipped on ESC exit — user explicitly wanted to leave.
+    // Optional post-recording session viewer playback. Session-Viewer-UI-
+    // Extensions M2 de-branches this: the `--agent-activity-ui` flag no longer
+    // selects a whole separate loop — it only picks the *initial* active view.
+    // The switchable loop co-owns both the native SessionViewer and the Agent
+    // Activity UI, so the user can flip between them at runtime (F4 / footer).
+    // The flag still gates *whether* a post-record viewer runs, preserving the
+    // prior behavior where a plain recording exits without a viewer.
     if args.agent_activity_ui && !args.headless && !esc_exit_requested {
+        // M5: workspace root for the post-record click-to-open viewer. Recomputed
+        // here because the earlier `workspace_root` binding is moved into the
+        // session-event forwarding task above.
+        let viewer_workspace_root: Option<PathBuf> = args
+            .repo
+            .as_deref()
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_dir().ok())
+            .and_then(|p| p.canonicalize().ok());
         let terminal_state = recording_terminal_state.clone();
         let viewer_config = activity_viewer_config.unwrap_or(ViewerConfig {
             terminal_cols: outer_cols,
@@ -7115,6 +7191,16 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             gutter: gutter_config,
             is_replay_mode: true,
         });
+        // Initial active view resolved from the flag (both remain reachable at
+        // runtime). Config precedence is applied by the shared resolver.
+        let initial_ui_mode = match crate::switchable::initial_active_ui(
+            args.agent_activity_ui,
+            None,
+            deps.settings.agent_ui_style.as_deref(),
+        ) {
+            crate::switchable::ActiveUi::Activity => AgentSessionUiMode::AgentActivity,
+            crate::switchable::ActiveUi::Native => AgentSessionUiMode::SessionViewer,
+        };
         let deps = AgentSessionDependencies {
             recording_terminal_state: terminal_state,
             viewer_config,
@@ -7132,11 +7218,24 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                 bracketed_paste: true,
                 ..TerminalConfig::minimal()
             },
-            ui_mode: AgentSessionUiMode::AgentActivity,
+            ui_mode: initial_ui_mode,
             activity_entries,
             live_activity_rx: None,
             prompt_tx: None,
             show_task_entry: true,
+            // Click-to-open-file (Session-Viewer-UI-Extensions M5): scan the
+            // recorded terminal for file-path links (executor-side eager
+            // resolution; the recorder owns the workspace) so the post-record
+            // viewer can offer click-to-open. Gated on the config toggle.
+            terminal_link_spans: if deps.settings.click_to_open() {
+                viewer_workspace_root
+                    .as_deref()
+                    .map(|root| scan_recorded_terminal_links(&recording_terminal_state, root))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            },
+            workspace_root: viewer_workspace_root.clone(),
         };
         // Best-effort playback; don't fail the recording if the viewer errors.
         if let Err(err) = run_session_viewer(deps).await {

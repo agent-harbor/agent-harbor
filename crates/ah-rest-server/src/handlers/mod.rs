@@ -39,6 +39,7 @@ pub mod health;
 pub mod hosted_platform;
 pub mod irc_oauth;
 pub mod linear_oauth;
+pub mod login;
 pub mod manager_agent;
 pub mod manager_channels;
 pub mod manager_thinking;
@@ -56,6 +57,7 @@ pub mod remote_view;
 pub mod repositories;
 // SC32 — RemoteRunningAgent REST endpoints (input/model/permissions).
 // `/sessions/{id}/stop` already exists; this module only adds the new ones.
+pub mod domain_approvals;
 pub mod running_agent;
 pub mod scheduled_tasks;
 pub mod sdk;

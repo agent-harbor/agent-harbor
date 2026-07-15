@@ -1501,3 +1501,193 @@ async fn agent_session_capture_real_grok() -> Result<()> {
     })
     .await
 }
+
+// ============================================================================
+// Session-Viewer-UI-Extensions M1 — Agent Activity UI catch-up from a recorded
+// session (E2E)
+// ============================================================================
+//
+// This is the highest-layer M1 verification. It drives a REAL agent
+// (mock-agent replaying a scenario; the LLM is mocked) through the full REST +
+// recorder pipeline, producing a durable `events.ahr`. It then reconstructs the
+// recorded events and opens the REAL Agent Activity view model
+// (`ah_tui::view_model::AgentSessionViewModel`) via the M1 catch-up hydration
+// path (`ah_tui::view_model::hydration::hydrate_agent_session_view_model`), and
+// asserts the hydrated catch-up timeline reproduces the recorded tools and is
+// identical to a live-consumed timeline. Run once per agent (matrix).
+
+/// Extract tool-use names from reconstructed contract session events, in order.
+fn ahr_tool_use_names(events: &[ApiSessionEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            ApiSessionEvent::ToolUse(tu) => String::from_utf8(tu.tool_name.clone()).ok(),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Tool-use names rendered into the hydrated Agent Activity timeline, in order.
+fn timeline_tool_use_names(
+    rows: &[ah_tui::view_model::task_execution::AgentActivityRow],
+) -> Vec<String> {
+    use ah_tui::view_model::task_execution::AgentActivityRow;
+    rows.iter()
+        .filter_map(|r| match r {
+            AgentActivityRow::ToolUse { tool_name, .. } => Some(tool_name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Record a session with a mock agent, then open the Agent Activity UI from the
+/// recorded `events.ahr` and assert the catch-up timeline. Returns `Ok(true)`
+/// when the assertions ran, `Ok(false)` when the cell was skipped (missing
+/// scenario or mock-agent binary).
+async fn run_open_agent_activity_ui_for_recorded_session(
+    name: &'static str,
+    scenario: &'static str,
+) -> Result<bool> {
+    use std::sync::Arc;
+
+    let scenario_path = scenarios_dir().join(scenario);
+    if !scenario_path.exists() {
+        tracing::warn!(
+            "SKIP [{name}]: scenario not found: {}",
+            scenario_path.display()
+        );
+        return Ok(false);
+    }
+    let mock_agent_binary = match find_mock_agent_binary() {
+        Some(b) => b,
+        None => {
+            tracing::warn!(
+                "SKIP [{name}]: mock-agent binary not found (cargo build -p mock-agent)"
+            );
+            return Ok(false);
+        }
+    };
+
+    let temp_dir = tempfile::tempdir()?;
+    let working_dir = temp_dir.path().join("workspace");
+    std::fs::create_dir_all(&working_dir)?;
+    init_git_repo(&working_dir)?;
+    let recordings_dir = temp_dir.path().join("recordings");
+    let db_path = temp_dir.path().join("activity_ui_catchup.sqlite");
+
+    // Real REST server + recorder pipeline.
+    let server = start_test_server(&db_path, &recordings_dir).await?;
+    let client = RestClient::from_url(&server.url(), AuthConfig::default())?;
+    let session_id =
+        create_task_with_scenario(&client, &scenario_path, &mock_agent_binary, &working_dir)
+            .await?;
+    let live_events =
+        collect_events_until_complete(&client, &session_id, Duration::from_secs(60)).await?;
+    tracing::info!(
+        "[{name}] session {session_id} recorded {} SSE events",
+        live_events.len()
+    );
+
+    // Poll for the durable per-session events.ahr to be flushed.
+    let events_ahr = ah_rest_server::ahr_events::events_ahr_path(&recordings_dir, &session_id);
+    let poll_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < poll_deadline {
+        if events_ahr.exists()
+            && std::fs::metadata(&events_ahr).map(|m| m.len() > 0).unwrap_or(false)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        events_ahr.exists() && std::fs::metadata(&events_ahr).map(|m| m.len() > 0).unwrap_or(false),
+        "[{name}] recorded events.ahr missing/empty at {}",
+        events_ahr.display()
+    );
+
+    // Reconstruct the recorded events — the same read-back the WebUI catch-up
+    // (`stream_task_events`) uses.
+    let recorded = ah_rest_server::ahr_events::reconstruct_session_events(&events_ahr)
+        .with_context(|| format!("[{name}] reconstruct events.ahr"))?;
+    assert!(
+        !recorded.is_empty(),
+        "[{name}] expected recorded session events, got none"
+    );
+
+    // Open the REAL Agent Activity UI hydrated from the recorded events
+    // (catch-up). One shared, non-advancing clock so the timeline is
+    // deterministic and comparable to a live-fed one.
+    let clock: Arc<ah_tui::clock::ManualClock> = Arc::new(ah_tui::clock::ManualClock::new());
+    let settings = ah_tui::settings::Settings::default();
+    let model = ah_tui::view_model::hydration::hydrate_agent_session_view_model(
+        session_id.clone(),
+        &recorded,
+        24,
+        settings.clone(),
+        ah_tui::theme::Theme::default(),
+        clock.clone(),
+    );
+    let hydrated_rows = model.activity().to_vec();
+    assert!(
+        !hydrated_rows.is_empty(),
+        "[{name}] hydrated Agent Activity timeline is empty"
+    );
+
+    // The catch-up timeline must reproduce every recorded tool-use, in order.
+    let recorded_tools = ahr_tool_use_names(&recorded);
+    let timeline_tools = timeline_tool_use_names(&hydrated_rows);
+    assert_eq!(
+        timeline_tools, recorded_tools,
+        "[{name}] hydrated timeline tools {timeline_tools:?} must match recorded tools {recorded_tools:?}"
+    );
+    assert!(
+        !recorded_tools.is_empty(),
+        "[{name}] scenario should have produced at least one tool_use in the recording"
+    );
+
+    // Catch-up parity: the hydrated timeline is row-for-row identical to a
+    // timeline built by consuming the same recorded events live.
+    let live_rows = ah_tui::view_model::hydration::hydrate_activity_rows(
+        &recorded,
+        ah_tui::view_model::AGENT_ACTIVITY_RETAIN_MAX,
+        &*clock,
+    );
+    assert_eq!(
+        hydrated_rows, live_rows,
+        "[{name}] hydrated (view-model) timeline must equal the live-consumed timeline"
+    );
+
+    tracing::info!(
+        "[{name}] Agent Activity catch-up OK: {} rows, {} tools",
+        hydrated_rows.len(),
+        timeline_tools.len()
+    );
+    Ok(true)
+}
+
+/// M1 E2E verification `e2e_open_agent_activity_ui_for_recorded_session`:
+/// across the agent matrix, drive a real agent (LLM mocked) to record an
+/// `events.ahr`, then open the Agent Activity UI hydrated from those recorded
+/// events and assert the catch-up timeline is correct.
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_open_agent_activity_ui_for_recorded_session() -> Result<()> {
+    init_tracing();
+    // Matrix across agents, reusing the same mock-agent scenarios the capture
+    // matrix drives (claude_code / codex / opencode).
+    let matrix: [(&'static str, &'static str); 3] = [
+        ("claude_code", "claude_code_all_events.yaml"),
+        ("codex", "codex_all_events.yaml"),
+        ("opencode", "opencode_all_events.yaml"),
+    ];
+    let mut ran = 0usize;
+    for (name, scenario) in matrix {
+        if run_open_agent_activity_ui_for_recorded_session(name, scenario).await? {
+            ran += 1;
+        }
+    }
+    assert!(
+        ran > 0,
+        "at least one agent scenario must run (mock-agent binary + scenarios present)"
+    );
+    Ok(())
+}

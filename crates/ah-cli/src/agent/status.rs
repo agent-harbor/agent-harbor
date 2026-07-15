@@ -504,6 +504,10 @@ impl AgentStatusArgs {
                 let text = String::from_utf8_lossy(&e.text);
                 println!("[{}] CONTEXT_INJECTION ({:?}): {}", timestamp, e.tag, text);
             }
+            SessionEvent::LinkSpans(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!("[{}] LINK_SPANS ({} span(s))", timestamp, e.spans.len());
+            }
         }
     }
 }

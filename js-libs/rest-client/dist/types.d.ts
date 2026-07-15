@@ -1078,7 +1078,66 @@ export type AgentQuestionAnswer = {
  * The `type` field is the discriminator, matching the Rust `SessionEvent` enum
  * which uses `#[serde(tag = "type", rename_all = "snake_case")]`.
  */
-export type SessionEvent = StatusEvent | LogEvent | ProgressEvent | ThinkingEvent | ToolExecutionEvent | FileEditEvent | SessionFileReadEvent | SessionUserInputEvent | SessionPlanEvent | SessionTurnCompleteEvent | SessionDiffEvent | SessionErrorEvent | SubAgentEvent | DelegationEvent | OrchestrationEvent | LlmRequestEvent | ContextFilesEvent | SessionAgentQuestionEvent;
+export type SessionEvent = StatusEvent | LogEvent | ProgressEvent | ThinkingEvent | ToolExecutionEvent | FileEditEvent | SessionFileReadEvent | SessionUserInputEvent | SessionPlanEvent | SessionTurnCompleteEvent | SessionDiffEvent | SessionErrorEvent | SubAgentEvent | DelegationEvent | OrchestrationEvent | LlmRequestEvent | ContextFilesEvent | SessionAgentQuestionEvent | LinkSpansEvent;
+/**
+ * One resolved target of a click-to-open link span (wire shape).
+ *
+ * Produced eagerly by the executor's path resolver and serialized by the Rust
+ * `ah_rest_api_contract::link_map::LinkTarget` type (snake_case fields). See
+ * `specs/Public/Click-To-Open-File.md`.
+ */
+export interface LinkTargetWire {
+    /** Workspace-relative path (POSIX separators). */
+    path: string;
+    /** Whether the target existed at the viewed snapshot. */
+    exists: boolean;
+    /** Whether the target is a directory. */
+    is_dir: boolean;
+    /** Whether the file was modified during this session. */
+    modified_in_session: boolean;
+    /** Optional 1-based line location parsed off a `:line[:col]` suffix. */
+    line?: number | null;
+    /** Optional 1-based column location. */
+    col?: number | null;
+}
+/**
+ * One `(span, targets)` entry of the click-to-open source map (wire shape).
+ *
+ * Serialized by `ah_rest_api_contract::link_map::LinkSpan`. `kind` is
+ * `0` (activity char-range) or `1` (terminal grid range).
+ */
+export interface LinkSpanWire {
+    /** `0` = activity char range, `1` = terminal grid range. */
+    kind: number;
+    /** Inclusive start (char offset for activity, column for terminal). */
+    start: number;
+    /** Exclusive end. */
+    end: number;
+    /** Absolute vt100 line index for terminal spans; `null` for activity. */
+    line?: number | null;
+    /** PTY byte offset of the anchored line's first byte (terminal only). */
+    anchor_byte?: number;
+    /** One or more resolved targets (already ranked). */
+    targets: LinkTargetWire[];
+}
+/**
+ * Click-to-open source-map event.
+ *
+ * A batch of resolved link spans produced eagerly by the executor's path
+ * resolver and carried as an ordinary session event (`SessionEvent::LinkSpans`
+ * in the Rust contract, `#[serde(tag = "type")]` → `link_spans`). `source` is
+ * `0` for activity-text spans or `1` for terminal-grid spans. Clients hit-test
+ * these spans to linkify content — no client-side path detection.
+ */
+export interface LinkSpansEvent {
+    type: 'link_spans';
+    /** `0` = activity text, `1` = terminal grid. */
+    source: number;
+    /** The resolved link spans (source-map entries). */
+    spans: LinkSpanWire[];
+    /** Unix timestamp. */
+    timestamp: number;
+}
 /**
  * Event indicating a session status change.
  */
@@ -1414,6 +1473,11 @@ export declare const isContextFilesEvent: (e: SessionEvent) => e is ContextFiles
  * parked on. Distinct from an async feedback request: the agent is STOPPED.
  */
 export declare const isAgentQuestionEvent: (e: SessionEvent) => e is SessionAgentQuestionEvent;
+/**
+ * Type guard for LinkSpansEvent — a click-to-open source-map batch produced by
+ * the executor's eager path resolver.
+ */
+export declare const isLinkSpansEvent: (e: SessionEvent) => e is LinkSpansEvent;
 /**
  * A single log entry.
  */
@@ -3876,6 +3940,68 @@ export interface ResolveSudoApprovalRequest {
  * Response body for the sudo-approval decision endpoint.
  */
 export interface ResolveSudoApprovalResponse {
+    /** The request id that was resolved. */
+    id: number;
+    /**
+     * Whether a pending request with this id was found and resolved. `false`
+     * when the id was unknown or already resolved.
+     */
+    resolved: boolean;
+}
+/**
+ * The scope at which a domain decision is persisted. Mirrors `SudoPolicyScope`
+ * and the broker's `PolicyScope`.
+ */
+export type DomainPolicyScope = 'session' | 'user' | 'project' | 'organization';
+/**
+ * A decision about a pending domain approval. Mirrors the broker's `Decision`.
+ * Unlike {@link SudoDecision} it never carries a credential — a domain grant
+ * needs no OS credential.
+ */
+export type DomainDecision = {
+    action: 'allow';
+} | {
+    action: 'deny';
+} | {
+    action: 'allow-persist';
+    scope: DomainPolicyScope;
+} | {
+    action: 'deny-persist';
+    scope: DomainPolicyScope;
+};
+/** Verified credentials of the requesting peer (read-only to the approval UI). */
+export interface DomainRequester {
+    uid?: number;
+    gid?: number;
+    sid?: string;
+}
+/**
+ * A pending domain approval surfaced to REST clients. Mirrors the broker's
+ * `DomainApprovalRequest`: it carries the requested `host` instead of a command
+ * and has no `runAs`/`armed` fields (a domain grant needs no OS credential).
+ */
+export interface DomainApproval {
+    id: number;
+    sessionId: string;
+    requester: DomainRequester;
+    /** The fully-qualified hostname the agent is requesting egress to. */
+    host: string;
+    reason?: string;
+    cwd: string;
+}
+/** Response body for `GET /sessions/{id}/domain-approvals`. */
+export interface DomainApprovalListResponse {
+    items: DomainApproval[];
+}
+/**
+ * Request body for `POST /sessions/{id}/domain-approvals/{rid}/decision`.
+ * Carries only the decision — a domain grant needs no credential.
+ */
+export interface ResolveDomainApprovalRequest {
+    decision: DomainDecision;
+}
+/** Response body for the domain-approval decision endpoint. */
+export interface ResolveDomainApprovalResponse {
     /** The request id that was resolved. */
     id: number;
     /**

@@ -537,6 +537,19 @@ fn is_grok_acp_launch_command(command: Option<&AcpLaunchCommand>) -> bool {
         && command.args.iter().any(|arg| arg == "stdio")
 }
 
+/// Extract the human-readable text of a core session event for the M4 eager
+/// link scanner (thoughts, log lines, and command output). Returns `None` for
+/// events with no free-text content worth scanning for path tokens.
+fn core_event_activity_text(event: &ah_core::task_manager::SessionEvent) -> Option<String> {
+    use ah_core::task_manager::SessionEvent as CoreEvent;
+    match event {
+        CoreEvent::Thought { thought, .. } => Some(thought.clone()),
+        CoreEvent::Log { message, .. } => Some(message.clone()),
+        CoreEvent::CommandChunk { data, .. } => Some(String::from_utf8_lossy(data).into_owned()),
+        _ => None,
+    }
+}
+
 fn session_event_kind(event: &SessionEvent) -> &'static str {
     match event {
         SessionEvent::Status(_) => "status",
@@ -571,6 +584,7 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::AgentQuestion(_) => "agent_question",
         SessionEvent::Participant(_) => "participant",
         SessionEvent::ContextInjection(_) => "context_injection",
+        SessionEvent::LinkSpans(_) => "link_spans",
     }
 }
 
@@ -600,6 +614,35 @@ fn ensure_fs_snapshots_arg(extra_cli_args: &mut Vec<String>, provider: &str) {
         extra_cli_args.push("--fs-snapshots".to_string());
         extra_cli_args.push(provider.to_string());
     }
+}
+
+/// Resolve the shared, daemon-provisioned FSKit mount so a delegated
+/// `overlay_fskit` agent can REUSE it instead of creating a throwaway *owned*
+/// mount.
+///
+/// An owned FSKit mount cannot hand off cleanup ownership across the
+/// launcher/agent process boundary (see
+/// `AgentFsProvider::release_cleanup_ownership`), so `ah branch create` fails
+/// with "this AgentFS session owns process-local resources and cannot be handed
+/// off". The reusable mount, by contrast, is `owns_mount == false` and hands off
+/// cleanly. The agent launcher runs with an isolated `HOME`, so the
+/// `~/.cache/agent-harbor/fskit_mount.current` pointer it would normally resolve
+/// is invisible to it — we resolve it here (in the executor's real `HOME`) and
+/// pin the result via `AGENTFS_FSKIT_MOUNT_POINT`, which is the highest-priority
+/// discovery source (mirrors the canonical `branch_m14_e2e` handoff test).
+fn resolve_shared_fskit_mount() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("AGENTFS_FSKIT_MOUNT_POINT") {
+        if !explicit.is_empty() {
+            return Some(PathBuf::from(explicit));
+        }
+    }
+    let home = std::env::var_os("HOME")?;
+    let cache = PathBuf::from(home).join(".cache").join("agent-harbor");
+    ah_fs_snapshots::fskit_mount_paths::resolve_current_mount_point(
+        &cache.join("fskit_mount.current"),
+        Some(&cache.join("fskit_mount")),
+        |p| p.is_dir(),
+    )
 }
 
 fn append_direct_launcher_agent_flag(extra_cli_args: &mut Vec<String>, flag: String) {
@@ -1968,6 +2011,39 @@ impl TaskExecutor {
         Ok(())
     }
 
+    /// Forward an explicit PTY resize to the running agent by sending a
+    /// `PtyResize` frame down the recorder socket. The recorder's writer half
+    /// already understands inbound `PtyResize` frames (it applies them to the
+    /// agent's remote PTY via SIGWINCH), so no daemon/recorder change is needed:
+    /// this reuses the exact same `recorder_senders` channel `inject_bytes` uses
+    /// for `InjectInput`. Only the WebUI live-terminal "resize agent to fit"
+    /// opt-in reaches here; the terminal WS never calls it automatically.
+    pub async fn inject_resize(
+        &self,
+        session_id: &str,
+        cols: u16,
+        rows: u16,
+    ) -> anyhow::Result<()> {
+        let sender = {
+            let guard = self.recorder_senders.lock().await;
+            guard.get(session_id).cloned()
+        };
+        if let Some(tx) = sender {
+            if let Err(e) = tx.send(TaskManagerMessage::PtyResize((cols, rows))) {
+                error!(
+                    "Failed to forward inject_resize to recorder for {}: {}",
+                    session_id, e
+                );
+            }
+        } else {
+            debug!(
+                "No recorder sender found for {}; inject_resize will be dropped",
+                session_id
+            );
+        }
+        Ok(())
+    }
+
     /// Subscribe to PTY backlog + live stream for a session.
     pub async fn subscribe_pty(
         &self,
@@ -2466,6 +2542,43 @@ impl TaskExecutor {
             } else {
                 "agentfs"
             };
+
+            // FSKit-selecting modes ("agentfs-fskit", or "agentfs" which resolves
+            // to FSKit on macOS) delegate `ah branch create` to the agent. Pin the
+            // shared, daemon-provisioned FSKit mount so the agent REUSES it (a
+            // handoff-able `owns_mount == false` branch) instead of creating a
+            // throwaway *owned* mount it cannot hand off across the launcher/agent
+            // process boundary — see `AgentFsProvider::release_cleanup_ownership`
+            // and `resolve_shared_fskit_mount`. Harmless for interpose (which
+            // ignores this env var), so we skip only the explicit interpose case.
+            if fs_snapshots_arg != "agentfs-interpose" {
+                match resolve_shared_fskit_mount() {
+                    Some(mount) => {
+                        env_vars.retain(|(k, _)| k != "AGENTFS_FSKIT_MOUNT_POINT");
+                        env_vars.push((
+                            "AGENTFS_FSKIT_MOUNT_POINT".to_string(),
+                            mount.to_string_lossy().into_owned(),
+                        ));
+                        info!(
+                            session_id = %session_id,
+                            mount = %mount.display(),
+                            fs_snapshots = fs_snapshots_arg,
+                            "Pinned shared FSKit mount for delegated overlay agent"
+                        );
+                    }
+                    None => {
+                        warn!(
+                            session_id = %session_id,
+                            fs_snapshots = fs_snapshots_arg,
+                            "FSKit overlay requested but no shared FSKit mount found \
+                             (provision via `just create-test-filesystems` or the \
+                             ah-fs-snapshots daemon); the agent will attempt an owned \
+                             mount and fail to hand off cleanup ownership"
+                        );
+                    }
+                }
+            }
+
             extra_cli_args.push("--fs-snapshots".to_string());
             extra_cli_args.push(fs_snapshots_arg.to_string());
             debug!(
@@ -2791,6 +2904,10 @@ impl TaskExecutor {
                 PathBuf::from("/tmp/workspace") // Fallback if session not found
             };
 
+        // Keep a copy of the workspace root for the M4 link resolver (the
+        // adapter consumes `workspace_path` below).
+        let workspace_root_for_links = workspace_path.clone();
+
         // Create a ShimEventAdapter for converting events to ObservedEventTimeline
         // The adapter accumulates events for session forking support
         let session_metadata = SessionMetadata::new(session_id.to_string(), workspace_path.clone());
@@ -2826,6 +2943,28 @@ impl TaskExecutor {
             }
         }
 
+        // M4: build the executor-side eager file-link resolver from the
+        // session's workspace. The index (basename -> paths, honoring ignore
+        // rules) is built once here (co-located with the workspace) and reused
+        // to linkify activity text as it is produced. The `ah serve` broker
+        // never resolves — this runs on the workspace-owning executor.
+        let link_resolver: Option<ah_recorder::link_resolver::LinkResolver> =
+            if workspace_root_for_links.is_dir() {
+                match ah_recorder::link_resolver::WorkspaceIndex::build(&workspace_root_for_links) {
+                    Ok(index) => Some(ah_recorder::link_resolver::LinkResolver::new(
+                        index,
+                        None,
+                        std::collections::HashSet::new(),
+                    )),
+                    Err(e) => {
+                        warn!(error = %e, "Failed to build workspace index for link resolver");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
         // Create a broadcast sender that forwards events to the session store.
         // We create a channel and spawn a task to forward received events.
         let (event_tx, mut event_rx) =
@@ -2853,6 +2992,34 @@ impl TaskExecutor {
                                     error = %e,
                                     "Failed to forward command trace event to session store"
                                 );
+                            }
+                        }
+
+                        // Path 1b (M4): eagerly scan the produced activity text
+                        // for path tokens and forward a link-span source-map
+                        // event on the same stream (persisted to events.ahr and
+                        // broadcast for SSE catch-up). Executor-side only.
+                        if let Some(resolver) = link_resolver.as_ref() {
+                            if let Some(text) = core_event_activity_text(&core_event) {
+                                let spans = resolver.resolve_activity_text(&text);
+                                if !spans.is_empty() {
+                                    let ts = ah_rest_api_contract::SessionEvent::LinkSpans(
+                                        ah_rest_api_contract::SessionLinkSpansEvent {
+                                            source: ah_rest_api_contract::SPAN_ACTIVITY,
+                                            spans,
+                                            timestamp: chrono::Utc::now().timestamp_millis() as u64,
+                                        },
+                                    );
+                                    if let Err(e) =
+                                        session_store.add_session_event(&session_id_clone, ts).await
+                                    {
+                                        debug!(
+                                            session_id = %session_id_clone,
+                                            error = %e,
+                                            "Failed to forward link-span event to session store"
+                                        );
+                                    }
+                                }
                             }
                         }
 

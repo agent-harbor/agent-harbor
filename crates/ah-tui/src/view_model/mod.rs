@@ -64,7 +64,9 @@ pub mod branch_creation_model;
 pub mod branch_selector_model;
 pub mod changes_modal;
 pub mod dashboard_model;
+pub mod domain_approval_model;
 pub mod fleet_status;
+pub mod hydration;
 pub mod input;
 pub mod plan_modal;
 pub mod repository_selector_model;
@@ -78,6 +80,7 @@ pub mod task_title;
 pub mod token_usage;
 
 // Re-export the main types
+pub use agent_session_model::AGENT_ACTIVITY_RETAIN_MAX;
 pub use agent_session_model::{AgentSessionMsg, AgentSessionViewModel};
 pub use agents_selector_model::{
     AgentSelectionViewModel, DashboardFocusState, FooterAction, ModalType, ModalViewModel,
@@ -93,9 +96,13 @@ pub use branch_selector_model::{
     BranchDisplayItem, BranchIcon, BranchSelectorViewModel, BranchSortOrder, BranchState,
 };
 pub use changes_modal::{ChangesModalRow, ChangesModalViewModel};
+pub use domain_approval_model::{DomainApprovalAction, DomainApprovalViewModel};
 pub use fleet_status::{
     FenceStateVM, FenceStatusVM, FleetInfoVM, FleetStatusViewModel, HostStatusVM, HostSummaryVM,
     OperatingSystemVM, SessionStatusVM,
+};
+pub use hydration::{
+    hydrate_activity_rows, hydrate_activity_rows_system_clock, hydrate_agent_session_view_model,
 };
 pub use plan_modal::{
     PLAN_EDITOR_TEMPLATE, PlanIterationPicker, PlanModalFocus, PlanModalViewModel,

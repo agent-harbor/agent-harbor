@@ -239,6 +239,7 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         admission: None,
         safety_controller: None,
         sudo_approvals: ah_rest_server::sudo_approvals::SudoApprovalBridge::new(),
+        domain_approvals: ah_rest_server::domain_approvals::DomainApprovalBridge::new(),
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");
@@ -529,6 +530,7 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::AgentQuestion(_) => "AgentQuestion",
         SessionEvent::Participant(_) => "Participant",
         SessionEvent::ContextInjection(_) => "ContextInjection",
+        SessionEvent::LinkSpans(_) => "LinkSpans",
     }
 }
 

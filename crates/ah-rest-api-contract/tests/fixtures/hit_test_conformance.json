@@ -1,0 +1,28 @@
+{
+  "description": "Shared cross-language hit-test conformance fixtures (M4). Both the Rust (ah-rest-api-contract) and TypeScript (webui/shared) hit-test implementations run these spans + cursor queries and must produce identical results. See specs/Public/Click-To-Open-File.md.",
+  "spans": [
+    { "kind": 1, "line": 12, "start": 5, "end": 15, "anchor_byte": 40, "targets": ["src/foo.rs"] },
+    { "kind": 1, "line": 3, "start": 0, "end": 9, "anchor_byte": 0, "targets": ["a/foo.rs", "b/foo.rs"] },
+    { "kind": 0, "line": null, "start": 4, "end": 14, "anchor_byte": 0, "targets": ["lib/bar.rs"] }
+  ],
+  "queries": [
+    { "mode": "terminal", "scroll_top": 10, "screen_row": 2, "col": 6 },
+    { "mode": "terminal", "scroll_top": 0, "screen_row": 12, "col": 14 },
+    { "mode": "terminal", "scroll_top": 5, "screen_row": 2, "col": 6 },
+    { "mode": "terminal", "scroll_top": 0, "screen_row": 3, "col": 3 },
+    { "mode": "terminal", "scroll_top": 1, "screen_row": 2, "col": 0 },
+    { "mode": "activity", "char": 4 },
+    { "mode": "activity", "char": 14 },
+    { "mode": "activity", "char": 9 }
+  ],
+  "expected": [
+    { "hit": true, "targets": ["src/foo.rs"] },
+    { "hit": true, "targets": ["src/foo.rs"] },
+    { "hit": false, "targets": [] },
+    { "hit": true, "targets": ["a/foo.rs", "b/foo.rs"] },
+    { "hit": true, "targets": ["a/foo.rs", "b/foo.rs"] },
+    { "hit": true, "targets": ["lib/bar.rs"] },
+    { "hit": false, "targets": [] },
+    { "hit": true, "targets": ["lib/bar.rs"] }
+  ]
+}

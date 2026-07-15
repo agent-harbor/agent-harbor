@@ -3003,6 +3003,16 @@ pub struct AppState {
     /// task-launch path registers a per-session registry when a task is created
     /// with an armed `[sudo]` config. Cloned cheaply (`Arc` inside).
     pub sudo_approvals: crate::sudo_approvals::SudoApprovalBridge,
+    /// process-local broker↔REST bridge for the egress (domain) broker (EG1).
+    /// Maps a `session_id` to the broker's `PendingRegistry<DomainApprovalRequest>`
+    /// (the EG0 approval seam) so the
+    /// `GET/POST /api/v1/sessions/{id}/domain-approvals` endpoints can list a
+    /// session's pending domain approvals and post a `DomainDecision` (no
+    /// credential) back to the parked broker invocation via
+    /// `PendingRegistry::resolve`. Empty by default (no broker armed); the
+    /// task-launch path registers a per-session registry when a task is created
+    /// with the egress broker armed. Cloned cheaply (`Arc` inside).
+    pub domain_approvals: crate::domain_approvals::DomainApprovalBridge,
 }
 
 /// Default branch-maintenance service used when no database is available.

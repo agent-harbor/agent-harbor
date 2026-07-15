@@ -85,4 +85,9 @@ export const isContextFilesEvent = (e) => e.type === 'context_files';
  * parked on. Distinct from an async feedback request: the agent is STOPPED.
  */
 export const isAgentQuestionEvent = (e) => e.type === 'agent_question';
+/**
+ * Type guard for LinkSpansEvent — a click-to-open source-map batch produced by
+ * the executor's eager path resolver.
+ */
+export const isLinkSpansEvent = (e) => e.type === 'link_spans';
 //# sourceMappingURL=types.js.map

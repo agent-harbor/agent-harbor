@@ -351,6 +351,8 @@ ah-local-db = { workspace = true }
 ah-manager-agent = { workspace = true }
 ah-mux-core = { workspace = true }
 ah-running-agent = { workspace = true }
+# Agent Activity UI view model + catch-up hydration (Session-Viewer-UI-Extensions M1).
+ah-tui = { workspace = true }
 ah-tui-multiplexer = { workspace = true }
 # EX4b flagship: seal the figma-pat service credential into a test vault so the
 # real `ah` launch injects it from the vault into the agent session sandbox.

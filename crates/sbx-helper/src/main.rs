@@ -148,6 +148,7 @@ async fn main() -> anyhow::Result<()> {
         egress_allowlist_hosts: vec![],
         dns_upstream: None,
         dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     // Create filesystem configuration

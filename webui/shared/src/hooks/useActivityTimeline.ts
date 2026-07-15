@@ -57,9 +57,13 @@ import {
   isOrchestrationEvent,
   isAgentQuestionEvent,
   isLogEvent,
+  isLinkSpansEvent,
+  type LinkSpansEvent,
 } from '../api.js';
 import { ActivityTimelineVM, type ActivityCard } from '../viewmodel/activity-timeline-vm.js';
 import { SubAgentCardVM } from '../viewmodel/sub-agent-card-vm.js';
+import { SPAN_ACTIVITY } from '../lib/hit-test.js';
+import { normalizeLinkSpans } from '../lib/linkify.js';
 
 // =============================================================================
 // Types
@@ -515,6 +519,56 @@ export function convertSessionEventToCard(event: SessionEvent): ActivityCard | n
   return null;
 }
 
+/**
+ * Card types that carry free-form activity text the executor's path resolver
+ * can linkify (thought text, command output). A `link_spans` event applies to
+ * the most recent such card (the resolver emits the spans immediately after the
+ * text they annotate).
+ */
+const ACTIVITY_TEXT_CARD_TYPES = new Set<ActivityCard['type']>(['thought', 'ran']);
+
+/** Whether a card carries linkable activity text (thought / command output). */
+export function isActivityTextCard(card: ActivityCard): boolean {
+  return ACTIVITY_TEXT_CARD_TYPES.has(card.type);
+}
+
+/**
+ * Merge an activity `link_spans` event onto a card's content, returning a new
+ * card with a normalized `linkSpans` array. Only `SPAN_ACTIVITY` batches apply
+ * to activity cards; terminal spans (xterm.js, M8) are ignored here.
+ */
+export function applyActivitySpansToCard(card: ActivityCard, event: LinkSpansEvent): ActivityCard {
+  const spans = normalizeLinkSpans(event.spans);
+  const content = { ...(card.content as Record<string, unknown>), linkSpans: spans };
+  return { ...card, content };
+}
+
+/**
+ * Build activity cards from an ordered event list, attaching each activity
+ * `link_spans` event to the most recently produced activity-text card. Used for
+ * batch hydration (initial REST events / catch-up) and the test utilities so
+ * the linkification is identical to the live SSE path.
+ */
+export function buildCardsWithLinkSpans(events: SessionEvent[]): ActivityCard[] {
+  const cards: ActivityCard[] = [];
+  let lastActivityIndex = -1;
+  for (const event of events) {
+    if (isLinkSpansEvent(event)) {
+      if (event.source === SPAN_ACTIVITY && lastActivityIndex >= 0) {
+        cards[lastActivityIndex] = applyActivitySpansToCard(cards[lastActivityIndex]!, event);
+      }
+      continue;
+    }
+    const card = convertSessionEventToCard(event);
+    if (!card) continue;
+    cards.push(card);
+    if (isActivityTextCard(card)) {
+      lastActivityIndex = cards.length - 1;
+    }
+  }
+  return cards;
+}
+
 // =============================================================================
 // Hook Implementation
 // =============================================================================
@@ -579,6 +633,23 @@ export function useActivityTimeline(
   const hydratedInitialEventKeys = new Set<string>();
   const renderedCardKeys = new Set<string>();
 
+  // The id of the most recent activity-text card (thought / command output).
+  // A `link_spans` event applies to this card (the resolver emits spans right
+  // after the text they annotate).
+  let lastActivityCardId: string | null = null;
+
+  /**
+   * Attach an activity `link_spans` event to the most recent activity-text
+   * card, re-rendering it with the resolved links. Returns true if applied.
+   */
+  function applyLinkSpansEvent(event: LinkSpansEvent): boolean {
+    if (event.source !== SPAN_ACTIVITY || lastActivityCardId === null) return false;
+    const card = timelineVM.getCard(lastActivityCardId);
+    if (!card) return false;
+    timelineVM.updateCard(applyActivitySpansToCard(card, event));
+    return true;
+  }
+
   /**
    * Trigger a reactive update.
    */
@@ -600,6 +671,9 @@ export function useActivityTimeline(
     if (renderedCardKeys.has(key)) return false;
     renderedCardKeys.add(key);
     timelineVM.addCard(card);
+    if (isActivityTextCard(card)) {
+      lastActivityCardId = card.id;
+    }
     return true;
   }
 
@@ -611,6 +685,11 @@ export function useActivityTimeline(
       const key = eventKey(event);
       if (hydratedInitialEventKeys.has(key)) continue;
       hydratedInitialEventKeys.add(key);
+
+      if (isLinkSpansEvent(event)) {
+        if (applyLinkSpansEvent(event)) changed = true;
+        continue;
+      }
 
       const card = convertSessionEventToCard(event);
       if (card && addCardIfNew(card)) {
@@ -648,6 +727,16 @@ export function useActivityTimeline(
       // Status events might indicate session completion/failure
       // which could be used to update UI state
       triggerUpdate();
+      return;
+    }
+
+    // Click-to-open source map: attach the resolved link spans to the most
+    // recent activity-text card so its detected paths render as links.
+    if (isLinkSpansEvent(event)) {
+      if (applyLinkSpansEvent(event)) {
+        triggerUpdate();
+      }
+      resetConnectionCheck();
       return;
     }
 
@@ -836,11 +925,8 @@ export function useActivityTimeline(
 export function createTimelineFromEvents(events: SessionEvent[]): ActivityTimelineVM {
   const vm = new ActivityTimelineVM({});
 
-  for (const event of events) {
-    const card = convertSessionEventToCard(event);
-    if (card) {
-      vm.addCard(card);
-    }
+  for (const card of buildCardsWithLinkSpans(events)) {
+    vm.addCard(card);
   }
 
   return vm;
@@ -852,7 +938,5 @@ export function createTimelineFromEvents(events: SessionEvent[]): ActivityTimeli
  * Filters out events that don't map to cards.
  */
 export function convertEventsToCards(events: SessionEvent[]): ActivityCard[] {
-  return events
-    .map(convertSessionEventToCard)
-    .filter((card): card is ActivityCard => card !== null);
+  return buildCardsWithLinkSpans(events);
 }

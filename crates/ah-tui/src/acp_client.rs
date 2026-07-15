@@ -2439,6 +2439,18 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
             // broker is armed (M3 `ArmedBroker`); the ACP replay/viewer path
             // does not arm a broker, so no registry is provided here.
             sudo_registry: None,
+            // EG1 egress (domain) approval bridge is wired by the launch path
+            // when the egress broker is armed; the ACP replay/viewer path does
+            // not arm a broker, so no registry is provided here (mirrors sudo).
+            domain_registry: None,
+            // The ACP interactive path is structured-only (no recorded PTY
+            // stream), so the co-owned native SessionViewer starts empty; it
+            // still remains reachable at runtime via the F4 toggle (M2).
+            native_terminal_seed: None,
+            initial_active: crate::switchable::ActiveUi::Activity,
+            // The ACP interactive path has no workspace-scanned link spans.
+            terminal_link_spans: Vec::new(),
+            workspace_root: None,
         })
     } else {
         None

@@ -821,7 +821,8 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::SessionLeadershipMigrated(_)
         | SessionEvent::AgentQuestion(_)
         | SessionEvent::Participant(_)
-        | SessionEvent::ContextInjection(_) => None,
+        | SessionEvent::ContextInjection(_)
+        | SessionEvent::LinkSpans(_) => None,
     }
 }
 

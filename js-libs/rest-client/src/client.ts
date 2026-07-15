@@ -137,6 +137,9 @@ import type {
   ResearchThreadsResponse,
   ResolveSudoApprovalRequest,
   ResolveSudoApprovalResponse,
+  DomainApprovalListResponse,
+  ResolveDomainApprovalRequest,
+  ResolveDomainApprovalResponse,
   AgentQuestionAnswer,
   RespondToFeedbackRequest,
   RespondToFeedbackResponse,
@@ -1310,6 +1313,32 @@ export class ApiClient {
    */
   getSessionEventsUrl(id: string): string {
     return `${this.baseUrl}/sessions/${id}/events`;
+  }
+
+  /**
+   * Builds the absolute `ws(s)://` URL for the live-terminal WebSocket
+   * (`GET /api/v1/sessions/{id}/terminal`, M8). The WebUI xterm.js panel opens
+   * this socket to stream PTY output and forward keystrokes/resize.
+   *
+   * When `observer` is set the connection is read-only (output only; the server
+   * drops its input). The base URL may be relative (`/api/v1`) in the browser,
+   * so it is resolved against `window.location` and the scheme upgraded to
+   * `ws`/`wss`.
+   */
+  getSessionTerminalWsUrl(id: string, opts?: { observer?: boolean }): string {
+    const path = `${this.baseUrl}/sessions/${encodeURIComponent(id)}/terminal`;
+    const query = opts?.observer ? '?mode=observer' : '';
+    // Absolute base URL: swap http(s) -> ws(s) directly.
+    if (/^https?:\/\//i.test(this.baseUrl)) {
+      return `${path.replace(/^http/i, 'ws')}${query}`;
+    }
+    // Relative base URL (browser same-origin): resolve against the page origin.
+    if (typeof window !== 'undefined' && window.location) {
+      const origin = window.location.origin.replace(/^http/i, 'ws');
+      const rel = path.startsWith('/') ? path : `/${path}`;
+      return `${origin}${rel}${query}`;
+    }
+    return `${path}${query}`;
   }
 
   /**
@@ -4488,6 +4517,47 @@ export class ApiClient {
     request: ResolveSudoApprovalRequest,
   ): Promise<ResolveSudoApprovalResponse> {
     return this.request(`/sessions/${sessionId}/sudo-approvals/${requestId}/decision`, {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
+  }
+
+  // ===========================================================================
+  // Egress (Domain) Broker Approvals (EG1 — Configurable Egress Broker)
+  // ===========================================================================
+
+  /**
+   * Lists pending domain approvals for a session.
+   *
+   * Backed by the egress broker's in-process `PendingRegistry` via
+   * `GET /api/v1/sessions/{id}/domain-approvals`. Returns an empty list when no
+   * broker is armed for the session.
+   *
+   * @param sessionId - Session ID
+   * @returns Pending domain approvals (ordered by request id)
+   */
+  async listDomainApprovals(sessionId: string): Promise<DomainApprovalListResponse> {
+    return this.request(`/sessions/${sessionId}/domain-approvals`);
+  }
+
+  /**
+   * Resolves a pending domain approval with a decision.
+   *
+   * Posts to `POST /api/v1/sessions/{id}/domain-approvals/{rid}/decision`,
+   * unblocking the parked broker invocation. A domain grant carries no
+   * credential (contrast {@link resolveSudoApproval}).
+   *
+   * @param sessionId - Session ID
+   * @param requestId - Broker-assigned approval request id
+   * @param request - The decision to apply
+   * @returns Whether the pending request was found and resolved
+   */
+  async resolveDomainApproval(
+    sessionId: string,
+    requestId: number,
+    request: ResolveDomainApprovalRequest,
+  ): Promise<ResolveDomainApprovalResponse> {
+    return this.request(`/sessions/${sessionId}/domain-approvals/${requestId}/decision`, {
       method: 'POST',
       body: JSON.stringify(request),
     });

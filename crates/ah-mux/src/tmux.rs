@@ -309,6 +309,7 @@ fn tmux_remain_on_exit_command(cmd: &str) -> String {
     format!("tmux set-option -p remain-on-exit on; {}", cmd)
 }
 
+#[cfg(not(windows))]
 fn tmux_command_timeout() -> Duration {
     std::env::var("AH_TMUX_COMMAND_TIMEOUT_SECS")
         .ok()
