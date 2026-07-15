@@ -112,6 +112,19 @@ pub mod elf_loader;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use elf_loader::{LoadedImage, RelocStats, inject_runtime, spawn_and_inject};
 
+/// SBI-A3 aarch64 sibling of [`elf_loader`]: parse an injectable freestanding
+/// aarch64 `.so`, map + relocate it (`R_AARCH64_RELATIVE/GLOB_DAT/JUMP_SLOT/
+/// ABS64/TLS_TPREL64`) into a tracee, set up variant-1 initial-exec TLS
+/// (`tpidr_el0` → 2-word TCB, module block above it, positive TPREL offsets),
+/// and run its `DT_INIT_ARRAY` via the driver's `brk #0` landing trap. Mapped to
+/// the `elf_loader` path so the rest of the crate is arch-agnostic.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[path = "elf_loader_aarch64.rs"]
+pub mod elf_loader;
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub use elf_loader::{LoadedImage, RelocStats, inject_runtime, spawn_and_inject};
+
 /// SBI-M4a external ptrace execve-supervisor: stay attached as the tracer of a
 /// static (LD_PRELOAD-immune) target and rewrite `execve`/`execveat` to a
 /// substitute image per a pluggable policy.
