@@ -320,10 +320,10 @@ impl Worker {
             }
 
             FsOperation::Chmod { path, mode } => {
-                let full_path = self.resolve_path(path);
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
+                    let full_path = self.resolve_path(path);
                     let permissions = fs::Permissions::from_mode(*mode);
                     fs::set_permissions(&full_path, permissions).with_context(|| {
                         format!("failed to chmod {:?} to {:o}", full_path, mode)
@@ -331,6 +331,7 @@ impl Worker {
                 }
                 #[cfg(not(unix))]
                 {
+                    let _ = (path, mode);
                     anyhow::bail!("chmod not supported on non-Unix platforms");
                 }
             }
@@ -347,11 +348,11 @@ impl Worker {
             }
 
             FsOperation::Symlink { target, link } => {
-                let target_path = self.resolve_path(target);
-                let link_path = self.resolve_path(link);
-                self.ensure_parent_dir(&link_path)?;
                 #[cfg(unix)]
                 {
+                    let target_path = self.resolve_path(target);
+                    let link_path = self.resolve_path(link);
+                    self.ensure_parent_dir(&link_path)?;
                     std::os::unix::fs::symlink(&target_path, &link_path).with_context(|| {
                         format!(
                             "failed to create symlink {:?} -> {:?}",
@@ -361,6 +362,7 @@ impl Worker {
                 }
                 #[cfg(not(unix))]
                 {
+                    let _ = (target, link);
                     anyhow::bail!("symlink not supported on non-Unix platforms");
                 }
             }

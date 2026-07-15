@@ -987,26 +987,23 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    // Only called from `#[cfg(unix)]` tests below (the sun_path length
+    // constraint the fn asserts is unix-specific), so gate the whole helper
+    // on unix and drop the never-reached non-unix branch that used to live
+    // inside the body.
+    #[cfg(unix)]
     fn test_socket_tempdir() -> tempfile::TempDir {
-        #[cfg(unix)]
-        {
-            let temp_dir = tempfile::Builder::new()
-                .prefix("ahte-")
-                .tempdir_in("/tmp")
-                .expect("Failed to create short socket temp dir");
-            let example_socket = temp_dir.path().join("00000000-0000-0000-0000-000000000000.sock");
-            assert!(
-                example_socket.to_string_lossy().len() < 100,
-                "test socket path must fit Unix sun_path: {}",
-                example_socket.display()
-            );
-            temp_dir
-        }
-
-        #[cfg(not(unix))]
-        {
-            tempfile::TempDir::new().expect("Failed to create temp dir")
-        }
+        let temp_dir = tempfile::Builder::new()
+            .prefix("ahte-")
+            .tempdir_in("/tmp")
+            .expect("Failed to create short socket temp dir");
+        let example_socket = temp_dir.path().join("00000000-0000-0000-0000-000000000000.sock");
+        assert!(
+            example_socket.to_string_lossy().len() < 100,
+            "test socket path must fit Unix sun_path: {}",
+            example_socket.display()
+        );
+        temp_dir
     }
 
     /// Verifies default config has expected PTY size and limits.

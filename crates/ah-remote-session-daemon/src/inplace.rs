@@ -38,7 +38,11 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read as _, Write as _};
+// `Write` is used by `handle_inplace_fs_request` on both platforms
+// (it calls `File::flush()`). `Read` is only used by the unix serve-loop.
+#[cfg(unix)]
+use std::io::Read as _;
+use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -48,7 +52,10 @@ use std::os::unix::fs::FileExt;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 
-use agentfs_proto::messages::{FsDirEntry, FsRequest, FsResponse, Request, Response};
+use agentfs_proto::messages::{FsDirEntry, FsRequest, FsResponse};
+// `Request` and `Response` are only used from the unix-side serve loop.
+#[cfg(unix)]
+use agentfs_proto::messages::{Request, Response};
 
 const COMPONENT: &str = "ah-remote-session-daemon::inplace";
 

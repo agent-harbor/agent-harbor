@@ -3468,8 +3468,12 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::io::Write as _;
+    // `StdCommand` (line 4242) and `Instant` (line 3725) are only used
+    // by `#[cfg(unix)]` tests below.
+    #[cfg(unix)]
     use std::process::Command as StdCommand;
     use std::process::Stdio;
+    #[cfg(unix)]
     use std::time::Instant;
     use tokio::process::Command;
     use tokio_util::codec::FramedWrite;
