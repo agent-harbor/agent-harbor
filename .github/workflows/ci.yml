@@ -131,6 +131,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v5
+        with:
+          submodules: recursive
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -148,7 +150,7 @@ jobs:
 
       - name: Run sandbox-fs tests to fail-fast check the CI runner permissions (Linux)
         if: matrix.shard == 1 && matrix.name == 'x86_64-linux'
-        run: cargo test -p sandbox-fs
+        run: just test-rust-package-focused sandbox-fs
 
       - name: Check compilation
         if: matrix.shard == 1
