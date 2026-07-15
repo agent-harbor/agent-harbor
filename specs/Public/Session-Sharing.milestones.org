@@ -2,11 +2,11 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: All milestones M0–M11 are landed; M11 (the final one) draws the OSS/commercial boundary and closes the initiative on the open-source side. Remaining work is commercial-package only (metering backend, enforced-SSO enforcement, per-tenant share_policy overlay — see M11 Outstanding Tasks) plus the pre-existing partial items in M5/M6.
+  :next_steps: All milestones M0–M11 are implemented and committed. The OSS session-sharing product is functional end-to-end. Tracked follow-ups (see each milestone's Outstanding Tasks): integrations with separate unbuilt subsystems — the .ah/org/ org-context grant parser + escalation and the answering-policy/autonomy engine (M3, M9 consume them as frameworks); M11 commercial-package backends (concurrent-viewer/driver metering, enforced-SSO enforcement, per-tenant share_policy overlay); and minor polish (M4 completed-view per-endpoint redaction + seek control; M7 scenario-harness driving of the share/roster events).
   :last_updated: 2026-07-15
   :current_milestone: M11
-  :executive_summary: Deliver attributed multi-participant messages into a single session, then build read-only, moderated, and collaborative session sharing on top via permalinks.
-  :status: planned
+  :executive_summary: Attributed multi-participant messaging plus read-only, moderated, and collaborative session sharing via permalinks — implemented across M0–M11; M3/M4/M7 carry tracked follow-ups to separate/commercial subsystems.
+  :status: partially_completed
   :END:
 
 * Introduction
