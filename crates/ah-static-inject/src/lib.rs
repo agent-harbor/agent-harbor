@@ -171,6 +171,16 @@ pub use hybrid::{
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod notifier;
 
+/// SBI-A5c-2 aarch64 sibling of [`notifier`]: the external USER_NOTIF notifier
+/// for the aarch64 hybrid backstop. Same mechanism (receive the listener fd via
+/// `SCM_RIGHTS`, service `SECCOMP_IOCTL_NOTIF_RECV`, `PTRACE_SEIZE` the missed
+/// thread and REWRITE it) with the A64 register file (`GETREGSET`/`NT_PRSTATUS`,
+/// nr in `regs[8]`, args `regs[0..6]`, `pc`/`sp`) and the `svc #0; ret` gadget.
+/// Mapped to the `notifier` path so the rest of the crate is arch-agnostic.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[path = "notifier_aarch64.rs"]
+pub mod notifier;
+
 /// SBI-H4 hybrid launcher: the production inject → scan+patch → arm backstop →
 /// DETACH sequence (parallel to [`ExecSupervisor`]) plus the thin external
 /// missed-exec notifier. Behind the hidden `ah agent static-hybrid` subcommand.

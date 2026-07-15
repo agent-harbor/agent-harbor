@@ -168,12 +168,55 @@
       ~cargo build -p ah-static-inject~ clean. NOTE: this proves the FILE redirect
       + byte-forwarding path only; the H5 connect-redirect policy and the external
       USER_NOTIF notifier (F2/F3) remain x86_64-only.
+    - SBI-A5c-2 (external USER_NOTIF notifier — F3 missed-exec REWRITE + F2
+      missed-openat REDIRECT, GREEN on aarch64 HW): the external notifier that
+      services a scan-MISSED exec/openat routed to ~SECCOMP_RET_USER_NOTIF~ is
+      A64-ported to ~src/notifier_aarch64.rs~ (a SEPARATE file mapped to the
+      ~notifier~ module path so ~src/notifier.rs~ / the x86_64 build stays
+      byte-identical; gated in ~lib.rs~ for aarch64). Mechanism mirrors x86_64
+      exactly, only the register/gadget details change: it receives the seccomp
+      listener fd via ~SCM_RIGHTS~ (the ~h3_backstop_aarch64.c~ export the A5b
+      shim already carries), services ~SECCOMP_IOCTL_NOTIF_RECV~, validates the id
+      (~NOTIF_ID_VALID~, TOCTOU), and for a routable missed exec ~PTRACE_SEIZE~ +
+      ~INTERRUPT~ + ~GETREGSET(NT_PRSTATUS)~ the blocked thread, stages the Route
+      argv below ~sp~, sets ~regs[8]~=execve(221)/~regs[0]~=path/~regs[1]~=argv/
+      ~regs[2]~=envp and redirects ~pc~ to an allowlisted ~svc #0; ret~ gadget
+      (~01 00 00 d4  c0 03 5f d6~, scanned in the shim ~.text~ — the A64 analogue
+      of the x86_64 ~0f 05 c3~ ~syscall;ret~), then ~SETREGSET~ + CANCEL the
+      original notified execve so the rewritten exec runs UN-FILTERED. F2 missed
+      openat redirect reuses the arch-agnostic ~SECCOMP_IOCTL_NOTIF_ADDFD~
+      (~FLAG_SEND~) path unchanged. Proven end-to-end on static-pie aarch64 musl
+      fixtures, POST-DETACH with NO tracer, by ~tests/hybrid_notifier_aarch64.rs~
+      (aarch64 sibling of ~hybrid_backstop.rs~'s F3/F2 notifier proofs): F3 — a
+      DELIBERATELY-UNPATCHED ~movz x8,#221; svc #0~ execve is caught by the
+      seccomp→USER_NOTIF path and the notifier REWRITES it to
+      ~ROUTED agent record --passthrough --cmd /bin/echo EXECED --session-socket …
+      -- /bin/echo EXECED~ (the stub-ah ran; the literal ~echo EXECED~ did NOT run
+      as itself; ~routed=1~; child exit 0); F2 — a missed write-intent openat under
+      the interpose prefix is REDIRECTED via ADDFD so ~HELLO~ lands at the redirect
+      target and the original prefix path is ABSENT (~routed=1~; child exit 0).
+      ONE aarch64-specific robustness fix vs. the x86_64 loop: on this kernel
+      (6.8.0) a blocked ~NOTIF_RECV~ is NOT woken when the sole tracee becomes an
+      UNREAPED ZOMBIE (the zombie still pins the filter, and the notifier owns the
+      reap → a bare blocking RECV DEADLOCKS), so the aarch64 notifier POLLs the
+      listener fd with a short timeout and ~WNOHANG~-reaps the agent between polls
+      (reaping the zombie releases the filter and ends the loop). Confined to the
+      aarch64 file; no assertion weakened, no ~#[ignore]~. Full aarch64 suite green
+      in the VM: lib 28 passed; hybrid-notifier 2; hybrid-h5-interpose 1;
+      hybrid-backstop 1; hybrid-exec-route 1; inject-shim/target aarch64 2+1;
+      0 failed, 0 ignored; ~cargo build -p ah-static-inject~ clean; the ~build.rs~
+      aarch64 hybrid shim stays ~0 DT_NEEDED~ / 0 undefined dynsyms with
+      ~h3_backstop_aarch64.c~ folded in. NOTE: this proves the notifier F3/F2
+      rewrite half via the dedicated test (as x86_64 does); the single-pass
+      ~hybrid_launcher~ orchestration + the H5 connect-redirect notifier remain
+      x86_64-only.
     - [ ] Un-skip the FULL ~ah-static-inject~ suite on aarch64 with the seccomp
       backstop armed (inject → scan ~svc~ → patch → ARM → detach → in-tracee
       route + missed-site notifier); ~just check-static-shim~ stays ~0 DT_NEEDED~.
-      (Exec-route + in-process seccomp/SIGSYS backstop halves are DONE — see the
-      A5a + A5b entries above; the external USER_NOTIF missed-site NOTIFIER half
-      still needs the H3 notifier A64 port.)
+      (Exec-route + in-process seccomp/SIGSYS backstop + the external USER_NOTIF
+      missed-exec/missed-openat NOTIFIER halves are DONE — see the A5a + A5b +
+      A5c-2 entries above; what remains is folding them into a single ~hybrid_launcher~
+      pass on aarch64, still x86_64-only.)
     - [ ] Run the ~remote_agent_matrix~ static-hybrid cells on an ARM64 runner.
     - Hand-off: point an agent on an ARM64 Linux host at this milestone; sequence mirrors x86_64 (H1→H2→H3→H4; F1/F2/F3 are mostly arch-agnostic once GETREGSET lands). ARM64 infra exists (an aarch64-linux portable daemon is bundled).
 
