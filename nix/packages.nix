@@ -23,6 +23,7 @@
           "/lib/ld-linux-aarch64.so.1"
         else
           "/lib64/ld-linux-x86-64.so.2";
+      remoteSessionDaemonArtifact = "ah-remote-session-daemon-${pkgs.stdenv.hostPlatform.system}";
 
       # doc2dash: Python tool for converting Sphinx/intersphinx docs to Dash/Zeal docsets
       # Not available in nixpkgs; packaged from PyPI for Local-Docs milestone M1.
@@ -483,11 +484,11 @@
         # `ah ssh <user@host>` can provision a daemon that actually execs on a
         # stock (non-Nix) remote. The bundled artifact is named by the target
         # triple the remote probe selects (`ah-remote-session-daemon-<arch>-<os>`,
-        # see crates/ah-remote-session/src/probe.rs). Only x86_64-linux is
-        # bundled today; other arches use the on-target `--daemon-url` download
-        # path (aarch64-linux is a follow-up). The default (glibc) daemon build is
-        # dynamically linked against the Nix ld-linux and cannot exec on a stock
-        # remote, which is exactly the gap this closes.
+        # see crates/ah-remote-session/src/probe.rs). Each Linux package bundles
+        # the daemon built for its own host platform, so an aarch64 image never
+        # carries or advertises the x86_64 artifact. The default (glibc) daemon
+        # build is dynamically linked against the Nix ld-linux and cannot exec
+        # on a stock remote, which is exactly the gap this closes.
         postInstall = ''
           wrapProgram $out/bin/ah --set-default AH_SANDBOX_TOOLS_DIR ${sandbox-tools}
         ''
@@ -499,9 +500,13 @@
         + pkgs.lib.optionalString (isLinux && isx86_64) ''
           mkdir -p $out/libexec/agent-harbor
           cp ${ah-remote-session-daemon-musl}/bin/ah-remote-session-daemon \
-            $out/libexec/agent-harbor/ah-remote-session-daemon-x86_64-linux
-          chmod 0755 $out/libexec/agent-harbor/ah-remote-session-daemon-x86_64-linux
+            $out/libexec/agent-harbor/${remoteSessionDaemonArtifact}
+          chmod 0755 $out/libexec/agent-harbor/${remoteSessionDaemonArtifact}
         '';
+        passthru = pkgs.lib.optionalAttrs isLinux {
+          remoteSessionDaemon = ah-remote-session-daemon-musl;
+          inherit remoteSessionDaemonArtifact;
+        };
         meta = with pkgs.lib; {
           description = "Agent Harbor CLI";
           license = licenses.mit;
@@ -1750,8 +1755,9 @@
           ];
           doCheck = false;
 
-          # Force static linking
-          CARGO_BUILD_TARGET = "x86_64-unknown-linux-musl";
+          # pkgsStatic's host platform supplies the architecture-specific musl
+          # Rust target (x86_64-unknown-linux-musl or aarch64-unknown-linux-musl).
+          CARGO_BUILD_TARGET = staticPkgs.stdenv.hostPlatform.rust.rustcTarget;
           CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=-static";
 
           nativeBuildInputs = with staticPkgs; [
@@ -1763,7 +1769,10 @@
           meta = with pkgs.lib; {
             description = "Agent Harbor remote-session daemon (musl static build)";
             license = licenses.agpl3Only;
-            platforms = [ "x86_64-linux" ];
+            platforms = [
+              "x86_64-linux"
+              "aarch64-linux"
+            ];
           };
         };
 

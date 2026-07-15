@@ -3872,6 +3872,113 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
 }
 
 #[test]
+fn nixos_aarch64_base_embeds_aarch64_remote_session_daemon() {
+    let repo = repo_root();
+    let output = Command::new("nix")
+        .arg("eval")
+        .arg("--json")
+        .arg("--apply")
+        .arg(
+            r#"cfg:
+let
+  ahPackages = builtins.filter
+    (package: package ? remoteSessionDaemon && package ? remoteSessionDaemonArtifact)
+    cfg.environment.systemPackages;
+  ah =
+    if
+      ahPackages != [ ]
+      && builtins.all
+        (package: package.outPath == (builtins.head ahPackages).outPath)
+        ahPackages
+    then
+      builtins.head ahPackages
+    else
+      throw "expected one distinct Agent Harbor package with a bundled remote-session daemon";
+  daemon = ah.remoteSessionDaemon;
+in
+{
+  toplevelDrv = cfg.system.build.toplevel.drvPath;
+  ahSystem = ah.stdenv.hostPlatform.system;
+  artifact = ah.remoteSessionDaemonArtifact;
+  daemonSystem = daemon.stdenv.hostPlatform.system;
+  daemonRustTarget = daemon.CARGO_BUILD_TARGET;
+  daemonOutPath = daemon.outPath;
+  ahPostInstall = ah.postInstall;
+}"#,
+        )
+        .arg(".#nixosConfigurations.ah-linux-nixos-base-aarch64-linux.config")
+        .current_dir(&repo)
+        .output()
+        .expect("run nix eval for ah-linux-nixos-base-aarch64-linux daemon bundle");
+    let log = write_test_log(
+        "nixos_aarch64_base_embeds_aarch64_remote_session_daemon",
+        &output,
+    );
+
+    if !output.status.success() {
+        panic!(
+            "aarch64 NixOS base daemon bundle failed to evaluate; full output written to {}",
+            log.display()
+        );
+    }
+
+    let evaluated: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "nix eval output is not JSON ({error}); see {}",
+                log.display()
+            )
+        });
+    assert_eq!(
+        evaluated["ahSystem"],
+        "aarch64-linux",
+        "the aarch64 NixOS base must install an aarch64 ah package; see {}",
+        log.display()
+    );
+    assert_eq!(
+        evaluated["artifact"],
+        "ah-remote-session-daemon-aarch64-linux",
+        "the bundled filename must match the remote platform probe contract; see {}",
+        log.display()
+    );
+    assert_eq!(
+        evaluated["daemonSystem"],
+        "aarch64-linux",
+        "the bundled daemon derivation must target the aarch64 guest platform; see {}",
+        log.display()
+    );
+    assert_eq!(
+        evaluated["daemonRustTarget"],
+        "aarch64-unknown-linux-musl",
+        "the bundled daemon must compile for the aarch64 musl target; see {}",
+        log.display()
+    );
+
+    let toplevel_drv =
+        evaluated["toplevelDrv"].as_str().expect("evaluated toplevelDrv is a string");
+    assert!(
+        toplevel_drv.ends_with(".drv"),
+        "the production NixOS toplevel must evaluate to a derivation; got {toplevel_drv:?}; see {}",
+        log.display()
+    );
+    let daemon_out_path = evaluated["daemonOutPath"]
+        .as_str()
+        .expect("evaluated daemonOutPath is a string");
+    let post_install = evaluated["ahPostInstall"]
+        .as_str()
+        .expect("evaluated ahPostInstall is a string");
+    let bundled_daemon_path = "$out/libexec/agent-harbor/ah-remote-session-daemon-aarch64-linux";
+    assert!(
+        post_install.contains(&format!(
+            "cp {daemon_out_path}/bin/ah-remote-session-daemon"
+        )) && post_install.contains(bundled_daemon_path)
+            && post_install.contains(&format!("chmod 0755 {bundled_daemon_path}")),
+        "the ah package installed in the aarch64 image must copy its aarch64 daemon into the probe-visible libexec path; see {}",
+        log.display()
+    );
+}
+
+#[test]
 fn nixos_qemu_base_evaluates_enrollment_daemon_runtime_path() {
     let repo = repo_root();
     let output = Command::new("nix")
