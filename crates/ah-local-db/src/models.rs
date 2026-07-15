@@ -2393,6 +2393,400 @@ impl<'a> FeedbackRequestStore<'a> {
 }
 
 // =============================================================================
+// Login Request Types (Interactive-Login-Requests M0)
+// =============================================================================
+
+/// Status of a login request in its lifecycle.
+///
+/// Mirrors [`FeedbackStatus`] with `Answered` replaced by `Completed`
+/// (Interactive-Login-Requests.md §"Lifecycle and data model"). A login request
+/// is `Pending` while its browser surface is alive and the requester is blocked,
+/// and resolves to exactly one of the three terminal states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LoginStatus {
+    /// Login is needed and not yet completed.
+    Pending,
+    /// An authenticated session was observed (or the user confirmed).
+    Completed,
+    /// A generous keep-alive elapsed or an explicit outer bound was reached.
+    Expired,
+    /// The requester died, or the user cancelled from the card.
+    Withdrawn,
+}
+
+impl std::fmt::Display for LoginStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoginStatus::Pending => write!(f, "pending"),
+            LoginStatus::Completed => write!(f, "completed"),
+            LoginStatus::Expired => write!(f, "expired"),
+            LoginStatus::Withdrawn => write!(f, "withdrawn"),
+        }
+    }
+}
+
+impl FromStr for LoginStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "pending" => Ok(LoginStatus::Pending),
+            "completed" => Ok(LoginStatus::Completed),
+            "expired" => Ok(LoginStatus::Expired),
+            "withdrawn" => Ok(LoginStatus::Withdrawn),
+            _ => Err(format!("Unknown login status: {}", s)),
+        }
+    }
+}
+
+/// Unique identifier for a login request in the database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LoginRequestId(pub i64);
+
+impl std::fmt::Display for LoginRequestId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Database model for login requests.
+///
+/// A LoginRequestRecord is a top-level durable resource, optionally linked to a
+/// task and/or session. Unlike feedback (which is task-centric), a login request
+/// is addressable WITHOUT a task or session so a bare `ah ask` can raise and
+/// block on one.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoginRequestRecord {
+    /// Unique identifier for this login request.
+    pub id: LoginRequestId,
+    /// Target chat service (`chatgpt` / `gemini` / `claude` / …).
+    pub provider: String,
+    /// Current status of this login request.
+    pub status: LoginStatus,
+    /// Optional owning task (absent for a bare `ah ask`).
+    pub task_id: Option<String>,
+    /// Optional parked session to resume through `Session::deliver`.
+    pub session_id: Option<String>,
+    /// Identity permitted to drive the surface (placeholder in M0).
+    pub owner: Option<String>,
+    /// Surface descriptor (placeholder in M0).
+    pub surface: Option<String>,
+    /// The managed automation profile the login must land in.
+    pub profile_path: String,
+    /// Timestamp when this request was created (ISO 8601 format).
+    pub created_at: String,
+    /// Timestamp when this request reached a terminal state (ISO 8601 format).
+    pub completed_at: Option<String>,
+    /// Optional generous outer bound (ISO 8601 format).
+    pub expires_at: Option<String>,
+}
+
+impl LoginRequestRecord {
+    /// Check if the login request is in a terminal state.
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self.status,
+            LoginStatus::Completed | LoginStatus::Expired | LoginStatus::Withdrawn
+        )
+    }
+
+    /// Check if the login request is still pending.
+    pub fn is_pending(&self) -> bool {
+        matches!(self.status, LoginStatus::Pending)
+    }
+}
+
+/// Parameters for creating a new login request.
+#[derive(Debug, Clone)]
+pub struct CreateLoginRequestParams {
+    /// Target chat service.
+    pub provider: String,
+    /// Optional owning task.
+    pub task_id: Option<String>,
+    /// Optional parked session.
+    pub session_id: Option<String>,
+    /// Identity permitted to drive the surface (placeholder in M0).
+    pub owner: Option<String>,
+    /// Surface descriptor (placeholder in M0).
+    pub surface: Option<String>,
+    /// The managed automation profile the login must land in.
+    pub profile_path: String,
+    /// Optional generous outer bound.
+    pub expires_at: Option<String>,
+}
+
+/// Filter options for listing login requests.
+#[derive(Debug, Clone, Default)]
+pub struct LoginRequestFilter {
+    /// Filter by task ID.
+    pub task_id: Option<String>,
+    /// Filter by session ID.
+    pub session_id: Option<String>,
+    /// Filter by provider.
+    pub provider: Option<String>,
+    /// Filter by status.
+    pub status: Option<LoginStatus>,
+    /// Maximum number of results to return.
+    pub limit: Option<i64>,
+    /// Number of results to skip (for pagination).
+    pub offset: Option<i64>,
+}
+
+// =============================================================================
+// Login Request Store
+// =============================================================================
+
+/// Database operations for login requests.
+///
+/// Provides create / get / list / transition operations for LoginRequestRecord
+/// entities, tenant-scoped exactly like [`FeedbackRequestStore`]. A login
+/// request is a top-level durable resource addressable without a task or
+/// session.
+pub struct LoginRequestStore<'a> {
+    pool: &'a AnyPool,
+    tenant: &'a crate::tenant::TenantContext,
+}
+
+impl<'a> LoginRequestStore<'a> {
+    /// Create a new LoginRequestStore with the given database pool and tenant context.
+    ///
+    /// All operations are automatically scoped to the tenant in the context.
+    pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
+        Self { pool, tenant }
+    }
+
+    /// Create a new login request and return the created record.
+    pub async fn create(
+        &self,
+        params: &CreateLoginRequestParams,
+    ) -> crate::Result<LoginRequestRecord> {
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+
+        let row = sqlx::query(
+            r#"
+            INSERT INTO login_requests (
+                tenant_id, provider, status, task_id, session_id,
+                owner, surface, profile_path, created_at, completed_at, expires_at
+            )
+            VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, NULL, ?)
+            RETURNING id, provider, status, task_id, session_id,
+                      owner, surface, profile_path, created_at, completed_at, expires_at
+            "#,
+        )
+        .bind(self.tenant.tenant_id().as_str())
+        .bind(&params.provider)
+        .bind(&params.task_id)
+        .bind(&params.session_id)
+        .bind(&params.owner)
+        .bind(&params.surface)
+        .bind(&params.profile_path)
+        .bind(&now)
+        .bind(&params.expires_at)
+        .fetch_one(self.pool)
+        .await?;
+
+        Self::map_row(&row)
+    }
+
+    /// Get a login request by its ID (scoped to the current tenant).
+    pub async fn get(&self, id: LoginRequestId) -> crate::Result<Option<LoginRequestRecord>> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, provider, status, task_id, session_id,
+                   owner, surface, profile_path, created_at, completed_at, expires_at
+            FROM login_requests WHERE id = ? AND tenant_id = ?
+            "#,
+        )
+        .bind(id.0)
+        .bind(self.tenant.tenant_id().as_str())
+        .fetch_optional(self.pool)
+        .await?;
+
+        match row {
+            Some(row) => Ok(Some(Self::map_row(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// List login requests with optional filtering (scoped to the current tenant).
+    pub async fn list(
+        &self,
+        filter: &LoginRequestFilter,
+    ) -> crate::Result<Vec<LoginRequestRecord>> {
+        // Always include the tenant_id filter for security.
+        let mut sql = String::from(
+            "SELECT id, provider, status, task_id, session_id, \
+             owner, surface, profile_path, created_at, completed_at, expires_at \
+             FROM login_requests WHERE tenant_id = ?",
+        );
+
+        if filter.task_id.is_some() {
+            sql.push_str(" AND task_id = ?");
+        }
+        if filter.session_id.is_some() {
+            sql.push_str(" AND session_id = ?");
+        }
+        if filter.provider.is_some() {
+            sql.push_str(" AND provider = ?");
+        }
+        if filter.status.is_some() {
+            sql.push_str(" AND status = ?");
+        }
+
+        sql.push_str(" ORDER BY created_at DESC");
+
+        // LIMIT/OFFSET cannot use prepared-statement parameters (database
+        // limitation); validate explicitly to prevent SQL injection.
+        if let Some(limit) = filter.limit {
+            if !(0..=10000).contains(&limit) {
+                return Err(crate::Error::generic("Invalid limit value"));
+            }
+            sql.push_str(&format!(" LIMIT {limit}"));
+        }
+        if let Some(offset) = filter.offset {
+            if offset < 0 {
+                return Err(crate::Error::generic("Invalid offset value"));
+            }
+            sql.push_str(&format!(" OFFSET {offset}"));
+        }
+
+        let mut query = sqlx::query(&sql);
+        query = query.bind(self.tenant.tenant_id().as_str());
+        if let Some(ref task_id) = filter.task_id {
+            query = query.bind(task_id);
+        }
+        if let Some(ref session_id) = filter.session_id {
+            query = query.bind(session_id);
+        }
+        if let Some(ref provider) = filter.provider {
+            query = query.bind(provider);
+        }
+        if let Some(status) = filter.status {
+            query = query.bind(status.to_string());
+        }
+
+        let rows = query.fetch_all(self.pool).await?;
+        let mut result = Vec::new();
+        for row in rows {
+            result.push(Self::map_row(&row)?);
+        }
+        Ok(result)
+    }
+
+    /// Transition a pending login request into a terminal state.
+    ///
+    /// Enforces the status-transition guard: only a `Pending` request may
+    /// transition, and only into one of the terminal states (`Completed` /
+    /// `Expired` / `Withdrawn`). Any attempt to transition a terminal request,
+    /// or to transition to `Pending`, is rejected. On a successful transition
+    /// the `completed_at` audit timestamp is stamped.
+    pub async fn transition(
+        &self,
+        id: LoginRequestId,
+        next: LoginStatus,
+    ) -> crate::Result<LoginRequestRecord> {
+        let current = self
+            .get(id)
+            .await?
+            .ok_or_else(|| crate::Error::generic(format!("Login request {} not found", id)))?;
+
+        if !current.is_pending() {
+            return Err(crate::Error::generic(format!(
+                "Cannot transition login request in '{}' status",
+                current.status
+            )));
+        }
+
+        if !matches!(
+            next,
+            LoginStatus::Completed | LoginStatus::Expired | LoginStatus::Withdrawn
+        ) {
+            return Err(crate::Error::generic(format!(
+                "Invalid login request transition target '{}'",
+                next
+            )));
+        }
+
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+
+        sqlx::query(
+            r#"
+            UPDATE login_requests
+            SET status = ?, completed_at = ?
+            WHERE id = ? AND tenant_id = ?
+            "#,
+        )
+        .bind(next.to_string())
+        .bind(&now)
+        .bind(id.0)
+        .bind(self.tenant.tenant_id().as_str())
+        .execute(self.pool)
+        .await?;
+
+        self.get(id)
+            .await?
+            .ok_or_else(|| crate::Error::generic("Failed to retrieve updated login request"))
+    }
+
+    /// Complete a login request (transition to `Completed`).
+    pub async fn complete(&self, id: LoginRequestId) -> crate::Result<LoginRequestRecord> {
+        self.transition(id, LoginStatus::Completed).await
+    }
+
+    /// Withdraw a login request (transition to `Withdrawn`).
+    pub async fn withdraw(&self, id: LoginRequestId) -> crate::Result<LoginRequestRecord> {
+        self.transition(id, LoginStatus::Withdrawn).await
+    }
+
+    /// Expire login requests whose generous outer bound has elapsed.
+    ///
+    /// Only expires requests belonging to the current tenant. Returns the number
+    /// of requests that were expired.
+    pub async fn expire_overdue(&self) -> crate::Result<usize> {
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+
+        let result = sqlx::query(
+            r#"
+            UPDATE login_requests
+            SET status = 'expired', completed_at = ?
+            WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at < ? AND tenant_id = ?
+            "#,
+        )
+        .bind(&now)
+        .bind(&now)
+        .bind(self.tenant.tenant_id().as_str())
+        .execute(self.pool)
+        .await?;
+
+        Ok(result.rows_affected() as usize)
+    }
+
+    /// Helper to map a database row to a LoginRequestRecord.
+    ///
+    /// Expected column order:
+    /// id, provider, status, task_id, session_id, owner, surface,
+    /// profile_path, created_at, completed_at, expires_at
+    fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<LoginRequestRecord> {
+        let status_str: String = row.try_get(2)?;
+
+        Ok(LoginRequestRecord {
+            id: LoginRequestId(row.try_get(0)?),
+            provider: row.try_get(1)?,
+            status: LoginStatus::from_str(&status_str).unwrap_or(LoginStatus::Pending),
+            task_id: row.try_get(3)?,
+            session_id: row.try_get(4)?,
+            owner: row.try_get(5)?,
+            surface: row.try_get(6)?,
+            profile_path: row.try_get(7)?,
+            created_at: row.try_get(8)?,
+            completed_at: row.try_get(9)?,
+            expires_at: row.try_get(10)?,
+        })
+    }
+}
+
+// =============================================================================
 // Audit Event Types
 // =============================================================================
 
@@ -3640,6 +4034,87 @@ mod tests {
         let retrieved = feedback_store.get(feedback.id).await.unwrap().unwrap();
         assert_eq!(retrieved.id, feedback.id);
         assert_eq!(retrieved.question, feedback.question);
+    }
+
+    #[tokio::test]
+    async fn test_create_login_request_record() {
+        let db = setup_test_db().await;
+        let tenant_ctx = TenantContext::default();
+        let store = LoginRequestStore::new(db.pool(), &tenant_ctx);
+
+        // A top-level login request can be created WITHOUT a task or session:
+        // this is what lets a bare `ah ask` raise and block on one.
+        let created = store
+            .create(&CreateLoginRequestParams {
+                provider: "gemini".to_string(),
+                task_id: None,
+                session_id: None,
+                owner: None,
+                surface: None,
+                profile_path: "/managed/profiles/gemini".to_string(),
+                expires_at: None,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(created.provider, "gemini");
+        assert_eq!(created.status, LoginStatus::Pending);
+        assert!(created.task_id.is_none());
+        assert!(created.session_id.is_none());
+        assert_eq!(created.profile_path, "/managed/profiles/gemini");
+        assert!(created.completed_at.is_none());
+        assert!(created.is_pending());
+        assert!(!created.is_terminal());
+
+        // Round-trips through the tenant-scoped store.
+        let fetched = store.get(created.id).await.unwrap().unwrap();
+        assert_eq!(fetched.id, created.id);
+        assert_eq!(fetched.provider, "gemini");
+        assert_eq!(fetched.status, LoginStatus::Pending);
+        assert!(fetched.task_id.is_none());
+        assert!(fetched.session_id.is_none());
+        assert_eq!(fetched.profile_path, "/managed/profiles/gemini");
+
+        // Appears in the tenant-scoped list.
+        let listed = store.list(&LoginRequestFilter::default()).await.unwrap();
+        assert!(listed.iter().any(|r| r.id == created.id));
+
+        // Only Pending may transition, and only into a terminal state. A
+        // completion stamps completed_at.
+        let completed = store.complete(created.id).await.unwrap();
+        assert_eq!(completed.status, LoginStatus::Completed);
+        assert!(completed.completed_at.is_some());
+        assert!(completed.is_terminal());
+
+        // Terminal states are final: a second transition is rejected.
+        let err = store.withdraw(created.id).await.unwrap_err();
+        assert!(
+            err.to_string().contains("Cannot transition"),
+            "unexpected error: {err}"
+        );
+
+        // A task-linked login request is also supported.
+        let linked = store
+            .create(&CreateLoginRequestParams {
+                provider: "chatgpt".to_string(),
+                task_id: Some("task-abc".to_string()),
+                session_id: Some("sess-xyz".to_string()),
+                owner: None,
+                surface: None,
+                profile_path: "/managed/profiles/chatgpt".to_string(),
+                expires_at: None,
+            })
+            .await
+            .unwrap();
+        let by_task = store
+            .list(&LoginRequestFilter {
+                task_id: Some("task-abc".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(by_task.len(), 1);
+        assert_eq!(by_task[0].id, linked.id);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

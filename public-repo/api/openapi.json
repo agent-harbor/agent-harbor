@@ -1734,6 +1734,73 @@
           }
         }
       },
+      "CreateLoginRequest": {
+        "type": "object",
+        "description": "Request body for creating a new login request.\n\nPOST /api/v1/login-requests (top-level) or\nPOST /api/v1/tasks/{id}/login-requests (task-linked).\n\nModeled on [`CreateFeedbackRequest`]. Unlike feedback (which is\ntask-centric), a login request is a top-level resource: `task_id` and\n`session_id` are both optional so a bare `ah ask` can raise and block on one.",
+        "required": [
+          "provider",
+          "profilePath"
+        ],
+        "properties": {
+          "expiresAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional generous outer bound (ISO 8601). Absent = \"alive while the\nrequester waits\"."
+          },
+          "profilePath": {
+            "type": "string",
+            "description": "The managed automation profile the login must land in."
+          },
+          "provider": {
+            "type": "string",
+            "description": "Target chat service to sign into (`chatgpt` / `gemini` / `claude` / …)."
+          },
+          "sessionId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional parked session to resume through `Session::deliver`."
+          },
+          "taskId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional owning task (absent for a bare `ah ask`)."
+          }
+        }
+      },
+      "CreateLoginResponse": {
+        "type": "object",
+        "description": "Response body for login request creation.\n\nPOST /api/v1/login-requests response.",
+        "required": [
+          "id",
+          "provider",
+          "status",
+          "links"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Unique identifier for the created login request."
+          },
+          "links": {
+            "$ref": "#/components/schemas/LoginRequestLinks",
+            "description": "Links to related resources."
+          },
+          "provider": {
+            "type": "string",
+            "description": "Target provider to sign into."
+          },
+          "status": {
+            "$ref": "#/components/schemas/LoginStatus",
+            "description": "Current status of the login request (initially \"pending\")."
+          }
+        }
+      },
       "CreateLongHorizonTaskRequest": {
         "type": "object",
         "description": "Request body for creating a new long-horizon task.\n\nPOST /api/v1/tasks (with loop_type field)\n\nThis extends the basic task creation with loop-specific fields for\nmulti-session task execution.",
@@ -4298,6 +4365,186 @@
             "minimum": 0
           }
         }
+      },
+      "LoginRequest": {
+        "type": "object",
+        "description": "Login request details response — the durable record mirror.\n\nGET /api/v1/login-requests/{id} response. Fields follow the data-model table\nin Interactive-Login-Requests.md §\"Lifecycle and data model\".",
+        "required": [
+          "id",
+          "provider",
+          "status",
+          "profilePath",
+          "createdAt",
+          "links"
+        ],
+        "properties": {
+          "completedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Timestamp when this request reached a terminal state (ISO 8601 format)."
+          },
+          "createdAt": {
+            "type": "string",
+            "description": "Timestamp when this request was created (ISO 8601 format)."
+          },
+          "expiresAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional generous outer bound (ISO 8601 format)."
+          },
+          "id": {
+            "type": "string",
+            "description": "Stable request id; the registry key for the owned surface."
+          },
+          "links": {
+            "$ref": "#/components/schemas/LoginRequestLinks",
+            "description": "Links to related resources."
+          },
+          "owner": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Identity permitted to drive the surface (the WebUI session/user that owns\nthe request). Placeholder in M0; fleshed out in later milestones."
+          },
+          "profilePath": {
+            "type": "string",
+            "description": "The managed automation profile the login must land in."
+          },
+          "provider": {
+            "type": "string",
+            "description": "Target chat service."
+          },
+          "sessionId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional parked session to resume through `Session::deliver`."
+          },
+          "status": {
+            "$ref": "#/components/schemas/LoginStatus",
+            "description": "Current status of this login request."
+          },
+          "surface": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The surface descriptor. Placeholder in M0; the surface provider model is\nimplemented in later milestones."
+          },
+          "taskId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional owning task (absent for a bare `ah ask`)."
+          }
+        }
+      },
+      "LoginRequestFilterQuery": {
+        "type": "object",
+        "description": "Query parameters for filtering login requests.\n\nGET /api/v1/login-requests query parameters.",
+        "properties": {
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Maximum number of results to return (pagination)."
+          },
+          "offset": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Number of results to skip (pagination)."
+          },
+          "provider": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Filter by provider."
+          },
+          "sessionId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Filter by session ID."
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Filter by status."
+          },
+          "taskId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Filter by task ID."
+          }
+        }
+      },
+      "LoginRequestLinks": {
+        "type": "object",
+        "description": "Links for login request resources.",
+        "required": [
+          "self",
+          "transition"
+        ],
+        "properties": {
+          "self": {
+            "type": "string",
+            "description": "Link to this login request resource."
+          },
+          "transition": {
+            "type": "string",
+            "description": "Link to transition (complete/withdraw) this login request."
+          }
+        }
+      },
+      "LoginRequestListResponse": {
+        "type": "object",
+        "description": "Response body for listing login requests.\n\nGET /api/v1/login-requests response.",
+        "required": [
+          "items",
+          "total"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LoginRequest"
+            },
+            "description": "List of login requests."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Total number of login requests returned."
+          }
+        }
+      },
+      "LoginStatus": {
+        "type": "string",
+        "description": "Status of a login request in its lifecycle.\n\nMirrors [`FeedbackStatus`] with `Answered` replaced by `Completed`: a login\nrequest is `Pending` while the browser surface is alive and the requester is\nblocked, and resolves to exactly one of the three terminal states.",
+        "enum": [
+          "pending",
+          "completed",
+          "expired",
+          "withdrawn"
+        ]
       },
       "LongHorizonTaskListResponse": {
         "type": "object",
@@ -11044,6 +11291,44 @@
           "proxy_response",
           "tokenizer_estimate"
         ]
+      },
+      "TransitionLoginRequest": {
+        "type": "object",
+        "description": "Request body for transitioning a login request to a terminal state.\n\nPOST /api/v1/login-requests/{id}/transition. Only `Pending` may transition;\nthe target must be one of `completed` / `expired` / `withdrawn`.",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "$ref": "#/components/schemas/LoginStatus",
+            "description": "Target terminal status."
+          }
+        }
+      },
+      "TransitionLoginResponse": {
+        "type": "object",
+        "description": "Response body for a login request transition.\n\nPOST /api/v1/login-requests/{id}/transition response.",
+        "required": [
+          "id",
+          "status"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Login request ID."
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Human-readable message about the operation result."
+          },
+          "status": {
+            "$ref": "#/components/schemas/LoginStatus",
+            "description": "New status."
+          }
+        }
       },
       "UnmetRequirement": {
         "type": "object",

@@ -678,6 +678,30 @@ impl Server {
                 "/feedback-client.js",
                 get(handlers::feedback::serve_feedback_client_js),
             )
+            // Interactive login requests (Interactive-Login-Requests M0):
+            // a top-level durable resource mirroring the feedback resource.
+            // POST /login-requests - create a top-level login request
+            .route(
+                "/login-requests",
+                post(handlers::login::create_login_request),
+            )
+            // GET /login-requests - list login requests
+            .route("/login-requests", get(handlers::login::list_login_requests))
+            // GET /login-requests/{id} - get login request details
+            .route(
+                "/login-requests/:id",
+                get(handlers::login::get_login_request),
+            )
+            // POST /login-requests/{id}/transition - complete/withdraw/expire
+            .route(
+                "/login-requests/:id/transition",
+                post(handlers::login::transition_login_request),
+            )
+            // POST /tasks/{id}/login-requests - create a task-linked login request
+            .route(
+                "/tasks/:id/login-requests",
+                post(handlers::login::create_login_request_for_task),
+            )
             // Research threads (sessions as research threads)
             .route(
                 "/tasks/:id/research-threads",
