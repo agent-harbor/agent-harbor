@@ -620,6 +620,18 @@ jobs:
           substituters: ${{ vars.SUBSTITUTERS }}
           devshell: default
 
+      # The unified packages include the Electron app. Match the release
+      # workflow's prerequisite order so this job validates a hermetic package
+      # build instead of relying on stale runner output.
+      - name: Build WebUI CSR assets for embedding
+        run: just build-webui-csr-embed
+
+      - name: Install JS dependencies for the Electron build
+        run: yarn install
+
+      - name: Build Electron Linux app (x64) for unified packages
+        run: just build-electron-linux-x64
+
       - name: Build all lightweight .deb packages
         run: just bundle-deb-all
 
