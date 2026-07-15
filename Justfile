@@ -229,6 +229,29 @@ RUST_TEST_EXCLUDES_PLATFORM := if os_family() == "windows" { RUST_TEST_EXCLUDES_
 RUST_TEST_SELECTOR_WINDOWS := "--workspace"
 RUST_TEST_SELECTOR_PLATFORM := if os_family() == "windows" { RUST_TEST_SELECTOR_WINDOWS } else { "--workspace" }
 
+# `--lib` explicitly selects library targets even when a manifest declares
+# `test = false`. The static command-trace shim is a cdylib with a constructor,
+# not a Rust test harness; nextest must not execute it during test discovery.
+RUST_TEST_UNIT_EXCLUDES := "--exclude ah-command-trace-shim-static"
+
+# The generic PR baseline intentionally excludes tests that spawn separately
+# built product binaries or require host services. Some of those suites live in
+# library modules, so Cargo's --lib target selector alone cannot distinguish
+# them from hermetic unit tests. Dedicated capability workflows remain
+# responsible for these packages and test families.
+RUST_TEST_UNIT_FILTER := \
+  "not (" + \
+  "package(acp-client-runs-scenario) " + \
+  "| package(agentfs-backstore-macos) " + \
+  "| package(agentfs-daemon-backstore-integration) " + \
+  "| package(agentfs-e2e-tests) " + \
+  "| package(ah-agents) & test(/^acp_pool::tests::test_(create|get|multiple|remove)_sessions?$/) " + \
+  "| package(ah-cli) & test(/task::tests::integration_/) " + \
+  "| package(ah-cli) & test(review::tests::reviewer_process_cancelled_session_cleans_up_child_process_tree) " + \
+  "| package(ah-cli) & test(use_cmd::desktop::script_runner::tests::desktop_script_defaults_to_root_app_for_tree_sessions) " + \
+  "| package(sandbox-integration)" + \
+  ")"
+
 # IMPORTANT: Never use long scripts in Justfile recipes!
 # Long scripts set a custom shell, overriding our nix-env.sh setting.
 # Move complex scripts to the scripts/ folder instead.
@@ -1174,7 +1197,7 @@ test-rust-shard shard total *args: build-rust-test-binaries
 # workflows. Unlike test-rust-shard, this target intentionally does not build
 # the global helper-binary set because library-unit tests must not depend on it.
 test-rust-unit-shard shard total *args:
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --lib --partition hash:{{shard}}/{{total}} {{args}}'
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} {{RUST_TEST_UNIT_EXCLUDES}} --lib -E "{{RUST_TEST_UNIT_FILTER}}" --partition hash:{{shard}}/{{total}} {{args}}'
 
 # Run ACP client-focused tests (Milestone 1 scaffold)
 test-acp-client:

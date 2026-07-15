@@ -1723,10 +1723,14 @@ ssh -p {port} \
   exit 125
 fi
 git -C {host_workspace} ls-files -z --cached --recurse-submodules | \
+while IFS= read -r -d '' tracked_path; do
+  if [[ -e {host_workspace}/"$tracked_path" || -L {host_workspace}/"$tracked_path" ]]; then
+    printf '%s\0' "$tracked_path"
+  fi
+done | \
 tar -C {host_workspace} \
   --null \
   --files-from - \
-  --ignore-failed-read \
   -cf -"#
         )
     }
@@ -2056,8 +2060,10 @@ fi"#
             assert!(
                 script.contains("--null")
                     && script.contains("--files-from -")
-                    && script.contains("--ignore-failed-read"),
-                "copy script must feed Git's NUL-delimited tracked file list into tar: {script}"
+                    && script.contains("while IFS= read -r -d '' tracked_path")
+                    && script.contains("printf '%s\\0' \"$tracked_path\"")
+                    && !script.contains("--ignore-failed-read"),
+                "copy script must discard deleted entries before feeding Git's NUL-delimited tracked file list into portable tar: {script}"
             );
             assert!(
                 !script.contains("-cf - .") && !script.contains("--exclude=./target"),

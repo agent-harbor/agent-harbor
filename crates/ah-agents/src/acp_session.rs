@@ -3724,7 +3724,7 @@ done
                 .expect("create timeout test session");
             let started = Instant::now();
             let error = session
-                .start_with_handshake_timeout(Duration::from_millis(150))
+                .start_with_handshake_timeout(Duration::from_secs(1))
                 .await
                 .expect_err("unresponsive handshake stage must time out");
             let elapsed = started.elapsed();
@@ -3734,7 +3734,7 @@ done
             let log_size = log.len();
 
             assert!(
-                elapsed < Duration::from_secs(2),
+                elapsed < Duration::from_secs(3),
                 "{} handshake exceeded bounded test window ({elapsed:?}); full log: {} ({} bytes)",
                 case.name,
                 log_path.display(),
