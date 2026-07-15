@@ -245,6 +245,11 @@ path = "tests/grok_integration.rs"
 harness = true
 
 [[test]]
+name = "agy_integration"
+path = "tests/agy_integration.rs"
+harness = true
+
+[[test]]
 name = "session_format_roundtrip"
 path = "tests/session_format_roundtrip.rs"
 harness = true
@@ -321,7 +326,7 @@ ci-skip-tracker = { workspace = true }
 llm-api-proxy = { workspace = true }
 
 # Unix signal handling
-nix = { version = "0.29", features = ["signal"] }
+nix = { version = "0.29", features = ["signal", "term"] }
 
 # PTY support (for native TUI mode testing)
 portable-pty = "0.8"
