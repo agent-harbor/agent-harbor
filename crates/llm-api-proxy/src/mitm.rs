@@ -2451,9 +2451,19 @@ impl SseTerminalDetector {
 fn sse_text_has_terminal_event(text: &str) -> bool {
     text.lines().any(|line| {
         let line = line.trim_end_matches('\r');
-        line.strip_prefix("data:")
-            .map(str::trim)
-            .is_some_and(|data| data == "[DONE]" || data.contains(r#""type":"message_stop""#))
+        let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+            return false;
+        };
+        if data == "[DONE]" {
+            return true;
+        }
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(data) else {
+            return false;
+        };
+        matches!(
+            event.get("type").and_then(serde_json::Value::as_str),
+            Some("message_stop" | "response.completed")
+        )
     })
 }
 
@@ -2912,11 +2922,8 @@ fn emit_mitm_request_events(
 
     if let Ok(request_json) = serde_json::from_slice::<serde_json::Value>(request_body) {
         for tool_use_id in tool_result_ids_from_request(&request_json, path) {
-            let event =
-                expected_tools.lock().ok().and_then(|tools| tools.get(&tool_use_id).cloned());
-            let is_new_result =
-                completed_tools.lock().ok().is_none_or(|mut tools| tools.insert(tool_use_id));
-            if let Some(event) = event.filter(|_| is_new_result) {
+            if let Some(event) = correlate_tool_result(expected_tools, completed_tools, tool_use_id)
+            {
                 let _ = tx.send(ExpectedEventRequest::ToolResult(event));
             }
         }
@@ -2929,6 +2936,41 @@ fn emit_mitm_request_events(
             &request_json,
         );
     }
+}
+
+/// Record a request-side tool result while holding the expected-event lock
+/// until the completed-set update is decided. Response processing takes the
+/// locks in the same order, so a fast client cannot slip a result between
+/// expected-event registration and the late-result check.
+fn correlate_tool_result(
+    expected_tools: &Arc<Mutex<HashMap<String, ExpectedEventData>>>,
+    completed_tools: &Arc<Mutex<HashSet<String>>>,
+    tool_use_id: String,
+) -> Option<ExpectedEventData> {
+    let expected_guard = expected_tools.lock().ok();
+    let event = expected_guard.as_ref().and_then(|tools| tools.get(&tool_use_id).cloned());
+    let is_new_result =
+        completed_tools.lock().ok().is_none_or(|mut tools| tools.insert(tool_use_id));
+    event.filter(|_| is_new_result)
+}
+
+/// Register a response-side expected event and report whether its result was
+/// already observed in a later request. HTTP/2 clients may dispatch a tool and
+/// send its result before the MITM finishes draining the response stream that
+/// declared the call.
+fn register_expected_tool(
+    expected_tools: &Arc<Mutex<HashMap<String, ExpectedEventData>>>,
+    completed_tools: &Arc<Mutex<HashSet<String>>>,
+    event: &ExpectedEventData,
+) -> bool {
+    let Ok(tool_use_id) = event.tool_use_id_str() else {
+        return false;
+    };
+    let Ok(mut tools) = expected_tools.lock() else {
+        return false;
+    };
+    let was_known = tools.insert(tool_use_id.to_string(), event.clone()).is_some();
+    !was_known && completed_tools.lock().ok().is_some_and(|tools| tools.contains(tool_use_id))
 }
 
 /// Codex keeps most tool calls and results in the next Responses request, but
@@ -3019,12 +3061,12 @@ fn emit_mitm_events(
         .is_some_and(|request| is_grok_responses_session_title_request(request, &capture.path));
     if !suppress_expected_events {
         for event in expected_events_from_response(response_body, session_id, &capture.path) {
-            if let Ok(tool_use_id) = event.tool_use_id_str() {
-                if let Ok(mut tools) = expected_tools.lock() {
-                    tools.insert(tool_use_id.to_string(), event.clone());
-                }
+            let result_arrived_first =
+                register_expected_tool(expected_tools, completed_tools, &event);
+            let _ = tx.send(ExpectedEventRequest::Event(event.clone()));
+            if result_arrived_first {
+                let _ = tx.send(ExpectedEventRequest::ToolResult(event));
             }
-            let _ = tx.send(ExpectedEventRequest::Event(event));
         }
     }
 
@@ -4031,14 +4073,12 @@ mod tests {
     }
 
     #[test]
-    fn sse_terminal_detector_waits_for_responses_done_marker() {
+    fn sse_terminal_detector_recognizes_split_responses_completed_event() {
         let mut detector = SseTerminalDetector::default();
 
         assert!(!detector.observe(b"event: response.output_item.done\n"));
-        assert!(!detector.observe(
-            b"event: response.done\ndata: {\"type\":\"response.done\",\"response\":{}}\n\n"
-        ));
-        assert!(detector.observe(b"data: [DONE]\n\n"));
+        assert!(!detector.observe(b"event: response.completed\ndata: {\"type\":\"response.com"));
+        assert!(detector.observe(b"pleted\",\"response\":{}}\n\n"));
     }
 
     #[test]
@@ -4451,7 +4491,7 @@ data: [DONE]
     }
 
     #[test]
-    fn emit_mitm_events_correlates_grok_responses_tool_result_by_call_id() {
+    fn emit_mitm_events_replays_early_grok_responses_tool_result_by_call_id() {
         let (tx, mut rx) = broadcast::channel(8);
         let expected_tools = Arc::new(Mutex::new(HashMap::new()));
         let completed_tools = Arc::new(Mutex::new(HashSet::new()));
@@ -4476,6 +4516,28 @@ data: [DONE]
             "usage": {"input_tokens": 10, "output_tokens": 4, "total_tokens": 14}
         }"#;
 
+        let tool_result_request = br#"{
+            "model": "grok-build",
+            "input": [
+                {
+                    "type": "function_call_output",
+                    "call_id": "grok-write-strings",
+                    "output": "File written"
+                }
+            ]
+        }"#;
+        emit_mitm_request_events(
+            &tx,
+            &expected_tools,
+            &completed_tools,
+            &capture.path,
+            tool_result_request,
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "result must wait for response-side tool metadata"
+        );
+
         emit_mitm_events(
             &tx,
             &expected_tools,
@@ -4496,34 +4558,6 @@ data: [DONE]
             }
             other => panic!("expected Event, got {other:?}"),
         }
-        let _ = rx.try_recv().expect("llm api call event");
-
-        let tool_result_request = br#"{
-            "model": "grok-build",
-            "input": [
-                {
-                    "type": "function_call_output",
-                    "call_id": "grok-write-strings",
-                    "output": "File written"
-                }
-            ]
-        }"#;
-        emit_mitm_request_events(
-            &tx,
-            &expected_tools,
-            &completed_tools,
-            &capture.path,
-            tool_result_request,
-        );
-        emit_mitm_events(
-            &tx,
-            &expected_tools,
-            &completed_tools,
-            &capture,
-            tool_result_request,
-            br#"{"output":[]}"#,
-        );
-
         match rx.try_recv().expect("tool result event") {
             ExpectedEventRequest::ToolResult(data) => {
                 assert_eq!(data.tool_name_str().expect("tool name"), "write");
@@ -4535,6 +4569,13 @@ data: [DONE]
             }
             other => panic!("expected ToolResult, got {other:?}"),
         }
+        assert!(
+            matches!(
+                rx.try_recv().expect("llm api call event"),
+                ExpectedEventRequest::LlmApiCall(_)
+            ),
+            "LLM call must follow the correlated tool boundary"
+        );
     }
 
     #[test]
