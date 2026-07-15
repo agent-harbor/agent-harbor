@@ -1940,7 +1940,7 @@ fn stale_temp_cleanup_removes_only_agent_harbor_owned_dirs() {
 
 #[cfg(unix)]
 #[test]
-fn cleanup_test_processes_matches_installed_version_daemons_in_worktree_tmp_roots() {
+fn cleanup_test_processes_matches_worktree_temp_processes() {
     let root = workspace_root();
     let temp = tempfile::tempdir().expect("create temp root");
     let hash = worktree_hash(&root);
@@ -1951,7 +1951,14 @@ fn cleanup_test_processes_matches_installed_version_daemons_in_worktree_tmp_root
 222 1 /home/test/.agent-harbor/agents/codex/.aht-{hash}/run-456/.tmpB/external-installed-roots/2026.05.27-real-acp-n-plus-1/bin/ah daemon serve --daemon-child --upgrade-from /home/test/.agent-harbor/agents/codex/.aht-{hash}/run-456/ah-home/server.pid
 333 1 /home/test/.aht-deadbeef/run-789/.tmpC/external-installed-roots/2026.05.27-real-acp-n/bin/ah daemon serve --daemon-child --upgrade-from /home/test/.aht-deadbeef/run-789/ah-home/server.pid
 444 1 /home/test/.aht-{hash}/run-999/bin/ah daemon serve --daemon-child --upgrade-from /home/test/.aht-{hash}/run-999/ah-home/server.pid
-"
+555 1 {}/target/debug/ah agent record --out-file /home/test/.aht-{hash}/run-123/.tmpD/native_tui_question.ahr --headless -- qwen --yolo
+666 1 {}/target/debug/ah agent record --out-file /home/test/.aht-deadbeef/run-123/.tmpE/native_tui_question.ahr --headless -- qwen --yolo
+777 1 /home/test/other-worktree/target/debug/ah agent record --out-file /home/test/.aht-{hash}/run-123/.tmpF/native_tui_question.ahr --headless -- qwen --yolo
+888 1 {}/target/debug/ah agent record --out-file /home/test/manual-recording.ahr --headless -- qwen --yolo
+",
+        root.display(),
+        root.display(),
+        root.display()
     );
     fs::write(&fixture, process_list).expect("write fake ps fixture");
 
@@ -1972,12 +1979,16 @@ fn cleanup_test_processes_matches_installed_version_daemons_in_worktree_tmp_root
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("Cleaning stale Agent Harbor test processes during unit-test: 111 222"),
-        "dry run should select only worktree-owned installed-version daemons; stderr={stderr}"
+        stderr.contains("Cleaning stale Agent Harbor test processes during unit-test: 111 222 555"),
+        "dry run should select only worktree-owned temp processes; stderr={stderr}"
     );
     assert!(
-        !stderr.contains("333") && !stderr.contains("444"),
-        "dry run must ignore other worktree hashes and non-installed-root daemons; stderr={stderr}"
+        !stderr.contains("333")
+            && !stderr.contains("444")
+            && !stderr.contains("666")
+            && !stderr.contains("777")
+            && !stderr.contains("888"),
+        "dry run must ignore other hashes, other worktrees, and non-test processes; stderr={stderr}"
     );
 }
 
