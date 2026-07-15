@@ -95,7 +95,7 @@
 *** Deliverables
     The x86_64 reference maps to the following aarch64 equivalents:
     - [X] Syscall instruction: ~0f 05~ → ~svc #0~ (~d4 00 00 01~) in the ~.text~ scanner (~src/syscall_scan.rs~ ~scan_syscall_sites_aarch64~). A64 is fixed 4-byte (no variable-length decode). DONE + unit-tested.
-    - [X] Syscall reg ABI: nr ~rax~/args ~rdi rsi rdx r10 r8 r9~/ret ~rax~ → nr ~x8~/args ~x0..x5~/ret ~x0~. SBI-A5a: the in-tracee EXEC route policy is A64-ported (~csrc/h1_installer_aarch64.c~) — the hand-written A64 hook stub captures the live exec args ~x0/x1/x2~, calls ~ah_h2_exec_policy(nr, x0, x1, x2, 0)~ under an AAPCS64 frame, and on Local/miss re-issues ~movz x8,#nr; svc #0~ (passthrough); the policy renders the command + issues the ~AllowlistMatchConsume~ RPC + re-execs the Route argv via ~stackable_linux_aarch64_raw_syscall6~ (all aarch64 nrs). The scanner classifies by ~movz x8,#nr~ (DONE). The H5 file/connect policies + ~agentfs_fs_client.c~ remain x86_64-only (out of A5a scope; belongs to a later F1/H5 A64 pass).
+    - [X] Syscall reg ABI: nr ~rax~/args ~rdi rsi rdx r10 r8 r9~/ret ~rax~ → nr ~x8~/args ~x0..x5~/ret ~x0~. SBI-A5a: the in-tracee EXEC route policy is A64-ported (~csrc/h1_installer_aarch64.c~) — the hand-written A64 hook stub captures the live exec args ~x0/x1/x2~, calls ~ah_h2_exec_policy(nr, x0, x1, x2, 0)~ under an AAPCS64 frame, and on Local/miss re-issues ~movz x8,#nr; svc #0~ (passthrough); the policy renders the command + issues the ~AllowlistMatchConsume~ RPC + re-execs the Route argv via ~stackable_linux_aarch64_raw_syscall6~ (all aarch64 nrs). The scanner classifies by ~movz x8,#nr~ (DONE). SBI-A5c-1 additionally A64-ports the in-tracee NON-EXEC H5 FILE policy: the ~AH_HOOK_H5_NONEXEC~ hook stub saves the full caller-saved set ~x0..x15~, calls ~ah_h5_file_policy(nr, x0..x4)~ under an AAPCS64 frame, and honors the ~{skip, rc}~ protocol returned in ~x0:x1~ (the A64 analogue of the x86_64 ~rax:rdx~ pair) — on SKIP it puts the synthetic ~rc~ in ~x0~ and branches back past the site WITHOUT re-issuing the ~svc~; on PASSTHROUGH it re-issues ~movz x8,#nr; svc #0~ and replays the relocated tail. The SBI-F1 AgentFS SSZ ~FsRequest~ byte-forwarding client is ported to ~csrc/agentfs_fs_client_aarch64.c~ (wire bytes identical — LE SSZ is arch-agnostic; only the raw-syscall nrs change: read=63 write=64 close=57 socket=198 connect=203 setsockopt=208 getpid=172 getppid=173 getuid=174 getgid=176 memfd_create=279 openat=56, cross-checked against the VM's ~<asm-generic/unistd.h>~). The H5 connect-redirect policy + the AgentFS notifier (F2/F3) remain x86_64-only.
     - [X] Decoder + branch relocation: ~decode_one_x86_64~ + ~relocate_window~ (rel32/rel8) → A64 fixed-width decode + relocate ~b~/~bl~ (imm26 ±128 MB), ~b.cond~/~cbz~/~cbnz~ (imm19), ~tbz~/~tbnz~ (imm14); refuses ~adr~/~adrp~/~ldr~-literal (~csrc/stackable_linux_bodypatch_aarch64.c~). DONE + proven on HW.
     - [X] Absolute-jump body-patch: ~movabs r11,hook; jmp r11~ (13 B) → ~ldr x16,#8; br x16; .quad target~ (16 B) + ~__clear_cache~. DONE + proven on HW (patched fn routes to hook).
     - [X] ptrace registers: ~PTRACE_GETREGS/SETREGS~ ~user_regs_struct~ → ~PTRACE_GETREGSET~ + ~NT_PRSTATUS~ iovec, aarch64 layout (pc/sp/regs[31]) (~src/driver.rs~, ~exec_follow.rs~, ~notifier.rs~). SBI-A2: the ~TraceeSession~ driver is ported (~src/driver_aarch64.rs~, mapped to the ~driver~ path) — GETREGSET/SETREGSET register save/restore, ~svc #0~ syscall injection (nr ~x8~, args ~x0..x5~, ret ~x0~), ~NT_ARM_TLS~ ~tpidr_el0~ thread pointer, ~x30~ link-register blob/fn returns. DONE + tested on aarch64 HW (see Verification). ~exec_follow.rs~/~notifier.rs~ still call the x86_64 driver and are ported later (H4b/H3).
@@ -144,6 +144,30 @@
       USER_NOTIF missed-exec/missed-openat NOTIFIER (route rewrite / path redirect)
       + H5 non-exec policies + AgentFS SSZ client remain x86_64-only — the
       in-process non-exec backstop proof (what this test covers) is the A5b scope.
+    - SBI-A5c-1 (F1 AgentFS byte-forwarding + H5 file redirect, GREEN on aarch64
+      HW): the in-tracee NON-EXEC H5 file-interpose policy + the SBI-F1 AgentFS
+      SSZ ~FsRequest~ client are proven end-to-end on a static-pie aarch64 musl
+      fixture, POST-DETACH with NO tracer attached. ~tests/hybrid_h5_interpose_aarch64.rs~
+      (aarch64 sibling of ~hybrid_h5_interpose.rs~'s file-redirect case) builds a
+      fixture that ~openat(O_WRONLY|O_CREAT)~ + ~write~ + ~close~ TWO files via
+      single ~movz x8,#56/64/57; svc #0~ stubs — one path UNDER the interpose
+      ~AH_H5_FS_INTERPOSE_PREFIX~, one outside; injects the aarch64 hybrid shim
+      (with ~agentfs_fs_client_aarch64.c~ folded in — verified still ~0 DT_NEEDED~
+      / 0 undefined dynsyms, ~fsc_*~ + ~ah_h5_file_policy~ resolved internally) →
+      scan ~svc~ → body-patch the openat/write/close sites with the A64
+      ~AH_HOOK_H5_NONEXEC~ hook → DETACH. A REAL AgentFS interpose FS server (the
+      in-place remote-session backend, ~serve_inplace_fs_connection~) serves the
+      forwarded frames over the authoritative ~agentfs-proto~ SSZ wire under a
+      confined overlay root. Observed (real, post-detach, no tracer): the
+      redirected file's BYTES (~REDIRECTED-BYTES\n~) landed in the overlay at
+      ~overlay_root/<prefix>/secret.txt~ via the Create→Write→Close FsRequest
+      lifecycle; the host path was ABSENT (no leak); the non-matching path wrote
+      LOCALLY (passthrough) and did NOT leak into the overlay. Full aarch64 suite
+      green in the VM: lib 24 passed; hybrid-h5-interpose 1; hybrid-backstop 1;
+      hybrid-exec-route 1; elf-loader/driver aarch64 2+1; 0 failed, 0 ignored;
+      ~cargo build -p ah-static-inject~ clean. NOTE: this proves the FILE redirect
+      + byte-forwarding path only; the H5 connect-redirect policy and the external
+      USER_NOTIF notifier (F2/F3) remain x86_64-only.
     - [ ] Un-skip the FULL ~ah-static-inject~ suite on aarch64 with the seccomp
       backstop armed (inject → scan ~svc~ → patch → ARM → detach → in-tracee
       route + missed-site notifier); ~just check-static-shim~ stays ~0 DT_NEEDED~.

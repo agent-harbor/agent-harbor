@@ -37,6 +37,7 @@ fn main() {
         "csrc/h1_installer.c",
         "csrc/h1_installer_aarch64.c",
         "csrc/agentfs_fs_client.c",
+        "csrc/agentfs_fs_client_aarch64.c",
         "csrc/h3_backstop.c",
         "csrc/h3_backstop_aarch64.c",
         "csrc/h1_freestanding.c",
@@ -57,8 +58,13 @@ fn main() {
     // the real shim. SBI-A5b additionally folds in the aarch64 seccomp PC-range
     // backstop (h3_backstop_aarch64.c — the seccomp filter + in-process SIGSYS
     // backstop for scan-missed `svc` sites). The H5 non-exec / AgentFS / external
-    // USER_NOTIF notifier ports are still x86_64-only and are NOT part of this
-    // shim. The x86_64 path below is untouched (byte-identical).
+    // USER_NOTIF notifier port is still x86_64-only and is NOT part of this
+    // shim. SBI-A5c-1 additionally folds in the aarch64 H5 in-tracee file
+    // interpose policy + the SBI-F1 AgentFS SSZ FsRequest client
+    // (agentfs_fs_client_aarch64.c — openat/write/close byte-forwarding to a
+    // remote-FS/AgentFS interpose socket); the connect-redirect policy and the
+    // external USER_NOTIF notifier remain x86_64-only. The x86_64 path below is
+    // untouched (byte-identical).
     if target_os == "linux" && target_arch == "aarch64" {
         cc::Build::new()
             .file("csrc/stackable_linux_bodypatch_aarch64.c")
@@ -86,6 +92,7 @@ fn main() {
             ])
             .arg(&shim_so)
             .arg(csrc.join("h1_installer_aarch64.c"))
+            .arg(csrc.join("agentfs_fs_client_aarch64.c"))
             .arg(csrc.join("stackable_linux_bodypatch_aarch64.c"))
             .arg(csrc.join("h3_backstop_aarch64.c"))
             .arg(csrc.join("h1_freestanding.c"))
