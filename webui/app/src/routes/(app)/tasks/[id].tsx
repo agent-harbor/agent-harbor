@@ -2138,7 +2138,9 @@ export default function TaskDetailsPage() {
                       initialEvents={initialActivityEvents}
                       class="min-h-0 flex-1"
                       onHeroStop={handleStopFocusedSession}
-                      onSessionTerminal={() => setStreamTerminalSessionId(focusedSessionId() ?? null)}
+                      onSessionTerminal={() =>
+                        setStreamTerminalSessionId(focusedSessionId() ?? null)
+                      }
                       onBranch={handleTimelineBranch}
                       onOpenFileLink={handleOpenFileLink}
                     />
