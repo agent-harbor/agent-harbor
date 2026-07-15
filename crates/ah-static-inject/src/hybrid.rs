@@ -23,7 +23,18 @@
 //! tracee code, while the patch/trampoline MUST be in-tracee so they survive
 //! detach.
 
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+//! ## Platform
+//!
+//! The orchestration here is arch-agnostic (it drives the arch-mapped
+//! [`TraceeSession`] + the arch-specific `ah_h1_install` in the injected shim),
+//! so it compiles on both x86_64 (the reference) and aarch64 (SBI-A5a: the
+//! scan → body-patch → exec-route core). The `arm_backstop` path resolves the
+//! H3 seccomp symbol only when the caller passes its address, so it stays inert
+//! on aarch64 (where the shim carries no `ah_h3_arm_req`).
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 
 use crate::Result;
 use crate::driver::TraceeSession;

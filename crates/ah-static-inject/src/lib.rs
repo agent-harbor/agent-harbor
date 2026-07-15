@@ -147,10 +147,18 @@ pub use supervisor::{ExecDecision, ExecEvent, ExecPolicy, ExecSupervisor, Superv
 /// SBI-H1 hybrid-mode primary interception: driver-side orchestration of scan +
 /// body-patch + trampoline (inject the H1 shim, scan the tracee `.text`,
 /// request in-tracee patching via the vendored C, then the caller detaches).
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+/// Arch-agnostic orchestration: x86_64 (reference) and aarch64 (SBI-A5a
+/// scan → body-patch → exec-route core) both compile this module.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub mod hybrid;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub use hybrid::{
     BackstopArmOutcome, HybridInstallOutcome, arm_backstop, install_patches, patchable_sites,
     resolve_dynsym_vaddr,

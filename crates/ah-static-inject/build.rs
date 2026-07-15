@@ -35,6 +35,7 @@ fn main() {
         "csrc/stackable_linux_bodypatch.c",
         "csrc/stackable_linux_bodypatch_aarch64.c",
         "csrc/h1_installer.c",
+        "csrc/h1_installer_aarch64.c",
         "csrc/agentfs_fs_client.c",
         "csrc/h3_backstop.c",
         "csrc/h1_freestanding.c",
@@ -46,10 +47,14 @@ fn main() {
     // SBI-A (aarch64-linux): compile the vendored A64 body-patch + fixed-width
     // decoder + branch-relocator primitives into the rlib so the host-side
     // [`crate::bodypatch`] FFI (and its execute-on-hardware tests) can exercise
-    // them. The full injectable hybrid shim (h1_installer/h3_backstop/... svc
-    // ports) is NOT yet ported to A64, so `AH_HYBRID_SHIM_SO` stays empty and
-    // the runtime reports the hybrid unavailable (loud supervisor/ACP fallback),
-    // exactly as on any other host without a shim. The x86_64 path below is
+    // them.
+    //
+    // SBI-A5a: additionally build the INJECTABLE aarch64 hybrid shim `.so`
+    // (h1_installer_aarch64.c — the A64 scan → body-patch → exec-route core)
+    // with the same freestanding recipe as x86_64 (0 DT_NEEDED). Its path is
+    // exported as `AH_HYBRID_SHIM_SO` so the aarch64 hybrid test + launcher use
+    // the real shim. The H3 seccomp backstop / H5 non-exec / AgentFS ports are
+    // still x86_64-only and are NOT part of this shim. The x86_64 path below is
     // untouched (byte-identical).
     if target_os == "linux" && target_arch == "aarch64" {
         cc::Build::new()
@@ -58,7 +63,49 @@ fn main() {
             .flag_if_supported("-fno-builtin")
             .warnings(true)
             .compile("ah_static_inject_bodypatch_aarch64");
-        println!("cargo:rustc-env=AH_HYBRID_SHIM_SO=");
+
+        let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+        let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+        let csrc = manifest.join("csrc");
+        let shim_so = out_dir.join("libah_hybrid_shim_aarch64.so");
+
+        let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+        let status = Command::new(&cc)
+            .args([
+                "-shared",
+                "-fPIC",
+                "-nostdlib",
+                "-ffreestanding",
+                "-O2",
+                "-fno-stack-protector",
+                "-fno-builtin",
+                "-o",
+            ])
+            .arg(&shim_so)
+            .arg(csrc.join("h1_installer_aarch64.c"))
+            .arg(csrc.join("stackable_linux_bodypatch_aarch64.c"))
+            .arg(csrc.join("h1_freestanding.c"))
+            .status();
+
+        match status {
+            Ok(s) if s.success() => {
+                println!("cargo:rustc-env=AH_HYBRID_SHIM_SO={}", shim_so.display());
+            }
+            Ok(s) => {
+                println!(
+                    "cargo:warning=ah-static-inject: aarch64 hybrid shim build failed (cc exit \
+                     {s:?}); the hybrid will report the shim unavailable"
+                );
+                println!("cargo:rustc-env=AH_HYBRID_SHIM_SO=");
+            }
+            Err(e) => {
+                println!(
+                    "cargo:warning=ah-static-inject: cc `{cc}` not runnable for the aarch64 \
+                     hybrid shim ({e}); the hybrid will report the shim unavailable"
+                );
+                println!("cargo:rustc-env=AH_HYBRID_SHIM_SO=");
+            }
+        }
         return;
     }
 

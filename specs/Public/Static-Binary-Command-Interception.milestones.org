@@ -95,7 +95,7 @@
 *** Deliverables
     The x86_64 reference maps to the following aarch64 equivalents:
     - [X] Syscall instruction: ~0f 05~ → ~svc #0~ (~d4 00 00 01~) in the ~.text~ scanner (~src/syscall_scan.rs~ ~scan_syscall_sites_aarch64~). A64 is fixed 4-byte (no variable-length decode). DONE + unit-tested.
-    - [ ] Syscall reg ABI: nr ~rax~/args ~rdi rsi rdx r10 r8 r9~/ret ~rax~ → nr ~x8~/args ~x0..x5~/ret ~x0~. PARTIAL: the scanner already classifies by ~movz x8,#nr~; the in-tracee policies (~csrc/h1_installer.c~, ~agentfs_fs_client.c~) are NOT yet A64-ported (belongs to H2/F1).
+    - [X] Syscall reg ABI: nr ~rax~/args ~rdi rsi rdx r10 r8 r9~/ret ~rax~ → nr ~x8~/args ~x0..x5~/ret ~x0~. SBI-A5a: the in-tracee EXEC route policy is A64-ported (~csrc/h1_installer_aarch64.c~) — the hand-written A64 hook stub captures the live exec args ~x0/x1/x2~, calls ~ah_h2_exec_policy(nr, x0, x1, x2, 0)~ under an AAPCS64 frame, and on Local/miss re-issues ~movz x8,#nr; svc #0~ (passthrough); the policy renders the command + issues the ~AllowlistMatchConsume~ RPC + re-execs the Route argv via ~stackable_linux_aarch64_raw_syscall6~ (all aarch64 nrs). The scanner classifies by ~movz x8,#nr~ (DONE). The H5 file/connect policies + ~agentfs_fs_client.c~ remain x86_64-only (out of A5a scope; belongs to a later F1/H5 A64 pass).
     - [X] Decoder + branch relocation: ~decode_one_x86_64~ + ~relocate_window~ (rel32/rel8) → A64 fixed-width decode + relocate ~b~/~bl~ (imm26 ±128 MB), ~b.cond~/~cbz~/~cbnz~ (imm19), ~tbz~/~tbnz~ (imm14); refuses ~adr~/~adrp~/~ldr~-literal (~csrc/stackable_linux_bodypatch_aarch64.c~). DONE + proven on HW.
     - [X] Absolute-jump body-patch: ~movabs r11,hook; jmp r11~ (13 B) → ~ldr x16,#8; br x16; .quad target~ (16 B) + ~__clear_cache~. DONE + proven on HW (patched fn routes to hook).
     - [X] ptrace registers: ~PTRACE_GETREGS/SETREGS~ ~user_regs_struct~ → ~PTRACE_GETREGSET~ + ~NT_PRSTATUS~ iovec, aarch64 layout (pc/sp/regs[31]) (~src/driver.rs~, ~exec_follow.rs~, ~notifier.rs~). SBI-A2: the ~TraceeSession~ driver is ported (~src/driver_aarch64.rs~, mapped to the ~driver~ path) — GETREGSET/SETREGSET register save/restore, ~svc #0~ syscall injection (nr ~x8~, args ~x0..x5~, ret ~x0~), ~NT_ARM_TLS~ ~tpidr_el0~ thread pointer, ~x30~ link-register blob/fn returns. DONE + tested on aarch64 HW (see Verification). ~exec_follow.rs~/~notifier.rs~ still call the x86_64 driver and are ported later (H4b/H3).
@@ -106,7 +106,29 @@
     - [X] Shim ~raw_syscall~/opcodes: inline ~asm!("syscall")~ → ~asm!("svc #0")~ (~ah-command-trace-shim-static~). SBI-A4: aarch64 raw-syscall layer ported (nr in ~x8~, args ~x0..x5~, ret ~x0~, trap ~svc #0~) with cfg-gated ~raw_syscall0..6~ + an aarch64 ~nr~ table (values verified against the VM's ~<asm/unistd.h>~); the allocator/futex/maps walker are arch-agnostic and reused unchanged. Built freestanding as a native aarch64 cdylib — ~0 DT_NEEDED~, 0 undefined dynsyms verified (~just check-static-shim~ green in the aarch64 VM, all four SBI-M1 invariants incl. ctor-fires marker). Freestanding blocker fixed additively: supplied a libc-free ~getauxval~ (parses ~/proc/self/auxv~ via raw syscalls) so ~compiler_builtins~' aarch64 LSE/FMV detection links under ~-nostdlib~/~--no-undefined~. x86_64 path unchanged.
     - [ ] NOT arch-specific (already portable, no change): ~elf_sniff.rs~ (byte parse), the SSZ FsRequest/allowlist wire clients, the exec-chain/bwrap follow logic, all Rust orchestration.
 *** Verification
-    - [ ] Un-skip the ~ah-static-inject~ suite on aarch64 (fixtures built with an aarch64 musl toolchain); green a static-pie aarch64 hybrid fixture end-to-end (inject → scan ~svc~ sites → patch → arm → detach → in-tracee route); ~just check-static-shim~ stays ~0 DT_NEEDED~.
+    - SBI-A5a (exec-route hybrid, GREEN on aarch64 HW): the scan → body-patch →
+      in-tracee EXEC-route core is proven end-to-end on a static-pie aarch64
+      musl fixture, POST-DETACH with NO tracer attached. ~tests/hybrid_exec_route_aarch64.rs~
+      (aarch64 sibling of ~hybrid_exec_route.rs~) forks two children that each
+      ~execve~ via one ~movz x8,#221; svc #0~ stub; inject the aarch64 hybrid
+      shim (~libah_hybrid_shim_aarch64.so~ from ~build.rs~, ~0 DT_NEEDED~ / 0
+      undefined dynsyms) → scan ~svc~ → body-patch the ~execve(221)~ site with
+      the A64 abs-jump to the exec-route hook → DETACH. Observed: the TOOL exec
+      was rewritten in-tracee to ~ROUTED … agent record --passthrough --cmd
+      /bin/sh -c 'echo TOOL' … -- /bin/sh -c echo TOOL~; the PROBE exec ran
+      unchanged; the ~AllowlistMatchConsume~ RPC round-tripped through the
+      canonical ~ah-command-trace-proto~ SSZ codec (TOOL routed, PROBE not); and
+      the fail-safe (no allowlist socket) ran BOTH Local. Full aarch64 suite
+      green in the VM: lib 24 passed; hybrid-exec-route 1; elf-loader/driver
+      aarch64 2+1; 0 failed, 0 ignored. NOTE: the seccomp backstop "arm" step,
+      the H5 file/connect non-exec policies, and the AgentFS SSZ client remain
+      x86_64-only — the exec-route body-patch is the proven A64 path; ~arm~ /
+      missed-site backstop is a later A64 pass.
+    - [ ] Un-skip the FULL ~ah-static-inject~ suite on aarch64 with the seccomp
+      backstop armed (inject → scan ~svc~ → patch → ARM → detach → in-tracee
+      route + missed-site notifier); ~just check-static-shim~ stays ~0 DT_NEEDED~.
+      (Exec-route half is DONE — see above; the ~arm~ half needs the H3 seccomp
+      + ucontext A64 port.)
     - [ ] Run the ~remote_agent_matrix~ static-hybrid cells on an ARM64 runner.
     - Hand-off: point an agent on an ARM64 Linux host at this milestone; sequence mirrors x86_64 (H1→H2→H3→H4; F1/F2/F3 are mostly arch-agnostic once GETREGSET lands). ARM64 infra exists (an aarch64-linux portable daemon is bundled).
 
