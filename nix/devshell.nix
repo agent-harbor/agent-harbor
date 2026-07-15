@@ -32,6 +32,20 @@
       xcodegen-cached = if isDarwin then nixpkgs-cached.xcodegen else pkgs.xcodegen;
       mpv-cached = if isDarwin then nixpkgs-cached.mpv else pkgs.mpv;
 
+      # nFPM <= 2.47.0 leaks Go's directory type bit into APK tar mode fields
+      # for `type: tree` contents. apk-tools rejects the resulting GNU/base-256
+      # headers. Keep the exact reviewed upstream fix pinned until it is part of
+      # the nFPM release provided by nixpkgs.
+      # https://github.com/goreleaser/nfpm/pull/1113
+      nfpmWithApkTreeModeFix = pkgs.nfpm.overrideAttrs (old: {
+        patches = (old.patches or [ ]) ++ [
+          (pkgs.fetchpatch {
+            url = "https://github.com/goreleaser/nfpm/commit/0bd3097c0a3c81921c7cbb49527420ebbe8d2612.patch";
+            hash = "sha256-jw0RsvNY5TOKVptv2YxUL7ueA3JDJccw3wu+dmdxqc8=";
+          })
+        ];
+      });
+
       # Import package sets from package-sets/
       inherit (config.legacyPackages)
         # From rust-toolchain.nix
@@ -299,7 +313,7 @@
           pkgs.zstd # For extracting Arch .pkg.tar.zst packages
           pkgs.squashfsTools # mksquashfs for electron-builder AppImage (USE_SYSTEM_MKSQUASHFS=true)
           # M17: nfpm for lightweight deb/rpm packaging from portable binaries
-          pkgs.nfpm # Packaging tool for creating .deb/.rpm from config files
+          nfpmWithApkTreeModeFix # Packaging tool for creating .deb/.rpm/.apk files
           # dpkg for post-processing bundled .deb packages (adding symlinks)
           pkgs.dpkg # Provides dpkg-deb for extracting/repacking .deb files
           # Local-Docs: Linux-only docset tools (M0)
