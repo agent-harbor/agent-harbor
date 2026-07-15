@@ -11733,16 +11733,22 @@ mod tests {
         );
 
         dispatcher.set_session_status(remote_session_id, SessionStatus::Completed).await;
-        timeout(Duration::from_secs(2), async {
+        let events = timeout(Duration::from_secs(2), async {
             loop {
-                if registry.is_empty().await && orchestrator.vm_count() == 0 {
-                    return;
+                let events = session_store.get_session_events(session_id).await?;
+                if registry.is_empty().await
+                    && orchestrator.vm_count() == 0
+                    && remote_rest_handoff_cleanup_completed(&events)
+                {
+                    return Ok::<_, anyhow::Error>(events);
                 }
                 sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .context("local-VM retained launch was not cleaned after remote session completed")?;
+        .context(
+            "local-VM retained launch cleanup monitor did not finish after the remote session completed",
+        )??;
 
         assert!(registry.is_empty().await);
         assert_eq!(orchestrator.vm_count(), 0);
@@ -11752,7 +11758,6 @@ mod tests {
             delete_calls[0].args,
             vec![retained_vm_id.clone(), "force=true".to_string()]
         );
-        let events = session_store.get_session_events(session_id).await?;
         assert!(
             remote_rest_handoff_cleanup_completed(&events),
             "cleanup monitor should record completion after deleting retained local VM: {events:?}"

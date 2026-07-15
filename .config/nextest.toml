@@ -178,6 +178,11 @@ activation-store-e2e = { max-threads = 1 }
 # metadata work. Run them one at a time so a saturated workspace does not turn
 # a deterministic cache-identity contract into a scheduler timeout.
 vm-starting-point-contract = { max-threads = 1 }
+# Live devcontainer image-launch tests build images and run nested Agent Harbor
+# servers through one host Docker/Podman daemon. Serializing the binary avoids
+# concurrent image builds and container lifecycle calls overwhelming the shared
+# runtime during a workspace-wide test burst.
+devcontainer-image-launch-live = { max-threads = 1 }
 
 [[profile.default.overrides]]
 # FUSE and FSKit tests in the agentfs package use pre-existing mounts with isolated
@@ -510,6 +515,14 @@ slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
 filter = 'package(browser-credentials-migration) & binary(e2e_migration)'
 test-group = 'browser-credentials-e2e'
 slow-timeout = { period = "60s", terminate-after = 5, grace-period = "20s" }
+
+[[profile.default.overrides]]
+# The two live task-launch cases each build an OCI image and boot a nested real
+# Agent Harbor REST target. They finish quickly alone, but sharing the container
+# runtime with each other under the full suite can cross the default 60s cap.
+filter = 'package(ah-rest-server) & binary(devcontainer_image_task_launch_live)'
+test-group = 'devcontainer-image-launch-live'
+slow-timeout = { period = "60s", terminate-after = 3, grace-period = "20s" }
 
 [[profile.default.overrides]]
 # Cookie verification unit tests build and inspect synthetic browser cookie

@@ -776,9 +776,7 @@ fn linux_sandbox_agentfs_interpose_realpath_sees_lower_only_file() {
     std::fs::write(lower_dir.join("since.nim"), "discard\n").expect("write lower-only file");
     let _ = std::fs::remove_dir_all(test_interpose_runtime_dir());
 
-    let bash_cmd = r#"set -euo pipefail
-cat >agentfs-realpath-probe.c <<'C'
-#include <errno.h>
+    let probe_source = r#"#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -796,19 +794,50 @@ int main(int argc, char **argv) {
     free(resolved);
     return 0;
 }
-C
-TMPDIR=/tmp cc agentfs-realpath-probe.c -o agentfs-realpath-probe
-resolved=$(./agentfs-realpath-probe lib/std/private/since.nim)
+"#;
+    std::fs::write(ws_path.join("agentfs-realpath-probe.c"), probe_source)
+        .expect("write realpath probe source");
+    let compile = Command::new("cc")
+        .args(["agentfs-realpath-probe.c", "-o", "agentfs-realpath-probe"])
+        .current_dir(ws_path)
+        .output()
+        .expect("compile realpath probe");
+    let compile_stdout = String::from_utf8_lossy(&compile.stdout);
+    let compile_stderr = String::from_utf8_lossy(&compile.stderr);
+    if !compile.status.success() {
+        let log_path = write_sandbox_output_log(
+            "linux_sandbox_agentfs_interpose_realpath_sees_lower_only_file",
+            &compile_stdout,
+            &compile_stderr,
+        );
+        panic!(
+            "compile realpath probe failed with {}; log: {}",
+            compile.status,
+            log_path.display()
+        );
+    }
+
+    // Compiling the fixture on the host keeps the sandbox workload focused on
+    // the realpath contract. Running cc under interposition adds hundreds of
+    // unrelated loader and linker operations that can starve the per-test
+    // daemon under a full workspace I/O burst.
+    let bash_cmd = r#"set -euo pipefail
+# Executables are launched from the branch backstore. Materialize the host-built
+# lower fixture with one copy instead of compiling it through the interposer.
+cp agentfs-realpath-probe agentfs-realpath-probe-overlay
+resolved=$(./agentfs-realpath-probe-overlay lib/std/private/since.nim)
 test "$resolved" = "$PWD/lib/std/private/since.nim"
 printf '%s\n' "$resolved"
 "#;
-    let (rc, stdout, stderr) = run_sandbox(
+    let (rc, sandbox_stdout, sandbox_stderr) = run_sandbox(
         &ah,
         ws_path,
         "agentfs-interpose",
         bash_cmd,
         daemon.socket_path(),
     );
+    let stdout = format!("host cc:\n{compile_stdout}\nsandbox:\n{sandbox_stdout}");
+    let stderr = format!("host cc:\n{compile_stderr}\nsandbox:\n{sandbox_stderr}");
     let log_path = write_sandbox_output_log(
         "linux_sandbox_agentfs_interpose_realpath_sees_lower_only_file",
         &stdout,
@@ -822,7 +851,7 @@ printf '%s\n' "$resolved"
         log_path.display()
     );
     assert!(
-        stdout.contains("lib/std/private/since.nim"),
+        sandbox_stdout.contains("lib/std/private/since.nim"),
         "realpath did not report the lower-only file; log: {}",
         log_path.display()
     );

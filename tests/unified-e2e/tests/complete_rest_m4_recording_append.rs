@@ -81,9 +81,34 @@ async fn start_recording_server(
         }
     });
     abort_handles.push(server_handle.abort_handle());
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_health(addr).await?;
 
     Ok((addr, abort_handles))
+}
+
+async fn wait_for_health(addr: SocketAddr) -> Result<()> {
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .context("health client")?;
+    let healthz = format!("http://{addr}/api/v1/healthz");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+
+    loop {
+        if client
+            .get(&healthz)
+            .send()
+            .await
+            .is_ok_and(|response| response.status().is_success())
+        {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            anyhow::bail!("recording server did not become healthy at {healthz}");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 async fn create_session(http: &Client, api_url: &str) -> Result<String> {
@@ -182,7 +207,7 @@ async fn read_sse_events(
         response.status()
     );
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut body = String::new();
     let mut events = Vec::new();
     while tokio::time::Instant::now() < deadline && events.len() < expected_count {
@@ -223,7 +248,10 @@ async fn e2e_complete_rest_m4_binary_recording_append() {
     let recordings_dir = tmp.path().join("recordings");
     let http = Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(5))
+        // SSE is a long-lived response. Keep the total request budget above the
+        // explicit ten-second replay deadline so reqwest cannot cancel a
+        // healthy stream first when the workspace suite is saturated.
+        .timeout(Duration::from_secs(15))
         .build()
         .expect("HTTP client");
 

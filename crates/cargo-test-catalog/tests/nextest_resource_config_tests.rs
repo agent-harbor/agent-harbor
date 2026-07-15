@@ -29,6 +29,9 @@ const ACTIVATION_STORE_GROUP: &str = "activation-store-e2e";
 const DAEMON_SPAWN_HEAVY_GROUP: &str = "daemon-spawn-heavy";
 const REST_CHAT_NOTIFICATION_GROUP: &str = "rest-chat-notification-e2e";
 const VM_STARTING_POINT_GROUP: &str = "vm-starting-point-contract";
+const DEVCONTAINER_IMAGE_LAUNCH_LIVE_GROUP: &str = "devcontainer-image-launch-live";
+const DEVCONTAINER_IMAGE_LAUNCH_LIVE_SELECTOR: &str =
+    "package(ah-rest-server) & binary(devcontainer_image_task_launch_live)";
 const VM_STARTING_POINT_SELECTOR: &str = "package(ah-cli) & test(/^vm::recipe::tests::(e2e_dirty_starting_point_reuses_only_identical_materialization|e2e_image_backed_starting_points_qemu)$/)";
 const COMMAND_TRACE_PASSTHROUGH_SELECTOR: &str =
     "package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)";
@@ -1546,6 +1549,52 @@ fn delegated_agent_lifecycle_group_caps_default_burst_and_has_timeout_budget() {
         "delegated-agent lifecycle needs at least a 240s default-profile \
          slow-timeout budget for SQLite migration and workspace materialization \
          under full-suite load"
+    );
+}
+
+#[test]
+fn devcontainer_image_launch_live_serializes_container_runtime_with_timeout_budget() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+
+    let max_threads = config
+        .get("test-groups")
+        .and_then(toml::Value::as_table)
+        .and_then(|groups| groups.get(DEVCONTAINER_IMAGE_LAUNCH_LIVE_GROUP))
+        .and_then(toml::Value::as_table)
+        .and_then(|group| group.get("max-threads"))
+        .and_then(toml::Value::as_integer)
+        .expect("live devcontainer image-launch group must declare max-threads");
+    assert_eq!(
+        max_threads, 1,
+        "live devcontainer image launches must not contend on Docker/Podman"
+    );
+
+    let override_table =
+        overrides_for_group(&config, "default", DEVCONTAINER_IMAGE_LAUNCH_LIVE_GROUP)
+            .into_iter()
+            .find(|override_table| {
+                override_table.get("filter").and_then(toml::Value::as_str)
+                    == Some(DEVCONTAINER_IMAGE_LAUNCH_LIVE_SELECTOR)
+            })
+            .expect("default profile must classify the live devcontainer image-launch binary");
+
+    let slow_timeout = override_table
+        .get("slow-timeout")
+        .and_then(toml::Value::as_table)
+        .expect("live devcontainer image-launch override must set slow-timeout");
+    let period = slow_timeout
+        .get("period")
+        .and_then(toml::Value::as_str)
+        .and_then(|value| parse_timeout_duration(value).ok())
+        .expect("live devcontainer image-launch timeout period must parse");
+    let terminate_after = slow_timeout
+        .get("terminate-after")
+        .and_then(toml::Value::as_integer)
+        .expect("live devcontainer image-launch timeout terminate-after missing");
+    assert!(
+        period.as_secs().saturating_mul(terminate_after as u64) >= 180,
+        "live devcontainer image launches need at least 180 seconds under full-suite load"
     );
 }
 
