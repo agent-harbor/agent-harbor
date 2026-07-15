@@ -22,9 +22,15 @@
 //! / prompt changes are made.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use ah_config_types::sudo::SudoConfig;
-use ah_sudo_broker::{Broker, BrokerConfig, Shim};
+use ah_sudo_broker::{
+    ApprovalDecider, Broker, BrokerConfig, DomainApprovalRequest, EgressGrantSink, PendingRegistry,
+    SESSION_ACTIVE_ENV, SOCKET_ENV, Shim,
+};
+
+use crate::agent::network::{DomainSettings, LateBoundGrantSink, resolve_grant_sink};
 
 /// Raw launch-flag values for the sudo broker, taken straight from the CLI
 /// args. `None` / `false` mean "not specified on the CLI" so lower-precedence
@@ -185,27 +191,54 @@ fn resolve_broker_bin() -> std::io::Result<PathBuf> {
         .map_err(|_| std::io::Error::other("ah-sudo-broker binary not found"))
 }
 
-/// A live, armed broker for an agent session. Holds the running [`Broker`] and
-/// the [`Shim`]; dropping it disarms the broker (its own `Drop`) and removes the
-/// shim runtime dir. Exposes the env vars + PATH prefix to inject into the
-/// agent and the prompt preamble.
+/// A live, armed **request broker** for an agent session — the ONE guest↔host
+/// request channel (EG2a consolidation). Holds the running [`Broker`] and the
+/// [`Shim`] (the 0700 runtime dir + 0600 socket + the `sudo` PATH stand-in).
+/// The single socket serves BOTH `request-sudo` and `request-domain`
+/// (distinguished by `ah_sudo_broker::RequestKind`).
+///
+/// It is armed when the sudo vertical OR the domain (egress) knob is on:
+///
+/// - **sudo armed** → the sudo policy engine + PATH shim + sudo credential are
+///   live, and `AH_SUDO_*` are exported;
+/// - **domain armed** → a domain decider + a fail-closed [`LateBoundGrantSink`]
+///   are registered on the broker, the "Network access:" preamble is injected,
+///   and [`Self::wire_resolver_control`] threads the resolver control fd;
+/// - **domain-only** (sudo off) → the broker binds and serves ONLY domain
+///   requests; sudo requests are denied by the empty policy, no sudo credential
+///   is taken, and the `sudo` shim is NOT prepended to `PATH`.
+///
+/// Dropping it disarms the broker (its own `Drop`) and removes the shim runtime
+/// dir.
 pub struct ArmedBroker {
     shim: Shim,
-    settings: SudoSettings,
+    sudo: SudoSettings,
+    domain: DomainSettings,
+    /// Whether the sudo vertical is armed (gates the PATH shim + `AH_SUDO_*`).
+    sudo_armed: bool,
     // The serve loop runs on a background thread; the join handle is kept so the
     // thread is joined when the broker stops.
     serve_handle: Option<std::thread::JoinHandle<()>>,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
     // `Broker` is dropped last (after the serve thread is signaled) to disarm.
-    _broker: std::sync::Arc<Broker>,
+    _broker: Arc<Broker>,
+    /// The domain approval-bus registry an out-of-process surface resolves
+    /// against (EG1). `None` when the domain knob is off.
+    domain_registry: Option<PendingRegistry<DomainApprovalRequest>>,
+    /// The lazily-bound grant sink shared with the broker (fail-closed until the
+    /// resolver control channel is wired). `None` when the domain knob is off.
+    grant_sink: Option<Arc<LateBoundGrantSink>>,
 }
 
 impl ArmedBroker {
-    /// Arm the broker for `settings`: create the shim, bind + serve the broker,
-    /// and prepare the env. Returns `Ok(None)` when the settings are not armed
-    /// (no behavior change). Fails closed if the broker cannot bind/arm.
-    pub fn arm(settings: SudoSettings) -> anyhow::Result<Option<Self>> {
-        if !settings.is_armed() {
+    /// Arm the ONE request broker for `sudo` and/or `domain` settings: create the
+    /// shim, bind + serve the broker, and prepare the env. Returns `Ok(None)`
+    /// when NEITHER vertical is armed (no behavior change). Fails closed if the
+    /// broker cannot bind/arm.
+    pub fn arm(sudo: SudoSettings, domain: DomainSettings) -> anyhow::Result<Option<Self>> {
+        let sudo_armed = sudo.is_armed();
+        let domain_armed = domain.is_armed();
+        if !sudo_armed && !domain_armed {
             return Ok(None);
         }
 
@@ -214,52 +247,84 @@ impl ArmedBroker {
 
         let mut config = BrokerConfig::new(
             shim.socket_path.clone(),
-            settings.allowed_commands.clone(),
-            settings.allow_dynamic,
+            sudo.allowed_commands.clone(),
+            sudo.allow_dynamic,
         );
-        config.keepalive_secs = settings.keepalive_secs;
+        config.keepalive_secs = sudo.keepalive_secs;
+        // A domain-only session takes no sudo credential (nothing to run under
+        // `sudo`), so the broker binds + serves without `sudo -v` / keepalive.
+        config.arm_sudo = sudo_armed;
 
-        let broker = std::sync::Arc::new(Broker::bind(config)?);
+        // Register the domain vertical on the same broker when the knob is on: a
+        // decider (the reused approval bus) + a fail-closed grant sink.
+        let (domain_registry, grant_sink, domain_wiring) = if domain_armed {
+            let registry: PendingRegistry<DomainApprovalRequest> = PendingRegistry::new();
+            let sink = resolve_grant_sink();
+            let decider: Arc<dyn ApprovalDecider<DomainApprovalRequest>> =
+                Arc::new(registry.clone());
+            let sink_dyn: Arc<dyn EgressGrantSink> = sink.clone();
+            (Some(registry), Some(sink), Some((decider, sink_dyn)))
+        } else {
+            (None, None, None)
+        };
+
+        let broker = Arc::new(Broker::bind_with_domain(config, domain_wiring)?);
         let stop = broker.stop_flag();
-        let serve_broker = std::sync::Arc::clone(&broker);
+        let serve_broker = Arc::clone(&broker);
         let serve_handle = std::thread::spawn(move || {
             let _ = serve_broker.serve();
         });
 
         Ok(Some(Self {
             shim,
-            settings,
+            sudo,
+            domain,
+            sudo_armed,
             serve_handle: Some(serve_handle),
             stop,
             _broker: broker,
+            domain_registry,
+            grant_sink,
         }))
     }
 
-    /// The env vars to inject into the agent's environment: `AH_SUDO_SOCKET`,
-    /// `AH_SUDO_SESSION_ACTIVE`, and the resolved `AH_SUDO_*` settings (so the
-    /// agent's `ah agent request-sudo` and any re-launched broker see them).
+    /// Whether the sudo vertical is armed. The launch path prepends the `sudo`
+    /// PATH shim only when this is true (a domain-only session must not shadow
+    /// the real `sudo`).
+    pub fn sudo_armed(&self) -> bool {
+        self.sudo_armed
+    }
+
+    /// The env vars to inject into the agent's environment. Always exports the
+    /// ONE request socket `AH_SUDO_SOCKET` (used by BOTH `request-sudo` and
+    /// `request-domain`). Exports the sudo markers/settings only when the sudo
+    /// vertical is armed, and the domain knob marker only when it is.
     pub fn env_vars(&self) -> Vec<(String, String)> {
-        let mut env = self.shim.env_vars();
-        env.push((
-            "AH_SUDO_ALLOW_DYNAMIC".to_string(),
-            if self.settings.allow_dynamic {
-                "1"
-            } else {
-                "0"
-            }
-            .to_string(),
-        ));
-        if !self.settings.allowed_commands.is_empty() {
+        let mut env = vec![(
+            SOCKET_ENV.to_string(),
+            self.shim.socket_path.to_string_lossy().into_owned(),
+        )];
+        if self.sudo_armed {
+            env.push((SESSION_ACTIVE_ENV.to_string(), "1".to_string()));
             env.push((
-                "AH_SUDO_ALLOWED_COMMANDS".to_string(),
-                self.settings.allowed_commands.clone(),
+                "AH_SUDO_ALLOW_DYNAMIC".to_string(),
+                if self.sudo.allow_dynamic { "1" } else { "0" }.to_string(),
+            ));
+            if !self.sudo.allowed_commands.is_empty() {
+                env.push((
+                    "AH_SUDO_ALLOWED_COMMANDS".to_string(),
+                    self.sudo.allowed_commands.clone(),
+                ));
+            }
+            env.push(("AH_SUDO_RUN_AS".to_string(), self.sudo.run_as.clone()));
+            env.push((
+                "AH_SUDO_USE_DAEMON".to_string(),
+                if self.sudo.use_daemon { "1" } else { "0" }.to_string(),
             ));
         }
-        env.push(("AH_SUDO_RUN_AS".to_string(), self.settings.run_as.clone()));
-        env.push((
-            "AH_SUDO_USE_DAEMON".to_string(),
-            if self.settings.use_daemon { "1" } else { "0" }.to_string(),
-        ));
+        if self.domain.is_armed() {
+            env.push(("AH_NET_ALLOW_DYNAMIC_DOMAINS".to_string(), "1".to_string()));
+        }
         env
     }
 
@@ -273,9 +338,48 @@ impl ArmedBroker {
         self.shim.path_prefix()
     }
 
-    /// The prompt preamble to inject (always `Some` for an armed broker).
+    /// The "Privileged commands" prompt preamble to inject. `None` when the sudo
+    /// vertical is not armed.
     pub fn prompt_preamble(&self) -> Option<String> {
-        self.settings.prompt_preamble()
+        self.sudo.prompt_preamble()
+    }
+
+    /// The "Network access:" prompt preamble to inject. `None` when the domain
+    /// knob is not armed.
+    pub fn domain_preamble(&self) -> Option<String> {
+        self.domain.prompt_preamble()
+    }
+
+    /// The domain approval-bus registry, for an out-of-process approval surface
+    /// (TUI/WebUI/REST — EG1) to list and resolve pending domain requests. `None`
+    /// when the domain knob is not armed.
+    pub fn domain_registry(&self) -> Option<&PendingRegistry<DomainApprovalRequest>> {
+        self.domain_registry.as_ref()
+    }
+
+    /// Wire the resolver control channel for the CLI self-launch path (EG1).
+    ///
+    /// When the domain knob is armed and the grant sink is not already bound
+    /// (e.g. an external launcher set `AH_NET_RESOLVER_CONTROL_FD`), this creates
+    /// a `socketpair`: the broker end is bound into the grant sink so an approval
+    /// sends an `AddHost` grant live, and the resolver end's raw fd is returned
+    /// for the caller to hand to the sandbox `ProcessConfig::resolver_control_fd`
+    /// (inherited by the in-netns filtering resolver; the guest never holds it).
+    ///
+    /// Returns `Ok(None)` when the domain knob is off or the channel is already
+    /// wired (nothing to thread). The returned fd is leaked into the caller's
+    /// ownership (it must survive for inheritance by the resolver fork).
+    pub fn wire_resolver_control(&self) -> std::io::Result<Option<std::os::fd::RawFd>> {
+        use std::os::fd::IntoRawFd;
+        let Some(sink) = &self.grant_sink else {
+            return Ok(None);
+        };
+        if sink.is_wired() {
+            return Ok(None);
+        }
+        let (broker_end, resolver_end) = std::os::unix::net::UnixStream::pair()?;
+        sink.wire(broker_end);
+        Ok(Some(resolver_end.into_raw_fd()))
     }
 }
 
@@ -437,5 +541,67 @@ mod tests {
         // Not armed → preamble absent.
         let disarmed = SudoSettings::resolve(None, &SudoFlags::default());
         assert!(disarmed.prompt_preamble().is_none());
+    }
+
+    // Neither vertical armed → the broker is not started (strict no-op default).
+    #[test]
+    fn arm_neither_vertical_is_none() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_env();
+        std::env::remove_var("AH_NET_ALLOW_DYNAMIC_DOMAINS");
+        let armed = ArmedBroker::arm(SudoSettings::default(), DomainSettings::default()).unwrap();
+        assert!(armed.is_none(), "no sudo, no domain → nothing armed");
+    }
+
+    // Domain-only: the ONE socket binds and serves domain requests WITHOUT taking
+    // a sudo credential, exports `AH_SUDO_SOCKET` but NOT the sudo session marker,
+    // and does not shadow `sudo` on PATH.
+    #[test]
+    fn arm_domain_only_serves_on_one_socket_without_sudo() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_env();
+        std::env::remove_var("AH_NET_ALLOW_DYNAMIC_DOMAINS");
+        // A stub broker-bin path so `Shim::create` can write its `sudo` stand-in;
+        // the domain-only broker never execs it (`arm_sudo == false`).
+        std::env::set_var(BROKER_BIN_ENV, "/bin/true");
+
+        let armed = ArmedBroker::arm(
+            SudoSettings::default(),
+            DomainSettings {
+                allow_dynamic_domains: true,
+            },
+        )
+        .unwrap()
+        .expect("the domain knob arms the one broker");
+
+        assert!(!armed.sudo_armed(), "sudo vertical must be off");
+        let env = armed.env_vars();
+        // The ONE request socket is exported (used by request-domain).
+        assert!(
+            env.iter().any(|(k, _)| k == SOCKET_ENV),
+            "AH_SUDO_SOCKET must be exported as the one request socket"
+        );
+        // But the sudo session marker is NOT (sudo is off).
+        assert!(
+            !env.iter().any(|(k, _)| k == SESSION_ACTIVE_ENV),
+            "domain-only must not claim the sudo session is active"
+        );
+        assert!(
+            env.iter().any(|(k, v)| k == "AH_NET_ALLOW_DYNAMIC_DOMAINS" && v == "1"),
+            "domain knob marker must be exported"
+        );
+        // The domain approval-bus registry is available for EG1 surfaces...
+        assert!(armed.domain_registry().is_some());
+        // ...and the ONE socket is actually bound.
+        assert!(
+            armed.shim.socket_path.exists(),
+            "the one broker socket exists"
+        );
+        // No preamble for the (disarmed) sudo vertical; the network one is present.
+        assert!(armed.prompt_preamble().is_none());
+        assert!(armed.domain_preamble().is_some());
+
+        std::env::remove_var(BROKER_BIN_ENV);
+        std::env::remove_var("AH_NET_ALLOW_DYNAMIC_DOMAINS");
     }
 }

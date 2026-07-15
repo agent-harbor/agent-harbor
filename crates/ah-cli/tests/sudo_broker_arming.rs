@@ -19,6 +19,7 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use ah_cli::agent::network::DomainSettings;
 use ah_cli::agent::sudo::{ArmedBroker, SudoFlags, SudoSettings};
 
 /// Serializes tests mutating the process-global `AH_SUDO_*` env vars.
@@ -100,7 +101,7 @@ fn test_flags_arm_broker_and_set_env() {
     );
     assert!(settings_dyn.is_armed(), "dynamic flag must arm the broker");
     {
-        let armed = ArmedBroker::arm(settings_dyn)
+        let armed = ArmedBroker::arm(settings_dyn, DomainSettings::default())
             .expect("arming should succeed with fake sudo")
             .expect("dynamic flag arms → Some(ArmedBroker)");
 
@@ -139,7 +140,7 @@ fn test_flags_arm_broker_and_set_env() {
     );
     assert!(settings_list.is_armed(), "allowlist must arm the broker");
     {
-        let armed = ArmedBroker::arm(settings_list)
+        let armed = ArmedBroker::arm(settings_list, DomainSettings::default())
             .expect("arming should succeed")
             .expect("allowlist arms → Some(ArmedBroker)");
         assert!(
@@ -159,7 +160,8 @@ fn test_flags_arm_broker_and_set_env() {
     // (c) No flags / no config → NOT armed, no broker, no env.
     let disarmed = SudoSettings::resolve(None, &SudoFlags::default());
     assert!(!disarmed.is_armed(), "default must be disarmed");
-    let none = ArmedBroker::arm(disarmed).expect("disarmed arm is a no-op");
+    let none =
+        ArmedBroker::arm(disarmed, DomainSettings::default()).expect("disarmed arm is a no-op");
     assert!(none.is_none(), "disarmed → no broker, no env changes");
 
     clear_sudo_env();

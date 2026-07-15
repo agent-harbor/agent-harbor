@@ -1,47 +1,41 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Egress-broker integration for the agent-launch path (EG0).
+//! Egress (network-domain) settings + grant-sink wiring for the agent-launch
+//! path (EG0/EG2a).
 //!
-//! This module is the domain-egress analog of [`crate::agent::sudo`]. It turns
-//! the `--allow-dynamic-domains` launch flag (plus the `[network]` config section
-//! and the `AH_NET_ALLOW_DYNAMIC_DOMAINS` env var) into an *effective*
-//! [`DomainSettings`], following the standard precedence (CLI > env > config).
-//! When the egress broker is armed it:
+//! This module turns the `--allow-dynamic-domains` launch flag (plus the
+//! `[network]` config section and the `AH_NET_ALLOW_DYNAMIC_DOMAINS` env var)
+//! into an *effective* [`DomainSettings`], following the standard precedence
+//! (CLI > env > config). Since EG2a there is **no separate egress broker or
+//! socket**: when the domain knob is armed the ONE per-session broker (see
+//! [`crate::agent::sudo::ArmedBroker`]) registers a domain decider + grant sink
+//! and serves `ah agent request-domain` over the SAME `AH_SUDO_SOCKET`. This
+//! module provides the pieces that broker consumes:
 //!
-//! - starts a per-session [`DomainBroker`] over a private Unix socket, with the
-//!   reused [`PendingRegistry`] approval bus (an out-of-process UI resolves
-//!   pending requests — EG1);
-//! - exports `AH_NET_REQUEST_SOCKET` + `AH_NET_SESSION_ACTIVE=1` into the agent
-//!   env so `ah agent request-domain` can reach the broker;
-//! - assembles the "Network access:" prompt preamble telling the agent how to
-//!   ask.
+//! - [`DomainSettings`] / the "Network access:" prompt preamble;
+//! - [`LateBoundGrantSink`] + [`resolve_grant_sink`] — the fail-closed grant sink
+//!   whose resolver control channel is bound lazily.
 //!
 //! Everything stays disabled by default: when neither the flag, env, nor config
-//! arms the broker, [`DomainSettings::resolve`] returns a disarmed value and no
-//! env / prompt changes are made (no behavior change from a session that never
-//! heard of the egress broker).
+//! arms the knob, [`DomainSettings::resolve`] returns a disarmed value and no env
+//! / prompt changes are made.
 //!
 //! # Grant application
 //!
 //! On approval the broker opens egress by sending an `AddHost` grant to the
 //! in-netns filtering resolver's control channel. The trusted launcher/supervisor
 //! passes that channel to the broker as an inherited fd named by
-//! `AH_NET_RESOLVER_CONTROL_FD`; when it is present the broker uses a real
+//! `AH_NET_RESOLVER_CONTROL_FD`; when it is present the grant sink is a real
 //! [`ControlSocketGrantSink`]. When it is absent (a launch path that has not yet
-//! wired the resolver control channel into its own sandbox — completed in EG1),
-//! grant application **fails closed**: an approved request is reported as unable
-//! to be applied rather than silently claiming egress is open.
+//! wired the resolver control channel into its own sandbox), grant application
+//! **fails closed**: an approved request is reported as unable to be applied
+//! rather than silently claiming egress is open.
 
-use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::RwLock;
 
 use ah_config_types::network::NetworkAccessConfig;
-use ah_egress_broker::{
-    ApprovalDecider, ControlSocketGrantSink, DomainApprovalRequest, DomainBroker,
-    DomainBrokerConfig, DomainBrokerContext, EgressGrantSink, PendingRegistry, REQUEST_SOCKET_ENV,
-    SESSION_ACTIVE_ENV,
-};
+use ah_egress_broker::{ControlSocketGrantSink, EgressGrantSink};
 
 /// The env var naming an inherited fd for the resolver control channel. When set
 /// by the trusted launcher, the broker's grant sink writes `AddHost` grants to
@@ -137,10 +131,11 @@ impl DomainSettings {
 /// - the external-launcher fast path: when `AH_NET_RESOLVER_CONTROL_FD` names an
 ///   inherited fd at arm time, it is bound immediately (preserving the EG0
 ///   behavior of a launcher that pre-wired the channel);
-/// - the CLI self-launch path (EG1): [`ArmedDomainBroker::wire_resolver_control`]
+/// - the CLI self-launch path (EG1):
+///   [`ArmedBroker::wire_resolver_control`](crate::agent::sudo::ArmedBroker::wire_resolver_control)
 ///   creates the resolver socketpair, binds the broker end here, and hands the
 ///   resolver end to the sandbox `ProcessConfig`.
-struct LateBoundGrantSink {
+pub(crate) struct LateBoundGrantSink {
     inner: RwLock<Option<ControlSocketGrantSink>>,
 }
 
@@ -152,13 +147,13 @@ impl LateBoundGrantSink {
     }
 
     /// Whether a real control channel is bound (a grant would be applied live).
-    fn is_wired(&self) -> bool {
+    pub(crate) fn is_wired(&self) -> bool {
         self.inner.read().map(|g| g.is_some()).unwrap_or(false)
     }
 
     /// Bind the broker end of the resolver control channel. Idempotent-safe: a
     /// second wire replaces the previous binding.
-    fn wire(&self, stream: std::os::unix::net::UnixStream) {
+    pub(crate) fn wire(&self, stream: std::os::unix::net::UnixStream) {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         *guard = Some(ControlSocketGrantSink::new(stream));
     }
@@ -179,7 +174,7 @@ impl EgressGrantSink for LateBoundGrantSink {
 
 /// Build the late-bound grant sink, pre-wiring it from `AH_NET_RESOLVER_CONTROL_FD`
 /// when an external launcher already handed us the inherited fd.
-fn resolve_grant_sink() -> Arc<LateBoundGrantSink> {
+pub(crate) fn resolve_grant_sink() -> std::sync::Arc<LateBoundGrantSink> {
     let sink = LateBoundGrantSink::unwired();
     if let Ok(v) = std::env::var(RESOLVER_CONTROL_FD_ENV) {
         if let Ok(fd) = v.trim().parse::<std::os::fd::RawFd>() {
@@ -192,135 +187,7 @@ fn resolve_grant_sink() -> Arc<LateBoundGrantSink> {
             sink.wire(stream);
         }
     }
-    Arc::new(sink)
-}
-
-/// A live, armed egress broker for an agent session. Dropping it stops the serve
-/// loop and removes the socket. Exposes the env vars to inject into the agent and
-/// the prompt preamble.
-pub struct ArmedDomainBroker {
-    settings: DomainSettings,
-    socket_dir: PathBuf,
-    socket_path: PathBuf,
-    serve_handle: Option<std::thread::JoinHandle<()>>,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    _broker: std::sync::Arc<DomainBroker>,
-    /// The reused approval bus an out-of-process surface resolves against (EG1).
-    registry: PendingRegistry<DomainApprovalRequest>,
-    /// The lazily-bound grant sink (fail-closed until the resolver control
-    /// channel is wired). Shared with the broker; the launch path wires it via
-    /// [`Self::wire_resolver_control`].
-    grant_sink: Arc<LateBoundGrantSink>,
-}
-
-impl ArmedDomainBroker {
-    /// Arm the egress broker for `settings`: bind + serve the broker and prepare
-    /// the env. Returns `Ok(None)` when the settings are not armed (no behavior
-    /// change). Fails closed if the broker cannot bind.
-    pub fn arm(settings: DomainSettings) -> anyhow::Result<Option<Self>> {
-        if !settings.is_armed() {
-            return Ok(None);
-        }
-
-        // A private 0700 runtime dir holding the 0600 broker socket.
-        let socket_dir = std::env::temp_dir().join(format!("ah-egress-{}", std::process::id()));
-        std::fs::create_dir_all(&socket_dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&socket_dir, std::fs::Permissions::from_mode(0o700));
-        }
-        let socket_path = socket_dir.join("broker.sock");
-
-        let registry: PendingRegistry<DomainApprovalRequest> = PendingRegistry::new();
-        let decider: Arc<dyn ApprovalDecider<DomainApprovalRequest>> = Arc::new(registry.clone());
-        let grant_sink = resolve_grant_sink();
-        let grant_sink_dyn: Arc<dyn EgressGrantSink> = grant_sink.clone();
-
-        let config = DomainBrokerConfig::new(socket_path.clone());
-        let ctx = DomainBrokerContext::new(&config, decider, grant_sink_dyn);
-        let broker = std::sync::Arc::new(DomainBroker::bind(config, ctx)?);
-        let stop = broker.stop_flag();
-        let serve_broker = std::sync::Arc::clone(&broker);
-        let serve_handle = std::thread::spawn(move || {
-            let _ = serve_broker.serve();
-        });
-
-        Ok(Some(Self {
-            settings,
-            socket_dir,
-            socket_path,
-            serve_handle: Some(serve_handle),
-            stop,
-            _broker: broker,
-            registry,
-            grant_sink,
-        }))
-    }
-
-    /// Wire the resolver control channel for the CLI self-launch path (EG1).
-    ///
-    /// When the grant sink is not already bound (e.g. an external launcher set
-    /// `AH_NET_RESOLVER_CONTROL_FD`), this creates a `socketpair`: the broker end
-    /// is bound into the grant sink so an approval sends an `AddHost` grant live,
-    /// and the resolver end's raw fd is returned for the caller to hand to the
-    /// sandbox `ProcessConfig::resolver_control_fd` (inherited by the in-netns
-    /// filtering resolver; the guest never holds it).
-    ///
-    /// Returns `Ok(None)` when the channel is already wired (nothing to thread).
-    /// The returned fd is leaked into the caller's ownership (it must survive for
-    /// inheritance by the resolver fork), mirroring the EG0 e2e proof.
-    pub fn wire_resolver_control(&self) -> std::io::Result<Option<std::os::fd::RawFd>> {
-        use std::os::fd::IntoRawFd;
-        if self.grant_sink.is_wired() {
-            return Ok(None);
-        }
-        let (broker_end, resolver_end) = std::os::unix::net::UnixStream::pair()?;
-        self.grant_sink.wire(broker_end);
-        Ok(Some(resolver_end.into_raw_fd()))
-    }
-
-    /// The env vars to inject into the agent's environment.
-    pub fn env_vars(&self) -> Vec<(String, String)> {
-        vec![
-            (
-                REQUEST_SOCKET_ENV.to_string(),
-                self.socket_path.to_string_lossy().into_owned(),
-            ),
-            (SESSION_ACTIVE_ENV.to_string(), "1".to_string()),
-            (
-                "AH_NET_ALLOW_DYNAMIC_DOMAINS".to_string(),
-                if self.settings.allow_dynamic_domains {
-                    "1"
-                } else {
-                    "0"
-                }
-                .to_string(),
-            ),
-        ]
-    }
-
-    /// The prompt preamble to inject (always `Some` for an armed broker).
-    pub fn prompt_preamble(&self) -> Option<String> {
-        self.settings.prompt_preamble()
-    }
-
-    /// The reused approval-bus registry, for an out-of-process approval surface
-    /// (TUI/WebUI/REST — EG1) to list and resolve pending domain requests.
-    pub fn registry(&self) -> &PendingRegistry<DomainApprovalRequest> {
-        &self.registry
-    }
-}
-
-impl Drop for ArmedDomainBroker {
-    fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        if let Some(h) = self.serve_handle.take() {
-            let _ = h.join();
-        }
-        let _ = std::fs::remove_file(&self.socket_path);
-        let _ = std::fs::remove_dir_all(&self.socket_dir);
-    }
+    std::sync::Arc::new(sink)
 }
 
 #[cfg(test)]
@@ -380,28 +247,5 @@ mod tests {
         );
         assert!(s_cli.is_armed(), "CLI flag overrides env off");
         clear_env();
-    }
-
-    #[test]
-    fn arm_when_disarmed_is_none() {
-        let armed = ArmedDomainBroker::arm(DomainSettings::default()).unwrap();
-        assert!(armed.is_none(), "disarmed settings arm nothing");
-    }
-
-    #[test]
-    fn arm_when_armed_exports_env_and_serves() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        clear_env();
-        let armed = ArmedDomainBroker::arm(DomainSettings {
-            allow_dynamic_domains: true,
-        })
-        .unwrap()
-        .expect("armed");
-        let env = armed.env_vars();
-        assert!(env.iter().any(|(k, _)| k == REQUEST_SOCKET_ENV));
-        assert!(env.iter().any(|(k, v)| k == SESSION_ACTIVE_ENV && v == "1"));
-        assert!(armed.registry().list_pending().is_empty());
-        // Socket exists while armed.
-        assert!(armed.socket_path.exists());
     }
 }

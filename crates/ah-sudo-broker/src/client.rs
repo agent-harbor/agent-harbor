@@ -9,7 +9,7 @@ use std::io::Write;
 use std::os::unix::net::UnixStream;
 
 use crate::shim::SOCKET_ENV;
-use crate::transport::{BrokerRequest, recv_response, send_request_with_fds};
+use crate::transport::{BrokerRequest, RequestKind, recv_response, send_request_with_fds};
 
 /// Structured outcome of an `ah agent request-sudo` grant request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,12 +74,12 @@ pub fn request_sudo(command: &str, reason: &str, cwd: Option<&str>) -> GrantResu
         .or_else(|| std::env::current_dir().ok().map(|p| p.to_string_lossy().into_owned()))
         .unwrap_or_default();
 
-    let request = BrokerRequest {
+    let request = RequestKind::Sudo(BrokerRequest {
         args,
         cwd,
         reason: Some(reason.to_string()),
         grant_only: true,
-    };
+    });
 
     let mut stream = match UnixStream::connect(&socket) {
         Ok(s) => s,
@@ -160,12 +160,12 @@ pub fn run_client(front_end_argv: &[String]) -> i32 {
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
 
-    let request = BrokerRequest {
+    let request = RequestKind::Sudo(BrokerRequest {
         args: front_end_argv.to_vec(),
         cwd,
         reason: None,
         grant_only: false,
-    };
+    });
 
     let mut stream = match UnixStream::connect(&socket) {
         Ok(s) => s,
