@@ -9,6 +9,11 @@
 use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
 
+#[cfg(target_os = "linux")]
+const INTERACTIVE_APPIUM_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(target_os = "linux")]
+const APPIUM_SESSION_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
 // ---------------------------------------------------------------------------
 // CLI args
 // ---------------------------------------------------------------------------
@@ -390,10 +395,6 @@ impl ClickArgs {
                 error,
             );
         }
-        let client = AppiumClient::new(target.endpoint());
-        client.check_status().await?;
-        let webdriver_session_id = client.create_session(self.app.as_deref()).await?;
-
         let button_id = self.button.button_id();
         let payload = if let Some(ref mods) = self.modifiers {
             build_click_with_modifiers_payload(self.x, self.y, button_id, mods)
@@ -403,12 +404,39 @@ impl ClickArgs {
             build_click_actions_payload(self.x, self.y, button_id)
         };
 
-        let result = client.perform_actions(&webdriver_session_id, &payload).await;
+        // Appium's Linux driver can expose accessibility while rejecting pointer
+        // actions outside nested KWin. Treat the complete Appium exchange as one
+        // attempt: transport and session-setup failures are just as eligible for
+        // the managed-sway input path as a WebDriver action rejection.
+        let client = AppiumClient::new(target.endpoint());
+        let mut webdriver_session_id = None;
+        let appium_result = match tokio::time::timeout(INTERACTIVE_APPIUM_REQUEST_TIMEOUT, async {
+            client.check_status().await?;
+            let session_id = client.create_session(self.app.as_deref()).await?;
+            webdriver_session_id = Some(session_id.clone());
+            client.perform_actions(&session_id, &payload).await
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(anyhow::anyhow!(
+                "Appium click attempt timed out after {:?}",
+                INTERACTIVE_APPIUM_REQUEST_TIMEOUT
+            )),
+        };
 
-        let _ = client.delete_session(&webdriver_session_id).await;
+        // Cleanup must neither extend the interactive attempt indefinitely nor
+        // turn a successful Appium click into a sway click that repeats input.
+        if let Some(session_id) = webdriver_session_id {
+            let _ = tokio::time::timeout(
+                APPIUM_SESSION_CLEANUP_TIMEOUT,
+                client.delete_session(&session_id),
+            )
+            .await;
+        }
 
-        let result = match result {
-            Err(error) if should_try_sway_pointer_fallback(&error) && self.modifiers.is_none() => {
+        let result = match appium_result {
+            Err(error) if can_use_sway_pointer_fallback(&target, self.modifiers.as_deref()) => {
                 sway_click(
                     &target,
                     self.x,
@@ -473,8 +501,14 @@ impl ClickArgs {
 }
 
 #[cfg(target_os = "linux")]
-fn should_try_sway_pointer_fallback(error: &anyhow::Error) -> bool {
-    error.to_string().contains("actions only work with nested kwin")
+fn can_use_sway_pointer_fallback(
+    target: &super::session::DesktopTargetSession,
+    modifiers: Option<&str>,
+) -> bool {
+    // The sway IPC click path cannot hold keyboard modifiers. Restrict the
+    // fallback to sessions that are positively identified as managed sway so
+    // unrelated Appium errors retain their original behavior and diagnostics.
+    modifiers.is_none() && super::session::sway_ipc_socket_for_entity(&target.entity).is_some()
 }
 
 #[cfg(target_os = "linux")]

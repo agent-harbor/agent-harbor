@@ -56,13 +56,13 @@
 //! ```
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::{
-    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmImageSize, VmInfo,
-    VmOrchestrator, VmState,
+    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmImageSize,
+    VmImageStoreReconcileOptions, VmImageStoreReconcileReport, VmInfo, VmOrchestrator, VmState,
 };
 
 // ---------------------------------------------------------------------------
@@ -128,6 +128,10 @@ pub struct MockVmOrchestrator {
     image_created_at: Arc<Mutex<HashMap<String, chrono::DateTime<chrono::Utc>>>>,
     /// Provider-reported image sizes.
     image_sizes: Arc<Mutex<HashMap<String, VmImageSize>>>,
+    /// Backend-owned stale image-store artifacts returned by reconciliation.
+    image_store_residue: Arc<Mutex<Vec<PathBuf>>>,
+    /// Backend-owned artifacts whose reconciliation should report a failure.
+    image_store_reconcile_failures: Arc<Mutex<Vec<crate::VmImageStoreReconcileFailure>>>,
     /// Recorded method calls, in chronological order.
     calls: Arc<Mutex<Vec<MethodCall>>>,
     /// Pre-configured exec responses, consumed in FIFO order.
@@ -153,6 +157,8 @@ impl MockVmOrchestrator {
             images: Arc::new(Mutex::new(Vec::new())),
             image_created_at: Arc::new(Mutex::new(HashMap::new())),
             image_sizes: Arc::new(Mutex::new(HashMap::new())),
+            image_store_residue: Arc::new(Mutex::new(Vec::new())),
+            image_store_reconcile_failures: Arc::new(Mutex::new(Vec::new())),
             calls: Arc::new(Mutex::new(Vec::new())),
             exec_responses: Arc::new(Mutex::new(Vec::new())),
             start_error: Arc::new(Mutex::new(None)),
@@ -213,6 +219,27 @@ impl MockVmOrchestrator {
             .expect("lock poisoned")
             .insert(image.to_owned(), chrono::Utc::now());
         self.image_sizes.lock().expect("lock poisoned").insert(image.to_owned(), size);
+        self
+    }
+
+    /// Add a stale backend-owned image-store artifact for reconciliation tests.
+    pub fn with_image_store_residue(self, path: impl Into<PathBuf>) -> Self {
+        self.image_store_residue.lock().expect("lock poisoned").push(path.into());
+        self
+    }
+
+    /// Add a backend-owned artifact reconciliation failure for GC tests.
+    pub fn with_image_store_reconcile_failure(
+        self,
+        path: impl Into<PathBuf>,
+        error: impl Into<String>,
+    ) -> Self {
+        self.image_store_reconcile_failures.lock().expect("lock poisoned").push(
+            crate::VmImageStoreReconcileFailure {
+                path: path.into(),
+                error: error.into(),
+            },
+        );
         self
     }
 
@@ -394,6 +421,31 @@ impl VmOrchestrator for MockVmOrchestrator {
         self.image_created_at.lock().expect("lock poisoned").remove(image);
         self.image_sizes.lock().expect("lock poisoned").remove(image);
         Ok(())
+    }
+
+    fn reconcile_image_store(
+        &self,
+        options: VmImageStoreReconcileOptions,
+    ) -> Result<VmImageStoreReconcileReport, VmError> {
+        self.record(
+            "reconcile_image_store",
+            vec![
+                format!("dry_run={}", options.dry_run),
+                format!("stale_after_secs={}", options.stale_after.as_secs()),
+            ],
+        );
+        let mut residue = self.image_store_residue.lock().expect("lock poisoned");
+        let candidates = residue.clone();
+        let removed = if options.dry_run {
+            Vec::new()
+        } else {
+            std::mem::take(&mut *residue)
+        };
+        Ok(VmImageStoreReconcileReport {
+            candidates,
+            removed,
+            failures: self.image_store_reconcile_failures.lock().expect("lock poisoned").clone(),
+        })
     }
 
     fn create_vm(&self, opts: &VmCreateOptions) -> Result<VmId, VmError> {

@@ -1,78 +1,76 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-# Agent-Question-Automation RA-Cursor — real Cursor CLI approval-gate consent
-# round-trip over its NATIVE ACP transport (`cursor-agent acp`).
+# Real Cursor ACP consent round-trip. The first tool writes an absolute path
+# outside the workspace, which Cursor protects with session/request_permission.
+# The test harness replaces the declarative witness token in a temporary copy;
+# the source scenario never embeds a host path and the temporary tree is removed
+# with the test fixture.
 #
-# Cursor (cursor-cli, ApprovalPromptOnly) has NO structured question tool; its
-# genuine agent↔client interaction is an APPROVAL GATE. Cursor's
-# `permissionsService.shouldBlockShellCommand` consults a local
-# `pendingDecisionProvider`; over the ACP transport that provider issues a
-# STANDARD ACP `session/request_permission` request with options
-# {allow-once, allow-always, reject-once} (verified FIRST-HAND driving
-# `cursor-agent acp` against the cursor_proto mock — the request carries
-# `toolCall.kind: "execute"`, `status: "pending"`, and content "Not in
-# allowlist: <command>").
+# After AH selects Cursor's offered allow-once option, Cursor executes the write
+# and returns its native WriteResult over BidiAppend. The proxy must advance both
+# Cursor's execution and interaction timelines before delivering the second
+# shell command. Cursor gates it separately so the ACP client can register the
+# declared command before execution; that second approval is a routing
+# prerequisite, while the first protected-write request remains the consent
+# proof. The command writes the daemon-injected nonce and answer=allow-once into
+# m12_marker.txt.
 #
-# This scenario emits the shell tool with `skip_approval: false` (the mock's
-# `agent.v1.ShellArgs` frame then OMITS the self-approve field), and the ACP cell
-# launches cursor with a cli-config that DROPS `approvalMode: unrestricted` + the
-# `Shell(*)` allowlist. So cursor GENUINELY gates: it raises
-# `session/request_permission` to AH, AH answers `allow-once`
-# (`AcpAgentSession::select_permission_allow_option` picks the offered
-# `allow_once` option → `{"outcome":"selected","optionId":"allow-once"}`, the SAME
-# handler qwen/claude use), and ONLY THEN does cursor self-exec the shell command
-# → BidiAppend `shell_result` → the marker lands on the real remote FS.
-#
-# This is NOT self-approval: without AH's allow-once answer the gate blocks and
-# the command never runs (cursor's self-approve path is disabled here — no
-# `approvalMode: unrestricted`, no `Shell(*)`, and `skip_approval: false`).
-#
-# Only the LLM/backend is mocked (the cursor_proto Connect/protobuf mock reached
-# via the connect-redirected loopback MITM); the cursor-agent binary is real.
-#
-# The marker (m12_marker.txt) + "edit+command marker <NONCE>" content mirror the
-# canonical real-agent marker idiom so the same real-remote-FS probe +
-# daemon-nonce assertion apply; `answer=allow-once` embeds the answered outcome so
-# a landed+nonce'd marker is decisive evidence the consent round-tripped.
+# Only the LLM/backend is mocked. The cursor-agent binary, ACP permission request,
+# write execution, follow-up shell execution, remote command routing, and AHR
+# recording are real.
 
 name: cursor_consent_round_trip
-description: 'Real Cursor CLI gates a shell command over ACP session/request_permission; AH answers allow-once; Cursor continues and lands a marker on the real remote FS'
+description: 'Real Cursor protects an out-of-workspace write over ACP; AH answers allow-once; the accepted WriteResult advances to a remote marker command'
 tags: [acp, agent-question, aqa, ra-cursor, ssh-remote-sessions, m12]
 
 server:
   mode: mock
 
 timeline:
-  # User asks cursor to run a command that its approval policy will gate.
   - userInputs:
       - relativeTime: 0
         input: 'Create the marker file and read it back'
 
-  # Cursor narrates before running the tool.
   - llmResponse:
       - assistant:
           - relativeTime: 0
-            content: 'I will run the command to create and read the marker file.'
+            content: 'I will request approval before preparing the marker.'
 
-  # The shell tool with skip_approval:false → cursor's shouldBlockShellCommand
-  # raises needsApproval → ACP session/request_permission. Cursor self-execs the
-  # command ONLY after AH answers allow-once, at which point the marker lands.
-  # The marker embeds the daemon-injected AH_REMOTE_EXEC_NONCE (proves daemon
-  # routing) AND the answered outcome (answer=allow-once).
+  # Cursor's WriteArgs targets an absolute path outside the workspace. Unlike a
+  # shell command that the current Cursor release can classify as already safe,
+  # this reliably raises its native ACP permission request.
+  - agentToolUse:
+      toolName: writeFile
+      toolCallId: ra-cursor-gated-write
+      args:
+        path: '__AH_CURSOR_CONSENT_WITNESS_PATH__'
+        text: 'approved-by=allow-once'
+      result: 'Created consent witness'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'Approval received. I will now create and read the marker.'
+
+  # Consent was proven by the preceding protected write. Cursor's shell
+  # permission request also supplies the ACP command allowlist with the exact
+  # command before execution, allowing the remote-routing interposer to consume
+  # it once. This second gate is not substituted for the write consent proof.
   - agentToolUse:
       toolName: runCmd
       toolCallId: ra-cursor-gated-marker
       args:
         skip_approval: false
-        cmd: "printf 'edit+command marker %s answer=allow-once\\n' \"$AH_REMOTE_EXEC_NONCE\" > 'm12_marker.txt'; printf 'READBACK '; cat 'm12_marker.txt'; printf 'DONE\\n'"
+        cmd: "printf 'edit+command marker %s answer=allow-once\n' \"$AH_REMOTE_EXEC_NONCE\" > 'm12_marker.txt'; printf 'READBACK '; cat 'm12_marker.txt'; printf 'DONE\n'"
       result: 'READBACK edit+command marker\nDONE'
       status: ok
 
   - llmResponse:
       - assistant:
           - relativeTime: 100
-            content: 'Done. Created and read the marker file after approval.'
+            content: 'Done. Created and read the marker after approval.'
 
   - complete: true
 

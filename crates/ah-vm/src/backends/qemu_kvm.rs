@@ -62,7 +62,7 @@
 //! | Create disk overlay | `qemu-img create -f qcow2 -b <base> -F qcow2 <disk>` |
 //! | Resize disk | `qemu-img resize <disk> <size>G` |
 //! | Start VM | `qemu-system-{arch} -enable-kvm -m <mem> -smp <cpus> ...` |
-//! | Stop VM (graceful) | `kill -TERM <pid>` (sends ACPI shutdown via QEMU monitor) |
+//! | Stop VM (graceful) | QEMU monitor `system_powerdown`, then SSH recovery if needed |
 //! | Stop VM (force) | `kill -KILL <pid>` after VM PID validation |
 //! | Check alive | `/proc/<pid>/cmdline` ownership check plus `kill -0 <pid>` |
 //!
@@ -74,7 +74,7 @@
 //! - cloud-init NoCloud: <https://cloudinit.readthedocs.io/en/latest/reference/datasources/nocloud.html>
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -88,8 +88,9 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 
 use crate::{
-    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmImageSize, VmInfo,
-    VmOrchestrator, VmState,
+    ExecOptions, ExecResult, SshEndpoint, VM_OWNED_CLEANUP_MARKER_FILE, VmCreateOptions, VmError,
+    VmId, VmImageSize, VmImageStoreReconcileFailure, VmImageStoreReconcileOptions,
+    VmImageStoreReconcileReport, VmInfo, VmOrchestrator, VmState, vm_owned_cleanup_marker,
 };
 
 // ---------------------------------------------------------------------------
@@ -131,7 +132,7 @@ const DEFAULT_SSH_READY_TIMEOUT: Duration = Duration::from_secs(300);
 /// Interval between SSH readiness probe attempts.
 const SSH_PROBE_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Timeout for graceful VM shutdown (SIGTERM + ACPI powerdown).
+/// Default budget for ACPI powerdown, SSH recovery, and process exit.
 ///
 /// If the guest does not shut down within this period, the caller can
 /// retry with `force=true` to send SIGKILL. Recipe image captures need a
@@ -139,9 +140,16 @@ const SSH_PROBE_INTERVAL: Duration = Duration::from_secs(2);
 /// package-manager state before the disk image is safe to finalize.
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Timeout for sending an in-guest poweroff request over SSH before falling
-/// back to QEMU monitor/host signals.
+/// Time to let a guest respond to QEMU's ACPI power-button event before using
+/// the provisioned SSH channel as a recovery mechanism.
+const ACPI_SHUTDOWN_RESPONSE_WINDOW: Duration = Duration::from_secs(10);
+
+/// Maximum time for the SSH recovery request. The effective timeout is also
+/// capped by the caller's remaining graceful-shutdown budget.
 const SSH_SHUTDOWN_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Poll interval while waiting for QEMU to exit and release its disk.
+const GRACEFUL_SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Timeout for waiting after SIGKILL before treating a force stop as failed.
 ///
@@ -234,6 +242,11 @@ struct QemuVmConfig {
     /// Host directories exposed to the guest as virtio-9p shares.
     #[serde(default)]
     mounts: Vec<QemuVmMountConfig>,
+
+    /// Host scratch directories whose ownership was explicitly registered by
+    /// the VM creator. These survive process death but are removed with the VM.
+    #[serde(default)]
+    owned_cleanup_paths: Vec<QemuVmOwnedCleanupPath>,
 }
 
 /// Persisted representation of a QEMU shared directory.
@@ -250,6 +263,12 @@ struct QemuVmMountConfig {
 
     /// Whether the QEMU export and guest mount are read-only.
     read_only: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct QemuVmOwnedCleanupPath {
+    path: String,
+    ownership_token: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -399,8 +418,13 @@ impl QemuKvmOrchestrator {
             self.images_dir().join(format!("{image}.raw")),
         ];
         for candidate in candidates {
-            if candidate.exists() && is_disk_image(&candidate) {
-                return candidate.canonicalize().map_err(VmError::Io);
+            match fs::symlink_metadata(&candidate) {
+                Ok(metadata) if metadata.file_type().is_file() && is_disk_image(&candidate) => {
+                    return candidate.canonicalize().map_err(VmError::Io);
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(VmError::Io(error)),
             }
         }
 
@@ -451,6 +475,88 @@ impl QemuKvmOrchestrator {
             ))
         })?;
         fs::write(&config_path, data).map_err(VmError::Io)
+    }
+
+    fn validated_owned_cleanup_path(
+        &self,
+        config: &QemuVmConfig,
+        path: &Path,
+        ownership_token: &str,
+        allow_missing: bool,
+    ) -> Result<Option<PathBuf>, VmError> {
+        if ownership_token.len() != 64
+            || !ownership_token
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(VmError::OperationFailed(
+                "VM-owned cleanup token must be a 64-character hexadecimal digest".to_owned(),
+            ));
+        }
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if allow_missing && error.kind() == io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(error) => return Err(VmError::Io(error)),
+        };
+        if !metadata.file_type().is_dir() {
+            return Err(VmError::OperationFailed(format!(
+                "refusing VM-owned cleanup for non-directory path {}",
+                path.display()
+            )));
+        }
+        let canonical_path = path.canonicalize().map_err(VmError::Io)?;
+        if canonical_path.file_name().and_then(|name| name.to_str()) != Some(config.name.as_str())
+            || canonical_path.parent().and_then(Path::file_name).and_then(|name| name.to_str())
+                != Some("vm-share-contexts")
+        {
+            return Err(VmError::OperationFailed(format!(
+                "refusing VM-owned cleanup outside vm-share-contexts/{}: {}",
+                config.name,
+                canonical_path.display()
+            )));
+        }
+        let exports_context = config.mounts.iter().any(|mount| {
+            Path::new(&mount.host_path).strip_prefix(&canonical_path).is_ok_and(|relative| {
+                let mut components = relative.components();
+                components.next().is_some() && components.next().is_none()
+            })
+        });
+        if !exports_context {
+            return Err(VmError::OperationFailed(format!(
+                "refusing cleanup of {} because no VM mount is its direct child",
+                canonical_path.display()
+            )));
+        }
+
+        let marker_path = canonical_path.join(VM_OWNED_CLEANUP_MARKER_FILE);
+        let marker = read_regular_file_no_follow(&marker_path).map_err(VmError::Io)?;
+        if marker != vm_owned_cleanup_marker(self.id(), &config.id, &config.name, ownership_token) {
+            return Err(VmError::OperationFailed(format!(
+                "refusing VM-owned cleanup with mismatched marker {}",
+                marker_path.display()
+            )));
+        }
+        Ok(Some(canonical_path))
+    }
+
+    fn remove_owned_cleanup_paths(&self, config: &QemuVmConfig) -> Result<(), VmError> {
+        let mut paths = Vec::with_capacity(config.owned_cleanup_paths.len());
+        for registration in &config.owned_cleanup_paths {
+            if let Some(path) = self.validated_owned_cleanup_path(
+                config,
+                Path::new(&registration.path),
+                &registration.ownership_token,
+                true,
+            )? {
+                paths.push(path);
+            }
+        }
+        for path in paths {
+            fs::remove_dir_all(&path).map_err(VmError::Io)?;
+        }
+        Ok(())
     }
 
     /// Check whether the QEMU process for the given VM is still running.
@@ -941,10 +1047,10 @@ impl QemuKvmOrchestrator {
     /// Send a command to the QEMU monitor via the Unix socket.
     ///
     /// This is used for graceful shutdown (`system_powerdown`) and other
-    /// monitor commands. The monitor socket speaks the QMP (QEMU Machine
-    /// Protocol) text protocol.
+    /// monitor commands. The `-monitor` socket speaks QEMU's human monitor
+    /// protocol, where each command is terminated by a newline.
     ///
-    /// See <https://www.qemu.org/docs/master/interop/qemu-qmp-ref.html>
+    /// See <https://www.qemu.org/docs/master/system/monitor.html>
     fn send_monitor_command(&self, vm_id: &str, command: &str) -> Result<(), VmError> {
         let socket_path = self.monitor_socket_path(vm_id);
 
@@ -1033,7 +1139,9 @@ impl VmOrchestrator for QemuKvmOrchestrator {
             if let Ok(entries) = fs::read_dir(&images_dir) {
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    if is_disk_image(&path) {
+                    if entry.file_type().is_ok_and(|file_type| file_type.is_file())
+                        && is_disk_image(&path)
+                    {
                         images.push(path.to_string_lossy().into_owned());
                     }
                 }
@@ -1098,6 +1206,151 @@ impl VmOrchestrator for QemuKvmOrchestrator {
             )));
         }
         fs::remove_file(&image_path).map_err(VmError::Io)
+    }
+
+    fn reconcile_image_store(
+        &self,
+        options: VmImageStoreReconcileOptions,
+    ) -> Result<VmImageStoreReconcileReport, VmError> {
+        let images_dir = self.images_dir();
+        if !images_dir.is_dir() {
+            return Ok(VmImageStoreReconcileReport::default());
+        }
+
+        // Resolve and sort the directory entries before cleanup starts. This
+        // avoids losing successful-removal accounting because a later
+        // read_dir entry could not be decoded.
+        let mut paths = fs::read_dir(&images_dir)
+            .map_err(VmError::Io)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(VmError::Io)?;
+        paths.sort();
+
+        let mut report = VmImageStoreReconcileReport::default();
+        for path in paths {
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    report.failures.push(VmImageStoreReconcileFailure {
+                        path,
+                        error: error.to_string(),
+                    });
+                    continue;
+                }
+            };
+            if !metadata.file_type().is_file() {
+                continue;
+            }
+            let Some(dest) = qemu_image_alias_temp_destination(&path) else {
+                continue;
+            };
+            let is_stale = match qemu_image_store_artifact_is_stale(&path, options.stale_after) {
+                Ok(is_stale) => is_stale,
+                Err(VmError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    report.failures.push(VmImageStoreReconcileFailure {
+                        path,
+                        error: error.to_string(),
+                    });
+                    continue;
+                }
+            };
+            if !is_stale {
+                continue;
+            }
+
+            // QemuImageAliasUpdate holds this exact advisory lock before it
+            // creates the temp path and until rename/drop. A nonblocking lock
+            // therefore distinguishes abandoned crash residue from a long
+            // running conversion without trusting PIDs or lock-file mtimes.
+            let lock_path = qemu_image_alias_lock_path(&dest);
+            if fs::symlink_metadata(&lock_path)
+                .is_ok_and(|metadata| metadata.file_type().is_symlink())
+            {
+                continue;
+            }
+            let lock = match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+            {
+                Ok(lock) => lock,
+                Err(error) => {
+                    report.failures.push(VmImageStoreReconcileFailure {
+                        path,
+                        error: format!(
+                            "failed to open alias lock {}: {error}",
+                            lock_path.display()
+                        ),
+                    });
+                    continue;
+                }
+            };
+            match FileExt::try_lock_exclusive(&lock) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(error) => {
+                    report.failures.push(VmImageStoreReconcileFailure {
+                        path,
+                        error: format!(
+                            "failed to acquire alias lock {}: {error}",
+                            lock_path.display()
+                        ),
+                    });
+                    continue;
+                }
+            }
+
+            report.candidates.push(path.clone());
+            if !options.dry_run {
+                match fs::remove_file(&path) {
+                    Ok(()) => report.removed.push(path),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => report.failures.push(VmImageStoreReconcileFailure {
+                        path,
+                        error: error.to_string(),
+                    }),
+                }
+            }
+        }
+        report.candidates.sort();
+        report.removed.sort();
+        report.failures.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(report)
+    }
+
+    fn register_vm_owned_cleanup_path(
+        &self,
+        vm: &VmId,
+        path: &Path,
+        ownership_token: &str,
+    ) -> Result<(), VmError> {
+        let mut config = self.load_vm_config(vm)?;
+        let canonical_path = self
+            .validated_owned_cleanup_path(&config, path, ownership_token, false)?
+            .expect("allow_missing=false returns a validated path");
+        let canonical_path = canonical_path.to_string_lossy().into_owned();
+        if let Some(existing) = config
+            .owned_cleanup_paths
+            .iter()
+            .find(|registration| registration.path == canonical_path)
+        {
+            if existing.ownership_token == ownership_token {
+                return Ok(());
+            }
+            return Err(VmError::OperationFailed(format!(
+                "VM-owned cleanup path {canonical_path} is already registered with another token"
+            )));
+        }
+        config.owned_cleanup_paths.push(QemuVmOwnedCleanupPath {
+            path: canonical_path,
+            ownership_token: ownership_token.to_owned(),
+        });
+        self.save_vm_config(&config)
     }
 
     fn create_vm(&self, opts: &VmCreateOptions) -> Result<VmId, VmError> {
@@ -1233,6 +1486,7 @@ impl VmOrchestrator for QemuKvmOrchestrator {
             has_cloud_init: true,
             arch: self.host_arch.clone(),
             mounts,
+            owned_cleanup_paths: Vec::new(),
         };
 
         if let Err(e) = self.save_vm_config(&config) {
@@ -1372,12 +1626,6 @@ impl VmOrchestrator for QemuKvmOrchestrator {
         } else {
             let graceful_timeout = graceful_timeout.unwrap_or(GRACEFUL_SHUTDOWN_TIMEOUT);
 
-            // Graceful shutdown: first ask the guest to power off through the
-            // SSH channel used for provisioning. Some cloud images boot and
-            // serve SSH correctly while ignoring ACPI system_powerdown events.
-            let ssh_requested = request_guest_shutdown_via_ssh(self, vm, &config);
-
-            // Then try QEMU monitor ACPI powerdown as a backend-level signal.
             info!(
                 vm_id = %vm,
                 pid = pid,
@@ -1385,31 +1633,13 @@ impl VmOrchestrator for QemuKvmOrchestrator {
                 "gracefully stopping VM"
             );
 
-            // Try to send ACPI powerdown via the monitor socket.
-            // This asks the guest OS to shut down cleanly.
-            let monitor_worked = self.send_monitor_command(vm, "system_powerdown").is_ok();
-
-            if !ssh_requested && !monitor_worked && process_may_still_hold_disk(pid) {
-                // Fallback: send SIGTERM to the QEMU process.
-                // QEMU handles SIGTERM by performing a clean shutdown.
-                debug!(vm_id = %vm, "monitor command failed, sending SIGTERM");
-                send_signal(pid, 15)?; // SIGTERM
-            }
-
-            // Wait for the process to exit.
-            let deadline = Instant::now() + graceful_timeout;
-            while Instant::now() < deadline {
-                if !process_may_still_hold_disk(pid) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(500));
-            }
-
-            // If the process is still alive after the timeout, return an error.
-            // The caller can retry with force=true.
-            if process_may_still_hold_disk(pid) {
-                return Err(VmError::Timeout);
-            }
+            let mut shutdown = QemuGracefulShutdownOps {
+                orchestrator: self,
+                vm,
+                config: &config,
+                pid,
+            };
+            run_qemu_graceful_shutdown(&mut shutdown, graceful_timeout)?;
         }
 
         // Clear the SSH port and save.
@@ -1427,7 +1657,7 @@ impl VmOrchestrator for QemuKvmOrchestrator {
 
     fn delete_vm(&self, vm: &VmId, force: bool) -> Result<(), VmError> {
         // Verify the VM exists.
-        let _config = self.load_vm_config(vm)?;
+        let config = self.load_vm_config(vm)?;
 
         // If the VM is running, either stop it (force) or refuse.
         if self.is_vm_process_alive(vm) {
@@ -1443,6 +1673,16 @@ impl VmOrchestrator for QemuKvmOrchestrator {
         // Remove the entire VM directory.
         let vm_dir = self.vm_dir(vm);
         fs::remove_dir_all(&vm_dir).map_err(VmError::Io)?;
+
+        // VM deletion has priority over scratch cleanup: a corrupt marker must
+        // never keep a running or stopped VM alive. The detached recipe
+        // watchdog retains the same registration and can report or retry the
+        // generic context cleanup after observing that the VM is absent.
+        if let Err(error) = self.remove_owned_cleanup_paths(&config) {
+            return Err(VmError::OperationFailed(format!(
+                "VM '{vm}' was deleted, but its registered host context cleanup failed: {error}"
+            )));
+        }
 
         info!(vm_id = %vm, "VM deleted");
 
@@ -1740,6 +1980,16 @@ impl VmOrchestrator for QemuKvmOrchestrator {
             .map_err(VmError::Io)
     }
 
+    fn image_exists(&self, image: &str) -> Result<bool, VmError> {
+        match self.resolve_image_path(image) {
+            Ok(path) => fs::symlink_metadata(path)
+                .map(|metadata| metadata.file_type().is_file())
+                .map_err(VmError::Io),
+            Err(VmError::NotFound(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     fn image_created_at(&self, image: &str) -> Result<chrono::DateTime<chrono::Utc>, VmError> {
         let image_path = self.resolve_image_path(image)?;
         let metadata = fs::metadata(&image_path).map_err(VmError::Io)?;
@@ -1949,6 +2199,33 @@ fn write_cloud_init_secret_file(path: &Path, contents: &[u8]) -> Result<(), VmEr
     }
 }
 
+fn read_regular_file_no_follow(path: &Path) -> io::Result<String> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file() {
+        return Err(io::Error::other("path is not a regular file"));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("opened path is not a regular file"));
+    }
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)?;
+    Ok(contents)
+}
+
 fn restrict_cloud_init_secret_file(path: &Path) -> Result<(), VmError> {
     #[cfg(unix)]
     {
@@ -1973,11 +2250,142 @@ fn guest_shutdown_remote_command() -> &'static str {
      exit 127"
 }
 
+/// Operations used by the QEMU graceful-shutdown state machine.
+///
+/// Keeping time and side effects behind this private interface lets unit tests
+/// prove ordering and budget behavior without launching a guest or depending
+/// on scheduler timing.
+trait QemuGracefulShutdown {
+    fn now(&self) -> Instant;
+    fn send_acpi_powerdown(&mut self) -> bool;
+    fn request_ssh_poweroff(&mut self, timeout: Duration) -> bool;
+    fn process_may_still_hold_disk(&mut self) -> bool;
+    fn send_host_sigterm(&mut self) -> Result<(), VmError>;
+    fn sleep(&mut self, duration: Duration);
+}
+
+struct QemuGracefulShutdownOps<'a> {
+    orchestrator: &'a QemuKvmOrchestrator,
+    vm: &'a str,
+    config: &'a QemuVmConfig,
+    pid: u32,
+}
+
+impl QemuGracefulShutdown for QemuGracefulShutdownOps<'_> {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn send_acpi_powerdown(&mut self) -> bool {
+        self.orchestrator.send_monitor_command(self.vm, "system_powerdown").is_ok()
+    }
+
+    fn request_ssh_poweroff(&mut self, timeout: Duration) -> bool {
+        request_guest_shutdown_via_ssh(self.orchestrator, self.vm, self.config, timeout)
+    }
+
+    fn process_may_still_hold_disk(&mut self) -> bool {
+        process_may_still_hold_disk(self.pid)
+    }
+
+    fn send_host_sigterm(&mut self) -> Result<(), VmError> {
+        // SIGTERM is a last-resort host-side request when neither the monitor
+        // nor SSH accepted a guest shutdown request. It asks the QEMU process
+        // to terminate and flush its disk; it is not another guest ACPI event.
+        // Callers still verify that the process released the disk.
+        debug!(vm_id = %self.vm, "ACPI and SSH shutdown requests failed, sending SIGTERM");
+        send_signal(self.pid, 15)
+    }
+
+    fn sleep(&mut self, duration: Duration) {
+        thread::sleep(duration);
+    }
+}
+
+fn graceful_shutdown_remaining(started: Instant, budget: Duration, now: Instant) -> Duration {
+    budget.saturating_sub(now.saturating_duration_since(started))
+}
+
+fn wait_for_graceful_disk_release<T: QemuGracefulShutdown>(
+    shutdown: &mut T,
+    started: Instant,
+    total_budget: Duration,
+    stage_budget: Duration,
+) -> bool {
+    let stage_started = shutdown.now();
+
+    loop {
+        if !shutdown.process_may_still_hold_disk() {
+            return true;
+        }
+
+        let total_remaining = graceful_shutdown_remaining(started, total_budget, shutdown.now());
+        let stage_remaining =
+            stage_budget.saturating_sub(shutdown.now().saturating_duration_since(stage_started));
+        let sleep_for = GRACEFUL_SHUTDOWN_POLL_INTERVAL.min(total_remaining).min(stage_remaining);
+        if sleep_for.is_zero() {
+            return false;
+        }
+        shutdown.sleep(sleep_for);
+    }
+}
+
+fn run_qemu_graceful_shutdown<T: QemuGracefulShutdown>(
+    shutdown: &mut T,
+    total_budget: Duration,
+) -> Result<(), VmError> {
+    let started = shutdown.now();
+
+    // Linux guests receive the specified ACPI power-button event first. Image
+    // capture intentionally removes transient SSH credentials, so a guest that
+    // honors ACPI must never depend on the provisioning channel to stop.
+    let acpi_requested = shutdown.send_acpi_powerdown();
+    if acpi_requested {
+        let response_budget = ACPI_SHUTDOWN_RESPONSE_WINDOW.min(graceful_shutdown_remaining(
+            started,
+            total_budget,
+            shutdown.now(),
+        ));
+        if wait_for_graceful_disk_release(shutdown, started, total_budget, response_budget) {
+            return Ok(());
+        }
+    } else if !shutdown.process_may_still_hold_disk() {
+        return Ok(());
+    }
+
+    // Some images ignore the virtual ACPI button. Recover through SSH only
+    // after that response window, and never let the command exceed the
+    // caller's total timeout budget.
+    let ssh_budget = SSH_SHUTDOWN_REQUEST_TIMEOUT.min(graceful_shutdown_remaining(
+        started,
+        total_budget,
+        shutdown.now(),
+    ));
+    let ssh_requested = !ssh_budget.is_zero() && shutdown.request_ssh_poweroff(ssh_budget);
+
+    if !shutdown.process_may_still_hold_disk() {
+        return Ok(());
+    }
+
+    if !acpi_requested && !ssh_requested {
+        shutdown.send_host_sigterm()?;
+    }
+
+    let remaining = graceful_shutdown_remaining(started, total_budget, shutdown.now());
+    if wait_for_graceful_disk_release(shutdown, started, total_budget, remaining) {
+        Ok(())
+    } else {
+        Err(VmError::Timeout)
+    }
+}
+
 fn request_guest_shutdown_via_ssh(
     orchestrator: &QemuKvmOrchestrator,
     vm: &str,
     config: &QemuVmConfig,
+    timeout: Duration,
 ) -> bool {
+    let started = Instant::now();
     let base_args = match orchestrator.ssh_base_args(vm, config) {
         Ok(args) => args,
         Err(error) => {
@@ -1992,7 +2400,13 @@ fn request_guest_shutdown_via_ssh(
     }
     ssh_cmd.arg(guest_shutdown_remote_command());
 
-    match run_command_with_optional_timeout(&mut ssh_cmd, Some(SSH_SHUTDOWN_REQUEST_TIMEOUT)) {
+    let remaining = timeout.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        debug!(vm_id = %vm, "SSH guest shutdown budget expired before launch");
+        return false;
+    }
+
+    match run_command_with_optional_timeout(&mut ssh_cmd, Some(remaining)) {
         Ok(output) if output.status.success() => {
             debug!(vm_id = %vm, "requested guest shutdown over SSH");
             true
@@ -2027,6 +2441,10 @@ fn run_command_with_optional_timeout(
         return Err(VmError::Timeout);
     }
 
+    // Include output-capture setup and process launch in the command budget.
+    // In particular, a short graceful-shutdown deadline must not acquire a
+    // fresh timeout after SSH has already spent time preparing to run.
+    let started = Instant::now();
     let (stdout_capture, stdout_file) = TempOutputCapture::create("stdout")?;
     let (stderr_capture, stderr_file) = TempOutputCapture::create("stderr")?;
     let mut child = command
@@ -2034,9 +2452,17 @@ fn run_command_with_optional_timeout(
         .stderr(Stdio::from(stderr_file))
         .spawn()
         .map_err(|error| VmError::SshFailed(format!("failed to execute SSH command: {error}")))?;
-    let started = Instant::now();
 
     loop {
+        // A completion first observed after the deadline cannot be credited to
+        // this request: doing so would let a late SSH poweroff escape the
+        // caller's graceful-shutdown budget.
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(VmError::Timeout);
+        }
+
         match child.try_wait().map_err(VmError::Io)? {
             Some(status) => {
                 let stdout = stdout_capture.read()?;
@@ -2047,12 +2473,10 @@ fn run_command_with_optional_timeout(
                     stderr,
                 });
             }
-            None if started.elapsed() >= timeout => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(VmError::Timeout);
+            None => {
+                let remaining = timeout.saturating_sub(started.elapsed());
+                thread::sleep(Duration::from_millis(50).min(remaining));
             }
-            None => thread::sleep(Duration::from_millis(50)),
         }
     }
 }
@@ -2615,6 +3039,35 @@ fn qemu_image_alias_temp_path(dest: &Path, purpose: &str) -> PathBuf {
     ))
 }
 
+/// Recover the destination alias from a temp path emitted by
+/// [`qemu_image_alias_temp_path`]. Strict suffix validation prevents GC from
+/// treating unrelated hidden files in the managed directory as AH residue.
+fn qemu_image_alias_temp_destination(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?.strip_prefix('.')?;
+    let (dest_name, suffix) = ["finalize", "import", "tag"].into_iter().find_map(|purpose| {
+        let marker = format!(".tmp-{purpose}-");
+        let (dest_name, suffix) = name.rsplit_once(&marker)?;
+        Some((dest_name, suffix))
+    })?;
+    let mut components = suffix.split('-');
+    let generated_suffix = (0..3).all(|_| {
+        components.next().is_some_and(|component| {
+            !component.is_empty() && component.bytes().all(|b| b.is_ascii_digit())
+        })
+    }) && components.next().is_none();
+    if !generated_suffix || !is_disk_image(Path::new(dest_name)) {
+        return None;
+    }
+    Some(path.parent()?.join(dest_name))
+}
+
+fn qemu_image_store_artifact_is_stale(path: &Path, stale_after: Duration) -> Result<bool, VmError> {
+    let modified = fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .map_err(VmError::Io)?;
+    Ok(SystemTime::now().duration_since(modified).is_ok_and(|age| age >= stale_after))
+}
+
 fn qemu_img_measure_required_bytes(source_disk: &Path) -> Result<u64, VmError> {
     let output = host_tool_command("qemu-img")
         .args([
@@ -2906,6 +3359,41 @@ mod tests {
 
     use serial_test::serial;
 
+    fn qemu_test_log_path(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("target/test-logs/ah-vm-qemu");
+        fs::create_dir_all(&dir).expect("create QEMU test log directory");
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before epoch")
+            .as_nanos();
+        for attempt in 0..100u32 {
+            let path = dir.join(format!(
+                "{name}-{}-{nanos}-{attempt}.log",
+                std::process::id()
+            ));
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut log) => {
+                    writeln!(log, "test started").expect("initialize QEMU test log");
+                    return path;
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create QEMU test log {}: {error}", path.display()),
+            }
+        }
+        panic!("could not allocate a unique QEMU test log for {name}");
+    }
+
+    fn append_qemu_test_log(path: &Path, body: impl AsRef<str>) {
+        let mut log = OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap_or_else(|error| panic!("open QEMU test log {}: {error}", path.display()));
+        writeln!(log, "{}", body.as_ref())
+            .unwrap_or_else(|error| panic!("append QEMU test log {}: {error}", path.display()));
+    }
+
     struct EnvVarGuard {
         key: &'static str,
         original: Option<OsString>,
@@ -2928,11 +3416,493 @@ mod tests {
         }
     }
 
+    struct FakeGracefulShutdown {
+        now: Instant,
+        process_holds_disk: bool,
+        monitor_delivered: bool,
+        ssh_delivered: bool,
+        release_after_sleep: Option<usize>,
+        release_on_ssh: bool,
+        release_on_sigterm: bool,
+        monitor_duration: Duration,
+        ssh_duration: Duration,
+        sigterm_fails: bool,
+        sleep_count: usize,
+        total_slept: Duration,
+        total_elapsed: Duration,
+        ssh_timeouts: Vec<Duration>,
+        events: Vec<String>,
+    }
+
+    impl FakeGracefulShutdown {
+        fn new(monitor_delivered: bool) -> Self {
+            Self {
+                now: Instant::now(),
+                process_holds_disk: true,
+                monitor_delivered,
+                ssh_delivered: true,
+                release_after_sleep: None,
+                release_on_ssh: false,
+                release_on_sigterm: false,
+                monitor_duration: Duration::ZERO,
+                ssh_duration: Duration::ZERO,
+                sigterm_fails: false,
+                sleep_count: 0,
+                total_slept: Duration::ZERO,
+                total_elapsed: Duration::ZERO,
+                ssh_timeouts: Vec::new(),
+                events: Vec::new(),
+            }
+        }
+
+        fn advance(&mut self, duration: Duration) {
+            self.total_elapsed += duration;
+            self.now = self.now.checked_add(duration).expect("fake clock overflow");
+        }
+    }
+
+    impl QemuGracefulShutdown for FakeGracefulShutdown {
+        fn now(&self) -> Instant {
+            self.now
+        }
+
+        fn send_acpi_powerdown(&mut self) -> bool {
+            self.events.push("monitor:system_powerdown".to_owned());
+            self.advance(self.monitor_duration);
+            self.monitor_delivered
+        }
+
+        fn request_ssh_poweroff(&mut self, timeout: Duration) -> bool {
+            self.events.push(format!("ssh:{timeout:?}"));
+            self.ssh_timeouts.push(timeout);
+            let elapsed = self.ssh_duration.min(timeout);
+            self.advance(elapsed);
+            if self.ssh_duration > timeout {
+                self.events.push("ssh:timeout".to_owned());
+                return false;
+            }
+            if self.release_on_ssh {
+                self.process_holds_disk = false;
+            }
+            self.ssh_delivered
+        }
+
+        fn process_may_still_hold_disk(&mut self) -> bool {
+            self.events.push("probe".to_owned());
+            self.process_holds_disk
+        }
+
+        fn send_host_sigterm(&mut self) -> Result<(), VmError> {
+            self.events.push("sigterm".to_owned());
+            if self.sigterm_fails {
+                return Err(VmError::OperationFailed(
+                    "injected SIGTERM failure".to_owned(),
+                ));
+            }
+            if self.release_on_sigterm {
+                self.process_holds_disk = false;
+            }
+            Ok(())
+        }
+
+        fn sleep(&mut self, duration: Duration) {
+            self.events.push(format!("sleep:{duration:?}"));
+            self.sleep_count += 1;
+            self.total_slept += duration;
+            self.advance(duration);
+            if self.release_after_sleep == Some(self.sleep_count) {
+                self.process_holds_disk = false;
+            }
+        }
+    }
+
     #[test]
     fn graceful_shutdown_timeout_allows_recipe_image_capture_cleanup() {
         assert!(
             GRACEFUL_SHUTDOWN_TIMEOUT >= Duration::from_secs(300),
             "QEMU graceful shutdown must allow NixOS recipe images to flush before capture"
+        );
+    }
+
+    #[test]
+    fn graceful_shutdown_acpi_responsive_guest_never_invokes_ssh() {
+        let log_path =
+            qemu_test_log_path("graceful_shutdown_acpi_responsive_guest_never_invokes_ssh");
+        let mut shutdown = FakeGracefulShutdown::new(true);
+        shutdown.release_after_sleep = Some(1);
+
+        let result = run_qemu_graceful_shutdown(&mut shutdown, Duration::from_secs(30));
+        append_qemu_test_log(
+            &log_path,
+            format!("result={result:?}\nevents={:#?}", shutdown.events),
+        );
+
+        assert!(
+            result.is_ok(),
+            "monitor-responsive shutdown should succeed; log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            shutdown.events.first().map(String::as_str),
+            Some("monitor:system_powerdown"),
+            "ACPI must be the first shutdown action; log: {}",
+            log_path.display()
+        );
+        assert!(
+            !shutdown.events.iter().any(|event| event.starts_with("ssh:")),
+            "a monitor-responsive guest must not depend on scrubbed SSH credentials; log: {}",
+            log_path.display()
+        );
+        assert!(
+            !shutdown.events.iter().any(|event| event == "sigterm"),
+            "host signals are unnecessary after ACPI shutdown; log: {}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn graceful_shutdown_slow_acpi_responsive_guest_never_invokes_ssh() {
+        let log_path =
+            qemu_test_log_path("graceful_shutdown_slow_acpi_responsive_guest_never_invokes_ssh");
+        let mut shutdown = FakeGracefulShutdown::new(true);
+        shutdown.release_after_sleep = Some(12);
+
+        let result = run_qemu_graceful_shutdown(&mut shutdown, Duration::from_secs(30));
+        append_qemu_test_log(
+            &log_path,
+            format!(
+                "result={result:?}\ntotal_slept={:?}\nevents={:#?}",
+                shutdown.total_slept, shutdown.events
+            ),
+        );
+
+        assert!(
+            result.is_ok(),
+            "a guest that releases its disk six seconds after ACPI must stop cleanly; log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            shutdown.total_slept,
+            Duration::from_secs(6),
+            "the virtual clock must exercise a shutdown beyond the former five-second window; log: {}",
+            log_path.display()
+        );
+        assert!(
+            shutdown.total_slept > Duration::from_secs(5)
+                && shutdown.total_slept < ACPI_SHUTDOWN_RESPONSE_WINDOW,
+            "the regression must release strictly between five seconds and the ACPI response limit; log: {}",
+            log_path.display()
+        );
+        assert!(
+            !shutdown.events.iter().any(|event| event.starts_with("ssh:")),
+            "a slow but responsive ACPI guest must not be raced by SSH recovery; log: {}",
+            log_path.display()
+        );
+        assert!(
+            !shutdown.events.iter().any(|event| event == "sigterm"),
+            "a slow but responsive ACPI guest must not receive a host signal; log: {}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn graceful_shutdown_uses_ssh_recovery_after_acpi_response_window() {
+        let log_path =
+            qemu_test_log_path("graceful_shutdown_uses_ssh_recovery_after_acpi_response_window");
+        let mut shutdown = FakeGracefulShutdown::new(true);
+        shutdown.release_on_ssh = true;
+
+        let result = run_qemu_graceful_shutdown(&mut shutdown, Duration::from_secs(30));
+        append_qemu_test_log(
+            &log_path,
+            format!(
+                "result={result:?}\ntotal_slept={:?}\nevents={:#?}",
+                shutdown.total_slept, shutdown.events
+            ),
+        );
+
+        let ssh_index = shutdown.events.iter().position(|event| event.starts_with("ssh:"));
+        assert!(
+            result.is_ok(),
+            "SSH recovery shutdown should succeed; log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            shutdown.events.first().map(String::as_str),
+            Some("monitor:system_powerdown"),
+            "ACPI must precede SSH recovery; log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            shutdown.total_slept,
+            ACPI_SHUTDOWN_RESPONSE_WINDOW,
+            "SSH must wait for the complete bounded ACPI response window; log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            shutdown.ssh_timeouts,
+            [SSH_SHUTDOWN_REQUEST_TIMEOUT],
+            "SSH recovery must receive only its bounded request budget; log: {}",
+            log_path.display()
+        );
+        assert!(
+            ssh_index.is_some(),
+            "an ACPI-unresponsive guest must receive SSH recovery; log: {}",
+            log_path.display()
+        );
+        assert!(
+            !shutdown.events.iter().any(|event| event == "sigterm"),
+            "successful SSH recovery must not send a host signal; log: {}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn graceful_shutdown_monitor_failure_tries_ssh_without_waiting() {
+        let log_path =
+            qemu_test_log_path("graceful_shutdown_monitor_failure_tries_ssh_without_waiting");
+        let mut shutdown = FakeGracefulShutdown::new(false);
+        shutdown.release_on_ssh = true;
+
+        let result = run_qemu_graceful_shutdown(&mut shutdown, Duration::from_secs(30));
+        append_qemu_test_log(
+            &log_path,
+            format!(
+                "result={result:?}\ntotal_slept={:?}\nevents={:#?}",
+                shutdown.total_slept, shutdown.events
+            ),
+        );
+
+        let monitor_index = shutdown
+            .events
+            .iter()
+            .position(|event| event == "monitor:system_powerdown")
+            .expect("monitor event");
+        let ssh_index = shutdown
+            .events
+            .iter()
+            .position(|event| event.starts_with("ssh:"))
+            .expect("SSH event");
+        assert!(
+            result.is_ok(),
+            "SSH recovery after monitor failure should succeed; log: {}",
+            log_path.display()
+        );
+        assert!(
+            monitor_index < ssh_index,
+            "the monitor attempt must precede SSH recovery; log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            shutdown.total_slept,
+            Duration::ZERO,
+            "monitor delivery failure must not consume the ACPI response window; log: {}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn graceful_shutdown_uses_sigterm_only_when_acpi_and_ssh_fail() {
+        let log_path =
+            qemu_test_log_path("graceful_shutdown_uses_sigterm_only_when_acpi_and_ssh_fail");
+        let mut shutdown = FakeGracefulShutdown::new(false);
+        shutdown.ssh_delivered = false;
+        shutdown.release_on_sigterm = true;
+
+        let result = run_qemu_graceful_shutdown(&mut shutdown, Duration::from_secs(30));
+        append_qemu_test_log(
+            &log_path,
+            format!("result={result:?}\nevents={:#?}", shutdown.events),
+        );
+
+        let monitor_index = shutdown
+            .events
+            .iter()
+            .position(|event| event == "monitor:system_powerdown")
+            .expect("monitor event");
+        let ssh_index = shutdown
+            .events
+            .iter()
+            .position(|event| event.starts_with("ssh:"))
+            .expect("SSH event");
+        let sigterm_index = shutdown
+            .events
+            .iter()
+            .position(|event| event == "sigterm")
+            .expect("SIGTERM event");
+        assert!(
+            result.is_ok(),
+            "host-signal recovery should wait for disk release; log: {}",
+            log_path.display()
+        );
+        assert!(
+            monitor_index < ssh_index && ssh_index < sigterm_index,
+            "SIGTERM must follow failed ACPI and SSH requests; log: {}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn graceful_shutdown_does_not_exceed_short_caller_budget() {
+        let log_path = qemu_test_log_path("graceful_shutdown_does_not_exceed_short_caller_budget");
+        let mut shutdown = FakeGracefulShutdown::new(true);
+        let caller_budget = Duration::from_millis(75);
+
+        let result = run_qemu_graceful_shutdown(&mut shutdown, caller_budget);
+        append_qemu_test_log(
+            &log_path,
+            format!(
+                "result={result:?}\ntotal_slept={:?}\nevents={:#?}",
+                shutdown.total_slept, shutdown.events
+            ),
+        );
+
+        assert!(
+            matches!(result, Err(VmError::Timeout)),
+            "an unresponsive guest must time out; log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            shutdown.total_slept,
+            caller_budget,
+            "polling must not sleep past a short caller timeout; log: {}",
+            log_path.display()
+        );
+        assert!(
+            !shutdown.events.iter().any(|event| event.starts_with("ssh:")),
+            "SSH must not begin after the caller budget is exhausted; log: {}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn graceful_shutdown_caps_ssh_recovery_to_total_caller_budget() {
+        let log_path =
+            qemu_test_log_path("graceful_shutdown_caps_ssh_recovery_to_total_caller_budget");
+        let mut shutdown = FakeGracefulShutdown::new(true);
+        shutdown.monitor_duration = Duration::from_secs(2);
+        shutdown.ssh_duration = Duration::from_secs(30);
+        let caller_budget = Duration::from_secs(17);
+
+        let result = run_qemu_graceful_shutdown(&mut shutdown, caller_budget);
+        append_qemu_test_log(
+            &log_path,
+            format!(
+                "result={result:?}\ntotal_elapsed={:?}\nssh_timeouts={:?}\nevents={:#?}",
+                shutdown.total_elapsed, shutdown.ssh_timeouts, shutdown.events
+            ),
+        );
+
+        assert!(
+            matches!(result, Err(VmError::Timeout)),
+            "a guest still holding its disk at the deadline must time out; log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            shutdown.ssh_timeouts,
+            [Duration::from_secs(5)],
+            "monitor delivery and the ACPI response window must reduce the SSH budget; log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            shutdown.total_elapsed,
+            caller_budget,
+            "ACPI waiting and SSH recovery must share one caller deadline; log: {}",
+            log_path.display()
+        );
+        assert!(
+            shutdown.events.iter().any(|event| event == "ssh:timeout"),
+            "the fake SSH operation must exercise its bounded timeout; log: {}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn graceful_shutdown_zero_budget_does_not_wait_or_launch_ssh() {
+        let log_path =
+            qemu_test_log_path("graceful_shutdown_zero_budget_does_not_wait_or_launch_ssh");
+        let mut shutdown = FakeGracefulShutdown::new(false);
+        shutdown.ssh_delivered = false;
+
+        let result = run_qemu_graceful_shutdown(&mut shutdown, Duration::ZERO);
+        append_qemu_test_log(
+            &log_path,
+            format!(
+                "result={result:?}\ntotal_elapsed={:?}\nevents={:#?}",
+                shutdown.total_elapsed, shutdown.events
+            ),
+        );
+
+        assert!(
+            matches!(result, Err(VmError::Timeout)),
+            "a running guest must not be reported stopped at a zero deadline; log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            shutdown.events.first().map(String::as_str),
+            Some("monitor:system_powerdown"),
+            "the monitor remains the first graceful request; log: {}",
+            log_path.display()
+        );
+        assert!(
+            shutdown.ssh_timeouts.is_empty(),
+            "zero remaining budget must prevent an SSH process launch; log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            shutdown.total_elapsed,
+            Duration::ZERO,
+            "a zero caller budget must not sleep; log: {}",
+            log_path.display()
+        );
+        assert!(
+            shutdown.events.iter().any(|event| event == "sigterm"),
+            "failed monitor delivery with no SSH budget must retain the host fallback; log: {}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn graceful_shutdown_propagates_host_sigterm_failure() {
+        let log_path = qemu_test_log_path("graceful_shutdown_propagates_host_sigterm_failure");
+        let mut shutdown = FakeGracefulShutdown::new(false);
+        shutdown.ssh_delivered = false;
+        shutdown.sigterm_fails = true;
+
+        let result = run_qemu_graceful_shutdown(&mut shutdown, Duration::from_secs(30));
+        append_qemu_test_log(
+            &log_path,
+            format!("result={result:?}\nevents={:#?}", shutdown.events),
+        );
+
+        assert!(
+            matches!(
+                result,
+                Err(VmError::OperationFailed(ref message))
+                    if message == "injected SIGTERM failure"
+            ),
+            "a failed host signal must not be converted to shutdown success; log: {}",
+            log_path.display()
+        );
+        let monitor_index = shutdown
+            .events
+            .iter()
+            .position(|event| event == "monitor:system_powerdown")
+            .expect("monitor event");
+        let ssh_index = shutdown
+            .events
+            .iter()
+            .position(|event| event.starts_with("ssh:"))
+            .expect("SSH event");
+        let sigterm_index = shutdown
+            .events
+            .iter()
+            .position(|event| event == "sigterm")
+            .expect("SIGTERM event");
+        assert!(
+            monitor_index < ssh_index && ssh_index < sigterm_index,
+            "the propagated failure must occur after both graceful requests; log: {}",
+            log_path.display()
         );
     }
 
@@ -2985,10 +3955,16 @@ exit 0
             has_cloud_init: true,
             arch: "x86_64".to_owned(),
             mounts: Vec::new(),
+            owned_cleanup_paths: Vec::new(),
         };
 
         assert!(
-            request_guest_shutdown_via_ssh(&orchestrator, &config.id, &config),
+            request_guest_shutdown_via_ssh(
+                &orchestrator,
+                &config.id,
+                &config,
+                SSH_SHUTDOWN_REQUEST_TIMEOUT,
+            ),
             "successful SSH command should count as a guest shutdown request"
         );
 
@@ -3248,6 +4224,7 @@ exit 0
             has_cloud_init: true,
             arch: "x86_64".to_owned(),
             mounts: Vec::new(),
+            owned_cleanup_paths: Vec::new(),
         };
         orch.save_vm_config(&config).expect("write fake VM config");
         fs::write(orch.pid_file_path(&vm_id), pid.to_string()).expect("forge qemu pidfile");
@@ -3393,6 +4370,135 @@ exit 0
     }
 
     #[test]
+    fn qemu_delete_removes_registered_context_without_touching_siblings() {
+        let log_path = qemu_test_log_path("qemu-delete-owned-context");
+        let temp = tempfile::tempdir().expect("temp qemu base");
+        let orch = QemuKvmOrchestrator {
+            base_dir: temp.path().join("store"),
+            qemu_binary: "qemu-system-x86_64".to_owned(),
+            host_arch: "x86_64".to_owned(),
+        };
+        let vm_id = "owned-context-vm".to_owned();
+        let vm_name = "owned-context-build";
+        fs::create_dir_all(orch.vm_dir(&vm_id)).expect("create fake VM dir");
+        let contexts = temp.path().join("vm-share-contexts");
+        let context = contexts.join(vm_name);
+        let mount = context.join("workspaces");
+        let sibling = contexts.join("sibling-build");
+        fs::create_dir_all(&mount).expect("create context mount");
+        fs::create_dir_all(&sibling).expect("create sibling context");
+        let token = "a".repeat(64);
+        fs::write(
+            context.join(VM_OWNED_CLEANUP_MARKER_FILE),
+            vm_owned_cleanup_marker("qemu", &vm_id, vm_name, &token),
+        )
+        .expect("write context marker");
+        let config = QemuVmConfig {
+            id: vm_id.clone(),
+            name: vm_name.to_owned(),
+            base_image: "/images/base.qcow2".to_owned(),
+            cpus: 2,
+            memory_mb: 2048,
+            disk_gb: 20,
+            ssh_port: None,
+            ssh_user: "ah".to_owned(),
+            has_cloud_init: true,
+            arch: "x86_64".to_owned(),
+            mounts: vec![QemuVmMountConfig {
+                name: "workspaces".to_owned(),
+                host_path: mount.canonicalize().expect("canonical mount").display().to_string(),
+                guest_path: "/mnt/workspaces".to_owned(),
+                read_only: true,
+            }],
+            owned_cleanup_paths: Vec::new(),
+        };
+        orch.save_vm_config(&config).expect("save fake VM config");
+        orch.register_vm_owned_cleanup_path(&vm_id, &context, &token)
+            .expect("register context");
+
+        orch.delete_vm(&vm_id, true).expect("delete VM and context");
+        fs::write(
+            &log_path,
+            format!(
+                "vm_id={vm_id}\ncontext={}\nsibling={}\n",
+                context.display(),
+                sibling.display()
+            ),
+        )
+        .expect("write diagnostic log");
+        assert!(!orch.vm_dir(&vm_id).exists(), "VM metadata must be deleted");
+        assert!(!context.exists(), "registered context must be deleted");
+        assert!(sibling.is_dir(), "sibling context must remain untouched");
+    }
+
+    #[test]
+    fn qemu_context_validation_failure_still_deletes_vm_metadata() {
+        let log_path = qemu_test_log_path("qemu-delete-invalid-owned-context");
+        let temp = tempfile::tempdir().expect("temp qemu base");
+        let orch = QemuKvmOrchestrator {
+            base_dir: temp.path().join("store"),
+            qemu_binary: "qemu-system-x86_64".to_owned(),
+            host_arch: "x86_64".to_owned(),
+        };
+        let vm_id = "invalid-context-vm".to_owned();
+        let vm_name = "invalid-context-build";
+        fs::create_dir_all(orch.vm_dir(&vm_id)).expect("create fake VM dir");
+        let context = temp.path().join("vm-share-contexts").join(vm_name);
+        let mount = context.join("workspaces");
+        fs::create_dir_all(&mount).expect("create context mount");
+        let token = "b".repeat(64);
+        fs::write(
+            context.join(VM_OWNED_CLEANUP_MARKER_FILE),
+            vm_owned_cleanup_marker("qemu", &vm_id, vm_name, &"c".repeat(64)),
+        )
+        .expect("write forged context marker");
+        orch.save_vm_config(&QemuVmConfig {
+            id: vm_id.clone(),
+            name: vm_name.to_owned(),
+            base_image: "/images/base.qcow2".to_owned(),
+            cpus: 2,
+            memory_mb: 2048,
+            disk_gb: 20,
+            ssh_port: None,
+            ssh_user: "ah".to_owned(),
+            has_cloud_init: true,
+            arch: "x86_64".to_owned(),
+            mounts: vec![QemuVmMountConfig {
+                name: "workspaces".to_owned(),
+                host_path: mount.canonicalize().expect("canonical mount").display().to_string(),
+                guest_path: "/mnt/workspaces".to_owned(),
+                read_only: true,
+            }],
+            owned_cleanup_paths: vec![QemuVmOwnedCleanupPath {
+                path: context.canonicalize().expect("canonical context").display().to_string(),
+                ownership_token: token,
+            }],
+        })
+        .expect("save fake VM config");
+
+        let error = orch
+            .delete_vm(&vm_id, true)
+            .expect_err("forged marker must report context cleanup failure");
+        fs::write(
+            &log_path,
+            format!("error={error}\ncontext={}\n", context.display()),
+        )
+        .expect("write diagnostic log");
+        assert!(
+            error.to_string().contains("VM 'invalid-context-vm' was deleted"),
+            "VM deletion must remain primary: {error}"
+        );
+        assert!(
+            !orch.vm_dir(&vm_id).exists(),
+            "VM metadata must still be deleted"
+        );
+        assert!(
+            context.is_dir(),
+            "invalid context must not be recursively deleted"
+        );
+    }
+
+    #[test]
     fn test_qemu_image_import_registers_alias_for_recipe_lookup() {
         let temp = tempfile::tempdir().expect("temp qemu image store");
         let source = temp.path().join("source.qcow2");
@@ -3420,6 +4526,84 @@ exit 0
                 "sha256:{}",
                 sha256_file(&source).expect("fixture digest should compute")
             )
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_qemu_image_exists_does_not_read_image_content() {
+        let log_path = qemu_test_log_path("test_qemu_image_exists_does_not_read_image_content");
+        let temp = tempfile::tempdir().expect("temp qemu image store");
+        let source = temp.path().join("source.qcow2");
+        fs::write(&source, b"content must not be read").expect("write source image");
+        let orch = QemuKvmOrchestrator {
+            base_dir: temp.path().join("store"),
+            qemu_binary: "qemu-system-x86_64".to_owned(),
+            host_arch: "x86_64".to_owned(),
+        };
+        orch.import_image(&source, "ah-exact-hit").expect("import qcow2 fixture");
+        let image_path = orch.resolve_image_path("ah-exact-hit").expect("resolve imported image");
+        fs::set_permissions(&image_path, fs::Permissions::from_mode(0o000))
+            .expect("make image content unreadable");
+
+        assert!(
+            orch.image_exists("ah-exact-hit").expect("probe image existence"),
+            "existence probe must resolve provider ownership without opening image content; log={}",
+            log_path.display()
+        );
+        assert!(
+            !orch.image_exists("ah-missing").expect("probe missing image"),
+            "missing provider image must still be detected; log={}",
+            log_path.display()
+        );
+        let directory_alias = orch.images_dir().join("ah-directory.qcow2");
+        fs::create_dir(&directory_alias).expect("create non-file image alias fixture");
+        assert!(
+            !orch.image_exists("ah-directory").expect("probe non-file image alias"),
+            "a provider path with an image extension is not usable unless it is a regular file; log={}",
+            log_path.display()
+        );
+        let symlink_alias = orch.images_dir().join("ah-symlink.qcow2");
+        std::os::unix::fs::symlink(&image_path, &symlink_alias)
+            .expect("create symlink image alias fixture");
+        assert!(
+            !orch.image_exists("ah-symlink").expect("probe symlink image alias"),
+            "a provider image alias must not escape the image store through a symlink; log={}",
+            log_path.display()
+        );
+        let direct_symlink = temp.path().join("direct-image.qcow2");
+        std::os::unix::fs::symlink(&source, &direct_symlink)
+            .expect("create explicit direct-image symlink fixture");
+        assert!(
+            orch.image_exists(direct_symlink.to_str().unwrap())
+                .expect("probe explicit direct-image symlink"),
+            "explicit image paths must retain normal path canonicalization semantics; log={}",
+            log_path.display()
+        );
+        let listed_images = orch.list_images().expect("list provider images");
+        assert!(
+            listed_images.contains(&image_path.to_string_lossy().into_owned()),
+            "the real managed image must remain listed; images={listed_images:?}; log={}",
+            log_path.display()
+        );
+        assert!(
+            !listed_images.contains(&directory_alias.to_string_lossy().into_owned())
+                && !listed_images.contains(&symlink_alias.to_string_lossy().into_owned()),
+            "provider listing must omit non-file and symlink aliases; images={listed_images:?}; log={}",
+            log_path.display()
+        );
+        assert!(
+            orch.image_digest("ah-exact-hit").is_err(),
+            "regression fixture must prove full digesting would need content access; log={}",
+            log_path.display()
+        );
+        append_qemu_test_log(
+            &log_path,
+            format!(
+                "image={}\nexists=true\nmissing=false\nnon_file=false\nsymlink_alias=false\n\
+                 direct_symlink=true\nlisted_images={listed_images:?}",
+                image_path.display()
+            ),
         );
     }
 
@@ -3564,6 +4748,7 @@ esac
                 has_cloud_init: true,
                 arch: "x86_64".to_owned(),
                 mounts: vec![],
+                owned_cleanup_paths: Vec::new(),
             })
             .expect("write stopped VM config");
         }
@@ -3643,6 +4828,163 @@ esac
     }
 
     #[test]
+    fn qemu_reconcile_removes_only_stale_unlocked_finalization_residue() {
+        let log_path =
+            qemu_test_log_path("qemu_reconcile_removes_only_stale_unlocked_finalization_residue");
+        let temp = tempfile::tempdir().expect("temp qemu image store");
+        let orch = QemuKvmOrchestrator {
+            base_dir: temp.path().join("store"),
+            qemu_binary: "qemu-system-x86_64".to_owned(),
+            host_arch: "x86_64".to_owned(),
+        };
+        fs::create_dir_all(orch.images_dir()).expect("create QEMU images directory");
+
+        let abandoned_finalize = orch.images_dir().join(
+            ".ah-linux-nixos-24.11-agent-harbor-startingpoint-085739c04-f3594030a3a8.qcow2.tmp-finalize-3636019-1783557754454255392-0",
+        );
+        let abandoned_import = orch
+            .images_dir()
+            .join(".ah-import.qcow2.tmp-import-3636020-1783557754454255393-1");
+        let abandoned_tag =
+            orch.images_dir().join(".ah-tag.qcow2.tmp-tag-3636021-1783557754454255394-2");
+        let active =
+            orch.images_dir().join(".ah-active.qcow2.tmp-finalize-42-1783557754454255395-3");
+        let inaccessible = orch
+            .images_dir()
+            .join(".ah-inaccessible.qcow2.tmp-finalize-43-1783557754454255396-4");
+        let malformed = orch.images_dir().join(".notes.qcow2.tmp-finalize-not-ah-residue");
+        for path in [
+            &abandoned_finalize,
+            &abandoned_import,
+            &abandoned_tag,
+            &active,
+            &inaccessible,
+            &malformed,
+        ] {
+            fs::write(path, b"partial image bytes").expect("write temp image artifact");
+        }
+
+        let active_dest = orch.images_dir().join("ah-active.qcow2");
+        let active_lock_path = qemu_image_alias_lock_path(&active_dest);
+        let active_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&active_lock_path)
+            .expect("open active image lock");
+        active_lock.lock_exclusive().expect("hold active image lock");
+
+        let inaccessible_dest = orch.images_dir().join("ah-inaccessible.qcow2");
+        let inaccessible_lock_path = qemu_image_alias_lock_path(&inaccessible_dest);
+        fs::create_dir(&inaccessible_lock_path).expect("create inaccessible lock lookalike");
+
+        let fresh = orch
+            .reconcile_image_store(VmImageStoreReconcileOptions {
+                stale_after: Duration::from_secs(60 * 60),
+                dry_run: false,
+            })
+            .expect("fresh residue reconciliation");
+        append_qemu_test_log(&log_path, format!("fresh={fresh:#?}"));
+        assert!(
+            fresh.candidates.is_empty() && fresh.removed.is_empty() && fresh.failures.is_empty(),
+            "fresh artifacts must not be candidates; log={}",
+            log_path.display()
+        );
+
+        let dry_run = orch
+            .reconcile_image_store(VmImageStoreReconcileOptions {
+                stale_after: Duration::ZERO,
+                dry_run: true,
+            })
+            .expect("dry-run residue reconciliation");
+        append_qemu_test_log(&log_path, format!("dry_run={dry_run:#?}"));
+        let mut expected_abandoned = vec![
+            abandoned_finalize.clone(),
+            abandoned_import.clone(),
+            abandoned_tag.clone(),
+        ];
+        expected_abandoned.sort();
+        assert_eq!(
+            dry_run.candidates,
+            expected_abandoned,
+            "all exact, unlocked AH alias temp artifacts are dry-run candidates; log={}",
+            log_path.display()
+        );
+        assert!(
+            dry_run.removed.is_empty()
+                && abandoned_finalize.exists()
+                && abandoned_import.exists()
+                && abandoned_tag.exists(),
+            "dry-run must not remove its candidate; log={}",
+            log_path.display()
+        );
+        assert_eq!(dry_run.failures.len(), 1, "log={}", log_path.display());
+        assert_eq!(
+            dry_run.failures[0].path,
+            inaccessible,
+            "an inaccessible lock must be reported without hiding other candidates; log={}",
+            log_path.display()
+        );
+
+        let applied = orch
+            .reconcile_image_store(VmImageStoreReconcileOptions {
+                stale_after: Duration::ZERO,
+                dry_run: false,
+            })
+            .expect("apply residue reconciliation");
+        append_qemu_test_log(&log_path, format!("applied={applied:#?}"));
+        assert_eq!(applied.candidates, expected_abandoned);
+        assert_eq!(applied.removed, applied.candidates);
+        assert_eq!(applied.failures.len(), 1, "log={}", log_path.display());
+        assert!(
+            !abandoned_finalize.exists() && !abandoned_import.exists() && !abandoned_tag.exists(),
+            "abandoned finalize, import, and tag artifacts should be removed; log={}",
+            log_path.display()
+        );
+        assert!(
+            active.exists(),
+            "artifact protected by the finalizer lock must remain; log={}",
+            log_path.display()
+        );
+        assert!(
+            malformed.exists(),
+            "unowned lookalike must remain; log={}",
+            log_path.display()
+        );
+        assert!(
+            inaccessible.exists(),
+            "artifact whose destination lock cannot be opened must remain; log={}",
+            log_path.display()
+        );
+        let abandoned_dest = orch
+            .images_dir()
+            .join("ah-linux-nixos-24.11-agent-harbor-startingpoint-085739c04-f3594030a3a8.qcow2");
+        assert!(
+            qemu_image_alias_lock_path(&abandoned_dest).exists()
+                && qemu_image_alias_lock_path(&orch.images_dir().join("ah-import.qcow2")).exists()
+                && qemu_image_alias_lock_path(&orch.images_dir().join("ah-tag.qcow2")).exists(),
+            "persistent flock inode must not be unlinked; log={}",
+            log_path.display()
+        );
+
+        FileExt::unlock(&active_lock).expect("release active image lock");
+        let after_unlock = orch
+            .reconcile_image_store(VmImageStoreReconcileOptions {
+                stale_after: Duration::ZERO,
+                dry_run: false,
+            })
+            .expect("reconcile after finalizer exits");
+        append_qemu_test_log(&log_path, format!("after_unlock={after_unlock:#?}"));
+        assert_eq!(
+            after_unlock.removed,
+            vec![active],
+            "artifact becomes eligible only after its finalizer releases the lock; log={}",
+            log_path.display()
+        );
+    }
+
+    #[test]
     fn test_qemu_image_alias_rejects_path_traversal() {
         let err = image_alias_file_name("../escape").expect_err("alias with separator rejected");
         assert!(
@@ -3676,6 +5018,7 @@ esac
                 guest_path: "/mnt/workspaces".to_owned(),
                 read_only: true,
             }],
+            owned_cleanup_paths: Vec::new(),
         };
 
         let args = orch.build_qemu_args(&config, 2222);
@@ -3719,6 +5062,7 @@ esac
             has_cloud_init: true,
             arch: "x86_64".to_owned(),
             mounts: Vec::new(),
+            owned_cleanup_paths: Vec::new(),
         };
 
         let args = orch.build_qemu_args(&config, 2222);
@@ -4277,6 +5621,7 @@ ID        TAG               VM SIZE                DATE       VM CLOCK
                 guest_path: "/mnt/workspaces".to_owned(),
                 read_only: true,
             }],
+            owned_cleanup_paths: Vec::new(),
         };
 
         let json = serde_json::to_string_pretty(&config).expect("should serialize");

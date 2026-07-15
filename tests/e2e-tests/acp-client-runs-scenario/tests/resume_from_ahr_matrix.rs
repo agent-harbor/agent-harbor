@@ -189,6 +189,19 @@ async fn wait_for_child_output(
     })
 }
 
+// Versioned resume clients can spend substantial wall time starting and
+// draining while the proxy remains healthy and the full workspace competes
+// for CPU and I/O. Keep this below the matrix's 480-second nextest budget while
+// allowing the observed 45-second saturated wait to complete.
+const RESUME_AGENT_EXIT_TIMEOUT: Duration = Duration::from_secs(180);
+const RESUME_MATRIX_NEXTEST_TIMEOUT: Duration = Duration::from_secs(480);
+
+#[test]
+fn resume_agent_exit_timeout_preserves_nextest_headroom() {
+    assert!(RESUME_AGENT_EXIT_TIMEOUT >= Duration::from_secs(180));
+    assert!(RESUME_AGENT_EXIT_TIMEOUT < RESUME_MATRIX_NEXTEST_TIMEOUT);
+}
+
 fn bounded_output_excerpt(output: &str) -> &str {
     const MAX_BYTES: usize = 4_000;
     if output.len() <= MAX_BYTES {
@@ -463,6 +476,7 @@ async fn record_ahr_session(
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
+        extras: None,
         manager: None,
         labels: Default::default(),
         webhooks: vec![],
@@ -2208,7 +2222,7 @@ async fn run_resume_from_ahr_claude_code_impl(
     match child {
         Ok(child) => {
             let output =
-                wait_for_child_output(child, "Claude Code", Duration::from_secs(45)).await?;
+                wait_for_child_output(child, "Claude Code", RESUME_AGENT_EXIT_TIMEOUT).await?;
             tracing::info!("Claude Code exited with status: {}", output.status);
 
             let stdout_text = String::from_utf8_lossy(&output.stdout);
@@ -2451,7 +2465,7 @@ async fn run_resume_from_ahr_codex_impl(
 
     match child {
         Ok(child) => {
-            let output = wait_for_child_output(child, "Codex", Duration::from_secs(45)).await?;
+            let output = wait_for_child_output(child, "Codex", RESUME_AGENT_EXIT_TIMEOUT).await?;
             tracing::info!("Codex exited with status: {}", output.status);
 
             let stdout_text = String::from_utf8_lossy(&output.stdout);

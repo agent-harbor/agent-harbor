@@ -17,6 +17,7 @@ import { Title, Meta } from '@solidjs/meta';
 import { VoicePanel, type TranscriptSegment } from '~/components/task-details/VoicePanel';
 import {
   apiClient,
+  type ExtrasListResponse,
   type VoiceCallChunkResponse,
   type VoiceCallEventResponse,
   type UserVoicePreferences,
@@ -48,6 +49,7 @@ const TABS = [
   { id: 'keyboard', label: 'Keyboard Shortcuts' },
   { id: 'agents', label: 'Agent Settings' },
   { id: 'active', label: 'Active Agents' },
+  { id: 'extras', label: 'Extras' },
 ] as const;
 
 type TabId = (typeof TABS)[number]['id'];
@@ -242,6 +244,9 @@ export default function Settings(props: { initialTab?: TabId }) {
           </Show>
           <Show when={activeTab() === 'active'}>
             <ActiveAgentsSettings />
+          </Show>
+          <Show when={activeTab() === 'extras'}>
+            <ExtrasSettings />
           </Show>
         </div>
       </div>
@@ -1097,6 +1102,133 @@ function ActiveAgentsSettings() {
           )}
         </For>
       </div>
+    </div>
+  );
+}
+
+/**
+ * Extras settings panel (EX5 / D9).
+ *
+ * Views and edits the effective default Extras set via the `/api/v1/extras`
+ * REST endpoints (list / add / remove). The `installed` and `clamped` diagnostics
+ * from the list response are surfaced as badges so the operator can see which
+ * defaults are backed by the local store and which the monotonic policy floor
+ * clamped. See `specs/Public/Extras.md`.
+ */
+function ExtrasSettings() {
+  const [extras, { refetch }] = createResource<ExtrasListResponse>(() => apiClient.listExtras());
+  const [newExtra, setNewExtra] = createSignal('');
+  const [busy, setBusy] = createSignal(false);
+  const [error, setError] = createSignal<string | null>(null);
+
+  const installedSet = createMemo(() => new Set(extras()?.installed ?? []));
+  const clampedSet = createMemo(() => new Set(extras()?.clamped ?? []));
+
+  const handleAdd = async (event: Event) => {
+    event.preventDefault();
+    const name = newExtra().trim();
+    if (name.length === 0 || busy()) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await apiClient.addExtra({ name });
+      setNewExtra('');
+      await refetch();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to add Extra');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRemove = async (name: string) => {
+    if (busy()) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await apiClient.removeExtra(name);
+      await refetch();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to remove Extra');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div class="max-w-2xl space-y-6">
+      <div>
+        <h2 class="text-lg font-bold text-heading">Extras</h2>
+        <p class="mt-1 text-sm text-secondary">
+          Manage the default Extras applied to new tasks. Adds and removes edit the user-scoped{' '}
+          <code>[extras] default</code> set.
+        </p>
+      </div>
+
+      <Show when={error()}>
+        <div
+          role="alert"
+          class="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger"
+        >
+          {error()}
+        </div>
+      </Show>
+
+      <form class="flex gap-2" onSubmit={handleAdd}>
+        <input
+          type="text"
+          value={newExtra()}
+          onInput={event => setNewExtra(event.currentTarget.value)}
+          placeholder="extra-name[@version]"
+          aria-label="Extra name to add"
+          class="flex-1 rounded-lg border border-bdr bg-surface-hover px-3 py-2 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+        />
+        <button
+          type="submit"
+          disabled={busy() || newExtra().trim().length === 0}
+          class="rounded-lg border border-brand/50 bg-brand/20 px-4 py-2 text-sm font-medium text-brand transition-colors hover:bg-brand/30 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          Add
+        </button>
+      </form>
+
+      <Show when={!extras.loading} fallback={<p class="text-sm text-secondary">Loading Extras…</p>}>
+        <div class="space-y-3">
+          <Show
+            when={(extras()?.default.length ?? 0) > 0}
+            fallback={<p class="text-sm text-secondary">No default Extras configured.</p>}
+          >
+            <For each={extras()?.default ?? []}>
+              {name => (
+                <div class="flex items-center justify-between rounded-xl border border-default bg-surface-overlay p-4">
+                  <div class="flex items-center gap-2">
+                    <p class="text-sm font-medium text-heading">{name}</p>
+                    <Show when={installedSet().has(name)}>
+                      <span class="rounded-full bg-brand/20 px-2 py-0.5 text-xs text-brand">
+                        installed
+                      </span>
+                    </Show>
+                    <Show when={clampedSet().has(name)}>
+                      <span class="rounded-full bg-danger/20 px-2 py-0.5 text-xs text-danger">
+                        clamped
+                      </span>
+                    </Show>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={busy()}
+                    onClick={() => void handleRemove(name)}
+                    aria-label={`Remove ${name}`}
+                    class="rounded-lg border border-bdr px-3 py-1.5 text-sm text-secondary transition-colors hover:border-danger/50 hover:text-danger disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    Remove
+                  </button>
+                </div>
+              )}
+            </For>
+          </Show>
+        </div>
+      </Show>
     </div>
   );
 }

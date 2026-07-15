@@ -70,6 +70,16 @@ export type {
   FleetShape,
   LeaderPreference,
   FleetConfig,
+  // Extras management types (EX5)
+  ExtraMcpServerInfo,
+  ExtraCredentialInfo,
+  ExtraInfo,
+  ExtrasListResponse,
+  AddExtraRequest,
+  ExtrasMutationResponse,
+  // Marketplace catalog browse types (D10)
+  MarketplaceExtraSummary,
+  MarketplaceBrowseResponse,
   // Task types
   CreateTaskRequest,
   CreateTaskResponse,

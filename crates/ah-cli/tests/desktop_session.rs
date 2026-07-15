@@ -13,7 +13,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1095,27 +1096,285 @@ fn e2e_desktop_click_falls_back_to_sway_ipc_for_managed_session() {
     });
     assert_eq!(report["success"], true);
 
-    let requests = server.join().expect("join fake WebDriver").expect("server ok");
-    assert!(
-        requests
-            .iter()
-            .any(|request| request.method == "POST" && request.path == "/session/actions-1/actions"),
-        "desktop click should try Appium actions before the sway fallback: {requests:#?}"
+    let requests = server.join().expect("join fake WebDriver").unwrap_or_else(|error| {
+        panic!(
+            "fake WebDriver failed: {error}; log={}",
+            env.log_path.display()
+        )
+    });
+    assert_eq!(
+        request_routes(&requests),
+        [
+            "GET /status",
+            "POST /session",
+            "POST /session/actions-1/actions",
+            "DELETE /session/actions-1",
+        ],
+        "desktop click should complete the Appium action attempt before sway fallback; log={}",
+        env.log_path.display()
     );
-    let sway_calls = fs::read_to_string(&sway_log).expect("swaymsg log");
-    assert!(
-        sway_calls.contains(&format!(
-            "args=-s {} seat seat0 cursor set 12 34",
-            sway_socket.display()
-        )),
-        "sway fallback should target the session IPC socket; log={sway_calls}"
+    assert_sway_left_click(&env, &sway_log, &sway_socket, 12, 34);
+
+    let _ = env
+        .real_desktop_command()
+        .args(["desktop", "session", "kill", &session_id])
+        .output();
+    if session_host.try_wait().expect("query fake host").is_none() {
+        let _ = session_host.kill();
+    }
+    let _ = session_host.wait();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn e2e_desktop_click_falls_back_promptly_when_appium_status_stalls() {
+    let env = TestEnv::new("e2e_desktop_click_falls_back_promptly_when_appium_status_stalls");
+    let (endpoint, server) = spawn_status_stalling_webdriver_server();
+    let fake_bin = env._tmp.path().join("fake-bin");
+    fs::create_dir_all(&fake_bin).expect("fake bin dir");
+    let sway_log = env._tmp.path().join("swaymsg.log");
+    write_executable(
+        &fake_bin.join("swaymsg"),
+        "#!/bin/sh\nset -eu\nprintf 'args=%s\\n' \"$*\" >> \"$FAKE_SWAYMSG_LOG\"\ncase \" $* \" in\n  *' -t get_seats '*) printf '[{\"name\":\"seat0\",\"capabilities\":3,\"devices\":[{\"identifier\":\"fake-keyboard\"}]}]\\n' ;;\nesac\n",
+    );
+
+    let (session_id, mut session_host) =
+        env.register_real_desktop_session("sway-click-stalled-appium", &endpoint);
+    let sway_socket = env.runtime_dir.join(format!("ah-cu-{}-test-ipc", session_host.id()));
+    fs::write(&sway_socket, "").expect("fake sway socket marker");
+
+    let path = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var_os("PATH").unwrap_or_default().to_string_lossy()
+    );
+    let output = env
+        .real_desktop_command()
+        .args([
+            "desktop",
+            "click",
+            "--json",
+            "--session",
+            &session_id,
+            "56",
+            "78",
+        ])
+        .env("PATH", &path)
+        .env("XDG_RUNTIME_DIR", &env.runtime_dir)
+        .env("FAKE_SWAYMSG_LOG", &sway_log)
+        .output()
+        .expect("run desktop click with stalled Appium");
+    env.log_output(
+        "desktop-click-stalled-appium-fallback",
+        &["desktop", "click", "--json", "--session", &session_id],
+        &output,
+    );
+    env.assert_success("desktop click stalled Appium fallback", &output);
+
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "click output should be JSON ({error}); log={}\nstdout:\n{}",
+            env.log_path.display(),
+            String::from_utf8_lossy(&output.stdout)
+        )
+    });
+    assert_eq!(report["success"], true);
+    let observation = server.join().expect("join stalled fake WebDriver").unwrap_or_else(|error| {
+        panic!(
+            "stalled fake WebDriver failed: {error}; log={}",
+            env.log_path.display()
+        )
+    });
+    assert_eq!(
+        request_routes(&observation.requests),
+        ["GET /status"],
+        "click should probe Appium once before falling back; log={}",
+        env.log_path.display()
     );
     assert!(
-        sway_calls.contains("args=-s ")
-            && sway_calls.contains(" seat seat0 cursor press button1")
-            && sway_calls.contains(" seat seat0 cursor release button1"),
-        "sway fallback should synthesize a left click; log={sway_calls}"
+        observation.peer_disconnected,
+        "the bounded Appium attempt should cancel the stalled HTTP request; log={}",
+        env.log_path.display()
     );
+    assert_sway_left_click(&env, &sway_log, &sway_socket, 56, 78);
+
+    let _ = env
+        .real_desktop_command()
+        .args(["desktop", "session", "kill", &session_id])
+        .output();
+    if session_host.try_wait().expect("query fake host").is_none() {
+        let _ = session_host.kill();
+    }
+    let _ = session_host.wait();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn e2e_desktop_click_does_not_drop_modifiers_during_sway_fallback() {
+    let env = TestEnv::new("e2e_desktop_click_does_not_drop_modifiers_during_sway_fallback");
+    let (endpoint, server) = spawn_actions_failing_webdriver_server();
+    let fake_bin = env._tmp.path().join("fake-bin");
+    fs::create_dir_all(&fake_bin).expect("fake bin dir");
+    let sway_log = env._tmp.path().join("swaymsg.log");
+    write_executable(
+        &fake_bin.join("swaymsg"),
+        "#!/bin/sh\nset -eu\nprintf 'args=%s\\n' \"$*\" >> \"$FAKE_SWAYMSG_LOG\"\ncase \" $* \" in\n  *' -t get_seats '*) printf '[{\"name\":\"seat0\",\"capabilities\":3,\"devices\":[{\"identifier\":\"fake-keyboard\"}]}]\\n' ;;\nesac\n",
+    );
+
+    let (session_id, mut session_host) =
+        env.register_real_desktop_session("sway-click-modifiers", &endpoint);
+    let sway_socket = env.runtime_dir.join(format!("ah-cu-{}-test-ipc", session_host.id()));
+    fs::write(&sway_socket, "").expect("fake sway socket marker");
+
+    let path = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var_os("PATH").unwrap_or_default().to_string_lossy()
+    );
+    let output = env
+        .real_desktop_command()
+        .args([
+            "desktop",
+            "click",
+            "--json",
+            "--session",
+            &session_id,
+            "--modifiers",
+            "ctrl",
+            "12",
+            "34",
+        ])
+        .env("PATH", &path)
+        .env("XDG_RUNTIME_DIR", &env.runtime_dir)
+        .env("FAKE_SWAYMSG_LOG", &sway_log)
+        .output()
+        .expect("run desktop click with modifiers");
+    env.log_output(
+        "desktop-click-modifiers-no-sway-fallback",
+        &["desktop", "click", "--json", "--session", &session_id],
+        &output,
+    );
+    env.assert_success("desktop click modifier error report", &output);
+
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "click output should be JSON ({error}); log={}\nstdout:\n{}",
+            env.log_path.display(),
+            String::from_utf8_lossy(&output.stdout)
+        )
+    });
+    assert_eq!(report["success"], false);
+    assert_eq!(report["error"]["source"], "appium");
+
+    let requests = server.join().expect("join fake WebDriver").unwrap_or_else(|error| {
+        panic!(
+            "fake WebDriver failed: {error}; log={}",
+            env.log_path.display()
+        )
+    });
+    assert_eq!(
+        request_routes(&requests),
+        [
+            "GET /status",
+            "POST /session",
+            "POST /session/actions-1/actions",
+            "DELETE /session/actions-1",
+        ],
+        "modified click should still attempt Appium; log={}",
+        env.log_path.display()
+    );
+    assert_sway_preflight_only(&env, &sway_log, &sway_socket);
+
+    let _ = env
+        .real_desktop_command()
+        .args(["desktop", "session", "kill", &session_id])
+        .output();
+    if session_host.try_wait().expect("query fake host").is_none() {
+        let _ = session_host.kill();
+    }
+    let _ = session_host.wait();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn e2e_desktop_click_does_not_fall_back_after_success_when_appium_cleanup_stalls() {
+    let env = TestEnv::new(
+        "e2e_desktop_click_does_not_fall_back_after_success_when_appium_cleanup_stalls",
+    );
+    let (endpoint, server) = spawn_cleanup_stalling_webdriver_server();
+    let fake_bin = env._tmp.path().join("fake-bin");
+    fs::create_dir_all(&fake_bin).expect("fake bin dir");
+    let sway_log = env._tmp.path().join("swaymsg.log");
+    write_executable(
+        &fake_bin.join("swaymsg"),
+        "#!/bin/sh\nset -eu\nprintf 'args=%s\\n' \"$*\" >> \"$FAKE_SWAYMSG_LOG\"\ncase \" $* \" in\n  *' -t get_seats '*) printf '[{\"name\":\"seat0\",\"capabilities\":3,\"devices\":[{\"identifier\":\"fake-keyboard\"}]}]\\n' ;;\nesac\n",
+    );
+
+    let (session_id, mut session_host) =
+        env.register_real_desktop_session("sway-click-cleanup-stall", &endpoint);
+    let sway_socket = env.runtime_dir.join(format!("ah-cu-{}-test-ipc", session_host.id()));
+    fs::write(&sway_socket, "").expect("fake sway socket marker");
+
+    let path = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var_os("PATH").unwrap_or_default().to_string_lossy()
+    );
+    let output = env
+        .real_desktop_command()
+        .args([
+            "desktop",
+            "click",
+            "--json",
+            "--session",
+            &session_id,
+            "90",
+            "91",
+        ])
+        .env("PATH", &path)
+        .env("XDG_RUNTIME_DIR", &env.runtime_dir)
+        .env("FAKE_SWAYMSG_LOG", &sway_log)
+        .output()
+        .expect("run desktop click with stalled Appium cleanup");
+    env.log_output(
+        "desktop-click-stalled-cleanup",
+        &["desktop", "click", "--json", "--session", &session_id],
+        &output,
+    );
+    env.assert_success("desktop click with stalled Appium cleanup", &output);
+
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "click output should be JSON ({error}); log={}\nstdout:\n{}",
+            env.log_path.display(),
+            String::from_utf8_lossy(&output.stdout)
+        )
+    });
+    assert_eq!(report["success"], true);
+
+    let observation = server.join().expect("join stalled fake WebDriver").unwrap_or_else(|error| {
+        panic!(
+            "stalled fake WebDriver failed: {error}; log={}",
+            env.log_path.display()
+        )
+    });
+    assert_eq!(
+        request_routes(&observation.requests),
+        [
+            "GET /status",
+            "POST /session",
+            "POST /session/actions-1/actions",
+            "DELETE /session/actions-1",
+        ],
+        "successful Appium click should only enter cleanup before returning; log={}",
+        env.log_path.display()
+    );
+    assert!(
+        observation.peer_disconnected,
+        "bounded cleanup should cancel the stalled DELETE request; log={}",
+        env.log_path.display()
+    );
+    assert_sway_preflight_only(&env, &sway_log, &sway_socket);
 
     let _ = env
         .real_desktop_command()
@@ -1922,17 +2181,61 @@ struct HttpRequest {
 }
 
 #[cfg(target_os = "linux")]
+struct StatusStallObservation {
+    requests: Vec<HttpRequest>,
+    peer_disconnected: bool,
+}
+
+#[cfg(target_os = "linux")]
+struct FakeWebDriverServer<T> {
+    cancelled: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<Result<T, String>>>,
+    cancel_before_join: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl<T> FakeWebDriverServer<T> {
+    fn new(
+        cancelled: Arc<AtomicBool>,
+        handle: thread::JoinHandle<Result<T, String>>,
+        cancel_before_join: bool,
+    ) -> Self {
+        Self {
+            cancelled,
+            handle: Some(handle),
+            cancel_before_join,
+        }
+    }
+
+    fn join(mut self) -> thread::Result<Result<T, String>> {
+        if self.cancel_before_join {
+            self.cancelled.store(true, Ordering::Release);
+        }
+        self.handle.take().expect("fake server handle").join()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<T> Drop for FakeWebDriverServer<T> {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn spawn_tree_webdriver_server(
     app_name: &'static str,
-) -> (String, thread::JoinHandle<Result<Vec<HttpRequest>, String>>) {
+) -> (String, FakeWebDriverServer<Vec<HttpRequest>>) {
     spawn_tree_webdriver_server_with_source(format!(
         r#"<node role="desktop frame" name="main"><node role="application" name="{app_name}"/></node>"#
     ))
 }
 
 #[cfg(target_os = "linux")]
-fn spawn_empty_tree_webdriver_server()
--> (String, thread::JoinHandle<Result<Vec<HttpRequest>, String>>) {
+fn spawn_empty_tree_webdriver_server() -> (String, FakeWebDriverServer<Vec<HttpRequest>>) {
     spawn_tree_webdriver_server_with_source(
         r#"<node role="desktop frame" name="main"/>"#.to_string(),
     )
@@ -1941,15 +2244,16 @@ fn spawn_empty_tree_webdriver_server()
 #[cfg(target_os = "linux")]
 fn spawn_tree_webdriver_server_with_source(
     source: String,
-) -> (String, thread::JoinHandle<Result<Vec<HttpRequest>, String>>) {
+) -> (String, FakeWebDriverServer<Vec<HttpRequest>>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake WebDriver");
     listener.set_nonblocking(true).expect("set nonblocking");
     let endpoint = format!("http://{}", listener.local_addr().expect("local addr"));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let server_cancelled = Arc::clone(&cancelled);
     let handle = thread::spawn(move || {
         let mut requests = Vec::new();
-        let timeout = Duration::from_secs(5);
 
-        let (mut stream, request) = accept_http_request(&listener, timeout)?;
+        let (mut stream, request) = accept_http_request(&listener, &server_cancelled)?;
         write_http_response(
             &mut stream,
             "200 OK",
@@ -1957,7 +2261,7 @@ fn spawn_tree_webdriver_server_with_source(
         )?;
         requests.push(request);
 
-        let (mut stream, request) = accept_http_request(&listener, timeout)?;
+        let (mut stream, request) = accept_http_request(&listener, &server_cancelled)?;
         write_http_response(
             &mut stream,
             "200 OK",
@@ -1966,38 +2270,38 @@ fn spawn_tree_webdriver_server_with_source(
         requests.push(request);
 
         let body = serde_json::json!({ "value": source }).to_string();
-        let (mut stream, request) = accept_http_request(&listener, timeout)?;
+        let (mut stream, request) = accept_http_request(&listener, &server_cancelled)?;
         write_http_response(&mut stream, "200 OK", &body)?;
         requests.push(request);
 
-        let (mut stream, request) = accept_http_request(&listener, timeout)?;
+        let (mut stream, request) = accept_http_request(&listener, &server_cancelled)?;
         write_http_response(&mut stream, "200 OK", r#"{"value":null}"#)?;
         requests.push(request);
 
         Ok(requests)
     });
-    (endpoint, handle)
+    (endpoint, FakeWebDriverServer::new(cancelled, handle, true))
 }
 
 #[cfg(target_os = "linux")]
-fn spawn_actions_failing_webdriver_server()
--> (String, thread::JoinHandle<Result<Vec<HttpRequest>, String>>) {
+fn spawn_actions_failing_webdriver_server() -> (String, FakeWebDriverServer<Vec<HttpRequest>>) {
     spawn_actions_failing_webdriver_server_for_attempts(1)
 }
 
 #[cfg(target_os = "linux")]
 fn spawn_actions_failing_webdriver_server_for_attempts(
     attempts: usize,
-) -> (String, thread::JoinHandle<Result<Vec<HttpRequest>, String>>) {
+) -> (String, FakeWebDriverServer<Vec<HttpRequest>>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake WebDriver");
     listener.set_nonblocking(true).expect("set nonblocking");
     let endpoint = format!("http://{}", listener.local_addr().expect("local addr"));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let server_cancelled = Arc::clone(&cancelled);
     let handle = thread::spawn(move || {
         let mut requests = Vec::new();
-        let timeout = Duration::from_secs(5);
 
         for _ in 0..attempts {
-            let (mut stream, request) = accept_http_request(&listener, timeout)?;
+            let (mut stream, request) = accept_http_request(&listener, &server_cancelled)?;
             write_http_response(
                 &mut stream,
                 "200 OK",
@@ -2005,7 +2309,7 @@ fn spawn_actions_failing_webdriver_server_for_attempts(
             )?;
             requests.push(request);
 
-            let (mut stream, request) = accept_http_request(&listener, timeout)?;
+            let (mut stream, request) = accept_http_request(&listener, &server_cancelled)?;
             write_http_response(
                 &mut stream,
                 "200 OK",
@@ -2013,7 +2317,7 @@ fn spawn_actions_failing_webdriver_server_for_attempts(
             )?;
             requests.push(request);
 
-            let (mut stream, request) = accept_http_request(&listener, timeout)?;
+            let (mut stream, request) = accept_http_request(&listener, &server_cancelled)?;
             write_http_response(
                 &mut stream,
                 "500 Internal Server Error",
@@ -2021,22 +2325,155 @@ fn spawn_actions_failing_webdriver_server_for_attempts(
             )?;
             requests.push(request);
 
-            let (mut stream, request) = accept_http_request(&listener, timeout)?;
+            let (mut stream, request) = accept_http_request(&listener, &server_cancelled)?;
             write_http_response(&mut stream, "200 OK", r#"{"value":null}"#)?;
             requests.push(request);
         }
 
         Ok(requests)
     });
-    (endpoint, handle)
+    (endpoint, FakeWebDriverServer::new(cancelled, handle, true))
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_status_stalling_webdriver_server() -> (String, FakeWebDriverServer<StatusStallObservation>)
+{
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind stalled fake WebDriver");
+    listener.set_nonblocking(true).expect("set nonblocking");
+    let endpoint = format!("http://{}", listener.local_addr().expect("local addr"));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let server_cancelled = Arc::clone(&cancelled);
+    let handle = thread::spawn(move || {
+        let (stream, request) = accept_http_request(&listener, &server_cancelled)?;
+        let peer_disconnected = wait_for_http_peer_disconnect(&stream, &server_cancelled)?;
+        Ok(StatusStallObservation {
+            requests: vec![request],
+            peer_disconnected,
+        })
+    });
+    (endpoint, FakeWebDriverServer::new(cancelled, handle, false))
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_cleanup_stalling_webdriver_server() -> (String, FakeWebDriverServer<StatusStallObservation>)
+{
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind stalled fake WebDriver");
+    listener.set_nonblocking(true).expect("set nonblocking");
+    let endpoint = format!("http://{}", listener.local_addr().expect("local addr"));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let server_cancelled = Arc::clone(&cancelled);
+    let handle = thread::spawn(move || {
+        let mut requests = Vec::new();
+
+        let (mut stream, request) = accept_http_request(&listener, &server_cancelled)?;
+        write_http_response(
+            &mut stream,
+            "200 OK",
+            r#"{"value":{"ready":true,"message":"fake webdriver ready"}}"#,
+        )?;
+        requests.push(request);
+
+        let (mut stream, request) = accept_http_request(&listener, &server_cancelled)?;
+        write_http_response(
+            &mut stream,
+            "200 OK",
+            r#"{"value":{"sessionId":"actions-1","capabilities":{"app":"Root"}}}"#,
+        )?;
+        requests.push(request);
+
+        let (mut stream, request) = accept_http_request(&listener, &server_cancelled)?;
+        write_http_response(&mut stream, "200 OK", r#"{"value":null}"#)?;
+        requests.push(request);
+
+        let (stream, request) = accept_http_request(&listener, &server_cancelled)?;
+        requests.push(request);
+        let peer_disconnected = wait_for_http_peer_disconnect(&stream, &server_cancelled)?;
+        Ok(StatusStallObservation {
+            requests,
+            peer_disconnected,
+        })
+    });
+    (endpoint, FakeWebDriverServer::new(cancelled, handle, false))
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_http_peer_disconnect(
+    stream: &TcpStream,
+    cancelled: &AtomicBool,
+) -> Result<bool, String> {
+    stream
+        .set_nonblocking(true)
+        .map_err(|error| format!("set stalled connection nonblocking: {error}"))?;
+    let mut byte = [0_u8; 1];
+    loop {
+        match stream.peek(&mut byte) {
+            Ok(0) => return Ok(true),
+            Ok(_) => return Err("stalled HTTP peer sent an unexpected response body".to_string()),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if cancelled.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(format!("inspect stalled HTTP connection: {error}")),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn request_routes(requests: &[HttpRequest]) -> Vec<String> {
+    requests
+        .iter()
+        .map(|request| format!("{} {}", request.method, request.path))
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn assert_sway_left_click(env: &TestEnv, sway_log: &Path, sway_socket: &Path, x: i64, y: i64) {
+    let sway_calls = fs::read_to_string(sway_log).unwrap_or_else(|error| {
+        panic!(
+            "read swaymsg log {} failed: {error}; log={}",
+            sway_log.display(),
+            env.log_path.display()
+        )
+    });
+    let socket = sway_socket.display();
+    let expected = [
+        format!("args=-s {socket} -t get_seats"),
+        format!("args=-s {socket} seat seat0 cursor set {x} {y}"),
+        format!("args=-s {socket} seat seat0 cursor press button1"),
+        format!("args=-s {socket} seat seat0 cursor release button1"),
+    ];
+    assert_eq!(
+        sway_calls.lines().collect::<Vec<_>>(),
+        expected.iter().map(String::as_str).collect::<Vec<_>>(),
+        "sway fallback should inspect the target seat and synthesize exactly one left click; log={}",
+        env.log_path.display()
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn assert_sway_preflight_only(env: &TestEnv, sway_log: &Path, sway_socket: &Path) {
+    let sway_calls = fs::read_to_string(sway_log).unwrap_or_else(|error| {
+        panic!(
+            "read swaymsg log {} failed: {error}; log={}",
+            sway_log.display(),
+            env.log_path.display()
+        )
+    });
+    assert_eq!(
+        sway_calls.lines().collect::<Vec<_>>(),
+        [format!("args=-s {} -t get_seats", sway_socket.display())],
+        "sway should perform preflight without injecting pointer input; log={}",
+        env.log_path.display()
+    );
 }
 
 #[cfg(target_os = "linux")]
 fn accept_http_request(
     listener: &TcpListener,
-    timeout: Duration,
+    cancelled: &AtomicBool,
 ) -> Result<(TcpStream, HttpRequest), String> {
-    let deadline = Instant::now() + timeout;
     loop {
         match listener.accept() {
             Ok((mut stream, _)) => {
@@ -2044,8 +2481,10 @@ fn accept_http_request(
                 return Ok((stream, request));
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
-                    return Err("timed out waiting for HTTP request".to_string());
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(
+                        "fake WebDriver cancelled while waiting for HTTP request".to_string()
+                    );
                 }
                 thread::sleep(Duration::from_millis(10));
             }

@@ -3,32 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-/**
- * CSR-only entry point for Electron integration.
- *
- * Unlike the default entry-client.tsx which uses SolidStart's mount() function
- * (which tries to hydrate from server-rendered content), this entry point uses
- * SolidJS's render() directly for pure client-side rendering.
- *
- * This avoids the "Cannot read properties of undefined (reading 'done')" error
- * that occurs when hydrate() is called without server-rendered content.
- */
-
 // @refresh reload
 import 'solid-devtools';
-import { render } from 'solid-js/web';
-import { StartClient } from '@solidjs/start/client';
+import { mount, StartClient } from '@solidjs/start/client';
 
-// Initialize _$HY to prevent hydration errors
-// This tells SolidJS that we're in CSR mode with no hydration data
-if (typeof globalThis._$HY === 'undefined') {
-  globalThis._$HY = {
-    done: true, // Mark as done so no hydration is attempted
-    completed: new Set(),
-    events: [],
-    r: {}, // Empty registry
-  };
-}
-
-// Use render() instead of mount() for pure CSR
-render(() => <StartClient />, document.getElementById('app')!);
+export default mount(() => <StartClient />, document.getElementById('app')!);

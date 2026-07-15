@@ -171,6 +171,7 @@ mod tests {
             delivery: None,
             output: OutputConfig::default(),
             task_executor: None, // Uses default (native for API)
+            extras: None,
             manager: None,
             labels: Default::default(),
             webhooks: vec![],
@@ -226,6 +227,7 @@ mod tests {
             delivery: None,
             output: OutputConfig::default(),
             task_executor: None, // Uses default (native for API)
+            extras: None,
             manager: None,
             labels: Default::default(),
             webhooks: vec![],
@@ -330,6 +332,7 @@ mod tests {
             delivery: None,
             output: OutputConfig::default(),
             task_executor: None, // Uses default (native for API)
+            extras: None,
             manager: None,
             labels: Default::default(),
             webhooks: vec![],
@@ -623,6 +626,7 @@ mod tests {
             delivery: None,
             output: OutputConfig::default(),
             task_executor: Some(TaskExecutorRequest::agent_harbor_with_electron()),
+            extras: None,
             manager: None,
             labels: Default::default(),
             webhooks: vec![],
@@ -679,6 +683,70 @@ mod tests {
 
         let request: CreateTaskRequest = serde_json::from_str(json).unwrap();
         assert!(request.task_executor.is_none()); // Defaults to None
+    }
+
+    /// Verifies CreateTaskRequest carries the per-task `extras` field (the REST
+    /// surface of `--with` / `--without`), parses it, and round-trips it with
+    /// camelCase keys; and that omitting it defaults to None (falls through to
+    /// the layered defaults).
+    #[test]
+    fn test_rest_extras_request_field() {
+        use crate::types::ExtrasRequest;
+
+        let json = serde_json::json!({
+            "prompt": "do the thing",
+            "repo": { "mode": "none" },
+            "runtime": { "type": "local" },
+            "agents": [{
+                "agent": { "software": "Claude", "version": "latest" },
+                "model": "sonnet",
+                "count": 1,
+                "settings": {}
+            }],
+            "output": { "format": "text", "flavor": "native", "nonInteractive": false },
+            "extras": {
+                "with": ["figma-wireframing", "spec-review@1.2.0"],
+                "without": ["stale-extra"]
+            }
+        });
+
+        let request: CreateTaskRequest = serde_json::from_value(json).unwrap();
+        let extras = request.extras.as_ref().expect("extras block parsed");
+        assert_eq!(
+            extras.with,
+            vec![
+                "figma-wireframing".to_string(),
+                "spec-review@1.2.0".to_string()
+            ]
+        );
+        assert_eq!(extras.without, vec!["stale-extra".to_string()]);
+
+        // Round-trips through JSON; the field name is `extras`.
+        let reserialized = serde_json::to_value(&request).unwrap();
+        assert!(reserialized.get("extras").is_some());
+        assert_eq!(reserialized["extras"]["with"][0], "figma-wireframing");
+        assert_eq!(reserialized["extras"]["without"][0], "stale-extra");
+
+        // Omitting `extras` defaults to None (falls through to layered defaults).
+        let without_json = serde_json::json!({
+            "prompt": "no extras override",
+            "repo": { "mode": "none" },
+            "runtime": { "type": "local" },
+            "agents": [{
+                "agent": { "software": "Claude", "version": "latest" },
+                "model": "sonnet",
+                "count": 1,
+                "settings": {}
+            }],
+            "output": { "format": "text", "flavor": "native", "nonInteractive": false }
+        });
+        let no_extras: CreateTaskRequest = serde_json::from_value(without_json).unwrap();
+        assert!(no_extras.extras.is_none());
+
+        // A default ExtrasRequest serializes to an empty object (both lists skip
+        // when empty), matching the manager.autoAnswer defaulting shape.
+        let empty = serde_json::to_value(ExtrasRequest::default()).unwrap();
+        assert_eq!(empty, serde_json::json!({}));
     }
 
     /// Verifies CreateSessionRequest accepts taskExecutor field.

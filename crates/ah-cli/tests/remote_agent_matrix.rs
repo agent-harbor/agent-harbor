@@ -181,19 +181,18 @@
 
 #![cfg(unix)]
 
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ah_cli::remote::{find_remote_session_daemon, remote_agent_env};
 use ah_domain_types::agent::AgentSoftware;
 use ah_recorder::passthrough_recorder::{PassthroughRecorder, PassthroughRecorderConfig};
 use ah_remote_exec::test_support::LocalSshd;
-use ah_remote_exec::{
-    ExecOutput, MockRemoteExecutor, RemoteExecError, RemoteExecutor, ScriptedResponse,
-    SshRemoteExecutor,
-};
+use ah_remote_exec::{MockRemoteExecutor, RemoteExecutor, ScriptedResponse, SshRemoteExecutor};
 use ah_remote_session::{RemoteSession, RemoteSessionConfig, ServerMode};
 use anyhow::Context;
 use tokio::net::UnixStream;
@@ -421,8 +420,8 @@ impl AgentType {
             // cursor-agent exposes a live hidden ACP server behind the `acp`
             // subcommand ("Start the Cursor Agent as an ACP server"); its
             // `session/new` reaches `initSharedServices()` against the cursor_proto
-            // mock (connect-redirected loopback MITM) and a shell tool with
-            // `skip_approval:false` raises a genuine `session/request_permission`
+            // mock (connect-redirected loopback MITM). A protected write outside
+            // the workspace raises a genuine `session/request_permission`
             // (verified first-hand). See `e2e_cursor_consent_round_trip`.
             AgentType::CursorCli => &["acp"],
             AgentType::MockAgent => &[],
@@ -836,6 +835,41 @@ fn recording_signature(bytes: &[u8]) -> String {
         sig.push(scrub_volatile(line));
     }
     sig.join("\n")
+}
+
+fn recording_contains_allow_once_permission_request(bytes: &[u8]) -> bool {
+    fn contains_request(value: &serde_json::Value) -> bool {
+        if value.get("method").and_then(serde_json::Value::as_str)
+            == Some("session/request_permission")
+            && value
+                .pointer("/params/options")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|options| {
+                    options.iter().any(|option| {
+                        option.get("optionId").and_then(serde_json::Value::as_str)
+                            == Some("allow-once")
+                            && option.get("kind").and_then(serde_json::Value::as_str)
+                                == Some("allow_once")
+                    })
+                })
+        {
+            return true;
+        }
+
+        match value {
+            serde_json::Value::Array(values) => values.iter().any(contains_request),
+            serde_json::Value::Object(values) => values.values().any(contains_request),
+            serde_json::Value::String(value) => {
+                serde_json::from_str(value).ok().as_ref().is_some_and(contains_request)
+            }
+            _ => false,
+        }
+    }
+
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .filter_map(|line| serde_json::from_str(line.trim()).ok())
+        .any(|value| contains_request(&value))
 }
 
 /// Replace volatile substrings (session ids, timestamps, tmp paths, pids) with a
@@ -1723,11 +1757,11 @@ fn real_agent_acp_cmd(
             //     (`agent-harbor-file-credentials-preload.cjs`) forces the Linux/XDG
             //     file path so the pre-written creds are used. Both are exactly what
             //     `crates/ah-agents/src/cursor.rs` writes for the native path.
-            //   * cli-config that DROPS `approvalMode: unrestricted` and the
-            //     `Shell(*)` allowlist so cursor's `shouldBlockShellCommand` raises
-            //     `needsApproval` → ACP `session/request_permission` (the genuine
-            //     gate). It keeps `network.useHttp1ForAgent` (the mock serves
-            //     HTTP/1.1) and disables the sandbox.
+            //   * cli-config that keeps Cursor's valid default `allowlist` mode
+            //     with no pre-approved tools. The consent scenario writes an
+            //     absolute path outside the workspace, so Cursor must surface the
+            //     protected write as ACP `session/request_permission`. It keeps
+            //     HTTP/1.1 for the mock stream and disables the sandbox.
             //
             // The connect-redirect + CA injection are engaged by the outer
             // `raw-tls-mitm-launch` wrapper (`request_capture_process_env` +
@@ -1739,9 +1773,7 @@ fn real_agent_acp_cmd(
             // and `ah tui acp-client`'s `agent_env_vars_with_session_home` OVERRIDES
             // the `HOME=session_home` we pass here with that isolated home. So the
             // cursor config MUST live in the isolated home, not `session_home`.
-            let agent_home = std::env::var_os("AH_HOME")
-                .map(|ah_home| PathBuf::from(ah_home).join("agents").join("acp"))
-                .unwrap_or_else(|| session_home.to_path_buf());
+            let agent_home = isolated_acp_session_home(session_home);
             let _ = std::fs::create_dir_all(&agent_home);
             let session_home = agent_home.as_path();
             let cursor_xdg = session_home.join(".config").join("cursor");
@@ -1757,10 +1789,11 @@ fn real_agent_acp_cmd(
             )
             .expect("write cursor auth.json");
 
-            // cli-config WITHOUT unrestricted/Shell(*) → genuine gate. Written to
-            // both the XDG and `~/.cursor` locations cursor reads.
+            // Default allowlist mode with no pre-approved tools. Written to both
+            // locations Cursor reads.
             let cli_config = serde_json::json!({
                 "version": 1,
+                "permissions": {"allow": [], "deny": []},
                 "network": { "useHttp1ForAgent": true },
                 "sandbox": { "mode": "disabled", "networkAccess": "allow_all" },
             })
@@ -1814,6 +1847,15 @@ childProcess.execFileSync = function patchedExecFileSync(file, args, options) {
                 session_home.join(".config").to_string_lossy().into_owned(),
             ));
             env.push(("HOME".into(), session_home.to_string_lossy().into_owned()));
+            // The ACP harness launches cursor-agent directly, bypassing
+            // CursorAgent::prepare_launch. Mirror its isolated-home shell
+            // defaults so Cursor cannot inherit an interactive host shell and
+            // spend the tool timeout sourcing host dotfiles before the command.
+            env.push(("SHELL".into(), "/bin/sh".into()));
+            env.push((
+                "ZDOTDIR".into(),
+                session_home.to_string_lossy().into_owned(),
+            ));
         }
         AgentType::Grok => {
             // grok (xAI Grok Build) speaks ACP over stdio via
@@ -2014,6 +2056,81 @@ fn first_scenario_user_input(scenario_path: &Path) -> Option<String> {
     None
 }
 
+const CURSOR_CONSENT_WITNESS_PATH_TOKEN: &str = "__AH_CURSOR_CONSENT_WITNESS_PATH__";
+
+struct CursorConsentWitness {
+    path: PathBuf,
+}
+
+impl CursorConsentWitness {
+    fn prepare(path: PathBuf) -> anyhow::Result<Self> {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("remove stale Cursor consent witness {}", path.display())
+                });
+            }
+        }
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for CursorConsentWitness {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Resolve the Cursor consent scenario's protected-write witness only in the
+/// test's temporary directory. The committed scenario remains host-independent,
+/// while the real Cursor process receives an absolute path outside its workspace
+/// and therefore exercises its genuine permission gate.
+fn materialize_cursor_consent_scenario(
+    source: &Path,
+    destination_dir: &Path,
+    witness_path: &Path,
+) -> anyhow::Result<PathBuf> {
+    let source_text = std::fs::read_to_string(source)
+        .with_context(|| format!("read Cursor consent scenario {}", source.display()))?;
+    let token_count = source_text.matches(CURSOR_CONSENT_WITNESS_PATH_TOKEN).count();
+    anyhow::ensure!(
+        token_count == 1,
+        "Cursor consent scenario must contain exactly one witness token; found {token_count}"
+    );
+    let witness = witness_path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("Cursor consent witness path is not UTF-8"))?;
+    anyhow::ensure!(
+        !witness.chars().any(|ch| matches!(ch, '\n' | '\r' | '\'')),
+        "Cursor consent witness path cannot be represented safely in YAML"
+    );
+    std::fs::create_dir_all(destination_dir).with_context(|| {
+        format!(
+            "create Cursor consent materialization directory {}",
+            destination_dir.display()
+        )
+    })?;
+    let destination = destination_dir.join("cursor_consent_round_trip.yaml");
+    std::fs::write(
+        &destination,
+        source_text.replace(CURSOR_CONSENT_WITNESS_PATH_TOKEN, witness),
+    )
+    .with_context(|| format!("write materialized scenario {}", destination.display()))?;
+    Ok(destination)
+}
+
+fn isolated_acp_session_home(fallback: &Path) -> PathBuf {
+    std::env::var_os("AH_HOME")
+        .map(|ah_home| PathBuf::from(ah_home).join("agents").join("acp"))
+        .unwrap_or_else(|| fallback.to_path_buf())
+}
+
 /// Drive a REAL agent through the **full production `ah ssh` launch path**:
 ///
 /// ```text
@@ -2062,7 +2179,7 @@ fn run_real_agent_recorded(
     disable_shim: bool,
     prompt_override: Option<&str>,
     force_goose_gate: bool,
-) -> anyhow::Result<(String, String)> {
+) -> anyhow::Result<(String, String, bool)> {
     let ah = ah_bin();
     // Per-session request-capture out-dir where `raw-tls-mitm-launch` writes its
     // CA material; the agent's CA-injection env points at `<out_dir>/ca.pem`.
@@ -2125,7 +2242,10 @@ fn run_real_agent_recorded(
     // diagnosing the forwarding chain (set `AH_M12_DEBUG_LOG_FILE`).
     if let Ok(logf) = std::env::var("AH_M12_DEBUG_LOG_FILE") {
         child_env.push(("AH_LOG_FILE".into(), logf));
-        child_env.push(("RUST_LOG".into(), "debug".into()));
+        child_env.push((
+            "RUST_LOG".into(),
+            std::env::var("AH_M12_RUST_LOG").unwrap_or_else(|_| "debug".into()),
+        ));
     }
     for key in [
         "AH_CMDTRACE_CONNECT_REDIRECT_DEBUG",
@@ -2171,6 +2291,8 @@ fn run_real_agent_recorded(
         std::process::id()
     );
     let _ = std::fs::remove_file(&task_manager_socket);
+    let (task_manager_drain_shutdown, task_manager_drain) =
+        start_task_manager_socket_drain(&task_manager_socket)?;
     child_env.push(("AH_TASK_MANAGER_SOCKET".into(), task_manager_socket.clone()));
 
     let mut cmd = Command::new(&ah);
@@ -2207,9 +2329,18 @@ fn run_real_agent_recorded(
     // its launch of the agent — leaving the rewrite for the agent's OWN launched
     // command (which then routes to the remote command-exec service). The agent's
     // provider + remote-session env is forwarded via `--agent-flags`.
+    // Opt the trusted ACP-client process into the bound harness endpoint. This
+    // must be an agent flag, not outer `ah agent start` process state: setting it
+    // on the outer launcher selects the special socket-forwarding path and
+    // bypasses that launcher's production transparent request-capture wrapper.
+    // As a prepared-command env value it reaches `ah tui acp-client` after the
+    // MITM wrapper has generated its CA, while acp-client's forbidden-env filter
+    // prevents the capability from reaching the third-party ACP agent.
+    let direct_task_manager_env = [("AH_TASK_MANAGER_DIRECT_SOCKET".to_string(), "1".to_string())];
     let agent_flags = interpose_env
         .iter()
         .chain(provider_env.iter())
+        .chain(direct_task_manager_env.iter())
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
         .join(" ");
@@ -2240,11 +2371,43 @@ fn run_real_agent_recorded(
     // Bound the run so a misbehaving agent fails the cell rather than hanging.
     cmd.env("AH_ACP_CLIENT_TEST_WATCHDOG_MS", "120000");
 
-    let output = cmd.output().map_err(|e| anyhow::anyhow!("run ah agent record: {e}"))?;
+    let output_result = cmd.output();
+    task_manager_drain_shutdown.store(true, Ordering::Release);
+    let drain_result = task_manager_drain
+        .join()
+        .map_err(|_| anyhow::anyhow!("task-manager socket drain thread panicked"))?;
     let _ = std::fs::remove_file(&session_socket);
+    let _ = std::fs::remove_file(&task_manager_socket);
+    let output = output_result.map_err(|e| anyhow::anyhow!("run ah agent record: {e}"))?;
+    drain_result?;
+    let log_dir = workspace_root().join("target/test-logs/ah-cli");
+    std::fs::create_dir_all(&log_dir)
+        .with_context(|| format!("create real-agent log directory {}", log_dir.display()))?;
+    let log_path = log_dir.join(format!(
+        "remote-agent-matrix-{}-{}.log",
+        agent.proxy_agent_type(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::write(
+        &log_path,
+        format!(
+            "agent={agent:?}\nsession_id={session_id}\nstatus={:?}\nstdout_bytes={}\nstderr_bytes={}\n\n--- stdout ---\n{}\n\n--- stderr ---\n{}\n",
+            output.status,
+            output.stdout.len(),
+            output.stderr.len(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    )
+    .with_context(|| format!("write real-agent log {}", log_path.display()))?;
+    let log_size = std::fs::metadata(&log_path)
+        .with_context(|| format!("stat real-agent log {}", log_path.display()))?
+        .len();
     if !output.status.success() {
         anyhow::bail!(
-            "ah agent record/start failed for {agent:?}\nstatus: {:?}\nstdout:\n{}\nstderr:\n{}",
+            "ah agent record/start failed for {agent:?}; full log: {} ({} bytes)\nstatus: {:?}\nstdout:\n{}\nstderr:\n{}",
+            log_path.display(),
+            log_size,
             output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
@@ -2254,7 +2417,69 @@ fn run_real_agent_recorded(
         anyhow::bail!("recording not created at {}", ahr.display());
     }
     let bytes = ahr_output(ahr);
-    Ok((recording_signature(&bytes), command_signature(&bytes)))
+    Ok((
+        recording_signature(&bytes),
+        command_signature(&bytes),
+        recording_contains_allow_once_permission_request(&bytes),
+    ))
+}
+
+/// Bind the session-scoped task-manager endpoint used by the direct ACP path.
+/// The real-agent harness needs only a sink for recorder-owned events; it does
+/// not expose a daemon, dashboard, or task-control channel to the ACP child.
+fn start_task_manager_socket_drain(
+    socket_path: &str,
+) -> anyhow::Result<(Arc<AtomicBool>, std::thread::JoinHandle<anyhow::Result<()>>)> {
+    let listener = std::os::unix::net::UnixListener::bind(socket_path)
+        .with_context(|| format!("bind task-manager socket drain at {socket_path}"))?;
+    listener
+        .set_nonblocking(true)
+        .with_context(|| format!("set task-manager socket drain nonblocking at {socket_path}"))?;
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_for_thread = Arc::clone(&shutdown);
+    let thread = std::thread::spawn(move || -> anyhow::Result<()> {
+        let mut streams = Vec::new();
+        loop {
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream
+                            .set_nonblocking(true)
+                            .context("set accepted task-manager socket stream nonblocking")?;
+                        streams.push(stream);
+                    }
+                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                    Err(error) => return Err(error).context("accept task-manager socket drain"),
+                }
+            }
+
+            let mut index = 0;
+            while index < streams.len() {
+                let mut buffer = [0_u8; 4096];
+                match streams[index].read(&mut buffer) {
+                    Ok(0) => {
+                        streams.swap_remove(index);
+                    }
+                    Ok(_) => index += 1,
+                    Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => index += 1,
+                    Err(error) if error.kind() == ErrorKind::ConnectionReset => {
+                        streams.swap_remove(index);
+                    }
+                    Err(error) => return Err(error).context("drain task-manager socket"),
+                }
+            }
+
+            if shutdown_for_thread.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    Ok((shutdown, thread))
 }
 
 /// Derive a STABLE per-run "action signature" from the recorded session: the set
@@ -2294,11 +2519,15 @@ struct RealAgentOutcome {
     /// cell. The marker contains it IFF the agent's command ran THROUGH the
     /// daemon (see [`fresh_exec_nonce`]); the caller asserts on it.
     exec_nonce: String,
+    /// A real ACP permission request with Cursor's one-shot allow option was
+    /// observed in the recording before the marker was produced.
+    permission_request_observed: bool,
 }
 
-const REMOTE_MARKER_PROBE_ATTEMPTS: usize = 40;
-const REMOTE_MARKER_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+const REMOTE_MARKER_PROBE_ATTEMPTS: usize = 600;
+const REMOTE_MARKER_PROBE_TIMEOUT: Duration = Duration::from_secs(120);
 const REMOTE_MARKER_PROBE_SLEEP: Duration = Duration::from_millis(150);
+const REMOTE_MARKER_PROBE_TRANSPORT_HEADROOM: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy)]
 struct RemoteMarkerProbeLimits {
@@ -2313,8 +2542,24 @@ const DEFAULT_REMOTE_MARKER_PROBE_LIMITS: RemoteMarkerProbeLimits = RemoteMarker
     sleep: REMOTE_MARKER_PROBE_SLEEP,
 };
 
-fn remote_marker_probe_command(remote_path: &str) -> String {
-    format!("cat '{remote_path}' 2>/dev/null || true")
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+fn remote_marker_probe_command(
+    remote_path: &str,
+    expected_content: &str,
+    limits: RemoteMarkerProbeLimits,
+) -> String {
+    let remote_path = shell_quote(remote_path);
+    let expected_content = shell_quote(expected_content);
+    let sleep_seconds = limits.sleep.as_secs_f64();
+    format!(
+        "for _ah_probe_i in $(seq 1 {}); do \
+         if grep -F -q -- {expected_content} {remote_path} 2>/dev/null; then \
+         cat {remote_path}; exit 0; fi; sleep {sleep_seconds:.3}; done; true",
+        limits.attempts
+    )
 }
 
 async fn probe_remote_marker_bytes(
@@ -2344,45 +2589,19 @@ async fn probe_remote_marker_bytes_containing_with_limits(
     expected_content: &str,
     limits: RemoteMarkerProbeLimits,
 ) -> anyhow::Result<String> {
-    let command = remote_marker_probe_command(remote_path);
-    let mut last_timeout: Option<(usize, Duration)> = None;
-    for attempt in 1..=limits.attempts {
-        match probe.exec(&command, limits.timeout).await {
-            Ok(out) => {
-                if out.stdout.contains(expected_content) {
-                    return Ok(out.stdout);
-                }
-                last_timeout = None;
-            }
-            Err(RemoteExecError::CommandTimeout(duration)) => {
-                last_timeout = Some((attempt, duration));
-            }
-            Err(err) => {
-                return Err(err).with_context(|| {
-                    format!(
-                        "probe remote marker {remote_path} on attempt \
-                         {attempt}/{}",
-                        limits.attempts
-                    )
-                });
-            }
-        }
-        if attempt < limits.attempts {
-            tokio::time::sleep(limits.sleep).await;
-        }
-    }
-
-    if let Some((attempt, duration)) = last_timeout {
-        return Err(RemoteExecError::CommandTimeout(duration)).with_context(|| {
-            format!(
-                "probe remote marker {remote_path} on attempt \
-                 {attempt}/{}",
-                limits.attempts
-            )
-        });
-    }
-
-    Ok(String::new())
+    // Poll inside one remote shell instead of opening a fresh SSH command for
+    // every check. `SshRemoteExecutor` already retries transient transport
+    // failures within `limits.timeout`; wrapping that in another retry loop
+    // multiplied full-suite SSH contention into several minutes of timeouts.
+    let command = remote_marker_probe_command(remote_path, expected_content, limits);
+    let out = probe.exec(&command, limits.timeout).await.with_context(|| {
+        format!(
+            "probe remote marker {remote_path} with one SSH-side polling command \
+             ({} checks, {:?} apart)",
+            limits.attempts, limits.sleep
+        )
+    })?;
+    Ok(out.stdout)
 }
 
 #[tokio::test]
@@ -2391,7 +2610,11 @@ async fn remote_marker_probe_returns_marker_bytes() {
     let marker = "edit+command marker nonce answer=notes.md\n";
     let mut mock = MockRemoteExecutor::new("test-host", "testuser");
     mock.script_response(
-        remote_marker_probe_command(remote_path),
+        remote_marker_probe_command(
+            remote_path,
+            "edit+command marker",
+            DEFAULT_REMOTE_MARKER_PROBE_LIMITS,
+        ),
         ScriptedResponse::success(marker),
     );
 
@@ -2406,16 +2629,13 @@ async fn remote_marker_probe_returns_marker_bytes() {
 async fn remote_marker_probe_returns_contextual_error_on_timeout() {
     let remote_path = "/tmp/ah-marker/m12_marker.txt";
     let mut mock = MockRemoteExecutor::new("test-host", "testuser");
-    mock.script_response(
-        remote_marker_probe_command(remote_path),
-        ScriptedResponse::timeout(),
-    );
-
     let limits = RemoteMarkerProbeLimits {
         attempts: 2,
         timeout: REMOTE_MARKER_PROBE_TIMEOUT,
         sleep: Duration::ZERO,
     };
+    let command = remote_marker_probe_command(remote_path, "edit+command marker", limits);
+    mock.script_response(command.clone(), ScriptedResponse::timeout());
     let err = probe_remote_marker_bytes_containing_with_limits(
         &mock,
         remote_path,
@@ -2427,99 +2647,35 @@ async fn remote_marker_probe_returns_contextual_error_on_timeout() {
     let msg = format!("{err:#}");
 
     assert!(
-        msg.contains("probe remote marker /tmp/ah-marker/m12_marker.txt on attempt 2/2"),
-        "error should include probe attempt context; got: {msg}"
+        msg.contains("with one SSH-side polling command (2 checks, 0ns apart)"),
+        "error should include SSH-side polling context; got: {msg}"
     );
     assert!(
-        msg.contains("Command timed out after 30s"),
+        msg.contains("Command timed out after 120s"),
         "error should preserve the remote-exec timeout source; got: {msg}"
     );
     assert_eq!(
-        mock.execution_count(&remote_marker_probe_command(remote_path)),
-        2,
-        "timeout probes should retry until the configured attempt budget is exhausted"
-    );
-}
-
-struct TimeoutThenMarkerExecutor {
-    attempts: std::sync::atomic::AtomicUsize,
-    marker: String,
-}
-
-impl TimeoutThenMarkerExecutor {
-    fn new(marker: impl Into<String>) -> Self {
-        Self {
-            attempts: std::sync::atomic::AtomicUsize::new(0),
-            marker: marker.into(),
-        }
-    }
-
-    fn attempts(&self) -> usize {
-        self.attempts.load(std::sync::atomic::Ordering::SeqCst)
-    }
-}
-
-#[async_trait::async_trait]
-impl RemoteExecutor for TimeoutThenMarkerExecutor {
-    async fn exec(&self, _command: &str, timeout: Duration) -> ah_remote_exec::Result<ExecOutput> {
-        let attempt = self.attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if attempt == 0 {
-            Err(RemoteExecError::CommandTimeout(timeout))
-        } else {
-            Ok(ExecOutput::new(
-                0,
-                self.marker.clone(),
-                String::new(),
-                Duration::from_millis(1),
-            ))
-        }
-    }
-
-    async fn copy_to(&self, _local: &Path, _remote: &str) -> ah_remote_exec::Result<()> {
-        Ok(())
-    }
-
-    async fn copy_from(&self, _remote: &str, _local: &Path) -> ah_remote_exec::Result<()> {
-        Ok(())
-    }
-
-    async fn is_reachable(&self, _timeout: Duration) -> ah_remote_exec::Result<bool> {
-        Ok(true)
-    }
-
-    fn host(&self) -> &str {
-        "test-host"
-    }
-
-    fn username(&self) -> &str {
-        "testuser"
-    }
-}
-
-#[tokio::test]
-async fn remote_marker_probe_retries_timeout_then_reads_marker() {
-    let remote_path = "/tmp/ah-marker/m12_marker.txt";
-    let marker = "edit+command marker nonce answer=notes.md\n";
-    let probe = TimeoutThenMarkerExecutor::new(marker);
-
-    let bytes = probe_remote_marker_bytes(&probe, remote_path)
-        .await
-        .expect("marker probe should retry a timed-out poll attempt");
-
-    assert_eq!(bytes, marker);
-    assert_eq!(
-        probe.attempts(),
-        2,
-        "marker probe should retry exactly once after the synthetic timeout"
+        mock.execution_count(&command),
+        1,
+        "the marker probe must not multiply one transport timeout into repeated SSH commands"
     );
 }
 
 #[tokio::test]
 async fn remote_marker_probe_timeout_has_full_suite_headroom() {
+    let polling_window = REMOTE_MARKER_PROBE_SLEEP
+        .checked_mul(REMOTE_MARKER_PROBE_ATTEMPTS as u32)
+        .expect("marker polling window should fit in Duration");
+
     assert!(
-        REMOTE_MARKER_PROBE_TIMEOUT >= Duration::from_secs(30),
-        "remote marker probes run through SSH/remote-session plumbing and need \
-         enough per-command headroom under full-suite process pressure"
+        polling_window >= Duration::from_secs(90),
+        "the SSH-side marker poll must keep checking long enough for a saturated \
+         real-agent command to reach the remote filesystem"
+    );
+    assert!(
+        polling_window + REMOTE_MARKER_PROBE_TRANSPORT_HEADROOM <= REMOTE_MARKER_PROBE_TIMEOUT,
+        "the single SSH command timeout must retain transport headroom beyond \
+         its SSH-side polling window"
     );
 }
 
@@ -2558,9 +2714,9 @@ async fn run_real_agent_question_cell(
         AgentType::Qwen | AgentType::Gemini => "qwen_question_round_trip.yaml",
         // Cursor (ApprovalPromptOnly) has NO structured question tool; its genuine
         // agent↔client interaction is the approval GATE. Its committed scenario
-        // emits a shell tool with `skip_approval:false` that cursor gates over ACP
-        // `session/request_permission`, AH answers `allow-once`, and cursor
-        // continues to the marker (`answer=allow-once`).
+        // emits a protected out-of-workspace write that cursor gates over ACP
+        // `session/request_permission`; after AH answers `allow-once`, the real
+        // write result advances to a remote marker command.
         AgentType::CursorCli => "cursor_consent_round_trip.yaml",
         // Goose has NO structured question tool bridged over ACP; its genuine
         // agent↔client interaction that IS forwarded over ACP is the tool APPROVAL
@@ -2648,9 +2804,24 @@ async fn run_real_agent_cell_inner(
     // (RA-Grok drives a committed `agentQuestion` scenario whose post-answer
     // `runCmd` writes the SAME `edit+command marker <NONCE>` content, so the
     // marker probe + daemon-nonce assertions below apply unchanged).
-    let scenario = match scenario_override {
+    let scenario_source = match scenario_override {
         Some(path) => path,
         None => write_real_agent_scenario(&scen_dir, agent, marker_rel),
+    };
+    let is_cursor_consent = agent == AgentType::CursorCli
+        && scenario_source.file_name().and_then(|name| name.to_str())
+            == Some("cursor_consent_round_trip.yaml");
+    let cursor_consent_witness = if is_cursor_consent {
+        Some(CursorConsentWitness::prepare(
+            isolated_acp_session_home(&session_home).join("consent-witness.txt"),
+        )?)
+    } else {
+        None
+    };
+    let scenario = if let Some(witness) = cursor_consent_witness.as_ref() {
+        materialize_cursor_consent_scenario(&scenario_source, &scen_dir, witness.path())?
+    } else {
+        scenario_source
     };
     let proxy = ScriptedProxy::start(&scenario, agent, tmp.path())?;
 
@@ -2741,23 +2912,32 @@ async fn run_real_agent_cell_inner(
     let sid_c = session_id.clone();
     let env_c = interpose_env.clone();
     let prompt_c = prompt_override.clone();
-    let (recording_sig, command_sig) = tokio::task::spawn_blocking(move || {
-        run_real_agent_recorded(
-            agent,
-            &bin_c,
-            proxy_port,
-            &workdir_local,
-            &home_c,
-            &ahr_c,
-            &sid_c,
-            &env_c,
-            !expect_routing,
-            prompt_c.as_deref(),
-            force_goose_gate,
-        )
-    })
-    .await
-    .expect("join recorder thread")?;
+    let (recording_sig, command_sig, permission_request_observed) =
+        tokio::task::spawn_blocking(move || {
+            run_real_agent_recorded(
+                agent,
+                &bin_c,
+                proxy_port,
+                &workdir_local,
+                &home_c,
+                &ahr_c,
+                &sid_c,
+                &env_c,
+                !expect_routing,
+                prompt_c.as_deref(),
+                force_goose_gate,
+            )
+        })
+        .await
+        .expect("join recorder thread")?;
+
+    if is_cursor_consent && !permission_request_observed {
+        session.close().await.context("close Cursor consent remote session")?;
+        anyhow::bail!(
+            "Cursor consent recording did not contain a genuine session/request_permission \
+             offering allow-once"
+        );
+    }
 
     // In remote in-place mode the marker must NOT leak onto any LOCAL path — the
     // shell child's write was interposed and forwarded to the remote daemon. In
@@ -2795,6 +2975,7 @@ async fn run_real_agent_cell_inner(
         command_sig,
         remote_marker_bytes,
         exec_nonce,
+        permission_request_observed,
     })
 }
 
@@ -3009,23 +3190,19 @@ async fn remote_agent_matrix_qwen_real_agent_over_ssh() {
 /// `COPILOT_MODEL=gpt-4` is required or copilot aborts BYOK ACP init with "BYOK
 /// providers require an explicit model".
 ///
-/// M14 investigation (github-copilot-cli 1.0.40): AH's ACP client now performs
-/// the ACP `authenticate` handshake whenever the agent's `initialize` response
-/// advertises a non-empty `authMethods` list (crates/ah-agents/src/
-/// acp_session.rs) — so it DOES complete copilot's advertised auth method. This
-/// still does NOT unblock copilot, for reasons verified directly against the
-/// real 1.0.40 binary in the devshell:
+/// M14 investigation (github-copilot-cli 1.0.40): Copilot's advertised
+/// `copilot-login` method is interactive, so AH intentionally does not invoke it
+/// during a headless ACP startup. This does not hide a usable headless path:
 ///   1. copilot's `initialize` advertises exactly ONE auth method,
 ///      `{"id":"copilot-login", "_meta":{"terminal-auth":{command:[copilot login]}}}`
 ///      — an INTERACTIVE terminal-login stub, not a headless handshake.
-///   2. Calling ACP `authenticate` with `methodId:"copilot-login"` returns a
-///      no-op success `{"id":"auth","result":{}}` — it does NOT establish a
-///      session credential; the real login only happens via the interactive
-///      `copilot login` device-flow the method's `_meta.terminal-auth` points at.
-///   3. `session/new` STILL returns `{"error":{"code":-32000,
-///      "message":"Authentication required"}}` after that authenticate — and
-///      even a second/re-issued authenticate does not change this.
-///   4. The `session/new` gate validates a REAL GitHub-issued Copilot credential
+///   2. Directly calling ACP `authenticate` with `methodId:"copilot-login"` was
+///      verified to return a no-op success; it does not establish a credential.
+///      The real login happens through the terminal/device-flow command in
+///      `_meta.terminal-auth`.
+///   3. `session/new` returns the ACP `auth_required` error both before and after
+///      that no-op authenticate call.
+///   4. The session gate validates a REAL GitHub-issued Copilot credential
 ///      OVER THE NETWORK: with a GH_TOKEN/COPILOT_GITHUB_TOKEN set, strace shows
 ///      copilot `connect()`ing to 140.82.121.5:443 (GitHub Inc.'s netblock,
 ///      adjacent to api.github.com) before rejecting the (fake) token; with
@@ -3045,11 +3222,11 @@ async fn remote_agent_matrix_qwen_real_agent_over_ssh() {
 /// @spec specs/Public/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "github-copilot-cli 1.0.40's ACP `session/new` requires a REAL GitHub-validated \
-            Copilot credential and cannot be satisfied headlessly. AH's ACP client now performs \
-            the ACP `authenticate` handshake for any advertised auth method (M14, \
-            crates/ah-agents/src/acp_session.rs), and copilot's sole method `copilot-login` \
-            answers authenticate with a no-op `{result:{}}`, but `session/new` STILL returns \
-            'Authentication required'. Verified against the real 1.0.40 binary: the session-auth \
+            Copilot credential and cannot be satisfied headlessly. Copilot's sole advertised \
+            method, `copilot-login`, points to an interactive terminal/device flow and a direct \
+            authenticate call only returns a no-op `{result:{}}`; AH therefore does not invoke \
+            it during headless startup. `session/new` returns 'Authentication required'. \
+            Verified against the real 1.0.40 binary: the session-auth \
             gate validates a real Copilot token OVER THE NETWORK (strace shows a connect to \
             140.82.121.5:443, GitHub Inc.'s netblock, when a GH_TOKEN is set; COPILOT_OFFLINE=true \
             fails closed with the same error), and BYOK COPILOT_PROVIDER_* only configures the LLM \
@@ -3393,20 +3570,19 @@ async fn e2e_qwen_question_round_trip() {
 /// only mocked.
 ///
 /// Cursor (ApprovalPromptOnly) has NO structured question tool; its genuine
-/// agent↔client interaction is the approval gate. Cursor's
-/// `permissionsService.shouldBlockShellCommand` consults a local
-/// `pendingDecisionProvider`; over the ACP transport that provider issues a
-/// STANDARD ACP `session/request_permission` request with options
+/// agent↔client interaction is the approval gate. Protected writes and gated
+/// shell commands consult Cursor's local `pendingDecisionProvider`; over the ACP
+/// transport that provider issues a STANDARD `session/request_permission` with
+/// options
 /// {allow-once, allow-always, reject-once} — verified FIRST-HAND driving
-/// `cursor-agent acp` (cursor-cli 0-unstable-2026-04-08) against the cursor_proto
-/// mock over the connect-redirected loopback MITM:
+/// `cursor-agent acp` against the cursor_proto mock over the redirected loopback
+/// MITM:
 ///
 /// ```jsonrpc
 /// // cursor → AH (server-initiated request):
 /// {"jsonrpc":"2.0","id":0,"method":"session/request_permission","params":{
 ///   "sessionId":"…","toolCall":{"toolCallId":"…","kind":"execute",
-///     "status":"pending","content":[{"type":"content","content":{"type":"text",
-///       "text":"Not in allowlist: printf … > 'm12_marker.txt'; …"}}]},
+///     "status":"pending"},
 ///   "options":[{"optionId":"allow-once","name":"Allow once","kind":"allow_once"},
 ///     {"optionId":"allow-always","name":"Allow always","kind":"allow_always"},
 ///     {"optionId":"reject-once","name":"Reject","kind":"reject_once"}]}}
@@ -3430,20 +3606,20 @@ async fn e2e_qwen_question_round_trip() {
 ///      initialize session services"). `crates/llm-api-proxy/src/mitm.rs`.
 ///   2. Pre-written file credentials (`~/.config/cursor/auth.json` under the
 ///      isolated ACP HOME) PASS cursor's ACP auth gate (no browser OAuth); a
-///      cli-config WITHOUT `approvalMode:unrestricted`/`Shell(*)` + the scenario's
-///      `skip_approval:false` shell frame make cursor GENUINELY gate.
+///      cli-config WITHOUT `approvalMode:unrestricted` plus the scenario's
+///      protected out-of-workspace write make cursor genuinely gate.
 ///
-/// This is NOT self-approval: the current cursor NATIVE cell forces self-approval
-/// (approvalMode:unrestricted + Shell(*) + skip_approval:true), a DISQUALIFIED
-/// self-approve; this ACP cell drops all three, so the gate BLOCKS unless AH
-/// answers allow-once. The marker embeds `answer=allow-once`, so a landed+nonce'd
-/// marker is decisive evidence the consent round-tripped and cursor took the
-/// answered branch.
+/// This is NOT self-approval: the native cursor cell's unrestricted policy is
+/// absent. The protected write blocks first and proves consent; after its real
+/// BidiAppend result advances the scenario, the shell blocks separately so its
+/// exact command enters the remote-routing allowlist. The recording must contain
+/// a real allow-once request and the marker must embed `answer=allow-once` plus
+/// the daemon nonce.
 ///
 /// GENUINE PASS requires the marker on the real remote FS WITH the daemon-injected
-/// nonce AND the `answer=allow-once` witness. If cursor's ACP transport genuinely
-/// cannot round-trip the gate in this harness, this is an HONEST tracked skip with
-/// the observed marker/error as evidence — NEVER a faked pass, NEVER substituted.
+/// nonce AND the `answer=allow-once` witness. The cell fails closed if Cursor's
+/// ACP transport cannot complete that round trip; it is never converted to a
+/// tracked skip or substituted with self-approval.
 ///
 /// @tag ah-cli agent-question aqa ra-cursor m12 m19 loopback layer3
 /// @spec specs/Public/Agent-Question-Automation.milestones.org
@@ -3451,62 +3627,35 @@ async fn e2e_qwen_question_round_trip() {
 async fn e2e_cursor_consent_round_trip() {
     use_short_socket_tmpdir();
 
-    let Some(bin) = AgentType::CursorCli.resolve_binary() else {
-        return;
-    };
-    if require_llm_api_proxy().is_none() {
-        return;
-    }
+    let bin = AgentType::CursorCli
+        .resolve_binary()
+        .expect("cursor-agent must be installed and executable for the Cursor consent E2E");
+    require_llm_api_proxy().expect("llm-api-proxy must be available for the Cursor consent E2E");
 
-    let test_name = "e2e_cursor_consent_round_trip";
-
-    let outcome = match run_real_agent_question_cell(AgentType::CursorCli, bin).await {
-        Ok(outcome) => outcome,
-        Err(e) => {
-            ci_skip_tracker::record_skipped_test(
-                test_name,
-                &format!(
-                    "Real cursor ACP consent round-trip could not run to completion in this \
-                     harness (`cursor-agent acp` over the connect-redirected cursor_proto mock). \
-                     Launch/transport error: {e:#}. The scenario emits a shell tool with \
-                     `skip_approval:false` and cursor is launched WITHOUT \
-                     approvalMode:unrestricted/Shell(*) so cursor raises a genuine \
-                     `session/request_permission`; AH answers allow-once via the existing handler. \
-                     Recorded as a tracked skip with the error as evidence — NOT a faked pass, NOT \
-                     substituted with self-approval."
-                ),
-            );
-            return;
-        }
-    };
+    let outcome = run_real_agent_question_cell(AgentType::CursorCli, bin)
+        .await
+        .expect("Cursor ACP consent round-trip must complete without a tracked skip");
 
     // GENUINE PASS: the marker landed on the real remote FS carrying BOTH the
     // daemon-injected nonce (proves daemon routing) AND the answered-outcome
-    // witness (proves the allow-once answer round-tripped and cursor took the
-    // approved branch, self-executing the gated command).
+    // witness (proves the allow-once answers round-tripped and cursor reached
+    // the routed command only after the protected write completed).
     let landed = outcome.remote_marker_bytes.contains("edit+command marker")
         && outcome.remote_marker_bytes.contains(&outcome.exec_nonce)
         && outcome.remote_marker_bytes.contains("answer=allow-once");
 
-    if landed {
-        assert!(
-            !outcome.recording_sig.trim().is_empty(),
-            "cursor: the recording must be non-empty for a genuine round-trip"
-        );
-        return;
-    }
-
-    ci_skip_tracker::record_skipped_test(
-        test_name,
-        &format!(
-            "Real cursor raised (or should have raised) its approval gate over ACP \
-             `session/request_permission` but the round-trip did not reach the post-answer marker \
-             on the real remote FS (expected content containing \
-             `edit+command marker <nonce> answer=allow-once`; observed marker bytes: {:?}). \
-             Recorded as a tracked skip with the observed evidence — NOT a faked pass, NOT \
-             substituted with self-approval.",
-            outcome.remote_marker_bytes
-        ),
+    assert!(
+        landed,
+        "cursor: expected the genuine allow-once marker with daemon nonce on the real remote FS; observed: {:?}",
+        outcome.remote_marker_bytes
+    );
+    assert!(
+        !outcome.recording_sig.trim().is_empty(),
+        "cursor: the recording must be non-empty for a genuine round-trip"
+    );
+    assert!(
+        outcome.permission_request_observed,
+        "cursor: the AHR must contain a genuine session/request_permission offering allow-once"
     );
 }
 

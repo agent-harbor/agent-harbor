@@ -107,20 +107,16 @@ prepare_mount_point_for_mount() {
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-# ── FUSE availability gate (macOS) ──────────────────────────────────────────
-# On macOS the mounted FUSE dev-workflow requires the FUSE host (built with
-# --features fuse and mounted via macFUSE). Without macFUSE installed, the
-# `cargo build … agentfs-fuse-host --features fuse` step fails to link (no
-# fuse.pc) and any mount would fail at runtime. Skip gracefully for mount
-# mode so `just clean-restart-ah-fs-snapshots-daemon` (and friends) become a
-# clean no-op instead of a hard failure. `--skip-mount` still starts the
-# daemon for non-FUSE transports such as AgentFS interpose.
+# ── FUSE availability detection ──────────────────────────────────────────────
+# macOS mounts the AgentFS dev filesystem via *interpose* (a userspace dylib
+# shim driven by agentfs-daemon), NOT via macFUSE — so the daemon and its
+# auto-mount work fine without a loaded macFUSE kernel/system extension. The
+# only piece that needs macFUSE is the optional `agentfs-fuse-host` build (it
+# links against fuse.pc), which is used exclusively by the *Linux* FUSE mount
+# path. We therefore source the detector to learn FUSE availability and skip
+# only that build below (see the build block), instead of skipping the whole
+# daemon start on macOS. `--skip-mount` still starts the daemon with no mount.
 source "$SCRIPT_DIR/lib/detect-fuse.sh"
-if [ "$OS_NAME" = "Darwin" ] && [ "$DO_MOUNT" = "1" ] && [ -n "${AH_TEST_FUSE_UNAVAILABLE:-}" ]; then
-  echo "Skipping AgentFS snapshots daemon start: ${AH_TEST_FUSE_UNAVAILABLE}"
-  echo "(macOS FUSE dev workflow requires macFUSE; nothing to do.)"
-  exit 0
-fi
 
 # Source test filesystem config for dataset restriction flags.
 # This provides ZFS_POOL, CACHE_DIR, etc. used to restrict the daemon
@@ -194,8 +190,18 @@ if [ "$DO_BUILD" = "1" ]; then
   fi
   "${CARGO_PREFIX[@]}" cargo build "${CARGO_FLAGS[@]}" --package ah-fs-snapshots-daemon --bins
   "${CARGO_PREFIX[@]}" cargo build "${CARGO_FLAGS[@]}" --package agentfs-daemon
+  # The FUSE host links against macFUSE (fuse.pc) and is only used by the Linux
+  # FUSE mount path; macOS mounts via interpose (agentfs-daemon, built above),
+  # which needs no macFUSE. Skip it on macOS when macFUSE is unavailable so the
+  # daemon still builds and starts (and auto-mounts via interpose). Linux is
+  # unchanged.
   if [ "$DO_MOUNT" = "1" ]; then
-    "${CARGO_PREFIX[@]}" cargo build "${CARGO_FLAGS[@]}" --package agentfs-fuse-host --features fuse
+    if [ "$OS_NAME" = "Darwin" ] && [ -n "${AH_TEST_FUSE_UNAVAILABLE:-}" ]; then
+      echo "Skipping agentfs-fuse-host build: ${AH_TEST_FUSE_UNAVAILABLE}"
+      echo "(macOS mounts via interpose; the FUSE host is not required.)"
+    else
+      "${CARGO_PREFIX[@]}" cargo build "${CARGO_FLAGS[@]}" --package agentfs-fuse-host --features fuse
+    fi
   fi
 fi
 

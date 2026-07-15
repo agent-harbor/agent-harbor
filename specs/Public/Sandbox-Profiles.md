@@ -43,7 +43,15 @@ Named, versioned confinement profiles (enforceable, conformance‑gated):
     project mount.
   - **Brokered egress only** — no direct network; all outbound traffic goes through the
     credential broker/egress proxy allowlist; no local-network/link-local/loopback
-    reachability.
+    reachability. On Linux, the per-host slice of this design is already realized for
+    third-party Extras via a **DNS-informed dynamic egress allowlist** running inside the
+    session network namespace: an in-netns filtering DNS resolver admits only the Extra's
+    declared MCP hosts and populates an nftables deny-by-default `output` chain's dynamic
+    timeout sets on each resolution (tracking CDN IP rotation) — the `toFQDN` / `dns+nft`
+    pattern; see [Extras.md](./Extras.md) §"Network egress for third-party Extras" and EX8b
+    in [Extras.milestones.org](./Extras.milestones.org). The full brokered-egress tier
+    remains the transparent **SNI-inspecting proxy** in the netns, which closes the residual
+    (DNS-based filtering does not verify the TLS SNI actually sent).
   - **No inherited credentials or ambient authority**; **no cross-process reach** — no
     `ptrace`, no shared PID/IPC/mount namespace with host or broker, no host clipboard,
     keychain/keyring, ssh-agent socket, or host D-Bus.

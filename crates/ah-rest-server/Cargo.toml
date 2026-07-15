@@ -67,6 +67,9 @@ ah-domain-types = { workspace = true, features = ["clap"] }
 # by the REST handlers that route to executor-resident services via the
 # enrollment QUIC channel.
 ah-executor-control-proto = { workspace = true }
+# EX5 Extras management REST surface — the shared list/info/add/remove/install
+# service + the layered-defaults policy floor (one definition with the CLI).
+ah-extras = { workspace = true }
 ah-fs-snapshots = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
 ah-ipc = { workspace = true }
@@ -74,6 +77,7 @@ ah-ipc = { workspace = true }
 # in-broker PendingRegistry seam (list_pending/resolve) and the Decision /
 # PolicyScope vocabulary the sudo-approval endpoints bridge to.
 ah-sudo-broker = { workspace = true }
+config-core = { workspace = true }
 
 # Database
 ah-auth = { path = "../../platform/crates/ah-auth" }

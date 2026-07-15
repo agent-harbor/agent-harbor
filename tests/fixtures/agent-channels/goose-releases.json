@@ -1,0 +1,30 @@
+[
+  {
+    "tag_name": "v1.41.0",
+    "name": "1.41.0",
+    "draft": false,
+    "prerelease": false,
+    "published_at": "2026-07-03T00:26:40Z"
+  },
+  {
+    "tag_name": "v1.40.0",
+    "name": "1.40.0",
+    "draft": false,
+    "prerelease": false,
+    "published_at": "2026-06-01T12:00:00Z"
+  },
+  {
+    "tag_name": "v1.42.0-rc1",
+    "name": "1.42.0-rc1",
+    "draft": false,
+    "prerelease": true,
+    "published_at": "2026-07-08T12:00:00Z"
+  },
+  {
+    "tag_name": "v1.35.0",
+    "name": "1.35.0",
+    "draft": false,
+    "prerelease": false,
+    "published_at": "2026-04-01T12:00:00Z"
+  }
+]

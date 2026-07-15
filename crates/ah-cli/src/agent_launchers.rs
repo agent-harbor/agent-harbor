@@ -919,7 +919,13 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
     }
     let proxy_bin = find_llm_api_proxy_bin()?;
     let (inject_node_ca, inject_curl_ca, inject_codex_ca) = request_capture_ca_injection(agent);
-    let node_connect_shim = request_capture_node_connect_shim(agent);
+    let acp_wraps_cursor = matches!(agent, AgentSoftware::Acp)
+        && acp_wrapped_command_has_basename(&args, &["cursor-agent", "cursor-agent.exe"]);
+    let node_connect_shim = if acp_wraps_cursor {
+        find_node_connect_shim()
+    } else {
+        request_capture_node_connect_shim(agent)
+    };
     let native_shim = if node_connect_shim.is_none() {
         Some(find_native_command_trace_shim_for_proxy(&proxy_bin)?)
     } else {
@@ -1023,6 +1029,30 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
         wrapper_args.push("--disable-http2".to_string());
         append_raw_mitm_proxy_child_env(&mut wrapper_args);
     }
+    // ACP is a generic wrapper, but the transport policy still belongs to the
+    // nested agent. Cursor is Node/libuv based and its ACP `Run` stream must use
+    // HTTP/1.1: over HTTP/2 the unary endpoint can buffer a server tool frame
+    // behind the result that frame is waiting for, leaving both peers stalled.
+    if acp_wraps_cursor {
+        wrapper_args.push("--disable-http2".to_string());
+    }
+    if matches!(agent, AgentSoftware::CursorCli) {
+        // Native cursor-agent's INTERACTIVE turn stream (`agent.v1.AgentService/
+        // RunSSE`, a Connect server-streaming POST carrying `x-cursor-streaming:
+        // true`) wedges the raw MITM's HTTP/2 path exactly like Grok's streaming
+        // /v1/responses: the unary bootstrap calls (GetMe/exchange/…) proxy fine,
+        // but the streaming RunSSE never forwards, so cursor's stall detector fires
+        // "Connection lost. Retry attempted." and the turn never opens. Forcing the
+        // MITM to HTTP/1.1 lets the streaming RunSSE forward (verified first-hand: a
+        // controlled recorder+MITM drive with `--disable-http2` reaches RunSSE, the
+        // gated shell frame streams, cursor renders "Run this command?", and the
+        // marker lands — whereas without it the RunSSE POST never appears in the
+        // request-capture ndjson). cursor is already pinned to HTTP/1.1 for the
+        // agent transport via AH_CURSOR_FORCE_HTTP1_AGENT, so this only aligns the
+        // MITM listener. The ACP cursor path (`--agent acp`) has `agent == Acp`, so
+        // it is unaffected and keeps passing.
+        wrapper_args.push("--disable-http2".to_string());
+    }
     if matches!(agent, AgentSoftware::Codex | AgentSoftware::CloudCodex) {
         // Codex 0.144's Nix package launches a statically linked agent binary.
         // Keep the native shim for its dynamic wrapper and tool subprocesses,
@@ -1092,15 +1122,13 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
     ))
 }
 
-/// Detect whether an `--agent acp` launch wraps the static-pie Grok Build
-/// binary. The ACP launcher (`ah_agents::acp::prepare_launch`) passes the real
-/// agent command as `--acp-agent-cmd "<binary> <args…>"`, so we find that flag's
-/// value and check whether its first (program) token has basename `grok`
-/// (`grok`/`grok.exe`). When true, the grok subprocess — which inherits the
-/// wrapper child env through `ah tui acp-client` — must get the same
-/// proxy-env/static-network routing as a native grok launch, because its
-/// static-pie binary ignores the LD_PRELOAD connect-redirect shim.
-fn acp_wrapped_command_is_grok(args: &[String]) -> bool {
+/// Detect the real agent binary nested in an ACP client command.
+///
+/// `ah_agents::acp::prepare_launch` passes it as
+/// `--acp-agent-cmd "<binary> <args...>"`. Transparent capture wraps the ACP
+/// client process, but redirect and transport policy must still be selected for
+/// that nested binary.
+fn acp_wrapped_command_has_basename(args: &[String], basenames: &[&str]) -> bool {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         let cmd_str = if let Some(rest) = arg.strip_prefix("--acp-agent-cmd=") {
@@ -1116,11 +1144,15 @@ fn acp_wrapped_command_is_grok(args: &[String]) -> bool {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("");
-                return matches!(basename, "grok" | "grok.exe");
+                return basenames.contains(&basename);
             }
         }
     }
     false
+}
+
+fn acp_wrapped_command_is_grok(args: &[String]) -> bool {
+    acp_wrapped_command_has_basename(args, &["grok", "grok.exe"])
 }
 
 fn request_capture_codex_api_key() -> String {
@@ -2525,6 +2557,49 @@ mod tests {
 
         assert!(args.iter().any(|arg| arg == "--node-connect-shim"));
         assert!(!args.iter().any(|arg| arg == "--shim"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn request_capture_wrapper_applies_cursor_transport_to_acp_nested_agent() {
+        let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
+        let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
+        let existing_file = existing_test_file();
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
+        let _node_shim = EnvGuard::set("AH_NODE_CONNECT_SHIM_PATH", &existing_file);
+        let _native_shim = EnvGuard::set("AH_CMDTRACE_SHIM_PATH", &existing_file);
+        let _routes = EnvGuard::set(
+            "AH_REQUEST_CAPTURE_ROUTES",
+            "api2.cursor.sh=https://api2.cursor.sh,backend=http://127.0.0.1:18081",
+        );
+        let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
+
+        let (_program, args, _socket) = wrap_command_with_transparent_request_capture(
+            AgentSoftware::Acp,
+            "ah".to_string(),
+            vec![
+                "tui".to_string(),
+                "acp-client".to_string(),
+                "--acp-agent-cmd".to_string(),
+                "/nix/store/cursor/bin/cursor-agent acp".to_string(),
+            ],
+            "cursor-acp-session",
+        )
+        .expect("ACP-wrapped Cursor should use transparent capture");
+
+        assert!(
+            args.iter().any(|arg| arg == "--node-connect-shim"),
+            "nested Cursor must use the Node/libuv redirector: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "--disable-http2"),
+            "nested Cursor must use its streaming HTTP/1.1 transport: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg == "--shim"),
+            "nested Cursor must not fall back to the native connect shim: {args:?}"
+        );
     }
 
     // Unix-only: Grok Build is a Rust/native binary. Its transparent capture

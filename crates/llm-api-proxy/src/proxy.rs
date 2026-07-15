@@ -2153,7 +2153,7 @@ impl LlmApiProxy {
             message: "Scenario playback not enabled".to_string(),
         })?;
 
-        let player_guard = player.read().await;
+        let mut player_guard = player.write().await;
         player_guard.log_observed_request(request).await?;
 
         if let Some(tools) = crate::scenario::declared_tool_definitions(&request.payload) {

@@ -38,6 +38,7 @@ use crate::session::{export_directory, import_directory};
 use crate::traits::{
     AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion,
 };
+use crate::{binary_resolver, binary_resolver::ResolvedBinarySource};
 use async_trait::async_trait;
 use regex::Regex;
 use std::path::{Path, PathBuf};
@@ -222,12 +223,20 @@ impl OpenCode {
     /// Attempts to find the `opencode` binary in PATH, falling back to `opencode-local`
     /// (the local build from the nix dev shell).
     pub fn new() -> Self {
-        // Try opencode first, then opencode-local (nix dev shell build)
-        let binary_path = which::which("opencode")
-            .or_else(|_| which::which("opencode-local"))
-            .ok()
-            .and_then(|p| p.to_str().map(|s| s.to_string()))
-            .unwrap_or_else(|| "opencode".to_string());
+        // Honor the AH_OPENCODE_BINARY override first (the multi-version test
+        // matrix pins a specific installed build this way, exactly like
+        // claude/codex/grok). Only when nothing is resolved do we fall back to
+        // `opencode` then `opencode-local` (the nix dev shell alias), which the
+        // plain PATH lookup inside the resolver doesn't know about.
+        let resolved = binary_resolver::resolve_preferred_binary("opencode", "AH_OPENCODE_BINARY");
+        let binary_path = match resolved.source {
+            ResolvedBinarySource::Fallback => which::which("opencode")
+                .or_else(|_| which::which("opencode-local"))
+                .ok()
+                .and_then(|p| p.to_str().map(|s| s.to_string()))
+                .unwrap_or(resolved.path),
+            _ => resolved.path,
+        };
 
         Self { binary_path }
     }

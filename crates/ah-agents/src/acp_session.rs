@@ -59,6 +59,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 use tokio::process::Child;
 use tokio::sync::{Mutex, Notify, broadcast};
 use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
@@ -71,6 +72,23 @@ use crate::session_entry::UnifiedSessionEntry;
 use crate::shared_process::SharedAgentProcess;
 use crate::terminal_executor::TerminalCommandExecutor;
 use crate::terminal_interceptor::intercept_terminal_create;
+
+/// Maximum time allowed for each standalone ACP startup exchange.
+///
+/// ACP agents are external processes and may start browser/device login flows or
+/// otherwise stop answering. Bounding initialize, authenticate, and session/new
+/// independently keeps one bad handshake from pinning an AH task indefinitely.
+/// Supported real-agent paths already use a 120-second startup/watchdog budget;
+/// leave an additional minute for process scheduling and provider-adapter setup
+/// when a development host is compiling or running another test shard.
+const ACP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(180);
+
+const OPENAI_API_KEY_ENV: &[&str] = &["OPENAI_API_KEY"];
+const CODEX_API_KEY_ENV: &[&str] = &["CODEX_API_KEY"];
+const HEADLESS_AUTH_METHODS: &[(&str, &[&str])] = &[
+    ("openai-api-key", OPENAI_API_KEY_ENV),
+    ("codex-api-key", CODEX_API_KEY_ENV),
+];
 
 /// Type alias for the collection of event sinks.
 /// This simplifies the complex nested type used for push-mode event delivery.
@@ -101,28 +119,39 @@ fn jsonrpc_error_summary(value: &Value) -> Option<String> {
     })
 }
 
-/// Is this raw ACP line a qwen-code `ask_user_question` surfaced as a
-/// `session/request_permission` whose `toolCall.rawInput` carries a non-empty
-/// `questions` array?
+fn is_auth_required_error(value: &Value) -> bool {
+    value.pointer("/error/code").and_then(Value::as_i64) == Some(-32000)
+}
+
+/// Select an ACP authentication method that is safe to invoke unattended.
 ///
-/// This is the SAME discriminator [`AcpAgentSession::build_qwen_question_permission_answer`]
-/// uses to answer the question; here it lets the message loop suppress the
-/// premature `Status: Paused` the generic translation emits for every permission
-/// request (which the non-interactive recorder treats as turn-final). A genuine
-/// question is not a turn boundary — qwen answers it client-side and continues —
-/// so keeping the recorder alive past it lets the same-turn post-answer command
-/// self-exec. Scoped strictly to question-carrying permission requests; normal
-/// approval gates (no `questions`) keep their turn-final `Paused`.
-fn is_qwen_question_permission_request(line: &str) -> bool {
-    let Ok(val) = serde_json::from_str::<Value>(line) else {
-        return false;
-    };
-    if val.get("method").and_then(|m| m.as_str()) != Some("session/request_permission") {
-        return false;
+/// ACP v1 authentication methods are agent-owned operations. The stable schema
+/// does not say whether a method is interactive, and real agents advertise
+/// browser/device/terminal login methods through the same list as API-key
+/// methods. Therefore AH only invokes method IDs with a documented headless
+/// credential contract, and only when the corresponding credential is present.
+/// Unknown methods are left to pre-provisioned agent state; `session/new` then
+/// succeeds or returns ACP's standard `auth_required` error.
+fn select_headless_auth_method(
+    auth_methods: &[Value],
+    mut has_credential: impl FnMut(&str) -> bool,
+) -> Option<&str> {
+    HEADLESS_AUTH_METHODS.iter().find_map(|(method_id, credential_keys)| {
+        let advertised_id = auth_methods
+            .iter()
+            .filter_map(|method| method.get("id").and_then(Value::as_str))
+            .find(|advertised_id| advertised_id == method_id)?;
+
+        credential_keys.iter().any(|key| has_credential(key)).then_some(advertised_id)
+    })
+}
+
+fn agent_environment_has_credential(agent_env: &[(String, String)], key: &str) -> bool {
+    if let Some((_, value)) = agent_env.iter().rev().find(|(candidate, _)| candidate == key) {
+        return !value.is_empty();
     }
-    val.pointer("/params/toolCall/rawInput/questions")
-        .and_then(|q| q.as_array())
-        .is_some_and(|q| !q.is_empty())
+
+    std::env::var_os(key).is_some_and(|value| !value.is_empty())
 }
 
 fn write_acp_text_file(
@@ -739,6 +768,10 @@ impl AcpAgentSession {
     /// - The ACP initialization handshake fails (standalone mode)
     /// - The session/new request fails
     pub async fn start(&mut self) -> Result<()> {
+        self.start_with_handshake_timeout(ACP_HANDSHAKE_TIMEOUT).await
+    }
+
+    async fn start_with_handshake_timeout(&mut self, handshake_timeout: Duration) -> Result<()> {
         // Update state to Initializing
         self.entry.set_state(SessionState::Initializing).await;
         self.emit_event(SessionEvent::Status {
@@ -922,9 +955,25 @@ impl AcpAgentSession {
             init_config = init_config.working_dir(workspace_dir.clone());
         }
 
-        let mut init_result = spawn_and_initialize(&self.config.agent_command, &init_config)
-            .await
-            .context("Failed to spawn and initialize ACP agent subprocess")?;
+        let mut init_result = match tokio::time::timeout(
+            handshake_timeout,
+            spawn_and_initialize(&self.config.agent_command, &init_config),
+        )
+        .await
+        {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => {
+                self.mark_start_failed().await;
+                return Err(error).context("Failed to spawn and initialize ACP agent subprocess");
+            }
+            Err(_) => {
+                self.mark_start_failed().await;
+                return Err(anyhow::anyhow!(
+                    "ACP initialize timed out after {} seconds",
+                    handshake_timeout.as_secs_f64()
+                ));
+            }
+        };
 
         debug!(
             session_id = %self.entry.session_id(),
@@ -934,95 +983,94 @@ impl AcpAgentSession {
             "Received initialize response"
         );
 
-        // ACP `authenticate` handshake. Some agents advertise one or more auth
-        // methods in their `initialize` response (`result.authMethods`) and
-        // REJECT `session/new` with "Authentication required" until the client
-        // performs the ACP `authenticate` call selecting one of them. We perform
-        // that handshake here, between `initialize` and `session/new`, WHENEVER
-        // the agent advertises a non-empty `authMethods` list.
-        //
-        // Guard: this fires only when `authMethods` is present and non-empty, so
-        // no-auth agents (claude-agent-acp, goose, qwen, grok, opencode) — which
-        // omit `authMethods` entirely — are completely unaffected and their
-        // `session/new` runs exactly as before.
-        //
-        // Method selection: prefer an API-key method (codex-acp advertises
-        // `openai-api-key` / `codex-api-key`, satisfied by the OPENAI_API_KEY /
-        // CODEX_API_KEY env the executor sets); otherwise fall back to the FIRST
-        // advertised method id, so any auth-gated agent still gets a well-formed
-        // `authenticate` call (the agent decides whether that method is enough).
-        if let Some(auth_methods) = init_result
+        let auth_methods = init_result
             .init_response
             .pointer("/result/authMethods")
             .and_then(|v| v.as_array())
-            .filter(|methods| !methods.is_empty())
-        {
-            let method_ids: Vec<&str> = auth_methods
-                .iter()
-                .filter_map(|m| m.get("id").and_then(|id| id.as_str()))
-                .collect();
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let advertised_auth_method_ids = auth_methods
+            .iter()
+            .filter_map(|method| method.get("id").and_then(Value::as_str))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let auth_method_id = select_headless_auth_method(auth_methods, |key| {
+            agent_environment_has_credential(&init_config.env_vars, key)
+        });
+        let mut pending_messages: Vec<String> = Vec::new();
 
-            // Prefer a known API-key method; otherwise use the first advertised
-            // method id. `authMethods` is non-empty (filtered above), so this is
-            // `Some` whenever at least one method carries a string `id`.
-            let auth_method_id = if method_ids.contains(&"openai-api-key") {
-                Some("openai-api-key")
-            } else if method_ids.contains(&"codex-api-key") {
-                Some("codex-api-key")
-            } else {
-                method_ids.first().copied()
-            };
+        if let Some(method_id) = auth_method_id {
+            debug!(
+                session_id = %self.entry.session_id(),
+                method_id,
+                "Sending headless authenticate request to agent"
+            );
 
-            if let Some(method_id) = auth_method_id {
-                debug!(
-                    session_id = %self.entry.session_id(),
-                    method_id = method_id,
-                    "Sending authenticate request to agent"
-                );
-
-                let auth_request = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": "auth",
-                    "method": "authenticate",
-                    "params": {
-                        "methodId": method_id
-                    }
-                });
-
-                use futures::SinkExt;
+            let auth_request = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": "auth",
+                "method": "authenticate",
+                "params": {"methodId": method_id}
+            });
+            let auth_exchange = async {
                 init_result
                     .stdin_writer
                     .send(auth_request.to_string())
                     .await
                     .context("Failed to send authenticate request")?;
 
-                // Read the authenticate response
-                let auth_response_line = init_result
-                    .stdout_reader
-                    .next()
-                    .await
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("Agent closed before sending authenticate response")
-                    })?
-                    .context("Failed to read authenticate response from agent")?;
-
-                debug!(
-                    session_id = %self.entry.session_id(),
-                    response = %auth_response_line,
-                    "Received authenticate response"
-                );
-
-                // Check for errors in the auth response
-                if let Ok(val) = serde_json::from_str::<Value>(&auth_response_line) {
-                    if let Some(error) = val.get("error") {
-                        warn!(
-                            session_id = %self.entry.session_id(),
-                            error = %error,
-                            "Agent authentication returned error (continuing anyway)"
-                        );
+                loop {
+                    let message = init_result
+                        .stdout_reader
+                        .next()
+                        .await
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("Agent closed before sending authenticate response")
+                        })?
+                        .context("Failed to read authenticate response from agent")?;
+                    let value = serde_json::from_str::<Value>(&message)
+                        .context("Agent sent invalid JSON during authenticate")?;
+                    let is_response = value.get("result").is_some() || value.get("error").is_some();
+                    if is_response && value.get("id") == Some(&serde_json::json!("auth")) {
+                        break Ok::<_, anyhow::Error>((message, value));
                     }
+                    pending_messages.push(message);
                 }
+            };
+
+            let (auth_response_line, auth_response) =
+                match tokio::time::timeout(handshake_timeout, auth_exchange).await {
+                    Ok(Ok(response)) => response,
+                    Ok(Err(error)) => {
+                        self.mark_start_failed().await;
+                        return Err(error);
+                    }
+                    Err(_) => {
+                        self.mark_start_failed().await;
+                        return Err(anyhow::anyhow!(
+                            "ACP authenticate method {method_id:?} timed out after {} seconds",
+                            handshake_timeout.as_secs_f64()
+                        ));
+                    }
+                };
+
+            debug!(
+                session_id = %self.entry.session_id(),
+                response = %auth_response_line,
+                "Received authenticate response"
+            );
+            if let Some(error) = jsonrpc_error_summary(&auth_response) {
+                self.mark_start_failed().await;
+                return Err(anyhow::anyhow!(
+                    "ACP authenticate method {method_id:?} failed: {error}"
+                ));
             }
+        } else if !advertised_auth_method_ids.is_empty() {
+            debug!(
+                session_id = %self.entry.session_id(),
+                methods = ?advertised_auth_method_ids,
+                "No advertised headless ACP authentication method has an available credential; trying pre-provisioned agent state"
+            );
         }
 
         // Send session/new request
@@ -1054,65 +1102,80 @@ impl AcpAgentSession {
             }]);
         }
 
-        use futures::SinkExt;
-        init_result
-            .stdin_writer
-            .send(session_new_request.to_string())
-            .await
-            .context("Failed to send session/new request")?;
-
         // Read messages until we get the session/new response (ID 2).
         // The agent may send requests (like terminal/create) while we're waiting.
         // We need to handle these requests to avoid deadlock.
-        let mut pending_messages: Vec<String> = Vec::new();
+        let session_new_exchange =
+            async {
+                init_result
+                    .stdin_writer
+                    .send(session_new_request.to_string())
+                    .await
+                    .context("Failed to send session/new request")?;
 
-        let session_new_response = loop {
-            let msg = init_result
-                .stdout_reader
-                .next()
-                .await
-                .ok_or_else(|| anyhow::anyhow!("Agent closed before sending session/new response"))?
-                .context("Failed to read from agent stdout")?;
+                loop {
+                    let msg = init_result
+                        .stdout_reader
+                        .next()
+                        .await
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("Agent closed before sending session/new response")
+                        })?
+                        .context("Failed to read from agent stdout")?;
 
-            // Parse the message to check if it's our response
-            if let Ok(val) = serde_json::from_str::<Value>(&msg) {
-                // Check if this is a response (has "result" or "error" field) with ID 2
-                let is_response = val.get("result").is_some() || val.get("error").is_some();
-                if is_response && val.get("id") == Some(&serde_json::json!(2)) {
-                    break msg;
-                }
+                    // Parse the message to check if it's our response
+                    if let Ok(val) = serde_json::from_str::<Value>(&msg) {
+                        // Check if this is a response (has "result" or "error" field) with ID 2
+                        let is_response = val.get("result").is_some() || val.get("error").is_some();
+                        if is_response && val.get("id") == Some(&serde_json::json!(2)) {
+                            break Ok::<_, anyhow::Error>(msg);
+                        }
 
-                // Check if this is a terminal/create request - we need to respond
-                if val.get("method") == Some(&serde_json::json!("terminal/create")) {
-                    if let Some(request_id) = val.get("id") {
-                        // Create a simple response to unblock the agent
-                        // Use the request ID from the request and generate a terminal ID
-                        let terminal_id = format!("init-term-{}", uuid::Uuid::new_v4());
-                        let response = serde_json::json!({
-                            "jsonrpc": "2.0",
-                            "id": request_id,
-                            "result": {
-                                "terminalId": terminal_id
+                        // Check if this is a terminal/create request - we need to respond
+                        if val.get("method") == Some(&serde_json::json!("terminal/create")) {
+                            if let Some(request_id) = val.get("id") {
+                                // Create a simple response to unblock the agent
+                                // Use the request ID from the request and generate a terminal ID
+                                let terminal_id = format!("init-term-{}", uuid::Uuid::new_v4());
+                                let response = serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": request_id,
+                                    "result": {
+                                        "terminalId": terminal_id
+                                    }
+                                });
+                                init_result.stdin_writer.send(response.to_string()).await.context(
+                                    "Failed to send terminal/create response during init",
+                                )?;
                             }
-                        });
-                        init_result
-                            .stdin_writer
-                            .send(response.to_string())
-                            .await
-                            .context("Failed to send terminal/create response during init")?;
-                    }
-                    // Also queue this message for later processing by the output processor
-                    pending_messages.push(msg);
-                    continue;
-                }
+                            // Also queue this message for later processing by the output processor
+                            pending_messages.push(msg);
+                            continue;
+                        }
 
-                // Queue other messages for the output processor
-                pending_messages.push(msg);
-            } else {
-                // Non-JSON message - queue it
-                pending_messages.push(msg);
-            }
-        };
+                        // Queue other messages for the output processor
+                        pending_messages.push(msg);
+                    } else {
+                        // Non-JSON message - queue it
+                        pending_messages.push(msg);
+                    }
+                }
+            };
+        let session_new_response =
+            match tokio::time::timeout(handshake_timeout, session_new_exchange).await {
+                Ok(Ok(response)) => response,
+                Ok(Err(error)) => {
+                    self.mark_start_failed().await;
+                    return Err(error);
+                }
+                Err(_) => {
+                    self.mark_start_failed().await;
+                    return Err(anyhow::anyhow!(
+                        "ACP session/new timed out after {} seconds",
+                        handshake_timeout.as_secs_f64()
+                    ));
+                }
+            };
 
         debug!(
             session_id = %self.entry.session_id(),
@@ -1124,8 +1187,16 @@ impl AcpAgentSession {
         // Parse session/new response to extract agent's session ID.
         if let Ok(response_val) = serde_json::from_str::<Value>(&session_new_response) {
             if let Some(error) = jsonrpc_error_summary(&response_val) {
-                self.entry.set_state(SessionState::Failed).await;
-                *self.ended.lock().await = true;
+                self.mark_start_failed().await;
+                if is_auth_required_error(&response_val) && auth_method_id.is_none() {
+                    return Err(anyhow::anyhow!(
+                        "ACP session/new failed: {error}; agent advertised authentication methods \
+                         {:?}, but none is a known headless method with an available credential. \
+                         Pre-provision the agent's login state or configure a supported API-key \
+                         credential",
+                        advertised_auth_method_ids
+                    ));
+                }
                 return Err(anyhow::anyhow!("ACP session/new failed: {error}"));
             }
 
@@ -1199,6 +1270,12 @@ impl AcpAgentSession {
         info!(session_id = %self.entry.session_id(), "ACP agent session started");
 
         Ok(())
+    }
+
+    async fn mark_start_failed(&self) {
+        self.entry.set_state(SessionState::Failed).await;
+        *self.ended.lock().await = true;
+        self.event_notify.notify_waiters();
     }
 
     /// Send a message to the agent (handles both standalone and shared process modes).
@@ -2089,6 +2166,32 @@ impl AcpAgentSession {
         }))
     }
 
+    /// Build a response only when AH can satisfy the request without user
+    /// input. Returning `None` is load-bearing: the caller must preserve the
+    /// paused state when no supported question answer or allow option exists.
+    fn build_auto_permission_response(val: &Value) -> Option<(Value, bool)> {
+        if val.get("id").is_none()
+            || val.get("method").and_then(Value::as_str) != Some("session/request_permission")
+        {
+            return None;
+        }
+
+        if let Some(answer) = Self::build_qwen_question_permission_answer(val) {
+            return Some((answer, true));
+        }
+
+        let option_id = Self::select_permission_allow_option(val)?;
+        Some((
+            serde_json::json!({
+                "outcome": {
+                    "outcome": "selected",
+                    "optionId": option_id
+                }
+            }),
+            false,
+        ))
+    }
+
     /// Process a line from agent stdout (static version for spawn).
     ///
     /// This parses the line as a JSON-RPC message, checks for terminal/create
@@ -2146,28 +2249,18 @@ impl AcpAgentSession {
         // This replaces the inline backlog + translation code that was here
         let mut translated_events = entry.add_message_with_translation(line).await;
 
-        // qwen-code surfaces its `ask_user_question` as a
-        // `session/request_permission` whose `toolCall.rawInput` carries
-        // `questions`. The generic ACP translation maps EVERY
-        // `session/request_permission` to a `Status: Paused` event, which the
-        // non-interactive recorder treats as a TURN-FINAL signal
-        // (`non_interactive_final_status` maps `Paused -> Completed`) and exits.
-        // For qwen that fires on the QUESTION (the first permission gate), tearing
-        // the session down BEFORE the same-turn post-answer tool call
-        // (`run_shell_command`) gets to self-exec — so the marker never lands
-        // (verified first-hand: the question permission is answered and recorded,
-        // the post-answer `run_shell_command` permission is even auto-approved,
-        // but qwen's `execute()` is aborted by the teardown already in flight).
-        //
-        // A genuine agent question is NOT a turn boundary: qwen answers it
-        // client-side via `onConfirm` and CONTINUES the same turn. So we drop the
-        // premature `Status: Paused` for a qwen question-permission, keeping the
-        // recorder alive until the REAL turn-completing gate (the post-answer
-        // command's own permission request, which has no `questions` and keeps its
-        // `Paused`). Scoped strictly to qwen question-permissions (rawInput carries
-        // a non-empty `questions` array): normal approval gates, other agents, and
-        // grok's `_x.ai/ask_user_question` are untouched.
-        if is_qwen_question_permission_request(line) {
+        // A permission request is a transient same-turn gate, not a turn
+        // boundary. The generic translation emits `Status: Paused`, which
+        // non-interactive clients interpret as completed. Suppress that status
+        // only when this session has a live process and can send the automatic
+        // answer below; otherwise preserve Paused so a real waiting state remains
+        // visible instead of being hidden.
+        let auto_answerable_permission = serde_json::from_str::<Value>(line)
+            .ok()
+            .and_then(|request| Self::build_auto_permission_response(&request))
+            .is_some()
+            && agent_process.lock().await.as_ref().is_some();
+        if auto_answerable_permission {
             translated_events
                 .retain(|e| !matches!(e, SessionEvent::Status { status, .. } if *status == ah_domain_types::TaskState::Paused));
         }
@@ -2704,7 +2797,10 @@ impl AcpAgentSession {
                 //      `allow_always`), reading it from the request's `options`.
                 // Schema: vendor/agent-client-protocol-schema RequestPermissionOutcome.
                 // Use the ORIGINAL request ID (before rewriting) for the response.
-                if let Some(request_id) = &original_request_id {
+                if let (Some(request_id), Some((result_body, is_question))) = (
+                    &original_request_id,
+                    Self::build_auto_permission_response(&val),
+                ) {
                     // qwen-code surfaces its genuine `ask_user_question` over this
                     // SAME `session/request_permission` request (its toolCall
                     // carries `rawInput.questions`), NOT as a plain approval gate.
@@ -2713,23 +2809,6 @@ impl AcpAgentSession {
                     // bare allow outcome records EMPTY answers) — verified
                     // first-hand against qwen-code 0.14.5. Otherwise fall through
                     // to the normal tool-approval allow-option path unchanged.
-                    let (result_body, is_question) =
-                        match Self::build_qwen_question_permission_answer(&val) {
-                            Some(answer) => (answer, true),
-                            None => {
-                                let option_id = Self::select_permission_allow_option(&val)
-                                    .unwrap_or_else(|| "allow_once".to_string());
-                                (
-                                    serde_json::json!({
-                                        "outcome": {
-                                            "outcome": "selected",
-                                            "optionId": option_id
-                                        }
-                                    }),
-                                    false,
-                                )
-                            }
-                        };
                     let response = serde_json::json!({
                         "jsonrpc": "2.0",
                         "id": request_id,
@@ -3388,10 +3467,30 @@ impl AgentActivitySource<SessionEvent> for AcpAgentSession {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::io::Write as _;
     use std::process::Command as StdCommand;
     use std::process::Stdio;
+    use std::time::Instant;
     use tokio::process::Command;
     use tokio_util::codec::FramedWrite;
+
+    fn unique_acp_test_log(test_name: &str) -> PathBuf {
+        let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("target/test-logs/ah-agents");
+        std::fs::create_dir_all(&log_dir).expect("create ah-agents test log directory");
+        log_dir.join(format!("{test_name}-{}.log", uuid::Uuid::new_v4()))
+    }
+
+    fn append_test_log(log_path: &PathBuf, line: impl AsRef<str>) {
+        let mut log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+            .unwrap_or_else(|error| panic!("open test log {}: {error}", log_path.display()));
+        writeln!(log, "{}", line.as_ref())
+            .unwrap_or_else(|error| panic!("write test log {}: {error}", log_path.display()));
+    }
 
     /// Verifies default session config has expected protocol version and PTY size.
     #[test]
@@ -3468,6 +3567,582 @@ mod tests {
             jsonrpc_error_summary(&value).as_deref(),
             Some("Invalid params: \"invalid session id\"")
         );
+    }
+
+    #[test]
+    fn headless_auth_selection_requires_known_method_and_matching_credential() {
+        let log_path = unique_acp_test_log("acp-headless-auth-selection");
+        let methods = json!([
+            {
+                "id": "cursor_login",
+                "name": "Cursor Login",
+                "description": "Authenticate using existing Cursor login credentials"
+            },
+            {
+                "id": "copilot-login",
+                "name": "Copilot Login",
+                "_meta": {"terminal-auth": {"command": ["copilot", "login"]}}
+            },
+            {"id": "openai-api-key", "name": "OpenAI API key"}
+        ]);
+        let methods = methods.as_array().expect("auth method array");
+
+        let cursor_only = select_headless_auth_method(methods, |key| {
+            key == "CURSOR_AUTH_TOKEN" || key == "CURSOR_API_KEY"
+        });
+        let no_credentials = select_headless_auth_method(methods, |_| false);
+        let openai = select_headless_auth_method(methods, |key| key == "OPENAI_API_KEY");
+        append_test_log(
+            &log_path,
+            format!(
+                "methods={methods:#?}\ncursor_only={cursor_only:?}\nno_credentials={no_credentials:?}\nopenai={openai:?}"
+            ),
+        );
+        let log_size = std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+
+        assert_eq!(
+            cursor_only,
+            None,
+            "interactive Cursor login must not be auto-invoked; full log: {} ({} bytes)",
+            log_path.display(),
+            log_size
+        );
+        assert_eq!(
+            no_credentials,
+            None,
+            "API-key auth without its credential must not be invoked; full log: {} ({} bytes)",
+            log_path.display(),
+            log_size
+        );
+        assert_eq!(
+            openai,
+            Some("openai-api-key"),
+            "known headless auth with its credential must be selected; full log: {} ({} bytes)",
+            log_path.display(),
+            log_size
+        );
+    }
+
+    #[test]
+    fn production_handshake_budget_covers_supported_real_agent_watchdog() {
+        const SUPPORTED_REAL_AGENT_WATCHDOG: Duration = Duration::from_secs(120);
+        const SCHEDULING_HEADROOM: Duration = Duration::from_secs(60);
+
+        assert_eq!(
+            ACP_HANDSHAKE_TIMEOUT,
+            SUPPORTED_REAL_AGENT_WATCHDOG + SCHEDULING_HEADROOM,
+            "the bounded ACP startup budget must cover the established real-agent watchdog plus load headroom"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn standalone_handshake_stages_time_out_without_hanging() {
+        struct Case {
+            name: &'static str,
+            script: &'static str,
+            env: Vec<(String, String)>,
+            expected_request: &'static str,
+            expected_error: &'static str,
+            forbidden_request: Option<&'static str>,
+        }
+
+        let cases = vec![
+            Case {
+                name: "initialize",
+                script: r#"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$ACP_HANDSHAKE_TEST_LOG"
+  IFS= read -r ignored
+done
+"#,
+                env: Vec::new(),
+                expected_request: "initialize",
+                expected_error: "ACP initialize timed out",
+                forbidden_request: None,
+            },
+            Case {
+                name: "authenticate",
+                script: r#"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$ACP_HANDSHAKE_TEST_LOG"
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"openai-api-key","name":"OpenAI API key"}]}}'
+      ;;
+    *'"method":"authenticate"'*) IFS= read -r ignored ;;
+  esac
+done
+"#,
+                env: vec![("OPENAI_API_KEY".to_string(), "test-key".to_string())],
+                expected_request: "authenticate",
+                expected_error: "ACP authenticate method \"openai-api-key\" timed out",
+                forbidden_request: Some("session/new"),
+            },
+            Case {
+                name: "session-new-with-preprovisioned-cursor-login",
+                script: r#"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$ACP_HANDSHAKE_TEST_LOG"
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"cursor_login","name":"Cursor Login"}]}}'
+      ;;
+    *'"method":"session/new"'*) IFS= read -r ignored ;;
+    *'"method":"authenticate"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":"auth","error":{"code":-32600,"message":"unexpected interactive auth"}}'
+      ;;
+  esac
+done
+"#,
+                env: vec![(
+                    "CURSOR_AUTH_TOKEN".to_string(),
+                    "preprovisioned".to_string(),
+                )],
+                expected_request: "session/new",
+                expected_error: "ACP session/new timed out",
+                forbidden_request: Some("authenticate"),
+            },
+        ];
+
+        for case in cases {
+            let log_path = unique_acp_test_log(&format!("acp-handshake-timeout-{}", case.name));
+            let mut env = case.env;
+            env.push((
+                "ACP_HANDSHAKE_TEST_LOG".to_string(),
+                log_path.display().to_string(),
+            ));
+            let config = AcpSessionConfig {
+                agent_command: AcpLaunchCommand {
+                    binary: PathBuf::from("sh"),
+                    args: vec!["-c".to_string(), case.script.to_string()],
+                },
+                agent_env_vars: env,
+                ..Default::default()
+            };
+            let mut session = AcpAgentSession::new(format!("timeout-{}", case.name), config)
+                .expect("create timeout test session");
+            let started = Instant::now();
+            let error = session
+                .start_with_handshake_timeout(Duration::from_millis(150))
+                .await
+                .expect_err("unresponsive handshake stage must time out");
+            let elapsed = started.elapsed();
+            append_test_log(&log_path, format!("error={error:#}\nelapsed={elapsed:?}"));
+            let log = std::fs::read_to_string(&log_path)
+                .unwrap_or_else(|read_error| panic!("read {}: {read_error}", log_path.display()));
+            let log_size = log.len();
+
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "{} handshake exceeded bounded test window ({elapsed:?}); full log: {} ({} bytes)",
+                case.name,
+                log_path.display(),
+                log_size
+            );
+            assert!(
+                error.to_string().contains(case.expected_error),
+                "{} returned unexpected error {error:#}; full log: {} ({} bytes)",
+                case.name,
+                log_path.display(),
+                log_size
+            );
+            assert!(
+                log.contains(case.expected_request),
+                "{} request was not executed; full log: {} ({} bytes)",
+                case.expected_request,
+                log_path.display(),
+                log_size
+            );
+            if let Some(forbidden) = case.forbidden_request {
+                assert!(
+                    !log.contains(forbidden),
+                    "{forbidden} must not run in the {} case; full log: {} ({} bytes)",
+                    case.name,
+                    log_path.display(),
+                    log_size
+                );
+            }
+            assert_eq!(session.state(), SessionState::Failed);
+            assert!(session.is_ended());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn headless_authentication_error_fails_before_session_creation() {
+        let log_path = unique_acp_test_log("acp-headless-auth-fail-fast");
+        let script = r#"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$ACP_HANDSHAKE_TEST_LOG"
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"openai-api-key","name":"OpenAI API key"}]}}'
+      ;;
+    *'"method":"authenticate"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":"auth","error":{"code":-32000,"message":"Authentication required","data":"invalid API key"}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"must-not-run"}}'
+      ;;
+  esac
+done
+"#;
+        let config = AcpSessionConfig {
+            agent_command: AcpLaunchCommand {
+                binary: PathBuf::from("sh"),
+                args: vec!["-c".to_string(), script.to_string()],
+            },
+            agent_env_vars: vec![
+                ("OPENAI_API_KEY".to_string(), "invalid-test-key".to_string()),
+                (
+                    "ACP_HANDSHAKE_TEST_LOG".to_string(),
+                    log_path.display().to_string(),
+                ),
+            ],
+            ..Default::default()
+        };
+        let mut session = AcpAgentSession::new("auth-fail-fast".to_string(), config)
+            .expect("create auth fail-fast session");
+        let error = session.start().await.expect_err("auth error must fail startup");
+        append_test_log(&log_path, format!("error={error:#}"));
+        let log = std::fs::read_to_string(&log_path)
+            .unwrap_or_else(|read_error| panic!("read {}: {read_error}", log_path.display()));
+        let log_size = log.len();
+
+        assert!(
+            error.to_string().contains(
+                "ACP authenticate method \"openai-api-key\" failed: Authentication required"
+            ),
+            "unexpected auth error {error:#}; full log: {} ({} bytes)",
+            log_path.display(),
+            log_size
+        );
+        assert!(log.contains("authenticate"));
+        assert!(
+            !log.contains("session/new"),
+            "session/new must not follow failed authentication; full log: {} ({} bytes)",
+            log_path.display(),
+            log_size
+        );
+        assert_eq!(session.state(), SessionState::Failed);
+        assert!(session.is_ended());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn interactive_auth_required_error_explains_headless_remediation() {
+        let log_path = unique_acp_test_log("acp-interactive-auth-required-diagnostic");
+        let script = r#"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$ACP_HANDSHAKE_TEST_LOG"
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"cursor_login","name":"Cursor Login"}]}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}'
+      ;;
+    *'"method":"authenticate"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":"auth","error":{"code":-32600,"message":"interactive auth must not run"}}'
+      ;;
+  esac
+done
+"#;
+        let config = AcpSessionConfig {
+            agent_command: AcpLaunchCommand {
+                binary: PathBuf::from("sh"),
+                args: vec!["-c".to_string(), script.to_string()],
+            },
+            agent_env_vars: vec![(
+                "ACP_HANDSHAKE_TEST_LOG".to_string(),
+                log_path.display().to_string(),
+            )],
+            ..Default::default()
+        };
+        let mut session = AcpAgentSession::new("auth-required".to_string(), config)
+            .expect("create auth-required session");
+        let error = session.start().await.expect_err("auth_required must fail startup");
+        append_test_log(&log_path, format!("error={error:#}"));
+        let log = std::fs::read_to_string(&log_path)
+            .unwrap_or_else(|read_error| panic!("read {}: {read_error}", log_path.display()));
+        let log_size = log.len();
+
+        assert!(
+            error
+                .to_string()
+                .contains("agent advertised authentication methods [\"cursor_login\"]"),
+            "diagnostic must identify the unsupported advertised method; full log: {} ({} bytes)",
+            log_path.display(),
+            log_size
+        );
+        assert!(
+            error.to_string().contains("Pre-provision the agent's login state"),
+            "diagnostic must explain the headless remediation; full log: {} ({} bytes)",
+            log_path.display(),
+            log_size
+        );
+        assert!(!log.contains("authenticate"));
+        assert_eq!(session.state(), SessionState::Failed);
+        assert!(session.is_ended());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn authentication_preserves_notifications_received_before_its_response() {
+        let log_path = unique_acp_test_log("acp-auth-pending-notification");
+        let script = r#"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$ACP_HANDSHAKE_TEST_LOG"
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"openai-api-key","name":"OpenAI API key"}]}}'
+      ;;
+    *'"method":"authenticate"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"pending-notification","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"notification-before-auth"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":"auth","result":{}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"pending-notification"}}'
+      ;;
+  esac
+done
+"#;
+        let config = AcpSessionConfig {
+            agent_command: AcpLaunchCommand {
+                binary: PathBuf::from("sh"),
+                args: vec!["-c".to_string(), script.to_string()],
+            },
+            agent_env_vars: vec![
+                ("OPENAI_API_KEY".to_string(), "test-key".to_string()),
+                (
+                    "ACP_HANDSHAKE_TEST_LOG".to_string(),
+                    log_path.display().to_string(),
+                ),
+            ],
+            ..Default::default()
+        };
+        let mut session = AcpAgentSession::new("pending-notification".to_string(), config)
+            .expect("create pending-notification session");
+        session.start().await.expect("startup should complete");
+        let events = std::iter::from_fn(|| session.poll_event()).collect::<Vec<_>>();
+        append_test_log(&log_path, format!("events={events:#?}"));
+        let log_size = std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                SessionEvent::RawAcpMessage { raw_json, .. }
+                    if raw_json.contains("notification-before-auth")
+            )),
+            "notification received before authenticate response was lost; full log: {} ({} bytes)",
+            log_path.display(),
+            log_size
+        );
+        assert_eq!(session.state(), SessionState::Active);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auto_answered_permission_is_not_emitted_as_turn_complete() {
+        let log_path = unique_acp_test_log("acp-auto-answered-permission-lifecycle");
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn permission response echo process");
+        let stdin = child.stdin.take().expect("cat stdin");
+        let stdout = child.stdout.take().expect("cat stdout");
+        let agent_process = Arc::new(Mutex::new(Some(AgentProcessHandle {
+            child,
+            stdin_writer: FramedWrite::new(stdin, LinesCodec::new()),
+        })));
+        let mut response_reader = FramedRead::new(stdout, LinesCodec::new());
+
+        let session_id = "permission-lifecycle";
+        let entry = UnifiedSessionEntry::builder(session_id)
+            .workspace_dir(None)
+            .session_socket_dir(PathBuf::from("/tmp/ah-sessions"))
+            .sandbox_config(None)
+            .max_backlog(0)
+            .max_events(0)
+            .pty_cols(120)
+            .pty_rows(40)
+            .initial_state(SessionState::Active)
+            .build();
+        let event_buffer = Arc::new(Mutex::new(VecDeque::new()));
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 17,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": session_id,
+                "toolCall": {
+                    "toolCallId": "gated-write",
+                    "kind": "edit",
+                    "status": "pending"
+                },
+                "options": [
+                    {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "reject-once", "name": "Reject", "kind": "reject_once"}
+                ]
+            }
+        })
+        .to_string();
+
+        AcpAgentSession::process_agent_line_static(
+            session_id,
+            &request,
+            &entry.state_handle(),
+            &entry.rewriter(),
+            &entry.executor(),
+            &None,
+            &event_buffer,
+            &Arc::new(Mutex::new(Vec::new())),
+            &Arc::new(Notify::new()),
+            &Arc::new(Mutex::new(HashSet::new())),
+            &entry,
+            &agent_process,
+            &Arc::new(AtomicBool::new(false)),
+            &Arc::new(None),
+        )
+        .await;
+
+        let response = tokio::time::timeout(Duration::from_secs(2), response_reader.next())
+            .await
+            .expect("permission response timeout")
+            .expect("permission response stream closed")
+            .expect("read permission response");
+        let events = event_buffer.lock().await.clone();
+        append_test_log(
+            &log_path,
+            format!("request={request}\nresponse={response}\nevents={events:#?}"),
+        );
+        let log_size = std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+
+        assert!(
+            response.contains("\"optionId\":\"allow-once\""),
+            "permission request was not answered allow-once; full log: {} ({} bytes)",
+            log_path.display(),
+            log_size
+        );
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                SessionEvent::Status {
+                    status: ah_domain_types::TaskState::Paused,
+                    ..
+                }
+            )),
+            "auto-answered permission must not terminate the turn; full log: {} ({} bytes)",
+            log_path.display(),
+            log_size
+        );
+        assert_eq!(*entry.state_handle().lock().await, SessionState::Active);
+        if let Some(mut process) = agent_process.lock().await.take() {
+            let _ = process.child.kill().await;
+            let _ = process.child.wait().await;
+        };
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unanswerable_permission_preserves_waiting_state_and_paused_event() {
+        let log_path = unique_acp_test_log("acp-unanswerable-permission-lifecycle");
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn permission response echo process");
+        let stdin = child.stdin.take().expect("cat stdin");
+        let stdout = child.stdout.take().expect("cat stdout");
+        let agent_process = Arc::new(Mutex::new(Some(AgentProcessHandle {
+            child,
+            stdin_writer: FramedWrite::new(stdin, LinesCodec::new()),
+        })));
+        let mut response_reader = FramedRead::new(stdout, LinesCodec::new());
+
+        let session_id = "unanswerable-permission-lifecycle";
+        let entry = UnifiedSessionEntry::builder(session_id)
+            .workspace_dir(None)
+            .session_socket_dir(PathBuf::from("/tmp/ah-sessions"))
+            .sandbox_config(None)
+            .max_backlog(0)
+            .max_events(0)
+            .pty_cols(120)
+            .pty_rows(40)
+            .initial_state(SessionState::Active)
+            .build();
+        let event_buffer = Arc::new(Mutex::new(VecDeque::new()));
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 23,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": session_id,
+                "toolCall": {"toolCallId": "reject-only", "status": "pending"},
+                "options": [
+                    {"optionId": "reject-once", "name": "Reject", "kind": "reject_once"}
+                ]
+            }
+        })
+        .to_string();
+
+        AcpAgentSession::process_agent_line_static(
+            session_id,
+            &request,
+            &entry.state_handle(),
+            &entry.rewriter(),
+            &entry.executor(),
+            &None,
+            &event_buffer,
+            &Arc::new(Mutex::new(Vec::new())),
+            &Arc::new(Notify::new()),
+            &Arc::new(Mutex::new(HashSet::new())),
+            &entry,
+            &agent_process,
+            &Arc::new(AtomicBool::new(false)),
+            &Arc::new(None),
+        )
+        .await;
+
+        let response =
+            tokio::time::timeout(Duration::from_millis(150), response_reader.next()).await;
+        let events = event_buffer.lock().await.clone();
+        append_test_log(
+            &log_path,
+            format!("request={request}\nresponse={response:?}\nevents={events:#?}"),
+        );
+        let log_size = std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+
+        assert!(
+            response.is_err(),
+            "reject-only permission must not receive a fabricated allow response; full log: {} ({} bytes)",
+            log_path.display(),
+            log_size
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                SessionEvent::Status {
+                    status: ah_domain_types::TaskState::Paused,
+                    ..
+                }
+            )),
+            "unanswerable permission must remain visibly paused; full log: {} ({} bytes)",
+            log_path.display(),
+            log_size
+        );
+        assert_eq!(
+            *entry.state_handle().lock().await,
+            SessionState::WaitingForInput
+        );
+        if let Some(mut process) = agent_process.lock().await.take() {
+            let _ = process.child.kill().await;
+            let _ = process.child.wait().await;
+        };
     }
 
     /// RA-Qwen: a `session/request_permission` whose `toolCall.rawInput` carries
@@ -3605,13 +4280,16 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn start_fails_when_session_new_returns_error() {
+        let log_path = unique_acp_test_log("acp-session-new-error-notifies");
         let script = r#"
 while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$ACP_HANDSHAKE_TEST_LOG"
   case "$line" in
     *'"id":1'*)
       printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
       ;;
     *'"id":2'*)
+      sleep 0.2
       printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"Invalid params","data":"Invalid UUID format for _meta.sessionId"}}'
       exit 0
       ;;
@@ -3623,16 +4301,42 @@ done
                 binary: PathBuf::from("sh"),
                 args: vec!["-c".to_string(), script.to_string()],
             },
+            agent_env_vars: vec![(
+                "ACP_HANDSHAKE_TEST_LOG".to_string(),
+                log_path.display().to_string(),
+            )],
             ..Default::default()
         };
 
         let mut session = AcpAgentSession::new("not-a-uuid".to_string(), config).expect("session");
-        let err = session.start().await.expect_err("session/new error should fail start");
+        let failure_notify = session.event_notify.clone();
+        let start_task = tokio::spawn(async move {
+            let error = session.start().await.expect_err("session/new error should fail start");
+            (session, error)
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if std::fs::read_to_string(&log_path).unwrap_or_default().contains("session/new") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("session/new request was not observed");
+        tokio::time::timeout(Duration::from_secs(2), failure_notify.notified())
+            .await
+            .expect("session/new failure did not wake event waiters");
+        let (session, err) = start_task.await.expect("join ACP startup task");
         let message = err.to_string();
+        append_test_log(&log_path, format!("error={err:#}"));
+        let log_size = std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
 
         assert!(
             message.contains("ACP session/new failed: Invalid params"),
-            "unexpected error: {message}"
+            "unexpected error: {message}; full log: {} ({} bytes)",
+            log_path.display(),
+            log_size
         );
         assert_eq!(session.state(), SessionState::Failed);
         assert!(session.is_ended());

@@ -48,6 +48,7 @@ import {
 } from 'solid-js';
 import { useNavigate, useParams } from '@solidjs/router';
 import { isServer } from 'solid-js/web';
+import { isTerminalStatus } from '@agent-harbor/sse-client';
 
 import { useBreadcrumbs } from '../../../contexts/BreadcrumbContext';
 import { usePlatform } from '../../../contexts/PlatformContext';
@@ -121,6 +122,7 @@ import type {
   SessionFsSnapshot,
   SessionSnapshotFootprint,
   FsSnapshotProvider,
+  SessionStatus,
   TaskSessionsResponse,
 } from '../../../lib/api';
 import type { SessionInfo } from '../../../viewmodel/session-breadcrumbs-vm';
@@ -197,6 +199,25 @@ function toTaskHistoryStatus(status: string | undefined): TaskHistoryStatus {
       return 'paused';
     default:
       return 'queued';
+  }
+}
+
+function toSessionStatus(status: string | undefined): SessionStatus | undefined {
+  switch (status) {
+    case 'queued':
+    case 'provisioning':
+    case 'running':
+    case 'pausing':
+    case 'paused':
+    case 'resuming':
+    case 'stopping':
+    case 'stopped':
+    case 'completed':
+    case 'failed':
+    case 'cancelled':
+      return status;
+    default:
+      return undefined;
   }
 }
 
@@ -388,6 +409,7 @@ export default function TaskDetailsPage() {
   const [semanticIndexStatus, setSemanticIndexStatus] =
     createSignal<SemanticSearchStatusResponse | null>(null);
   const [selectedSessionId, setSelectedSessionId] = createSignal<string | null>(null);
+  const [streamTerminalSessionId, setStreamTerminalSessionId] = createSignal<string | null>(null);
   const [selectedBranchId, setSelectedBranchId] = createSignal<string | null>(null);
   const [pendingBranchPoint, setPendingBranchPoint] = createSignal<{
     position: number;
@@ -617,6 +639,32 @@ export default function TaskDetailsPage() {
     return build ? build(sessionId, { observer: terminalReadOnly() }) : '';
   });
 
+  const focusedSessionStatus = createMemo<SessionStatus | undefined>(() => {
+    const sessionId = focusedSessionId();
+    if (!sessionId) return undefined;
+
+    const detailedSession = task();
+    if (detailedSession?.id === sessionId) return detailedSession.status;
+    return toSessionStatus(
+      taskSessionGraph()?.sessions.find(session => session.id === sessionId)?.status,
+    );
+  });
+  const focusedSessionIsTerminal = createMemo(() => {
+    const sessionId = focusedSessionId();
+    return (
+      sessionId != null &&
+      (streamTerminalSessionId() === sessionId || isTerminalStatus(focusedSessionStatus() ?? ''))
+    );
+  });
+  // Do not create any live-session consumer until REST has resolved status.
+  // This prevents a terminal page from briefly opening an EventSource that the
+  // browser would then retry before the completed status reaches the view.
+  const liveFocusedSessionId = createMemo(() => {
+    const sessionId = focusedSessionId();
+    const status = focusedSessionStatus();
+    if (!sessionId || !status || focusedSessionIsTerminal()) return undefined;
+    return sessionId;
+  });
   const taskDetailsResolving = createMemo(() =>
     isTaskDetailsRouteResolving({
       hasResolvedTask: task() != null,
@@ -636,6 +684,7 @@ export default function TaskDetailsPage() {
     const sessionId = focusedSessionId();
     if (sessionId !== lastFocusedSessionId) {
       lastFocusedSessionId = sessionId;
+      setStreamTerminalSessionId(null);
       setSelectedBranchId(null);
       setPendingBranchPoint(null);
       setTimelineSeek(null);
@@ -1146,7 +1195,9 @@ export default function TaskDetailsPage() {
   const pendingFeedbackCount = createMemo(() => pendingFeedbackItems().length);
 
   const recentSessionEvents = createMemo((): SessionEvent[] => {
-    const events = task()?.recent_events ?? [];
+    const currentTask = task();
+    if (!currentTask || currentTask.id !== focusedSessionId()) return [];
+    const events = currentTask.recent_events ?? [];
     return events.filter((event): event is SessionEvent => {
       return (
         typeof event === 'object' &&
@@ -1159,10 +1210,12 @@ export default function TaskDetailsPage() {
   const initialActivityEvents = createMemo((): SessionEvent[] => {
     const events: SessionEvent[] = [];
     const seen = new Set<string>();
-    for (const event of [
-      ...timelineMomentsToSessionEvents(sessionTimelineData.latest),
-      ...recentSessionEvents(),
-    ]) {
+    const focusedId = focusedSessionId();
+    const timelineEvents =
+      sessionTimelineData.latest?.sessionId === focusedId
+        ? timelineMomentsToSessionEvents(sessionTimelineData.latest)
+        : [];
+    for (const event of [...timelineEvents, ...recentSessionEvents()]) {
       const key = JSON.stringify(event);
       if (seen.has(key)) continue;
       seen.add(key);
@@ -1313,7 +1366,7 @@ export default function TaskDetailsPage() {
 
   const handleStopFocusedSession = async () => {
     const sessionId = focusedSessionId();
-    if (!sessionId) return;
+    if (!sessionId || focusedSessionIsTerminal()) return;
 
     try {
       await apiClient.stopSession(sessionId);
@@ -1413,7 +1466,7 @@ export default function TaskDetailsPage() {
 
   // SSE-driven modified-file state. The ActivityTimeline component owns the
   // activity subscription, so the route must not mount a second timeline VM.
-  const modifiedFilesResult = useModifiedFiles(focusedSessionId, {
+  const modifiedFilesResult = useModifiedFiles(liveFocusedSessionId, {
     autoSubscribe: true,
   });
 
@@ -1423,7 +1476,7 @@ export default function TaskDetailsPage() {
   // Sudo-broker approval (M5 auto-mount): polls the focused session's pending
   // privileged-command requests and surfaces the `SudoApprovalCard` whenever one
   // is live, removing it once every request is resolved.
-  const sudoApprovals = useSudoApprovals({ sessionId: focusedSessionId });
+  const sudoApprovals = useSudoApprovals({ sessionId: liveFocusedSessionId });
 
   const sessionInfos = createMemo((): SessionInfo[] => {
     const resp = taskSessionGraph();
@@ -1503,12 +1556,12 @@ export default function TaskDetailsPage() {
   // M5: Token usage accumulation from TurnComplete SSE events.
   // Subscribes to the same focused leaf session's SSE stream (deduplicated by SSE manager)
   // and publishes token snapshots to the TokenUsageContext for the Footer.
-  useTokenUsage(focusedSessionId);
+  useTokenUsage(liveFocusedSessionId);
 
   // Context files tracking from ContextFiles SSE events.
   // Subscribes to the same focused leaf session's SSE stream (deduplicated by SSE manager)
   // and maintains a ContextFilesVM for the sidebar panel.
-  const contextFilesResult = useContextFiles(focusedSessionId);
+  const contextFilesResult = useContextFiles(liveFocusedSessionId);
   const contextFilesGrouped = createMemo(() => {
     contextFilesResult.updateTrigger();
     return contextFilesResult.contextFiles().grouped;
@@ -1686,13 +1739,17 @@ export default function TaskDetailsPage() {
         </Show>
       }
     >
-      <div class="flex h-full min-h-0 flex-col bg-surface-page" data-testid="task-details">
+      <div
+        class="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-surface-page"
+        data-testid="task-details"
+        data-session-status={focusedSessionStatus() ?? ''}
+      >
         {/* Task detail header — SessionBreadcrumbs (with live agents row +
             Manager chevron + popup), feedback badge, semantic search. The
             breadcrumb and controls are separate flexible groups so long VM
             session ids can shrink or wrap without painting over neighbors. */}
         <div
-          class="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-bdr bg-surface-card px-2 py-1.5 sm:px-4 sm:py-2"
+          class="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-center gap-x-2 gap-y-1 border-b border-bdr bg-surface-card px-2 py-1.5 sm:flex sm:flex-wrap sm:px-4 sm:py-2"
           data-testid="task-details-header"
         >
           <TaskDetailsSidebarToggleButton
@@ -1700,7 +1757,7 @@ export default function TaskDetailsPage() {
             active={taskDetailsLayout().isTaskListVisible}
             onClick={() => setTaskListVisible(visible => !visible)}
           />
-          <div class="min-w-[12rem] flex-[1_1_18rem] overflow-hidden">
+          <div class="min-w-0 overflow-hidden sm:min-w-[12rem] sm:flex-[1_1_18rem]">
             <SessionBreadcrumbs
               workspaceName={workspaceName()}
               sessionPath={[
@@ -1767,7 +1824,7 @@ export default function TaskDetailsPage() {
           </div>
 
           <div
-            class="flex min-w-0 w-full flex-wrap items-center justify-start gap-1.5 sm:w-auto sm:flex-[1_1_30rem] sm:justify-end sm:gap-2"
+            class="col-span-2 flex w-full min-w-0 flex-wrap items-center justify-start gap-1.5 sm:col-auto sm:w-auto sm:flex-[1_1_30rem] sm:justify-end sm:gap-2"
             data-testid="task-details-header-controls"
           >
             {/* Session-Analytics M4: session-health chips (halts prevented +
@@ -1799,9 +1856,15 @@ export default function TaskDetailsPage() {
               </span>
             </Show>
 
-            <StartingPointSummary summary={startingPointSummary()} />
-            <StartingPointMaintenanceStatus status={startingPointMaintenanceStatus()} />
-            <StartingPointImageGcStatus status={startingPointImageGcStatus()} />
+            <StartingPointSummary summary={startingPointSummary()} class="w-full sm:w-auto" />
+            <StartingPointMaintenanceStatus
+              status={startingPointMaintenanceStatus()}
+              class="w-full sm:w-auto"
+            />
+            <StartingPointImageGcStatus
+              status={startingPointImageGcStatus()}
+              class="w-full sm:w-auto"
+            />
 
             <Show when={sessionOptions().length > 1}>
               <select
@@ -2023,7 +2086,13 @@ export default function TaskDetailsPage() {
                   </div>
                 )}
               </Show>
-              <Show when={clientMounted() && focusedSessionId()}>
+              <Show
+                when={
+                  clientMounted() &&
+                  focusedSessionId() !== undefined &&
+                  focusedSessionStatus() !== undefined
+                }
+              >
                 {/* M8 — Activity ⇄ Terminal center-panel switch. */}
                 <div
                   class="flex items-center gap-1 border-b border-bdr bg-surface-card px-2 py-1"
@@ -2065,9 +2134,11 @@ export default function TaskDetailsPage() {
                   fallback={
                     <ActivityTimeline
                       sessionId={focusedSessionId()!}
+                      sessionStatus={focusedSessionStatus()!}
                       initialEvents={initialActivityEvents}
                       class="min-h-0 flex-1"
                       onHeroStop={handleStopFocusedSession}
+                      onSessionTerminal={() => setStreamTerminalSessionId(focusedSessionId() ?? null)}
                       onBranch={handleTimelineBranch}
                       onOpenFileLink={handleOpenFileLink}
                     />

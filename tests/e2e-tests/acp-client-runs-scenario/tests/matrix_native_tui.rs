@@ -2750,11 +2750,17 @@ async fn e2e_native_tui_consent_real_agent_cursor() -> Result<()> {
         .agent_type(AgentType::Cursor)
         .working_dir(work_root.clone())
         // Bounded: the completion-dwell exits as soon as cursor's marker lands, so
-        // this cap only bites when the round-trip does NOT complete. Keep it modest
-        // so the whole cell (startup + screen-gated type + dwell) stays well within
-        // the matrix_native_tui nextest budget even under host contention.
-        .timeout(Duration::from_secs(60))
-        .idle_timeout(Duration::from_secs(20))
+        // this cap only bites when the round-trip does NOT complete. cursor's FULL
+        // interactive Ink render (now that `CI` is scrubbed so the real approval
+        // dialog renders — see cursor.rs) takes longer to reach the gated shell
+        // frame than the degraded non-interactive render did, so the dialog appears
+        // late in the session; give the recorder pipe enough headroom to observe +
+        // answer it and the marker to land before cleanup, while still exiting early
+        // the instant the marker appears. Kept bounded (anti-runaway): the dwell only
+        // bites on a non-completing round-trip, and the marker-landing dwell exits
+        // early, so a passing run is far shorter.
+        .timeout(Duration::from_secs(90))
+        .idle_timeout(Duration::from_secs(30))
         .capture_terminal_output(true)
         .native_tui_auto_answer(true) // implies use_recorder(true)
         .ahr_output_file(&ahr_path)

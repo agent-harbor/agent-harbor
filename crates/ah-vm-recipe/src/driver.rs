@@ -13,14 +13,17 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ah_vm::{
-    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmImageSize, VmInfo,
-    VmMount, VmMountMode, VmOrchestrator,
+    ExecOptions, ExecResult, SshEndpoint, VM_OWNED_CLEANUP_MARKER_FILE, VmCreateOptions, VmError,
+    VmId, VmImageSize, VmInfo, VmMount, VmMountMode, VmOrchestrator, parse_vm_owned_cleanup_marker,
+    vm_cleanup_watchdog_completion_marker, vm_cleanup_watchdog_retain_marker,
+    vm_owned_cleanup_marker,
 };
 use anyhow::Context as _;
 
@@ -91,26 +94,175 @@ pub struct BuildVmCleanupWatchdogCommand {
 }
 
 impl BuildVmCleanupWatchdogCommand {
-    fn spawn_for_vm(&self, vm_id: &VmId) -> anyhow::Result<u32> {
+    fn spawn_for_vm(
+        &self,
+        vm_id: &VmId,
+        owned_context: Option<(&Path, &str)>,
+        watchdog_root: &Path,
+    ) -> anyhow::Result<SpawnedBuildVmCleanupWatchdog> {
+        std::fs::create_dir_all(watchdog_root).with_context(|| {
+            format!(
+                "create build VM cleanup watchdog root {}",
+                watchdog_root.display()
+            )
+        })?;
+        let watchdog_token = match owned_context {
+            Some((_, token)) => token.to_owned(),
+            None => build_cleanup_token()?,
+        };
+        let retain_file = watchdog_root.join(format!("{}.retain", &watchdog_token[..32]));
+        let completion_file = watchdog_root.join(format!("{}.complete", &watchdog_token[..32]));
+        for (kind, path) in [("retain", &retain_file), ("completion", &completion_file)] {
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => anyhow::bail!(
+                    "build VM cleanup {kind} sentinel already exists: {}",
+                    path.display()
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("inspect build VM {kind} sentinel {}", path.display())
+                    });
+                }
+            }
+        }
         let mut command = Command::new(&self.executable);
         command
             .args(&self.args_before_vm_id)
             .arg(vm_id)
             .args(&self.args_after_vm_id)
+            .arg("--watchdog-token")
+            .arg(&watchdog_token)
+            .arg("--retain-file")
+            .arg(&retain_file)
+            .arg("--completion-file")
+            .arg(&completion_file)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if let Some((path, token)) = owned_context {
+            command.arg("--owned-context").arg(path).arg("--owned-context-token").arg(token);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
-        command.spawn().map(|child| child.id()).with_context(|| {
+        let pid = command.spawn().map(|child| child.id()).with_context(|| {
             format!(
                 "spawn build VM cleanup watchdog '{}'",
                 self.executable.display()
             )
+        })?;
+        Ok(SpawnedBuildVmCleanupWatchdog {
+            pid,
+            vm_id: vm_id.clone(),
+            watchdog_token,
+            retain_file,
+            completion_file,
+            retained: false,
+            completion_signaled: false,
+            preserve_completed_vm: false,
         })
+    }
+}
+
+struct SpawnedBuildVmCleanupWatchdog {
+    pid: u32,
+    vm_id: VmId,
+    watchdog_token: String,
+    retain_file: PathBuf,
+    completion_file: PathBuf,
+    retained: bool,
+    completion_signaled: bool,
+    preserve_completed_vm: bool,
+}
+
+impl SpawnedBuildVmCleanupWatchdog {
+    fn retain_failed_vm(&mut self) -> anyhow::Result<()> {
+        let mut sentinel = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&self.retain_file)
+            .with_context(|| {
+                format!(
+                    "create retained build VM sentinel {}",
+                    self.retain_file.display()
+                )
+            })?;
+        sentinel
+            .write_all(
+                vm_cleanup_watchdog_retain_marker(&self.vm_id, &self.watchdog_token).as_bytes(),
+            )
+            .with_context(|| {
+                format!(
+                    "write retained build VM sentinel {}",
+                    self.retain_file.display()
+                )
+            })?;
+        sentinel.sync_all().with_context(|| {
+            format!(
+                "sync retained build VM sentinel {}",
+                self.retain_file.display()
+            )
+        })?;
+        self.retained = true;
+        Ok(())
+    }
+
+    fn preserve_completed_vm(&mut self) {
+        self.preserve_completed_vm = true;
+    }
+
+    fn signal_normal_completion(&mut self) -> anyhow::Result<()> {
+        let mut sentinel = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&self.completion_file)
+            .with_context(|| {
+                format!(
+                    "create completed build VM sentinel {}",
+                    self.completion_file.display()
+                )
+            })?;
+        sentinel
+            .write_all(
+                vm_cleanup_watchdog_completion_marker(
+                    &self.vm_id,
+                    &self.watchdog_token,
+                    self.preserve_completed_vm,
+                )
+                .as_bytes(),
+            )
+            .with_context(|| {
+                format!(
+                    "write completed build VM sentinel {}",
+                    self.completion_file.display()
+                )
+            })?;
+        sentinel.sync_all().with_context(|| {
+            format!(
+                "sync completed build VM sentinel {}",
+                self.completion_file.display()
+            )
+        })?;
+        self.completion_signaled = true;
+        Ok(())
+    }
+}
+
+impl Drop for SpawnedBuildVmCleanupWatchdog {
+    fn drop(&mut self) {
+        if !self.retained && !self.completion_signaled {
+            if let Err(error) = self.signal_normal_completion() {
+                tracing::warn!(
+                    vm_id = %self.vm_id,
+                    path = %self.completion_file.display(),
+                    error = %error,
+                    "failed to signal normal build VM cleanup completion"
+                );
+            }
+        }
     }
 }
 
@@ -251,6 +403,127 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         self
     }
 
+    /// Reconcile durable share-context ownership left by a host crash. Only
+    /// this driver's orchestrator may decide that one of its VMs is absent;
+    /// malformed, foreign-provider, and provider-uncertain entries are kept.
+    fn reconcile_vm_share_contexts(&self) -> anyhow::Result<ShareContextReconcileStats> {
+        let root = self.work_dir.join("vm-share-contexts");
+        let root_metadata = match std::fs::symlink_metadata(&root) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ShareContextReconcileStats::default());
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("inspect VM share context root {}", root.display()));
+            }
+        };
+        if !root_metadata.file_type().is_dir() {
+            anyhow::bail!(
+                "refusing to reconcile non-directory VM share context root {}",
+                root.display()
+            );
+        }
+        let canonical_root = root
+            .canonicalize()
+            .with_context(|| format!("canonicalize VM share context root {}", root.display()))?;
+        let mut paths = std::fs::read_dir(&root)
+            .with_context(|| format!("read VM share context root {}", root.display()))?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<Result<Vec<_>, _>>()
+            .with_context(|| format!("enumerate VM share context root {}", root.display()))?;
+        paths.sort();
+
+        let mut stats = ShareContextReconcileStats::default();
+        for path in paths {
+            let registration = match validated_share_context_registration(&canonical_root, &path) {
+                Ok(registration) => registration,
+                Err(error) => {
+                    stats.preserved_invalid += 1;
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %error,
+                        "preserving unvalidated recipe VM share context during reconciliation"
+                    );
+                    continue;
+                }
+            };
+            if registration.orchestrator_id != self.backend_id {
+                stats.preserved_foreign += 1;
+                continue;
+            }
+            match self.orch.get_vm(&registration.vm_id) {
+                Ok(vm) => {
+                    if vm.name != registration.vm_name {
+                        stats.preserved_invalid += 1;
+                        tracing::warn!(
+                            vm_id = %registration.vm_id,
+                            marker_name = %registration.vm_name,
+                            provider_name = %vm.name,
+                            "preserving recipe VM share context with mismatched live VM name"
+                        );
+                    } else {
+                        stats.preserved_active += 1;
+                    }
+                }
+                Err(VmError::NotFound(_)) => {
+                    let revalidated = validated_share_context_registration(&canonical_root, &path)
+                        .with_context(|| {
+                            format!(
+                                "revalidate orphaned VM share context before removal {}",
+                                path.display()
+                            )
+                        })?;
+                    if revalidated != registration {
+                        anyhow::bail!(
+                            "VM share context ownership changed during reconciliation: {}",
+                            path.display()
+                        );
+                    }
+                    match self.orch.get_vm(&registration.vm_id) {
+                        Err(VmError::NotFound(_)) => {
+                            std::fs::remove_dir_all(&path).with_context(|| {
+                                format!("remove orphaned VM share context {}", path.display())
+                            })?;
+                            stats.removed += 1;
+                        }
+                        Ok(vm) if vm.name == registration.vm_name => {
+                            stats.preserved_active += 1;
+                        }
+                        Ok(vm) => {
+                            stats.preserved_invalid += 1;
+                            tracing::warn!(
+                                vm_id = %registration.vm_id,
+                                marker_name = %registration.vm_name,
+                                provider_name = %vm.name,
+                                "preserving recipe VM share context because its owner reappeared with a different name"
+                            );
+                        }
+                        Err(error) => {
+                            stats.preserved_uncertain += 1;
+                            tracing::warn!(
+                                vm_id = %registration.vm_id,
+                                orchestrator = %self.backend_id,
+                                error = %error,
+                                "preserving recipe VM share context because the final VM absence probe is uncertain"
+                            );
+                        }
+                    }
+                }
+                Err(error) => {
+                    stats.preserved_uncertain += 1;
+                    tracing::warn!(
+                        vm_id = %registration.vm_id,
+                        orchestrator = %self.backend_id,
+                        error = %error,
+                        "preserving recipe VM share context because VM presence is uncertain"
+                    );
+                }
+            }
+        }
+        Ok(stats)
+    }
+
     /// Execute the build per
     /// [`specs/Public/Project-VM-Recipes.md §"Build driver semantics"`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Public/Project-VM-Recipes.md).
     pub fn build(
@@ -267,6 +540,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                 .validate_cross_os_portability()
                 .map_err(|e| anyhow::anyhow!("invalid cross-OS recipe: {e}"))?;
         }
+        self.reconcile_vm_share_contexts()?;
 
         // 1. Resolve base image alias → digest.  For devcontainer
         // recipes we historically used the image string verbatim
@@ -427,11 +701,16 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         // than the raw host checkout. This keeps VM/container recipes isolated
         // from host build artifacts and makes symlinked Git metadata portable
         // across host/guest OS boundaries.
+        let execution_stages = selected_stages_for_build_target(recipe, opts.target);
         let share_context_root = self.work_dir.join("vm-share-contexts").join(&working_vm_name);
+        let mut share_context_guard = execution_stages
+            .iter()
+            .any(|stage| !stage.shares.is_empty())
+            .then(|| BuildShareContextCleanupGuard::claim(share_context_root.clone()))
+            .transpose()?;
         let mut mounts: Vec<OwnedMount> = Vec::new();
         let mut seen_shares: std::collections::BTreeMap<String, (String, VmMountMode)> =
             std::collections::BTreeMap::new();
-        let execution_stages = selected_stages_for_build_target(recipe, opts.target);
         for stage in &execution_stages {
             for share in &stage.shares {
                 let mode = vm_mount_mode_for_stage_share(&stage.name, share)?;
@@ -495,26 +774,58 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
             .orch
             .create_vm(&create_opts)
             .map_err(|e| anyhow::anyhow!("create_vm: {e}"))?;
-        if let Some(watchdog) = opts.cleanup_watchdog.as_ref() {
-            match watchdog.spawn_for_vm(&vm_id) {
-                Ok(watchdog_pid) => {
-                    tracing::info!(
+        // Arm in-process VM cleanup immediately after creation. In particular,
+        // a start failure must not strand either the VM or its mounted host
+        // context.
+        let mut cleanup_guard = BuildVmCleanupGuard::new(self.orch.as_ref(), vm_id.clone());
+        let mut owned_context_registration = None;
+        if let Some(context_guard) = share_context_guard.as_mut() {
+            let ownership_token = context_guard.bind_to_vm(&self.backend_id, &vm_id)?;
+            owned_context_registration =
+                Some((context_guard.root().to_path_buf(), ownership_token));
+            match self.orch.register_vm_owned_cleanup_path(
+                &vm_id,
+                context_guard.root(),
+                &owned_context_registration.as_ref().expect("just set").1,
+            ) {
+                Ok(()) => context_guard.disarm(),
+                Err(VmError::NotAvailable(_)) => {
+                    tracing::debug!(
                         vm_id = %vm_id,
-                        watchdog_pid,
-                        "spawned build VM cleanup watchdog"
+                        path = %context_guard.root().display(),
+                        "VM provider does not persist owned host cleanup paths; retaining in-process cleanup"
                     );
                 }
                 Err(error) => {
-                    tracing::warn!(
-                        vm_id = %vm_id,
-                        error = %error,
-                        "failed to spawn build VM cleanup watchdog; relying on in-process guard"
-                    );
+                    return Err(anyhow::anyhow!(
+                        "register VM-owned share context {}: {error}",
+                        context_guard.root().display()
+                    ));
                 }
             }
         }
+        let cleanup_watchdog = opts
+            .cleanup_watchdog
+            .as_ref()
+            .map(|watchdog| {
+                watchdog.spawn_for_vm(
+                    &vm_id,
+                    owned_context_registration
+                        .as_ref()
+                        .map(|(path, token)| (path.as_path(), token.as_str())),
+                    &self.work_dir.join("cleanup-watchdogs"),
+                )
+            })
+            .transpose()?;
+        cleanup_guard.set_cleanup_watchdog(cleanup_watchdog);
+        if let Some(watchdog) = cleanup_guard.cleanup_watchdog() {
+            tracing::info!(
+                vm_id = %vm_id,
+                watchdog_pid = watchdog.pid,
+                "spawned build VM cleanup watchdog"
+            );
+        }
         self.orch.start_vm(&vm_id).map_err(|e| anyhow::anyhow!("start_vm: {e}"))?;
-        let mut cleanup_guard = BuildVmCleanupGuard::new(self.orch.as_ref(), vm_id.clone());
 
         // 6. Run stages.
         let mut stage_outcomes: Vec<StageOutcome> = Vec::new();
@@ -817,7 +1128,15 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                     cleanup_guard.disarm();
                 }
             } else {
+                if let Some(watchdog) = cleanup_guard.cleanup_watchdog_mut() {
+                    watchdog.retain_failed_vm().with_context(|| {
+                        format!("{failure}; failed to retain build VM '{vm_id}'")
+                    })?;
+                }
                 cleanup_guard.disarm();
+                if let Some(context_guard) = share_context_guard.as_mut() {
+                    context_guard.disarm();
+                }
             }
             self.write_build_report(
                 &cache_key,
@@ -846,7 +1165,15 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                     cleanup_guard.disarm();
                 }
             } else {
+                if let Some(watchdog) = cleanup_guard.cleanup_watchdog_mut() {
+                    watchdog.retain_failed_vm().context(
+                        "build failed; failed to create retained build VM watchdog sentinel",
+                    )?;
+                }
                 cleanup_guard.disarm();
+                if let Some(context_guard) = share_context_guard.as_mut() {
+                    context_guard.disarm();
+                }
             }
             self.write_build_report(
                 &cache_key,
@@ -890,11 +1217,27 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         }
 
         if finalized_as_image {
-            if self.orch.delete_vm(&vm_id, true).is_ok() {
-                cleanup_guard.disarm();
-            }
+            self.orch
+                .delete_vm(&vm_id, true)
+                .map_err(|error| anyhow::anyhow!("delete finalized build VM '{vm_id}': {error}"))?;
+            cleanup_guard.disarm();
         } else {
             cleanup_guard.disarm();
+            if let Some(context_guard) = share_context_guard.as_mut() {
+                context_guard.disarm();
+            }
+            if let Some(watchdog) = cleanup_guard.cleanup_watchdog_mut() {
+                watchdog.preserve_completed_vm();
+            }
+        }
+
+        if let Some(context_guard) = share_context_guard.as_mut() {
+            context_guard.cleanup().with_context(|| {
+                format!(
+                    "remove completed build share context {}",
+                    context_guard.root().display()
+                )
+            })?;
         }
 
         // 10. Record in cache.
@@ -921,6 +1264,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                 stages: stage_reports,
             },
         );
+        cleanup_guard.signal_normal_completion()?;
         Ok(BuildOutcome {
             image_name,
             cache_key,
@@ -1614,6 +1958,179 @@ fn resolve_stage_host_file_source(src: &str, recipe_root: &Path) -> Option<PathB
     }
 }
 
+fn build_cleanup_token() -> anyhow::Result<String> {
+    use rand_core::{OsRng, RngCore};
+
+    let mut bytes = [0_u8; 32];
+    OsRng.try_fill_bytes(&mut bytes).map_err(|error| {
+        anyhow::anyhow!("obtain OS randomness for VM cleanup ownership: {error}")
+    })?;
+    Ok(hex::encode(bytes))
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ShareContextReconcileStats {
+    removed: usize,
+    preserved_active: usize,
+    preserved_foreign: usize,
+    preserved_invalid: usize,
+    preserved_uncertain: usize,
+}
+
+fn validated_share_context_registration(
+    canonical_root: &Path,
+    path: &Path,
+) -> anyhow::Result<ah_vm::VmOwnedCleanupRegistration> {
+    let metadata = std::fs::symlink_metadata(path)
+        .with_context(|| format!("inspect VM share context {}", path.display()))?;
+    if !metadata.file_type().is_dir() {
+        anyhow::bail!(
+            "VM share context is not a no-follow directory: {}",
+            path.display()
+        );
+    }
+    let canonical_path = path
+        .canonicalize()
+        .with_context(|| format!("canonicalize VM share context {}", path.display()))?;
+    if canonical_path.parent() != Some(canonical_root) {
+        anyhow::bail!(
+            "VM share context is not a direct child of its exact root: {}",
+            canonical_path.display()
+        );
+    }
+    let basename = canonical_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("VM share context basename is not UTF-8")?;
+    let marker_path = canonical_path.join(VM_OWNED_CLEANUP_MARKER_FILE);
+    let marker = read_regular_file_no_follow(&marker_path)
+        .with_context(|| format!("read VM share context marker {}", marker_path.display()))?;
+    let registration = parse_vm_owned_cleanup_marker(&marker)
+        .with_context(|| format!("parse VM share context marker {}", marker_path.display()))?;
+    if registration.vm_name != basename {
+        anyhow::bail!(
+            "VM share context marker name '{}' does not match basename '{}': {}",
+            registration.vm_name,
+            basename,
+            canonical_path.display()
+        );
+    }
+    Ok(registration)
+}
+
+fn read_regular_file_no_follow(path: &Path) -> std::io::Result<String> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file() {
+        return Err(std::io::Error::other("path is not a regular file"));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("opened path is not a regular file"));
+    }
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)?;
+    Ok(contents)
+}
+
+struct BuildShareContextCleanupGuard {
+    root: PathBuf,
+    armed: bool,
+}
+
+impl BuildShareContextCleanupGuard {
+    fn claim(root: PathBuf) -> anyhow::Result<Self> {
+        let parent = root.parent().ok_or_else(|| {
+            anyhow::anyhow!("VM share context root has no parent: {}", root.display())
+        })?;
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create VM share context parent {}", parent.display()))?;
+        std::fs::create_dir(&root).with_context(|| {
+            format!("claim unique VM share context directory {}", root.display())
+        })?;
+        Ok(Self { root, armed: true })
+    }
+
+    fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn bind_to_vm(&self, orchestrator_id: &str, vm_id: &str) -> anyhow::Result<String> {
+        let ownership_token = build_cleanup_token()?;
+        let marker_path = self.root.join(VM_OWNED_CLEANUP_MARKER_FILE);
+        let mut marker = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&marker_path)
+            .with_context(|| format!("create VM share context marker {}", marker_path.display()))?;
+        let vm_name = self.root.file_name().and_then(|name| name.to_str()).ok_or_else(|| {
+            anyhow::anyhow!(
+                "VM share context root has no UTF-8 build name: {}",
+                self.root.display()
+            )
+        })?;
+        marker
+            .write_all(
+                vm_owned_cleanup_marker(orchestrator_id, vm_id, vm_name, &ownership_token)
+                    .as_bytes(),
+            )
+            .with_context(|| format!("write VM share context marker {}", marker_path.display()))?;
+        marker
+            .sync_all()
+            .with_context(|| format!("sync VM share context marker {}", marker_path.display()))?;
+        Ok(ownership_token)
+    }
+
+    fn cleanup(&mut self) -> std::io::Result<()> {
+        if !self.armed {
+            return Ok(());
+        }
+        match std::fs::symlink_metadata(&self.root) {
+            Ok(metadata) if metadata.file_type().is_dir() => {
+                std::fs::remove_dir_all(&self.root)?;
+            }
+            Ok(_) => {
+                return Err(std::io::Error::other(format!(
+                    "refusing to recursively remove non-directory VM share context {}",
+                    self.root.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        self.armed = false;
+        Ok(())
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BuildShareContextCleanupGuard {
+    fn drop(&mut self) {
+        if let Err(error) = self.cleanup() {
+            tracing::warn!(
+                path = %self.root.display(),
+                error = %error,
+                "failed to remove VM share context during build unwind"
+            );
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct OwnedMount {
     name: String,
@@ -1626,6 +2143,7 @@ struct BuildVmCleanupGuard<'a, O: VmOrchestrator + ?Sized> {
     orch: &'a O,
     vm_id: VmId,
     armed: bool,
+    cleanup_watchdog: Option<SpawnedBuildVmCleanupWatchdog>,
 }
 
 impl<'a, O: VmOrchestrator + ?Sized> BuildVmCleanupGuard<'a, O> {
@@ -1634,7 +2152,28 @@ impl<'a, O: VmOrchestrator + ?Sized> BuildVmCleanupGuard<'a, O> {
             orch,
             vm_id,
             armed: true,
+            cleanup_watchdog: None,
         }
+    }
+
+    fn set_cleanup_watchdog(&mut self, watchdog: Option<SpawnedBuildVmCleanupWatchdog>) {
+        self.cleanup_watchdog = watchdog;
+    }
+
+    fn cleanup_watchdog(&self) -> Option<&SpawnedBuildVmCleanupWatchdog> {
+        self.cleanup_watchdog.as_ref()
+    }
+
+    fn cleanup_watchdog_mut(&mut self) -> Option<&mut SpawnedBuildVmCleanupWatchdog> {
+        self.cleanup_watchdog.as_mut()
+    }
+
+    fn signal_normal_completion(&mut self) -> anyhow::Result<()> {
+        self.cleanup_watchdog
+            .as_mut()
+            .map(SpawnedBuildVmCleanupWatchdog::signal_normal_completion)
+            .transpose()
+            .map(|_| ())
     }
 
     fn disarm(&mut self) {
@@ -1647,6 +2186,9 @@ impl<O: VmOrchestrator + ?Sized> Drop for BuildVmCleanupGuard<'_, O> {
         if self.armed {
             let _ = self.orch.delete_vm(&self.vm_id, true);
         }
+        // Struct fields are dropped after this method returns. The watchdog's
+        // normal-completion marker is therefore published only after this
+        // in-process deletion attempt has completed.
     }
 }
 
@@ -1670,7 +2212,10 @@ pub struct MockOrchestrator {
     graceful_stop_timeout_secs: Mutex<Vec<Option<u64>>>,
     stage_exec_timeout_secs: Mutex<Vec<Option<u64>>>,
     image_capture_hygiene_users: Mutex<Vec<String>>,
+    materialized_mounts_at_create: Mutex<Vec<(PathBuf, bool, bool)>>,
     create_vm_delay: Mutex<Option<Duration>>,
+    transient_missing_vms: Mutex<BTreeSet<VmId>>,
+    finalize_as_image_available: Mutex<bool>,
 }
 
 impl Default for MockOrchestrator {
@@ -1691,7 +2236,10 @@ impl MockOrchestrator {
             graceful_stop_timeout_secs: Mutex::new(Vec::new()),
             stage_exec_timeout_secs: Mutex::new(Vec::new()),
             image_capture_hygiene_users: Mutex::new(Vec::new()),
+            materialized_mounts_at_create: Mutex::new(Vec::new()),
             create_vm_delay: Mutex::new(None),
+            transient_missing_vms: Mutex::new(BTreeSet::new()),
+            finalize_as_image_available: Mutex::new(true),
         }
     }
 
@@ -1723,6 +2271,17 @@ impl MockOrchestrator {
     /// Delay VM creation in tests that need concurrent cache misses to overlap.
     pub fn delay_create_vm(&self, delay: Duration) {
         *self.create_vm_delay.lock().unwrap() = Some(delay);
+    }
+
+    /// Make the next provider lookup for `vm` report `NotFound`, then resume
+    /// normal visibility. This exercises reconciliation's final absence probe.
+    pub fn report_vm_missing_once(&self, vm: &VmId) {
+        self.transient_missing_vms.lock().unwrap().insert(vm.clone());
+    }
+
+    /// Make image finalization report unsupported, leaving the build VM as output.
+    pub fn disable_finalize_as_image(&self) {
+        *self.finalize_as_image_available.lock().unwrap() = false;
     }
 
     /// Return the ordered list of method invocations (inner + SC4 extensions).
@@ -1768,6 +2327,16 @@ impl VmOrchestrator for MockOrchestrator {
         if let Some(delay) = *self.create_vm_delay.lock().unwrap() {
             std::thread::sleep(delay);
         }
+        self.materialized_mounts_at_create
+            .lock()
+            .unwrap()
+            .extend(opts.mounts.iter().map(|mount| {
+                (
+                    mount.host_path.to_path_buf(),
+                    mount.host_path.join("tracked.txt").is_file(),
+                    mount.host_path.join(".git").exists(),
+                )
+            }));
         self.inner.create_vm(opts)
     }
     fn start_vm(&self, vm: &VmId) -> Result<(), VmError> {
@@ -1803,6 +2372,9 @@ impl VmOrchestrator for MockOrchestrator {
         self.inner.delete_vm(vm, force)
     }
     fn get_vm(&self, vm: &VmId) -> Result<VmInfo, VmError> {
+        if self.transient_missing_vms.lock().unwrap().remove(vm) {
+            return Err(VmError::NotFound(vm.clone()));
+        }
         self.inner.get_vm(vm)
     }
     fn list_vms(&self) -> Result<Vec<VmInfo>, VmError> {
@@ -1862,6 +2434,9 @@ impl VmOrchestrator for MockOrchestrator {
             .lock()
             .unwrap()
             .push(format!("finalize_as_image:{vm}:{image_name}"));
+        if !*self.finalize_as_image_available.lock().unwrap() {
+            return Err(VmError::NotAvailable("mock image finalization"));
+        }
         Ok(image_name.to_string())
     }
     fn suspend_to_image(&self, base_image: &str, suspended_image: &str) -> Result<String, VmError> {
@@ -2430,6 +3005,7 @@ tags = ["latest"]
                 TWO_STAGE_RECIPE.as_bytes(),
                 root.to_path_buf(),
                 BuildOptions {
+                    no_cache: true,
                     cleanup_watchdog: Some(BuildVmCleanupWatchdogCommand {
                         executable: recorder.clone(),
                         args_before_vm_id: vec![args_file.as_os_str().to_os_string()],
@@ -2449,10 +3025,12 @@ tags = ["latest"]
         );
 
         let mut recorded = String::new();
-        for _ in 0..50 {
+        for _ in 0..250 {
             if let Ok(contents) = std::fs::read_to_string(&args_file) {
-                recorded = contents;
-                break;
+                if !contents.is_empty() {
+                    recorded = contents;
+                    break;
+                }
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -2472,6 +3050,243 @@ tags = ["latest"]
                 && recorded.lines().any(|line| line == "12345"),
             "cleanup watchdog suffix args were not forwarded; diagnostic log: {}",
             log_path.display()
+        );
+        let args = recorded.lines().collect::<Vec<_>>();
+        let retain_index = args
+            .iter()
+            .position(|arg| *arg == "--retain-file")
+            .expect("watchdog must receive a retain sentinel path");
+        assert!(
+            !Path::new(args[retain_index + 1]).exists(),
+            "successful builds must not create a retained-failure sentinel"
+        );
+        let token_index = args
+            .iter()
+            .position(|arg| *arg == "--watchdog-token")
+            .expect("watchdog must receive an ownership token");
+        let completion_index = args
+            .iter()
+            .position(|arg| *arg == "--completion-file")
+            .expect("watchdog must receive a completion sentinel path");
+        assert_eq!(
+            std::fs::read_to_string(args[completion_index + 1])
+                .expect("successful build completion sentinel"),
+            vm_cleanup_watchdog_completion_marker(
+                start_vm_id.as_str(),
+                args[token_index + 1],
+                false
+            ),
+            "successful finalized builds must authenticate normal watchdog completion"
+        );
+
+        let retained_mock = Arc::new(MockOrchestrator::new());
+        retained_mock.disable_finalize_as_image();
+        let retained_work_dir = tempfile::tempdir().unwrap();
+        let retained_driver: RecipeDriver<MockOrchestrator> = RecipeDriver::new(
+            retained_mock.clone(),
+            retained_work_dir.path().to_path_buf(),
+        );
+        retained_driver
+            .build(
+                &recipe,
+                TWO_STAGE_RECIPE.as_bytes(),
+                root.to_path_buf(),
+                BuildOptions {
+                    no_cache: true,
+                    cleanup_watchdog: Some(BuildVmCleanupWatchdogCommand {
+                        executable: PathBuf::from("true"),
+                        args_before_vm_id: Vec::new(),
+                        args_after_vm_id: Vec::new(),
+                    }),
+                    ..BuildOptions::default()
+                },
+                "sha256:test-ah",
+            )
+            .expect("build with retained output VM");
+        let retained_calls = retained_mock.calls();
+        let output_vm = retained_mock
+            .inner
+            .list_vms()
+            .expect("list output VMs")
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| {
+                panic!(
+                    "non-finalizing provider must retain its output VM; calls={retained_calls:?}"
+                )
+            });
+        let completion_files =
+            std::fs::read_dir(retained_work_dir.path().join("cleanup-watchdogs"))
+                .expect("list retained-output completion markers")
+                .map(|entry| entry.expect("completion marker entry").path())
+                .filter(|path| path.extension().is_some_and(|extension| extension == "complete"))
+                .collect::<Vec<_>>();
+        assert_eq!(
+            completion_files.len(),
+            1,
+            "a successful build must publish exactly one completion marker"
+        );
+        let completion = std::fs::read_to_string(&completion_files[0])
+            .expect("retained-output completion sentinel");
+        let token = completion
+            .lines()
+            .find_map(|line| line.strip_prefix("token="))
+            .expect("completion marker ownership token");
+        assert_eq!(
+            completion,
+            vm_cleanup_watchdog_completion_marker(&output_vm.id, token, true),
+            "successful non-finalizing builds must stop the watchdog without deleting their output VM"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn keep_on_failure_arms_watchdog_then_writes_authenticated_retain_sentinel() {
+        let log_path = test_log_path("build-vm-cleanup-watchdog-retain");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(&root.join("first.sh"), "#!/bin/sh\nexit 23\n");
+        let recorder = root.join("record-watchdog.sh");
+        write(
+            &recorder,
+            "#!/bin/sh\nout=\"$1\"\nshift\nprintf '%s\\n' \"$@\" > \"$out\"\n",
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&recorder).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&recorder, perms).unwrap();
+        }
+        let args_file = root.join("watchdog-args.txt");
+        let mock = Arc::new(MockOrchestrator::new());
+        mock.inner.push_exec_response(ExecResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        });
+        mock.inner.push_exec_response(ExecResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        });
+        mock.inner.push_exec_response(ExecResult {
+            exit_code: 23,
+            stdout: Vec::new(),
+            stderr: b"injected failure\n".to_vec(),
+        });
+        let work_dir = tempfile::tempdir().unwrap();
+        let driver: RecipeDriver<MockOrchestrator> =
+            RecipeDriver::new(mock.clone(), work_dir.path().to_path_buf()).with_cache(
+                ImageCache::open_at(tempfile::tempdir().unwrap().path().to_path_buf()).unwrap(),
+            );
+        let recipe = Recipe::from_str(
+            r#"
+[recipe]
+name = "demo"
+description = "demo"
+output_image_pattern = "ah-{family}-{project}"
+
+[base]
+image = "ah-linux-nixos-base"
+family = "linux-nixos-24.11"
+
+[[stage]]
+name = "first"
+script = "first.sh"
+user = "agent"
+
+[output]
+tags = ["latest"]
+"#,
+        )
+        .unwrap();
+        let error = driver
+            .build(
+                &recipe,
+                b"keep failure recipe",
+                root.to_path_buf(),
+                BuildOptions {
+                    keep_on_failure: true,
+                    cleanup_watchdog: Some(BuildVmCleanupWatchdogCommand {
+                        executable: recorder,
+                        args_before_vm_id: vec![args_file.as_os_str().to_os_string()],
+                        args_after_vm_id: vec![
+                            OsString::from("--parent-pid"),
+                            OsString::from("12345"),
+                        ],
+                    }),
+                    ..BuildOptions::default()
+                },
+                "sha256:test-ah",
+            )
+            .expect_err("injected stage failure");
+        let mut recorded = String::new();
+        for _ in 0..100 {
+            if let Ok(contents) = std::fs::read_to_string(&args_file) {
+                if !contents.is_empty() {
+                    recorded = contents;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!recorded.is_empty(), "watchdog arguments were not recorded");
+        let args = recorded.lines().collect::<Vec<_>>();
+        let token_index = args.iter().position(|arg| *arg == "--watchdog-token").unwrap();
+        let retain_index = args.iter().position(|arg| *arg == "--retain-file").unwrap();
+        let completion_index = args.iter().position(|arg| *arg == "--completion-file").unwrap();
+        let vm_id = mock.inner.list_vms().expect("list retained VMs")[0].id.clone();
+        let token = args[token_index + 1];
+        let retain_file = Path::new(args[retain_index + 1]);
+        write(
+            &log_path,
+            &format!(
+                "error={error:#}\nvm_id={vm_id}\ntoken={token}\nretain={}\n",
+                retain_file.display()
+            ),
+        );
+        assert_eq!(token.len(), 64);
+        assert_eq!(
+            std::fs::read_to_string(retain_file).expect("retain sentinel"),
+            vm_cleanup_watchdog_retain_marker(&vm_id, token)
+        );
+        assert!(
+            mock.get_vm(&vm_id).is_ok(),
+            "intentional failure must retain VM"
+        );
+        assert!(
+            !Path::new(args[completion_index + 1]).exists(),
+            "retained failures must not publish normal completion"
+        );
+    }
+
+    #[test]
+    fn share_context_guard_removes_owned_root_during_panic_unwind() {
+        let log_path = test_log_path("share-context-panic-cleanup");
+        let temp = tempfile::tempdir().expect("temp work dir");
+        let context = temp.path().join("vm-share-contexts").join("panic-build");
+        let result = std::panic::catch_unwind({
+            let context = context.clone();
+            move || {
+                let _guard = BuildShareContextCleanupGuard::claim(context.clone())
+                    .expect("claim panic context");
+                write(&context.join("workspaces/tracked.txt"), "tracked\n");
+                panic!("injected build panic");
+            }
+        });
+        write(
+            &log_path,
+            &format!(
+                "panicked={}\ncontext={}\n",
+                result.is_err(),
+                context.display()
+            ),
+        );
+        assert!(result.is_err(), "fixture must unwind");
+        assert!(
+            !context.exists(),
+            "Drop must remove context during panic unwind"
         );
     }
 
@@ -2495,7 +3310,10 @@ tags = ["latest"]
             args_after_vm_id: Vec::new(),
         };
         let vm_id = "temporary-build-vm".to_string();
-        let watchdog_pid = command.spawn_for_vm(&vm_id).expect("watchdog should spawn");
+        let watchdog_root = root.join("watchdogs");
+        let watchdog = command
+            .spawn_for_vm(&vm_id, None, &watchdog_root)
+            .expect("watchdog should spawn");
 
         let mut child_pgid = String::new();
         for _ in 0..50 {
@@ -2509,7 +3327,8 @@ tags = ["latest"]
         }
         assert!(
             !child_pgid.trim().is_empty(),
-            "watchdog pid {watchdog_pid} did not record its process group in {}",
+            "watchdog pid {} did not record its process group in {}",
+            watchdog.pid,
             pgid_file.display()
         );
         let parent_pgid_output = Command::new("ps")
@@ -2896,6 +3715,17 @@ tags = ["latest"]
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         write(&root.join("first.sh"), "#!/bin/sh\necho first\n");
+        std::process::Command::new("git")
+            .arg("init")
+            .arg(root)
+            .output()
+            .expect("git init");
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["add", "first.sh"])
+            .output()
+            .expect("git add");
 
         let mock = Arc::new(MockOrchestrator::new());
         mock.inner.push_exec_response(ExecResult {
@@ -2903,13 +3733,11 @@ tags = ["latest"]
             stdout: b"mkdir stdout\n".to_vec(),
             stderr: b"mkdir failed\n".to_vec(),
         });
-        let driver: RecipeDriver<MockOrchestrator> = RecipeDriver::new(
-            mock.clone(),
-            tempfile::tempdir().unwrap().path().to_path_buf(),
-        )
-        .with_cache(
-            ImageCache::open_at(tempfile::tempdir().unwrap().path().to_path_buf()).unwrap(),
-        );
+        let work_dir = tempfile::tempdir().unwrap();
+        let driver: RecipeDriver<MockOrchestrator> =
+            RecipeDriver::new(mock.clone(), work_dir.path().to_path_buf()).with_cache(
+                ImageCache::open_at(tempfile::tempdir().unwrap().path().to_path_buf()).unwrap(),
+            );
         let recipe = Recipe::from_str(
             r#"
 [recipe]
@@ -2925,6 +3753,11 @@ family = "linux-nixos-24.11"
 name = "first"
 script = "first.sh"
 user = "agent"
+
+[[stage.share]]
+host = "."
+tag = "workspaces"
+mode = "ro"
 
 [output]
 tags = ["latest"]
@@ -2961,6 +3794,14 @@ tags = ["latest"]
         assert!(
             delete_calls[0].args.iter().any(|arg| arg == "force=true"),
             "cleanup must force-delete the already-started build VM: {delete_calls:?}; diagnostic log: {}",
+            log_path.display()
+        );
+        let contexts = work_dir.path().join("vm-share-contexts");
+        let remaining = std::fs::read_dir(&contexts).map(|entries| entries.count()).unwrap_or(0);
+        assert_eq!(
+            remaining,
+            0,
+            "failed builds must remove their per-build share context; diagnostic log: {}",
             log_path.display()
         );
     }
@@ -3055,7 +3896,147 @@ tags = ["latest"]
     }
 
     #[test]
-    fn vm_stage_shares_mount_materialized_source_context() {
+    fn durable_share_context_reconciliation_preserves_active_and_collects_absent_owners() {
+        let log_path = test_log_path("durable-share-context-reconciliation");
+        let tmp = tempfile::tempdir().unwrap();
+        let work_dir = tmp.path().join("work");
+        let context_root = work_dir.join("vm-share-contexts");
+        std::fs::create_dir_all(&context_root).unwrap();
+        let mock = Arc::new(MockOrchestrator::new());
+        let active_name = "retained-active-build";
+        let active_id = mock
+            .create_vm(&VmCreateOptions {
+                name: Some(active_name),
+                image: "base",
+                cpus: None,
+                memory_mb: None,
+                disk_gb: None,
+                mounts: Vec::new(),
+                ssh_user: None,
+                cloud_init: None,
+            })
+            .unwrap();
+        let create_context = |name: &str, orchestrator: &str, vm_id: &str, token_byte: char| {
+            let path = context_root.join(name);
+            std::fs::create_dir_all(path.join("workspaces")).unwrap();
+            let token = token_byte.to_string().repeat(64);
+            write(
+                &path.join(VM_OWNED_CLEANUP_MARKER_FILE),
+                &vm_owned_cleanup_marker(orchestrator, vm_id, name, &token),
+            );
+            path
+        };
+        let active = create_context(active_name, "mock", &active_id, 'a');
+        let orphan = create_context("orphaned-build", "mock", "missing-vm", 'b');
+        let foreign = create_context("foreign-build", "qemu", "missing-qemu-vm", 'c');
+        let legacy = context_root.join("legacy-unmarked-build");
+        std::fs::create_dir_all(legacy.join("workspaces")).unwrap();
+        let reappeared_name = "reappeared-build";
+        let reappeared_id = mock
+            .create_vm(&VmCreateOptions {
+                name: Some(reappeared_name),
+                image: "base",
+                cpus: None,
+                memory_mb: None,
+                disk_gb: None,
+                mounts: Vec::new(),
+                ssh_user: None,
+                cloud_init: None,
+            })
+            .unwrap();
+        let reappeared = create_context(reappeared_name, "mock", &reappeared_id, 'e');
+        mock.report_vm_missing_once(&reappeared_id);
+
+        #[cfg(unix)]
+        let forged = {
+            use std::os::unix::fs::symlink;
+
+            let path = context_root.join("forged-marker-build");
+            std::fs::create_dir_all(path.join("workspaces")).unwrap();
+            let outside_marker = tmp.path().join("outside-marker");
+            write(
+                &outside_marker,
+                &vm_owned_cleanup_marker(
+                    "mock",
+                    "missing-forged-vm",
+                    "forged-marker-build",
+                    &"d".repeat(64),
+                ),
+            );
+            symlink(&outside_marker, path.join(VM_OWNED_CLEANUP_MARKER_FILE)).unwrap();
+            path
+        };
+
+        let driver = RecipeDriver::new(Arc::clone(&mock), work_dir);
+        let first = driver.reconcile_vm_share_contexts().unwrap();
+        assert_eq!(
+            first.removed, 1,
+            "only the valid absent owner is collectible"
+        );
+        assert_eq!(
+            first.preserved_active, 2,
+            "retained and concurrently reappeared VMs must preserve their contexts"
+        );
+        assert_eq!(
+            first.preserved_foreign, 1,
+            "another backend owns its context"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            first.preserved_invalid, 2,
+            "legacy unmarked and symlink-marker contexts must be reported and preserved"
+        );
+        #[cfg(not(unix))]
+        assert_eq!(
+            first.preserved_invalid, 1,
+            "legacy unmarked context must be reported and preserved"
+        );
+        assert!(active.is_dir());
+        assert!(
+            reappeared.is_dir(),
+            "second presence probe must close the removal race"
+        );
+        assert!(!orphan.exists());
+        assert!(foreign.is_dir());
+        assert!(
+            legacy.is_dir(),
+            "legacy unmarked context must not be claimed or removed"
+        );
+        #[cfg(unix)]
+        assert!(forged.is_dir());
+
+        mock.delete_vm(&active_id, true).unwrap();
+        let second = driver.reconcile_vm_share_contexts().unwrap();
+        assert_eq!(
+            second.removed, 1,
+            "later VM deletion must make retained context collectible"
+        );
+        assert!(!active.exists());
+        assert!(
+            reappeared.is_dir(),
+            "still-live reappeared VM context must remain"
+        );
+        assert!(
+            foreign.is_dir(),
+            "foreign-provider context must remain untouched"
+        );
+        #[cfg(unix)]
+        assert!(
+            forged.is_dir(),
+            "invalid marker context must remain untouched"
+        );
+        write(
+            &log_path,
+            &format!(
+                "active_vm={active_id}\nreappeared_vm={reappeared_id}\nfirst={first:?}\nsecond={second:?}\nforeign={}\nlegacy={}\n",
+                foreign.display(),
+                legacy.display()
+            ),
+        );
+    }
+
+    #[test]
+    fn vm_stage_share_context_exists_during_create_and_is_removed_after_success() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         write(&root.join("stage.sh"), "#!/bin/sh\necho stage\n");
@@ -3136,13 +4117,24 @@ tags = ["latest"]
             root,
             "VM share must mount a materialized context, not the raw recipe root"
         );
+        let observations = mock.materialized_mounts_at_create.lock().unwrap().clone();
+        assert_eq!(
+            observations.len(),
+            1,
+            "one share must be observed during create_vm"
+        );
+        assert_eq!(observations[0].0, std::path::Path::new(host_path));
         assert!(
-            std::path::Path::new(host_path).join("tracked.txt").is_file(),
-            "materialized context should contain tracked files"
+            observations[0].1,
+            "tracked files must exist while create_vm uses the share"
         );
         assert!(
-            std::path::Path::new(host_path).join(".git").exists(),
-            "materialized context should contain portable git metadata"
+            observations[0].2,
+            "portable git metadata must exist while create_vm uses the share"
+        );
+        assert!(
+            !std::path::Path::new(host_path).exists(),
+            "successful builds must remove their per-build share context"
         );
     }
 

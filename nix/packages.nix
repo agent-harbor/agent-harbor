@@ -68,6 +68,7 @@
         "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
         "winfsp-sys-0.12.1+winfsp-2.1" = "sha256-VOLbODev2ccxklcip7uWycs9Uaqr7D/tXl45ipUliH0=";
         "detours-rs-0.2.0" = "sha256-q3imMpjXKVRw17mzYB4s0lBtZpFwfoU5GobQdGNZJRs=";
+        "sqlx-core-0.8.0" = "sha256-HRYwLdNfuRoaQJrXlKZyvjV5aK+LD0ffhxrT2Bu/tvM=";
       };
 
       # nixpkgs renamed this package from `claude-code-acp` to
@@ -1928,6 +1929,12 @@
           for bin in codex codex-acp claude-code-acp; do
             test -x "${ai-coding-agents}/bin/$bin"
           done
+          touch "$out"
+        '';
+      }
+      // lib.optionalAttrs isLinux {
+        ah-platform-access-point-package = pkgs.runCommand "ah-platform-access-point-package-check" { } ''
+          test -x "${ah-platform-access-point-binary}/bin/ah-platform-access-point"
           touch "$out"
         '';
       };

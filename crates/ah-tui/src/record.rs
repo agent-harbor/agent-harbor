@@ -5673,6 +5673,19 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         }
     }
 
+    // Native-TUI question pipe SAFETY TICK: a periodic re-check that re-runs the
+    // pipe's settle/recognition even when the debounced settle branch did not fire
+    // for the LAST render. This closes a real gap observed first-hand with cursor's
+    // native-TUI approval dialog: cursor renders its whole turn (narration → gated
+    // shell frame → "Run this command?" dialog) in large bursts and, when the dialog
+    // arrives as the FINAL burst after the pipe's rolling buffer already reached its
+    // cap, the debounced settle can miss it — leaving the dialog rendered but never
+    // recognized/answered. This 500ms tick guarantees a late-rendered question is
+    // still picked up (the pipe's own state machine is idempotent: it only parks +
+    // auto-answers ONCE per question, so re-checking is safe).
+    let mut question_safety_tick = tokio::time::interval(std::time::Duration::from_millis(500));
+    question_safety_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     // Main event loop - handle PTY events, IPC events, and user input. Re-render only
     // when something happened that could have changed what we display.
     let mut agent_event_idx: u32 = 1;
@@ -6305,6 +6318,21 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     let now = chrono::Utc::now().timestamp() as u64;
                     for event in pipe.on_settled(now) {
                         debug!(?event, "native-TUI question pipe emitting lifecycle event");
+                        if let Err(e) = send_sse_event(&mut daemon_client, event).await {
+                            warn!("Failed to send native-TUI question event: {}", e);
+                        }
+                    }
+                }
+            }
+            // Native-TUI question pipe SAFETY TICK (see `question_safety_tick`
+            // above): periodically re-run the pipe's settle so a question the
+            // debounced settle missed (e.g. cursor's dialog arriving as a final
+            // burst after the rolling buffer capped) is still recognized + answered.
+            _ = question_safety_tick.tick(), if question_pipe.is_some() => {
+                if let Some(pipe) = question_pipe.as_mut() {
+                    let now = chrono::Utc::now().timestamp() as u64;
+                    for event in pipe.on_settled(now) {
+                        debug!(?event, "native-TUI question pipe (safety tick) emitting lifecycle event");
                         if let Err(e) = send_sse_event(&mut daemon_client, event).await {
                             warn!("Failed to send native-TUI question event: {}", e);
                         }

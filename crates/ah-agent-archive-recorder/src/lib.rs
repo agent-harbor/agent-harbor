@@ -38,9 +38,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde_json::Value as JsonValue;
 
-/// The two tool slugs the M5 milestone covers. Values match the
-/// `agent-requests/<tool>/` directory names.
-pub const SUPPORTED_TOOLS: &[&str] = &["claude-code", "codex"];
+/// The tool slugs the archive recorder covers. Values match the
+/// `agent-requests/<tool>/` directory names. Extended past the original M5
+/// claude-code/codex pair as agents are wired into the record-arm matrix
+/// (M4x); opencode is drivable end-to-end today.
+pub const SUPPORTED_TOOLS: &[&str] = &["claude-code", "codex", "opencode"];
 
 /// Options for [`record_archive`]. All paths that are `None` fall back to
 /// discovery / repo-relative defaults.
@@ -125,6 +127,7 @@ pub fn discover_install_dir(
     let env_var = match tool_slug {
         "claude-code" => "AH_INSTALLED_CLAUDE_CODE_VERSIONS",
         "codex" => "AH_INSTALLED_CODEX_VERSIONS",
+        "opencode" => "AH_INSTALLED_OPENCODE_VERSIONS",
         other => bail!("no AH_INSTALLED_*_VERSIONS env var known for tool `{other}`"),
     };
 
@@ -306,6 +309,7 @@ pub fn record_archive(
                     env_key = match tool_slug {
                         "claude-code" => "CLAUDE_CODE",
                         "codex" => "CODEX",
+                        "opencode" => "OPENCODE",
                         _ => unreachable!("validate_tool_slug rejected other tools"),
                     }
                 );

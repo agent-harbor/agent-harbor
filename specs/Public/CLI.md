@@ -2180,6 +2180,45 @@ Output and exit codes:
 
 - The command also prints the detected shell, terminal environment, and the availability of supported terminal multiplexers.
 
+#### ah extras
+
+```text
+ah extras [--json] <SUBCOMMAND>
+
+DESCRIPTION
+  Manage Extras — named bundles of skill files + MCP servers + plugins + the
+  credentials they require, translated to each agent's native format at launch
+  and synced to the executor the agent runs on. Default Extras are layered per
+  workspace and per repository (repo defaults apply to every workspace including
+  the repo); per-task overrides use `--with`/`--without` on the agent-launch
+  commands (`ah <agent>`, `ah agent start`). Extra grants are security-critical
+  (monotonic policy floor). See Extras.md.
+
+SUBCOMMANDS
+  list                          List available and default-enabled Extras (by scope).
+  info <NAME>                   Show an Extra's manifest: skills, MCP servers,
+                                plugins, required credentials, declared capabilities.
+  add <NAME> [--from <PATH>]    Add an Extra to the default set at the chosen
+                                scope (`--scope <user|repo|repo-user>`, default
+                                `user`). `--from <PATH>` adds from a local
+                                file/directory (the primitive the Marketplace
+                                install reduces to).
+  remove <NAME>                 Remove an Extra from the default set at the
+                                chosen scope (`--scope`, default `user`).
+  install <NAME>[@<VERSION>]    Fetch a signed Extra from the Marketplace, verify
+                                it, and add it (reduces to add-from-file).
+                                Until the Marketplace lands (EX6), pass
+                                `--from <PATH>` to install from a local source
+                                over the same add-from-file path.
+  publish <PATH>                Publish an Extra to the Marketplace
+                                (requires the `publication.approve` grant).
+
+EXAMPLES
+  ah extras add figma-wireframing
+  ah extras add my-extra --from ./extras/my-extra
+  ah extras info figma-wireframing
+```
+
 #### ah credentials
 
 ```text
@@ -6440,6 +6479,12 @@ COMMON OPTIONS
   --discord               Discord messaging
   --teams                 Microsoft Teams messaging
 
+  Extras (named bundles of skills + MCP servers + plugins + credentials — see Extras.md):
+  --with <EXTRA>          Add a named Extra for this launch (repeatable), on top
+                          of the workspace/repo default Extras
+  --without <EXTRA>       Remove a named Extra for this launch (repeatable);
+                          removals always win. Also accepted by `ah agent start`.
+
 EXAMPLES
   # Start Claude interactively (sandbox enabled by default)
   ah claude
@@ -6461,6 +6506,9 @@ EXAMPLES
 
   # Pass extra flags to the underlying Codex CLI
   ah codex "Refactor the parser" -- --full-auto
+
+  # Launch Claude with the figma-wireframing Extra for this task only
+  ah claude --with figma-wireframing "Wireframe the pricing page"
 ```
 
 ### 20a) Provisional Implemented Command Inventory

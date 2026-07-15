@@ -21,7 +21,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -42,12 +42,14 @@ use ah_vm_recipe::{
 };
 use anyhow::{Context as _, Result, bail};
 use clap::Args;
+use fs2::FileExt;
 
 const AGENT_HARBOR_STARTING_POINT_STAGE_SCRIPT: &str =
     "scripts/dev-vm/stages/agent-harbor-starting-point.sh";
 const AGENT_HARBOR_PROJECT_COMMON_SCRIPT: &str =
     "scripts/dev-vm/stages/agent-harbor-project-common.sh";
 const STARTING_POINT_BUNDLE_DIR: &str = "target/ah-vm-starting-point/git-bundles";
+const STARTING_POINT_GENERATED_DIR: &str = "target/ah-vm-starting-point";
 const STARTING_POINT_BUNDLE_MANIFEST_DEST: &str = "/tmp/ah-vm-build/git-bundles/manifest.tsv";
 const STARTING_POINT_SUPERPROJECT_BUNDLE_DEST: &str =
     "/tmp/ah-vm-build/git-bundles/superproject.bundle";
@@ -55,6 +57,7 @@ const STARTING_POINT_DELTA_DIR: &str = "target/ah-vm-starting-point/workspace-de
 const STARTING_POINT_DELTA_DEST: &str = "/tmp/ah-vm-build/workspace-delta/dirty.json";
 const STARTING_POINT_BUNDLE_LOCK_TIMEOUT: Duration = Duration::from_secs(120);
 const STARTING_POINT_BUNDLE_LOCK_POLL: Duration = Duration::from_millis(100);
+const VM_IMAGE_STORE_RESIDUE_STALE_AFTER: Duration = Duration::from_secs(60 * 60);
 const STARTING_POINT_DB_URL_ENV: &str = "AH_STARTING_POINT_DB_URL";
 const LOCAL_VM_TARGET_SSH_USER_METADATA_KEY: &str = "targetSshUser";
 
@@ -377,7 +380,318 @@ pub fn self_digest() -> Result<String> {
     Ok(s)
 }
 
-fn vm_recipe_work_dir(name: &str) -> PathBuf {
+/// Return a deterministic identity for the code that implements recipe builds.
+///
+/// The public `--self-digest` remains a raw executable digest, but using that
+/// digest in a Layer-3 cache key made identity depend on linker layout, debug
+/// metadata, and incremental build state. Recipe identity instead covers the
+/// behavior-bearing sources, dependency resolution, and compile-time features
+/// embedded in the build. This deliberately excludes the generated executable
+/// bytes and commit metadata, so rebuilding identical inputs is stable.
+fn ah_recipe_cache_identity() -> String {
+    let recipe_source = include_bytes!("recipe.rs");
+    let vm_cli_source = include_bytes!("mod.rs");
+    let driver_source = include_bytes!("../../../ah-vm-recipe/src/driver.rs");
+    let manifests = [
+        (
+            "Cargo.toml",
+            include_bytes!("../../../../Cargo.toml").as_slice(),
+        ),
+        (
+            "Cargo.lock",
+            include_bytes!("../../../../Cargo.lock").as_slice(),
+        ),
+        (
+            "crates/ah-cli/Cargo.toml",
+            include_bytes!("../../Cargo.toml").as_slice(),
+        ),
+        (
+            "crates/ah-vm/Cargo.toml",
+            include_bytes!("../../../ah-vm/Cargo.toml").as_slice(),
+        ),
+        (
+            "crates/ah-vm-recipe/Cargo.toml",
+            include_bytes!("../../../ah-vm-recipe/Cargo.toml").as_slice(),
+        ),
+    ];
+    let sources = [
+        (
+            "ah-cli/src/vm/mod.rs",
+            ah_rust_production_source(vm_cli_source),
+        ),
+        (
+            "ah-cli/src/vm/recipe.rs",
+            ah_rust_production_source(recipe_source),
+        ),
+        (
+            "ah-vm-recipe/src/cache.rs",
+            ah_rust_production_source(include_bytes!("../../../ah-vm-recipe/src/cache.rs")),
+        ),
+        (
+            "ah-vm-recipe/src/cloud.rs",
+            ah_rust_production_source(include_bytes!("../../../ah-vm-recipe/src/cloud.rs")),
+        ),
+        (
+            "ah-vm-recipe/src/docker.rs",
+            ah_rust_production_source(include_bytes!("../../../ah-vm-recipe/src/docker.rs")),
+        ),
+        (
+            "ah-vm-recipe/src/driver.rs",
+            ah_rust_production_source(driver_source),
+        ),
+        (
+            "ah-vm-recipe/src/expr.rs",
+            ah_rust_production_source(include_bytes!("../../../ah-vm-recipe/src/expr.rs")),
+        ),
+        (
+            "ah-vm-recipe/src/lib.rs",
+            include_bytes!("../../../ah-vm-recipe/src/lib.rs").as_slice(),
+        ),
+        (
+            "ah-vm-recipe/src/schema.rs",
+            ah_rust_production_source(include_bytes!("../../../ah-vm-recipe/src/schema.rs")),
+        ),
+        (
+            "ah-vm/src/images.rs",
+            ah_rust_production_source(include_bytes!("../../../ah-vm/src/images.rs")),
+        ),
+        (
+            "ah-vm/src/lib.rs",
+            include_bytes!("../../../ah-vm/src/lib.rs").as_slice(),
+        ),
+        (
+            "ah-vm/src/orchestrator.rs",
+            ah_rust_production_source(include_bytes!("../../../ah-vm/src/orchestrator.rs")),
+        ),
+        (
+            "ah-vm/src/provision.rs",
+            ah_rust_production_source(include_bytes!("../../../ah-vm/src/provision.rs")),
+        ),
+        (
+            "ah-vm/src/backends/mod.rs",
+            include_bytes!("../../../ah-vm/src/backends/mod.rs").as_slice(),
+        ),
+        (
+            "ah-vm/src/backends/docker.rs",
+            ah_rust_production_source(include_bytes!("../../../ah-vm/src/backends/docker.rs")),
+        ),
+        (
+            "ah-vm/src/backends/hyperv.rs",
+            ah_rust_production_source(include_bytes!("../../../ah-vm/src/backends/hyperv.rs")),
+        ),
+        (
+            "ah-vm/src/backends/lima.rs",
+            ah_rust_production_source(include_bytes!("../../../ah-vm/src/backends/lima.rs")),
+        ),
+        (
+            "ah-vm/src/backends/qemu_kvm.rs",
+            ah_rust_production_source(include_bytes!("../../../ah-vm/src/backends/qemu_kvm.rs")),
+        ),
+        (
+            "ah-vm/src/backends/tart.rs",
+            ah_rust_production_source(include_bytes!("../../../ah-vm/src/backends/tart.rs")),
+        ),
+        (
+            "ah-vm/src/backends/utm.rs",
+            ah_rust_production_source(include_bytes!("../../../ah-vm/src/backends/utm.rs")),
+        ),
+        (
+            "ah-vm/src/backends/wsl.rs",
+            ah_rust_production_source(include_bytes!("../../../ah-vm/src/backends/wsl.rs")),
+        ),
+        (
+            "ah-vm/src/backends/guest_scripts/posix.sh",
+            include_bytes!("../../../ah-vm/src/backends/guest_scripts/posix.sh").as_slice(),
+        ),
+        (
+            "ah-vm/src/backends/guest_scripts/windows.ps1",
+            include_bytes!("../../../ah-vm/src/backends/guest_scripts/windows.ps1").as_slice(),
+        ),
+    ];
+    let enabled_features = ah_recipe_enabled_features();
+
+    ah_recipe_cache_identity_from_inputs(AhRecipeCacheIdentityInputs {
+        package_version: env!("CARGO_PKG_VERSION"),
+        target_os: std::env::consts::OS,
+        target_arch: std::env::consts::ARCH,
+        enabled_features: &enabled_features,
+        manifests: &manifests,
+        sources: &sources,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct AhRecipeCacheIdentityInputs<'a> {
+    package_version: &'a str,
+    target_os: &'a str,
+    target_arch: &'a str,
+    enabled_features: &'a [&'a str],
+    manifests: &'a [(&'a str, &'a [u8])],
+    sources: &'a [(&'a str, &'a [u8])],
+}
+
+fn ah_recipe_cache_identity_from_inputs(inputs: AhRecipeCacheIdentityInputs<'_>) -> String {
+    use sha2::{Digest as _, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"ah-recipe-engine-source/v2\n");
+    hash_identity_field(&mut hasher, inputs.package_version.as_bytes());
+    hash_identity_field(&mut hasher, inputs.target_os.as_bytes());
+    hash_identity_field(&mut hasher, inputs.target_arch.as_bytes());
+
+    let mut enabled_features = inputs.enabled_features.to_vec();
+    enabled_features.sort_unstable();
+    enabled_features.dedup();
+    for feature in enabled_features {
+        hash_identity_field(&mut hasher, feature.as_bytes());
+    }
+    hash_identity_entries(&mut hasher, inputs.manifests);
+    hash_identity_entries(&mut hasher, inputs.sources);
+    format!("source-sha256:{}", hex::encode(hasher.finalize()))
+}
+
+fn hash_identity_entries(hasher: &mut sha2::Sha256, entries: &[(&str, &[u8])]) {
+    let mut entries = entries.to_vec();
+    entries.sort_unstable_by_key(|(path, _)| *path);
+    for (path, content) in entries {
+        hash_identity_field(hasher, path.as_bytes());
+        hash_identity_field(hasher, content);
+    }
+}
+
+fn ah_recipe_enabled_features() -> Vec<&'static str> {
+    let features = [
+        ("default", cfg!(feature = "default")),
+        ("zfs", cfg!(feature = "zfs")),
+        ("btrfs", cfg!(feature = "btrfs")),
+        ("embeddings", cfg!(feature = "embeddings")),
+        ("agentfs-import-fuse", cfg!(feature = "agentfs-import-fuse")),
+        ("test-support", cfg!(feature = "test-support")),
+        ("local-whisper", cfg!(feature = "local-whisper")),
+        ("cloud-whisper", cfg!(feature = "cloud-whisper")),
+        ("neural-vad-onnx", cfg!(feature = "neural-vad-onnx")),
+        ("voice", cfg!(feature = "voice")),
+        ("vault-os-keychain", cfg!(feature = "vault-os-keychain")),
+        ("vault-tpm", cfg!(feature = "vault-tpm")),
+        ("test-mock", cfg!(feature = "test-mock")),
+    ];
+    features
+        .into_iter()
+        .filter_map(|(name, enabled)| enabled.then_some(name))
+        .collect()
+}
+
+fn ah_rust_production_source(source: &[u8]) -> &[u8] {
+    // Candidate discovery remains intentionally narrow. The parser check then
+    // proves that the candidate starts at a syntax boundary and that the whole
+    // suffix is one module which cannot compile when `test` is false. Any
+    // ambiguity keeps the complete source in the production identity.
+    let mut offset = 0;
+    let mut attribute_run_boundary = None;
+    let mut test_cfg_boundary = None;
+    for raw_line in source.split_inclusive(|byte| *byte == b'\n') {
+        let line = raw_line.trim_ascii();
+        if line.starts_with(b"#[") {
+            let run_boundary = *attribute_run_boundary.get_or_insert(offset);
+            if line.starts_with(b"#[cfg(")
+                && line.ends_with(b")]")
+                && line.windows(b"test".len()).any(|window| window == b"test")
+            {
+                test_cfg_boundary = Some(run_boundary);
+            }
+        } else if line.starts_with(b"mod tests {") || line == b"mod tests;" {
+            if let Some(boundary) = test_cfg_boundary {
+                if ah_rust_terminal_test_module(source, boundary) {
+                    return &source[..boundary];
+                }
+            }
+            attribute_run_boundary = None;
+            test_cfg_boundary = None;
+        } else {
+            attribute_run_boundary = None;
+            test_cfg_boundary = None;
+        }
+        offset += raw_line.len();
+    }
+    source
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProductionCfgValue {
+    Enabled,
+    Disabled,
+    Conditional,
+}
+
+fn ah_rust_terminal_test_module(source: &[u8], boundary: usize) -> bool {
+    let Ok(prefix) = std::str::from_utf8(&source[..boundary]) else {
+        return false;
+    };
+    let Ok(tail) = std::str::from_utf8(&source[boundary..]) else {
+        return false;
+    };
+    if syn::parse_file(prefix).is_err() {
+        return false;
+    }
+    let Ok(file) = syn::parse_file(tail) else {
+        return false;
+    };
+    let [syn::Item::Mod(module)] = file.items.as_slice() else {
+        return false;
+    };
+    module.ident == "tests"
+        && module.attrs.iter().any(|attribute| {
+            attribute.path().is_ident("cfg")
+                && attribute.parse_args::<syn::Meta>().is_ok_and(|predicate| {
+                    ah_rust_cfg_for_production(&predicate) == ProductionCfgValue::Disabled
+                })
+        })
+}
+
+fn ah_rust_cfg_for_production(predicate: &syn::Meta) -> ProductionCfgValue {
+    use syn::parse::Parser as _;
+
+    match predicate {
+        syn::Meta::Path(path) if path.is_ident("test") => ProductionCfgValue::Disabled,
+        syn::Meta::Path(_) | syn::Meta::NameValue(_) => ProductionCfgValue::Conditional,
+        syn::Meta::List(list) => {
+            let Ok(children) =
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated
+                    .parse2(list.tokens.clone())
+            else {
+                return ProductionCfgValue::Conditional;
+            };
+            let values = children.iter().map(ah_rust_cfg_for_production).collect::<Vec<_>>();
+            if list.path.is_ident("all") {
+                if values.contains(&ProductionCfgValue::Disabled) {
+                    ProductionCfgValue::Disabled
+                } else if values.iter().all(|value| *value == ProductionCfgValue::Enabled) {
+                    ProductionCfgValue::Enabled
+                } else {
+                    ProductionCfgValue::Conditional
+                }
+            } else if list.path.is_ident("any") {
+                if values.contains(&ProductionCfgValue::Enabled) {
+                    ProductionCfgValue::Enabled
+                } else if values.iter().all(|value| *value == ProductionCfgValue::Disabled) {
+                    ProductionCfgValue::Disabled
+                } else {
+                    ProductionCfgValue::Conditional
+                }
+            } else if list.path.is_ident("not") && values.len() == 1 {
+                match values[0] {
+                    ProductionCfgValue::Enabled => ProductionCfgValue::Disabled,
+                    ProductionCfgValue::Disabled => ProductionCfgValue::Enabled,
+                    ProductionCfgValue::Conditional => ProductionCfgValue::Conditional,
+                }
+            } else {
+                ProductionCfgValue::Conditional
+            }
+        }
+    }
+}
+
+pub(super) fn vm_recipe_work_dir(name: &str) -> PathBuf {
     let mut root = if let Some(dir) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
         PathBuf::from(dir)
     } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
@@ -441,7 +755,7 @@ pub fn run_vm_build<O: VmOrchestrator + ?Sized>(
         target: BuildTarget::Layer3ProjectImage,
     };
 
-    let ah_digest = self_digest().unwrap_or_else(|_| "unknown".to_string());
+    let ah_digest = ah_recipe_cache_identity();
 
     let build_started = Instant::now();
     let outcome = driver.build(
@@ -735,14 +1049,20 @@ fn execution_environment_for_recipe(
     recipe: &Recipe,
     backend: &str,
 ) -> StartingPointExecutionEnvironment {
-    let kind = match recipe.base.kind {
-        BaseKind::Devcontainer => StartingPointExecutionEnvironmentKind::Devcontainer,
-        BaseKind::Vm => StartingPointExecutionEnvironmentKind::LocalVm,
+    let (kind, name) = match recipe.base.kind {
+        // RecipeDriver dispatches devcontainers through Docker independently
+        // of the VM orchestrator injected into the caller. Match the Layer-3
+        // artifact metadata so lineage cannot cross execution environments.
+        BaseKind::Devcontainer => (
+            StartingPointExecutionEnvironmentKind::Devcontainer,
+            "docker".to_string(),
+        ),
+        BaseKind::Vm => (
+            StartingPointExecutionEnvironmentKind::LocalVm,
+            backend.to_string(),
+        ),
     };
-    StartingPointExecutionEnvironment {
-        kind,
-        name: backend.to_string(),
-    }
+    StartingPointExecutionEnvironment { kind, name }
 }
 
 fn architecture_for_recipe(recipe: &Recipe, arch: &str) -> StartingPointArchitecture {
@@ -785,12 +1105,19 @@ fn starting_point_repo_url_aliases(recipe_root: &Path) -> Vec<String> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Layer4ParentCandidate {
     record_id: String,
+    record_kind: String,
     artifact_identity: String,
     parent_artifact_identity: Option<String>,
     provider_reference: String,
     resolved_source_commit: String,
     recipe_cache_key: Option<String>,
+    layer3_lineage_identity: Option<Layer3LineageIdentity>,
     created_at: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Layer3LineageIdentity {
+    recipe_cache_key: String,
 }
 
 fn select_best_layer4_ancestor<F>(
@@ -846,10 +1173,10 @@ fn provider_parent_image_available<O: VmOrchestrator + ?Sized>(
     parent: &Layer4ParentDecision,
     label: &str,
 ) -> Result<bool> {
-    match orch.image_digest(&parent.provider_reference) {
-        Ok(_) => Ok(true),
+    match orch.image_exists(&parent.provider_reference) {
+        Ok(available) => Ok(available),
         Err(VmError::NotFound(_)) => Ok(false),
-        Err(VmError::NotAvailable(_)) => Ok(true),
+        Err(VmError::NotAvailable(_)) => Ok(false),
         Err(error) => Err(anyhow::anyhow!(
             "probe {label} image '{}': {error}",
             parent.provider_reference,
@@ -925,21 +1252,39 @@ fn layer3_project_cache_key<O: VmOrchestrator + ?Sized>(
             }
         }
     };
+    layer3_project_cache_key_with_base_digest(
+        recipe,
+        recipe_bytes,
+        recipe_root,
+        ah_digest,
+        orch.id(),
+        &base_digest,
+    )
+}
+
+fn layer3_project_cache_key_with_base_digest(
+    recipe: &Recipe,
+    recipe_bytes: &[u8],
+    recipe_root: &Path,
+    ah_digest: &str,
+    backend: &str,
+    base_digest: &str,
+) -> Result<String> {
     let arch = host_recipe_arch().to_string();
     let expr_context = ExprContext {
         platform: host_recipe_platform().to_string(),
         family: recipe.base.family.clone(),
         arch: arch.clone(),
-        backend: orch.id().to_string(),
+        backend: backend.to_string(),
     };
     let cache_inputs = CacheInputs {
         recipe,
         recipe_toml_bytes: recipe_bytes,
-        base_image_digest: &base_digest,
+        base_image_digest: base_digest,
         recipe_root,
         ah_self_digest: ah_digest,
         arch: &arch,
-        backend: orch.id(),
+        backend,
         expr_context: &expr_context,
     };
     compute_cache_key_for_scope(&cache_inputs, CacheStageScope::Layer3)
@@ -1009,7 +1354,7 @@ fn layer4_candidate_from_record(
     architecture: &StartingPointArchitecture,
 ) -> Option<Layer4ParentCandidate> {
     if record.status != "active"
-        || record.kind != "clean-build"
+        || !matches!(record.kind.as_str(), "clean-build" | "dirty")
         || starting_point_record_layer(record) != Some(4)
         || !record_matches_artifact_selectors(record, artifact_kind, environment, architecture)
     {
@@ -1017,6 +1362,7 @@ fn layer4_candidate_from_record(
     }
     Some(Layer4ParentCandidate {
         record_id: record.id.clone(),
+        record_kind: record.kind.clone(),
         artifact_identity: record.artifact_identity.clone()?,
         parent_artifact_identity: record.parent_artifact_identity.clone(),
         provider_reference: provider_reference_from_record(record)?,
@@ -1025,8 +1371,74 @@ fn layer4_candidate_from_record(
             .clone()
             .unwrap_or_else(|| record.base_commit.clone()),
         recipe_cache_key: record.recipe_cache_key.clone(),
+        layer3_lineage_identity: None,
         created_at: record.artifact_created_at.clone().unwrap_or_else(|| record.created_at.clone()),
     })
+}
+
+fn layer3_lineage_identity(
+    candidate: &Layer4ParentCandidate,
+    records_by_artifact: &BTreeMap<String, &StartingPointRecord>,
+    artifact_kind: StartingPointArtifactKind,
+    environment: &StartingPointExecutionEnvironment,
+    architecture: &StartingPointArchitecture,
+) -> Option<Layer3LineageIdentity> {
+    let mut next = candidate.parent_artifact_identity.as_deref()?;
+    let mut seen = BTreeSet::new();
+
+    while seen.insert(next.to_string()) {
+        let record = records_by_artifact.get(next)?;
+        if record.status != "active"
+            || record.artifact_identity.as_deref() != Some(next)
+            || !record_matches_artifact_selectors(record, artifact_kind, environment, architecture)
+        {
+            return None;
+        }
+        match starting_point_record_layer(record) {
+            Some(3) => {
+                return Some(Layer3LineageIdentity {
+                    recipe_cache_key: record.recipe_cache_key.clone()?,
+                });
+            }
+            Some(4) => next = record.parent_artifact_identity.as_deref()?,
+            _ => return None,
+        }
+    }
+
+    None
+}
+
+fn select_exact_layer4_materializations<F>(
+    target_commit: &str,
+    record_kind: &str,
+    candidates: &[Layer4ParentCandidate],
+    mut materialization_key_for_parent: F,
+) -> Vec<Layer4ParentCandidate>
+where
+    F: FnMut(&str) -> String,
+{
+    let mut matches = candidates
+        .iter()
+        .filter(|candidate| candidate.record_kind == record_kind)
+        .filter(|candidate| candidate.resolved_source_commit == target_commit)
+        .filter(|candidate| {
+            candidate
+                .recipe_cache_key
+                .as_deref()
+                .zip(candidate.parent_artifact_identity.as_deref())
+                .is_some_and(|(recorded_key, parent_artifact_identity)| {
+                    materialization_key_for_parent(parent_artifact_identity) == recorded_key
+                })
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    matches.sort_by(|left, right| {
+        right
+            .created_at
+            .cmp(&left.created_at)
+            .then_with(|| left.artifact_identity.cmp(&right.artifact_identity))
+    });
+    matches
 }
 
 fn layer3_parent_decision_from_record(
@@ -1085,68 +1497,66 @@ fn layer4_artifact_store_enabled() -> bool {
     }
 }
 
-fn find_layer4_ancestor_parent_blocking(
+fn find_layer4_candidates_blocking(
     repo_urls: Vec<String>,
-    target_commit: String,
-    git_workdir: PathBuf,
     artifact_kind: StartingPointArtifactKind,
     environment: StartingPointExecutionEnvironment,
     architecture: StartingPointArchitecture,
-) -> Result<Option<Layer4ParentDecision>> {
-    let handle =
-        std::thread::Builder::new()
-            .name("ah-layer4-parent-selector".to_string())
-            .spawn(move || -> Result<Option<Layer4ParentDecision>> {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .context("build Layer-4 parent selector runtime")?;
-                runtime.block_on(async move {
-                    let db = open_starting_point_database().await?;
-                    let tenant = TenantContext::default();
-                    let store = StartingPointStore::new(db.pool(), &tenant);
-                    let mut records = Vec::new();
-                    let mut seen = BTreeSet::new();
-                    for repo_url in repo_urls {
-                        for record in store.list_by_repo(&repo_url).await.with_context(|| {
-                            format!("list starting-point artifacts for {repo_url}")
-                        })? {
-                            if seen.insert(record.id.clone()) {
-                                records.push(record);
-                            }
+) -> Result<Vec<Layer4ParentCandidate>> {
+    let handle = std::thread::Builder::new()
+        .name("ah-layer4-parent-selector".to_string())
+        .spawn(move || -> Result<Vec<Layer4ParentCandidate>> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("build Layer-4 parent selector runtime")?;
+            runtime.block_on(async move {
+                let db = open_starting_point_database().await?;
+                let tenant = TenantContext::default();
+                let store = StartingPointStore::new(db.pool(), &tenant);
+                let mut records = Vec::new();
+                let mut seen = BTreeSet::new();
+                for repo_url in repo_urls {
+                    for record in store
+                        .list_by_repo(&repo_url)
+                        .await
+                        .with_context(|| format!("list starting-point artifacts for {repo_url}"))?
+                    {
+                        if seen.insert(record.id.clone()) {
+                            records.push(record);
                         }
                     }
-                    let candidates = records
-                        .iter()
-                        .filter_map(|record| {
-                            layer4_candidate_from_record(
-                                record,
-                                artifact_kind,
-                                &environment,
-                                &architecture,
-                            )
-                        })
-                        .collect::<Vec<_>>();
-                    Ok(select_best_layer4_ancestor(
-                        &target_commit,
-                        &candidates,
-                        |ancestor, descendant| {
-                            git_ancestor_distance(&git_workdir, ancestor, descendant)
-                        },
-                    )
-                    .map(|candidate| Layer4ParentDecision {
-                        kind: Layer4ParentKind::Layer4Ancestor,
-                        record_id: Some(candidate.record_id),
-                        artifact_identity: candidate.artifact_identity,
-                        parent_artifact_identity: candidate.parent_artifact_identity,
-                        provider_reference: candidate.provider_reference,
-                        resolved_source_commit: candidate.resolved_source_commit,
-                        recipe_cache_key: candidate.recipe_cache_key,
-                        reason: "nearest reusable Layer-4 ancestor".to_string(),
-                    }))
-                })
+                }
+                let records_by_artifact = records
+                    .iter()
+                    .filter_map(|record| {
+                        record.artifact_identity.as_ref().map(|identity| (identity.clone(), record))
+                    })
+                    .collect::<BTreeMap<_, _>>();
+                Ok(records
+                    .iter()
+                    .filter_map(|record| {
+                        layer4_candidate_from_record(
+                            record,
+                            artifact_kind,
+                            &environment,
+                            &architecture,
+                        )
+                    })
+                    .map(|mut candidate| {
+                        candidate.layer3_lineage_identity = layer3_lineage_identity(
+                            &candidate,
+                            &records_by_artifact,
+                            artifact_kind,
+                            &environment,
+                            &architecture,
+                        );
+                        candidate
+                    })
+                    .collect::<Vec<_>>())
             })
-            .context("spawn Layer-4 parent selector thread")?;
+        })
+        .context("spawn Layer-4 parent selector thread")?;
     handle
         .join()
         .map_err(|_| anyhow::anyhow!("Layer-4 parent selector thread panicked"))?
@@ -1359,6 +1769,20 @@ pub fn run_vm_gc_with_format(
     args: &VmGcArgs,
     json: bool,
 ) -> Result<String> {
+    run_vm_gc_with_format_and_stale_after(
+        orchestrators,
+        args,
+        json,
+        VM_IMAGE_STORE_RESIDUE_STALE_AFTER,
+    )
+}
+
+fn run_vm_gc_with_format_and_stale_after(
+    orchestrators: &[&dyn VmOrchestrator],
+    args: &VmGcArgs,
+    json: bool,
+    residue_stale_after: Duration,
+) -> Result<String> {
     struct GcCandidate {
         image: String,
         label: String,
@@ -1386,17 +1810,61 @@ pub fn run_vm_gc_with_format(
         error: String,
     }
 
+    struct ImageStoreResidue<'a> {
+        path: PathBuf,
+        orch: &'a dyn VmOrchestrator,
+    }
+
+    struct ImageStoreReconcileFailure {
+        orchestrator: String,
+        path: Option<PathBuf>,
+        error: String,
+    }
+
     let mut out = String::new();
     let mut to_delete: Vec<GcTarget<'_>> = Vec::new();
     let mut older_than_skipped_backends: Vec<&str> = Vec::new();
+    let mut image_store_residue = Vec::new();
+    let mut removed_image_store_residue = Vec::new();
+    let mut image_store_reconcile_failures = Vec::new();
 
-    // Resolve --older-than into an absolute cutoff. Bail loudly on a
-    // malformed duration so the operator notices their mistake before
-    // the sweep silently does nothing.
+    // Validate every argument before invoking backend reconciliation because
+    // non-dry-run reconciliation can remove crash residue immediately.
     let cutoff: Option<chrono::DateTime<chrono::Utc>> = match &args.older_than {
         Some(s) => Some(chrono::Utc::now() - parse_human_duration(s)?),
         None => None,
     };
+
+    for orch in orchestrators {
+        match orch.reconcile_image_store(ah_vm::VmImageStoreReconcileOptions {
+            stale_after: residue_stale_after,
+            dry_run: args.dry_run,
+        }) {
+            Ok(report) => {
+                image_store_residue.extend(
+                    report
+                        .candidates
+                        .into_iter()
+                        .map(|path| ImageStoreResidue { path, orch: *orch }),
+                );
+                removed_image_store_residue.extend(
+                    report.removed.into_iter().map(|path| ImageStoreResidue { path, orch: *orch }),
+                );
+                image_store_reconcile_failures.extend(report.failures.into_iter().map(|failure| {
+                    ImageStoreReconcileFailure {
+                        orchestrator: orch.id().to_string(),
+                        path: Some(failure.path),
+                        error: failure.error,
+                    }
+                }));
+            }
+            Err(error) => image_store_reconcile_failures.push(ImageStoreReconcileFailure {
+                orchestrator: orch.id().to_string(),
+                path: None,
+                error: error.to_string(),
+            }),
+        }
+    }
 
     for orch in orchestrators {
         let images = match orch.list_images() {
@@ -1523,16 +1991,25 @@ pub fn run_vm_gc_with_format(
     }
 
     if json {
-        let candidates = to_delete
+        let mut candidates = to_delete
             .iter()
             .map(|target| {
                 serde_json::json!({
+                    "kind": "image",
                     "image": target.image.as_str(),
                     "label": target.label.as_str(),
                     "orchestrator": target.orch.id(),
                 })
             })
             .collect::<Vec<_>>();
+        let image_candidate_count = candidates.len();
+        candidates.extend(image_store_residue.iter().map(|target| {
+            serde_json::json!({
+                "kind": "interrupted-image-operation",
+                "path": target.path,
+                "orchestrator": target.orch.id(),
+            })
+        }));
         let stopped_executor_candidates = stopped_executor_targets
             .iter()
             .map(|target| {
@@ -1545,8 +2022,27 @@ pub fn run_vm_gc_with_format(
                 })
             })
             .collect::<Vec<_>>();
-        let mut deleted = Vec::new();
-        let mut failures = Vec::new();
+        let mut deleted = removed_image_store_residue
+            .iter()
+            .map(|target| {
+                serde_json::json!({
+                    "kind": "interrupted-image-operation",
+                    "path": target.path,
+                    "orchestrator": target.orch.id(),
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut failures = image_store_reconcile_failures
+            .iter()
+            .map(|failure| {
+                serde_json::json!({
+                    "kind": "image-store-reconciliation",
+                    "orchestrator": failure.orchestrator,
+                    "path": failure.path,
+                    "error": failure.error,
+                })
+            })
+            .collect::<Vec<_>>();
         let mut pruned_stopped_executors = Vec::new();
         let mut stopped_executor_failures_json = stopped_executor_failures
             .iter()
@@ -1602,6 +2098,8 @@ pub fn run_vm_gc_with_format(
             "older_than": args.older_than,
             "prune_stopped_executors": args.prune_stopped_executors,
             "candidate_count": candidates.len(),
+            "image_candidate_count": image_candidate_count,
+            "image_store_residue_candidate_count": image_store_residue.len(),
             "candidates": candidates,
             "stopped_executor_candidate_count": stopped_executor_candidates.len(),
             "stopped_executor_candidates": stopped_executor_candidates,
@@ -1610,6 +2108,7 @@ pub fn run_vm_gc_with_format(
             "stopped_executor_failure_count": stopped_executor_failures_json.len(),
             "stopped_executor_failures": stopped_executor_failures_json,
             "deleted_count": deleted.len(),
+            "image_store_residue_removed_count": removed_image_store_residue.len(),
             "deleted": deleted,
             "failure_count": failures.len(),
             "failures": failures,
@@ -1619,13 +2118,34 @@ pub fn run_vm_gc_with_format(
 
     let has_gc_work = !to_delete.is_empty()
         || !stopped_executor_targets.is_empty()
-        || !stopped_executor_failures.is_empty();
+        || !stopped_executor_failures.is_empty()
+        || !image_store_residue.is_empty()
+        || !image_store_reconcile_failures.is_empty();
     if !has_gc_work {
         out.push_str("Nothing to GC.\n");
     } else if args.dry_run {
         out.push_str("Would delete:\n");
         for target in &to_delete {
             out.push_str(&format!("  {} ({})\n", target.label, target.orch.id()));
+        }
+        for target in &image_store_residue {
+            out.push_str(&format!(
+                "  interrupted image operation {} ({})\n",
+                target.path.display(),
+                target.orch.id()
+            ));
+        }
+        for failure in &image_store_reconcile_failures {
+            out.push_str(&format!(
+                "  Failed to inspect image-store residue{} on {}: {}\n",
+                failure
+                    .path
+                    .as_ref()
+                    .map(|path| format!(" {}", path.display()))
+                    .unwrap_or_default(),
+                failure.orchestrator,
+                failure.error
+            ));
         }
         if args.prune_stopped_executors {
             for target in &stopped_executor_targets {
@@ -1647,6 +2167,25 @@ pub fn run_vm_gc_with_format(
             }
         }
     } else {
+        for target in &removed_image_store_residue {
+            out.push_str(&format!(
+                "Deleted interrupted image operation {} ({}).\n",
+                target.path.display(),
+                target.orch.id()
+            ));
+        }
+        for failure in &image_store_reconcile_failures {
+            out.push_str(&format!(
+                "Failed to reconcile image-store residue{} on {}: {}\n",
+                failure
+                    .path
+                    .as_ref()
+                    .map(|path| format!(" {}", path.display()))
+                    .unwrap_or_default(),
+                failure.orchestrator,
+                failure.error
+            ));
+        }
         for target in &stopped_executor_targets {
             match target.orch.delete_vm(&target.vm_id, true) {
                 Ok(()) => out.push_str(&format!(
@@ -2220,7 +2759,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
         Recipe::from_str(std::str::from_utf8(&recipe_bytes).context("recipe is not UTF-8")?)
             .with_context(|| format!("parse recipe {}", recipe_path.display()))?;
     let recipe_root = recipe_root_for_path(&recipe_path);
-    let ah_digest = self_digest().unwrap_or_else(|_| "unknown".to_string());
+    let ah_digest = ah_recipe_cache_identity();
     let dry_run_materialization_key =
         starting_point_materialization_key(StartingPointMaterializationKeyInput {
             recipe_bytes: &recipe_bytes,
@@ -2268,7 +2807,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
                     "AH_WORKSPACE_DELTA_FILE": STARTING_POINT_DELTA_DEST,
                     "AH_WORKSPACE_DELTA_APPLIED": "<optional dirty-mode override when the delta was already applied>",
                 },
-                "dirty_source_provisioning": "tracked-source ah-workspace-delta payload copied as a stage host_file and applied inside the target environment; direct host-share rsync is not supported",
+                "dirty_source_provisioning": "workspace-source ah-workspace-delta payload, including non-ignored untracked files, copied as a stage host_file and applied inside the target environment; direct host-share rsync is not supported",
             }))? + "\n");
         }
 
@@ -2287,7 +2826,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
             "\nIn-guest stage that would be invoked: \
              scripts/dev-vm/stages/agent-harbor-starting-point.sh\n\
              with AH_STARTING_POINT_MODE=<mode> AH_STARTING_POINT_REF=<ref>.\n\
-             Dirty mode copies a serialized tracked-source ah-workspace-delta \
+             Dirty mode copies a serialized workspace-source ah-workspace-delta \
              payload into the target environment and applies it there; direct \
              host-share rsync is not supported.\n",
         );
@@ -2315,42 +2854,103 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
     let provider = artifact_provider_for_recipe(&recipe, orch.id());
     let execution_environment = execution_environment_for_recipe(&recipe, orch.id());
     let architecture = architecture_for_recipe(&recipe, std::env::consts::ARCH);
+    let artifact_store_enabled = layer4_artifact_store_enabled();
 
-    let mut layer4_parent = if args.rebuild || !layer4_artifact_store_enabled() {
-        None
+    let layer4_candidates = if args.rebuild || !artifact_store_enabled {
+        Vec::new()
     } else {
-        match find_layer4_ancestor_parent_blocking(
+        find_layer4_candidates_blocking(
             repo_url_aliases.clone(),
-            resolved_commit.clone(),
-            workdir.clone(),
             artifact_kind,
             execution_environment.clone(),
             architecture.clone(),
-        ) {
-            Ok(parent) => parent,
-            Err(error) => {
-                tracing::warn!(
-                    error = %error,
-                    "failed to query Layer-4 starting-point ancestors; falling back to Layer-3"
-                );
-                None
-            }
-        }
+        )
+        .context("query Layer-4 starting-point artifacts before cache selection")?
     };
-    if let Some(parent) = layer4_parent.take() {
+    // A Layer-4 image inherits every Layer-3 input from its recorded ancestry.
+    // Qualify that ancestry before selecting either an exact image or an
+    // incremental parent; otherwise the derived image is stale at creation.
+    let current_layer3_cache_key = if mode == "clean" && artifact_store_enabled && !args.rebuild {
+        Some(
+            layer3_project_cache_key(
+                orch.as_ref(),
+                &recipe,
+                &recipe_bytes,
+                &recipe_root,
+                &ah_digest,
+            )
+            .context("compute current Layer-3 project image cache key before cache selection")?,
+        )
+    } else {
+        None
+    };
+    let reusable_clean_layer4_candidates = layer4_candidates
+        .iter()
+        .filter(|candidate| candidate.record_kind == "clean-build")
+        .filter(|candidate| {
+            mode != "clean"
+                || candidate
+                    .layer3_lineage_identity
+                    .as_ref()
+                    .zip(current_layer3_cache_key.as_ref())
+                    .is_some_and(|(lineage, current)| {
+                        lineage.recipe_cache_key.as_str() == current.as_str()
+                    })
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let same_commit_clean_artifact_exists = mode == "clean"
+        && layer4_candidates.iter().any(|candidate| {
+            candidate.record_kind == "clean-build"
+                && candidate.resolved_source_commit == resolved_commit
+        });
+
+    let clean_preflight_candidate = (mode == "clean")
+        .then(|| {
+            select_best_layer4_ancestor(
+                &resolved_commit,
+                &reusable_clean_layer4_candidates,
+                |ancestor, descendant| git_ancestor_distance(&workdir, ancestor, descendant),
+            )
+        })
+        .flatten();
+    let mut known_available_layer4_artifacts = BTreeSet::new();
+    let mut stale_layer4_artifacts = BTreeSet::new();
+    let mut stale_same_commit_materialization = false;
+    if let Some(candidate) = clean_preflight_candidate.as_ref() {
+        let parent = Layer4ParentDecision {
+            kind: Layer4ParentKind::Layer4Ancestor,
+            record_id: Some(candidate.record_id.clone()),
+            artifact_identity: candidate.artifact_identity.clone(),
+            parent_artifact_identity: candidate.parent_artifact_identity.clone(),
+            provider_reference: candidate.provider_reference.clone(),
+            resolved_source_commit: candidate.resolved_source_commit.clone(),
+            recipe_cache_key: candidate.recipe_cache_key.clone(),
+            reason: "nearest reusable Layer-4 ancestor".to_string(),
+        };
         if layer4_parent_provider_image_available(orch.as_ref(), &parent)? {
-            layer4_parent = Some(parent);
+            known_available_layer4_artifacts.insert(candidate.artifact_identity.clone());
         } else {
             tracing::warn!(
                 record_id = ?parent.record_id,
                 image = %parent.provider_reference,
                 "Layer-4 starting-point artifact record is stale in the selected backend; ignoring it"
             );
+            stale_same_commit_materialization = candidate.resolved_source_commit == resolved_commit;
+            stale_layer4_artifacts.insert(candidate.artifact_identity.clone());
         }
     }
 
-    let mut starting_point_host_files =
-        prepare_starting_point_git_bundles(&recipe_root, &resolved_commit, &sha_output)?;
+    // The Layer-4 key depends on the logical carrier destinations and the exact
+    // Git source identity, not on nondeterministic bundle bytes. Plan those
+    // carriers from the commit tree first so an exact clean hit never has to
+    // enumerate or compress repository objects.
+    let git_bundle_plan = plan_starting_point_git_bundles(&recipe_root, &resolved_commit)?;
+    let mut starting_point_host_files = if mode == "clean" {
+        git_bundle_plan.host_files()
+    } else {
+        materialize_starting_point_git_bundles(&git_bundle_plan)?
+    };
     if mode == "dirty" {
         starting_point_host_files.extend(prepare_starting_point_dirty_delta(
             &recipe_root,
@@ -2358,30 +2958,68 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
             &resolved_commit,
         )?);
     }
-    if let Some(existing_layer4) = layer4_parent.as_ref().filter(|parent| {
-        parent.kind == Layer4ParentKind::Layer4Ancestor
-            && parent.resolved_source_commit == resolved_commit
-    }) {
-        let exact_materialization_key = existing_layer4
-            .recipe_cache_key
-            .as_ref()
-            .zip(existing_layer4.parent_artifact_identity.as_ref())
-            .and_then(|(cache_key, parent_artifact_identity)| {
-                let computed =
-                    starting_point_materialization_key(StartingPointMaterializationKeyInput {
-                        recipe_bytes: &recipe_bytes,
-                        recipe: &recipe,
-                        recipe_root: &recipe_root,
-                        mode,
-                        target_ref: &resolved_commit,
-                        sha_output: &sha_output,
-                        layer3_fingerprint: Some(parent_artifact_identity),
-                        ah_digest: &ah_digest,
-                        additional_host_files: &starting_point_host_files,
-                    });
-                (computed == *cache_key).then_some(computed)
-            });
-        if let Some(existing_cache_key) = exact_materialization_key {
+    let requested_record_kind = if mode == "dirty" {
+        "dirty"
+    } else {
+        "clean-build"
+    };
+    let exact_candidate_pool = if mode == "clean" {
+        clean_preflight_candidate
+            .iter()
+            .filter(|candidate| {
+                known_available_layer4_artifacts.contains(&candidate.artifact_identity)
+            })
+            .filter(|candidate| {
+                candidate
+                    .layer3_lineage_identity
+                    .as_ref()
+                    .zip(current_layer3_cache_key.as_ref())
+                    .is_some_and(|(lineage, current)| {
+                        lineage.recipe_cache_key.as_str() == current.as_str()
+                    })
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    } else {
+        layer4_candidates.clone()
+    };
+    let exact_candidates = select_exact_layer4_materializations(
+        &resolved_commit,
+        requested_record_kind,
+        &exact_candidate_pool,
+        |parent_artifact_identity| {
+            starting_point_materialization_key(StartingPointMaterializationKeyInput {
+                recipe_bytes: &recipe_bytes,
+                recipe: &recipe,
+                recipe_root: &recipe_root,
+                mode,
+                target_ref: &resolved_commit,
+                sha_output: &sha_output,
+                layer3_fingerprint: Some(parent_artifact_identity),
+                ah_digest: &ah_digest,
+                additional_host_files: &starting_point_host_files,
+            })
+        },
+    );
+    let mut stale_exact_materialization = stale_same_commit_materialization;
+    for exact_candidate in exact_candidates {
+        let existing_layer4 = Layer4ParentDecision {
+            kind: Layer4ParentKind::Layer4Ancestor,
+            record_id: Some(exact_candidate.record_id),
+            artifact_identity: exact_candidate.artifact_identity,
+            parent_artifact_identity: exact_candidate.parent_artifact_identity,
+            provider_reference: exact_candidate.provider_reference,
+            resolved_source_commit: exact_candidate.resolved_source_commit,
+            recipe_cache_key: exact_candidate.recipe_cache_key,
+            reason: "exact Layer-4 materialization key match".to_string(),
+        };
+        if known_available_layer4_artifacts.contains(&existing_layer4.artifact_identity)
+            || layer4_parent_provider_image_available(orch.as_ref(), &existing_layer4)?
+        {
+            let existing_cache_key = existing_layer4
+                .recipe_cache_key
+                .clone()
+                .context("exact Layer-4 materialization is missing its cache key")?;
             let existing_tag_suffix =
                 starting_point_tag_suffix(mode, &sha_output, &existing_cache_key);
             if json {
@@ -2436,75 +3074,108 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
                  cache hit: image {}\n",
                 existing_layer4.provider_reference
             ));
+        } else {
+            tracing::warn!(
+                record_id = ?existing_layer4.record_id,
+                image = %existing_layer4.provider_reference,
+                "exact Layer-4 starting-point artifact is stale in the selected backend; trying another exact artifact or rebuilding"
+            );
+            stale_exact_materialization = true;
+            stale_layer4_artifacts.insert(existing_layer4.artifact_identity);
         }
-        layer4_parent = None;
+    }
+
+    if mode == "clean" {
+        starting_point_host_files = materialize_starting_point_git_bundles(&git_bundle_plan)?;
+    }
+
+    let clean_layer4_candidates = reusable_clean_layer4_candidates
+        .iter()
+        .filter(|candidate| !stale_layer4_artifacts.contains(&candidate.artifact_identity))
+        .cloned()
+        .collect::<Vec<_>>();
+    let same_commit_clean_artifact_unusable = same_commit_clean_artifact_exists;
+    let mut layer4_parent = if same_commit_clean_artifact_unusable {
+        None
+    } else {
+        select_best_layer4_ancestor(
+            &resolved_commit,
+            &clean_layer4_candidates,
+            |ancestor, descendant| git_ancestor_distance(&workdir, ancestor, descendant),
+        )
+        .map(|candidate| Layer4ParentDecision {
+            kind: Layer4ParentKind::Layer4Ancestor,
+            record_id: Some(candidate.record_id),
+            artifact_identity: candidate.artifact_identity,
+            parent_artifact_identity: candidate.parent_artifact_identity,
+            provider_reference: candidate.provider_reference,
+            resolved_source_commit: candidate.resolved_source_commit,
+            recipe_cache_key: candidate.recipe_cache_key,
+            reason: "nearest reusable Layer-4 ancestor".to_string(),
+        })
+    };
+    if let Some(parent) = layer4_parent.take() {
+        if known_available_layer4_artifacts.contains(&parent.artifact_identity)
+            || layer4_parent_provider_image_available(orch.as_ref(), &parent)?
+        {
+            layer4_parent = Some(parent);
+        } else {
+            tracing::warn!(
+                record_id = ?parent.record_id,
+                image = %parent.provider_reference,
+                "Layer-4 starting-point artifact record is stale in the selected backend; ignoring it"
+            );
+        }
     }
 
     let reusable_layer3_parent = if layer4_parent.is_some()
         || args.rebuild
-        || !layer4_artifact_store_enabled()
+        || !artifact_store_enabled
     {
         None
     } else {
-        let layer3_cache_key = match layer3_project_cache_key(
-            orch.as_ref(),
-            &recipe,
-            &recipe_bytes,
-            &recipe_root,
-            &ah_digest,
-        ) {
-            Ok(cache_key) => cache_key,
-            Err(error) => {
-                tracing::warn!(
-                    error = %error,
-                    "failed to compute Layer-3 project image cache key; falling back to Layer-3 build"
-                );
-                String::new()
-            }
-        };
-        if layer3_cache_key.is_empty() {
-            None
-        } else {
-            match find_layer3_parent_blocking(
-                repo_url_aliases.clone(),
-                resolved_commit.clone(),
-                layer3_cache_key,
-                artifact_kind,
-                execution_environment.clone(),
-                architecture.clone(),
-            ) {
-                Ok(Some(mut parent)) => {
-                    parent.reason = "reused existing Layer-3 project image artifact".to_string();
-                    match layer3_parent_provider_image_available(orch.as_ref(), &parent) {
-                        Ok(true) => Some(parent),
-                        Ok(false) => {
-                            tracing::warn!(
-                                record_id = ?parent.record_id,
-                                image = %parent.provider_reference,
-                                "Layer-3 project image artifact record is stale in the selected backend; ignoring it"
-                            );
-                            None
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                error = %error,
-                                record_id = ?parent.record_id,
-                                image = %parent.provider_reference,
-                                "failed to probe Layer-3 project image artifact; falling back to Layer-3 build"
-                            );
-                            None
-                        }
-                    }
-                }
-                Ok(None) => None,
-                Err(error) => {
+        let layer3_cache_key = current_layer3_cache_key.clone().map(Ok).unwrap_or_else(|| {
+            layer3_project_cache_key(
+                orch.as_ref(),
+                &recipe,
+                &recipe_bytes,
+                &recipe_root,
+                &ah_digest,
+            )
+            .context("compute current Layer-3 project image cache key before cache selection")
+        })?;
+        match find_layer3_parent_blocking(
+            repo_url_aliases.clone(),
+            resolved_commit.clone(),
+            layer3_cache_key,
+            artifact_kind,
+            execution_environment.clone(),
+            architecture.clone(),
+        )
+        .context("query Layer-3 project image artifacts before cache selection")?
+        {
+            Some(mut parent) => {
+                parent.reason = "reused existing Layer-3 project image artifact".to_string();
+                if layer3_parent_provider_image_available(orch.as_ref(), &parent).with_context(
+                    || {
+                        format!(
+                            "probe Layer-3 project image artifact {} in {}",
+                            parent.provider_reference,
+                            orch.id()
+                        )
+                    },
+                )? {
+                    Some(parent)
+                } else {
                     tracing::warn!(
-                        error = %error,
-                        "failed to query Layer-3 project image artifact; falling back to Layer-3 build"
+                        record_id = ?parent.record_id,
+                        image = %parent.provider_reference,
+                        "Layer-3 project image artifact record is stale in the selected backend; ignoring it"
                     );
                     None
                 }
             }
+            None => None,
         }
     };
 
@@ -2553,7 +3224,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
                 .or_else(|| layer3_build["image"].as_str())
                 .unwrap_or(&layer3_image)
                 .to_string();
-            let mut parent_layer = if layer4_artifact_store_enabled() {
+            let recorded_parent = if artifact_store_enabled {
                 find_layer3_parent_blocking(
                     repo_url_aliases.clone(),
                     resolved_commit.clone(),
@@ -2562,17 +3233,11 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
                     execution_environment.clone(),
                     architecture.clone(),
                 )
-                .unwrap_or_else(|error| {
-                    tracing::warn!(
-                        error = %error,
-                        "failed to query Layer-3 project image artifact; using deterministic fallback parent identity"
-                    );
-                    None
-                })
+                .context("query the recorded Layer-3 project image artifact after build")?
             } else {
                 None
-            }
-            .unwrap_or_else(|| Layer4ParentDecision {
+            };
+            let mut parent_layer = recorded_parent.unwrap_or_else(|| Layer4ParentDecision {
                 kind: Layer4ParentKind::Layer3ProjectImage,
                 record_id: None,
                 artifact_identity: format!("sp-artifact-unrecorded-layer3-{layer3_fingerprint}"),
@@ -2635,14 +3300,16 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
     let _ = std::fs::create_dir_all(&work_dir);
     let cleanup_watchdog = vm_recipe_cleanup_watchdog_command(orch.id());
     let driver = RecipeDriver::new(orch.clone(), work_dir);
-    let ah_digest = self_digest().unwrap_or_else(|_| "unknown".to_string());
+    let ah_digest = ah_recipe_cache_identity();
     let sp_build_started = Instant::now();
     let sp_outcome = driver.build(
         &sp_recipe,
         &sp_recipe_bytes,
         recipe_root,
         BuildOptions {
-            no_cache: false,
+            // A stale exact artifact can still have a local recipe-stage cache
+            // entry. Bypass it so provider absence results in a real rebuild.
+            no_cache: args.rebuild || stale_exact_materialization,
             from_stage: None,
             keep_on_failure: false,
             tag_override: Some(tag_suffix.clone()),
@@ -2655,7 +3322,7 @@ pub fn run_vm_starting_point<O: VmOrchestrator + ?Sized>(
     let sp_build_duration = sp_build_started.elapsed();
     let sp_image = sp_outcome.image_name.clone();
     let sp_cache_key = sp_outcome.cache_key.clone();
-    let layer4_record = if layer4_artifact_store_enabled() {
+    let layer4_record = if artifact_store_enabled {
         let size_bytes = sp_outcome
             .image_size
             .and_then(|size| size.logical_bytes.or(size.actual_bytes))
@@ -2923,140 +3590,572 @@ fn git_stdout(workdir: &Path, args: &[&str]) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StartingPointSubmoduleBundle {
+    path: String,
+    relative_path: PathBuf,
+    commit: String,
+    bundle_name: String,
+    dest: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StartingPointGitBundlePlan {
+    recipe_root: PathBuf,
+    target_commit: String,
+    source_identity: String,
+    bundle_root_rel: PathBuf,
+    manifest: String,
+    identity_json: Vec<u8>,
+    submodules: Vec<StartingPointSubmoduleBundle>,
+}
+
+impl StartingPointGitBundlePlan {
+    fn bundle_root(&self) -> PathBuf {
+        self.recipe_root.join(&self.bundle_root_rel)
+    }
+
+    fn host_files(&self) -> Vec<StageHostFile> {
+        starting_point_host_files_for_plan(self)
+    }
+}
+
+fn plan_starting_point_git_bundles(
+    recipe_root: &Path,
+    target_commit: &str,
+) -> Result<StartingPointGitBundlePlan> {
+    let recipe_root = recipe_root
+        .canonicalize()
+        .with_context(|| format!("canonicalize recipe root {}", recipe_root.display()))?;
+    let gitlinks = gitlinks_at_commit(&recipe_root, target_commit)?;
+    let source_identity = starting_point_git_source_identity(target_commit, &gitlinks);
+    let bundle_root_rel = PathBuf::from(STARTING_POINT_BUNDLE_DIR).join(&source_identity);
+    let mut manifest = String::new();
+    let mut bundle_names = BTreeSet::new();
+    let mut submodules = Vec::with_capacity(gitlinks.len());
+
+    for (path, commit) in &gitlinks {
+        let relative_path = validate_starting_point_submodule_path(&recipe_root, path)
+            .with_context(|| format!("validate submodule path in commit {target_commit}"))?;
+        let bundle_name = starting_point_submodule_bundle_name(path);
+        if !bundle_names.insert(bundle_name.clone()) {
+            bail!(
+                "submodule paths in clean starting-point commit {target_commit} have the same \
+                 hashed bundle carrier name '{bundle_name}'"
+            );
+        }
+        let dest = format!("/tmp/ah-vm-build/git-bundles/{bundle_name}");
+        manifest.push_str(&format!("{path}\t{dest}\t{commit}\n"));
+        submodules.push(StartingPointSubmoduleBundle {
+            path: path.clone(),
+            relative_path,
+            commit: commit.clone(),
+            bundle_name,
+            dest,
+        });
+    }
+
+    let identity_json = serde_json::to_vec_pretty(&serde_json::json!({
+        "schema": "ah-starting-point-git-source/v1",
+        "source_identity": source_identity,
+        "superproject_commit": target_commit,
+        "submodule_gitlinks": gitlinks
+            .iter()
+            .map(|(path, commit)| serde_json::json!({ "path": path, "commit": commit }))
+            .collect::<Vec<_>>(),
+    }))
+    .context("serialize clean starting-point Git source identity")?;
+
+    Ok(StartingPointGitBundlePlan {
+        recipe_root,
+        target_commit: target_commit.to_string(),
+        source_identity,
+        bundle_root_rel,
+        manifest,
+        identity_json,
+        submodules,
+    })
+}
+
+/// Validate a Git tree path before it is ever joined to a host path.
+///
+/// `git mktree` accepts root entries named `.` and `..`, even though normal
+/// worktree checkout rejects them. The starting-point carrier planner consumes
+/// arbitrary commit trees, so it must enforce the worktree-safe subset itself.
+fn validate_starting_point_submodule_path(recipe_root: &Path, path: &str) -> Result<PathBuf> {
+    let first_component = path.split('/').next().unwrap_or_default().as_bytes();
+    let has_windows_drive_prefix = first_component.len() == 2
+        && first_component[0].is_ascii_alphabetic()
+        && first_component[1] == b':';
+    if path.is_empty()
+        || path.contains('\\')
+        || path.chars().any(char::is_control)
+        || has_windows_drive_prefix
+        || path
+            .split('/')
+            .any(|component| component.is_empty() || matches!(component, "." | ".."))
+    {
+        bail!("unsafe submodule path {path:?}: expected non-empty relative path components");
+    }
+
+    let relative = PathBuf::from(path);
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        bail!("unsafe submodule path {path:?}: expected only relative normal components");
+    }
+    if path.starts_with('-') {
+        bail!("unsafe submodule path {path:?}: option-like root component is not supported");
+    }
+    if relative.components().any(|component| {
+        matches!(component, Component::Normal(name) if name.to_string_lossy().eq_ignore_ascii_case(".git"))
+    }) {
+        bail!("unsafe submodule path {path:?}: .git components are not supported");
+    }
+
+    let joined = recipe_root.join(&relative);
+    joined.strip_prefix(recipe_root).with_context(|| {
+        format!(
+            "prove submodule path {} remains beneath canonical recipe root {}",
+            joined.display(),
+            recipe_root.display()
+        )
+    })?;
+    Ok(relative)
+}
+
+fn starting_point_git_source_identity(
+    target_commit: &str,
+    gitlinks: &[(String, String)],
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"ah-starting-point-git-source/v1\n");
+    hash_identity_field(&mut hasher, target_commit.as_bytes());
+    for (path, commit) in gitlinks {
+        hash_identity_field(&mut hasher, path.as_bytes());
+        hash_identity_field(&mut hasher, commit.as_bytes());
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn starting_point_submodule_bundle_name(path: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"ah-starting-point-submodule-carrier/v1\n");
+    hash_identity_field(&mut hasher, path.as_bytes());
+    format!("submodule-{}.bundle", hex::encode(hasher.finalize()))
+}
+
+fn hash_identity_field(hasher: &mut sha2::Sha256, value: &[u8]) {
+    use sha2::Digest;
+
+    hasher.update((value.len() as u64).to_le_bytes());
+    hasher.update(value);
+}
+
+#[cfg(test)]
 fn prepare_starting_point_git_bundles(
     recipe_root: &Path,
     target_commit: &str,
-    sha_output: &str,
+    _sha_output: &str,
 ) -> Result<Vec<StageHostFile>> {
-    let recipe_root_abs = recipe_root
-        .canonicalize()
-        .with_context(|| format!("canonicalize recipe root {}", recipe_root.display()))?;
-    let stable_bundle_component = sanitize_bundle_component(sha_output);
-    let bundle_root_rel = PathBuf::from(STARTING_POINT_BUNDLE_DIR).join(&stable_bundle_component);
-    let bundle_root = recipe_root_abs.join(&bundle_root_rel);
+    let plan = plan_starting_point_git_bundles(recipe_root, target_commit)?;
+    materialize_starting_point_git_bundles(&plan)
+}
 
-    let bundle_parent = bundle_root.parent().context("bundle root has parent")?;
-    std::fs::create_dir_all(bundle_parent)
-        .with_context(|| format!("create git bundle parent {}", bundle_parent.display()))?;
-    let lock_path = bundle_parent.join(format!("{stable_bundle_component}.lock"));
-    let _lock = BundleDirLock::acquire(&lock_path).with_context(|| {
+fn materialize_starting_point_git_bundles(
+    plan: &StartingPointGitBundlePlan,
+) -> Result<Vec<StageHostFile>> {
+    let bundle_root = plan.bundle_root();
+    let bundle_parent = ensure_starting_point_bundle_parent(plan)?;
+    let lock_path = bundle_parent.join(format!("{}.lock", plan.source_identity));
+    let _lock = BundleFileLock::acquire(&lock_path).with_context(|| {
         format!(
             "acquire clean starting-point bundle lock {}",
             lock_path.display()
         )
     })?;
 
-    if starting_point_bundle_dir_is_complete(&bundle_root) {
-        let manifest = std::fs::read_to_string(bundle_root.join("manifest.tsv"))
-            .with_context(|| format!("read git bundle manifest in {}", bundle_root.display()))?;
-        return Ok(starting_point_host_files_from_manifest(
-            &bundle_root_rel,
-            &manifest,
-        ));
-    }
-
-    if bundle_root.exists() {
-        std::fs::remove_dir_all(&bundle_root).with_context(|| {
-            format!("remove incomplete git bundle dir {}", bundle_root.display())
-        })?;
+    remove_stale_bundle_temp_entries(&bundle_parent, &plan.source_identity)?;
+    match validate_starting_point_git_bundles(plan, &bundle_root) {
+        Ok(()) => {
+            return Ok(plan.host_files());
+        }
+        Err(error) if std::fs::symlink_metadata(&bundle_root).is_ok() => {
+            tracing::warn!(
+                path = %bundle_root.display(),
+                error = %error,
+                "rebuilding invalid clean starting-point Git bundle cache"
+            );
+            remove_bundle_cache_entry(&bundle_root).with_context(|| {
+                format!("remove invalid git bundle dir {}", bundle_root.display())
+            })?;
+        }
+        Err(_) => {}
     }
 
     let tmp_component = format!(
-        ".{stable_bundle_component}.{}.{}.tmp",
+        ".{}.{}.{}.tmp",
+        plan.source_identity,
         std::process::id(),
         unix_epoch_nanos()
     );
-    let tmp_bundle_root_rel = PathBuf::from(STARTING_POINT_BUNDLE_DIR).join(tmp_component);
-    let tmp_bundle_root = recipe_root_abs.join(&tmp_bundle_root_rel);
-    if tmp_bundle_root.exists() {
-        std::fs::remove_dir_all(&tmp_bundle_root).with_context(|| {
-            format!(
-                "remove stale temporary git bundle dir {}",
-                tmp_bundle_root.display()
-            )
-        })?;
-    }
-    std::fs::create_dir_all(&tmp_bundle_root)
+    let tmp_bundle_root = bundle_parent.join(tmp_component);
+    std::fs::create_dir(&tmp_bundle_root)
         .with_context(|| format!("create git bundle dir {}", tmp_bundle_root.display()))?;
 
-    let superproject_bundle = tmp_bundle_root.join("superproject.bundle");
-    create_git_bundle(&recipe_root_abs, &superproject_bundle, target_commit).with_context(
-        || format!("create superproject bundle for clean starting-point commit {target_commit}"),
-    )?;
-
-    let mut manifest = String::new();
-
-    for submodule_path in submodule_paths_at_commit(&recipe_root_abs, target_commit)? {
-        let Some(commit) = gitlink_commit_at_ref(&recipe_root_abs, target_commit, &submodule_path)?
-        else {
-            continue;
-        };
-        let submodule_root = recipe_root_abs.join(&submodule_path);
-        if !git_commit_exists(&submodule_root, &commit)? {
-            bail!(
-                "clean starting-point commit {target_commit} references submodule '{}' at {}, \
-                 but the local checkout at {} does not contain that commit; sync the submodule \
-                 before materializing the VM/devcontainer starting point",
-                submodule_path,
-                commit,
-                submodule_root.display()
-            );
-        }
-
-        let bundle_name = format!(
-            "submodule-{}.bundle",
-            sanitize_bundle_component(&submodule_path)
-        );
-        let bundle_abs = tmp_bundle_root.join(&bundle_name);
-        create_git_bundle(&submodule_root, &bundle_abs, &commit).with_context(|| {
+    let mut published = false;
+    let build_result = (|| -> Result<()> {
+        create_git_bundle(
+            &plan.recipe_root,
+            &tmp_bundle_root.join("superproject.bundle"),
+            &plan.target_commit,
+        )
+        .with_context(|| {
             format!(
-                "create submodule bundle for {} at {}",
-                submodule_path, commit
+                "create superproject bundle for clean starting-point commit {}",
+                plan.target_commit
             )
         })?;
-        let dest = format!("/tmp/ah-vm-build/git-bundles/{bundle_name}");
-        manifest.push_str(&format!("{submodule_path}\t{dest}\t{commit}\n"));
+
+        for submodule in &plan.submodules {
+            let submodule_root = plan.recipe_root.join(&submodule.relative_path);
+            let submodule_root = submodule_root.canonicalize().with_context(|| {
+                format!(
+                    "canonicalize clean starting-point submodule checkout {}",
+                    submodule_root.display()
+                )
+            })?;
+            if !submodule_root.starts_with(&plan.recipe_root) {
+                bail!(
+                    "clean starting-point submodule '{}' resolves outside recipe root {}: {}",
+                    submodule.path,
+                    plan.recipe_root.display(),
+                    submodule_root.display()
+                );
+            }
+            if !git_commit_exists(&submodule_root, &submodule.commit)? {
+                bail!(
+                    "clean starting-point commit {} references submodule '{}' at {}, but the \
+                     local checkout at {} does not contain that commit; sync the submodule \
+                     before materializing the VM/devcontainer starting point",
+                    plan.target_commit,
+                    submodule.path,
+                    submodule.commit,
+                    submodule_root.display()
+                );
+            }
+            create_git_bundle(
+                &submodule_root,
+                &tmp_bundle_root.join(&submodule.bundle_name),
+                &submodule.commit,
+            )
+            .with_context(|| {
+                format!(
+                    "create submodule bundle for {} at {}",
+                    submodule.path, submodule.commit
+                )
+            })?;
+        }
+
+        std::fs::write(tmp_bundle_root.join("manifest.tsv"), &plan.manifest).with_context(
+            || {
+                format!(
+                    "write git bundle manifest {}",
+                    tmp_bundle_root.join("manifest.tsv").display()
+                )
+            },
+        )?;
+        std::fs::write(
+            tmp_bundle_root.join("source-identity.json"),
+            &plan.identity_json,
+        )
+        .with_context(|| {
+            format!(
+                "write git bundle source identity {}",
+                tmp_bundle_root.join("source-identity.json").display()
+            )
+        })?;
+        validate_starting_point_git_bundles(plan, &tmp_bundle_root)
+            .context("validate newly generated clean starting-point Git bundles")?;
+        std::fs::rename(&tmp_bundle_root, &bundle_root).with_context(|| {
+            format!(
+                "publish clean starting-point git bundle dir {} -> {}",
+                tmp_bundle_root.display(),
+                bundle_root.display()
+            )
+        })?;
+        published = true;
+        validate_starting_point_git_bundles(plan, &bundle_root)
+            .context("validate published clean starting-point Git bundles")?;
+        Ok(())
+    })();
+
+    if let Err(error) = build_result {
+        let _ = remove_bundle_cache_entry(&tmp_bundle_root);
+        if published {
+            let _ = remove_bundle_cache_entry(&bundle_root);
+        }
+        return Err(error);
     }
 
-    std::fs::write(tmp_bundle_root.join("manifest.tsv"), &manifest).with_context(|| {
-        format!(
-            "write git bundle manifest {}",
-            tmp_bundle_root.join("manifest.tsv").display()
-        )
-    })?;
-    std::fs::rename(&tmp_bundle_root, &bundle_root).with_context(|| {
-        format!(
-            "publish clean starting-point git bundle dir {} -> {}",
-            tmp_bundle_root.display(),
+    Ok(plan.host_files())
+}
+
+fn validate_starting_point_git_bundles(
+    plan: &StartingPointGitBundlePlan,
+    bundle_root: &Path,
+) -> Result<()> {
+    let root_metadata = std::fs::symlink_metadata(bundle_root)
+        .with_context(|| format!("inspect bundle root {}", bundle_root.display()))?;
+    if !root_metadata.file_type().is_dir() {
+        bail!(
+            "bundle root {} is not a real directory",
             bundle_root.display()
+        );
+    }
+
+    let manifest = read_regular_file_no_follow(&bundle_root.join("manifest.tsv"))
+        .with_context(|| format!("read bundle manifest in {}", bundle_root.display()))?;
+    if manifest != plan.manifest.as_bytes() {
+        bail!("bundle manifest does not match the canonical Git source plan");
+    }
+    let identity = read_regular_file_no_follow(&bundle_root.join("source-identity.json"))
+        .with_context(|| format!("read bundle source identity in {}", bundle_root.display()))?;
+    if identity != plan.identity_json {
+        bail!("bundle source identity does not match the canonical Git source plan");
+    }
+
+    verify_git_bundle_contains_commit(
+        &bundle_root.join("superproject.bundle"),
+        &plan.target_commit,
+    )?;
+    for submodule in &plan.submodules {
+        verify_git_bundle_contains_commit(
+            &bundle_root.join(&submodule.bundle_name),
+            &submodule.commit,
+        )?;
+    }
+    Ok(())
+}
+
+fn verify_git_bundle_contains_commit(bundle_path: &Path, expected_commit: &str) -> Result<()> {
+    ensure_regular_file_no_symlink(bundle_path)?;
+    let object_format = git_object_format_for_oid(expected_commit)?;
+    let empty_repo = tempfile::tempdir().context("create empty Git bundle verification repo")?;
+    let init = std::process::Command::new("git")
+        .args(["init", "--bare", "--quiet"])
+        .arg(format!("--object-format={object_format}"))
+        .arg(empty_repo.path())
+        .output()
+        .context("initialize empty Git bundle verification repo")?;
+    if !init.status.success() {
+        bail!(
+            "initialize empty Git bundle verification repo failed: {}",
+            String::from_utf8_lossy(&init.stderr).trim()
+        );
+    }
+    let verify = std::process::Command::new("git")
+        .arg("-C")
+        .arg(empty_repo.path())
+        .args(["bundle", "verify"])
+        .arg(bundle_path)
+        .output()
+        .with_context(|| format!("verify Git bundle {}", bundle_path.display()))?;
+    if !verify.status.success() {
+        bail!(
+            "git bundle verify failed for {}: {}",
+            bundle_path.display(),
+            String::from_utf8_lossy(&verify.stderr).trim()
+        );
+    }
+
+    let heads = std::process::Command::new("git")
+        .args(["bundle", "list-heads"])
+        .arg(bundle_path)
+        .output()
+        .with_context(|| format!("list Git bundle heads in {}", bundle_path.display()))?;
+    if !heads.status.success() {
+        bail!(
+            "git bundle list-heads failed for {}: {}",
+            bundle_path.display(),
+            String::from_utf8_lossy(&heads.stderr).trim()
+        );
+    }
+    let contains_expected = String::from_utf8_lossy(&heads.stdout)
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .any(|commit| commit == expected_commit);
+    if !contains_expected {
+        bail!(
+            "Git bundle {} does not advertise expected commit {expected_commit}",
+            bundle_path.display()
+        );
+    }
+    Ok(())
+}
+
+fn git_object_format_for_oid(oid: &str) -> Result<&'static str> {
+    if !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("Git object ID {oid:?} contains non-hexadecimal characters");
+    }
+    match oid.len() {
+        40 => Ok("sha1"),
+        64 => Ok("sha256"),
+        length => bail!("unsupported Git object ID length {length} for {oid:?}"),
+    }
+}
+
+fn ensure_starting_point_bundle_parent(plan: &StartingPointGitBundlePlan) -> Result<PathBuf> {
+    let relative_parent =
+        plan.bundle_root_rel.parent().context("bundle root has a relative parent")?;
+    let mut current = plan.recipe_root.clone();
+    for component in relative_parent.components() {
+        let Component::Normal(component) = component else {
+            bail!(
+                "bundle cache parent {} contains a non-normal component",
+                relative_parent.display()
+            );
+        };
+        current.push(component);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(_) => bail!(
+                "bundle cache directory {} is not a real directory",
+                current.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::create_dir(&current) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let metadata = std::fs::symlink_metadata(&current).with_context(|| {
+                            format!(
+                                "inspect concurrently created bundle cache dir {}",
+                                current.display()
+                            )
+                        })?;
+                        if !metadata.file_type().is_dir() {
+                            bail!(
+                                "bundle cache directory {} is not a real directory",
+                                current.display()
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!("create bundle cache dir {}", current.display())
+                        });
+                    }
+                }
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("inspect bundle cache dir {}", current.display()));
+            }
+        }
+    }
+
+    let canonical = current
+        .canonicalize()
+        .with_context(|| format!("canonicalize bundle cache dir {}", current.display()))?;
+    if !canonical.starts_with(&plan.recipe_root) {
+        bail!(
+            "bundle cache directory {} resolves outside recipe root {}",
+            canonical.display(),
+            plan.recipe_root.display()
+        );
+    }
+    Ok(current)
+}
+
+fn ensure_regular_file_no_symlink(path: &Path) -> Result<()> {
+    let metadata = std::fs::symlink_metadata(path)
+        .with_context(|| format!("inspect regular file {}", path.display()))?;
+    if !metadata.file_type().is_file() {
+        bail!("{} is not a regular non-symlink file", path.display());
+    }
+    Ok(())
+}
+
+fn read_regular_file_no_follow(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    ensure_regular_file_no_symlink(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(path).with_context(|| {
+        format!(
+            "open regular file without following symlinks {}",
+            path.display()
         )
     })?;
-
-    Ok(starting_point_host_files_from_manifest(
-        &bundle_root_rel,
-        &manifest,
-    ))
+    if !file
+        .metadata()
+        .with_context(|| format!("inspect opened file {}", path.display()))?
+        .is_file()
+    {
+        bail!(
+            "opened cache carrier {} is not a regular file",
+            path.display()
+        );
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .with_context(|| format!("read regular file {}", path.display()))?;
+    Ok(bytes)
 }
 
-fn starting_point_bundle_dir_is_complete(bundle_root: &Path) -> bool {
-    bundle_root.join("superproject.bundle").is_file()
-        && bundle_root.join("manifest.tsv").is_file()
-        && std::fs::read_dir(bundle_root)
-            .ok()
-            .map(|entries| {
-                entries
-                    .filter_map(|entry| entry.ok())
-                    .all(|entry| !entry.file_name().to_string_lossy().ends_with(".bundle.lock"))
-            })
-            .unwrap_or(false)
+fn remove_bundle_cache_entry(path: &Path) -> Result<()> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("inspect cache entry {}", path.display()));
+        }
+    };
+    if metadata.file_type().is_dir() {
+        std::fs::remove_dir_all(path)
+            .with_context(|| format!("remove cache directory {}", path.display()))
+    } else {
+        std::fs::remove_file(path).with_context(|| format!("remove cache entry {}", path.display()))
+    }
 }
 
-fn starting_point_host_files_from_manifest(
-    bundle_root_rel: &Path,
-    manifest: &str,
-) -> Vec<StageHostFile> {
+fn remove_stale_bundle_temp_entries(bundle_parent: &Path, source_identity: &str) -> Result<()> {
+    let prefix = format!(".{source_identity}.");
+    for entry in std::fs::read_dir(bundle_parent)
+        .with_context(|| format!("read git bundle cache dir {}", bundle_parent.display()))?
+    {
+        let entry = entry.with_context(|| {
+            format!("read git bundle cache entry in {}", bundle_parent.display())
+        })?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(&prefix) && name.ends_with(".tmp") {
+            remove_bundle_cache_entry(&entry.path()).with_context(|| {
+                format!(
+                    "remove stale temporary git bundle entry {}",
+                    entry.path().display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn starting_point_host_files_for_plan(plan: &StartingPointGitBundlePlan) -> Vec<StageHostFile> {
     let mut host_files = vec![StageHostFile {
-        source: bundle_root_rel.join("superproject.bundle").display().to_string(),
+        source: plan.bundle_root_rel.join("superproject.bundle").display().to_string(),
         dest: STARTING_POINT_SUPERPROJECT_BUNDLE_DEST.to_string(),
         mode: "0644".to_string(),
         strip: false,
@@ -3064,23 +4163,10 @@ fn starting_point_host_files_from_manifest(
         optional: false,
     }];
 
-    for line in manifest.lines() {
-        let mut fields = line.split('\t');
-        let Some(_submodule_path) = fields.next() else {
-            continue;
-        };
-        let Some(dest) = fields.next() else {
-            continue;
-        };
-        let Some(_commit) = fields.next() else {
-            continue;
-        };
-        let Some(bundle_name) = Path::new(dest).file_name() else {
-            continue;
-        };
+    for submodule in &plan.submodules {
         host_files.push(StageHostFile {
-            source: bundle_root_rel.join(bundle_name).display().to_string(),
-            dest: dest.to_string(),
+            source: plan.bundle_root_rel.join(&submodule.bundle_name).display().to_string(),
+            dest: submodule.dest.clone(),
             mode: "0644".to_string(),
             strip: false,
             cache_key: HostFileCacheKeyMode::Metadata,
@@ -3089,7 +4175,7 @@ fn starting_point_host_files_from_manifest(
     }
 
     host_files.push(StageHostFile {
-        source: bundle_root_rel.join("manifest.tsv").display().to_string(),
+        source: plan.bundle_root_rel.join("manifest.tsv").display().to_string(),
         dest: STARTING_POINT_BUNDLE_MANIFEST_DEST.to_string(),
         mode: "0644".to_string(),
         strip: false,
@@ -3106,11 +4192,14 @@ fn prepare_starting_point_dirty_delta(
 ) -> Result<Vec<StageHostFile>> {
     let repo = ah_repo::VcsRepo::new(workdir)
         .with_context(|| format!("open workspace repo {}", workdir.display()))?;
-    let delta = ah_workspace_delta::compute_workspace_delta(
+    let mut delta = ah_workspace_delta::compute_workspace_delta(
         &repo,
         ancestor_commit,
         &ah_workspace_delta::DeltaConfig {
-            include_untracked: false,
+            // A dirty starting point must reproduce every non-ignored source
+            // file that contributed to its cache identity. Generated files
+            // remain excluded through the repository's ignore rules.
+            include_untracked: true,
             max_file_size: None,
         },
     )
@@ -3121,6 +4210,34 @@ fn prepare_starting_point_dirty_delta(
             workdir.display()
         )
     })?;
+    // The carrier is generated inside the recipe root because both the VM and
+    // Docker drivers resolve host files there. AH runtime/cache roots can also
+    // be configured below the workspace. None of those generated files are
+    // source inputs, even when a repository does not explicitly ignore them.
+    let mut generated_roots = vec![PathBuf::from(STARTING_POINT_GENERATED_DIR)];
+    let workdir_abs = workdir
+        .canonicalize()
+        .with_context(|| format!("canonicalize workspace root {}", workdir.display()))?;
+    for variable in ["AH_HOME", "XDG_CACHE_HOME"] {
+        let Some(configured) = std::env::var_os(variable).filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        let configured = PathBuf::from(configured);
+        let configured_abs = if configured.is_absolute() {
+            configured
+        } else {
+            workdir_abs.join(configured)
+        };
+        if let Ok(relative) = configured_abs.strip_prefix(&workdir_abs) {
+            if !relative.as_os_str().is_empty() {
+                generated_roots.push(relative.to_path_buf());
+            }
+        }
+    }
+    delta.untracked_files.retain(|file| {
+        let path = Path::new(&file.path);
+        !generated_roots.iter().any(|root| path.starts_with(root))
+    });
     let delta_bytes =
         serde_json::to_vec_pretty(&delta).context("serialize dirty starting-point delta")?;
 
@@ -3154,23 +4271,65 @@ fn prepare_starting_point_dirty_delta(
     }])
 }
 
-struct BundleDirLock {
-    path: PathBuf,
+struct BundleFileLock {
+    file: std::fs::File,
 }
 
-impl BundleDirLock {
+impl BundleFileLock {
     fn acquire(path: &Path) -> Result<Self> {
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+        }
+        let file = options
+            .open(path)
+            .with_context(|| format!("open bundle lock file {}", path.display()))?;
+        let opened_metadata = file
+            .metadata()
+            .with_context(|| format!("inspect opened bundle lock file {}", path.display()))?;
+        let path_metadata = std::fs::symlink_metadata(path)
+            .with_context(|| format!("inspect bundle lock path {}", path.display()))?;
+        if !opened_metadata.is_file() || !path_metadata.file_type().is_file() {
+            bail!("bundle lock path {} is not a regular file", path.display());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if opened_metadata.dev() != path_metadata.dev()
+                || opened_metadata.ino() != path_metadata.ino()
+            {
+                bail!(
+                    "bundle lock path {} changed while it was opened",
+                    path.display()
+                );
+            }
+        }
         let deadline = Instant::now() + STARTING_POINT_BUNDLE_LOCK_TIMEOUT;
         loop {
-            match std::fs::create_dir(path) {
+            match file.try_lock_exclusive() {
                 Ok(()) => {
-                    std::fs::write(path.join("owner"), format!("pid={}\n", std::process::id()))
-                        .with_context(|| format!("write bundle lock owner {}", path.display()))?;
-                    return Ok(Self {
-                        path: path.to_path_buf(),
-                    });
+                    let locked_path_metadata =
+                        std::fs::symlink_metadata(path).with_context(|| {
+                            format!("reinspect locked bundle lock path {}", path.display())
+                        })?;
+                    if !locked_path_metadata.file_type().is_file() {
+                        bail!("bundle lock path {} changed while locking", path.display());
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt as _;
+                        if opened_metadata.dev() != locked_path_metadata.dev()
+                            || opened_metadata.ino() != locked_path_metadata.ino()
+                        {
+                            bail!("bundle lock path {} changed while locking", path.display());
+                        }
+                    }
+                    return Ok(Self { file });
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     if Instant::now() >= deadline {
                         bail!(
                             "timed out waiting for starting-point bundle lock {}",
@@ -3181,20 +4340,19 @@ impl BundleDirLock {
                 }
                 Err(error) => {
                     return Err(error)
-                        .with_context(|| format!("create bundle lock dir {}", path.display()));
+                        .with_context(|| format!("lock bundle cache file {}", path.display()));
                 }
             }
         }
     }
 }
 
-impl Drop for BundleDirLock {
+impl Drop for BundleFileLock {
     fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_dir_all(&self.path) {
+        if let Err(error) = FileExt::unlock(&self.file) {
             tracing::warn!(
-                path = %self.path.display(),
                 error = %error,
-                "failed to remove starting-point bundle lock"
+                "failed to unlock starting-point bundle cache"
             );
         }
     }
@@ -3209,12 +4367,14 @@ fn unix_epoch_nanos() -> u128 {
 
 fn create_git_bundle(repo_root: &Path, bundle_path: &Path, commit: &str) -> Result<()> {
     let temp_ref = format!(
-        "refs/ah-starting-points/{}",
+        "refs/ah-starting-points/{}-{}-{}",
+        std::process::id(),
+        unix_epoch_nanos(),
         sanitize_bundle_component(commit)
     );
     run_git_status(repo_root, &["update-ref", &temp_ref, commit])
         .with_context(|| format!("create temporary bundle ref {temp_ref}"))?;
-    let status = std::process::Command::new("git")
+    let bundle_result = std::process::Command::new("git")
         .arg("-C")
         .arg(repo_root)
         .arg("bundle")
@@ -3222,8 +4382,11 @@ fn create_git_bundle(repo_root: &Path, bundle_path: &Path, commit: &str) -> Resu
         .arg(bundle_path)
         .arg(&temp_ref)
         .status()
-        .with_context(|| format!("spawn git bundle in {}", repo_root.display()))?;
-    let _ = run_git_status(repo_root, &["update-ref", "-d", &temp_ref]);
+        .with_context(|| format!("spawn git bundle in {}", repo_root.display()));
+    let cleanup_result = run_git_status(repo_root, &["update-ref", "-d", &temp_ref, commit])
+        .with_context(|| format!("delete temporary bundle ref {temp_ref}"));
+    let status = bundle_result?;
+    cleanup_result?;
     if !status.success() {
         bail!(
             "git bundle create {} {} failed with status {}",
@@ -3252,42 +4415,40 @@ fn run_git_status(repo_root: &Path, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn submodule_paths_at_commit(repo_root: &Path, target_commit: &str) -> Result<Vec<String>> {
-    let Some(gitmodules) = git_stdout(
-        repo_root,
-        &["show", &format!("{target_commit}:.gitmodules")],
-    ) else {
-        return Ok(Vec::new());
-    };
-    let paths = gitmodules
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("path").map(str::trim))
-        .filter_map(|line| line.strip_prefix('=').map(str::trim))
-        .filter(|path| !path.is_empty())
-        .map(ToOwned::to_owned)
-        .collect();
-    Ok(paths)
-}
-
-fn gitlink_commit_at_ref(repo_root: &Path, target_ref: &str, path: &str) -> Result<Option<String>> {
+fn gitlinks_at_commit(repo_root: &Path, target_ref: &str) -> Result<Vec<(String, String)>> {
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["ls-tree", target_ref, "--", path])
+        .args(["ls-tree", "-r", "-z", target_ref])
         .output()
-        .with_context(|| format!("git ls-tree {target_ref} -- {path}"))?;
+        .with_context(|| format!("git ls-tree -r -z {target_ref}"))?;
     if !output.status.success() {
         bail!(
-            "git ls-tree {target_ref} -- {path} failed: {}",
+            "git ls-tree -r -z {target_ref} failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut parts = stdout.split_whitespace();
-    match (parts.next(), parts.next(), parts.next()) {
-        (Some("160000"), Some("commit"), Some(commit)) => Ok(Some(commit.to_string())),
-        _ => Ok(None),
+
+    let mut gitlinks = Vec::new();
+    for entry in output.stdout.split(|byte| *byte == 0).filter(|entry| !entry.is_empty()) {
+        let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
+            bail!("malformed git ls-tree entry without path separator");
+        };
+        let metadata =
+            std::str::from_utf8(&entry[..tab]).context("git ls-tree metadata is not UTF-8")?;
+        let mut fields = metadata.split_whitespace();
+        let (Some(mode), Some(kind), Some(commit), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            bail!("malformed git ls-tree metadata {metadata:?}");
+        };
+        if mode == "160000" && kind == "commit" {
+            let path = std::str::from_utf8(&entry[tab + 1..])
+                .context("submodule path in git tree is not UTF-8")?;
+            gitlinks.push((path.to_string(), commit.to_string()));
+        }
     }
+    Ok(gitlinks)
 }
 
 fn git_commit_exists(repo_root: &Path, commit: &str) -> Result<bool> {
@@ -3342,15 +4503,63 @@ fn starting_point_materialization_key(input: StartingPointMaterializationKeyInpu
     hasher.update(b"\nrecipe=\n");
     hasher.update(input.recipe_bytes);
 
-    let derived_stage = derived_starting_point_stage_with_host_files(
+    let mut derived_stage = derived_starting_point_stage_with_host_files(
         input.recipe,
         input.mode,
         input.target_ref,
         input.additional_host_files.to_vec(),
     );
+    let host_files = std::mem::take(&mut derived_stage.host_files);
     if let Ok(stage_toml) = toml::to_string(&derived_stage) {
         hasher.update(b"\nderived-stage=\n");
         hasher.update(stage_toml.as_bytes());
+    }
+
+    // Match the recipe driver's cache identity: host paths and mtimes are
+    // transport details. The logical destination and transfer semantics are
+    // stable, while content-mode carriers additionally contribute their bytes.
+    hasher.update(b"\nhost-files=\n");
+    for host_file in host_files {
+        for field in [
+            host_file.dest.as_bytes(),
+            host_file.mode.as_bytes(),
+            if host_file.strip {
+                b"strip"
+            } else {
+                b"no-strip"
+            },
+            if host_file.optional {
+                b"optional"
+            } else {
+                b"required"
+            },
+            match host_file.cache_key {
+                HostFileCacheKeyMode::Content => b"content",
+                HostFileCacheKeyMode::Metadata => b"metadata",
+            },
+        ] {
+            hasher.update((field.len() as u64).to_le_bytes());
+            hasher.update(field);
+        }
+        match host_file.cache_key {
+            HostFileCacheKeyMode::Content => {
+                let source = Path::new(&host_file.source);
+                let resolved = if source.is_absolute() {
+                    source.to_path_buf()
+                } else {
+                    input.recipe_root.join(source)
+                };
+                match std::fs::read(resolved) {
+                    Ok(bytes) => {
+                        hasher.update((bytes.len() as u64).to_le_bytes());
+                        hasher.update(bytes);
+                    }
+                    Err(_) => hasher.update(b"<unreadable>"),
+                }
+            }
+            HostFileCacheKeyMode::Metadata => hasher.update(b"<metadata-only>"),
+        }
+        hasher.update(b"\n");
     }
 
     for rel in [
@@ -3603,7 +4812,9 @@ tags = ["latest"]
     }
 
     fn write_m66_log(name: &str, body: impl AsRef<str>) -> PathBuf {
-        let dir = PathBuf::from("target/test-logs/ah-cli-vm-recipe");
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("target/test-logs/ah-cli-vm-recipe");
         std::fs::create_dir_all(&dir).expect("create M66 recipe test log dir");
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3626,6 +4837,94 @@ tags = ["latest"]
     fn m66_log_context(log_path: &Path) -> String {
         let bytes = std::fs::metadata(log_path).map(|metadata| metadata.len()).unwrap_or(0);
         format!("log={} ({bytes} bytes)", log_path.display())
+    }
+
+    fn lineage_test_record(
+        artifact_identity: &str,
+        layer: u8,
+        parent_artifact_identity: Option<&str>,
+        recipe_cache_key: Option<&str>,
+        artifact_kind: StartingPointArtifactKind,
+        environment: &StartingPointExecutionEnvironment,
+        architecture: &StartingPointArchitecture,
+    ) -> StartingPointRecord {
+        let provider_ref = ProviderNativeArtifactRef {
+            provider: "qemu".to_string(),
+            reference: format!("image-{artifact_identity}"),
+            metadata: BTreeMap::from([("layer".to_string(), layer.to_string())]),
+        };
+        StartingPointRecord {
+            id: format!("record-{artifact_identity}"),
+            kind: "clean-build".to_string(),
+            repo_url: "https://example.invalid/repo.git".to_string(),
+            base_commit: "1111111111111111111111111111111111111111".to_string(),
+            working_copy_patch: None,
+            storage_json: serde_json::json!({"layer": layer}).to_string(),
+            created_at: "2026-07-13T00:00:00Z".to_string(),
+            disk_usage_bytes: 1,
+            creation_duration_ms: 1,
+            status: "active".to_string(),
+            tombstoned_at: None,
+            updated_at: "2026-07-13T00:00:00Z".to_string(),
+            last_used_at: None,
+            use_count: 0,
+            artifact_json: None,
+            artifact_kind: Some(artifact_kind.as_str().to_string()),
+            artifact_identity: Some(artifact_identity.to_string()),
+            parent_artifact_identity: parent_artifact_identity.map(str::to_string),
+            recipe_cache_key: recipe_cache_key.map(str::to_string),
+            resolved_source_commit: Some("1111111111111111111111111111111111111111".to_string()),
+            source_ref: Some("refs/heads/main".to_string()),
+            execution_environment_json: Some(serde_json::to_string(environment).unwrap()),
+            architecture_json: Some(serde_json::to_string(architecture).unwrap()),
+            provider_artifact_ref_json: Some(serde_json::to_string(&provider_ref).unwrap()),
+            artifact_size_bytes: Some(1),
+            artifact_build_duration_ms: Some(1),
+            artifact_created_at: Some("2026-07-13T00:00:00Z".to_string()),
+            artifact_last_used_at: None,
+            artifact_use_count: Some(0),
+            retention_class: Some("cache".to_string()),
+        }
+    }
+
+    struct DockerTestImageGuard {
+        runtime_bin: String,
+        repository_marker: String,
+        log_path: PathBuf,
+    }
+
+    impl Drop for DockerTestImageGuard {
+        fn drop(&mut self) {
+            let output = std::process::Command::new(&self.runtime_bin)
+                .args(["image", "ls", "--format", "{{.Repository}}:{{.Tag}}"])
+                .output();
+            let Ok(output) = output else {
+                append_m66_log(
+                    &self.log_path,
+                    format!("image_cleanup=failed-to-run-{}", self.runtime_bin),
+                );
+                return;
+            };
+            let refs = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter(|image| image.contains(&self.repository_marker))
+                .map(ToOwned::to_owned)
+                .collect::<Vec<_>>();
+            if refs.is_empty() {
+                append_m66_log(&self.log_path, "image_cleanup=no-matching-images");
+                return;
+            }
+            let status = std::process::Command::new(&self.runtime_bin)
+                .args(["image", "rm", "--force"])
+                .args(&refs)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            append_m66_log(
+                &self.log_path,
+                format!("image_cleanup_refs={refs:?} status={status:?}"),
+            );
+        }
     }
 
     const LIVE_QEMU_IMAGE_SKIP_REASON: &str = "live Linux QEMU starting-point validation requires \
@@ -4406,6 +5705,645 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
     }
 
     #[test]
+    fn starting_point_git_source_identity_separates_commits_and_gitlinks() {
+        let log_path = write_m66_log(
+            "starting_point_git_source_identity_separates_commits_and_gitlinks",
+            "validating canonical Git source identities\n",
+        );
+        let first = starting_point_git_source_identity(
+            "1111111111111111111111111111111111111111",
+            &[(
+                "platform".to_string(),
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            )],
+        );
+        let different_commit = starting_point_git_source_identity(
+            "2222222222222222222222222222222222222222",
+            &[(
+                "platform".to_string(),
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            )],
+        );
+        let different_gitlink = starting_point_git_source_identity(
+            "1111111111111111111111111111111111111111",
+            &[(
+                "platform".to_string(),
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+            )],
+        );
+        append_m66_log(
+            &log_path,
+            format!(
+                "first={first}\ndifferent_commit={different_commit}\n\
+                 different_gitlink={different_gitlink}"
+            ),
+        );
+
+        assert_eq!(first.len(), 64, "{}", m66_log_context(&log_path));
+        assert_ne!(first, different_commit, "{}", m66_log_context(&log_path));
+        assert_ne!(first, different_gitlink, "{}", m66_log_context(&log_path));
+        assert_ne!(
+            different_commit,
+            different_gitlink,
+            "{}",
+            m66_log_context(&log_path)
+        );
+    }
+
+    #[test]
+    fn layer3_lineage_identity_rejects_missing_records_cycles_and_selector_mismatches() {
+        let artifact_kind = StartingPointArtifactKind::LocalVmImage;
+        let environment = StartingPointExecutionEnvironment {
+            kind: StartingPointExecutionEnvironmentKind::LocalVm,
+            name: "qemu".to_string(),
+        };
+        let architecture = StartingPointArchitecture {
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            variant: None,
+        };
+        let log_path = write_m66_log(
+            "layer3_lineage_identity_rejects_missing_records_cycles_and_selector_mismatches",
+            "checking fail-closed Layer-3 lineage traversal\n",
+        );
+        let candidate = Layer4ParentCandidate {
+            record_id: "candidate".to_string(),
+            record_kind: "clean-build".to_string(),
+            artifact_identity: "layer4-candidate".to_string(),
+            parent_artifact_identity: Some("layer3-valid".to_string()),
+            provider_reference: "layer4-image".to_string(),
+            resolved_source_commit: "1111111111111111111111111111111111111111".to_string(),
+            recipe_cache_key: Some("layer4-key".to_string()),
+            layer3_lineage_identity: None,
+            created_at: "2026-07-13T00:00:00Z".to_string(),
+        };
+        let valid_layer3 = lineage_test_record(
+            "layer3-valid",
+            3,
+            None,
+            Some("layer3-key"),
+            artifact_kind,
+            &environment,
+            &architecture,
+        );
+        let valid_records = BTreeMap::from([("layer3-valid".to_string(), &valid_layer3)]);
+        assert_eq!(
+            layer3_lineage_identity(
+                &candidate,
+                &valid_records,
+                artifact_kind,
+                &environment,
+                &architecture,
+            )
+            .map(|identity| identity.recipe_cache_key),
+            Some("layer3-key".to_string()),
+            "{}",
+            m66_log_context(&log_path)
+        );
+
+        assert_eq!(
+            layer3_lineage_identity(
+                &candidate,
+                &BTreeMap::new(),
+                artifact_kind,
+                &environment,
+                &architecture,
+            ),
+            None,
+            "missing parent record must fail closed; {}",
+            m66_log_context(&log_path)
+        );
+
+        let layer4_a = lineage_test_record(
+            "layer4-a",
+            4,
+            Some("layer4-b"),
+            Some("a-key"),
+            artifact_kind,
+            &environment,
+            &architecture,
+        );
+        let layer4_b = lineage_test_record(
+            "layer4-b",
+            4,
+            Some("layer4-a"),
+            Some("b-key"),
+            artifact_kind,
+            &environment,
+            &architecture,
+        );
+        let cyclic_records = BTreeMap::from([
+            ("layer4-a".to_string(), &layer4_a),
+            ("layer4-b".to_string(), &layer4_b),
+        ]);
+        let cyclic_candidate = Layer4ParentCandidate {
+            parent_artifact_identity: Some("layer4-a".to_string()),
+            ..candidate.clone()
+        };
+        assert_eq!(
+            layer3_lineage_identity(
+                &cyclic_candidate,
+                &cyclic_records,
+                artifact_kind,
+                &environment,
+                &architecture,
+            ),
+            None,
+            "cyclic lineage must fail closed; {}",
+            m66_log_context(&log_path)
+        );
+
+        let wrong_architecture = StartingPointArchitecture {
+            arch: "aarch64".to_string(),
+            ..architecture.clone()
+        };
+        let wrong_selector_layer3 = lineage_test_record(
+            "layer3-valid",
+            3,
+            None,
+            Some("layer3-key"),
+            artifact_kind,
+            &environment,
+            &wrong_architecture,
+        );
+        let wrong_selector_records =
+            BTreeMap::from([("layer3-valid".to_string(), &wrong_selector_layer3)]);
+        assert_eq!(
+            layer3_lineage_identity(
+                &candidate,
+                &wrong_selector_records,
+                artifact_kind,
+                &environment,
+                &architecture,
+            ),
+            None,
+            "cross-architecture lineage must fail closed; {}",
+            m66_log_context(&log_path)
+        );
+        append_m66_log(
+            &log_path,
+            "valid=true\nmissing=false\ncycle=false\nselector=false",
+        );
+    }
+
+    #[test]
+    fn starting_point_git_bundle_plan_hashes_colliding_sanitized_submodule_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        run_git_for_test(root, &["init", "--quiet"]);
+        run_git_for_test(root, &["config", "user.email", "ah-test@example.invalid"]);
+        run_git_for_test(root, &["config", "user.name", "ah-test"]);
+        write_file(&root.join("tracked.txt"), "root\n");
+        run_git_for_test(root, &["add", "tracked.txt"]);
+        run_git_for_test(root, &["commit", "--quiet", "-m", "root"]);
+        let submodule_commit = run_git_for_test(root, &["rev-parse", "HEAD"]);
+        let log_path = write_m66_log(
+            "starting_point_git_bundle_plan_hashes_colliding_sanitized_submodule_names",
+            format!(
+                "root={}\nsubmodule_commit={submodule_commit}\n",
+                root.display()
+            ),
+        );
+
+        let nested_cacheinfo = format!("160000,{submodule_commit},platform/a");
+        run_git_for_test(
+            root,
+            &["update-index", "--add", "--cacheinfo", &nested_cacheinfo],
+        );
+        run_git_for_test(root, &["commit", "--quiet", "-m", "nested gitlink"]);
+        let nested_commit = run_git_for_test(root, &["rev-parse", "HEAD"]);
+        let nested_plan =
+            plan_starting_point_git_bundles(root, &nested_commit).unwrap_or_else(|error| {
+                panic!("nested submodule path must remain supported: {error:#}")
+            });
+        assert_eq!(
+            nested_plan.submodules[0].relative_path,
+            PathBuf::from("platform/a"),
+            "{}",
+            m66_log_context(&log_path)
+        );
+
+        let colliding_cacheinfo = format!("160000,{submodule_commit},platform-a");
+        run_git_for_test(
+            root,
+            &["update-index", "--add", "--cacheinfo", &colliding_cacheinfo],
+        );
+        run_git_for_test(root, &["commit", "--quiet", "-m", "colliding gitlinks"]);
+        let colliding_commit = run_git_for_test(root, &["rev-parse", "HEAD"]);
+        let colliding_plan = plan_starting_point_git_bundles(root, &colliding_commit)
+            .unwrap_or_else(|error| {
+                panic!("both valid submodule paths must be accepted: {error:#}")
+            });
+        let carriers = colliding_plan
+            .submodules
+            .iter()
+            .map(|submodule| {
+                assert!(
+                    submodule.bundle_name.len() <= 96,
+                    "hashed carrier name must remain well below NAME_MAX: {}; {}",
+                    submodule.bundle_name,
+                    m66_log_context(&log_path)
+                );
+                (submodule.path.as_str(), submodule.bundle_name.as_str())
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(carriers.len(), 2, "{}", m66_log_context(&log_path));
+        assert_ne!(
+            carriers.get("platform/a"),
+            carriers.get("platform-a"),
+            "length-delimited raw paths must have distinct carrier names; {}",
+            m66_log_context(&log_path)
+        );
+        append_m66_log(
+            &log_path,
+            format!(
+                "nested_commit={nested_commit}\ncolliding_commit={colliding_commit}\ncarriers={carriers:?}"
+            ),
+        );
+    }
+
+    #[test]
+    fn starting_point_git_bundle_plan_rejects_plumbing_created_path_escape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        run_git_for_test(root, &["init", "--quiet"]);
+        run_git_for_test(root, &["config", "user.email", "ah-test@example.invalid"]);
+        run_git_for_test(root, &["config", "user.name", "ah-test"]);
+        write_file(&root.join("tracked.txt"), "root\n");
+        run_git_for_test(root, &["add", "tracked.txt"]);
+        run_git_for_test(root, &["commit", "--quiet", "-m", "root"]);
+        let gitlink_commit = run_git_for_test(root, &["rev-parse", "HEAD"]);
+        let log_path = write_m66_log(
+            "starting_point_git_bundle_plan_rejects_plumbing_created_path_escape",
+            format!("root={}\ngitlink_commit={gitlink_commit}\n", root.display()),
+        );
+
+        for malicious_path in [".", ".."] {
+            let mut child = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["mktree", "-z", "--missing"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn git mktree path-escape fixture");
+            child
+                .stdin
+                .as_mut()
+                .expect("mktree stdin")
+                .write_all(format!("160000 commit {gitlink_commit}\t{malicious_path}\0").as_bytes())
+                .expect("write malicious mktree entry");
+            let output = child.wait_with_output().expect("wait for git mktree");
+            assert!(
+                output.status.success(),
+                "fixture must prove git mktree accepts {malicious_path:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let tree = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let commit = run_git_for_test(
+                root,
+                &["commit-tree", &tree, "-m", "malicious gitlink tree"],
+            );
+            let error = plan_starting_point_git_bundles(root, &commit)
+                .expect_err("plumbing-created path escape must be rejected before host join");
+            append_m66_log(
+                &log_path,
+                format!("path={malicious_path:?} tree={tree} commit={commit} error={error:#}"),
+            );
+            assert!(
+                format!("{error:#}").contains("unsafe submodule path"),
+                "unexpected path validation error: {error:#}; {}",
+                m66_log_context(&log_path)
+            );
+        }
+
+        for ambiguous_path in [
+            "nested/./module",
+            "nested/../module",
+            "nested\\module",
+            "C:/module",
+        ] {
+            let error = validate_starting_point_submodule_path(root, ambiguous_path)
+                .expect_err("ambiguous cross-platform path must be rejected");
+            append_m66_log(
+                &log_path,
+                format!("path={ambiguous_path:?} error={error:#}"),
+            );
+        }
+    }
+
+    #[test]
+    fn starting_point_git_bundle_cache_rebuilds_corrupt_and_missing_carriers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        let submodule = root.join("platform");
+        std::fs::create_dir_all(&submodule).unwrap();
+        run_git_for_test(&submodule, &["init", "--quiet"]);
+        run_git_for_test(
+            &submodule,
+            &["config", "user.email", "ah-test@example.invalid"],
+        );
+        run_git_for_test(&submodule, &["config", "user.name", "ah-test"]);
+        write_file(&submodule.join("platform.txt"), "platform\n");
+        run_git_for_test(&submodule, &["add", "platform.txt"]);
+        run_git_for_test(&submodule, &["commit", "--quiet", "-m", "platform"]);
+        let submodule_commit = run_git_for_test(&submodule, &["rev-parse", "HEAD"]);
+
+        run_git_for_test(&root, &["init", "--quiet"]);
+        run_git_for_test(&root, &["config", "user.email", "ah-test@example.invalid"]);
+        run_git_for_test(&root, &["config", "user.name", "ah-test"]);
+        write_file(&root.join("tracked.txt"), "parent\n");
+        run_git_for_test(&root, &["add", "tracked.txt"]);
+        run_git_for_test(&root, &["commit", "--quiet", "-m", "parent"]);
+        write_file(
+            &root.join(".gitmodules"),
+            "[submodule \"platform\"]\n\tpath = platform\n\turl = ./platform\n",
+        );
+        run_git_for_test(&root, &["add", ".gitmodules"]);
+        let cacheinfo = format!("160000,{submodule_commit},platform");
+        run_git_for_test(&root, &["update-index", "--add", "--cacheinfo", &cacheinfo]);
+        run_git_for_test(&root, &["commit", "--quiet", "-m", "root"]);
+        let commit = run_git_for_test(&root, &["rev-parse", "HEAD"]);
+        let plan = plan_starting_point_git_bundles(&root, &commit).unwrap();
+        let log_path = write_m66_log(
+            "starting_point_git_bundle_cache_rebuilds_corrupt_and_missing_carriers",
+            format!(
+                "root={}\ncommit={commit}\nsubmodule_commit={submodule_commit}\n\
+                 source_identity={}\n",
+                root.display(),
+                plan.source_identity
+            ),
+        );
+
+        materialize_starting_point_git_bundles(&plan).unwrap();
+        let bundle_root = plan.bundle_root();
+        let submodule_bundle = bundle_root.join(&plan.submodules[0].bundle_name);
+        write_file(&bundle_root.join("superproject.bundle"), "corrupt bundle\n");
+        std::fs::remove_file(&submodule_bundle).unwrap();
+        append_m66_log(
+            &log_path,
+            "corrupted=superproject.bundle\nremoved=submodule bundle",
+        );
+
+        materialize_starting_point_git_bundles(&plan).unwrap();
+        validate_starting_point_git_bundles(&plan, &bundle_root).unwrap_or_else(|error| {
+            panic!(
+                "rebuilt carriers must validate: {error:#}; {}",
+                m66_log_context(&log_path)
+            )
+        });
+        assert!(submodule_bundle.is_file(), "{}", m66_log_context(&log_path));
+        assert_ne!(
+            std::fs::read(bundle_root.join("superproject.bundle")).unwrap(),
+            b"corrupt bundle\n",
+            "{}",
+            m66_log_context(&log_path)
+        );
+        append_m66_log(&log_path, "rebuilt_and_verified=true");
+
+        let parent_commit = run_git_for_test(&root, &["rev-parse", &format!("{commit}^")]);
+        let thin_bundle = tmp.path().join("thin-superproject.bundle");
+        let excluded_parent = format!("^{parent_commit}");
+        run_git_for_test(
+            &root,
+            &[
+                "bundle",
+                "create",
+                thin_bundle.to_str().unwrap(),
+                "HEAD",
+                &excluded_parent,
+            ],
+        );
+        std::fs::copy(&thin_bundle, bundle_root.join("superproject.bundle")).unwrap();
+        let thin_error = validate_starting_point_git_bundles(&plan, &bundle_root)
+            .expect_err("thin carrier with host-only prerequisites must be rejected");
+        append_m66_log(&log_path, format!("thin_bundle_error={thin_error:#}"));
+        materialize_starting_point_git_bundles(&plan).unwrap();
+        validate_starting_point_git_bundles(&plan, &bundle_root).unwrap_or_else(|error| {
+            panic!(
+                "thin carrier must be rebuilt as self-contained: {error:#}; {}",
+                m66_log_context(&log_path)
+            )
+        });
+        append_m66_log(&log_path, "thin_bundle_rebuilt_and_verified=true");
+    }
+
+    #[test]
+    fn starting_point_git_bundle_verification_is_host_independent_for_sha256() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("sha256-repo");
+        std::fs::create_dir_all(&root).unwrap();
+        run_git_for_test(&root, &["init", "--quiet", "--object-format=sha256"]);
+        run_git_for_test(&root, &["config", "user.email", "ah-test@example.invalid"]);
+        run_git_for_test(&root, &["config", "user.name", "ah-test"]);
+        write_file(&root.join("tracked.txt"), "sha256 carrier\n");
+        run_git_for_test(&root, &["add", "tracked.txt"]);
+        run_git_for_test(&root, &["commit", "--quiet", "-m", "sha256 carrier"]);
+        let commit = run_git_for_test(&root, &["rev-parse", "HEAD"]);
+        let plan = plan_starting_point_git_bundles(&root, &commit).unwrap();
+        let log_path = write_m66_log(
+            "starting_point_git_bundle_verification_is_host_independent_for_sha256",
+            format!(
+                "root={}\ncommit={commit}\nsource_identity={}\n",
+                root.display(),
+                plan.source_identity
+            ),
+        );
+
+        assert_eq!(
+            git_object_format_for_oid(&commit).unwrap(),
+            "sha256",
+            "{}",
+            m66_log_context(&log_path)
+        );
+        materialize_starting_point_git_bundles(&plan).unwrap();
+        std::fs::remove_dir_all(root.join(".git")).unwrap();
+        validate_starting_point_git_bundles(&plan, &plan.bundle_root()).unwrap_or_else(|error| {
+            panic!(
+                "self-contained SHA-256 carriers must verify without host objects: {error:#}; {}",
+                m66_log_context(&log_path)
+            )
+        });
+        assert!(
+            git_object_format_for_oid("not-an-object-id").is_err(),
+            "malformed object IDs must fail closed; {}",
+            m66_log_context(&log_path)
+        );
+        append_m66_log(&log_path, "host_repository_removed=true\nvalidated=true");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn starting_point_git_bundle_cache_rejects_symlink_and_file_type_attacks() {
+        use std::os::unix::fs::{MetadataExt as _, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        run_git_for_test(&root, &["init", "--quiet"]);
+        run_git_for_test(&root, &["config", "user.email", "ah-test@example.invalid"]);
+        run_git_for_test(&root, &["config", "user.name", "ah-test"]);
+        write_file(&root.join("tracked.txt"), "root\n");
+        run_git_for_test(&root, &["add", "tracked.txt"]);
+        run_git_for_test(&root, &["commit", "--quiet", "-m", "root"]);
+        let commit = run_git_for_test(&root, &["rev-parse", "HEAD"]);
+        let plan = plan_starting_point_git_bundles(&root, &commit).unwrap();
+        let log_path = write_m66_log(
+            "starting_point_git_bundle_cache_rejects_symlink_and_file_type_attacks",
+            format!(
+                "root={}\ncommit={commit}\nsource_identity={}\n",
+                root.display(),
+                plan.source_identity
+            ),
+        );
+
+        drop(materialize_starting_point_git_bundles(&plan).unwrap());
+        let bundle_root = plan.bundle_root();
+        let external_bundle_root = tmp.path().join("external-valid-cache");
+        std::fs::rename(&bundle_root, &external_bundle_root).unwrap();
+        symlink(&external_bundle_root, &bundle_root).unwrap();
+        drop(materialize_starting_point_git_bundles(&plan).unwrap());
+        assert!(
+            std::fs::symlink_metadata(&bundle_root).unwrap().file_type().is_dir(),
+            "stable cache root symlink must be replaced with a real directory; {}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            external_bundle_root.join("superproject.bundle").is_file(),
+            "removing a poisoned cache symlink must not traverse into its target; {}",
+            m66_log_context(&log_path)
+        );
+
+        let external_manifest = tmp.path().join("external-manifest.tsv");
+        std::fs::write(&external_manifest, plan.manifest.as_bytes()).unwrap();
+        std::fs::remove_file(bundle_root.join("manifest.tsv")).unwrap();
+        symlink(&external_manifest, bundle_root.join("manifest.tsv")).unwrap();
+        drop(materialize_starting_point_git_bundles(&plan).unwrap());
+        assert!(
+            std::fs::symlink_metadata(bundle_root.join("manifest.tsv"))
+                .unwrap()
+                .file_type()
+                .is_file(),
+            "manifest symlink must be rejected even when its target has expected bytes; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            std::fs::read(&external_manifest).unwrap(),
+            plan.manifest.as_bytes(),
+            "cache repair must not modify an external symlink target; {}",
+            m66_log_context(&log_path)
+        );
+
+        let external_temp_target = tmp.path().join("external-temp-target");
+        std::fs::create_dir(&external_temp_target).unwrap();
+        let stale_temp = bundle_root
+            .parent()
+            .unwrap()
+            .join(format!(".{}.attacker.tmp", plan.source_identity));
+        symlink(&external_temp_target, &stale_temp).unwrap();
+        drop(materialize_starting_point_git_bundles(&plan).unwrap());
+        assert!(
+            std::fs::symlink_metadata(&stale_temp).is_err(),
+            "stale temporary symlink must be removed; {}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            external_temp_target.is_dir(),
+            "stale cleanup must not traverse a symlink target; {}",
+            m66_log_context(&log_path)
+        );
+
+        let lock_path =
+            bundle_root.parent().unwrap().join(format!("{}.lock", plan.source_identity));
+        let lock_before = std::fs::metadata(&lock_path).unwrap();
+        let first_host_files = materialize_starting_point_git_bundles(&plan).unwrap();
+        let second_started = Instant::now();
+        let second_host_files = materialize_starting_point_git_bundles(&plan).unwrap();
+        let second_elapsed = second_started.elapsed();
+        let carrier_paths = |host_files: &[StageHostFile]| {
+            host_files
+                .iter()
+                .map(|host_file| (host_file.source.clone(), host_file.dest.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            carrier_paths(&first_host_files),
+            carrier_paths(&second_host_files),
+            "same-identity callers must reuse the published carrier paths; {}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            second_elapsed < Duration::from_secs(2),
+            "a completed materialization result must not retain the cache lock; elapsed={second_elapsed:?}; {}",
+            m66_log_context(&log_path)
+        );
+        let contender =
+            std::fs::OpenOptions::new().read(true).write(true).open(&lock_path).unwrap();
+        contender.try_lock_exclusive().unwrap_or_else(|error| {
+            panic!(
+                "carrier lock must release before the caller consumes host files: {error}; {}",
+                m66_log_context(&log_path)
+            )
+        });
+        FileExt::unlock(&contender).unwrap();
+        let lock_after = std::fs::metadata(&lock_path).unwrap();
+        assert_eq!(
+            (lock_before.dev(), lock_before.ino()),
+            (lock_after.dev(), lock_after.ino()),
+            "advisory lock inode must persist across cache operations; {}",
+            m66_log_context(&log_path)
+        );
+
+        std::fs::remove_file(&lock_path).unwrap();
+        let lock_victim = tmp.path().join("lock-victim");
+        std::fs::write(&lock_victim, b"must remain untouched\n").unwrap();
+        symlink(&lock_victim, &lock_path).unwrap();
+        let error = match materialize_starting_point_git_bundles(&plan) {
+            Ok(_) => panic!(
+                "bundle lock symlink must be rejected; {}",
+                m66_log_context(&log_path)
+            ),
+            Err(error) => error,
+        };
+        assert_eq!(
+            std::fs::read(&lock_victim).unwrap(),
+            b"must remain untouched\n",
+            "opening a lock must not follow an attacker-controlled symlink; {}",
+            m66_log_context(&log_path)
+        );
+
+        let parent_attack_repo = tmp.path().join("parent-attack-repo");
+        std::fs::create_dir(&parent_attack_repo).unwrap();
+        run_git_for_test(&parent_attack_repo, &["init", "--quiet"]);
+        run_git_for_test(
+            &parent_attack_repo,
+            &["config", "user.email", "ah-test@example.invalid"],
+        );
+        run_git_for_test(&parent_attack_repo, &["config", "user.name", "ah-test"]);
+        write_file(&parent_attack_repo.join("tracked.txt"), "root\n");
+        run_git_for_test(&parent_attack_repo, &["add", "tracked.txt"]);
+        run_git_for_test(&parent_attack_repo, &["commit", "--quiet", "-m", "root"]);
+        let parent_attack_commit = run_git_for_test(&parent_attack_repo, &["rev-parse", "HEAD"]);
+        let external_parent = tmp.path().join("external-cache-parent");
+        std::fs::create_dir(&external_parent).unwrap();
+        symlink(&external_parent, parent_attack_repo.join("target")).unwrap();
+        let parent_attack_plan =
+            plan_starting_point_git_bundles(&parent_attack_repo, &parent_attack_commit).unwrap();
+        let parent_error = materialize_starting_point_git_bundles(&parent_attack_plan)
+            .expect_err("symlinked bundle-cache parent must be rejected");
+        assert_eq!(
+            std::fs::read_dir(&external_parent).unwrap().count(),
+            0,
+            "bundle cache setup must not write through a symlinked parent; {}",
+            m66_log_context(&log_path)
+        );
+        append_m66_log(&log_path, format!("lock_symlink_error={error:#}\nPASSED"));
+        append_m66_log(&log_path, format!("parent_symlink_error={parent_error:#}"));
+    }
+
+    #[test]
+    #[serial_test::serial(starting_point_bundle_cache)]
     fn starting_point_git_bundle_preparation_is_concurrent_safe() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("repo");
@@ -4423,6 +6361,20 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
         run_git_for_test(&root, &["add", "."]);
         run_git_for_test(&root, &["commit", "--quiet", "-m", "bundle-race"]);
         let commit = run_git_for_test(&root, &["rev-parse", "HEAD"]);
+        let plan = plan_starting_point_git_bundles(&root, &commit).unwrap();
+        let log_path = write_m66_log(
+            "starting_point_git_bundle_preparation_is_concurrent_safe",
+            format!(
+                "root={}\ncommit={commit}\nsource_identity={}\n",
+                root.display(),
+                plan.source_identity
+            ),
+        );
+        std::fs::create_dir_all(plan.bundle_root()).unwrap();
+        write_file(
+            &plan.bundle_root().join("superproject.bundle"),
+            "partial bundle must never be consumed\n",
+        );
 
         let barrier = Arc::new(std::sync::Barrier::new(2));
         let mut handles = Vec::new();
@@ -4432,11 +6384,12 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
             let barrier = barrier.clone();
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
-                prepare_starting_point_git_bundles(&root, &commit, "racecommit")
-                    .map(|host_files| {
-                        host_files.into_iter().map(|host_file| host_file.source).collect::<Vec<_>>()
-                    })
-                    .map_err(|error| format!("{error:#}"))
+                let plan = plan_starting_point_git_bundles(&root, &commit)?;
+                let host_files = materialize_starting_point_git_bundles(&plan)?;
+                validate_starting_point_git_bundles(&plan, &plan.bundle_root())?;
+                Ok::<_, anyhow::Error>(
+                    host_files.iter().map(|host_file| host_file.source.clone()).collect::<Vec<_>>(),
+                )
             }));
         }
 
@@ -4446,7 +6399,12 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
                 handle
                     .join()
                     .expect("bundle preparation thread should not panic")
-                    .expect("concurrent bundle preparation should succeed"),
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "concurrent bundle preparation should succeed: {error:#}; {}",
+                            m66_log_context(&log_path)
+                        )
+                    }),
             );
         }
 
@@ -4455,16 +6413,33 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
             "concurrent callers must publish and reuse the same stable carrier paths"
         );
         assert!(
-            root.join(STARTING_POINT_BUNDLE_DIR)
-                .join("racecommit")
-                .join("superproject.bundle")
-                .is_file(),
-            "stable bundle directory should be published atomically"
+            plan.bundle_root().join("superproject.bundle").is_file(),
+            "stable bundle directory should be published atomically; {}",
+            m66_log_context(&log_path)
         );
+        let lock_path = plan
+            .bundle_root()
+            .parent()
+            .unwrap()
+            .join(format!("{}.lock", plan.source_identity));
+        let lock_file =
+            std::fs::OpenOptions::new().read(true).write(true).open(&lock_path).unwrap();
+        lock_file.try_lock_exclusive().unwrap_or_else(|error| {
+            panic!(
+                "bundle advisory lock must be released: {error}; {}",
+                m66_log_context(&log_path)
+            )
+        });
+        FileExt::unlock(&lock_file).unwrap();
         assert!(
-            !root.join(STARTING_POINT_BUNDLE_DIR).join("racecommit.lock").exists(),
-            "bundle lock directory should be released"
+            std::fs::read_dir(plan.bundle_root().parent().unwrap())
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .all(|entry| !entry.file_name().to_string_lossy().ends_with(".tmp")),
+            "atomic publication must leave no partial carrier directories; {}",
+            m66_log_context(&log_path)
         );
+        append_m66_log(&log_path, format!("sources={sources:?}\nvalidated=true"));
     }
 
     #[test]
@@ -4637,6 +6612,374 @@ tags = ["latest"]
     }
 
     #[test]
+    fn starting_point_dirty_payload_content_keys_exact_cache_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        prepare_image_backed_starting_point_project(
+            root,
+            ".ah/devcontainer-recipe.toml",
+            LINUX_DEVCONTAINER_RECIPE,
+        );
+        write_file(&root.join("deleted.txt"), "delete me\n");
+        std::fs::write(root.join("binary.dat"), [0_u8, 1, 2, 0, 255]).unwrap();
+        write_file(&root.join("executable.sh"), "#!/bin/sh\nexit 0\n");
+        write_file(&root.join(".gitignore"), "ignored-generated/\n");
+        write_file(
+            &root.join("ignored-generated").join("compiler-output"),
+            "ignored baseline\n",
+        );
+        run_git_for_test(root, &["add", "."]);
+        run_git_for_test(root, &["commit", "--quiet", "-m", "add delta fixtures"]);
+        let commit = run_git_for_test(root, &["rev-parse", "HEAD"]);
+        let log_path = write_m66_log(
+            "starting_point_dirty_payload_content_keys_exact_cache_identity",
+            format!("root={}\ncommit={commit}\n", root.display()),
+        );
+        let recipe_path = root.join(".ah").join("devcontainer-recipe.toml");
+        let recipe_bytes = std::fs::read(&recipe_path).expect("read recipe");
+        let recipe = Recipe::from_str(std::str::from_utf8(&recipe_bytes).unwrap()).unwrap();
+        let key_for_current_delta = || {
+            let mut host_files =
+                prepare_starting_point_git_bundles(root, &commit, &commit[..7]).unwrap();
+            host_files.extend(prepare_starting_point_dirty_delta(root, root, &commit).unwrap());
+            starting_point_materialization_key(StartingPointMaterializationKeyInput {
+                recipe_bytes: &recipe_bytes,
+                recipe: &recipe,
+                recipe_root: root,
+                mode: "dirty",
+                target_ref: &commit,
+                sha_output: &commit[..7],
+                layer3_fingerprint: Some("stable-layer3-identity"),
+                ah_digest: "stable-ah-digest",
+                additional_host_files: &host_files,
+            })
+        };
+        let clean_delta_key = key_for_current_delta();
+        let clean_delta_tag = starting_point_tag_suffix("dirty", &commit[..7], &clean_delta_key);
+        let repeated_key = key_for_current_delta();
+        let repeated_tag = starting_point_tag_suffix("dirty", &commit[..7], &repeated_key);
+        assert_eq!(
+            repeated_key,
+            clean_delta_key,
+            "identical dirty payloads must reuse one cache identity; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            repeated_tag,
+            clean_delta_tag,
+            "identical dirty payloads must reuse one image tag; log={}",
+            log_path.display()
+        );
+
+        write_file(
+            &root.join("ignored-generated").join("compiler-output"),
+            "ignored changed output\n",
+        );
+        let ignored_change_key = key_for_current_delta();
+        assert_eq!(
+            ignored_change_key,
+            clean_delta_key,
+            "ignored generated output must not affect dirty source identity; log={}",
+            log_path.display()
+        );
+
+        let mut relocated_host_files =
+            prepare_starting_point_git_bundles(root, &commit, &commit[..7]).unwrap();
+        relocated_host_files
+            .extend(prepare_starting_point_dirty_delta(root, root, &commit).unwrap());
+        let delta_host_file = relocated_host_files.last_mut().expect("dirty delta host file");
+        let original_source = root.join(&delta_host_file.source);
+        let relocated_source =
+            root.join(STARTING_POINT_GENERATED_DIR).join("relocated-identical-delta.json");
+        std::fs::copy(&original_source, &relocated_source)
+            .expect("relocate identical delta carrier");
+        delta_host_file.source = relocated_source
+            .strip_prefix(root)
+            .expect("relocated carrier below recipe root")
+            .display()
+            .to_string();
+        let relocated_carrier_key =
+            starting_point_materialization_key(StartingPointMaterializationKeyInput {
+                recipe_bytes: &recipe_bytes,
+                recipe: &recipe,
+                recipe_root: root,
+                mode: "dirty",
+                target_ref: &commit,
+                sha_output: &commit[..7],
+                layer3_fingerprint: Some("stable-layer3-identity"),
+                ah_digest: "stable-ah-digest",
+                additional_host_files: &relocated_host_files,
+            });
+        assert_eq!(
+            relocated_carrier_key,
+            clean_delta_key,
+            "carrier host path must not affect logical materialization identity; log={}",
+            log_path.display()
+        );
+
+        let assert_tracked_change_changes_identity = |case: &str, changed_key: &str| {
+            assert_ne!(
+                changed_key,
+                clean_delta_key,
+                "{case} must change the complete dirty materialization key; log={}",
+                log_path.display()
+            );
+            assert_ne!(
+                starting_point_tag_suffix("dirty", &commit[..7], changed_key),
+                clean_delta_tag,
+                "{case} must change the exact-cache image tag; log={}",
+                log_path.display()
+            );
+        };
+
+        write_file(&root.join("README.md"), "unstaged tracked payload\n");
+        let unstaged_key = key_for_current_delta();
+        assert_tracked_change_changes_identity("unstaged tracked content", &unstaged_key);
+        run_git_for_test(root, &["reset", "--hard", "HEAD"]);
+
+        write_file(&root.join("README.md"), "staged tracked payload\n");
+        run_git_for_test(root, &["add", "README.md"]);
+        let staged_key = key_for_current_delta();
+        assert_tracked_change_changes_identity("staged tracked content", &staged_key);
+        run_git_for_test(root, &["reset", "--hard", "HEAD"]);
+
+        std::fs::remove_file(root.join("deleted.txt")).unwrap();
+        let deleted_key = key_for_current_delta();
+        assert_tracked_change_changes_identity("tracked deletion", &deleted_key);
+        run_git_for_test(root, &["reset", "--hard", "HEAD"]);
+
+        std::fs::write(root.join("binary.dat"), [0_u8, 9, 8, 0, 255]).unwrap();
+        let binary_key = key_for_current_delta();
+        assert_tracked_change_changes_identity("tracked binary content", &binary_key);
+        run_git_for_test(root, &["reset", "--hard", "HEAD"]);
+
+        run_git_for_test(root, &["update-index", "--chmod=+x", "executable.sh"]);
+        let executable_key = key_for_current_delta();
+        assert_tracked_change_changes_identity("tracked executable bit", &executable_key);
+        run_git_for_test(root, &["reset", "--hard", "HEAD"]);
+
+        write_file(&root.join("untracked.txt"), "first untracked payload\n");
+        let untracked_key = key_for_current_delta();
+        assert_tracked_change_changes_identity("untracked file content", &untracked_key);
+        write_file(&root.join("untracked.txt"), "second untracked payload\n");
+        let changed_untracked_key = key_for_current_delta();
+        assert_ne!(
+            changed_untracked_key,
+            untracked_key,
+            "different untracked payloads must not alias; log={}",
+            log_path.display()
+        );
+        std::fs::remove_file(root.join("untracked.txt")).unwrap();
+
+        let symlink_blob = run_git_for_test(root, &["hash-object", "-w", "README.md"]);
+        let symlink_cacheinfo = format!("120000,{symlink_blob},tracked-link");
+        run_git_for_test(
+            root,
+            &["update-index", "--add", "--cacheinfo", &symlink_cacheinfo],
+        );
+        let symlink_key = key_for_current_delta();
+        assert_tracked_change_changes_identity("tracked symlink payload", &symlink_key);
+        run_git_for_test(root, &["reset", "--hard", "HEAD"]);
+
+        let gitlink_cacheinfo = format!("160000,{commit},vendor/submodule");
+        run_git_for_test(
+            root,
+            &["update-index", "--add", "--cacheinfo", &gitlink_cacheinfo],
+        );
+        let submodule_key = key_for_current_delta();
+        assert_tracked_change_changes_identity("staged submodule gitlink", &submodule_key);
+        run_git_for_test(root, &["reset", "--hard", "HEAD"]);
+
+        append_m66_log(
+            &log_path,
+            format!(
+                "clean={clean_delta_key}\nunstaged={unstaged_key}\nstaged={staged_key}\n\
+                 deleted={deleted_key}\nbinary={binary_key}\nexecutable={executable_key}\n\
+                 untracked={untracked_key}\nchanged_untracked={changed_untracked_key}\n\
+                 ignored_change={ignored_change_key}\nrelocated_carrier={relocated_carrier_key}\n\
+                 symlink={symlink_key}\nsubmodule={submodule_key}"
+            ),
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn e2e_dirty_starting_point_reuses_only_identical_materialization() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let ah_home = tempfile::tempdir().unwrap();
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _cache_env = EnvVarGuard::set_path("XDG_CACHE_HOME", &root.join("cache"));
+        let _layer3_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER3_ARTIFACT_RECORDING", "1");
+        let _layer4_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER4_ARTIFACT_RECORDING", "1");
+        let _layer3_recording_enabled = EnvVarGuard::remove("AH_LAYER3_ARTIFACT_RECORDING");
+        let _layer4_recording_enabled = EnvVarGuard::remove("AH_LAYER4_ARTIFACT_RECORDING");
+        let commit = prepare_image_backed_starting_point_project(
+            root,
+            ".ah/vm-recipe-linux.toml",
+            LINUX_VM_RECIPE,
+        );
+        let log_path = write_m66_log(
+            "e2e_dirty_starting_point_reuses_only_identical_materialization",
+            format!(
+                "root={}\nah_home={}\ncommit={commit}\n",
+                root.display(),
+                ah_home.path().display()
+            ),
+        );
+        let args = VmStartingPointArgs {
+            from_recipe: Some(root.join(".ah").join("vm-recipe-linux.toml")),
+            clean: false,
+            dirty: true,
+            r#ref: None,
+            backend: None,
+            rebuild: false,
+            dry_run: false,
+        };
+        let mock = Arc::new(MockOrchestrator::new());
+
+        write_file(&root.join("README.md"), "first dirty state\n");
+        let first = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("first dirty starting point");
+        append_m66_log(&log_path, format!("first_json={first}"));
+        append_m66_log(
+            &log_path,
+            format!(
+                "untracked_after_first={:?}",
+                git_stdout(root, &["ls-files", "--others", "--exclude-standard"])
+            ),
+        );
+        let first: serde_json::Value = serde_json::from_str(&first).expect("valid first JSON");
+        assert_eq!(first["mode"], "dirty", "{}", m66_log_context(&log_path));
+        assert_eq!(
+            first["build"]["status"],
+            "built",
+            "{}",
+            m66_log_context(&log_path)
+        );
+        let first_key = first["materialization_key"]
+            .as_str()
+            .expect("first materialization key")
+            .to_string();
+        let first_artifact = first["artifact"]["artifact_identity"]
+            .as_str()
+            .expect("first artifact identity")
+            .to_string();
+
+        let repeated = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("identical dirty starting point");
+        append_m66_log(&log_path, format!("repeated_json={repeated}"));
+        let repeated: serde_json::Value =
+            serde_json::from_str(&repeated).expect("valid repeated JSON");
+        assert_eq!(
+            repeated["build"]["status"],
+            "cache-hit",
+            "identical dirty materialization must use the recorded exact-key artifact; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(repeated["materialization_key"], first_key);
+        assert_eq!(repeated["artifact"]["artifact_identity"], first_artifact);
+        assert!(
+            repeated["build"]["stages"].as_array().expect("cache-hit stages").is_empty(),
+            "an exact dirty cache hit must execute no build stage; {}",
+            m66_log_context(&log_path)
+        );
+
+        write_file(&root.join("README.md"), "second dirty state\n");
+        let changed = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("changed dirty starting point");
+        append_m66_log(&log_path, format!("changed_json={changed}"));
+        let changed: serde_json::Value =
+            serde_json::from_str(&changed).expect("valid changed JSON");
+        assert_eq!(
+            changed["build"]["status"],
+            "built",
+            "a changed tracked delta must not reuse the prior dirty artifact; {}",
+            m66_log_context(&log_path)
+        );
+        assert_ne!(changed["materialization_key"], first_key);
+        assert_ne!(changed["artifact"]["artifact_identity"], first_artifact);
+        let changed_key = changed["materialization_key"]
+            .as_str()
+            .expect("changed materialization key")
+            .to_string();
+        let changed_artifact = changed["artifact"]["artifact_identity"]
+            .as_str()
+            .expect("changed artifact identity")
+            .to_string();
+
+        let changed_repeated = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("repeated changed dirty starting point");
+        append_m66_log(
+            &log_path,
+            format!("changed_repeated_json={changed_repeated}"),
+        );
+        let changed_repeated: serde_json::Value =
+            serde_json::from_str(&changed_repeated).expect("valid changed repeat JSON");
+        assert_eq!(changed_repeated["build"]["status"], "cache-hit");
+        assert_eq!(changed_repeated["materialization_key"], changed_key);
+        assert_eq!(
+            changed_repeated["artifact"]["artifact_identity"],
+            changed_artifact
+        );
+
+        let changed_image = changed_repeated["build"]["image"]
+            .as_str()
+            .expect("changed exact-cache image")
+            .to_string();
+        mock.mark_image_missing(&changed_image);
+        let create_count_before_stale =
+            mock.calls().iter().filter(|call| call.as_str() == "create_vm").count();
+        let stale_rebuilt = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("stale exact dirty starting point should rebuild");
+        append_m66_log(&log_path, format!("stale_rebuilt_json={stale_rebuilt}"));
+        let stale_rebuilt: serde_json::Value =
+            serde_json::from_str(&stale_rebuilt).expect("valid stale rebuild JSON");
+        assert_eq!(
+            stale_rebuilt["build"]["status"],
+            "built",
+            "a missing provider image must not be returned as an exact dirty cache hit; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            stale_rebuilt["parent_layer"]["kind"],
+            "layer3-project-image",
+            "dirty artifacts are exact-cache candidates, never incremental rebuild parents; {}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            stale_rebuilt["build"]["stages"]
+                .as_array()
+                .is_some_and(|stages| !stages.is_empty()),
+            "stale exact dirty artifacts must execute the Layer-4 build stage; {}",
+            m66_log_context(&log_path)
+        );
+        let calls_after_stale = mock.calls();
+        assert!(
+            calls_after_stale
+                .iter()
+                .any(|call| call == &format!("image_digest:{changed_image}")),
+            "exact dirty provider availability must be probed; calls={calls_after_stale:?}; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            calls_after_stale.iter().filter(|call| call.as_str() == "create_vm").count(),
+            create_count_before_stale + 1,
+            "a stale exact dirty artifact must build one replacement Layer-4 image; calls={calls_after_stale:?}; {}",
+            m66_log_context(&log_path)
+        );
+        append_m66_log(
+            &log_path,
+            format!(
+                "first_key={first_key}\nfirst_artifact={first_artifact}\n\
+                 changed_key={changed_key}\nchanged_artifact={changed_artifact}"
+            ),
+        );
+    }
+
+    #[test]
     #[serial_test::serial(vm_recipe_cache_env)]
     fn run_vm_starting_point_clean_linux_vm_recipe_runs_derived_stage() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4778,6 +7121,7 @@ tags = ["latest"]
 
         let first = run_vm_starting_point(mock.clone(), &args, Some(root), true)
             .expect("first QEMU-style Layer-4 starting point");
+        append_m66_log(&log_path, format!("first_json={first}"));
         let first: serde_json::Value = serde_json::from_str(&first).expect("valid first JSON");
         assert_eq!(first["mode"], "clean", "log={}", log_path.display());
         assert_eq!(
@@ -4798,6 +7142,8 @@ tags = ["latest"]
             .as_str()
             .expect("first artifact identity")
             .to_string();
+        let first_image =
+            first["build"]["image"].as_str().expect("first provider image").to_string();
 
         let calls_after_first = mock.calls();
         assert_eq!(
@@ -4807,8 +7153,26 @@ tags = ["latest"]
             log_path.display()
         );
 
+        let carrier_plan = plan_starting_point_git_bundles(root, &commit)
+            .expect("plan exact-hit carrier identity");
+        std::fs::remove_dir_all(carrier_plan.bundle_root())
+            .expect("remove generated carriers before exact-hit regression");
+        assert!(
+            !carrier_plan.bundle_root().exists(),
+            "regression precondition requires a missing carrier cache; {}",
+            m66_log_context(&log_path)
+        );
+        append_m66_log(
+            &log_path,
+            format!(
+                "removed_carrier_cache_before_exact_hit={}",
+                carrier_plan.bundle_root().display()
+            ),
+        );
+
         let repeated = run_vm_starting_point(mock.clone(), &args, Some(root), true)
             .expect("repeat QEMU-style Layer-4 starting point");
+        append_m66_log(&log_path, format!("repeated_json={repeated}"));
         let repeated: serde_json::Value =
             serde_json::from_str(&repeated).expect("valid repeated JSON");
         assert_eq!(repeated["build"]["status"], "cache-hit");
@@ -4818,6 +7182,11 @@ tags = ["latest"]
             "skipped",
             "exact Layer-4 cache hit must avoid rebuilding the Layer-3 parent; log={}",
             log_path.display()
+        );
+        assert!(
+            !carrier_plan.bundle_root().exists(),
+            "an exact clean Layer-4 hit must not regenerate or validate VCS bundle carriers; {}",
+            m66_log_context(&log_path)
         );
         assert_eq!(
             repeated["artifact"]["artifact_identity"],
@@ -4835,6 +7204,49 @@ tags = ["latest"]
             2,
             "repeat launch must reuse the exact Layer-4 artifact without creating another VM; calls={calls_after_repeat:?}; log={}",
             log_path.display()
+        );
+
+        mock.mark_image_missing(&first_image);
+        let stale_rebuilt = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("missing clean provider image should rebuild Layer 4");
+        append_m66_log(&log_path, format!("stale_rebuilt_json={stale_rebuilt}"));
+        let stale_rebuilt: serde_json::Value =
+            serde_json::from_str(&stale_rebuilt).expect("valid stale clean rebuild JSON");
+        assert_eq!(
+            stale_rebuilt["build"]["status"],
+            "built",
+            "a missing clean provider image must bypass exact and recipe-stage caches; {}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            carrier_plan.bundle_root().exists(),
+            "a missing provider image must leave the no-work path and regenerate verified carriers; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            stale_rebuilt["parent_layer"]["kind"],
+            "layer3-project-image"
+        );
+        assert!(
+            stale_rebuilt["build"]["stages"]
+                .as_array()
+                .is_some_and(|stages| !stages.is_empty()),
+            "missing clean provider image must execute the Layer-4 stage; {}",
+            m66_log_context(&log_path)
+        );
+        let calls_after_stale = mock.calls();
+        assert!(
+            calls_after_stale
+                .iter()
+                .any(|call| call == &format!("image_digest:{first_image}")),
+            "clean exact-provider availability must be probed; calls={calls_after_stale:?}; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            calls_after_stale.iter().filter(|call| call.as_str() == "create_vm").count(),
+            3,
+            "stale clean exact reuse must create one replacement Layer-4 VM; calls={calls_after_stale:?}; {}",
+            m66_log_context(&log_path)
         );
 
         let db = ah_local_db::Database::open_default().await.expect("open isolated AH database");
@@ -5227,6 +7639,349 @@ tags = ["latest"]
 
     #[tokio::test]
     #[serial_test::serial(env)]
+    async fn run_vm_starting_point_descendant_rebuilds_changed_layer3_before_layer4_and_exact_hits()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let ah_home = tempfile::tempdir().unwrap();
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _cache_env = EnvVarGuard::set_path("XDG_CACHE_HOME", &root.join("cache"));
+        let _layer3_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER3_ARTIFACT_RECORDING", "1");
+        let _layer4_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER4_ARTIFACT_RECORDING", "1");
+        let _layer3_recording_enabled = EnvVarGuard::remove("AH_LAYER3_ARTIFACT_RECORDING");
+        let _layer4_recording_enabled = EnvVarGuard::remove("AH_LAYER4_ARTIFACT_RECORDING");
+        let recipe = LINUX_VM_RECIPE.replace(
+            "[output]",
+            r#"[[stage.host_file]]
+source = "layer3-tool"
+dest = "/tmp/ah-vm-build/layer3-tool"
+mode = "0755"
+strip = false
+optional = false
+
+[output]"#,
+        );
+        write_file(&root.join("layer3-tool"), "tool-v1\n");
+        let parent_commit =
+            prepare_image_backed_starting_point_project(root, ".ah/vm-recipe-linux.toml", &recipe);
+        let log_path = write_m66_log(
+            "run_vm_starting_point_descendant_rebuilds_changed_layer3_before_layer4_and_exact_hits",
+            format!(
+                "root={}\nah_home={}\nparent_commit={parent_commit}\n",
+                root.display(),
+                ah_home.path().display()
+            ),
+        );
+        let args = VmStartingPointArgs {
+            from_recipe: Some(root.join(".ah").join("vm-recipe-linux.toml")),
+            clean: true,
+            dirty: false,
+            r#ref: None,
+            backend: Some("qemu".to_string()),
+            rebuild: false,
+            dry_run: false,
+        };
+        let mock = Arc::new(MockOrchestrator::new());
+
+        let first = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("first host-file-keyed starting point");
+        append_m66_log(&log_path, format!("first_json={first}"));
+        let first: serde_json::Value = serde_json::from_str(&first).expect("valid first JSON");
+        assert_eq!(first["resolved_ref"], parent_commit);
+        let first_artifact = first["artifact"]["artifact_identity"]
+            .as_str()
+            .expect("first Layer-4 artifact identity")
+            .to_string();
+        let first_layer3_artifact = first["parent_layer"]["artifact_identity"]
+            .as_str()
+            .expect("first Layer-3 artifact identity")
+            .to_string();
+        let first_create_count =
+            mock.calls().iter().filter(|call| call.as_str() == "create_vm").count();
+        assert_eq!(first_create_count, 2, "{}", m66_log_context(&log_path));
+
+        write_file(&root.join("layer3-tool"), "tool-v2\n");
+        write_file(&root.join("README.md"), "descendant\n");
+        run_git_for_test(root, &["add", "layer3-tool", "README.md"]);
+        run_git_for_test(root, &["commit", "--quiet", "-m", "change Layer-3 input"]);
+        let descendant_commit = run_git_for_test(root, &["rev-parse", "HEAD"]);
+        append_m66_log(&log_path, format!("descendant_commit={descendant_commit}"));
+
+        let changed = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("descendant with changed Layer-3 host file must rebuild from Layer 3");
+        append_m66_log(&log_path, format!("changed_json={changed}"));
+        let changed: serde_json::Value =
+            serde_json::from_str(&changed).expect("valid changed JSON");
+        assert_eq!(changed["resolved_ref"], descendant_commit);
+        assert_eq!(
+            changed["build"]["status"],
+            "built",
+            "changed Layer-3 host-file content must reject exact Layer-4 reuse; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            changed["layer3"]["cache_hit"],
+            false,
+            "changed Layer-3 host-file content must rebuild Layer 3; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            changed["parent_layer"]["kind"],
+            "layer3-project-image",
+            "a stale-lineage Layer-4 ancestor must not become the descendant build parent; {}",
+            m66_log_context(&log_path)
+        );
+        assert_ne!(
+            changed["parent_layer"]["artifact_identity"],
+            first_layer3_artifact,
+            "the descendant must use a newly keyed Layer-3 artifact; {}",
+            m66_log_context(&log_path)
+        );
+        assert_ne!(
+            changed["artifact"]["artifact_identity"],
+            first_artifact,
+            "the descendant must record a fresh Layer-4 artifact; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            changed["artifact"]["parent_artifact_identity"],
+            changed["parent_layer"]["artifact_identity"],
+            "the descendant Layer-4 artifact must record its current Layer-3 lineage; {}",
+            m66_log_context(&log_path)
+        );
+        let calls_after_descendant = mock.calls();
+        assert_eq!(
+            calls_after_descendant
+                .iter()
+                .filter(|call| call.as_str() == "create_vm")
+                .count(),
+            first_create_count + 2,
+            "changed Layer-3 host file must execute Layer-3 and Layer-4 builds; calls={:?}; {}",
+            calls_after_descendant,
+            m66_log_context(&log_path)
+        );
+
+        let descendant_artifact = changed["artifact"]["artifact_identity"]
+            .as_str()
+            .expect("descendant Layer-4 artifact identity")
+            .to_string();
+        let descendant_materialization_key = changed["materialization_key"]
+            .as_str()
+            .expect("descendant materialization key")
+            .to_string();
+        let carrier_plan = plan_starting_point_git_bundles(root, &descendant_commit)
+            .expect("plan descendant carrier identity");
+        std::fs::remove_dir_all(carrier_plan.bundle_root())
+            .expect("remove descendant carriers before exact-hit assertion");
+        let create_count_before_repeat = calls_after_descendant
+            .iter()
+            .filter(|call| call.as_str() == "create_vm")
+            .count();
+        let exec_count_before_repeat =
+            calls_after_descendant.iter().filter(|call| call.as_str() == "exec").count();
+        let finalize_count_before_repeat = calls_after_descendant
+            .iter()
+            .filter(|call| call.starts_with("finalize_as_image:"))
+            .count();
+
+        let repeated = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("immediate descendant repeat must exact-hit");
+        append_m66_log(&log_path, format!("repeated_json={repeated}"));
+        let repeated: serde_json::Value =
+            serde_json::from_str(&repeated).expect("valid repeated JSON");
+        assert_eq!(repeated["build"]["status"], "cache-hit");
+        assert_eq!(repeated["build"]["cache_hit"], true);
+        assert_eq!(repeated["layer3"]["status"], "skipped");
+        assert_eq!(
+            repeated["artifact"]["artifact_identity"],
+            descendant_artifact
+        );
+        assert_eq!(
+            repeated["materialization_key"],
+            descendant_materialization_key
+        );
+        assert!(
+            repeated["build"]["stages"].as_array().expect("cache-hit stages").is_empty(),
+            "an exact descendant hit must execute no stages; {}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            !carrier_plan.bundle_root().exists(),
+            "an exact descendant hit must not materialize or validate carriers; {}",
+            m66_log_context(&log_path)
+        );
+        let calls_after_repeat = mock.calls();
+        assert_eq!(
+            calls_after_repeat.iter().filter(|call| call.as_str() == "create_vm").count(),
+            create_count_before_repeat,
+            "an exact descendant hit must create no VM; calls={calls_after_repeat:?}; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            calls_after_repeat.iter().filter(|call| call.as_str() == "exec").count(),
+            exec_count_before_repeat,
+            "an exact descendant hit must execute no provider command; calls={calls_after_repeat:?}; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            calls_after_repeat
+                .iter()
+                .filter(|call| call.starts_with("finalize_as_image:"))
+                .count(),
+            finalize_count_before_repeat,
+            "an exact descendant hit must finalize no image; calls={calls_after_repeat:?}; {}",
+            m66_log_context(&log_path)
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn run_vm_starting_point_exact_clean_hit_rejects_changed_base_image_digest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let ah_home = tempfile::tempdir().unwrap();
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _cache_env = EnvVarGuard::set_path("XDG_CACHE_HOME", &root.join("cache"));
+        let _layer3_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER3_ARTIFACT_RECORDING", "1");
+        let _layer4_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER4_ARTIFACT_RECORDING", "1");
+        let _layer3_recording_enabled = EnvVarGuard::remove("AH_LAYER3_ARTIFACT_RECORDING");
+        let _layer4_recording_enabled = EnvVarGuard::remove("AH_LAYER4_ARTIFACT_RECORDING");
+        let commit = prepare_image_backed_starting_point_project(
+            root,
+            ".ah/vm-recipe-linux.toml",
+            LINUX_VM_RECIPE,
+        );
+        let log_path = write_m66_log(
+            "run_vm_starting_point_exact_clean_hit_rejects_changed_base_image_digest",
+            format!(
+                "root={}\nah_home={}\ncommit={commit}\n",
+                root.display(),
+                ah_home.path().display()
+            ),
+        );
+        let args = VmStartingPointArgs {
+            from_recipe: Some(root.join(".ah").join("vm-recipe-linux.toml")),
+            clean: true,
+            dirty: false,
+            r#ref: None,
+            backend: Some("qemu".to_string()),
+            rebuild: false,
+            dry_run: false,
+        };
+        let mock = Arc::new(MockOrchestrator::new());
+
+        mock.set_image_digest("sha256:base-v1");
+        let first = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("first base-keyed starting point");
+        append_m66_log(&log_path, format!("first_json={first}"));
+        let first: serde_json::Value = serde_json::from_str(&first).expect("valid first JSON");
+        let first_artifact = first["artifact"]["artifact_identity"].as_str().unwrap().to_string();
+        let first_create_count =
+            mock.calls().iter().filter(|call| call.as_str() == "create_vm").count();
+        assert_eq!(first_create_count, 2, "{}", m66_log_context(&log_path));
+
+        mock.set_image_digest("sha256:base-v2-security-update");
+        let changed = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect("changed base image digest must rebuild");
+        append_m66_log(&log_path, format!("changed_json={changed}"));
+        let changed: serde_json::Value =
+            serde_json::from_str(&changed).expect("valid changed JSON");
+        assert_eq!(
+            changed["build"]["status"],
+            "built",
+            "a mutable base alias replacement must reject exact Layer-4 reuse; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            changed["layer3"]["cache_hit"],
+            false,
+            "changed current base digest must rebuild Layer 3; {}",
+            m66_log_context(&log_path)
+        );
+        assert_ne!(
+            changed["artifact"]["artifact_identity"],
+            first_artifact,
+            "changed base lineage must produce a distinct Layer-4 artifact; {}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            mock.calls().iter().filter(|call| call.as_str() == "create_vm").count()
+                >= first_create_count + 2,
+            "changed base digest must execute Layer-3 and Layer-4 builds; calls={:?}; {}",
+            mock.calls(),
+            m66_log_context(&log_path)
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn run_vm_starting_point_artifact_store_query_failure_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let ah_home = tempfile::tempdir().unwrap();
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
+        let _cache_env = EnvVarGuard::set_path("XDG_CACHE_HOME", &root.join("cache"));
+        let _layer3_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER3_ARTIFACT_RECORDING", "1");
+        let _layer4_recording =
+            EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER4_ARTIFACT_RECORDING", "1");
+        let _layer3_recording_enabled = EnvVarGuard::remove("AH_LAYER3_ARTIFACT_RECORDING");
+        let _layer4_recording_enabled = EnvVarGuard::remove("AH_LAYER4_ARTIFACT_RECORDING");
+        let commit = prepare_image_backed_starting_point_project(
+            root,
+            ".ah/vm-recipe-linux.toml",
+            LINUX_VM_RECIPE,
+        );
+        let blocked_parent = root.join("not-a-database-directory");
+        write_file(
+            &blocked_parent,
+            "regular file blocks database directory creation\n",
+        );
+        let invalid_db_url = format!("sqlite:{}/state.db", blocked_parent.display());
+        let _db_url = EnvVarGuard::set_str(STARTING_POINT_DB_URL_ENV, &invalid_db_url);
+        let log_path = write_m66_log(
+            "run_vm_starting_point_artifact_store_query_failure_fails_closed",
+            format!(
+                "root={}\nah_home={}\ncommit={commit}\ndb_url={invalid_db_url}\n",
+                root.display(),
+                ah_home.path().display()
+            ),
+        );
+        let args = VmStartingPointArgs {
+            from_recipe: Some(root.join(".ah").join("vm-recipe-linux.toml")),
+            clean: true,
+            dirty: false,
+            r#ref: None,
+            backend: Some("qemu".to_string()),
+            rebuild: false,
+            dry_run: false,
+        };
+        let mock = Arc::new(MockOrchestrator::new());
+
+        let error = run_vm_starting_point(mock.clone(), &args, Some(root), true)
+            .expect_err("artifact-store query failure must fail closed");
+        let error = format!("{error:#}");
+        append_m66_log(&log_path, format!("error={error}"));
+        assert!(
+            error.contains("query Layer-4 starting-point artifacts before cache selection")
+                && error.contains("open starting-point database"),
+            "query error must preserve the cache-selection and database-open context: {error}; {}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            !mock.calls().iter().any(|call| call == "create_vm"),
+            "an unknown artifact-store state must not authorize a VM build; calls={:?}; {}",
+            mock.calls(),
+            m66_log_context(&log_path)
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
     async fn run_vm_starting_point_reuses_existing_layer3_project_image_before_building() {
         use ah_domain_types::starting_point::{
             StartingPointArchitecture, StartingPointArtifactKind,
@@ -5262,7 +8017,7 @@ tags = ["latest"]
         let recipe = Recipe::from_str(std::str::from_utf8(&recipe_bytes).unwrap())
             .expect("parse fixture recipe");
         let mock = Arc::new(MockOrchestrator::new());
-        let ah_digest = self_digest().unwrap_or_else(|_| "unknown".to_string());
+        let ah_digest = ah_recipe_cache_identity();
         let layer3_cache_key =
             layer3_project_cache_key(mock.as_ref(), &recipe, &recipe_bytes, root, &ah_digest)
                 .expect("compute fixture Layer-3 cache key");
@@ -5402,10 +8157,61 @@ tags = ["latest"]
                 ah_home.path().display()
             ),
         );
+        let recipe_path = root.join(".ah").join("vm-recipe-linux.toml");
+        let recipe_bytes = std::fs::read(&recipe_path).expect("read fixture recipe");
+        let recipe = Recipe::from_str(std::str::from_utf8(&recipe_bytes).unwrap())
+            .expect("parse fixture recipe");
+        let layer3_cache_key = layer3_project_cache_key_with_base_digest(
+            &recipe,
+            &recipe_bytes,
+            root,
+            &ah_recipe_cache_identity(),
+            "mock",
+            "sha256:mock-base-image",
+        )
+        .expect("compute current fixture Layer-3 key");
+        let environment = StartingPointExecutionEnvironment {
+            kind: StartingPointExecutionEnvironmentKind::LocalVm,
+            name: "mock".to_string(),
+        };
+        let architecture = StartingPointArchitecture {
+            os: "linux".to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            variant: None,
+        };
 
         let db = ah_local_db::Database::open_default().await.expect("open isolated AH database");
         let tenant = ah_local_db::TenantContext::default();
         let store = ah_local_db::StartingPointStore::new(db.pool(), &tenant);
+        let layer3_record = store
+            .record_layer3_project_image_artifact(
+                &ah_local_db::RecordLayer3ProjectImageArtifactParams {
+                    repo_url: root.canonicalize().unwrap().display().to_string(),
+                    resolved_source_commit: parent_commit.clone(),
+                    source_ref: Some("refs/heads/master".to_string()),
+                    recipe_cache_key: layer3_cache_key,
+                    recipe_name: "demo".to_string(),
+                    parent_base_image: recipe.base.image.clone(),
+                    parent_base_image_digest: "sha256:mock-base-image".to_string(),
+                    artifact_kind: StartingPointArtifactKind::LocalVmImage,
+                    provider: "mock".to_string(),
+                    provider_reference: "seeded-layer3-for-stale-ancestor".to_string(),
+                    execution_environment: environment.clone(),
+                    architecture: architecture.clone(),
+                    size_bytes: 8192,
+                    actual_size_bytes: Some(4096),
+                    logical_size_bytes: Some(8192),
+                    build_duration: Duration::from_millis(100),
+                    created_at: chrono::Utc::now(),
+                },
+            )
+            .await
+            .expect("seed valid Layer-3 lineage for stale Layer-4 ancestor");
+        let layer3_artifact_identity = layer3_record
+            .artifact_identity
+            .as_deref()
+            .expect("seeded Layer-3 artifact identity")
+            .to_string();
         let stale_record = store
             .record_layer4_branch_starting_point_artifact(
                 &ah_local_db::RecordLayer4BranchStartingPointArtifactParams {
@@ -5415,20 +8221,13 @@ tags = ["latest"]
                     recipe_cache_key: "stale-parent-cache-key".to_string(),
                     recipe_name: "demo".to_string(),
                     mode: "clean".to_string(),
-                    parent_artifact_identity: "sp-artifact-sha256-layer3-stale".to_string(),
+                    parent_artifact_identity: layer3_artifact_identity,
                     artifact_kind: StartingPointArtifactKind::LocalVmImage,
                     provider: "mock".to_string(),
                     provider_reference: "stale-layer4-ancestor-image".to_string(),
                     provider_metadata: Default::default(),
-                    execution_environment: StartingPointExecutionEnvironment {
-                        kind: StartingPointExecutionEnvironmentKind::LocalVm,
-                        name: "mock".to_string(),
-                    },
-                    architecture: StartingPointArchitecture {
-                        os: "linux".to_string(),
-                        arch: std::env::consts::ARCH.to_string(),
-                        variant: None,
-                    },
+                    execution_environment: environment,
+                    architecture,
                     size_bytes: 8192,
                     actual_size_bytes: Some(4096),
                     logical_size_bytes: Some(8192),
@@ -5538,6 +8337,48 @@ tags = ["latest"]
             arch: std::env::consts::ARCH.to_string(),
             variant: None,
         };
+        let recipe_path = root.join(".ah").join("vm-recipe-linux.toml");
+        let recipe_bytes = std::fs::read(&recipe_path).expect("read fixture recipe");
+        let recipe = Recipe::from_str(std::str::from_utf8(&recipe_bytes).unwrap())
+            .expect("parse fixture recipe");
+        let layer3_cache_key = layer3_project_cache_key_with_base_digest(
+            &recipe,
+            &recipe_bytes,
+            root,
+            &ah_recipe_cache_identity(),
+            "mock",
+            "sha256:mock-base-image",
+        )
+        .expect("compute current fixture Layer-3 key");
+        let layer3_record = store
+            .record_layer3_project_image_artifact(
+                &ah_local_db::RecordLayer3ProjectImageArtifactParams {
+                    repo_url: canonical_repo.clone(),
+                    resolved_source_commit: parent_commit.clone(),
+                    source_ref: Some("refs/heads/master".to_string()),
+                    recipe_cache_key: layer3_cache_key,
+                    recipe_name: "demo".to_string(),
+                    parent_base_image: recipe.base.image.clone(),
+                    parent_base_image_digest: "sha256:mock-base-image".to_string(),
+                    artifact_kind: StartingPointArtifactKind::LocalVmImage,
+                    provider: "mock".to_string(),
+                    provider_reference: "shared-current-layer3-image".to_string(),
+                    execution_environment: environment.clone(),
+                    architecture: architecture.clone(),
+                    size_bytes: 8192,
+                    actual_size_bytes: Some(4096),
+                    logical_size_bytes: Some(8192),
+                    build_duration: Duration::from_millis(100),
+                    created_at: chrono::Utc::now() - chrono::Duration::minutes(10),
+                },
+            )
+            .await
+            .expect("seed current Layer-3 lineage for both repo aliases");
+        let layer3_artifact_identity = layer3_record
+            .artifact_identity
+            .as_deref()
+            .expect("seeded Layer-3 artifact identity")
+            .to_string();
         store
             .record_layer4_branch_starting_point_artifact(
                 &ah_local_db::RecordLayer4BranchStartingPointArtifactParams {
@@ -5547,7 +8388,7 @@ tags = ["latest"]
                     recipe_cache_key: "legacy-dot-parent".to_string(),
                     recipe_name: "demo".to_string(),
                     mode: "clean".to_string(),
-                    parent_artifact_identity: "sp-artifact-sha256-layer3-legacy".to_string(),
+                    parent_artifact_identity: layer3_artifact_identity.clone(),
                     artifact_kind: StartingPointArtifactKind::LocalVmImage,
                     provider: "mock".to_string(),
                     provider_reference: "legacy-dot-layer4-image".to_string(),
@@ -5572,7 +8413,7 @@ tags = ["latest"]
                     recipe_cache_key: "canonical-parent".to_string(),
                     recipe_name: "demo".to_string(),
                     mode: "clean".to_string(),
-                    parent_artifact_identity: "sp-artifact-sha256-layer3-canonical".to_string(),
+                    parent_artifact_identity: layer3_artifact_identity,
                     artifact_kind: StartingPointArtifactKind::LocalVmImage,
                     provider: "mock".to_string(),
                     provider_reference: "canonical-layer4-image".to_string(),
@@ -5656,19 +8497,42 @@ tags = ["latest"]
             EnvVarGuard::set_str("AH_TEST_ENABLE_LAYER4_ARTIFACT_RECORDING", "1");
         let _layer3_recording_enabled = EnvVarGuard::remove("AH_LAYER3_ARTIFACT_RECORDING");
         let _layer4_recording_enabled = EnvVarGuard::remove("AH_LAYER4_ARTIFACT_RECORDING");
+        let unique_recipe_name = format!(
+            "demo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system time before epoch")
+                .as_nanos()
+        );
+        let recipe = LINUX_DEVCONTAINER_RECIPE.replacen(
+            "name = \"demo\"",
+            &format!("name = \"{unique_recipe_name}\""),
+            1,
+        );
         let commit = prepare_image_backed_starting_point_project(
             root,
             ".ah/devcontainer-recipe.toml",
-            LINUX_DEVCONTAINER_RECIPE,
+            &recipe,
         );
         let log_path = write_m66_log(
             "e2e_image_backed_starting_points_devcontainer",
             format!(
-                "root={}\nah_home={}\ncommit={commit}\n",
+                "root={}\nah_home={}\ncommit={commit}\nrecipe_name={unique_recipe_name}\n",
                 root.display(),
                 ah_home.path().display()
             ),
         );
+        // OCI image labels are a deliberate cross-process cache. Give this
+        // first-build assertion a unique cache identity and remove every tag
+        // produced by the test so repeated suite runs remain independent.
+        let _image_guard = DockerTestImageGuard {
+            runtime_bin: ah_vm::backends::docker::DockerOrchestrator::detect()
+                .map(|orchestrator| orchestrator.runtime_bin().to_string())
+                .unwrap_or_else(|| "docker".to_string()),
+            repository_marker: unique_recipe_name,
+            log_path: log_path.clone(),
+        };
 
         let args = VmStartingPointArgs {
             from_recipe: Some(root.join(".ah").join("devcontainer-recipe.toml")),
@@ -5782,7 +8646,7 @@ tags = ["latest"]
             "devcontainer recipe must be visible as a devcontainer artifact; log={}",
             log_path.display()
         );
-        assert_eq!(environment.name, "mock");
+        assert_eq!(environment.name, "docker");
         let provider_ref: ProviderNativeArtifactRef = serde_json::from_str(
             layer4.provider_artifact_ref_json.as_deref().expect("provider ref JSON"),
         )
@@ -5845,6 +8709,57 @@ tags = ["latest"]
         let db = ah_local_db::Database::open_default().await.expect("open isolated AH database");
         let tenant = ah_local_db::TenantContext::default();
         let store = ah_local_db::StartingPointStore::new(db.pool(), &tenant);
+        let recipe_path = root.join(".ah").join("vm-recipe-linux.toml");
+        let recipe_bytes = std::fs::read(&recipe_path).expect("read fixture recipe");
+        let recipe = Recipe::from_str(std::str::from_utf8(&recipe_bytes).unwrap())
+            .expect("parse fixture recipe");
+        let layer3_cache_key = layer3_project_cache_key_with_base_digest(
+            &recipe,
+            &recipe_bytes,
+            root,
+            &ah_recipe_cache_identity(),
+            "mock",
+            "sha256:mock-base-image",
+        )
+        .expect("compute current fixture Layer-3 key");
+        let environment = StartingPointExecutionEnvironment {
+            kind: StartingPointExecutionEnvironmentKind::LocalVm,
+            name: "mock".to_string(),
+        };
+        let architecture = StartingPointArchitecture {
+            os: "linux".to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            variant: None,
+        };
+        let layer3_record = store
+            .record_layer3_project_image_artifact(
+                &ah_local_db::RecordLayer3ProjectImageArtifactParams {
+                    repo_url: root.display().to_string(),
+                    resolved_source_commit: parent_commit.clone(),
+                    source_ref: Some("refs/heads/master".to_string()),
+                    recipe_cache_key: layer3_cache_key,
+                    recipe_name: "demo".to_string(),
+                    parent_base_image: recipe.base.image.clone(),
+                    parent_base_image_digest: "sha256:mock-base-image".to_string(),
+                    artifact_kind: StartingPointArtifactKind::LocalVmImage,
+                    provider: "mock".to_string(),
+                    provider_reference: "ah-parent-layer3-image".to_string(),
+                    execution_environment: environment.clone(),
+                    architecture: architecture.clone(),
+                    size_bytes: 8192,
+                    actual_size_bytes: Some(4096),
+                    logical_size_bytes: Some(8192),
+                    build_duration: Duration::from_millis(100),
+                    created_at: chrono::Utc::now(),
+                },
+            )
+            .await
+            .expect("seed current Layer-3 lineage for incremental parent");
+        let layer3_artifact_identity = layer3_record
+            .artifact_identity
+            .as_deref()
+            .expect("seeded Layer-3 artifact identity")
+            .to_string();
         let parent_record = store
             .record_layer4_branch_starting_point_artifact(
                 &ah_local_db::RecordLayer4BranchStartingPointArtifactParams {
@@ -5854,20 +8769,13 @@ tags = ["latest"]
                     recipe_cache_key: "parent-layer4-materialization".to_string(),
                     recipe_name: "demo".to_string(),
                     mode: "clean".to_string(),
-                    parent_artifact_identity: "sp-artifact-sha256-layer3-parent".to_string(),
+                    parent_artifact_identity: layer3_artifact_identity,
                     artifact_kind: StartingPointArtifactKind::LocalVmImage,
                     provider: "mock".to_string(),
                     provider_reference: "ah-parent-layer4-image".to_string(),
                     provider_metadata: Default::default(),
-                    execution_environment: StartingPointExecutionEnvironment {
-                        kind: StartingPointExecutionEnvironmentKind::LocalVm,
-                        name: "mock".to_string(),
-                    },
-                    architecture: StartingPointArchitecture {
-                        os: "linux".to_string(),
-                        arch: std::env::consts::ARCH.to_string(),
-                        variant: None,
-                    },
+                    execution_environment: environment,
+                    architecture,
                     size_bytes: 8192,
                     actual_size_bytes: Some(4096),
                     logical_size_bytes: Some(8192),
@@ -5934,9 +8842,13 @@ tags = ["latest"]
             "derived build must start from the cached Layer-4 ancestor; calls={calls:?}; log={}",
             log_path.display()
         );
-        assert!(
-            !calls.iter().any(|call| call == "image_digest:ah-linux-nixos-base"),
-            "Layer-3 base image should not be rebuilt when a Layer-4 ancestor is reusable; calls={calls:?}; log={}",
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.as_str() == "image_digest:ah-linux-nixos-base")
+                .count(),
+            1,
+            "ancestor selection must validate the current Layer-3 base digest exactly once without rebuilding Layer 3; calls={calls:?}; log={}",
             log_path.display()
         );
     }
@@ -6134,6 +9046,356 @@ tags = ["latest"]
             digest == "unknown"
                 || (digest.len() == 64 && digest.chars().all(|c| c.is_ascii_hexdigit())),
             "got: {digest}"
+        );
+    }
+
+    #[test]
+    fn layer3_cache_key_uses_stable_ah_source_identity_across_rebuilds() {
+        struct SyntheticAhBuild<'a> {
+            executable_bytes: &'a [u8],
+            identity_inputs: AhRecipeCacheIdentityInputs<'a>,
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        write_file(&tmp.path().join("bootstrap.sh"), "#!/bin/sh\nexit 0\n");
+        let recipe = Recipe::from_str(LINUX_VM_RECIPE).unwrap();
+        let log_path = write_m66_log(
+            "layer3_cache_key_uses_stable_ah_source_identity_across_rebuilds",
+            "checking source-stable AH recipe identity\n",
+        );
+        let test_tail_a = b"#[cfg(test)]\nfn interleaved_hook() {}\nfn behavior() { stable(); }\n\
+#[cfg(test)]\nmod tests { fn case_a() {} }\n";
+        let test_tail_b = b"#[cfg(test)]\nfn interleaved_hook() {}\nfn behavior() { stable(); }\n\
+#[cfg(test)]\nmod tests { fn case_b() { assert!(true); } }\n";
+        let production_change =
+            b"#[cfg(test)]\nfn interleaved_hook() {}\nfn behavior() { changed(); }\n\
+#[cfg(test)]\nmod tests { fn case_a() {} }\n";
+        let trimmed_a = ah_rust_production_source(test_tail_a);
+        let trimmed_b = ah_rust_production_source(test_tail_b);
+        let trimmed_production_change = ah_rust_production_source(production_change);
+        assert_eq!(
+            trimmed_a, trimmed_b,
+            "terminal test-module edits must be excluded"
+        );
+        assert_ne!(
+            trimmed_a, trimmed_production_change,
+            "production-prefix edits must remain in recipe identity"
+        );
+        assert!(
+            String::from_utf8_lossy(trimmed_a).contains("interleaved_hook"),
+            "interleaved cfg(test) code before the tail is conservatively included"
+        );
+        let raw_string_marker = br###"const FIXTURE: &str = r#"
+#[cfg(test)]
+mod tests {
+"#;
+fn behavior() { stable(); }
+#[cfg(test)]
+mod tests { fn actual_test() {} }
+"###;
+        let raw_string_trimmed = ah_rust_production_source(raw_string_marker);
+        assert!(
+            String::from_utf8_lossy(raw_string_trimmed).contains("fn behavior()"),
+            "marker-like raw-string contents must not hide later production code"
+        );
+        assert!(
+            !String::from_utf8_lossy(raw_string_trimmed).contains("actual_test"),
+            "the real terminal test module should still be excluded"
+        );
+        for production_module in [
+            b"fn before() {}\n#[cfg(not(test))]\nmod tests { fn production() {} }\n".as_slice(),
+            b"fn before() {}\n#[cfg(any(test, target_os = \"linux\"))]\nmod tests { fn production() {} }\n"
+                .as_slice(),
+            b"fn before() {}\n#[cfg(test)]\nmod tests {}\nfn after() {}\n".as_slice(),
+        ] {
+            assert_eq!(
+                ah_rust_production_source(production_module),
+                production_module,
+                "modules that may compile in production or precede production code must remain hashed"
+            );
+        }
+        const STANDARD_TEST_MODULE: &[u8] = b"\n#[cfg(test)]\nmod tests {";
+        const RECIPE_TEST_MODULE: &[u8] =
+            b"\n#[cfg(all(test, any(target_os = \"linux\", target_os = \"macos\")))]\nmod tests {";
+        const ALLOWED_TEST_MODULE: &[u8] =
+            b"\n#[allow(clippy::disallowed_methods)]\n#[cfg(test)]\nmod tests {";
+        for (path, source, marker) in [
+            (
+                "ah-cli/src/vm/mod.rs",
+                include_bytes!("mod.rs").as_slice(),
+                STANDARD_TEST_MODULE,
+            ),
+            (
+                "ah-cli/src/vm/recipe.rs",
+                include_bytes!("recipe.rs").as_slice(),
+                RECIPE_TEST_MODULE,
+            ),
+            (
+                "ah-vm-recipe/src/cache.rs",
+                include_bytes!("../../../ah-vm-recipe/src/cache.rs").as_slice(),
+                STANDARD_TEST_MODULE,
+            ),
+            (
+                "ah-vm-recipe/src/cloud.rs",
+                include_bytes!("../../../ah-vm-recipe/src/cloud.rs").as_slice(),
+                STANDARD_TEST_MODULE,
+            ),
+            (
+                "ah-vm-recipe/src/docker.rs",
+                include_bytes!("../../../ah-vm-recipe/src/docker.rs").as_slice(),
+                STANDARD_TEST_MODULE,
+            ),
+            (
+                "ah-vm-recipe/src/driver.rs",
+                include_bytes!("../../../ah-vm-recipe/src/driver.rs").as_slice(),
+                STANDARD_TEST_MODULE,
+            ),
+            (
+                "ah-vm-recipe/src/expr.rs",
+                include_bytes!("../../../ah-vm-recipe/src/expr.rs").as_slice(),
+                STANDARD_TEST_MODULE,
+            ),
+            (
+                "ah-vm-recipe/src/schema.rs",
+                include_bytes!("../../../ah-vm-recipe/src/schema.rs").as_slice(),
+                STANDARD_TEST_MODULE,
+            ),
+            (
+                "ah-vm/src/images.rs",
+                include_bytes!("../../../ah-vm/src/images.rs").as_slice(),
+                STANDARD_TEST_MODULE,
+            ),
+            (
+                "ah-vm/src/orchestrator.rs",
+                include_bytes!("../../../ah-vm/src/orchestrator.rs").as_slice(),
+                STANDARD_TEST_MODULE,
+            ),
+            (
+                "ah-vm/src/provision.rs",
+                include_bytes!("../../../ah-vm/src/provision.rs").as_slice(),
+                STANDARD_TEST_MODULE,
+            ),
+            (
+                "ah-vm/src/backends/docker.rs",
+                include_bytes!("../../../ah-vm/src/backends/docker.rs").as_slice(),
+                STANDARD_TEST_MODULE,
+            ),
+            (
+                "ah-vm/src/backends/hyperv.rs",
+                include_bytes!("../../../ah-vm/src/backends/hyperv.rs").as_slice(),
+                ALLOWED_TEST_MODULE,
+            ),
+            (
+                "ah-vm/src/backends/lima.rs",
+                include_bytes!("../../../ah-vm/src/backends/lima.rs").as_slice(),
+                STANDARD_TEST_MODULE,
+            ),
+            (
+                "ah-vm/src/backends/qemu_kvm.rs",
+                include_bytes!("../../../ah-vm/src/backends/qemu_kvm.rs").as_slice(),
+                ALLOWED_TEST_MODULE,
+            ),
+            (
+                "ah-vm/src/backends/tart.rs",
+                include_bytes!("../../../ah-vm/src/backends/tart.rs").as_slice(),
+                STANDARD_TEST_MODULE,
+            ),
+            (
+                "ah-vm/src/backends/utm.rs",
+                include_bytes!("../../../ah-vm/src/backends/utm.rs").as_slice(),
+                STANDARD_TEST_MODULE,
+            ),
+            (
+                "ah-vm/src/backends/wsl.rs",
+                include_bytes!("../../../ah-vm/src/backends/wsl.rs").as_slice(),
+                STANDARD_TEST_MODULE,
+            ),
+        ] {
+            let marker_index = source
+                .windows(marker.len())
+                .position(|window| window == marker)
+                .unwrap_or_else(|| panic!("missing known terminal test boundary in {path}"));
+            let expected_prefix_len = marker_index + 1;
+            let actual_prefix = ah_rust_production_source(source);
+            assert_eq!(
+                actual_prefix.len(),
+                expected_prefix_len,
+                "production identity did not stop at the known test boundary in {path}"
+            );
+            let mut changed_tail = source.to_vec();
+            changed_tail.extend_from_slice(b"\n// test-only identity mutation\n");
+            assert_eq!(
+                ah_rust_production_source(&changed_tail),
+                actual_prefix,
+                "mutating bytes after the actual test boundary changed {path} identity"
+            );
+            let mut changed_prefix = source.to_vec();
+            changed_prefix[0] ^= 1;
+            assert_ne!(
+                ah_rust_production_source(&changed_prefix),
+                actual_prefix,
+                "mutating the production prefix did not change {path} identity"
+            );
+        }
+        let tail_sources_a = [("engine.rs", trimmed_a)];
+        let tail_sources_b = [("engine.rs", trimmed_b)];
+        let production_sources = [("engine.rs", trimmed_production_change)];
+        let sources = [
+            (
+                "recipe.rs",
+                b"fn recipe_behavior() { stable(); }".as_slice(),
+            ),
+            (
+                "driver.rs",
+                b"fn driver_behavior() { stable(); }".as_slice(),
+            ),
+        ];
+        let manifests = [
+            (
+                "Cargo.toml",
+                b"[workspace.package]\nversion='0.4.0'".as_slice(),
+            ),
+            (
+                "Cargo.lock",
+                b"version = 3\n[[package]]\nname='sha2'".as_slice(),
+            ),
+        ];
+        let common_inputs = AhRecipeCacheIdentityInputs {
+            package_version: "0.4.0",
+            target_os: "linux",
+            target_arch: "x86_64",
+            enabled_features: &["default", "zfs"],
+            manifests: &manifests,
+            sources: &sources,
+        };
+        let tail_identity_a = ah_recipe_cache_identity_from_inputs(AhRecipeCacheIdentityInputs {
+            sources: &tail_sources_a,
+            ..common_inputs
+        });
+        let tail_identity_b = ah_recipe_cache_identity_from_inputs(AhRecipeCacheIdentityInputs {
+            sources: &tail_sources_b,
+            ..common_inputs
+        });
+        let production_identity =
+            ah_recipe_cache_identity_from_inputs(AhRecipeCacheIdentityInputs {
+                sources: &production_sources,
+                ..common_inputs
+            });
+        assert_eq!(
+            tail_identity_a, tail_identity_b,
+            "test-tail changes must not invalidate recipe identity"
+        );
+        assert_ne!(
+            tail_identity_a, production_identity,
+            "production-prefix changes must invalidate recipe identity"
+        );
+        let first_build = SyntheticAhBuild {
+            executable_bytes: b"ELF build-id=first profile=dev",
+            identity_inputs: common_inputs,
+        };
+        let second_build = SyntheticAhBuild {
+            executable_bytes: b"ELF build-id=second profile=dev",
+            identity_inputs: common_inputs,
+        };
+        assert_ne!(first_build.executable_bytes, second_build.executable_bytes);
+        let first_build_identity =
+            ah_recipe_cache_identity_from_inputs(first_build.identity_inputs);
+        let second_build_identity =
+            ah_recipe_cache_identity_from_inputs(second_build.identity_inputs);
+        let changed_sources = [
+            (
+                "recipe.rs",
+                b"fn recipe_behavior() { changed(); }".as_slice(),
+            ),
+            (
+                "driver.rs",
+                b"fn driver_behavior() { stable(); }".as_slice(),
+            ),
+        ];
+        let changed_identity = ah_recipe_cache_identity_from_inputs(AhRecipeCacheIdentityInputs {
+            sources: &changed_sources,
+            ..common_inputs
+        });
+        let changed_manifests = [
+            (
+                "Cargo.toml",
+                b"[workspace.package]\nversion='0.4.0'".as_slice(),
+            ),
+            (
+                "Cargo.lock",
+                b"version = 3\n[[package]]\nname='sha2-new'".as_slice(),
+            ),
+        ];
+        let changed_manifest_identity =
+            ah_recipe_cache_identity_from_inputs(AhRecipeCacheIdentityInputs {
+                manifests: &changed_manifests,
+                ..common_inputs
+            });
+        let changed_feature_identity =
+            ah_recipe_cache_identity_from_inputs(AhRecipeCacheIdentityInputs {
+                enabled_features: &["default", "zfs", "test-support"],
+                ..common_inputs
+            });
+
+        let layer3_key = |identity: &str| {
+            layer3_project_cache_key_with_base_digest(
+                &recipe,
+                LINUX_VM_RECIPE.as_bytes(),
+                tmp.path(),
+                identity,
+                "qemu",
+                "sha256:stable-base",
+            )
+            .unwrap()
+        };
+        let first_key = layer3_key(&first_build_identity);
+        let second_key = layer3_key(&second_build_identity);
+        let changed_key = layer3_key(&changed_identity);
+        append_m66_log(
+            &log_path,
+            format!(
+                "first_identity={first_build_identity}\nsecond_identity={second_build_identity}\n\
+                 changed_identity={changed_identity}\nchanged_manifest_identity={changed_manifest_identity}\n\
+                 changed_feature_identity={changed_feature_identity}\nfirst_key={first_key}\n\
+                 second_key={second_key}\nchanged_key={changed_key}"
+            ),
+        );
+
+        assert_eq!(
+            first_build_identity,
+            second_build_identity,
+            "rebuilding identical AH sources must preserve recipe identity; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            first_key,
+            second_key,
+            "identical AH source rebuilds must preserve Layer-3 identity; {}",
+            m66_log_context(&log_path)
+        );
+        assert_ne!(
+            first_build_identity,
+            changed_identity,
+            "a recipe-engine behavior source change must invalidate AH identity; {}",
+            m66_log_context(&log_path)
+        );
+        assert_ne!(
+            first_build_identity,
+            changed_manifest_identity,
+            "a dependency lockfile change must invalidate AH identity; {}",
+            m66_log_context(&log_path)
+        );
+        assert_ne!(
+            first_build_identity,
+            changed_feature_identity,
+            "a compile-time feature change must invalidate AH identity; {}",
+            m66_log_context(&log_path)
+        );
+        assert_ne!(
+            first_key,
+            changed_key,
+            "a recipe-engine behavior source change must invalidate Layer 3; {}",
+            m66_log_context(&log_path)
         );
     }
 
@@ -6578,6 +9840,184 @@ tags = ["latest"]
             mock.calls_for("delete_image").len(),
             0,
             "dry-run JSON must not delete images"
+        );
+    }
+
+    #[test]
+    fn run_vm_gc_reconciles_backend_owned_image_store_residue() {
+        use ah_vm::mock::MockVmOrchestrator;
+
+        let residue =
+            PathBuf::from("/managed/images/.ah-startingpoint.qcow2.tmp-finalize-123-456-0");
+        let inaccessible =
+            PathBuf::from("/managed/images/.ah-inaccessible.qcow2.tmp-import-123-457-1");
+        let mock = MockVmOrchestrator::new()
+            .with_image_store_residue(residue.clone())
+            .with_image_store_reconcile_failure(
+                inaccessible.clone(),
+                "destination lock is inaccessible",
+            );
+        let orchs: Vec<&dyn ah_vm::VmOrchestrator> = vec![&mock];
+        let mut args = VmGcArgs {
+            keep: None,
+            older_than: None,
+            dry_run: true,
+            prune_stopped_executors: false,
+        };
+
+        let dry_output = run_vm_gc_with_format_and_stale_after(&orchs, &args, true, Duration::ZERO)
+            .expect("dry-run image-store reconciliation");
+        args.dry_run = false;
+        let apply_output =
+            run_vm_gc_with_format_and_stale_after(&orchs, &args, true, Duration::ZERO)
+                .expect("apply image-store reconciliation");
+        args.dry_run = true;
+        let after_output =
+            run_vm_gc_with_format_and_stale_after(&orchs, &args, true, Duration::ZERO)
+                .expect("post-cleanup image-store reconciliation");
+        let log_path = write_m66_log(
+            "run_vm_gc_reconciles_backend_owned_image_store_residue",
+            format!(
+                "dry_run={dry_output}\napply={apply_output}\nafter={after_output}\ncalls={:#?}\n",
+                mock.calls_for("reconcile_image_store")
+            ),
+        );
+        let dry: serde_json::Value = serde_json::from_str(&dry_output).unwrap_or_else(|error| {
+            panic!("parse dry-run JSON: {error}; log={}", log_path.display())
+        });
+        let apply: serde_json::Value =
+            serde_json::from_str(&apply_output).unwrap_or_else(|error| {
+                panic!("parse apply JSON: {error}; log={}", log_path.display())
+            });
+        let after: serde_json::Value =
+            serde_json::from_str(&after_output).unwrap_or_else(|error| {
+                panic!(
+                    "parse post-cleanup JSON: {error}; log={}",
+                    log_path.display()
+                )
+            });
+
+        assert_eq!(dry["candidate_count"], 1, "log={}", log_path.display());
+        assert_eq!(
+            dry["image_candidate_count"],
+            0,
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            dry["image_store_residue_candidate_count"],
+            1,
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            dry["candidates"][0]["kind"],
+            "interrupted-image-operation",
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            dry["candidates"][0]["path"],
+            residue.to_string_lossy().as_ref(),
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(dry["deleted_count"], 0, "log={}", log_path.display());
+        assert_eq!(dry["failure_count"], 1, "log={}", log_path.display());
+        assert_eq!(
+            dry["failures"][0]["path"],
+            inaccessible.to_string_lossy().as_ref(),
+            "per-artifact failures must retain their path; log={}",
+            log_path.display()
+        );
+
+        assert_eq!(apply["candidate_count"], 1, "log={}", log_path.display());
+        assert_eq!(apply["deleted_count"], 1, "log={}", log_path.display());
+        assert_eq!(
+            apply["image_store_residue_removed_count"],
+            1,
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            apply["deleted"][0]["path"],
+            residue.to_string_lossy().as_ref(),
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(after["candidate_count"], 0, "log={}", log_path.display());
+        assert_eq!(
+            mock.calls_for("reconcile_image_store").len(),
+            3,
+            "every GC invocation must reconcile backend residue; log={}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn run_vm_gc_rejects_invalid_age_before_reconciling_image_store() {
+        use ah_vm::mock::MockVmOrchestrator;
+
+        let residue =
+            PathBuf::from("/managed/images/.ah-startingpoint.qcow2.tmp-finalize-123-456-0");
+        let mock = MockVmOrchestrator::new().with_image_store_residue(residue.clone());
+        let orchs: Vec<&dyn ah_vm::VmOrchestrator> = vec![&mock];
+        let invalid_args = VmGcArgs {
+            keep: None,
+            older_than: Some("not-a-duration".to_owned()),
+            dry_run: false,
+            prune_stopped_executors: false,
+        };
+
+        let error =
+            run_vm_gc_with_format_and_stale_after(&orchs, &invalid_args, true, Duration::ZERO)
+                .expect_err("invalid age must reject the GC request");
+        let valid_dry_run = run_vm_gc_with_format_and_stale_after(
+            &orchs,
+            &VmGcArgs {
+                keep: None,
+                older_than: None,
+                dry_run: true,
+                prune_stopped_executors: false,
+            },
+            true,
+            Duration::ZERO,
+        )
+        .expect("dry-run after rejected request");
+        let error_chain = format!("{error:#}");
+        let log_path = write_m66_log(
+            "run_vm_gc_rejects_invalid_age_before_reconciling_image_store",
+            format!(
+                "error={error_chain}\nvalid_dry_run={valid_dry_run}\ncalls={:#?}\n",
+                mock.calls_for("reconcile_image_store")
+            ),
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&valid_dry_run).unwrap_or_else(|parse_error| {
+                panic!(
+                    "parse valid dry-run JSON: {parse_error}; log={}",
+                    log_path.display()
+                )
+            });
+
+        assert!(
+            error_chain.contains("--older-than 'not-a-duration'")
+                && error_chain.contains("cannot parse integer"),
+            "unexpected validation error; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            mock.calls_for("reconcile_image_store").len(),
+            1,
+            "only the valid follow-up may reconcile; log={}",
+            log_path.display()
+        );
+        assert_eq!(parsed["candidate_count"], 1, "log={}", log_path.display());
+        assert_eq!(
+            parsed["candidates"][0]["path"],
+            residue.to_string_lossy().as_ref(),
+            "the rejected apply must leave residue intact; log={}",
+            log_path.display()
         );
     }
 

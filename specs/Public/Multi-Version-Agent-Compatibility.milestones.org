@@ -4,10 +4,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: All six milestones (M1–M6) have landed; the remaining follow-up is CI wiring for the archive coverage gate (see M6's completion note) — `just check-agent-archive-coverage` runs locally and via pre-commit, but the GitHub Actions job that fails a PR when a plural-list version is missing an archive is deferred.  Landing that CI step is the last piece of the "coverage is a merge-gate, not a soft target" invariant.
-  :last_updated: 2026-07-11
-  :current_milestone: M6 completed pending CI wiring
-  :executive_summary: Support all `claude` and `codex` releases from the last 2 months on a rolling basis; run the session_file / AHR agreement tests against every installed version instead of a single pinned version.  Deliverables span the toolchain-versions schema, the Windows DIY sync, the Nix package attrsets, the acp-client-runs-scenario test crate's matrix expansion, an archive-recording tool, and the removal of the version-drift skip introduced in `e987de0c7` (which will be replaced by real coverage).  All six milestones (M1=392fbacf4, M2=35b3a2ebf, M3=1c3356258, M4=e01fa51fe, M5=33ca833a5, M6=TODO-M6-SHA) landed on 2026-07-11.
+  :next_steps: Original M1–M6 (claude-code + codex) have landed.  Active work is the **all-agents extension** (section "Extension: rolling matrix for ALL third-party agents") which generalises the claude/codex machinery to goose, opencode, gemini, qwen (and, as follow-ups, copilot/amp/cursor/grok).  Discovery (M1x), Nix packaging (M3x), and the update-script write-half (M8x) have landed and are verified on macOS; the outstanding pieces are cross-machine (Linux full-build verification, Windows DIY, the Rust test matrix + archive recording) and are enumerated with per-item MACHINE annotations in that section.
+  :last_updated: 2026-07-13
+  :current_milestone: M8 base M1-M6 done; all-agents extension M1x/M3x/M8x landed (macOS-verified), M2x/M4x/M6x/M9x outstanding (see MACHINE notes)
+  :executive_summary: Support all `claude` and `codex` releases from the last 2 months on a rolling basis; run the session_file / AHR agreement tests against every installed version instead of a single pinned version.  Deliverables span the toolchain-versions schema, the Windows DIY sync, the Nix package attrsets, the acp-client-runs-scenario test crate's matrix expansion, an archive-recording tool, and the removal of the version-drift skip introduced in `e987de0c7` (which will be replaced by real coverage).  All six milestones (M1=392fbacf4, M2=35b3a2ebf, M3=1c3356258, M4=e01fa51fe, M5=33ca833a5, M6=TODO-M6-SHA) landed on 2026-07-11.  The 2026-07 all-agents extension generalises this to every AH-driven agent (see the dedicated section below).
   :END:
 
 * Introduction
@@ -583,3 +583,199 @@
   (recorder is run manually in the PR); otherwise the M6 archive gate
   fails and the PR is un-mergeable — which is the intended
   forcing-function.
+
+* Extension: rolling matrix for ALL third-party agents (2026-07)
+  :PROPERTIES:
+  :status: in_progress
+  :last_updated: 2026-07-13
+  :END:
+
+  The original M1–M6 scoped multi-version support to claude-code + codex
+  and explicitly deferred the other agents.  This extension generalises
+  the same discover → install → package → test → automate spine to every
+  AH-driven agent.  The ``Mx`` numbering below mirrors the base ``M``
+  milestone it generalises.
+
+** Agent inventory and channels
+
+   AH's driven agents (``crates/ah-core/src/observed_events.rs`` AgentType
+   + the extended set in ``tests/e2e-tests/acp-client-runs-scenario/
+   src/agent_types.rs``) split by distribution channel:
+
+   - *Already multi-versioned:* claude-code (vendor CDN + GitHub release
+     list), codex (GitHub release tarball).
+   - *github-release (added):* goose (``block/goose``), opencode
+     (``anomalyco/opencode``; linux-x64 uses the AVX2-free ``-baseline``
+     asset — see ``nix/package-sets/opencode-baseline.nix``).
+   - *npm, self-contained (added):* gemini (``@google/gemini-cli``,
+     ``bundle/gemini.js``), qwen (``@qwen-code/qwen-code``, vendored).
+   - *npm, per-platform native (added):* copilot (``@github/copilot``) — the
+     top-level package is a ``npm-loader.js`` that execs a per-platform native
+     package ``@github/copilot-<platform>-<arch>`` (a ~140 MB self-contained
+     binary + vendored ripgrep/prebuilds).  Packaged via the "npm-platform"
+     shape (version list from the main package; per-version, per-platform hash =
+     the native package's SRI integrity).
+   - *NOT auto-enumerable (single "current" pin):* amp (``@sourcegraph/amp``
+     — continuous deploy, ~3766 versions, many/day; a discrete rolling
+     matrix is meaningless), cursor-cli and grok (no public GitHub/npm/PyPI
+     release feed; vendor CDN / installer only).
+
+** LANDED (verified on macOS/aarch64-darwin)
+
+   - *M1x — channel-aware discovery.*
+     ``scripts/agent_versions_common.py`` gained a ``channel`` field on each
+     ``TOOLS`` entry and an npm path (``load_releases`` /
+     ``normalize_npm_releases`` + ``fetch_npm_registry`` — the FULL packument
+     is required for the per-version ``time`` map).  Entries added for goose,
+     opencode, gemini, qwen, copilot.  ``discover-agent-versions.py`` uses the
+     channel loader and ``ensure_env_key`` so a not-yet-seeded plural key is
+     proposed as an addition.  Tests: ``scripts/test_discover_agent_channels.py``
+     (+ fixtures ``tests/fixtures/agent-channels/``); pre-existing discovery
+     tests still pass.  Live discovery finds ~173 versions across the 7
+     auto-tracked agents.
+
+   - *M3x — Nix multi-version packaging.*
+     ``nix/package-sets/tools.nix`` gained ``mkNpmAgentVersion`` (self-
+     contained npm CLIs; resolves the bin entry from each version's
+     package.json at build time because upstreams rename it — e.g. qwen
+     ``cli.js`` → ``cli-entry.js``) and ``mkGithubAgentVersion`` (prebuilt
+     binaries; ``unzip`` for macOS ``.zip``, ``autoPatchelfHook`` for Linux
+     gnu; opencode linux-x64 → ``-baseline`` asset).  Exposed as
+     ``{goose,opencode,gemini,qwen}-versions`` in ``legacyPackages``.  To keep
+     ``nix develop`` cheap, the interactive shell force-builds only claude/codex
+     (``agentVersionSymlinks``); the FULL per-version set across all agents is a
+     separate on-demand ``agentVersionMatrix`` package that CI / the test matrix
+     realizes, so entering the shell no longer downloads gigabytes of agent
+     binaries.
+     Verified: ``nix build`` + ``--version`` for gemini/qwen (incl. an older
+     ``cli.js`` entry point), goose, opencode (incl. digest-derived older
+     versions 1.15.0 / 1.34.1); ``nix develop`` evaluates and stays light.
+
+   - *M8x — update-script write-half (new channels).*
+     ``scripts/update-agent-versions.py`` gained: a ``--agents`` slug filter
+     (mirrors the M8 workflow input); ``ChecksumSource`` support for npm SRI
+     integrity, GitHub per-asset ``digest`` (``sha256:…`` from the Releases API
+     — avoids downloading multi-GB artifacts just to hash), and per-platform npm
+     integrity; nix renderers/parsers for three new shapes (``<slug>-sources`` =
+     ``{ver:{plat:{asset,sha256}}}``; ``<slug>-npm`` = ``{ver:sri}``; and the
+     copilot ``{ver:{plat:{package,integrity}}}`` npm-platform shape); and a
+     guard so agents without a ``DIY_*_VERSIONS`` env key are written to
+     ``nix/agent-versions.nix`` only (env file untouched).  Test:
+     ``scripts/test_update_agent_channels.py``.
+     Used to fully populate ``nix/agent-versions.nix``: gemini (11), qwen (21),
+     copilot (23) — full; goose (9), opencode (37) — full across all four unix
+     platforms via GitHub digests.
+
+   - *copilot (npm per-platform native).*  ``mkCopilotVersionAgent`` in
+     ``tools.nix`` fetches ``@github/copilot-<platform>-<arch>`` (integrity from
+     ``copilot-sources``), keeps its whole tree (the native binary spawns
+     sibling ripgrep/prebuilds by self-path), and symlinks ``bin/copilot`` to
+     the native binary; Linux gets ``autoPatchelfHook``.  Verified on macOS:
+     ``copilot --version`` → ``GitHub Copilot CLI 1.0.70``.
+
+** OUTSTANDING — must run on another machine (MACHINE annotations)
+
+*** M9x: full-build verification on Linux
+    :PROPERTIES:
+    :machine: x86_64-linux (the AVX2-less high-mem server) AND aarch64-linux
+    :END:
+    macOS can only build the darwin assets.  On Linux, build every populated
+    version to confirm the ELF paths resolve:
+    - ``nix build .#legacyPackages.x86_64-linux.opencode-versions.<ver>`` for
+      all 37 — this is the load-bearing check that the ``-baseline`` asset
+      actually runs on the older-generation CPU (the whole reason opencode is
+      special).  Run ``opencode --version`` on that host, not just build.
+    - ``goose-versions`` (gnu binaries → autoPatchelfHook rpath) all 9.
+    - gemini/qwen are platform-independent JS; a Linux ``nix build`` is a
+      cheap sanity check.
+    - ``copilot-versions`` all 23 on Linux — the native binary is ELF there and
+      relies on ``autoPatchelfHook`` (untested on macOS, which uses Mach-O);
+      confirm ``copilot --version`` after the patch.
+    - Add the new agents to ``agentVersionPackagingCheck`` (currently
+      claude/codex only) so CI proves every version's binary reports its
+      declared version.
+
+*** M2x: Windows DIY multi-version install
+    :PROPERTIES:
+    :machine: Windows
+    :END:
+    Generalise ``scripts/windows-devenv/windows-diy-sync.ps1`` +
+    ``toolchain-versions.env`` + ``env.ps1`` to install and publish
+    ``AH_INSTALLED_<AGENT>_VERSIONS`` for goose/opencode (github zips) and
+    gemini/qwen/copilot (npm).  The write-half currently skips the env file
+    for these agents (nix-only); wiring the Windows side means seeding the
+    ``DIY_<AGENT>_VERSIONS`` plural keys and teaching the write-half to emit
+    their per-target Windows SHA keys (goose/opencode publish a
+    ``*windows*.zip``; npm agents install via ``npm i -g``).
+
+*** M4x: Rust test matrix + M5x recorder + M6x coverage gate
+    :PROPERTIES:
+    :machine: any host WITH the agents installed + the mock LLM proxy (i.e. a
+      full `nix develop` + network); NOT verifiable from a bare eval
+    :END:
+
+    **opencode — record-arm version matrix LANDED + verified on macOS.**
+    ``ah-agents/src/opencode.rs`` now honors ``AH_OPENCODE_BINARY`` (via
+    ``resolve_preferred_binary``, like claude/codex/grok) so a pinned build is
+    used; ``build.rs`` emits an ``opencode_agreement_matrix.rs``;
+    ``session_file_ahr_agreement.rs`` gained
+    ``run_opencode_agreement_for_install`` / ``_via_which`` + a
+    ``mod session_file_agreement_opencode`` (the standalone unversioned test is
+    now the matrix ``fallback`` sub-test) + the archive-precheck /
+    binary-pin arms; the recorder's ``SUPPORTED_TOOLS`` + env-key arms accept
+    ``opencode``.  Verified: full compile; ``session_file_agreement_opencode``
+    fallback passes (89s); with ``AH_INSTALLED_OPENCODE_VERSIONS`` set the
+    codegen emits ``v1_17_18`` / ``v1_14_49`` sub-tests; the recorder writes
+    ``opencode/<ver>/tools.json`` from a corpus ``request.json``.  REMAINING for
+    opencode: the 37 window versions each need a live-captured
+    ``crates/llm-api-proxy/tests/fixtures/recorded-agent-requests/opencode/<ver>/request.json``
+    (run the real binary against the proxy) before their per-version sub-tests
+    go green and before opencode is added to the M6x coverage gate.  Only three
+    opencode corpus versions exist today (1.2.27 / 1.14.35 / 8.14.1), none
+    in-window.
+
+    For the OTHER agents:
+    - Realize versions + export env: ``nix build .#agentVersionMatrix`` (or the
+      individual ``.#<slug>-versions.<ver>``), then set
+      ``AH_INSTALLED_{GOOSE,OPENCODE,GEMINI,QWEN}_VERSIONS`` from that build's
+      per-agent version dirs — the interactive dev shell deliberately does NOT
+      export these (to stay light), so the matrix harness/CI must.
+    - ``build.rs`` + ``src/version_matrix.rs``: add those env vars to the parsed
+      set and emit per-agent record-arm matrices.  Consolidate the
+      record arm's duplicated ``resolve_agent_binary_in_install`` /
+      ``agent_archive_dir_for`` onto the ``version_matrix`` crate first so a
+      new agent is wired once (see the base-doc research note).
+    - ``tests/session_file_ahr_agreement.rs``: add
+      ``run_<agent>_agreement_for_install`` bodies + ``mod`` wrappers.  This
+      is per-agent integration work (how each agent is spawned / where its
+      session file lives) and can only be verified by actually running the
+      agents against the mock proxy.
+    - ``crates/ah-agent-archive-recorder/src/lib.rs``: add the new slugs to
+      ``SUPPORTED_TOOLS`` + the env-key match (small).
+    - Record ``agent-requests/<agent>/<version>/tools.json`` for every
+      populated version via ``just record-agent-archive <agent> <version>``
+      (needs the live agent + proxy).
+    - ``scripts/check-agent-archive-coverage.py``: add one ``TOOLS`` row per
+      agent (``("DIY_<AGENT>_VERSIONS", "<slug>", "<slug>")``).  This gate
+      will fail until the archives above exist — the intended forcing
+      function — so land it in the same change as the recordings.
+    - Resume arm (M7-style) for goose/opencode needs per-agent native
+      session-format writers (SQLite); separate, larger, out of scope here.
+
+** FOLLOW-UPS (box-doable later; not blocking)
+
+   - *amp / cursor / grok:* keep as single "current" pins; document that they
+     are intentionally excluded from the rolling matrix.
+   - *M8x automation (LANDED):* ``.github/workflows/update-agent-versions.yml``
+     now passes its ``agents`` dispatch input through to
+     ``update-agent-versions.py --agents`` and its PR summary reports every
+     agent (parsed from ``nix/agent-versions.nix``), so the daily cron keeps
+     all auto-tracked agents current.  Still needs live manually-triggered
+     ``workflow_dispatch`` runs to confirm the self-hosted runner has network +
+     the app-token secrets behave as expected.
+   - *devshell cost (RESOLVED):* the interactive ``nix develop`` originally
+     force-built every populated version (~150, incl. large opencode/goose
+     binaries, GBs on a cold cache).  Fixed by splitting the on-demand
+     ``agentVersionMatrix`` package out of ``agentVersionSymlinks``: the shell
+     now force-builds only claude/codex, and CI / the test matrix realizes the
+     full set via ``nix build .#agentVersionMatrix``.

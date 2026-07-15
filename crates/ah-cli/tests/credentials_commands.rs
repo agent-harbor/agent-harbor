@@ -1201,6 +1201,97 @@ fn verify_updates_status_and_timestamp() -> Result<(), Box<dyn std::error::Error
 }
 
 #[test]
+fn verify_accepts_modern_claude_oauth_credentials() -> Result<(), Box<dyn std::error::Error>> {
+    let home = TempDir::new()?;
+    let cfg = config_for(&home);
+    let mut registry = AccountRegistry::new();
+    let mut account = Account::new("modern-claude-oauth".to_string(), AgentSoftware::Claude);
+    account.status = AccountStatus::Inactive;
+    registry.add_account(account.clone());
+    let access_token = "cli-claude-oauth-access-super-secret";
+    let refresh_token = "cli-claude-oauth-refresh-super-secret";
+
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async {
+        save_registry(&cfg, &registry).await.unwrap();
+        write_account_credentials(
+            &cfg,
+            &account,
+            &serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": access_token,
+                    "refreshToken": refresh_token,
+                    "expiresAt": 4_102_444_800_000_u64
+                },
+                "mcpOAuth": {}
+            }),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    });
+
+    let mut cmd = ah_bin();
+    let runtime_log_path = log_path_for("verify_modern_claude_oauth_runtime");
+    cmd.env("AH_HOME", home.path()).arg("--log-file").arg(&runtime_log_path).args([
+        "credentials",
+        "--json",
+        "verify",
+        "modern-claude-oauth",
+    ]);
+    let output = cmd.output()?;
+    let mut log = Vec::new();
+    log.extend_from_slice(&output.stdout);
+    log.extend_from_slice(&output.stderr);
+    let log_path = write_test_log("verify_modern_claude_oauth", &log);
+    if !output.status.success() {
+        report_log_on_failure(&log_path);
+        panic!(
+            "modern Claude OAuth verification should succeed, status={:?}",
+            output.status
+        );
+    }
+
+    let payload: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(payload["status"].as_str(), Some("active"), "{payload}");
+    assert_eq!(payload["api_verified"].as_bool(), Some(true), "{payload}");
+    assert!(payload["error"].is_null(), "{payload}");
+    let rendered_stdout = String::from_utf8_lossy(&output.stdout);
+    let rendered_stderr = String::from_utf8_lossy(&output.stderr);
+    let rendered_log = std::fs::read_to_string(&runtime_log_path)?;
+    for secret in [access_token, refresh_token] {
+        assert!(
+            !rendered_stdout.contains(secret)
+                && !rendered_stderr.contains(secret)
+                && !rendered_log.contains(secret),
+            "credential verification output and logs must not expose OAuth secrets"
+        );
+    }
+
+    rt.block_on(async {
+        let stored = load_registry(&cfg).await.expect("load verified registry");
+        let account = stored
+            .find_account("modern-claude-oauth")
+            .expect("verified account should remain registered");
+        assert_eq!(account.status, AccountStatus::Active);
+        assert_eq!(
+            account.telemetry.last_verify_result,
+            Some(VerifyResult::Success)
+        );
+        let notes = account.telemetry.verify_notes.as_deref().unwrap_or_default();
+        for secret in [access_token, refresh_token] {
+            assert!(
+                !notes.contains(secret),
+                "persisted verification telemetry must not expose OAuth secrets"
+            );
+        }
+    });
+
+    Ok(())
+}
+
+#[test]
 fn verify_rejects_structurally_invalid_codex_credentials() -> Result<(), Box<dyn std::error::Error>>
 {
     let home = TempDir::new()?;

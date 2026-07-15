@@ -283,6 +283,7 @@ impl RestHarness {
             with_desktop: None,
             allow_desktop_sharing: false,
             parent_session_id: None,
+            extras: None,
         };
         self.session_store
             .create_session(&request)

@@ -950,7 +950,7 @@ pub fn default_recordings_dir() -> PathBuf {
             .join(".local")
             .join("share")
     });
-    base.join("agent-harbor").join("recordings")
+    crate::paths::with_worktree_isolation(base.join("agent-harbor")).join("recordings")
 }
 
 /// Default daemon-state SQLite path.  Honors `AH_DAEMON_DB_PATH`, then
@@ -971,7 +971,7 @@ pub fn default_daemon_db_path() -> PathBuf {
             .join(".local")
             .join("share")
     });
-    base.join("agent-harbor").join("daemon.sqlite")
+    crate::paths::with_worktree_isolation(base.join("agent-harbor")).join("daemon.sqlite")
 }
 
 // ---------------------------------------------------------------------------

@@ -443,6 +443,17 @@ function Get-VersionList {
 $codexVersions = Get-VersionList -Versions $versions -Key "DIY_CODEX_VERSIONS" -SingularValue $codexVersion
 $claudeCodeVersions = Get-VersionList -Versions $versions -Key "DIY_CLAUDE_CODE_VERSIONS" -SingularValue $claudeCodeVersion
 $gooseVersion = $versions["DIY_GOOSE_VERSION"]
+$gooseVersions = Get-VersionList -Versions $versions -Key "DIY_GOOSE_VERSIONS" -SingularValue $gooseVersion
+$opencodeVersions = Get-VersionList -Versions $versions -Key "DIY_OPENCODE_VERSIONS" -SingularValue $opencodeVersion
+# npm-distributed agents (M2x). Each rolling version is `npm install`ed into
+# its own worktree-local prefix so multi-version tests can point at explicit
+# paths without polluting a global node_modules.
+$geminiVersion = $versions["DIY_GEMINI_VERSION"]
+$geminiVersions = Get-VersionList -Versions $versions -Key "DIY_GEMINI_VERSIONS" -SingularValue $geminiVersion
+$qwenVersion = $versions["DIY_QWEN_VERSION"]
+$qwenVersions = Get-VersionList -Versions $versions -Key "DIY_QWEN_VERSIONS" -SingularValue $qwenVersion
+$copilotVersion = $versions["DIY_COPILOT_VERSION"]
+$copilotVersions = Get-VersionList -Versions $versions -Key "DIY_COPILOT_VERSIONS" -SingularValue $copilotVersion
 # Built-in compilation benchmarks: MinGW gcc (Nim csources), Ninja
 # (LLVM subset / Chromium autoninja), depot_tools (Chromium). These are
 # only required by `just bench-nim`, `bench-llvm-subset`, `bench-chromium`;
@@ -1453,14 +1464,27 @@ function Install-ExeShim {
     }
   }
   if ($needsCopy) {
-    Copy-Item -LiteralPath $TargetExe -Destination $shimPath -Force
+    try {
+      Copy-Item -LiteralPath $TargetExe -Destination $shimPath -Force -ErrorAction Stop
+    } catch [System.IO.IOException] {
+      # The old shim is being held open by a running process — commonly the
+      # very Claude Code / codex session that invoked the sync. Emit a clear
+      # warning and continue so the rest of the sync can complete. The stale
+      # shim keeps working for the running session; a subsequent sync (with
+      # the process closed) will pick up the fresh version.
+      Write-Warning "$ShimName shim in $shimPath is currently in use and could not be replaced. Close the running $ShimName process and re-run windows-diy-sync.ps1 to update it."
+    }
   }
   # Remove any stale `.cmd` shim from a previous sync. PATHEXT would prefer
   # the `.exe` anyway, but stale `.cmd` files confuse `where.exe`/which
   # diagnostics and waste disk space.
   $staleCmd = Join-Path $customToolsBinDir ($ShimName + ".cmd")
   if (Test-Path $staleCmd) {
-    Remove-Item -LiteralPath $staleCmd -Force
+    try {
+      Remove-Item -LiteralPath $staleCmd -Force -ErrorAction Stop
+    } catch [System.IO.IOException] {
+      Write-Warning "$ShimName stale .cmd shim at $staleCmd could not be removed (in use)."
+    }
   }
 }
 
@@ -1511,23 +1535,48 @@ function Install-ZipAsset {
 }
 
 # -- opencode (sst/opencode) ----------------------------------------------
-# Upstream ships a single `opencode.exe` inside the zip.  We install to
-# $InstallRoot/opencode/<version>/opencode.exe and expose both `opencode`
-# (used by tests that look up the canonical binary) and `opencode-local`
-# (the Nix shim alias used by the bulk of acp-client-runs-scenario tests).
-if ($opencodeDir) {
+# M2x (Multi-Version Agent Compatibility): loop DIY_OPENCODE_VERSIONS and
+# install every version in the list under $InstallRoot/opencode/<version>/
+# so the M4x test matrix can iterate them. The singular DIY_OPENCODE_VERSION
+# still drives which install dir the `opencode.exe` shim in <customToolsDir>
+# points to; additional versions land as siblings, resolved by explicit path
+# in tests. Per-version SHA lookup convention:
+#   OPENCODE_SHA256_<VER-with-underscores>_<WINDOWS-VARIANT>
+#     e.g. OPENCODE_SHA256_1_17_18_WINDOWS_X64
+# The LEGACY un-versioned key OPENCODE_SHA256_<WINDOWS-VARIANT> is accepted
+# only when the version equals the singular DIY_OPENCODE_VERSION pin.
+if ($opencodeVersions.Count -gt 0) {
   $opencodeArchTag = if ($targets.Rust -eq "aarch64-pc-windows-msvc") { "windows-arm64" } else { "windows-x64" }
-  $opencodeShaKey = if ($targets.Rust -eq "aarch64-pc-windows-msvc") { "OPENCODE_SHA256_WINDOWS_ARM64" } else { "OPENCODE_SHA256_WINDOWS_X64" }
+  $opencodeArchKey = if ($targets.Rust -eq "aarch64-pc-windows-msvc") { "WINDOWS_ARM64" } else { "WINDOWS_X64" }
   $opencodeAsset = "opencode-$opencodeArchTag.zip"
-  $opencodeUrl = "https://github.com/sst/opencode/releases/download/v$opencodeVersion/$opencodeAsset"
-  $opencodeExe = Join-Path $opencodeDir "opencode.exe"
-  $opencodeSha = Get-RequiredSha256 -Versions $versions -Key $opencodeShaKey
-  Install-ZipAsset -Url $opencodeUrl -Sha256 $opencodeSha -Label $opencodeAsset -DestDir $opencodeDir -SentinelExe $opencodeExe
-  if (-not (Test-Path $opencodeExe)) {
-    throw "opencode.exe not found at $opencodeExe after opencode sync."
+  $legacyOpencodeShaKey = "OPENCODE_SHA256_${opencodeArchKey}"
+  foreach ($ver in $opencodeVersions) {
+    if ([string]::IsNullOrWhiteSpace($ver)) { continue }
+    $verDir = Join-Path $InstallRoot "opencode\$ver"
+    Ensure-Dir $verDir
+    $verUnderscored = $ver.Replace(".", "_").Replace("-", "_")
+    $perVerShaKey = "OPENCODE_SHA256_${verUnderscored}_${opencodeArchKey}"
+    $shaKey = $null
+    if ($versions.ContainsKey($perVerShaKey) -and -not [string]::IsNullOrWhiteSpace($versions[$perVerShaKey])) {
+      $shaKey = $perVerShaKey
+    } elseif ($ver -eq $opencodeVersion -and $versions.ContainsKey($legacyOpencodeShaKey) -and -not [string]::IsNullOrWhiteSpace($versions[$legacyOpencodeShaKey])) {
+      $shaKey = $legacyOpencodeShaKey
+    } else {
+      throw "Missing SHA256 for opencode ${ver}: expected '$perVerShaKey' in toolchain-versions.env (legacy key '$legacyOpencodeShaKey' is only accepted when the version equals DIY_OPENCODE_VERSION=$opencodeVersion)."
+    }
+    $opencodeUrl = "https://github.com/sst/opencode/releases/download/v$ver/$opencodeAsset"
+    $opencodeExe = Join-Path $verDir "opencode.exe"
+    $opencodeSha = Get-RequiredSha256 -Versions $versions -Key $shaKey
+    Install-ZipAsset -Url $opencodeUrl -Sha256 $opencodeSha -Label "opencode $ver ($opencodeAsset)" -DestDir $verDir -SentinelExe $opencodeExe
+    if (-not (Test-Path $opencodeExe)) {
+      throw "opencode.exe not found at $opencodeExe after opencode sync (version $ver)."
+    }
+    Write-Host "opencode $ver installed at $verDir"
+    if ($ver -eq $opencodeVersion) {
+      Install-ExeShim -ShimName "opencode" -TargetExe $opencodeExe
+      Install-ExeShim -ShimName "opencode-local" -TargetExe $opencodeExe
+    }
   }
-  Install-ExeShim -ShimName "opencode" -TargetExe $opencodeExe
-  Install-ExeShim -ShimName "opencode-local" -TargetExe $opencodeExe
 }
 
 # -- codex (openai/codex) ------------------------------------------------
@@ -1785,21 +1834,163 @@ if ($depotToolsDir) {
 }
 
 # -- goose (block/goose) -------------------------------------------------
+# M2x (Multi-Version Agent Compatibility): loop DIY_GOOSE_VERSIONS and
+# install every version in the list under $InstallRoot/goose/<version>/.
 # Upstream only ships x86_64 Windows. Under WoA we install the x86_64 build
 # anyway, which Windows-on-ARM runs through the x64 emulator. The Nix shim
 # `goose-local` simply runs `goose`, so our .cmd shim does the same.
-if ($gooseDir) {
+# Per-version SHA lookup:
+#   GOOSE_SHA256_<VER-with-underscores>_X86_64_PC_WINDOWS_MSVC
+# The un-versioned GOOSE_SHA256_X86_64_PC_WINDOWS_MSVC key is accepted for
+# the singular pin only (legacy pre-M2x fallback).
+if ($gooseVersions.Count -gt 0) {
   $gooseAsset = "goose-x86_64-pc-windows-msvc.zip"
-  $gooseUrl = "https://github.com/block/goose/releases/download/v$gooseVersion/$gooseAsset"
-  $gooseExe = Join-Path $gooseDir "goose-package\goose.exe"
-  $gooseSha = Get-RequiredSha256 -Versions $versions -Key "GOOSE_SHA256_X86_64_PC_WINDOWS_MSVC"
-  Install-ZipAsset -Url $gooseUrl -Sha256 $gooseSha -Label $gooseAsset -DestDir $gooseDir -SentinelExe $gooseExe
-  if (-not (Test-Path $gooseExe)) {
-    throw "goose.exe not found at $gooseExe after goose sync."
+  $legacyGooseShaKey = "GOOSE_SHA256_X86_64_PC_WINDOWS_MSVC"
+  foreach ($ver in $gooseVersions) {
+    if ([string]::IsNullOrWhiteSpace($ver)) { continue }
+    $verDir = Join-Path $InstallRoot "goose\$ver"
+    Ensure-Dir $verDir
+    $verUnderscored = $ver.Replace(".", "_").Replace("-", "_")
+    $perVerShaKey = "GOOSE_SHA256_${verUnderscored}_X86_64_PC_WINDOWS_MSVC"
+    $shaKey = $null
+    if ($versions.ContainsKey($perVerShaKey) -and -not [string]::IsNullOrWhiteSpace($versions[$perVerShaKey])) {
+      $shaKey = $perVerShaKey
+    } elseif ($ver -eq $gooseVersion -and $versions.ContainsKey($legacyGooseShaKey) -and -not [string]::IsNullOrWhiteSpace($versions[$legacyGooseShaKey])) {
+      $shaKey = $legacyGooseShaKey
+    } else {
+      throw "Missing SHA256 for goose ${ver}: expected '$perVerShaKey' in toolchain-versions.env (legacy key '$legacyGooseShaKey' is only accepted when the version equals DIY_GOOSE_VERSION=$gooseVersion)."
+    }
+    $gooseUrl = "https://github.com/block/goose/releases/download/v$ver/$gooseAsset"
+    $gooseExe = Join-Path $verDir "goose-package\goose.exe"
+    $gooseSha = Get-RequiredSha256 -Versions $versions -Key $shaKey
+    Install-ZipAsset -Url $gooseUrl -Sha256 $gooseSha -Label "goose $ver ($gooseAsset)" -DestDir $verDir -SentinelExe $gooseExe
+    if (-not (Test-Path $gooseExe)) {
+      throw "goose.exe not found at $gooseExe after goose sync (version $ver)."
+    }
+    Write-Host "goose $ver installed at $verDir"
+    if ($ver -eq $gooseVersion) {
+      Install-ExeShim -ShimName "goose" -TargetExe $gooseExe
+      Install-ExeShim -ShimName "goose-local" -TargetExe $gooseExe
+    }
   }
-  Install-ExeShim -ShimName "goose" -TargetExe $gooseExe
-  Install-ExeShim -ShimName "goose-local" -TargetExe $gooseExe
 }
+
+# -- npm-distributed agents (gemini, qwen, copilot) -----------------------
+# M2x: install every rolling-window version into its own worktree-local
+# npm prefix at $InstallRoot/<tool>/<version>/. Follows the same pattern as
+# claude-code-acp above: a pinned package.json, `npm install --ignore-scripts`,
+# then a .cmd shim that invokes node on the resolved bin. The singular
+# DIY_<TOOL>_VERSION pin drives which install dir gets the `<tool>.cmd`
+# shim in <customToolsDir>; extra versions land as siblings so the M4x test
+# matrix can iterate them via explicit paths.
+function Install-NpmAgentVersions {
+  param(
+    [string]$ToolSlug,      # e.g. "gemini"
+    [string]$PackageName,   # e.g. "@google/gemini-cli"
+    [string]$SingularPin,   # DIY_<TOOL>_VERSION
+    [string[]]$Versions,    # DIY_<TOOL>_VERSIONS (plural, includes singular)
+    [string[]]$ShimNames,   # e.g. @("gemini") or @("copilot")
+    [string]$NpmCmdPath,    # $npmCmd from outer scope
+    [string]$InstallRootPath,
+    [string]$CustomToolsBin,
+    [string]$NodeExePath
+  )
+  if ($Versions.Count -eq 0) { return }
+  if (-not (Test-Path $NpmCmdPath)) {
+    throw "npm.cmd not found at $NpmCmdPath while installing $ToolSlug versions."
+  }
+  foreach ($ver in $Versions) {
+    if ([string]::IsNullOrWhiteSpace($ver)) { continue }
+    $verDir = Join-Path $InstallRootPath (Join-Path $ToolSlug $ver)
+    Ensure-Dir $verDir
+    $nodeModules = Join-Path $verDir "node_modules"
+    $pkgJsonPath = Join-Path $verDir "package.json"
+    # Locate the installed package's package.json so we can resolve its `bin`.
+    # Package name may be scoped (@scope/name); split on the first '/' for the
+    # node_modules directory layout.
+    $installedPkgDir = Join-Path $nodeModules $PackageName.Replace('/', [IO.Path]::DirectorySeparatorChar)
+    $installedPkgJson = Join-Path $installedPkgDir "package.json"
+    if ($Force -or -not (Test-Path $installedPkgJson)) {
+      $pkgJson = "{`n  `"name`": `"diy-$ToolSlug-$ver`",`n  `"version`": `"0.0.0`",`n  `"private`": true,`n  `"dependencies`": {`n    `"$PackageName`": `"$ver`"`n  }`n}`n"
+      [System.IO.File]::WriteAllText($pkgJsonPath, $pkgJson, [System.Text.Encoding]::ASCII)
+      & $NpmCmdPath install --prefix $verDir --no-audit --no-fund --ignore-scripts
+      if ($LASTEXITCODE -ne 0) {
+        throw "npm install $PackageName@$ver failed under $verDir (exit code $LASTEXITCODE)."
+      }
+    }
+    if (-not (Test-Path $installedPkgJson)) {
+      throw "$ToolSlug package $PackageName@$ver did not land at $installedPkgDir."
+    }
+    # Resolve the `bin` entry from the installed package.json. The field can
+    # be a scalar (single bin same name as package) or an object mapping
+    # shim-name -> relative script path. When it's an object with multiple
+    # entries, we use the first ShimName from $ShimNames as the lookup key,
+    # falling back to the package's short name.
+    $binRel = $null
+    try {
+      $meta = Get-Content -Raw -Path $installedPkgJson | ConvertFrom-Json
+      $bin = $meta.bin
+      if ($bin -is [string]) {
+        $binRel = $bin
+      } elseif ($bin) {
+        # Try each requested shim name; fall back to package short-name key.
+        foreach ($sh in $ShimNames) {
+          if ($bin.PSObject.Properties[$sh]) {
+            $binRel = $bin.$sh
+            break
+          }
+        }
+        if (-not $binRel) {
+          $shortName = ($PackageName -split "/")[-1]
+          if ($bin.PSObject.Properties[$shortName]) {
+            $binRel = $bin.$shortName
+          }
+        }
+      }
+    } catch {
+      throw "Failed to parse $installedPkgJson while installing $ToolSlug ${ver}: $($_.Exception.Message)"
+    }
+    if ([string]::IsNullOrWhiteSpace($binRel)) {
+      throw "No `bin` entry found in $installedPkgJson for $ToolSlug $ver."
+    }
+    $binAbs = Join-Path $installedPkgDir $binRel
+    if (-not (Test-Path $binAbs)) {
+      throw "Resolved bin script does not exist: $binAbs (from $installedPkgJson)."
+    }
+    Write-Host "$ToolSlug $ver installed at $verDir (bin: $binRel)"
+    if ($ver -eq $SingularPin) {
+      # Emit a .cmd shim that invokes node on the resolved bin. Copies the
+      # claude-code-acp pattern above: node <bin.js> %* to preserve exit codes
+      # and quoted arg forwarding.
+      $shimContent = "@echo off`r`ncall `"$NodeExePath`" `"$binAbs`" %*`r`n"
+      foreach ($sh in $ShimNames) {
+        $shimPath = Join-Path $CustomToolsBin ($sh + ".cmd")
+        [System.IO.File]::WriteAllText($shimPath, $shimContent, [System.Text.Encoding]::ASCII)
+        # Purge any stale .exe shim from a previous native install.
+        $staleExe = Join-Path $CustomToolsBin ($sh + ".exe")
+        if (Test-Path $staleExe) { Remove-Item -LiteralPath $staleExe -Force }
+      }
+    }
+  }
+}
+
+Install-NpmAgentVersions -ToolSlug "gemini" -PackageName "@google/gemini-cli" `
+  -SingularPin $geminiVersion -Versions $geminiVersions `
+  -ShimNames @("gemini") `
+  -NpmCmdPath $npmCmd -InstallRootPath $InstallRoot `
+  -CustomToolsBin $customToolsBinDir -NodeExePath $nodeExe
+
+Install-NpmAgentVersions -ToolSlug "qwen" -PackageName "@qwen-code/qwen-code" `
+  -SingularPin $qwenVersion -Versions $qwenVersions `
+  -ShimNames @("qwen", "qwen-code") `
+  -NpmCmdPath $npmCmd -InstallRootPath $InstallRoot `
+  -CustomToolsBin $customToolsBinDir -NodeExePath $nodeExe
+
+Install-NpmAgentVersions -ToolSlug "copilot" -PackageName "@github/copilot" `
+  -SingularPin $copilotVersion -Versions $copilotVersions `
+  -ShimNames @("copilot") `
+  -NpmCmdPath $npmCmd -InstallRootPath $InstallRoot `
+  -CustomToolsBin $customToolsBinDir -NodeExePath $nodeExe
 
 Write-Host "DIY toolchain synced under: $InstallRoot"
 Write-Host "Rust: $rustVersion"
@@ -1824,9 +2015,14 @@ Write-Host "Standalone hooks: shfmt=$shfmtVersion addlicense=$addlicenseVersion"
 if (-not [string]::IsNullOrWhiteSpace($winfspVersion)) {
   Write-Host "WinFsp: $winfspVersion"
 }
-Write-Host "AI agents: opencode=$opencodeVersion codex=$codexVersion codex-acp=$codexAcpVersion claude-code=$claudeCodeVersion claude-code-acp=$claudeCodeAcpVersion goose=$gooseVersion"
+Write-Host "AI agents: opencode=$opencodeVersion codex=$codexVersion codex-acp=$codexAcpVersion claude-code=$claudeCodeVersion claude-code-acp=$claudeCodeAcpVersion goose=$gooseVersion gemini=$geminiVersion qwen=$qwenVersion copilot=$copilotVersion"
 Write-Host "codex versions (M2 rolling window): $($codexVersions -join ', ')"
 Write-Host "claude-code versions (M2 rolling window): $($claudeCodeVersions -join ', ')"
+Write-Host "goose versions (M2x rolling window): $($gooseVersions -join ', ')"
+Write-Host "opencode versions (M2x rolling window): $($opencodeVersions -join ', ')"
+Write-Host "gemini versions (M2x rolling window): $($geminiVersions -join ', ')"
+Write-Host "qwen versions (M2x rolling window): $($qwenVersions -join ', ')"
+Write-Host "copilot versions (M2x rolling window): $($copilotVersions -join ', ')"
 if (-not [string]::IsNullOrWhiteSpace($mingwGccVersion)) {
   Write-Host "MinGW gcc (bench-nim): $mingwGccVersion"
 }

@@ -118,7 +118,7 @@ def test_no_new_versions_prints_noop_sentinel() -> None:
             )
 
         stdout = result.stdout
-        if "No new claude-code or codex releases" not in stdout:
+        if "No new agent releases" not in stdout:
             raise TestFailure(
                 f"expected no-op sentinel missing from stdout:\n{stdout}"
             )
@@ -129,9 +129,74 @@ def test_no_new_versions_prints_noop_sentinel() -> None:
                 )
 
 
+def test_cursor_latest_build_proposed_in_nix() -> None:
+    """Cursor's latest install-page build is proposed as an agent-versions.nix diff.
+
+    Cursor is unix-only and lives only in the Nix file, discovered from the public
+    install page (cache: cursor-install.txt). The GitHub env stays no-op.
+    """
+    with tempfile.TemporaryDirectory(prefix="ah-discover-cursor-") as tmp:
+        tmp_path = Path(tmp)
+        env_path = tmp_path / "toolchain-versions.env"
+        _write_env_file(
+            env_path,
+            ",".join(EXPECTED_IN_WINDOW_CLAUDE),
+            ",".join(EXPECTED_IN_WINDOW_CODEX),
+        )
+        nix_path = tmp_path / "agent-versions.nix"
+        nix_path.write_text(
+            "{\n"
+            '  cursor-default = "2026.06.19-20-24-33-653a7fb";\n'
+            "  cursor = [\n"
+            '    "2026.05.24-dda726e"\n'
+            '    "2026.06.19-20-24-33-653a7fb"\n'
+            "  ];\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        cache_dir = tmp_path / "cache"
+        cache_dir.mkdir()
+        for name in ("claude-code-releases.json", "codex-releases.json"):
+            src = FIXTURE_DIR / name
+            if src.exists():
+                (cache_dir / name).write_bytes(src.read_bytes())
+        (cache_dir / "cursor-install.txt").write_text("2026.07.10-deadbee\n", encoding="utf-8")
+
+        result = subprocess.run(
+            [
+                sys.executable, str(SCRIPT),
+                "--env-file", str(env_path),
+                "--nix-file", str(nix_path),
+                "--cache", str(cache_dir),
+                "--now", NOW_ISO,
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+        )
+        if result.returncode != 0:
+            raise TestFailure(
+                f"discover-agent-versions.py exited {result.returncode}\n"
+                f"stdout={result.stdout!r}\nstderr={result.stderr!r}"
+            )
+        stdout = result.stdout
+        for want in (
+            '+    "2026.07.10-deadbee"',
+            '+  cursor-default = "2026.07.10-deadbee";',
+        ):
+            if want not in stdout:
+                raise TestFailure(
+                    f"expected cursor diff line missing:\nwant {want!r}\ngot:\n{stdout}"
+                )
+        for marker in ("+DIY_CLAUDE_CODE_VERSIONS", "+DIY_CODEX_VERSIONS"):
+            if marker in stdout:
+                raise TestFailure(
+                    f"unexpected GitHub diff {marker!r} in cursor-only test:\n{stdout}"
+                )
+
+
 def main() -> int:
     test_last_two_months_cut_proposes_new_versions()
     test_no_new_versions_prints_noop_sentinel()
+    test_cursor_latest_build_proposed_in_nix()
     print("ok")
     return 0
 

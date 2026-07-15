@@ -598,6 +598,20 @@ const ACP_AGENT_ENV_PASSTHROUGH_KEYS: &[&str] = &[
     "XAI_API_KEY",
 ];
 
+/// AH control-plane variables are capabilities of the recorder/daemon, not of
+/// the untrusted ACP agent process. Keep this boundary defensive even when a
+/// caller accidentally includes one in explicit agent environment overrides.
+const ACP_AGENT_FORBIDDEN_ENV_KEYS: &[&str] = &[
+    "AH_HOME",
+    "AH_DAEMON_PID_FILE",
+    "AH_DAEMON_CONTROL_SOCK",
+    "AH_DAEMON_DB_PATH",
+    "AH_SOCKET_DIR",
+    "AH_TASK_MANAGER_DIRECT_SOCKET",
+    "AH_TASK_MANAGER_PIPE",
+    "AH_TASK_MANAGER_SOCKET",
+];
+
 fn process_agent_env_passthrough() -> Vec<(String, String)> {
     ACP_AGENT_ENV_PASSTHROUGH_KEYS
         .iter()
@@ -636,7 +650,12 @@ fn agent_env_vars_with_session_home_and_passthrough(
     session_home: Option<&Path>,
     passthrough_env: Vec<(String, String)>,
 ) -> Vec<(String, String)> {
+    env_vars.retain(|(key, _)| !ACP_AGENT_FORBIDDEN_ENV_KEYS.contains(&key.as_str()));
+
     for (key, value) in passthrough_env {
+        if ACP_AGENT_FORBIDDEN_ENV_KEYS.contains(&key.as_str()) {
+            continue;
+        }
         push_or_replace_env(&mut env_vars, &key, value);
     }
 
@@ -1759,9 +1778,8 @@ fn non_interactive_final_status(event: &CoreSessionEvent) -> Option<TaskState> {
 async fn spawn_task_event_forwarder(
     socket_path: String,
     session_id: String,
-) -> Option<tokio::sync::mpsc::UnboundedSender<CoreSessionEvent>> {
-    // When `AH_TASK_MANAGER_DIRECT_SOCKET=1` is set (or no daemon is reachable
-    // via the standard PID file path), we bypass the M13a
+) -> anyhow::Result<Option<tokio::sync::mpsc::UnboundedSender<CoreSessionEvent>>> {
+    // When `AH_TASK_MANAGER_DIRECT_SOCKET=1` is set, we bypass the M13a
     // DaemonSessionClient routing and stream `TaskManagerMessage::SessionEvent`
     // frames directly to the recorder/launcher's task-manager socket. This
     // path is what `LocalTaskHarness` relies on: the harness doesn't run a
@@ -1776,8 +1794,12 @@ async fn spawn_task_event_forwarder(
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
-    if prefer_direct && !socket_path.is_empty() {
-        return Some(spawn_direct_socket_forwarder(socket_path, session_id).await);
+    if prefer_direct {
+        anyhow::ensure!(
+            !socket_path.is_empty(),
+            "direct task-manager socket path is empty"
+        );
+        return spawn_direct_socket_forwarder(socket_path, session_id).await.map(Some);
     }
 
     let pid_file_path = ah_daemon::paths::pid_file_path_from_env_or_default();
@@ -1796,7 +1818,9 @@ async fn spawn_task_event_forwarder(
         spawn_args,
         Vec::new(),
     );
-    Some(spawn_task_event_forwarder_with_client(client, session_id))
+    Ok(Some(spawn_task_event_forwarder_with_client(
+        client, session_id,
+    )))
 }
 
 /// Stream `CoreSessionEvent`s straight to the task-manager socket (no
@@ -1806,40 +1830,32 @@ async fn spawn_task_event_forwarder(
 async fn spawn_direct_socket_forwarder(
     socket_path: String,
     session_id: String,
-) -> tokio::sync::mpsc::UnboundedSender<CoreSessionEvent> {
+) -> anyhow::Result<tokio::sync::mpsc::UnboundedSender<CoreSessionEvent>> {
     use ah_core::task_manager_ipc::connect as ipc_connect;
     use ah_core::task_manager_wire::TaskManagerMessage;
     use tokio::io::AsyncWriteExt;
 
+    let socket_pathbuf = std::path::PathBuf::from(&socket_path);
+    let stream = ipc_connect(&socket_pathbuf).await.with_context(|| {
+        format!("connect direct task-manager socket {socket_path} for session {session_id}")
+    })?;
+    let session_id_bytes = session_id.as_bytes();
+    let session_id_len = u32::try_from(session_id_bytes.len())
+        .context("task-manager session ID exceeds the wire length limit")?
+        .to_le_bytes();
+    let (_reader, mut writer) = tokio::io::split(stream);
+    writer
+        .write_all(&session_id_len)
+        .await
+        .context("write direct task-manager session ID length")?;
+    writer
+        .write_all(session_id_bytes)
+        .await
+        .context("write direct task-manager session ID")?;
+
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CoreSessionEvent>();
     let session_id_for_task = session_id.clone();
     tokio::spawn(async move {
-        let socket_pathbuf = std::path::PathBuf::from(&socket_path);
-        let stream = match ipc_connect(&socket_pathbuf).await {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::debug!(
-                    socket = %socket_path,
-                    session_id = %session_id_for_task,
-                    error = %e,
-                    "direct socket forwarder: failed to connect"
-                );
-                return;
-            }
-        };
-        let session_id_bytes = session_id_for_task.as_bytes();
-        let session_id_len = (session_id_bytes.len() as u32).to_le_bytes();
-        let (_reader, mut writer) = tokio::io::split(stream);
-        if writer.write_all(&session_id_len).await.is_err()
-            || writer.write_all(session_id_bytes).await.is_err()
-        {
-            tracing::debug!(
-                socket = %socket_path,
-                session_id = %session_id_for_task,
-                "direct socket forwarder: handshake failed"
-            );
-            return;
-        }
         tracing::debug!(
             socket = %socket_path,
             session_id = %session_id_for_task,
@@ -1870,7 +1886,7 @@ async fn spawn_direct_socket_forwarder(
             }
         }
     });
-    tx
+    Ok(tx)
 }
 
 /// Drive `DaemonSessionClient` from an unbounded channel of
@@ -2201,13 +2217,31 @@ async fn setup_command_tracing() -> anyhow::Result<(
 /// matching the pattern established by `spawn_task_event_forwarder` (M13a).
 fn spawn_command_trace_forwarder(
     event_rx: tokio::sync::broadcast::Receiver<ah_core::task_manager::SessionEvent>,
-    socket_path: String,
     session_id: String,
-) -> tokio::task::JoinHandle<()> {
-    // The legacy `socket_path` argument is retained for call-site
-    // compatibility; M13b routes events through the unified daemon's
-    // reconnect-with-resume client instead.
-    let _ = socket_path;
+    direct_event_sender: Option<tokio::sync::mpsc::UnboundedSender<CoreSessionEvent>>,
+) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    let direct_env = std::env::var("AH_TASK_MANAGER_DIRECT_SOCKET").ok();
+    let prefer_direct = direct_task_manager_requested(direct_env.as_deref());
+    spawn_command_trace_forwarder_for_mode(event_rx, session_id, direct_event_sender, prefer_direct)
+}
+
+fn spawn_command_trace_forwarder_for_mode(
+    event_rx: tokio::sync::broadcast::Receiver<ah_core::task_manager::SessionEvent>,
+    session_id: String,
+    direct_event_sender: Option<tokio::sync::mpsc::UnboundedSender<CoreSessionEvent>>,
+    prefer_direct: bool,
+) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    if prefer_direct {
+        let sender = direct_event_sender.with_context(|| {
+            format!(
+                "direct command-trace forwarding for session {session_id} requires an active task-event socket"
+            )
+        })?;
+        return Ok(spawn_command_trace_forwarder_with_event_sender(
+            sender, event_rx, session_id,
+        ));
+    }
+
     let pid_file_path = ah_daemon::paths::pid_file_path_from_env_or_default();
     let control_sock_path = ah_daemon::paths::control_socket_path_from_env_or_default();
     let spawn_args: Vec<std::ffi::OsString> = vec![
@@ -2224,7 +2258,47 @@ fn spawn_command_trace_forwarder(
         spawn_args,
         Vec::new(),
     );
-    spawn_command_trace_forwarder_with_client(client, event_rx, session_id)
+    Ok(spawn_command_trace_forwarder_with_client(
+        client, event_rx, session_id,
+    ))
+}
+
+fn direct_task_manager_requested(value: Option<&str>) -> bool {
+    value.is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
+/// Forward command-trace events through the task-event forwarder's existing
+/// direct socket connection. This preserves the harness-owned socket contract
+/// without opening a daemon client or registering a second primary recorder for
+/// the same session.
+fn spawn_command_trace_forwarder_with_event_sender(
+    event_sender: tokio::sync::mpsc::UnboundedSender<CoreSessionEvent>,
+    mut event_rx: tokio::sync::broadcast::Receiver<CoreSessionEvent>,
+    session_id: String,
+) -> tokio::task::JoinHandle<()> {
+    tracing::debug!(
+        session_id = %session_id,
+        "command-trace forwarder: routing through direct task-event socket"
+    );
+    tokio::spawn(async move {
+        loop {
+            match event_rx.recv().await {
+                Ok(event) => {
+                    if event_sender.send(event).is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!(
+                        skipped = n,
+                        "command-trace forwarder lagged; dropping frames"
+                    );
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+        tracing::debug!("Direct command trace forwarder ended");
+    })
 }
 
 /// Drive `DaemonSessionClient` from a broadcast stream of `SessionEvent`s.
@@ -2462,7 +2536,7 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
             socket_path.to_string_lossy().to_string(),
             socket_session_id.clone(),
         )
-        .await
+        .await?
     } else {
         None
     };
@@ -2490,12 +2564,12 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
 
     // Start command trace event forwarder if we have an event receiver
     let _command_trace_forwarder =
-        if let (Some(event_rx), Some(socket_path)) = (event_rx, &config.task_manager_socket) {
+        if let (Some(event_rx), Some(_)) = (event_rx, &config.task_manager_socket) {
             Some(spawn_command_trace_forwarder(
                 event_rx,
-                socket_path.to_string_lossy().to_string(),
                 socket_session_id.clone(),
-            ))
+                socket_forwarder.clone(),
+            )?)
         } else {
             None
         };
@@ -2963,6 +3037,95 @@ mod tests {
             }
             other => panic!("unexpected event variant: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn command_trace_direct_mode_reuses_task_event_forwarder_and_terminates() {
+        let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("target/test-logs/ah-tui");
+        std::fs::create_dir_all(&log_dir).expect("create command-trace test log directory");
+        let log_path = log_dir.join(format!(
+            "acp-command-trace-direct-route-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+
+        let (trace_tx, trace_rx) = tokio::sync::broadcast::channel(4);
+        let (task_event_tx, mut task_event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let handle = super::spawn_command_trace_forwarder_for_mode(
+            trace_rx,
+            "direct-session".to_string(),
+            Some(task_event_tx),
+            true,
+        )
+        .expect("direct command-trace forwarder must use the task-event sender");
+        trace_tx
+            .send(CoreSessionEvent::Status {
+                status: TaskState::Running,
+                ts: Utc::now(),
+            })
+            .expect("send command-trace event");
+        let received = tokio::time::timeout(Duration::from_secs(2), task_event_rx.recv()).await;
+        drop(trace_tx);
+        let joined = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        let (_missing_tx, missing_rx) = tokio::sync::broadcast::channel(1);
+        let missing_sender = super::spawn_command_trace_forwarder_for_mode(
+            missing_rx,
+            "missing-direct-session".to_string(),
+            None,
+            true,
+        );
+        let missing_socket_path = format!("/tmp/ah-missing-task-manager-{}.sock", Uuid::new_v4());
+        let missing_socket = super::spawn_direct_socket_forwarder(
+            missing_socket_path,
+            "missing-socket-session".to_string(),
+        )
+        .await;
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "direct_values=1,true,TRUE\nreceived={received:?}\njoined={joined:?}\nmissing_sender={missing_sender:?}\nmissing_socket={missing_socket:?}\n"
+            ),
+        )
+        .unwrap_or_else(|error| panic!("write {}: {error}", log_path.display()));
+        let log_size = std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+
+        assert!(super::direct_task_manager_requested(Some("1")));
+        assert!(super::direct_task_manager_requested(Some("true")));
+        assert!(super::direct_task_manager_requested(Some("TRUE")));
+        assert!(!super::direct_task_manager_requested(Some("0")));
+        assert!(!super::direct_task_manager_requested(None));
+        assert!(
+            matches!(
+                received,
+                Ok(Some(CoreSessionEvent::Status {
+                    status: TaskState::Running,
+                    ..
+                }))
+            ),
+            "direct command-trace event did not reach the shared task-event forwarder; full log: {} ({} bytes)",
+            log_path.display(),
+            log_size
+        );
+        assert!(
+            matches!(joined, Ok(Ok(()))),
+            "direct command-trace forwarder did not terminate after its source closed; full log: {} ({} bytes)",
+            log_path.display(),
+            log_size
+        );
+        assert!(
+            missing_sender.is_err(),
+            "direct mode must fail instead of draining and discarding events without a task-event sender; full log: {} ({} bytes)",
+            log_path.display(),
+            log_size
+        );
+        assert!(
+            missing_socket.is_err(),
+            "direct mode must fail before accepting events when its socket is unavailable; full log: {} ({} bytes)",
+            log_path.display(),
+            log_size
+        );
     }
 
     #[test]
@@ -3687,6 +3850,58 @@ mod tests {
                 "expected {key}={expected:?} to be forwarded, got env_vars={env_vars:?}"
             );
         }
+    }
+
+    /// The ACP agent runs outside the trusted recorder process. Daemon discovery
+    /// and persistent-state variables are not agent capabilities, even when the
+    /// session has a task-manager socket for recorder-owned event forwarding.
+    #[test]
+    fn agent_env_vars_do_not_expose_recorder_daemon_discovery_env() {
+        let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("target/test-logs/ah-tui");
+        std::fs::create_dir_all(&log_dir).expect("create ACP client test log directory");
+        let log_path = log_dir.join(format!(
+            "acp-agent-daemon-env-not-exposed-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        let session_home = tempfile::tempdir().expect("session home");
+        let forbidden = ACP_AGENT_FORBIDDEN_ENV_KEYS;
+        let hostile_env = forbidden
+            .iter()
+            .map(|key| ((*key).to_string(), format!("{key}=must-not-reach-agent")))
+            .collect::<Vec<_>>();
+
+        let env_vars = agent_env_vars_with_session_home_and_passthrough(
+            hostile_env.clone(),
+            Some(session_home.path()),
+            hostile_env,
+        );
+        std::fs::write(&log_path, format!("env_vars={env_vars:#?}\n")).unwrap_or_else(|error| {
+            panic!("write ACP client test log {}: {error}", log_path.display())
+        });
+        let log_size = std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+
+        for key in forbidden {
+            assert!(
+                !ACP_AGENT_ENV_PASSTHROUGH_KEYS.contains(key),
+                "{key} must not be eligible for process-environment passthrough"
+            );
+            assert!(
+                env_vars.iter().all(|(actual_key, _)| actual_key != key),
+                "untrusted ACP agent must not receive {key}; full log: {} ({} bytes)",
+                log_path.display(),
+                log_size
+            );
+        }
+        assert!(
+            env_vars.iter().any(|(key, value)| {
+                key == "HOME" && value == &session_home.path().to_string_lossy()
+            }),
+            "session HOME must still be isolated; full log: {} ({} bytes)",
+            log_path.display(),
+            log_size
+        );
     }
 
     #[test]
