@@ -10,7 +10,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::{
     Router,
-    routing::{get, post},
+    routing::{MethodRouter, get, post},
 };
 use clap::{Parser, Subcommand};
 use futures::stream;
@@ -2256,9 +2256,6 @@ async fn run_proxy_server(
 
     // Create Axum router for HTTP endpoints (same as test server)
     let proxy_for_chat = proxy.clone();
-    let proxy_for_responses = proxy.clone();
-    let proxy_for_responses_ws = proxy.clone();
-    let proxy_for_responses_ws_alias = proxy.clone();
     let proxy_for_responses_stream = proxy.clone();
     let proxy_for_messages = proxy.clone();
     let proxy_for_gemini = proxy.clone();
@@ -2266,10 +2263,8 @@ async fn run_proxy_server(
     let proxy_for_prepare_session = proxy.clone();
     let proxy_for_end_session = proxy.clone();
     let event_tx_chat = notification_event_tx.clone();
-    let event_tx_responses = notification_event_tx.clone();
     let event_tx_messages = notification_event_tx.clone();
     let event_tx_gemini = notification_event_tx.clone();
-    let notification_event_tx_alias = notification_event_tx.clone();
     let capture_all_chat = capture_all;
     let capture_all_responses = capture_all;
     let capture_all_messages = capture_all;
@@ -2293,60 +2288,24 @@ async fn run_proxy_server(
             )
             .route(
                 "/v1/responses",
-                post(move |headers: HeaderMap, body| {
-                    handle_openai_responses(
-                        proxy_for_responses.clone(),
-                        headers,
-                        body,
-                        event_tx_responses.clone(),
-                        capture_all_responses,
-                    )
-                })
-                .get({
-                    let p = proxy_for_responses_ws.clone();
-                    let tx = notification_event_tx.clone();
-                    move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
-                        let request_headers = extract_headers_for_proxy(&headers);
-                        let event_tx = tx.clone();
-                        async move {
-                            ws.on_upgrade(move |socket| {
-                                handle_openai_responses_websocket(
-                                    p,
-                                    socket,
-                                    request_headers,
-                                    event_tx,
-                                )
-                            })
-                        }
-                    }
-                }),
+                openai_responses_method_router(
+                    proxy.clone(),
+                    notification_event_tx.clone(),
+                    capture_all_responses,
+                ),
             )
-            // Codex 0.130+ strips the base_url path when opening the
-            // responses WebSocket (it connects to `ws://HOST:PORT/responses`
-            // rather than appending `/v1/responses` to the configured
-            // base_url). Mirror the same upgrade at `/responses` so the test
-            // harness works whether the agent honors `prefer_websockets:false`
-            // or not.
+            // Codex strips the base_url path for the Responses WebSocket and
+            // posts to the same root path when a custom HTTP-only provider is
+            // configured with a host-only URL. Mirror both methods here so
+            // switching transports does not turn a valid custom endpoint into
+            // an HTTP 405 before the first scenario request is captured.
             .route(
                 "/responses",
-                get({
-                    let p = proxy_for_responses_ws_alias.clone();
-                    let tx = notification_event_tx_alias.clone();
-                    move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
-                        let request_headers = extract_headers_for_proxy(&headers);
-                        let event_tx = tx.clone();
-                        async move {
-                            ws.on_upgrade(move |socket| {
-                                handle_openai_responses_websocket(
-                                    p,
-                                    socket,
-                                    request_headers,
-                                    event_tx,
-                                )
-                            })
-                        }
-                    }
-                }),
+                openai_responses_method_router(
+                    proxy.clone(),
+                    notification_event_tx.clone(),
+                    capture_all_responses,
+                ),
             )
             .route(
                 "/v1/responses/{id}/events",
@@ -2551,19 +2510,14 @@ async fn run_test_server(
     // Create Axum router for HTTP endpoints
     let proxy_for_chat = proxy.clone();
     let proxy_for_chat_compat = proxy.clone();
-    let proxy_for_responses = proxy.clone();
-    let proxy_for_responses_ws = proxy.clone();
-    let proxy_for_responses_ws_alias = proxy.clone();
     let proxy_for_responses_stream = proxy.clone();
     let proxy_for_messages = proxy.clone();
     let proxy_for_gemini = proxy.clone();
     let proxy_for_models = proxy.clone();
     let event_tx_chat = notification_event_tx.clone();
     let event_tx_chat_compat = notification_event_tx.clone();
-    let event_tx_responses = notification_event_tx.clone();
     let event_tx_messages = notification_event_tx.clone();
     let event_tx_gemini = notification_event_tx.clone();
-    let notification_event_tx_alias = notification_event_tx.clone();
     let cursor_state = CursorMockState::new(proxy.clone(), notification_event_tx.clone());
     let app = add_cursor_routes(
         Router::new()
@@ -2601,60 +2555,13 @@ async fn run_test_server(
             )
             .route(
                 "/v1/responses",
-                post(move |headers: HeaderMap, body| {
-                    handle_openai_responses(
-                        proxy_for_responses.clone(),
-                        headers,
-                        body,
-                        event_tx_responses.clone(),
-                        false,
-                    )
-                })
-                .get({
-                    let p = proxy_for_responses_ws.clone();
-                    let tx = notification_event_tx.clone();
-                    move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
-                        let request_headers = extract_headers_for_proxy(&headers);
-                        let event_tx = tx.clone();
-                        async move {
-                            ws.on_upgrade(move |socket| {
-                                handle_openai_responses_websocket(
-                                    p,
-                                    socket,
-                                    request_headers,
-                                    event_tx,
-                                )
-                            })
-                        }
-                    }
-                }),
+                openai_responses_method_router(proxy.clone(), notification_event_tx.clone(), false),
             )
-            // Codex 0.130+ strips the base_url path when opening the
-            // responses WebSocket (it connects to `ws://HOST:PORT/responses`
-            // rather than appending `/v1/responses` to the configured
-            // base_url). Mirror the same upgrade at `/responses` so the test
-            // harness works whether the agent honors `prefer_websockets:false`
-            // or not.
+            // Match the live proxy: host-only custom provider URLs use this
+            // root path for both HTTP and WebSocket Responses transports.
             .route(
                 "/responses",
-                get({
-                    let p = proxy_for_responses_ws_alias.clone();
-                    let tx = notification_event_tx_alias.clone();
-                    move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
-                        let request_headers = extract_headers_for_proxy(&headers);
-                        let event_tx = tx.clone();
-                        async move {
-                            ws.on_upgrade(move |socket| {
-                                handle_openai_responses_websocket(
-                                    p,
-                                    socket,
-                                    request_headers,
-                                    event_tx,
-                                )
-                            })
-                        }
-                    }
-                }),
+                openai_responses_method_router(proxy.clone(), notification_event_tx.clone(), false),
             )
             .route(
                 "/v1/responses/{id}/events",
@@ -4666,6 +4573,38 @@ fn openai_responses_failed_event(error_message: String, model: Option<&str>) -> 
             }
         }
     })
+}
+
+/// Build the shared HTTP/WebSocket Responses route used at both the canonical
+/// `/v1/responses` endpoint and the host-only `/responses` compatibility path.
+fn openai_responses_method_router(
+    proxy: Arc<tokio::sync::RwLock<LlmApiProxy>>,
+    event_tx: EventSender,
+    capture_all: bool,
+) -> MethodRouter {
+    let proxy_for_http = proxy.clone();
+    let event_tx_for_http = event_tx.clone();
+    post(move |headers: HeaderMap, body| {
+        handle_openai_responses(
+            proxy_for_http.clone(),
+            headers,
+            body,
+            event_tx_for_http.clone(),
+            capture_all,
+        )
+    })
+    .get(
+        move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
+            let request_headers = extract_headers_for_proxy(&headers);
+            let event_tx = event_tx.clone();
+            let proxy = proxy.clone();
+            async move {
+                ws.on_upgrade(move |socket| {
+                    handle_openai_responses_websocket(proxy, socket, request_headers, event_tx)
+                })
+            }
+        },
+    )
 }
 
 async fn handle_openai_responses(
@@ -6680,6 +6619,7 @@ mod tests {
     #[tokio::test]
     async fn openai_responses_http_namespaces_declared_tool_calls() {
         use std::io::Write as _;
+        use tower::ServiceExt as _;
 
         struct FailureLog(std::path::PathBuf);
 
@@ -6774,14 +6714,21 @@ timeline:
             ]
         });
 
-        let response = handle_openai_responses(
-            proxy,
-            HeaderMap::new(),
-            axum::extract::Json(request),
-            None,
-            false,
-        )
-        .await;
+        let app = Router::new().route(
+            "/responses",
+            openai_responses_method_router(proxy, None, false),
+        );
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(axum::http::Method::POST)
+                    .uri("/responses")
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(request.to_string()))
+                    .expect("build HTTP Responses request"),
+            )
+            .await
+            .expect("route root HTTP Responses request");
         let status = response.status();
         let body = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
             .await
