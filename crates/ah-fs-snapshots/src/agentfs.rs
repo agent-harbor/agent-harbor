@@ -2339,17 +2339,8 @@ impl FsSnapshotProvider for AgentFsProvider {
                 Some(MacOsSession::Interpose(_)) => Ok(()),
                 #[cfg(target_os = "macos")]
                 Some(MacOsSession::FSKit(session)) if !session.owns_mount => Ok(()),
-                // On non-macOS the FSKit variant is compiled out, so the two
-                // variants above already cover every `Some`, making this arm
-                // unreachable there; it remains live on macOS for the
-                // FSKit-owns-mount fall-through.
-                #[cfg_attr(not(target_os = "macos"), allow(unreachable_patterns))]
-                // On macOS this catches FSKit-with-owns_mount (and any future
-                // owns-process-local variant); on Linux `MacOsSession` has only
-                // Fuse/Interpose, so the arms above are exhaustive for `Some` and
-                // this is unreachable — allowed so `-D warnings` passes on Linux.
-                #[allow(unreachable_patterns)]
-                Some(session) => {
+                #[cfg(target_os = "macos")]
+                Some(session @ MacOsSession::FSKit(_)) => {
                     self._state
                         .lock()
                         .expect("AgentFS provider state poisoned")
@@ -5233,10 +5224,169 @@ mod runtime {
 
 #[cfg(test)]
 mod tests {
-    // Used by macOS-only tests below; on other platforms the test module is
-    // empty and the import would be flagged as unused.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    struct TestLog {
+        file: std::fs::File,
+        path: PathBuf,
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    impl TestLog {
+        fn new(test_name: &str) -> Self {
+            use std::io::Write;
+
+            let log_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/test-logs/ah-fs-snapshots");
+            std::fs::create_dir_all(&log_dir).expect("create AgentFS test log directory");
+            let path = log_dir.join(format!("{test_name}-{}.log", generate_unique_id()));
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .expect("create unique AgentFS test log");
+            writeln!(file, "test={test_name}").expect("write AgentFS test log header");
+            Self { file, path }
+        }
+
+        fn record(&mut self, message: impl std::fmt::Display) {
+            use std::io::Write;
+
+            writeln!(self.file, "{message}").expect("write AgentFS test log");
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            use std::io::Write;
+
+            let _ = self.file.flush();
+            if std::thread::panicking() {
+                let size =
+                    std::fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "AgentFS test log: {} ({} bytes)",
+                    self.path.display(),
+                    size
+                );
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn assert_release_outcome(
+        provider: &AgentFsProvider,
+        token: &str,
+        session: MacOsSession,
+        expected_released: bool,
+        log: &mut TestLog,
+    ) {
+        provider
+            ._state
+            .lock()
+            .expect("AgentFS provider state poisoned")
+            .sessions
+            .insert(token.to_string(), session);
+
+        let result = provider.release_cleanup_ownership(token);
+        log.record(format_args!(
+            "token={token} expected_released={expected_released} result={result:?}"
+        ));
+
+        if expected_released {
+            assert!(
+                result.is_ok(),
+                "handoff-capable session was rejected; log={}",
+                log.path.display()
+            );
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::Provider { ref message })
+                        if message == "this AgentFS session owns process-local resources and cannot be handed off"
+                ),
+                "process-local session returned the wrong handoff result; log={}",
+                log.path.display()
+            );
+        }
+
+        let remains_registered = provider
+            ._state
+            .lock()
+            .expect("AgentFS provider state poisoned")
+            .sessions
+            .contains_key(token);
+        assert_eq!(
+            remains_registered,
+            !expected_released,
+            "handoff must remove transferable sessions and restore rejected sessions; log={}",
+            log.path.display()
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn release_cleanup_ownership_preserves_platform_session_contract() {
+        let mut log = TestLog::new("release-cleanup-ownership-preserves-platform-session-contract");
+        let mount = tempfile::tempdir().expect("create fake AgentFS mount");
+        let control_dir = mount.path().join(".agentfs");
+        std::fs::create_dir(&control_dir).expect("create fake AgentFS control directory");
+        let control_path = control_dir.join("control");
+        std::fs::write(&control_path, []).expect("create fake AgentFS control file");
+
+        let provider = AgentFsProvider::new();
+        let fuse_token = fuse_cleanup_token("test-fuse-branch", mount.path());
+        let fuse_session = FuseSession {
+            control: fuse::ControlClient::new(control_path)
+                .expect("construct fake FUSE control client"),
+            cleanup_token: fuse_token.clone(),
+            workspace_path: mount.path().join("workspace"),
+            mount_root: mount.path().to_path_buf(),
+            branch_id: "test-fuse-branch".to_string(),
+            current_snapshot: Mutex::new(None),
+            mode: WorkingCopyMode::CowOverlay,
+            readonly_exports: Vec::new(),
+        };
+        assert_release_outcome(
+            &provider,
+            &fuse_token,
+            MacOsSession::Fuse(fuse_session),
+            true,
+            &mut log,
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            for (token, owns_mount) in [("test-fskit-reused", false), ("test-fskit-owned", true)] {
+                let session = FSKitSession {
+                    fskit_mode: owns_mount.then(agentfs::FSKitMode::new),
+                    control: fskit_control::FSKitControlClient::new(mount.path())
+                        .expect("construct fake FSKit control client"),
+                    cleanup_token: token.to_string(),
+                    mount_point: mount.path().to_path_buf(),
+                    source_repo: mount.path().to_path_buf(),
+                    branch_id: format!("branch-{token}"),
+                    current_snapshot: Mutex::new(None),
+                    owns_mount,
+                    pool_entry_id: None,
+                };
+                assert_release_outcome(
+                    &provider,
+                    token,
+                    MacOsSession::FSKit(session),
+                    !owns_mount,
+                    &mut log,
+                );
+            }
+        }
+
+        log.record("ownership contract verified");
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
