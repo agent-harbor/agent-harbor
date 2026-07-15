@@ -99,7 +99,7 @@ pub fn persist_selections(selections: &UserSelections) -> Result<(), OnboardConf
             })?;
         content.parse().map_err(|e| OnboardConfigError::TomlParse {
             path: config_path.clone(),
-            source: e,
+            source: Box::new(e),
         })?
     } else {
         toml::Table::new()
@@ -128,7 +128,7 @@ pub fn persist_selections(selections: &UserSelections) -> Result<(), OnboardConf
 
     // Serialize back to TOML with header
     let serialized = toml::to_string_pretty(&table)
-        .map_err(|e| OnboardConfigError::TomlSerialize { source: e })?;
+        .map_err(|e| OnboardConfigError::TomlSerialize { source: Box::new(e) })?;
 
     let mut output = String::new();
     writeln!(&mut output, "# Agent Harbor Configuration").unwrap();
@@ -197,11 +197,11 @@ pub enum OnboardConfigError {
     #[error("Failed to parse existing TOML config at {path}: {source}")]
     TomlParse {
         path: PathBuf,
-        source: toml::de::Error,
+        source: Box<toml::de::Error>,
     },
 
     #[error("Failed to serialize TOML: {source}")]
-    TomlSerialize { source: toml::ser::Error },
+    TomlSerialize { source: Box<toml::ser::Error> },
 
     #[error("Invalid config structure: {detail}")]
     InvalidStructure { detail: String },

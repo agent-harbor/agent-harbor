@@ -7,8 +7,6 @@
 //! the `std::os::unix::net::UnixListener` / `UnixStream` API surface used by
 //! the daemon's accept loop and `handle_client_connection`.
 
-#![cfg(windows)]
-
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
@@ -130,7 +128,7 @@ impl SyncNamedPipeListener {
                     // Confirm the overlapped operation completed.
                     let mut bytes_transferred = 0u32;
                     let ok = unsafe {
-                        GetOverlappedResult(handle, &mut overlapped, &mut bytes_transferred, 0)
+                        GetOverlappedResult(handle, &overlapped, &mut bytes_transferred, 0)
                     };
                     if ok == 0 {
                         unsafe { CloseHandle(handle) };

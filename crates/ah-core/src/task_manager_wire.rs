@@ -297,22 +297,24 @@ fn short_socket_dir_for_base(base_dir: &std::path::Path) -> std::path::PathBuf {
 }
 
 fn ensure_socket_dir(base_dir: &std::path::Path) {
-    if let Err(e) = std::fs::create_dir_all(base_dir) {
-        tracing::warn!(
-            "Failed to create socket directory {}: {}",
-            base_dir.display(),
-            e
-        );
-        return;
-    }
-
-    #[cfg(unix)]
-    if let Err(e) = set_owner_only_socket_dir_permissions(base_dir) {
-        tracing::warn!(
-            "Failed to secure socket directory {}: {}",
-            base_dir.display(),
-            e
-        );
+    match std::fs::create_dir_all(base_dir) {
+        Err(e) => {
+            tracing::warn!(
+                "Failed to create socket directory {}: {}",
+                base_dir.display(),
+                e
+            );
+        }
+        Ok(()) => {
+            #[cfg(unix)]
+            if let Err(e) = set_owner_only_socket_dir_permissions(base_dir) {
+                tracing::warn!(
+                    "Failed to secure socket directory {}: {}",
+                    base_dir.display(),
+                    e
+                );
+            }
+        }
     }
 }
 

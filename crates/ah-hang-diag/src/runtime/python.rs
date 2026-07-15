@@ -28,7 +28,9 @@
 //! - https://docs.python.org/3/library/faulthandler.html
 
 use super::error::ProbeError;
-use super::probe::{DiagnosticType, RuntimeDiagnostic, RuntimeProbe};
+use super::probe::{RuntimeDiagnostic, RuntimeProbe};
+#[cfg(unix)]
+use super::probe::DiagnosticType;
 use ah_proc_inspect::ProcessInfo;
 use std::time::Duration;
 

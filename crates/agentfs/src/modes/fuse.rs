@@ -971,11 +971,6 @@ fn is_macfuse() -> bool {
     true
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn is_macfuse() -> bool {
-    false
-}
-
 // Non-Linux/macOS stub implementation
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[derive(Debug, Default)]

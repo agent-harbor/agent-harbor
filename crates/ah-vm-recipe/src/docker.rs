@@ -890,9 +890,11 @@ fn copy_context_entry(src: &Path, dst: &Path) -> std::io::Result<()> {
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let target = std::fs::read_link(src)?;
         #[cfg(unix)]
-        std::os::unix::fs::symlink(target, dst)?;
+        {
+            let target = std::fs::read_link(src)?;
+            std::os::unix::fs::symlink(target, dst)?;
+        }
         #[cfg(not(unix))]
         std::fs::copy(src, dst).map(|_| ())?;
         return Ok(());
@@ -1846,9 +1848,11 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
         if ty.is_dir() {
             copy_dir_recursive(&from, &to)?;
         } else if ty.is_symlink() {
-            let target = std::fs::read_link(&from)?;
             #[cfg(unix)]
-            std::os::unix::fs::symlink(target, &to)?;
+            {
+                let target = std::fs::read_link(&from)?;
+                std::os::unix::fs::symlink(target, &to)?;
+            }
             #[cfg(not(unix))]
             std::fs::copy(&from, &to).map(|_| ())?;
         } else {

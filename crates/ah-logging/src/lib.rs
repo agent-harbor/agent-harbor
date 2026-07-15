@@ -423,7 +423,7 @@ pub fn get_standard_log_path() -> PathBuf {
         // (C:\Users\Default\AppData\Roaming) is a protected system directory.
         let mut path = std::env::var_os("APPDATA")
             .map(PathBuf::from)
-            .or_else(|| dirs::data_dir())
+            .or_else(dirs::data_dir)
             .unwrap_or_else(std::env::temp_dir);
         path.push("agent-harbor");
         path.push("agent-harbor.log");
