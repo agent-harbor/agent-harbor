@@ -187,8 +187,11 @@ export const geminiHistorySelectors = {
  */
 export const geminiModeSelectors = {
   /**
-   * Mode picker button (shows current model, e.g. "Pro"). Opens a menu listing
-   * the models (3.x Flash-Lite / Flash / Pro) plus a "Thinking level" submenu.
+   * Mode picker button (shows current model, e.g. "Pro"). Opens a FLAT menu whose
+   * rows are the models (3.x Flash-Lite / Flash / Pro) AND the thinking modes
+   * ("Extended thinking", "Deep Think") as siblings — there is no longer a nested
+   * "Thinking level" submenu (the pre-2026-07 UI had one; the adapter now clicks the
+   * Deep Think / Extended row directly).
    */
   // Comma-joined so a single querySelector matches the current UI or a legacy/alternate
   // incarnation (the trailing `[data-testid="mode-selector"]` covers the older
@@ -202,15 +205,10 @@ export const geminiModeSelectors = {
   modeButtonFallback: 'button.gds-mode-switch-button',
 
   /**
-   * Menu item that opens the thinking-level submenu (text "Thinking level").
-   * Matched by text in code because it has no stable test id.
-   */
-  thinkingLevelMenuItemText: 'Thinking level',
-
-  /**
-   * Thinking-level submenu options are `<gem-menu-item role="menuitem">` whose
-   * text starts with the level name (Standard / Extended / Deep Think). Matched
-   * by text in code.
+   * Mode-menu rows are `<gem-menu-item role="menuitem">`. Both the model rows and the
+   * thinking-mode rows ("Extended thinking Complex problem solving", "Deep Think Max
+   * parallel reasoning") match this; `selectThinkingLevel` picks the target row by
+   * text-prefix in code (e.g. "Deep Think", "Extended") since rows have no stable id.
    */
   menuItemRole: 'gem-menu-item[role="menuitem"], [role="menuitem"], [role="menuitemradio"]',
 };
