@@ -3602,13 +3602,16 @@ mod security_regression_tests {
         assert!(authorize_sandbox_launch(escalation_target, None).is_err());
     }
 
-    fn default_chroot_staging_root() -> PathBuf {
-        default_sandbox_chroot_staging_root()
+    fn test_chroot_staging_root() -> PathBuf {
+        sandbox_chroot_staging_roots()
+            .into_iter()
+            .next()
+            .expect("sandbox chroot staging roots always include the default")
     }
 
     fn sandbox_chroot_tempdir() -> tempfile::TempDir {
-        let root = default_chroot_staging_root();
-        std::fs::create_dir_all(&root).expect("create default chroot staging root");
+        let root = test_chroot_staging_root();
+        std::fs::create_dir_all(&root).expect("create test chroot staging root");
         tempfile::Builder::new()
             .prefix(SANDBOX_CHROOT_ENTRY_PREFIX)
             .tempdir_in(root)
@@ -3616,18 +3619,18 @@ mod security_regression_tests {
     }
 
     #[test]
-    fn chroot_cleanup_authorizer_accepts_default_staging_child() {
+    fn chroot_cleanup_authorizer_accepts_configured_staging_child() {
         let chroot = sandbox_chroot_tempdir();
         let authorized = authorize_chroot_cleanup_path(&chroot.path().join("."))
-            .expect("default staging child should be authorized");
+            .expect("configured staging child should be authorized");
 
         assert_eq!(authorized, chroot.path().canonicalize().unwrap());
     }
 
     #[test]
     fn chroot_cleanup_authorizer_rejects_staging_root_itself() {
-        let root = default_chroot_staging_root();
-        std::fs::create_dir_all(&root).expect("create default chroot staging root");
+        let root = test_chroot_staging_root();
+        std::fs::create_dir_all(&root).expect("create test chroot staging root");
 
         let err = authorize_chroot_cleanup_path(&root)
             .expect_err("staging root itself must not be accepted for cleanup");

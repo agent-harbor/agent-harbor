@@ -342,6 +342,7 @@ fn test_y004_command_exists() {
     // in all Unix-like environments including Nix
     let test = create_test("test_cat", "Desc", "cat");
 
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let diagnostic = rule.check(&test, None);
 
     #[cfg(unix)]

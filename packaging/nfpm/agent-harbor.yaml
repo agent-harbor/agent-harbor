@@ -83,6 +83,33 @@ depends:
   - grim
   - tesseract-ocr
 
+# Package names are not uniform across distributions. Keep the Debian/Alpine
+# names above as the default and replace the complete dependency set for RPM
+# and Arch packages where FFmpeg and Tesseract use different names.
+overrides:
+  rpm:
+    depends:
+      - fuse3
+      - agent-harbor-ai-tools
+      - tmux
+      - nodejs
+      - sway
+      - at-spi2-core
+      - ffmpeg-free
+      - grim
+      - tesseract
+  archlinux:
+    depends:
+      - fuse3
+      - agent-harbor-ai-tools
+      - tmux
+      - nodejs
+      - sway
+      - at-spi2-core
+      - ffmpeg
+      - grim
+      - tesseract
+
 # Soft dependencies - installed by default on apt but user can skip with --no-install-recommends
 # M3: GUI testing tools (xvfb, wf-recorder) and alternative tools are soft deps
 # zellij is an alternative terminal multiplexer to tmux

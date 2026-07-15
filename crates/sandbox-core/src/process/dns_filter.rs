@@ -91,56 +91,12 @@ pub struct ResolverConfig {
     pub control_fd: Option<RawFd>,
 }
 
-/// A control message sent by the trusted egress broker to the in-netns filtering
-/// resolver over the [`ResolverConfig::control_fd`] channel (EG0).
-///
-/// The wire form is a single newline-terminated text line (`add-host <fqdn>`),
-/// deliberately dependency-free and trivially auditable — the channel is a
-/// capability-authenticated fd, so a compact text protocol is sufficient.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ResolverControlMessage {
-    /// Admit `host` to the running allowlist (widen egress). The resolver's next
-    /// lookup of `host` then forwards upstream and populates the nft set, so the
-    /// guest's retried connection succeeds.
-    AddHost {
-        /// The fully-qualified hostname (or `*.suffix` / `*`) to admit.
-        host: String,
-    },
-}
-
-impl ResolverControlMessage {
-    /// The control-line prefix for an [`AddHost`](Self::AddHost) message.
-    const ADD_HOST_PREFIX: &'static str = "add-host ";
-
-    /// Encode this message as a single newline-terminated control line.
-    pub fn encode(&self) -> String {
-        match self {
-            ResolverControlMessage::AddHost { host } => {
-                format!("{}{}\n", Self::ADD_HOST_PREFIX, host.trim())
-            }
-        }
-    }
-
-    /// Decode a single control line (without its trailing newline). Returns
-    /// `None` for an empty or unrecognized line (fail-closed: an unknown control
-    /// verb is ignored rather than mis-applied).
-    pub fn decode(line: &str) -> Option<Self> {
-        let line = line.trim();
-        if line.is_empty() {
-            return None;
-        }
-        if let Some(host) = line.strip_prefix(Self::ADD_HOST_PREFIX) {
-            let host = host.trim();
-            if host.is_empty() {
-                return None;
-            }
-            return Some(ResolverControlMessage::AddHost {
-                host: host.to_string(),
-            });
-        }
-        None
-    }
-}
+// The resolver control-channel wire format lives in the cross-platform
+// `sandbox-proto` crate (the single source of truth), so the egress broker and
+// its consumers build on every platform while this Linux-only resolver decodes
+// the same lines. Re-exported here to preserve the
+// `sandbox_core::process::dns_filter::ResolverControlMessage` path.
+pub use sandbox_proto::ResolverControlMessage;
 
 /// Serve the resolver's runtime control channel: read newline-delimited
 /// [`ResolverControlMessage`]s from `control_fd` and apply each to `matcher`.

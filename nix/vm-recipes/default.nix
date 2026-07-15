@@ -600,8 +600,8 @@
                   cat > /etc/nix/nix.conf <<'NIXCONF'
                   experimental-features = nix-command flakes
                   trusted-users = root agent
-                  substituters = https://cache.nixos.org https://agent-harbor.cachix.org https://mcl-public-cache.cachix.org https://nix-community.cachix.org
-                  trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= agent-harbor.cachix.org-1:2x123W9OUoHUzXoSvPv2CRXPo7rjLKAOd6/MkaHFNRA= mcl-public-cache.cachix.org-1:OcUzMeoSAwNEd3YCaEbNjLV5/Gd+U5VFxdN2WGHfpCI= nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs=
+                  substituters = https://cache.nixos.org https://nix-community.cachix.org
+                  trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs=
                   NIXCONF
 
                   cat > /etc/profile.d/ah-test-guest.sh <<'PROFILE'

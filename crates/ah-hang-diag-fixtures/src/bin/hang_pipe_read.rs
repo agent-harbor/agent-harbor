@@ -23,7 +23,9 @@
 //! - File descriptor type: pipe
 
 use ah_hang_diag_fixtures::signal_ready;
-use std::io::{Read, Write};
+#[cfg(unix)]
+use std::io::Read;
+use std::io::Write;
 use std::thread;
 
 #[cfg(unix)]
@@ -38,6 +40,7 @@ fn write_error(msg: &str) {
 fn main() {
     // Create a pipe
     // pipe() returns (read_fd, write_fd)
+    #[cfg(unix)]
     let mut fds = [0i32; 2];
 
     // SAFETY: We're calling pipe() with a valid array of two i32s

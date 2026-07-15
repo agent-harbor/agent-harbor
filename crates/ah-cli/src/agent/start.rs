@@ -4751,6 +4751,12 @@ impl AgentStartArgs {
     /// Resolve the effective egress-broker (network domain) settings from the
     /// `--allow-dynamic-domains` flag, the `AH_NET_ALLOW_DYNAMIC_DOMAINS` env var,
     /// and the `[network]` config section (this precedence, highest first).
+    ///
+    /// The egress broker is currently Unix-only; the Windows path skips arming
+    /// entirely, so this helper (consumed by [`Self::arm_sudo_broker`], which
+    /// arms the consolidated one-socket broker for both sudo and domain) is
+    /// gated too.
+    #[cfg(unix)]
     fn resolve_domain_settings(&self) -> crate::agent::network::DomainSettings {
         use crate::agent::network::{DomainFlags, DomainSettings};
         let flags = DomainFlags {
@@ -13795,7 +13801,7 @@ trust_level = "trusted"
     /// known campaign-hijack variables.
     #[test]
     fn agent_start_removes_internal_env_vars() {
-        let _log = std::fs::File::create("/tmp/ah-test-agent-start-removes-env-vars.log").unwrap();
+        let _log = tempfile::tempfile().expect("create isolated agent-start test log");
 
         let sentinel = "ds159-test-sentinel";
 
@@ -16063,16 +16069,11 @@ AH_AGENT_NIX_DEVELOP = "always"
             .unwrap_or(false)
     }
 
-    /// Probe the host for the QEMU/KVM backend's required binaries.
+    /// Probe the host through the production QEMU/KVM availability contract.
     #[allow(dead_code)] // platform-gated helper; gating conditions evolve
     fn host_has_qemu_kvm() -> bool {
-        std::process::Command::new("qemu-img")
-            .arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+        ah_vm::backends::qemu_kvm::QemuKvmOrchestrator::new()
+            .is_ok_and(|orchestrator| orchestrator.is_available())
     }
 
     /// `--vm-orchestrator` validation accepts the new `tart` value and

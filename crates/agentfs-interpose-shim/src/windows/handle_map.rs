@@ -374,10 +374,7 @@ impl HandleMap {
         let fd_id = {
             let mut by_handle =
                 self.by_handle.write().expect("HandleMap by_handle RwLock poisoned");
-            match by_handle.remove(&key) {
-                Some(id) => id,
-                None => return None,
-            }
+            by_handle.remove(&key)?
         };
 
         // Step 2: decrement the by_fd_id row's refcount under the
@@ -553,6 +550,13 @@ impl HandleMap {
     pub fn len(&self) -> usize {
         let guard = self.by_handle.read().expect("HandleMap by_handle RwLock poisoned");
         guard.len()
+    }
+
+    /// Test helper: `true` iff no HANDLEs are currently registered.
+    /// Paired with [`len`] to satisfy `clippy::len_without_is_empty`.
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// Returns the number of distinct fd_ids currently tracked.

@@ -1740,7 +1740,7 @@ name = "ah-egress-broker"
 version = "0.4.0"
 dependencies = [
  "ah-sudo-broker",
- "sandbox-core",
+ "sandbox-proto",
 ]
 
 [[package]]

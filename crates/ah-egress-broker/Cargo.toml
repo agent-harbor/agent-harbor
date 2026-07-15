@@ -22,4 +22,6 @@ path = "src/lib.rs"
 ah-sudo-broker = { workspace = true }
 # The resolver control-message wire format (single source of truth for the
 # `AddHost` grant line the resolver decodes) — used by ControlSocketGrantSink.
-sandbox-core = { workspace = true }
+# Lives in the cross-platform `sandbox-proto` crate — the Linux-only
+# `sandbox-core` resolver re-exports it — so the broker builds on every platform.
+sandbox-proto = { workspace = true }

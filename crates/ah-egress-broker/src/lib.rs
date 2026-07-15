@@ -11,7 +11,7 @@
 //!
 //! - [`ControlSocketGrantSink`] — the production [`EgressGrantSink`] that applies
 //!   a grant by sending an
-//!   [`AddHost`](sandbox_core::process::dns_filter::ResolverControlMessage::AddHost)
+//!   [`AddHost`](sandbox_proto::ResolverControlMessage::AddHost)
 //!   control message to the in-netns filtering resolver;
 //! - [`request_domain`] — the `ah agent request-domain` client, which sends a
 //!   [`RequestKind::Domain`](ah_sudo_broker::RequestKind) over the one broker
@@ -35,21 +35,31 @@
 //! holds), so the guest cannot self-grant egress even if it could reach the
 //! broker socket. Every transport/decider error **fails closed** (deny).
 
-// Unix-only: the current implementation depends on Unix-domain sockets and
-// `SO_PEERCRED`/`getpeereid` peer verification (reused from `ah-sudo-broker`).
-#![cfg(unix)]
 #![forbid(unsafe_code)]
 
+// The active transport/server/client implementation is Unix-only: it depends
+// on `std::os::unix::net::UnixStream`, `SO_PEERCRED`/`getpeereid` peer
+// verification, and mode-0700 socket permissions. The Windows equivalent
+// (named pipes + Windows token SIDs) is tracked as a follow-up milestone.
+// Until it lands, the Windows build gets the cross-platform request types
+// and the re-exported approval-bus surface (which `ah-sudo-broker` already
+// stubs on Windows) so downstream crates (`ah-rest-server`, …) compile
+// without per-caller cfg-gating.
+#[cfg(unix)]
 mod client;
+#[cfg(unix)]
 mod grant;
 
 // Re-export the reusable approval bus + the domain payload/grant-seam types
 // (which now live in `ah-sudo-broker`) so downstream code has one import surface.
+// On Windows these come from `ah-sudo-broker`'s `not_unix_stubs`.
 pub use ah_sudo_broker::{
     ApprovalDecider, ApprovalOutcome, ApprovalRequest, Decision, DomainApprovalRequest,
     DomainRequest, EgressGrantSink, Gate, MockDecider, PeerIdentity, PendingRegistry, PolicyScope,
     RecordingGrantSink, RequestIdSource, RequestKind, SOCKET_ENV, normalize_host,
 };
 
+#[cfg(unix)]
 pub use client::{GrantResult, request_domain};
+#[cfg(unix)]
 pub use grant::ControlSocketGrantSink;

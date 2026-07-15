@@ -6,7 +6,7 @@
 //!
 //! When a domain request is approved, the broker must actually **open egress**
 //! to the host. It does so by sending an
-//! [`AddHost`](sandbox_core::process::dns_filter::ResolverControlMessage::AddHost)
+//! [`AddHost`](sandbox_proto::ResolverControlMessage::AddHost)
 //! control message to the in-netns filtering resolver, which widens its running
 //! allowlist so the guest's next lookup of the host forwards upstream and
 //! populates the nftables dynamic set — the connection then succeeds.
@@ -19,13 +19,14 @@
 //!
 //! The [`EgressGrantSink`] trait itself lives in `ah-sudo-broker` (kept free of
 //! the sandbox/resolver dependency); this module provides the one concrete
-//! implementation that needs `sandbox-core`.
+//! implementation, encoding the grant with the cross-platform
+//! `sandbox-proto` wire type.
 
 use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
 
 use ah_sudo_broker::EgressGrantSink;
-use sandbox_core::process::dns_filter::ResolverControlMessage;
+use sandbox_proto::ResolverControlMessage;
 
 /// The production grant sink: writes an `AddHost` control line to the resolver
 /// control channel (the broker's end of the `socketpair`).

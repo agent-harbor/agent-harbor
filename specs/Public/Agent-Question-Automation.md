@@ -262,16 +262,26 @@ Because `ah task` / `ah implement` / `ah plan` / `ah research` now default their
 commands default to `--auto-answer all`. `ah agent start` and the direct `ah <agent>` launchers
 keep the `native` engine (and therefore `--auto-answer none`) unless `--task-executor` is given.
 
-**All modes, including one-shot generation.** The consent boundary is not limited to the
-long-horizon agentic `refine` campaigns. It applies uniformly to the one-shot generation
-phases too — `ah spec new`, `ah research new`, `ah plan new` — and to any single-invocation
-task. These phases do not run a standing Manager loop, so there is nothing to answer _until_ a
-question actually arises; when one does, the Manager's [`DecisionContext`](Manager-Agent.md)
-is **assembled on demand** at that moment (from the task, the raised question, and the
-authoritative requirements) and the `--auto-answer` boundary is applied to that single
-decision. The practical effect: `--auto-answer none` makes even a one-shot `new` escalate its
-first blocking question to a human, while the default `all` lets it proceed autonomously — the
-same boundary, evaluated lazily rather than on a heartbeat.
+**All modes carry the boundary; where it fires depends on whether an agent can ask.** The
+resolved `--auto-answer` set is carried on every task-submission command regardless of mode —
+one-shot or long-horizon — so the same boundary governs the whole surface. Whether it is ever
+_consulted_ depends on whether that mode runs an agent that can raise a blocking question:
+
+- **Where it fires — the agent-harbor task path and the agentic `refine` campaigns.** Any run
+  under the `agent-harbor` (or `manager-harness`) engine has a Manager available. There is no
+  standing loop to answer _until_ a question actually arises; when one does, the Manager's
+  [`DecisionContext`](Manager-Agent.md) is **assembled on demand** at that moment (from the
+  task, the raised question, and the authoritative requirements) and the boundary is applied to
+  that single decision. `--auto-answer none` makes even a one-shot task under this engine
+  escalate its first blocking question to a human; the default `all` lets it proceed
+  autonomously — the same boundary, evaluated lazily rather than on a heartbeat.
+- **Where it is carried but latent — provider fan-out generation.** The rigid generation
+  phases (`ah spec new`, `ah research new`, and `ah plan new`) fan a prompt out to browser chat
+  services or non-interactive local completions (`ah ask` / `<agent> --print`). These are
+  single-turn and cannot pause to ask, so no consent decision arises and the carried boundary
+  is simply never consulted there. It remains resolved on the request so that any step which
+  _does_ escalate to the agent-harbor engine (a `refine` hand-off, or generation routed through
+  a Manager-supervised session) honours it without re-resolution.
 
 ### Interaction with the autonomy curve
 

@@ -348,11 +348,9 @@ mod windows_hooks {
             tolen: i32
         ) -> i32 => sandbox_sendto {
             // If a destination address is specified, check it
-            if !to.is_null() && tolen > 0 {
-                if !should_allow_connection(to, tolen) {
-                    set_wsa_error(WSAEACCES);
-                    return SOCKET_ERROR;
-                }
+            if !to.is_null() && tolen > 0 && !should_allow_connection(to, tolen) {
+                set_wsa_error(WSAEACCES);
+                return SOCKET_ERROR;
             }
 
             stackable_hooks::call_next!(s, buf, len, flags, to, tolen)

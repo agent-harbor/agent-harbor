@@ -448,8 +448,12 @@ fn load_libraries_remote(process_handle: HANDLE, dll_paths: &[CString]) -> Resul
             unsafe { GetLastError() }
         ));
     }
-    let load_library_w =
-        unsafe { GetProcAddress(kernel32, b"LoadLibraryW\0".as_ptr() as *const u8) };
+    // NOTE: the local `GetProcAddress` extern above declares `lpProcName` as
+    // `*const u8` (not `*const c_char`), so a byte-string literal with an
+    // explicit trailing NUL is the correct pointer type without any cast.
+    // A `c""` literal would give `*const c_char` and require a re-cast.
+    #[allow(clippy::manual_c_str_literals)]
+    let load_library_w = unsafe { GetProcAddress(kernel32, b"LoadLibraryW\0".as_ptr()) };
     if load_library_w.is_null() {
         return Err(format!(
             "GetProcAddress(LoadLibraryW) failed: gle={}",

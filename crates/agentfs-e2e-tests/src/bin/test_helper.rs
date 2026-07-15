@@ -115,7 +115,6 @@ fn main() {
                     "Command '{}' is not available on Windows (skipping)",
                     command
                 );
-                return;
             }
 
             #[cfg(not(windows))]

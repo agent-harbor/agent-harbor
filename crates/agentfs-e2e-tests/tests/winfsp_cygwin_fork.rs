@@ -91,6 +91,7 @@ use std::time::{Duration, Instant};
 ///   - Round 2:  64 three-stage pipelines (`grep | cut | tr`)
 ///   - Round 3: 256 sequential subshells in one bash
 ///   - Round 4: 128 invocations of an external binary spawned via $()
+///
 /// Fork-heavy reproducer.  Three escalating rounds, all run from a
 /// **script file inside the WinFsp overlay** (the test materializes
 /// this script into the per-branch workspace before running it — that

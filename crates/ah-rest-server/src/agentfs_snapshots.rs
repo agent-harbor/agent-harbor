@@ -3511,6 +3511,9 @@ impl ImportedBranchRuntime {
             .collect()
     }
 
+    // Only consulted by `spawn_import_mount_platform`, which is itself
+    // gated to Linux/macOS (FUSE-only fallback path).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn can_materialize_static_tree(&self) -> ServerResult<bool> {
         if !self.ahr_offline_source {
             return Ok(false);

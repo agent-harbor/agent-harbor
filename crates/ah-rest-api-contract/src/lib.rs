@@ -113,6 +113,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionAgentQuestionKind,
             SessionAgentQuestionOption,
             SessionAgentQuestionEvent,
+            SessionLoginRequiredEvent,
             SessionEvent,
             // M4 click-to-open source map + resolve-path fallback
             LinkTarget,

@@ -174,6 +174,10 @@ delegated-agent-lifecycle = { max-threads = 4 }
 # alone, but a full-suite burst of the whole crate can starve the file/SQLite
 # setup and push healthy cases past the default 60s ceiling.
 activation-store-e2e = { max-threads = 1 }
+# Mock-backed starting-point materialization cases perform dense Git and image
+# metadata work. Run them one at a time so a saturated workspace does not turn
+# a deterministic cache-identity contract into a scheduler timeout.
+vm-starting-point-contract = { max-threads = 1 }
 
 [[profile.default.overrides]]
 # FUSE and FSKit tests in the agentfs package use pre-existing mounts with isolated
@@ -254,6 +258,14 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 filter = 'package(ah-activation-store)'
 test-group = 'activation-store-e2e'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# These two image-backed starting-point cases use MockOrchestrator, not a host
+# VM runtime. Keep them in the generic gate, but serialize their Git/materialize
+# workload and leave enough time for diagnostics under full-workspace pressure.
+filter = 'package(ah-cli) & test(/^vm::recipe::tests::(e2e_dirty_starting_point_reuses_only_identical_materialization|e2e_image_backed_starting_points_qemu)$/)'
+test-group = 'vm-starting-point-contract'
+slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # ah-starting-point host_fs_agentfs tests exercise a shared AgentFS daemon/FUSE

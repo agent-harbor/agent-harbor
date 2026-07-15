@@ -397,7 +397,7 @@ impl AgentFsWinFsp {
         _create_options: u32,
         granted_access: FILE_ACCESS_RIGHTS,
     ) -> OpenOptions {
-        let granted = granted_access as u32;
+        let granted = granted_access;
         let share_read = (granted & FILE_SHARE_READ) != 0;
         let share_write = (granted & FILE_SHARE_WRITE) != 0;
         let share_delete = (granted & FILE_SHARE_DELETE) != 0;
@@ -425,22 +425,23 @@ impl AgentFsWinFsp {
     }
 
     fn convert_file_info(&self, attrs: &agentfs_core::Attributes) -> FileInfo {
-        let mut info = FileInfo::default();
-        info.file_attributes = if attrs.is_dir {
-            FILE_ATTRIBUTE_DIRECTORY
-        } else {
-            FILE_ATTRIBUTE_ARCHIVE
-        };
-        info.allocation_size = attrs.len;
-        info.file_size = attrs.len;
-        info.creation_time = Self::now_filetime(attrs.times.birthtime, attrs.times.birthtime_nsec);
-        info.last_access_time = Self::now_filetime(attrs.times.atime, attrs.times.atime_nsec);
-        info.last_write_time = Self::now_filetime(attrs.times.mtime, attrs.times.mtime_nsec);
-        info.change_time = Self::now_filetime(attrs.times.ctime, attrs.times.ctime_nsec);
-        info.index_number = 0;
-        info.hard_links = attrs.nlink;
-        info.ea_size = 0;
-        info
+        FileInfo {
+            file_attributes: if attrs.is_dir {
+                FILE_ATTRIBUTE_DIRECTORY
+            } else {
+                FILE_ATTRIBUTE_ARCHIVE
+            },
+            allocation_size: attrs.len,
+            file_size: attrs.len,
+            creation_time: Self::now_filetime(attrs.times.birthtime, attrs.times.birthtime_nsec),
+            last_access_time: Self::now_filetime(attrs.times.atime, attrs.times.atime_nsec),
+            last_write_time: Self::now_filetime(attrs.times.mtime, attrs.times.mtime_nsec),
+            change_time: Self::now_filetime(attrs.times.ctime, attrs.times.ctime_nsec),
+            index_number: 0,
+            hard_links: attrs.nlink,
+            ea_size: 0,
+            ..Default::default()
+        }
     }
 
     fn fs_not_found<T>() -> WinFspResult<T> {
@@ -623,6 +624,7 @@ impl AgentFsWinFsp {
     ///     leftovers after the branch-id + workspace-prefix walk).
     ///   * `WorkspacePath(..)` → `\Users\…\ggiNZw\secret.txt` (paths
     ///     outside `\branches\` and `\.agentfs\` in the mount).
+    ///
     /// Neither has the drive-letter prefix — that prefix lives in the
     /// per-process device map binding installed by the sandbox launcher,
     /// NOT in the WinFsp mount namespace.
@@ -1022,31 +1024,26 @@ impl AgentFsWinFsp {
         let pid = self.get_client_pid();
         let marker_str = marker.inner_as_cstr().map(|m| m.to_string_lossy());
 
-        loop {
-            match self.core.readdir(&pid, handle).map_err(Self::map_fs_error)? {
-                Some(entry) => {
-                    // Skip entries up to and including the marker so WinFSP
-                    // resumes after the last entry it already returned.
-                    if let Some(ref m) = marker_str {
-                        if entry.name.as_str() <= m.as_ref() as &str {
-                            continue;
-                        }
-                    }
-                    let mut dir_info = DirInfo::<255>::new();
-                    dir_info.set_name(entry.name)?;
-                    let f = dir_info.file_info_mut();
-                    f.file_attributes = if entry.is_dir {
-                        FILE_ATTRIBUTE_DIRECTORY
-                    } else {
-                        FILE_ATTRIBUTE_ARCHIVE
-                    };
-                    f.file_size = entry.len;
-                    f.allocation_size = entry.len;
-                    if !dir_info.append_to_buffer(buffer, &mut cursor) {
-                        break;
-                    }
+        while let Some(entry) = self.core.readdir(&pid, handle).map_err(Self::map_fs_error)? {
+            // Skip entries up to and including the marker so WinFSP
+            // resumes after the last entry it already returned.
+            if let Some(ref m) = marker_str {
+                if entry.name.as_str() <= m.as_ref() as &str {
+                    continue;
                 }
-                None => break,
+            }
+            let mut dir_info = DirInfo::<255>::new();
+            dir_info.set_name(entry.name)?;
+            let f = dir_info.file_info_mut();
+            f.file_attributes = if entry.is_dir {
+                FILE_ATTRIBUTE_DIRECTORY
+            } else {
+                FILE_ATTRIBUTE_ARCHIVE
+            };
+            f.file_size = entry.len;
+            f.allocation_size = entry.len;
+            if !dir_info.append_to_buffer(buffer, &mut cursor) {
+                break;
             }
         }
 
@@ -1158,7 +1155,7 @@ impl FileSystemContext for AgentFsWinFsp {
         // must still succeed (that's the whole point of the class).
         // The `granted_access` bits mirror the ones used by
         // [`convert_open_options`] to derive `OpenOptions.write`.
-        let granted = granted_access as u32;
+        let granted = granted_access;
         let write_intent = (granted & FILE_WRITE_DATA) != 0 || (granted & FILE_APPEND_DATA) != 0;
         if write_intent {
             self.deny_if_readonly_write(&resolved)?;
@@ -1286,7 +1283,7 @@ impl FileSystemContext for AgentFsWinFsp {
     ) -> WinFspResult<Self::FileContext> {
         let path = Self::to_virtual_path(file_name);
         let resolved = resolve_winfsp_path(&path, |id| self.branch_prefix_components(id));
-        let is_dir_create = (file_attributes as u32 & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        let is_dir_create = (file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         // Seed WinFsp's canonical name cache with the case-preserved
         // path (see the identical call in `open`).  Skipping this
         // would leak the driver's ALL-CAPS canonicalization into every
@@ -1838,7 +1835,7 @@ impl FileSystemContext for AgentFsWinFsp {
         out_volume_info.total_size = 1024 * 1024 * 1024;
         out_volume_info.free_size = out_volume_info
             .total_size
-            .saturating_sub((stats.bytes_in_memory + stats.bytes_spilled) as u64);
+            .saturating_sub(stats.bytes_in_memory + stats.bytes_spilled);
 
         let label = self
             .volume_label

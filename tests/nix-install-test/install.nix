@@ -22,9 +22,14 @@
 }:
 
 let
-  # Cachix configuration
-  cachixUrl = "https://agent-harbor.cachix.org";
-  cachixKey = "agent-harbor.cachix.org-1:2x123W9OUoHUzXoSvPv2CRXPo7rjLKAOd6/MkaHFNRA=";
+  # Binary cache configuration.
+  #
+  # There is no public Agent Harbor binary cache: the old Cachix cache was
+  # migrated to Attic and the public Attic buckets were then decommissioned.
+  # Installs fall back to cache.nixos.org + source builds. Set cachixUrl /
+  # cachixKey to opt into a private or self-hosted substituter.
+  cachixUrl = "";
+  cachixKey = "";
   nixpkgsKey = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=";
 
   # Create a fake derivation that points to a pre-built store path
@@ -77,15 +82,26 @@ let
   };
 
   # Helper to configure substituters
-  configureSubstituters = ''
-    To use the binary cache, ensure your nix.conf includes:
+  configureSubstituters =
+    if cachixUrl == "" then
+      ''
+        No additional binary cache is configured; packages are fetched from
+        cache.nixos.org or built from source. To use a private cache, add to
+        your nix.conf:
 
-      extra-substituters = ${cachixUrl}
-      extra-trusted-public-keys = ${nixpkgsKey} ${cachixKey}
+          extra-substituters = <cache-url>
+          extra-trusted-public-keys = ${nixpkgsKey} <cache-public-key>
+      ''
+    else
+      ''
+        To use the binary cache, ensure your nix.conf includes:
 
-    Or set via environment:
-      NIX_CONFIG="extra-substituters = ${cachixUrl} extra-trusted-public-keys = ${nixpkgsKey} ${cachixKey}"
-  '';
+          extra-substituters = ${cachixUrl}
+          extra-trusted-public-keys = ${nixpkgsKey} ${cachixKey}
+
+        Or set via environment:
+          NIX_CONFIG="extra-substituters = ${cachixUrl} extra-trusted-public-keys = ${nixpkgsKey} ${cachixKey}"
+      '';
 
   # Get package from flake as fallback - try local first, then GitHub
   localFlakePath = ../../.;
