@@ -14,10 +14,12 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(unix)]
 use agent_matrix_sandbox_modes::resolve_ah_bin;
 use tempfile::TempDir;
 
 /// Prepare a tiny git workspace usable as the `--cwd` for `ah grok`.
+#[cfg(unix)]
 fn prepare_workspace() -> anyhow::Result<TempDir> {
     let dir = TempDir::new()?;
     let path = dir.path();
@@ -113,6 +115,7 @@ fn fake_grok_binary(fake_dir: &TempDir) -> PathBuf {
 }
 
 /// Identifier for the columns of the sandbox-mode matrix.
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy)]
 enum SandboxMode {
     /// Default: `ah grok` with no extra sandbox flags.
@@ -123,6 +126,7 @@ enum SandboxMode {
     AllowNetwork,
 }
 
+#[cfg(unix)]
 impl SandboxMode {
     fn flags(self) -> &'static [&'static str] {
         match self {
@@ -153,6 +157,7 @@ fn unique_log_path(test_name: &str) -> anyhow::Result<PathBuf> {
     Ok(log_dir.join(format!("{}-{}-{now}.log", test_name, std::process::id())))
 }
 
+#[cfg(unix)]
 fn write_log(path: &Path, output: &Output) -> anyhow::Result<()> {
     write_named_log(path, &[("command", output)])
 }
@@ -176,6 +181,7 @@ fn log_failure_suffix(path: &Path) -> String {
     format!("Full command log: {} ({} bytes)", path.display(), size)
 }
 
+#[cfg(unix)]
 fn run_cell(test_name: &str, mode: SandboxMode) {
     let ah_bin = resolve_ah_bin();
     assert!(

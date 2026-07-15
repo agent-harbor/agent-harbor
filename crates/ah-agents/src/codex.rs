@@ -13,8 +13,10 @@ use crate::{binary_resolver, binary_resolver::ResolvedBinarySource};
 use ah_domain_types::{McpTransportType, OutputFormat};
 use async_trait::async_trait;
 use regex::Regex;
+use std::ffi::OsStr;
+#[cfg(not(windows))]
+use std::ffi::OsString;
 use std::{
-    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -121,7 +123,7 @@ fn wrap_command_with_prompt_stdin(original: Command, prompt_file: &Path) -> Comm
                 );
             }
         }
-        return original;
+        original
     }
 
     #[cfg(not(windows))]
@@ -293,8 +295,9 @@ fn signal_child_process_group(child: &Child, signal: libc::c_int) {
     }
 }
 
-#[cfg(not(unix))]
-fn signal_child_process_group(_child: &Child, _signal: i32) {}
+// On non-unix targets, `terminate_completed_codex_child` uses
+// `child.start_kill()` directly rather than going through
+// `signal_child_process_group`, so no stub is defined for this platform.
 
 async fn terminate_completed_codex_child(
     child: &mut Child,

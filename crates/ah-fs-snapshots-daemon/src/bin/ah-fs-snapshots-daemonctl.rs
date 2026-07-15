@@ -595,6 +595,12 @@ fn main() {
 
 #[cfg(not(unix))]
 fn main() {
-    eprintln!("ah-fs-snapshots-daemonctl is supported only on Unix platforms");
+    use std::io::Write;
+    // User-facing "not supported" message goes to stderr directly;
+    // structured logging is not warranted for a stub main.
+    let _ = writeln!(
+        std::io::stderr(),
+        "ah-fs-snapshots-daemonctl is supported only on Unix platforms"
+    );
     std::process::exit(1);
 }

@@ -375,16 +375,18 @@ fn shell_pwd_to_windows_path(path: &str) -> Option<String> {
         return Some(format!(r"\\{}", rest.replace('/', "\\")));
     }
 
-    if bytes.len() >= 2 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() {
-        if bytes.len() == 2 || bytes[2] == b'/' {
-            let drive = bytes[1].to_ascii_uppercase() as char;
-            let rest = if bytes.len() > 3 { &path[3..] } else { "" };
-            return if rest.is_empty() {
-                Some(format!(r"{drive}:\"))
-            } else {
-                Some(format!(r"{drive}:\{}", rest.replace('/', "\\")))
-            };
-        }
+    if bytes.len() >= 2
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && (bytes.len() == 2 || bytes[2] == b'/')
+    {
+        let drive = bytes[1].to_ascii_uppercase() as char;
+        let rest = if bytes.len() > 3 { &path[3..] } else { "" };
+        return if rest.is_empty() {
+            Some(format!(r"{drive}:\"))
+        } else {
+            Some(format!(r"{drive}:\{}", rest.replace('/', "\\")))
+        };
     }
 
     if let Some(rest) = path.strip_prefix("/cygdrive/") {
@@ -453,8 +455,8 @@ fn backstore_current_directory_for_child(logical_cwd: &str) -> Option<String> {
 
     let workspace_root = std::env::var("AGENTFS_INTERPOSE_WORKDIR").ok()?;
     if logical_cwd
-        .trim_end_matches(|ch| ch == '\\' || ch == '/')
-        .eq_ignore_ascii_case(workspace_root.trim_end_matches(|ch| ch == '\\' || ch == '/'))
+        .trim_end_matches(['\\', '/'])
+        .eq_ignore_ascii_case(workspace_root.trim_end_matches(['\\', '/']))
     {
         return None;
     }
@@ -877,7 +879,7 @@ fn materialize_candidate(
 
         let mut input = unsafe { std::fs::File::from_raw_handle(handle as *mut c_void) };
         let out_path = materialized_exec_path(&candidate.path, candidate.force_exe_suffix)
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::Other, err))?;
+            .map_err(std::io::Error::other)?;
         let mut output = std::fs::File::create(&out_path)?;
         let mut buf = [0u8; 64 * 1024];
         let mut prefix = Vec::with_capacity(2);
