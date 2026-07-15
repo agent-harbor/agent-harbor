@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: EG0 (egress broker core — the agent-requests-a-domain ask→approve→grant vertical) is complete and green. It clones the sudo broker pattern for network-domain egress: a `[network] allow-dynamic-domains` config knob (security-critical, under the monotonic policy floor), a session modification that exports `AH_NET_REQUEST_SOCKET`/`AH_NET_SESSION_ACTIVE` and injects a "Network access:" prompt preamble when armed (no change by default), an `ah agent request-domain` CLI, a thin `ah-egress-broker` crate that REUSES the now-request-type-generic `ah-sudo-broker` approval bus (`ApprovalDecider`/`PendingRegistry`/`MockDecider`/`ApprovalOutcome`) with a `DomainApprovalRequest` payload, and the NEW resolver runtime control channel: the EX8b in-netns filtering resolver's `AllowlistMatcher` is now behind an `RwLock` with an add-only `add(host)`, fed by a capability-authenticated control fd (a socketpair end the guest never inherits) that applies `AddHost` grants live. The end-to-end `verify_agent_domain_request_grants_egress` proves the full deny→approve→grant→live-egress vertical against a real sandbox. Next actionable: EG1.
+  :next_steps: EG0/EG1/EG2a are complete and green. The egress vertical rides the ONE per-session request socket (the sudo broker's `AH_SUDO_SOCKET`) as a tagged `RequestKind::Domain` — EG2a removed the wrongly-introduced separate `AH_NET_REQUEST_SOCKET` + parallel egress accept-loop. A `[network] allow-dynamic-domains` config knob (security-critical, under the monotonic policy floor) + the domain-knob marker `AH_NET_ALLOW_DYNAMIC_DOMAINS` + a "Network access:" prompt preamble arm the domain vertical on the unified `ah-sudo-broker` broker (armed when sudo OR the domain knob is on); `ah agent request-domain` sends over that socket. The broker REUSES the request-type-generic approval bus (`ApprovalDecider`/`PendingRegistry`/`ApprovalOutcome`) with a `DomainApprovalRequest` payload, and applies a grant via an `EgressGrantSink` over the resolver runtime control channel (a capability-authenticated fd the guest never holds, applying `AddHost` live). `ah-egress-broker` is now the thin sandbox-aware bridge (`ControlSocketGrantSink` + the `request-domain` client). The end-to-end `verify_agent_domain_request_grants_egress` proves deny→approve→grant→live-egress over the ONE socket.
   :last_updated: 2026-07-15
-  :current_milestone: EG1
+  :current_milestone: EG2a
   :executive_summary: EG0 lands the core egress-broker vertical, mirroring the sudo broker section-for-section: config knob + monotonic-floor classification, session modification (env + prompt preamble, armed only when the knob is on), the `ah agent request-domain` CLI, the `ah-egress-broker` broker crate reusing the generic sudo approval bus, and the resolver runtime control channel + `AddHost` grant application (a mutable allowlist widened over a guest-unforgeable inherited-fd channel). The load-bearing proof is an end-to-end sandbox test that starts without host H, proves H is NXDOMAIN + egress-blocked, drives a real `request-domain` → `DomainApprovalRequest` on the reused `PendingRegistry` (blocks), approves it, and shows the broker's `AddHost{H}` grant open live egress while a still-non-allowlisted H2 stays blocked. Disarmed by default — no behavior change without the flag/config/env. EG1 (deferred) wires the concrete human-approval surfaces (TUI dialog, WebUI inbox, REST endpoints) to the broker's `PendingRegistry`, and threads the resolver control channel into every production sandbox launch path so grants open egress in the real CLI session (not only in the e2e proof).
   :END:
 
@@ -43,10 +43,12 @@
     - [X] Monotonic-floor classification: the knob is registered in
       `SECURITY_CRITICAL_KEYS` and documented as floor-participating (a lower-trust
       scope may narrow but not self-grant), reported by `ah config --explain-security`.
-    - [X] Session modification: when armed, export `AH_NET_REQUEST_SOCKET` +
-      `AH_NET_SESSION_ACTIVE=1` and inject the "Network access:" prompt preamble,
-      via the same env/preamble mechanism the sudo broker uses. No PATH shim
-      (NXDOMAIN is the built-in deny signal).
+    - [X] Session modification: when armed, export the request socket + the
+      domain-knob marker and inject the "Network access:" prompt preamble, via the
+      same env/preamble mechanism the sudo broker uses. No PATH shim (NXDOMAIN is
+      the built-in deny signal). (EG2a: the request socket is the ONE
+      `AH_SUDO_SOCKET`; the original separate `AH_NET_REQUEST_SOCKET` /
+      `AH_NET_SESSION_ACTIVE` were removed.)
     - [X] `ah agent request-domain --host <fqdn> --reason <why> [--cwd] [--json]`
       CLI: resolves the broker socket and BLOCKS until decided (grant-only).
     - [X] `ah-egress-broker` crate: a peer-cred-verified Unix-socket domain broker
@@ -189,12 +191,13 @@
     - [X] Thread the resolver control-channel socketpair through the CLI sandbox
       launch so an approved grant opens egress in the real session: the armed
       broker's grant sink is a fail-closed `LateBoundGrantSink`;
-      `ArmedDomainBroker::wire_resolver_control` creates the socketpair, binds the
-      broker end into the sink, and hands the resolver end fd to
-      `ProcessConfig::resolver_control_fd` (Linux local sandbox). Its presence
+      `wire_resolver_control` (on the unified `ArmedBroker` since EG2a) creates the
+      socketpair, binds the broker end into the sink, and hands the resolver end fd
+      to `ProcessConfig::resolver_control_fd` (Linux local sandbox). Its presence
       forces the deny-by-default dynamic egress path so a grant has a resolver to
       widen. Guest→broker socket reachability reuses the sudo broker's mechanism
-      (the 0600 socket under a 0700 runtime dir exported via `AH_NET_REQUEST_SOCKET`).
+      (the 0600 socket under a 0700 runtime dir — the ONE `AH_SUDO_SOCKET` since
+      EG2a; the original separate `AH_NET_REQUEST_SOCKET` was removed).
     - [ ] Optional REST `network` field on the task/sandbox config so a task can
       launch with the egress broker armed via the API — DEFERRED: adding the
       field to `CreateTaskRequest` breaks ~95 struct-literal call sites (they set
@@ -262,3 +265,82 @@
     Notification routing: the sudo broker emits no notification via
     `ah-notification-routing` (there is no sudo reference in that crate), so there
     is no analogous domain-request notification to mirror.
+
+** EG2a: Consolidate domain requests onto the ONE sudo broker socket
+   :PROPERTIES:
+   :status: completed
+   :depends_on: EG1
+   :END:
+
+   EG0/EG1 wrongly introduced a SECOND guest↔host socket
+   (`AH_NET_REQUEST_SOCKET`) and a parallel `ah-egress-broker` accept-loop. EG2a
+   removes that duplication: there is ONE request socket per session (the sudo
+   broker's `AH_SUDO_SOCKET`), and a domain request rides it as a tagged
+   `RequestKind::Domain`. No security property changes — the peer creds are still
+   verified, the guest still cannot self-grant (the resolver control fd stays a
+   separate host→resolver capability the guest never holds), and every error still
+   fails closed.
+
+*** Deliverables
+    - [X] `ah_sudo_broker::transport`: `RequestKind::{Sudo(BrokerRequest),
+      Domain(DomainRequest)}` tagged wire enum; `DomainRequest` moved here; the
+      sudo `BrokerRequest` shape is unchanged (a Sudo request behaves exactly as
+      before, FD passing intact); `BrokerResponse` gains an optional `granted`
+      field (`None` for sudo). Domain requests pass NO FDs (empty SCM set).
+    - [X] `ah_sudo_broker` hosts the domain payload/grant seam: `DomainApprovalRequest`,
+      `normalize_host`, the `EgressGrantSink` trait, and `RecordingGrantSink`
+      (all pure — kept free of the sandbox/resolver dependency).
+    - [X] `ah_sudo_broker::server`: `handle_connection` dispatches on `RequestKind`;
+      a new `evaluate_domain` SKIPS the FD-count check + the sudo policy engine,
+      raises a `DomainApprovalRequest` on a `PendingRegistry<DomainApprovalRequest>`
+      decider, and applies the grant via an `EgressGrantSink`. `BrokerContext`
+      gains `domain_decider` + `grant_sink` (both `Option`, via
+      `with_domain_support`); `Broker::bind_with_domain` layers them on. A domain
+      request with no decider/sink registered → fail-closed deny.
+    - [X] Domain-only arming: `BrokerConfig.arm_sudo` gates `sudo -v` + the
+      keepalive, so a domain-only session binds the socket and serves ONLY domain
+      requests without taking a sudo credential.
+    - [X] `ah-egress-broker` reduced to the thin sandbox-aware bridge: the
+      `ControlSocketGrantSink` (needs `sandbox-core`) + the `request-domain`
+      client (now sends `RequestKind::Domain` over `AH_SUDO_SOCKET`), re-exporting
+      the domain types from `ah-sudo-broker`. The `DomainBroker` /
+      `DomainBrokerConfig` / `DomainBrokerContext` + its own `transport.rs` /
+      `server.rs` accept-loop + `REQUEST_SOCKET_ENV` / `SESSION_ACTIVE_ENV` are
+      deleted.
+    - [X] Merged CLI arming: `ArmedBroker` (in `agent/sudo.rs`) is the ONE broker
+      guard, armed when sudo OR the domain knob is on. `arm_sudo_broker` ORs-in the
+      domain settings, registers the domain decider + grant sink + resolver-control
+      fd into the single armed `Broker`, exports the ONE socket, prepends the sudo
+      PATH shim only when sudo is armed, and injects both preambles (each gated on
+      its vertical). `arm_domain_broker` + `ArmedDomainBroker` are removed.
+    - [X] `AH_NET_REQUEST_SOCKET` is fully removed from the tree (only doc notes
+      that it was removed remain).
+
+*** Verification
+    - test_name: domain_tests (evaluate_domain over the one socket)
+      file: crates/ah-sudo-broker/src/server.rs
+      description: The consolidated broker's domain path — unverified-peer deny, approve→grant, deny→no-grant, failing-decider fail-closed, grant-failure fail-closed, bogus-host deny, no-decider fail-closed, and the PendingRegistry request→resolve→grant proof — all pass against the sudo broker's own socket surface.
+      status: passing
+    - test_name: sudo broker tests unchanged (RequestKind is transparent to sudo)
+      file: crates/ah-sudo-broker/src/server.rs
+      description: The existing sudo `evaluate_and_run` tests (unverified peer, missing stdio, deny 126, escalate deny, failing decider fail-closed, deny-persist auto-deny) pass unchanged — a Sudo request behaves exactly as before, FD passing intact.
+      status: passing
+    - test_name: arm_domain_only_serves_on_one_socket_without_sudo
+      file: crates/ah-cli/src/agent/sudo.rs
+      description: The domain knob arms the ONE broker with sudo off — it binds/serves the socket without a sudo credential, exports AH_SUDO_SOCKET but NOT the sudo session marker, exposes the domain registry, and does not shadow sudo on PATH.
+      status: passing
+    - test_name: verify_agent_domain_request_grants_egress (EG0, updated to the one socket)
+      file: crates/sandbox-core/tests/egress_allowlist_e2e.rs
+      description: The deny→approve→grant→live-egress e2e now drives request-domain over the ONE broker (`Broker::bind_with_domain`, `arm_sudo = false`) via `AH_SUDO_SOCKET`; guest-can't-self-grant + H2-stays-blocked still hold.
+      status: passing
+    - test_name: EG1 TUI/REST/WebUI surfaces (registry from the unified broker)
+      file: crates/ah-tui/*, crates/ah-rest-server/*
+      description: The per-type approval surfaces consume `PendingRegistry<DomainApprovalRequest>` (re-exported from ah-sudo-broker) unchanged; the OpenAPI golden is unchanged (the socket is internal).
+      status: passing
+
+*** Key Source Files
+    - crates/ah-sudo-broker/src/transport.rs — `RequestKind`, `DomainRequest`, `BrokerResponse.granted`.
+    - crates/ah-sudo-broker/src/domain.rs — `DomainApprovalRequest`, `normalize_host`, `EgressGrantSink`, `RecordingGrantSink`.
+    - crates/ah-sudo-broker/src/server.rs — `evaluate_domain`, `BrokerContext::with_domain_support`, `Broker::bind_with_domain`, `arm_sudo` gating.
+    - crates/ah-egress-broker/src/{lib,grant,client}.rs — thin bridge (ControlSocketGrantSink + request-domain client + re-exports).
+    - crates/ah-cli/src/agent/{sudo,network,start}.rs — unified `ArmedBroker` arming.
