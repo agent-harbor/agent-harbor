@@ -692,8 +692,7 @@ fn read_file_no_follow(path: &str) -> std::io::Result<Vec<u8>> {
     {
         let meta = std::fs::symlink_metadata(path)?;
         if meta.file_type().is_symlink() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
+            return Err(std::io::Error::other(
                 "context file path is a symlink",
             ));
         }

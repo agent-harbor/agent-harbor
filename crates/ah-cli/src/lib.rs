@@ -479,6 +479,10 @@ CONFIGURATION:
     /// Grants (does not perform) egress to a domain: blocks until a human
     /// approves or denies. On approval, retry the connection normally afterward.
     /// See `specs/Public/Sandboxing/Egress-Broker.md`.
+    ///
+    /// Unix-only (the egress broker's transport / peer-cred capture is Unix-only
+    /// for now; Windows support is a follow-up milestone).
+    #[cfg(unix)]
     RequestDomain(agent::request_domain::RequestDomainArgs),
     /// Fleet follower operations
     Followers {

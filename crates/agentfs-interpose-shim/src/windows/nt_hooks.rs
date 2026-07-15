@@ -997,7 +997,7 @@ stackable_hooks::hook! {
                 // size, defaulting to a 4 KiB granularity when the daemon
                 // doesn't carry one.
                 let blksize = if stat.st_blksize == 0 { 4096 } else { stat.st_blksize as u64 };
-                let blocks_needed = (stat.st_size + blksize - 1) / blksize;
+                let blocks_needed = stat.st_size.div_ceil(blksize);
                 out.AllocationSize = (blocks_needed * blksize) as i64;
                 out.FileAttributes = if stat.st_mode & 0o170000 == 0o040000 {
                     FILE_ATTRIBUTE_DIRECTORY

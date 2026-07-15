@@ -3351,14 +3351,24 @@ fn parse_snapshot_list(output: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // HashSet, Arc/Barrier, serial_test::serial are only used by
+    // `#[cfg(unix)]` tests below.
+    #[cfg(unix)]
     use std::collections::HashSet;
     use std::env;
+    // Only used by the unix-only `EnvVarGuard::original` field.
+    #[cfg(unix)]
     use std::ffi::OsString;
+    // `Write` is needed by `writeln!(log, ...)` in the test-log helpers on
+    // every platform (both `qemu_test_log_path` and `append_qemu_test_log`).
+    use std::io::Write as _;
+    #[cfg(unix)]
     use std::sync::{Arc, Barrier};
 
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
+    #[cfg(unix)]
     use serial_test::serial;
 
     fn qemu_test_log_path(name: &str) -> PathBuf {
@@ -3396,11 +3406,16 @@ mod tests {
             .unwrap_or_else(|error| panic!("append QEMU test log {}: {error}", path.display()));
     }
 
+    // Only used by unix tests that fake `PATH` / `AH_FAKE_SSH_LOG` /
+    // `AH_FAKE_QEMU_IMG_LOG` to point at shebang-executable shell scripts
+    // (a Windows equivalent would need `.cmd` / `.exe` shims).
+    #[cfg(unix)]
     struct EnvVarGuard {
         key: &'static str,
         original: Option<OsString>,
     }
 
+    #[cfg(unix)]
     impl EnvVarGuard {
         fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
             let original = env::var_os(key);
@@ -3409,6 +3424,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for EnvVarGuard {
         fn drop(&mut self) {
             match &self.original {

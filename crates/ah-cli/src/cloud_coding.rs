@@ -1291,7 +1291,7 @@ impl ElectronRpcClient {
         // Electron's startup does not hang before `app.whenReady()` while still
         // providing a working WebGL context. This is a no-op on hardware-accelerated
         // desktops. See `DisplaySession::chromium_flags`.
-        for flag in display_session.chromium_flags() {
+        for flag in display_session.electron_automation_flags() {
             cmd.arg(flag);
         }
 

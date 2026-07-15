@@ -184,10 +184,10 @@ tart exec "$VM_NAME" sh -c "mkdir -p ~/.ssh && grep -qF '$PUBKEY' ~/.ssh/authori
 # Determinate Nix (idempotent: installer no-ops if already installed)
 tart_ssh "$VM_NAME" 'command -v nix || curl --proto "=https" --tlsv1.2 -sSf -L https://install.determinate.systems/nix | sh -s -- --determinate --no-confirm'
 
-# Cachix substituter (idempotent: append-if-missing)
-tart_ssh "$VM_NAME" 'grep -q agent-harbor.cachix.org /etc/nix/nix.custom.conf || sudo tee -a /etc/nix/nix.custom.conf <<EOF
-extra-substituters = https://<your-cachix>.cachix.org
-extra-trusted-public-keys = <your-cachix-key>
+# Nix trust config (idempotent: append-if-missing). There is no public AH
+# binary cache; add `extra-substituters`/`extra-trusted-public-keys` lines
+# here only if you have a private/self-hosted cache to point at.
+tart_ssh "$VM_NAME" 'grep -q "extra-trusted-users = admin" /etc/nix/nix.custom.conf || sudo tee -a /etc/nix/nix.custom.conf <<EOF
 extra-trusted-users = admin
 accept-flake-config = true
 EOF

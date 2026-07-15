@@ -112,8 +112,9 @@ Per-developer-machine setup that's stable for months:
 - SSH pubkey for admin + agent users via `tart exec` (uses default
   password `admin`; override with `AH_VM_ADMIN_PASSWORD`).
 - Determinate Nix install (idempotent — installer no-ops if present).
-- `agent-harbor.cachix.org` added to `/etc/nix/nix.custom.conf` with
-  `extra-trusted-users = admin` so `--accept-flake-config` works.
+- `/etc/nix/nix.custom.conf` written with `extra-trusted-users = admin` and
+  `accept-flake-config = true`. No public AH binary cache exists; set
+  `AH_CACHIX_URL`/`AH_CACHIX_KEY` to add a private substituter.
 - Apple Development cert exported from host login keychain (single-identity
   via openssl `-legacy` split + modulus matching), imported into the VM's
   login keychain alongside Apple WWDR G3 intermediate. `set-key-partition-list`

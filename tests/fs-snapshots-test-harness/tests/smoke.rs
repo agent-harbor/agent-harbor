@@ -9,7 +9,11 @@ use ci_skip_tracker::skip_in_ci_result;
 use fs_snapshots_test_harness::assert_interpose_shim_exists;
 #[cfg(target_os = "linux")]
 use fs_snapshots_test_harness::paths;
-use fs_snapshots_test_harness::{assert_driver_exists, run_subprocess_with_timeout, scenarios};
+use fs_snapshots_test_harness::{assert_driver_exists, scenarios};
+// `run_subprocess_with_timeout` is only used by the macOS Interpose /
+// FSKit driver invocations below.
+#[cfg(target_os = "macos")]
+use fs_snapshots_test_harness::run_subprocess_with_timeout;
 #[cfg(feature = "btrfs")]
 use fs_snapshots_test_harness::{btrfs_available, btrfs_is_root};
 #[cfg(feature = "zfs")]

@@ -6,11 +6,17 @@
 //! This binary tests running a QEMU virtual machine within the sandbox environment
 //! to verify that VM workloads function correctly with KVM access.
 
+// `fs`, `Command`, and `error!` are only used by the unix implementation
+// below; the non-unix `main` just logs an `info!` skip line.
+#[cfg(unix)]
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::process::Command;
-use tracing::{error, info};
+#[cfg(unix)]
+use tracing::error;
+use tracing::info;
 
 #[cfg(unix)]
 fn main() -> anyhow::Result<()> {

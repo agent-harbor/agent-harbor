@@ -16,9 +16,15 @@ set -euo pipefail
 # Configuration
 # ============================================================================
 
-# Cachix configuration
-CACHIX_URL="${CACHIX_URL:-https://agent-harbor.cachix.org}"
-CACHIX_KEY="${CACHIX_KEY:-agent-harbor.cachix.org-1:2x123W9OUoHUzXoSvPv2CRXPo7rjLKAOd6/MkaHFNRA=}"
+# Binary cache configuration (optional).
+#
+# There is no public Agent Harbor binary cache: the old Cachix cache was
+# migrated to Attic and the public Attic buckets were then decommissioned
+# (see agent-harbor-infra Public-Attic-Cache-Decommission). Installs fall back
+# to cache.nixos.org + source builds by default. Set CACHIX_URL / CACHIX_KEY to
+# opt into a private or self-hosted substituter.
+CACHIX_URL="${CACHIX_URL:-}"
+CACHIX_KEY="${CACHIX_KEY:-}"
 NIXPKGS_KEY="${NIXPKGS_KEY:-cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=}"
 
 # Allow disabling colors
@@ -892,12 +898,14 @@ After installation, Nix will:
     echo "access-tokens = github.com=$GITHUB_TOKEN" >>~/.config/nix/nix.conf
   fi
 
-  cat >>~/.config/nix/nix.conf <<EOF
-experimental-features = nix-command flakes
-extra-substituters = $CACHIX_URL
-extra-trusted-public-keys = $NIXPKGS_KEY $CACHIX_KEY
-narinfo-cache-negative-ttl = 0
-EOF
+  {
+    echo "experimental-features = nix-command flakes"
+    if [[ -n "$CACHIX_URL" ]]; then
+      echo "extra-substituters = $CACHIX_URL"
+      echo "extra-trusted-public-keys = $NIXPKGS_KEY $CACHIX_KEY"
+    fi
+    echo "narinfo-cache-negative-ttl = 0"
+  } >>~/.config/nix/nix.conf
 
   info "Nix installed and configured"
 }

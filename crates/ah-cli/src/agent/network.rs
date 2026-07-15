@@ -34,7 +34,7 @@
 //! to be applied rather than silently claiming egress is open.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use ah_config_types::network::NetworkAccessConfig;
 use ah_egress_broker::{
@@ -125,11 +125,62 @@ impl DomainSettings {
     }
 }
 
-/// The grant sink the broker applies approved domains through, resolved from the
-/// launch environment. When the resolver control channel is wired (via
-/// `AH_NET_RESOLVER_CONTROL_FD`), grants open egress live; otherwise grant
-/// application fails closed.
-fn resolve_grant_sink() -> Arc<dyn EgressGrantSink> {
+/// A grant sink whose backing resolver control channel is bound *lazily*.
+///
+/// The egress broker is armed early in the launch (before the concrete sandbox
+/// branch — and thus its in-netns resolver — is known), but a grant may only be
+/// applied once the resolver control channel is actually wired. This sink starts
+/// **fail-closed**: `grant()` returns `Err` (never falsely claiming egress
+/// opened) until [`wire`](Self::wire) binds a real [`ControlSocketGrantSink`].
+///
+/// Two things wire it:
+/// - the external-launcher fast path: when `AH_NET_RESOLVER_CONTROL_FD` names an
+///   inherited fd at arm time, it is bound immediately (preserving the EG0
+///   behavior of a launcher that pre-wired the channel);
+/// - the CLI self-launch path (EG1): [`ArmedDomainBroker::wire_resolver_control`]
+///   creates the resolver socketpair, binds the broker end here, and hands the
+///   resolver end to the sandbox `ProcessConfig`.
+struct LateBoundGrantSink {
+    inner: RwLock<Option<ControlSocketGrantSink>>,
+}
+
+impl LateBoundGrantSink {
+    fn unwired() -> Self {
+        Self {
+            inner: RwLock::new(None),
+        }
+    }
+
+    /// Whether a real control channel is bound (a grant would be applied live).
+    fn is_wired(&self) -> bool {
+        self.inner.read().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    /// Bind the broker end of the resolver control channel. Idempotent-safe: a
+    /// second wire replaces the previous binding.
+    fn wire(&self, stream: std::os::unix::net::UnixStream) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(ControlSocketGrantSink::new(stream));
+    }
+}
+
+impl EgressGrantSink for LateBoundGrantSink {
+    fn grant(&self, host: &str) -> std::io::Result<()> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(sink) => sink.grant(host),
+            None => Err(std::io::Error::other(format!(
+                "resolver control channel not wired for this session; cannot open egress to \
+                 '{host}'"
+            ))),
+        }
+    }
+}
+
+/// Build the late-bound grant sink, pre-wiring it from `AH_NET_RESOLVER_CONTROL_FD`
+/// when an external launcher already handed us the inherited fd.
+fn resolve_grant_sink() -> Arc<LateBoundGrantSink> {
+    let sink = LateBoundGrantSink::unwired();
     if let Ok(v) = std::env::var(RESOLVER_CONTROL_FD_ENV) {
         if let Ok(fd) = v.trim().parse::<std::os::fd::RawFd>() {
             // SAFETY: the launcher hands us sole ownership of this inherited fd
@@ -138,24 +189,10 @@ fn resolve_grant_sink() -> Arc<dyn EgressGrantSink> {
                 use std::os::fd::FromRawFd;
                 std::os::unix::net::UnixStream::from_raw_fd(fd)
             };
-            return Arc::new(ControlSocketGrantSink::new(stream));
+            sink.wire(stream);
         }
     }
-    Arc::new(UnwiredGrantSink)
-}
-
-/// A fail-closed grant sink used when the resolver control channel has not been
-/// wired into this launch path yet (completed in EG1). It never claims egress is
-/// open when it cannot actually apply the grant.
-struct UnwiredGrantSink;
-
-impl EgressGrantSink for UnwiredGrantSink {
-    fn grant(&self, host: &str) -> std::io::Result<()> {
-        Err(std::io::Error::other(format!(
-            "resolver control channel not wired for this session ({RESOLVER_CONTROL_FD_ENV} \
-             unset); cannot open egress to '{host}'"
-        )))
-    }
+    Arc::new(sink)
 }
 
 /// A live, armed egress broker for an agent session. Dropping it stops the serve
@@ -170,6 +207,10 @@ pub struct ArmedDomainBroker {
     _broker: std::sync::Arc<DomainBroker>,
     /// The reused approval bus an out-of-process surface resolves against (EG1).
     registry: PendingRegistry<DomainApprovalRequest>,
+    /// The lazily-bound grant sink (fail-closed until the resolver control
+    /// channel is wired). Shared with the broker; the launch path wires it via
+    /// [`Self::wire_resolver_control`].
+    grant_sink: Arc<LateBoundGrantSink>,
 }
 
 impl ArmedDomainBroker {
@@ -194,9 +235,10 @@ impl ArmedDomainBroker {
         let registry: PendingRegistry<DomainApprovalRequest> = PendingRegistry::new();
         let decider: Arc<dyn ApprovalDecider<DomainApprovalRequest>> = Arc::new(registry.clone());
         let grant_sink = resolve_grant_sink();
+        let grant_sink_dyn: Arc<dyn EgressGrantSink> = grant_sink.clone();
 
         let config = DomainBrokerConfig::new(socket_path.clone());
-        let ctx = DomainBrokerContext::new(&config, decider, grant_sink);
+        let ctx = DomainBrokerContext::new(&config, decider, grant_sink_dyn);
         let broker = std::sync::Arc::new(DomainBroker::bind(config, ctx)?);
         let stop = broker.stop_flag();
         let serve_broker = std::sync::Arc::clone(&broker);
@@ -212,7 +254,30 @@ impl ArmedDomainBroker {
             stop,
             _broker: broker,
             registry,
+            grant_sink,
         }))
+    }
+
+    /// Wire the resolver control channel for the CLI self-launch path (EG1).
+    ///
+    /// When the grant sink is not already bound (e.g. an external launcher set
+    /// `AH_NET_RESOLVER_CONTROL_FD`), this creates a `socketpair`: the broker end
+    /// is bound into the grant sink so an approval sends an `AddHost` grant live,
+    /// and the resolver end's raw fd is returned for the caller to hand to the
+    /// sandbox `ProcessConfig::resolver_control_fd` (inherited by the in-netns
+    /// filtering resolver; the guest never holds it).
+    ///
+    /// Returns `Ok(None)` when the channel is already wired (nothing to thread).
+    /// The returned fd is leaked into the caller's ownership (it must survive for
+    /// inheritance by the resolver fork), mirroring the EG0 e2e proof.
+    pub fn wire_resolver_control(&self) -> std::io::Result<Option<std::os::fd::RawFd>> {
+        use std::os::fd::IntoRawFd;
+        if self.grant_sink.is_wired() {
+            return Ok(None);
+        }
+        let (broker_end, resolver_end) = std::os::unix::net::UnixStream::pair()?;
+        self.grant_sink.wire(broker_end);
+        Ok(Some(resolver_end.into_raw_fd()))
     }
 
     /// The env vars to inject into the agent's environment.

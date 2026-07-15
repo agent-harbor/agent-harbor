@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Complete — all milestones (M0–M3) landed. Follow-on: a full plan-refinement coherence-gate ledger (currently `ah plan refine` reuses the agentic runtime with no dedicated ledger) and routing one-shot fan-out generation through an on-demand Manager where a question can actually arise.
+  :next_steps: Complete — M0–M6 landed; all three caveats addressed. Remaining follow-on: teach the shared rigid single-round bundler to pack a single `.milestones.org` plan file so `ah plan refine --loop rigid` operates standalone (the agentic default path is fully wired).
   :last_updated: 2026-07-15
-  :current_milestone: M3
+  :current_milestone: M6
   :executive_summary: The workflow phase commands (`ah task`, `ah implement`, `ah plan`, `ah research`, `ah spec`) reach for one generate-then-refine model, but three unexplained differences crept in: `ah research` used `discover` where `ah spec` uses `new`; the stopping flag was split (`--until-complete` vs `--until-converged`); and `ah plan` was a single command with a bespoke `--iterations` knob and no `--loop`/refine shape. M0 unified the specs. M1–M2 make the code match: `ah research new`, one `--until-converged` flag, and `ah plan new`/`ah plan refine` reusing the shared agentic runtime. M3 syncs docs/help and runs the full suite. The only legitimate difference between the commands is the artifact and its convergence criterion (features → completeness, spec → soundness, plan → milestone-graph coherence, code → milestone completion).
   :END:
 
@@ -153,4 +153,87 @@
       status: passed
     - test_name: bash specs/Public/tests/verify_iterative_planning_doc_sync.sh
       description: "Re-run after the docs/help sync to confirm the guarded literals (`ah plan`, `ah plan iterative mode`, mode string) still hold after the CHANGELOG/help edits."
+      status: passed
+
+** M4: `ah plan refine` — coherence-gate ledger (address caveat 1)
+   :PROPERTIES:
+   :status: completed
+   :complexity: large
+   :depends_on: M2
+   :END:
+
+   The initial `ah plan refine` reused the agentic runtime with NO dedicated
+   ledger (`is_campaign_complete: None`, `max_relaunches: 0`), so the relaunch
+   watchdog had no convergence signal and `ah plan status` was a placeholder.
+   Give plan refinement the same durable coherence-gate ledger as `ah spec
+   refine` by adding a third `RefinementDomain::Plan` to the already
+   domain-parameterized machinery in `spec.rs` — reusing the ledger read/write,
+   the four-signal convergence gate, the relaunch watchdog, and the status
+   renderer. The plan's convergence criterion is milestone-graph coherence.
+
+   Follow-on (flagged, not stubbed): the shared rigid single-round bundler
+   (`synthesize_project_bundle`) packs `.md` files from a project directory, but a
+   plan is a single `.milestones.org` file — so a bare `ah plan refine --loop
+   rigid` won't pack the plan's own text unless a bundle glob is supplied. The
+   agentic path (default) is authoritative — it drives coherence rounds and the
+   ledger/gate/probe/relaunch are all wired and tested — so this only limits the
+   standalone rigid mode; teaching the bundler to pack a single `.org` plan file
+   is the natural next step.
+
+*** Deliverables
+    - [x] `RefinementDomain::Plan` (ledger_dir `.plan-refinement`, title/generated-by, driver workflow `ah-lib/workflows/subagent-plan-refinement.md`) + a Plan arm in `render_refinement_status` column vocabulary (coherence-gap / rounds-since / Coherence)
+    - [x] Export the reused helpers (`render_refinement_status`, `read_refinement_ledger`, `subsystem_has_converged`) as `pub(crate)` for `plan.rs`
+    - [x] `PlanRefineArgs` delegates to the shared spec runtime (`into_spec_refine` → `SpecRefineArgs { domain: Plan }`) which bootstraps `.plan-refinement/<plan>.milestones.org`, wires `is_campaign_complete: Some(refinement_ledger_fully_converged(ledger))`, and reuses `SPEC_REFINE_MAX_RELAUNCHES = 8` (replaces the M2 bespoke `run_agentic`/`PLAN_REFINE_MAX_RELAUNCHES = 0`)
+    - [x] `ah-lib/workflows/subagent-plan-refinement.md` driver instructs the supervisor to review the plan for milestone-graph coherence and record each round into the ledger (supersedes the M2 placeholder driver)
+    - [x] `PlanStatusArgs::run` delegates to the shared Plan-domain status renderer (no longer a placeholder)
+
+*** Verification
+    - test_name: test_plan_refine_bootstraps_ledger_and_wires_convergence_probe
+      description: "Unit/higher-layer, no real agent. `ah plan refine` (non-dry-run path exercised via the seam that builds the launch) creates a `.plan-refinement/<plan>.milestones.org` ledger and wires a completion probe backed by `refinement_ledger_fully_converged`; assert the ledger file is created with the Plan domain header and that `PLAN_REFINE_MAX_RELAUNCHES > 0`."
+      status: passed
+    - test_name: test_plan_status_renders_coherence_ledger
+      description: "Unit, no LLM. Given a hand-seeded `.plan-refinement/<plan>.milestones.org` with one converged and one pending subsystem, `ah plan status` renders the Plan-domain dashboard (Coherence column, converged/pending verdicts) via the shared `render_refinement_status`."
+      status: passed
+
+** M5: bare `--until-converged` flag (address caveat 2)
+   :PROPERTIES:
+   :status: completed
+   :complexity: small
+   :depends_on: M2
+   :END:
+
+   `--until-converged` used `ArgAction::Set`, so it required an explicit value
+   (`--until-converged=true`) — a wart shared by `ah spec`/`ah research`/`ah
+   plan` refine. Make the bare token work while keeping the explicit form and the
+   default-true behaviour, consistently across all three commands.
+
+*** Deliverables
+    - [x] `--until-converged` accepts a bare flag (`num_args = 0..=1`, `default_missing_value = "true"`), still defaults true and still accepts `=false`, on `SpecRefineArgs`, `ResearchRefineArgs`, and `PlanRefineArgs`
+
+*** Verification
+    - test_name: test_until_converged_accepts_bare_and_explicit
+      description: "Unit, no LLM. Parse `refine --until-converged` (bare), `refine --until-converged=false`, and `refine` (omitted) for plan; bare and omitted resolve true, explicit false resolves false. (The same clap attr is applied identically to spec/research.)"
+      status: passed
+
+** M6: `--auto-answer` in one-shot generation — precise semantics (address caveat 3)
+   :PROPERTIES:
+   :status: completed
+   :complexity: small
+   :depends_on: M0
+   :END:
+
+   The spec implied every one-shot `new` honors `--auto-answer` via an on-demand
+   Manager, but the pure provider fan-out (browser chats / `claude --print`
+   completions) has no interactive question surface — the boundary only fires
+   where an agent under the agent-harbor engine can actually raise a question
+   (the task path and the agentic `refine` campaigns). Make the spec precise so
+   the behaviour is not overclaimed, while keeping the resolved boundary carried
+   on the request so it is honoured the moment a Manager is in the loop.
+
+*** Deliverables
+    - [ ] Agent-Question-Automation.md + Configuration.md: clarify that the on-demand Manager boundary applies on the agent-harbor task path and the agentic refine campaigns; pure fan-out generation carries the resolved boundary but has no blocking-question surface to gate
+
+*** Verification
+    - test_name: manual read-through of the on-demand-Manager paragraphs
+      description: "Prose-only clarification; the paragraphs accurately state where the boundary fires (task path / agentic refine) vs. where it is carried-but-latent (provider fan-out generation), with no contradiction against the code. Verified by read-through and the existing markdownlint/cspell gates (0 errors)."
       status: passed

@@ -654,7 +654,9 @@ fn unmount_exact_stale_mount_point(mount_point: &Path) -> Result<()> {
     )
 }
 
-#[cfg(not(target_os = "linux"))]
+// The only caller lives inside `#[cfg(any(target_os = "linux", target_os = "macos"))]`
+// code, so the non-Linux stub is only reachable on macOS.
+#[cfg(target_os = "macos")]
 fn unmount_exact_stale_mount_point(_mount_point: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }

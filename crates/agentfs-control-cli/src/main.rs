@@ -1,16 +1,28 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#[cfg(unix)]
 use agentfs_proto::{Request, Response};
-use anyhow::{Context, Result, anyhow};
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::{Result, anyhow};
 use clap::{Parser, Subcommand};
+#[cfg(unix)]
 use ssz::{Decode, Encode};
+#[cfg(unix)]
 use std::fs::OpenOptions;
+#[cfg(unix)]
 use std::io;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 
+// AgentFS FUSE ioctl command number: only used by the unix `send_request`
+// implementation. The non-unix `send_request` stub returns immediately
+// without touching an fd.
+#[cfg(unix)]
 const AGENTFS_IOCTL_CMD: libc::c_ulong = 0xD000_4146;
 
 #[derive(Parser, Debug)]
@@ -223,9 +235,6 @@ fn send_request(mount: &Path, request: Request) -> Result<Response> {
         .map_err(|e| anyhow!("failed to decode SSZ response: {:?}", e))
 }
 
-#[cfg(not(unix))]
-fn send_request(_mount: &Path, _request: Request) -> Result<Response> {
-    Err(anyhow!(
-        "agentfs-control-cli currently supports only Unix platforms"
-    ))
-}
+// No `#[cfg(not(unix))]` stub for `send_request`: the non-unix `main` at the
+// top of this file returns "unsupported" before doing anything else, so no
+// caller of `send_request` exists on non-unix targets.

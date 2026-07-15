@@ -975,6 +975,10 @@ fn static_supervise_wrap(
 /// `static-syscall-interception-method` config knob (CLI flag > env > TOML >
 /// default `supervisor`). The pre-promotion `AH_STATIC_INTERCEPT` name is kept
 /// as a one-line back-compat fallback (deprecated; never released).
+///
+/// Only callers (`static_supervise_wrap`, `agentfs_static_preload_guard`) live
+/// behind `#[cfg(unix)]`; gate the helper the same way.
+#[cfg(unix)]
 fn static_intercept_subcommand() -> &'static str {
     let method = std::env::var("AH_STATIC_SYSCALL_INTERCEPTION_METHOD")
         .ok()

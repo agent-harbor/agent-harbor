@@ -7082,15 +7082,19 @@ exit {}
         let mut guard = ReapedTestChild::new(child);
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !pid_path.exists() && std::time::Instant::now() < deadline {
+        let descendant_pid = loop {
+            if let Ok(contents) = fs::read_to_string(&pid_path) {
+                if let Ok(pid) = contents.trim().parse::<libc::pid_t>() {
+                    break pid;
+                }
+            }
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "descendant did not report a complete PID; {}",
+                log_file_hint(&log_path)
+            );
             std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-        anyhow::ensure!(
-            pid_path.exists(),
-            "descendant did not report its PID; {}",
-            log_file_hint(&log_path)
-        );
-        let descendant_pid = fs::read_to_string(&pid_path)?.trim().parse::<libc::pid_t>()?;
+        };
         anyhow::ensure!(
             unix_process_exists(descendant_pid)?,
             "descendant {descendant_pid} exited before cleanup"
@@ -7368,7 +7372,7 @@ exit {}
         fn git_worktree_root(&self) -> PathBuf {
             #[cfg(target_os = "macos")]
             {
-                return self._home.path().join("Library/Caches/ah/git-worktrees");
+                self._home.path().join("Library/Caches/ah/git-worktrees")
             }
             #[cfg(not(target_os = "macos"))]
             {

@@ -367,6 +367,12 @@ async fn run_https_child(
     redirect_rule: &str,
 ) -> Output {
     let helper = https_origin_client_path();
+    // `shim` is only consumed on linux/macos where the shim is injected
+    // via LD_PRELOAD / DYLD_INSERT_LIBRARIES.
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos")),
+        allow(unused_variables)
+    )]
     let shim = ah_command_trace_e2e_tests::find_shim_path();
     let mut command = Command::new(helper);
     command

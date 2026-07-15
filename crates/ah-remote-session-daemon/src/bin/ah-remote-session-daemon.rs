@@ -17,24 +17,40 @@
 
 #[cfg(not(unix))]
 fn main() -> std::process::ExitCode {
-    eprintln!("ah-remote-session-daemon is not supported on this platform");
+    use std::io::Write;
+    // User-facing "not supported" message; goes to stderr directly since
+    // this stub main has no tracing subscriber wired up.
+    let _ = writeln!(
+        std::io::stderr(),
+        "ah-remote-session-daemon is not supported on this platform"
+    );
     std::process::ExitCode::from(1)
 }
 
+// Everything from here on down (CLI, config, logging init, signal handlers,
+// bind + run) lives behind the unix cfg — see the module-level comment.
 #[cfg(unix)]
 use std::io::Write;
+#[cfg(unix)]
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 use ah_logging::{CliLogLevel, CliLoggingArgs};
+#[cfg(unix)]
 use ah_remote_session_daemon::{
     RemoteSessionConfig, RemoteSessionDaemon, ServerMode, print_ready_line,
 };
+#[cfg(unix)]
 use clap::Parser;
+#[cfg(unix)]
 use tracing::{error, info};
 
+#[cfg(unix)]
 const COMPONENT: &str = "ah-remote-session-daemon";
 
+#[cfg(unix)]
 #[derive(Parser)]
 #[command(name = "ah-remote-session-daemon")]
 #[command(

@@ -32,7 +32,8 @@ const ZELLIJ_SESSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 // interval and exit as soon as the layout is plausible).
 const ZELLIJ_SESSION_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const ZELLIJ_SESSION_READY_INTERVAL: Duration = Duration::from_millis(150);
-#[cfg(test)]
+// Only the `#[cfg(all(test, not(windows)))]` `tests` module references this.
+#[cfg(all(test, not(windows)))]
 const ZELLIJ_LAYOUT_DUMP_TIMEOUT: Duration = Duration::from_secs(8);
 
 fn zellij_command_timeout() -> Duration {

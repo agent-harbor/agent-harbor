@@ -671,7 +671,9 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use std::process::Command;
+    #[cfg(unix)]
     use std::sync::Arc;
+    #[cfg(unix)]
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]

@@ -1108,6 +1108,7 @@ mod tests {
         // Test with cat which is a coreutils binary (not just a shell builtin)
         // and should exist in all Unix-like environments including Nix
         let test = create_test("test_id", "Desc", "cat");
+        #[cfg_attr(not(unix), allow(unused_variables))]
         let diagnostic = rule.check(&test, None);
 
         #[cfg(unix)]

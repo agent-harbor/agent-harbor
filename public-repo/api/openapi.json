@@ -2546,6 +2546,180 @@
           }
         }
       },
+      "DomainApproval": {
+        "type": "object",
+        "description": "A pending domain approval surfaced to REST clients.\n\nMirrors the broker's `DomainApprovalRequest`. The `requester` is the verified\npeer identity captured by the broker transport, never anything the agent\nreports.",
+        "required": [
+          "id",
+          "sessionId",
+          "requester",
+          "host",
+          "cwd"
+        ],
+        "properties": {
+          "cwd": {
+            "type": "string",
+            "description": "Working directory of the requesting process."
+          },
+          "host": {
+            "type": "string",
+            "description": "The fully-qualified hostname the agent is requesting egress to."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Broker-assigned request id, unique within the session.",
+            "minimum": 0
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional human-supplied reason (from `request-domain --reason`)."
+          },
+          "requester": {
+            "$ref": "#/components/schemas/DomainRequester",
+            "description": "Verified credentials of the requesting peer."
+          },
+          "sessionId": {
+            "type": "string",
+            "description": "Session identifier for the broker instance."
+          }
+        }
+      },
+      "DomainApprovalListResponse": {
+        "type": "object",
+        "description": "Response body for `GET /api/v1/sessions/{id}/domain-approvals`.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DomainApproval"
+            },
+            "description": "Currently-pending (unresolved) domain approvals, ordered by request id."
+          }
+        }
+      },
+      "DomainDecision": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Allow egress to this host once; do not persist.",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "allow"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Refuse egress to this host once; do not persist.",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "deny"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Allow and persist the approval at the given scope.",
+            "required": [
+              "scope",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "allow-persist"
+                ]
+              },
+              "scope": {
+                "$ref": "#/components/schemas/DomainPolicyScope",
+                "description": "Scope at which to persist this approval."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Deny and persist the refusal at the given scope.",
+            "required": [
+              "scope",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "deny-persist"
+                ]
+              },
+              "scope": {
+                "$ref": "#/components/schemas/DomainPolicyScope",
+                "description": "Scope at which to persist this refusal."
+              }
+            }
+          }
+        ],
+        "description": "A decision about a pending domain approval. Mirrors the broker's `Decision`.\n\nSerialized as an internally-tagged object with an `action` discriminator,\ne.g. `{\"action\":\"allow\"}` or `{\"action\":\"allow-persist\",\"scope\":\"session\"}`.\nUnlike the sudo decision it never carries a credential."
+      },
+      "DomainPolicyScope": {
+        "type": "string",
+        "description": "The scope at which a domain decision is persisted. Mirrors the broker's\n`PolicyScope` (and the sudo contract's `SudoPolicyScope`).",
+        "enum": [
+          "session",
+          "user",
+          "project",
+          "organization"
+        ]
+      },
+      "DomainRequester": {
+        "type": "object",
+        "description": "Verified credentials of the requesting peer, surfaced read-only to the\napproval UI. Mirrors the broker's `PeerIdentity`.",
+        "properties": {
+          "gid": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "POSIX gid of the requesting process, when known.",
+            "minimum": 0
+          },
+          "sid": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Windows token SID string, when applicable."
+          },
+          "uid": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "POSIX uid of the requesting process, when known.",
+            "minimum": 0
+          }
+        }
+      },
       "EditorChangeKind": {
         "type": "string",
         "description": "File-level change kind returned by editor-support manifest endpoints.",
@@ -5729,6 +5903,39 @@
               "$ref": "#/components/schemas/ResearchThread"
             },
             "description": "List of research threads (sessions) for the task."
+          }
+        }
+      },
+      "ResolveDomainApprovalRequest": {
+        "type": "object",
+        "description": "Request body for\n`POST /api/v1/sessions/{id}/domain-approvals/{rid}/decision`.\n\nCarries only the [`DomainDecision`] to apply — a domain grant needs no\ncredential (contrast [`crate::sudo::ResolveSudoApprovalRequest`]).",
+        "required": [
+          "decision"
+        ],
+        "properties": {
+          "decision": {
+            "$ref": "#/components/schemas/DomainDecision",
+            "description": "The decision to apply (allow/deny, optionally persisted)."
+          }
+        }
+      },
+      "ResolveDomainApprovalResponse": {
+        "type": "object",
+        "description": "Response body for the domain-approval decision endpoint.",
+        "required": [
+          "id",
+          "resolved"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The request id that was resolved.",
+            "minimum": 0
+          },
+          "resolved": {
+            "type": "boolean",
+            "description": "Whether a pending request with this id was found and resolved. `false`\nwhen the id was unknown or already resolved."
           }
         }
       },

@@ -10,6 +10,7 @@ use predicates::str::contains;
 use std::collections::HashSet;
 use std::fs;
 use std::thread;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 

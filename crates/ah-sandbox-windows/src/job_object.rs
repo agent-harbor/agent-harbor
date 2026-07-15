@@ -106,7 +106,7 @@ mod windows_impl {
     }
 
     /// Configuration for a Job Object container.
-    #[derive(Debug, Clone)]
+    #[derive(Debug, Clone, Default)]
     pub struct JobObjectConfig {
         /// Maximum number of active processes (0 = unlimited).
         pub active_process_limit: u32,
@@ -114,16 +114,6 @@ mod windows_impl {
         pub process_memory_limit: usize,
         /// CPU rate limiting mode (None = no limit).
         pub cpu_rate: Option<CpuRateLimit>,
-    }
-
-    impl Default for JobObjectConfig {
-        fn default() -> Self {
-            Self {
-                active_process_limit: 0,
-                process_memory_limit: 0,
-                cpu_rate: None,
-            }
-        }
     }
 
     /// A Windows Job Object container for process containment.

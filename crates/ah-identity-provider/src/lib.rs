@@ -1148,6 +1148,8 @@ pub(crate) mod test_utils {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // `ExecIdentityProvider` is only used by `#[cfg(unix)]` tests below.
+    #[cfg(unix)]
     use crate::exec_provider::ExecIdentityProvider;
     use crate::test_utils::{TestLogGuard, log_to_file, setup_test_logging};
     #[cfg(unix)]
@@ -3495,6 +3497,11 @@ mod tests {
         path
     }
 
+    // All exec-provider tests are `#[cfg(unix)]` (they need `set_mode(0o755)`
+    // on a shell script + `#!/bin/sh` interpretation, neither of which
+    // exists on Windows). Gate the helpers the same way to avoid
+    // `dead_code` on the Windows lib-test build.
+    #[cfg(unix)]
     fn exec_peer_policy() -> PeerPolicy {
         PeerPolicy::SanAllowlist {
             allowed_dns: vec!["localhost".to_string()],
@@ -3502,14 +3509,17 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn exec_test_command_timeout() -> Duration {
         Duration::from_secs(10)
     }
 
+    #[cfg(unix)]
     fn exec_test_watch_timeout() -> Duration {
         Duration::from_secs(15)
     }
 
+    #[cfg(unix)]
     fn exec_pem_bundle(leaf: &rcgen::CertifiedKey, ca: &rcgen::CertifiedKey) -> String {
         format!(
             "{}\n{}\n{}\n",

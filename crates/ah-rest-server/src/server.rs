@@ -964,6 +964,17 @@ impl Server {
                 "/sessions/:id/sudo-approvals/:rid/decision",
                 post(handlers::sudo_approvals::resolve_sudo_approval),
             )
+            // Configurable Egress (Domain) Broker (EG1): list a session's pending
+            // domain approvals and resolve one with a DomainDecision (no
+            // credential) via the broker's PendingRegistry seam.
+            .route(
+                "/sessions/:id/domain-approvals",
+                get(handlers::domain_approvals::list_domain_approvals),
+            )
+            .route(
+                "/sessions/:id/domain-approvals/:rid/decision",
+                post(handlers::domain_approvals::resolve_domain_approval),
+            )
             // Session control
             .route("/sessions/:id/stop", post(handlers::sessions::stop_session))
             .route(

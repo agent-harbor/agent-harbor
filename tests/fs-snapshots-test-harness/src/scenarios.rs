@@ -57,7 +57,12 @@ use crate::{btrfs_available, btrfs_is_root};
 use ah_fs_snapshots::BtrfsProvider;
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-use ah_fs_snapshots::{AgentFsMode, AgentFsProvider};
+use ah_fs_snapshots::AgentFsProvider;
+// `AgentFsMode` selection is only referenced by the Linux/macOS matrix
+// (interpose / fuse dispatch). Windows uses a dedicated `AgentFsMode::Auto`
+// path that constructs the provider without inspecting the enum value.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use ah_fs_snapshots::AgentFsMode;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::agentfs;
@@ -1067,6 +1072,7 @@ fn filesystem_used_bytes(path: &Path) -> Result<u64> {
 
     #[cfg(not(unix))]
     {
+        let _ = path;
         anyhow::bail!("filesystem usage measurement not implemented on this platform");
     }
 }

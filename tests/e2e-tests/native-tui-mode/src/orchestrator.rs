@@ -366,6 +366,12 @@ impl TestOrchestrator {
         args: &[&str],
         env: &[(&str, &str)],
     ) -> Result<CommandResult> {
+        // `shim_path_str` is only consumed on linux/macos where the shim
+        // is injected via LD_PRELOAD / DYLD_INSERT_LIBRARIES.
+        #[cfg_attr(
+            not(any(target_os = "linux", target_os = "macos")),
+            allow(unused_variables)
+        )]
         let shim_path_str = self.shim_path.to_string_lossy();
         let socket_path_str = self.socket_path.to_string_lossy();
 

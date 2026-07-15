@@ -181,7 +181,13 @@ pub struct ResearchRefineArgs {
     pub instant: bool,
 
     /// Continue until every tracked catalog area satisfies the completeness gate.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    #[arg(
+        long,
+        default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set
+    )]
     pub until_converged: bool,
 
     /// Maximum number of campaign rounds to run before stopping.

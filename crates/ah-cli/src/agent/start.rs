@@ -3110,6 +3110,7 @@ impl AgentStartArgs {
         // `AH_NET_SESSION_ACTIVE`, and inject the "Network access:" prompt
         // preamble so the agent knows how to request a domain. The returned guard
         // tears the broker down on session end (drop). Disarmed (default) ⇒ no-op.
+        #[cfg(unix)]
         let _domain_broker_guard = self.arm_domain_broker(&mut config)?;
 
         // Extras (EX4): resolve the effective Extra set from the layered config
@@ -3579,6 +3580,31 @@ impl AgentStartArgs {
                 }
 
                 let allow_network = extras_effective_allow_network;
+
+                // EG1 production launch wiring: when the egress broker is armed
+                // for this session, thread the resolver control channel into the
+                // sandbox. `wire_resolver_control` binds the broker end into the
+                // grant sink (so an approval opens egress live) and hands us the
+                // resolver end fd, which `ProcessConfig::resolver_control_fd`
+                // inherits into the in-netns filtering resolver (the guest never
+                // holds it). Its presence also forces the deny-by-default dynamic
+                // egress path so a grant has a resolver to widen. Unwired sessions
+                // (the knob off, or a non-Linux/non-sandbox branch) stay
+                // fail-closed — a grant reports it could not open egress rather
+                // than falsely claiming it did.
+                let resolver_control_fd =
+                    _domain_broker_guard.as_ref().and_then(|g| match g.wire_resolver_control() {
+                        Ok(fd) => fd,
+                        Err(e) => {
+                            tracing::warn!(
+                                error = %e,
+                                "egress broker: failed to wire resolver control channel; grants \
+                                 will fail closed"
+                            );
+                            None
+                        }
+                    });
+
                 let process_config = ProcessConfig {
                     command: full_cmd,
                     working_dir: Some(config.working_dir.to_string_lossy().to_string()),
@@ -3603,7 +3629,7 @@ impl AgentStartArgs {
                     egress_allowlist_hosts: extras_egress_allowlist_hosts.clone(),
                     dns_upstream: None,
                     dns_min_ttl_secs: None,
-                    resolver_control_fd: None,
+                    resolver_control_fd,
                 };
 
                 sandbox = sandbox.with_process_config(process_config);
@@ -4715,6 +4741,10 @@ impl AgentStartArgs {
     /// Resolve the effective egress-broker (network domain) settings from the
     /// `--allow-dynamic-domains` flag, the `AH_NET_ALLOW_DYNAMIC_DOMAINS` env var,
     /// and the `[network]` config section (this precedence, highest first).
+    ///
+    /// The egress broker is currently Unix-only; the Windows path skips arming
+    /// entirely, so this helper (and [`Self::arm_domain_broker`]) is gated too.
+    #[cfg(unix)]
     fn resolve_domain_settings(&self) -> crate::agent::network::DomainSettings {
         use crate::agent::network::{DomainFlags, DomainSettings};
         let flags = DomainFlags {
@@ -4735,6 +4765,7 @@ impl AgentStartArgs {
     /// and injects the "Network access:" prompt preamble, then returns the armed
     /// broker guard (kept alive for the session). Returns `Ok(None)` when the
     /// broker is not armed (no behavior change — the default).
+    #[cfg(unix)]
     fn arm_domain_broker(
         &self,
         config: &mut AgentLaunchConfig,
@@ -13792,7 +13823,7 @@ trust_level = "trusted"
     /// known campaign-hijack variables.
     #[test]
     fn agent_start_removes_internal_env_vars() {
-        let _log = std::fs::File::create("/tmp/ah-test-agent-start-removes-env-vars.log").unwrap();
+        let _log = tempfile::tempfile().expect("create isolated agent-start test log");
 
         let sentinel = "ds159-test-sentinel";
 
@@ -16060,16 +16091,11 @@ AH_AGENT_NIX_DEVELOP = "always"
             .unwrap_or(false)
     }
 
-    /// Probe the host for the QEMU/KVM backend's required binaries.
+    /// Probe the host through the production QEMU/KVM availability contract.
     #[allow(dead_code)] // platform-gated helper; gating conditions evolve
     fn host_has_qemu_kvm() -> bool {
-        std::process::Command::new("qemu-img")
-            .arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+        ah_vm::backends::qemu_kvm::QemuKvmOrchestrator::new()
+            .is_ok_and(|orchestrator| orchestrator.is_available())
     }
 
     /// `--vm-orchestrator` validation accepts the new `tart` value and

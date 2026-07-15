@@ -11,7 +11,11 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use tracing::{error, info, warn};
+use tracing::{error, info};
+// `warn!` is only used in the unix-side `ensure_nofile_limit` /
+// `accept_loop` code paths.
+#[cfg(unix)]
+use tracing::warn;
 
 #[cfg(unix)]
 use std::os::unix::net::UnixListener;

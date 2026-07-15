@@ -91,16 +91,21 @@ jobs:
     steps:
       - id: generate
         run: |
-          # Configure shards per platform (adjust these numbers based on available runners)
-          LINUX_SHARDS=3
+          # The current one-shot GARM scale set is backed by one 32-core host.
+          # A workspace build happens in every nextest partition, so launching
+          # three partitions together triples compilation and oversubscribes the
+          # host without increasing test coverage. Scale this back out once the
+          # ephemeral pool spans multiple capacity providers.
+          LINUX_SHARDS=1
           MACOS_SHARDS=1
 
           # Generate matrix JSON
           matrix='{"include":['
 
-          # Linux shards
+          # Linux shards use the one-shot GARM scale set. Each job gets a
+          # fresh Incus runner that is destroyed after completion.
           for i in $(seq 1 $LINUX_SHARDS); do
-            matrix+='{"name":"x86_64-linux","runner":["self-hosted","nixos","x86-64-v3","microvm"],"shard":'$i',"total":'$LINUX_SHARDS',"allowedToFail":false},'
+            matrix+='{"name":"x86_64-linux","runner":["eph-linux-x64"],"shard":'$i',"total":'$LINUX_SHARDS',"allowedToFail":false},'
           done
 
           # macOS shards
@@ -129,7 +134,28 @@ jobs:
       AH_DEV_MODE: '1'
 
     steps:
-      - uses: actions/checkout@v5
+      # The clean ephemeral checkout needs the internal platform and public
+      # workspaces. Mint the same short-lived, read-only installation token
+      # used by the other cross-repository submodule workflows.
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -147,7 +173,7 @@ jobs:
 
       - name: Run sandbox-fs tests to fail-fast check the CI runner permissions (Linux)
         if: matrix.shard == 1 && matrix.name == 'x86_64-linux'
-        run: cargo test -p sandbox-fs
+        run: just test-rust-package-focused sandbox-fs
 
       - name: Check compilation
         if: matrix.shard == 1
@@ -181,8 +207,22 @@ jobs:
       - name: Clean CI skipped tests directory
         run: just clean-ci-skipped-tests
 
-      - name: Run tests (shard ${{ matrix.shard }}/${{ matrix.total }})
-        run: just test-rust-shard ${{ matrix.shard }} ${{ matrix.total }}
+      - name: Run library-unit tests (shard ${{ matrix.shard }}/${{ matrix.total }})
+        # The workspace-wide integration suite mixes real-agent, VM, remote-SSH,
+        # editor, and host-service tests. Those belong in capability-specific
+        # workflows; running them on a generic PR worker makes unavailable host
+        # capabilities look like product regressions and can lock persistent
+        # macOS runners. Keep the required PR gate hermetic while `just check`
+        # above continues to compile the complete workspace.
+        run: just test-rust-unit-shard ${{ matrix.shard }} ${{ matrix.total }}
+
+      # The shared setup action currently exports the devshell loader path
+      # job-wide. Clear it before JavaScript actions so the runner's host Node
+      # does not load Nix GCC libraries built against a newer glibc. The shared
+      # action fix retains this path for Bash run steps via BASH_ENV.
+      - name: Restore host loader environment for Actions runtime
+        if: ${{ always() && runner.os == 'Linux' }}
+        run: echo 'LD_LIBRARY_PATH=' >> "$GITHUB_ENV"
 
       - name: Upload skipped tests report
         if: always()
@@ -356,6 +396,10 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # Setup Nix evaluates the dev shell and needs TMPDIR to exist already.
+      - name: Prepare repo-local temp dirs
+        run: mkdir -p "$TMPDIR" "$PREK_HOME"
+
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
         with:
@@ -364,9 +408,6 @@ jobs:
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
           devshell: default
-
-      - name: Prepare repo-local temp dirs
-        run: mkdir -p "$TMPDIR" "$PREK_HOME"
 
       - name: Install JS deps
         run: yarn install
@@ -619,6 +660,18 @@ jobs:
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
           devshell: default
+
+      # The unified packages include the Electron app. Match the release
+      # workflow's prerequisite order so this job validates a hermetic package
+      # build instead of relying on stale runner output.
+      - name: Build WebUI CSR assets for embedding
+        run: just build-webui-csr-embed
+
+      - name: Install JS dependencies for the Electron build
+        run: yarn install
+
+      - name: Build Electron Linux app (x64) for unified packages
+        run: just build-electron-linux-x64
 
       - name: Build all lightweight .deb packages
         run: just bundle-deb-all
