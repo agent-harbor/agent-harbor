@@ -13,6 +13,24 @@ endpoints:
     scenarios: [complete-rest-health-readiness]
   - endpoint: GET /api/v1/openapi.json
     scenarios: [complete-rest-health-readiness]
+  - endpoint: GET /api/v1/extras
+    scenarios: [extras_rest_lifecycle_covers_management_and_marketplace_routes]
+  - endpoint: POST /api/v1/extras
+    scenarios: [extras_rest_lifecycle_covers_management_and_marketplace_routes]
+  - endpoint: GET /api/v1/extras/{param}
+    scenarios: [extras_rest_lifecycle_covers_management_and_marketplace_routes]
+  - endpoint: DELETE /api/v1/extras/{param}
+    scenarios: [extras_rest_lifecycle_covers_management_and_marketplace_routes]
+  - endpoint: POST /api/v1/extras/install
+    scenarios: [extras_rest_lifecycle_covers_management_and_marketplace_routes]
+  - endpoint: POST /api/v1/extras/publish
+    scenarios: [extras_rest_lifecycle_covers_management_and_marketplace_routes]
+  - endpoint: GET /api/v1/marketplace/extras
+    scenarios:
+      [
+        extras_rest_lifecycle_covers_management_and_marketplace_routes,
+        browse_marketplace_lists_published_extras_with_capability_surface,
+      ]
   - endpoint: GET /api/v1/desktop/remote-view
     scenarios: [remote_view::returns_inactive_when_state_file_absent]
   - endpoint: POST /api/v1/tasks
