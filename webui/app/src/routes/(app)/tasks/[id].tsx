@@ -1771,6 +1771,14 @@ export default function TaskDetailsPage() {
                 sessionCompleted={isSessionCompleted(task()?.status)}
                 policy={{ defaultScope: 'org_members', maxScope: 'anyone_with_link' }}
                 client={apiClient}
+                branchShare={{
+                  ...(focusedTaskSession()?.agentfsBranchId
+                    ? { branchId: focusedTaskSession()!.agentfsBranchId }
+                    : {}),
+                  ...(focusedTaskSession()?.headSnapshot?.id
+                    ? { snapshotId: focusedTaskSession()!.headSnapshot!.id }
+                    : {}),
+                }}
               />
             </Show>
 

@@ -13,6 +13,7 @@
  *   fn e2e_share_menu_mints_and_copies_link() {}
  *   fn test_completed_session_offers_view_only() {}
  *   fn e2e_manage_panel_revoke_and_downgrade() {}
+ *   fn test_share_menu_lists_session_and_branch_entries() {}
  */
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -26,6 +27,8 @@ import type {
   MintShareResponse,
   ShareListResponse,
   SessionParticipantsResponse,
+  CreateAgentFsShareRequest,
+  CreateAgentFsShareResponse,
 } from '@agent-harbor/rest-client';
 
 const SESSION_ID = '01J0SESSIONSHARINGM7XXXXXXX';
@@ -66,10 +69,12 @@ function mockClient(initial?: {
   revokeShare: ReturnType<typeof vi.fn>;
   removeParticipant: ReturnType<typeof vi.fn>;
   downgradeParticipant: ReturnType<typeof vi.fn>;
+  createAgentFsShare: ReturnType<typeof vi.fn>;
 } {
   let shares: ShareGrant[] = [...(initial?.shares ?? [])];
   let participants: RosterEntry[] = [...(initial?.participants ?? [])];
   let mintCount = 0;
+  let branchMintCount = 0;
 
   const mintShare = vi.fn(
     async (_sessionId: string, request: MintShareRequest): Promise<MintShareResponse> => {
@@ -123,11 +128,30 @@ function mockClient(initial?: {
     },
   );
 
+  // The branch/snapshot (code-state) share mints an `agent-harbor://fs/...` URL
+  // — a distinct link from the `/s/<id>` session permalink.
+  const createAgentFsShare = vi.fn(
+    async (request: CreateAgentFsShareRequest): Promise<CreateAgentFsShareResponse> => {
+      branchMintCount += 1;
+      const tokenId = `fs-token-${branchMintCount}`;
+      const token = `fs-share-token-${branchMintCount}`;
+      return {
+        tokenId,
+        token,
+        identifier: request.identifier,
+        scope: request.scope,
+        expiresAt: '2026-08-01T00:00:00Z',
+        url: `agent-harbor://fs/${request.scope}/${request.identifier}?host=http%3A%2F%2F127.0.0.1%3A3101&token=${token}`,
+      };
+    },
+  );
+
   return {
     mintShare,
     revokeShare,
     removeParticipant,
     downgradeParticipant,
+    createAgentFsShare,
     listShares: vi.fn(async (): Promise<ShareListResponse> => ({ shares })),
     listParticipants: vi.fn(
       async (): Promise<SessionParticipantsResponse> => ({
@@ -289,5 +313,84 @@ describe('ShareControl (Session-Sharing M7)', () => {
     await waitFor(() => expect(client.mintShare).toHaveBeenCalledTimes(1));
     expect(client.mintShare.mock.calls[0]![1].scope).toBe('anyone_with_link');
     await waitFor(() => expect(clipboard.length).toBe(1));
+  });
+
+  // canonical-test: test_share_menu_lists_session_and_branch_entries
+  //
+  // Session-Sharing M10: the Share menu offers "Share the session" and "Share the
+  // code / branch" as two distinct entries. Each mints and copies independently:
+  // the session entry mints a `/s/<id>` permalink via `POST /sessions/{id}/shares`;
+  // the branch entry mints an `agent-harbor://fs/...` URL via `POST
+  // /api/v1/agentfs/share`. The two links are different.
+  it('test_share_menu_lists_session_and_branch_entries', async () => {
+    const client = mockClient();
+    const clipboard: string[] = [];
+    const writeClipboard = vi.fn(async (text: string) => {
+      clipboard.push(text);
+    });
+
+    render(() => (
+      <ShareControl
+        sessionId={SESSION_ID}
+        policy={{ defaultScope: 'org_members', maxScope: 'anyone_with_link' }}
+        client={client}
+        branchShare={{ branchId: 'branch-xyz-123' }}
+        writeClipboard={writeClipboard}
+      />
+    ));
+
+    await fireEvent.click(screen.getByTestId('share-button'));
+
+    // Both entries render as distinct, clearly-labelled actions.
+    const sessionEntry = screen.getByTestId('share-target-session');
+    const branchEntry = screen.getByTestId('share-target-branch');
+    expect(sessionEntry.textContent).toContain('Share the session');
+    expect(branchEntry.textContent).toContain('Share the code / branch');
+    expect((branchEntry as HTMLButtonElement).disabled).toBe(false);
+
+    // The session entry is selected by default and mints a session permalink.
+    await fireEvent.click(screen.getByTestId('share-copy-link'));
+    await waitFor(() => expect(client.mintShare).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(clipboard.length).toBe(1));
+    const sessionLink = clipboard[0]!;
+    expect(sessionLink).toContain(`/s/${SESSION_ID}?st=`);
+    // The branch endpoint was NOT hit by the session action.
+    expect(client.createAgentFsShare).not.toHaveBeenCalled();
+
+    // Switch to the branch entry and mint the code/branch link independently.
+    await fireEvent.click(branchEntry);
+    await waitFor(() => expect(screen.getByTestId('share-branch-panel')).toBeTruthy());
+
+    await fireEvent.click(screen.getByTestId('share-branch-copy-link'));
+    await waitFor(() => expect(client.createAgentFsShare).toHaveBeenCalledTimes(1));
+    // It targets the branch identifier via the AgentFS share endpoint.
+    const branchRequest = client.createAgentFsShare.mock.calls[0]![0];
+    expect(branchRequest.identifier).toBe('branch-xyz-123');
+    expect(branchRequest.scope).toBe('branch');
+
+    await waitFor(() => expect(clipboard.length).toBe(2));
+    const branchLink = clipboard[1]!;
+    expect(branchLink).toContain('agent-harbor://fs/branch/branch-xyz-123');
+
+    // The two entries produced two DISTINCT links.
+    expect(branchLink).not.toBe(sessionLink);
+
+    // The session mint was not re-triggered by the branch action.
+    expect(client.mintShare).toHaveBeenCalledTimes(1);
+  });
+
+  it('disables the branch entry when the session exposes no AgentFS branch or snapshot', async () => {
+    const client = mockClient();
+    render(() => (
+      <ShareControl
+        sessionId={SESSION_ID}
+        policy={{ defaultScope: 'org_members', maxScope: 'anyone_with_link' }}
+        client={client}
+      />
+    ));
+
+    await fireEvent.click(screen.getByTestId('share-button'));
+    const branchEntry = screen.getByTestId('share-target-branch');
+    expect((branchEntry as HTMLButtonElement).disabled).toBe(true);
   });
 });

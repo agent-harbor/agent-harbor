@@ -30,6 +30,8 @@ import type {
   ShareListResponse,
   SessionParticipantsResponse,
   DowngradeParticipantRequest,
+  CreateAgentFsShareRequest,
+  CreateAgentFsShareResponse,
 } from '../../api.js';
 
 // =============================================================================
@@ -52,6 +54,25 @@ export interface ShareControlClient {
     participantId: string,
     request?: DowngradeParticipantRequest,
   ): Promise<RosterEntry>;
+  /**
+   * Mints a **branch/snapshot** (code-state) share link via `POST
+   * /api/v1/agentfs/share` — distinct from a session share (Session-Sharing M10,
+   * AgentFS Cross-Machine Branch Sharing). Returns an `agent-harbor://fs/...`
+   * URL another machine can materialize.
+   */
+  createAgentFsShare(request: CreateAgentFsShareRequest): Promise<CreateAgentFsShareResponse>;
+}
+
+/**
+ * The AgentFS branch/snapshot a session exposes, for the "Share the code /
+ * branch" menu entry. Either or both may be present; the entry is disabled when
+ * neither is.
+ */
+export interface BranchShareTarget {
+  /** The AgentFS branch id, if the session has one. */
+  branchId?: string;
+  /** The head/base filesystem snapshot id, if the session has one. */
+  snapshotId?: string;
 }
 
 /** The tenant/operator sharing policy that gates the scope choice. */
@@ -74,6 +95,11 @@ export interface ShareControlProps {
   policy?: SharingPolicy;
   /** The REST client seam. */
   client: ShareControlClient;
+  /**
+   * The AgentFS branch/snapshot this session exposes, enabling the "Share the
+   * code / branch" entry. When omitted, that entry is present but disabled.
+   */
+  branchShare?: BranchShareTarget;
   /** Clipboard seam (defaults to `navigator.clipboard.writeText`). */
   writeClipboard?: (text: string) => Promise<void>;
 }
@@ -174,6 +200,37 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
   // "mints the permalink (if not already minted for this mode+scope+TTL)").
   const mintedLinks = new Map<string, string>();
   const mintKey = () => `${mode()}|${scope()}|${ttl()}`;
+
+  // ---------------------------------------------------------------------------
+  // Branch/snapshot (code-state) share entry (Session-Sharing M10).
+  //
+  // The menu presents "Share the session" and "Share the code / branch" as two
+  // distinct entries that mint and copy *independently*: the session entry mints
+  // a `/s/<id>` permalink via `POST /sessions/{id}/shares`; the branch entry
+  // mints an `agent-harbor://fs/...` URL via `POST /api/v1/agentfs/share`.
+  // ---------------------------------------------------------------------------
+  const [shareTarget, setShareTarget] = createSignal<'session' | 'branch'>('session');
+  const [branchScope, setBranchScope] = createSignal<'branch' | 'snapshot'>('branch');
+  const [branchTtl, setBranchTtl] = createSignal<ShareTtl>('24h');
+  const [branchBusy, setBranchBusy] = createSignal(false);
+  const [branchCopied, setBranchCopied] = createSignal(false);
+  const [branchError, setBranchError] = createSignal<string | null>(null);
+  const branchLinks = new Map<string, string>();
+
+  /** The branch/snapshot scopes with a concrete identifier available to share. */
+  const branchTargets = createMemo<Array<{ scope: 'branch' | 'snapshot'; identifier: string }>>(
+    () => {
+      const bs = props.branchShare;
+      const out: Array<{ scope: 'branch' | 'snapshot'; identifier: string }> = [];
+      if (bs?.branchId) out.push({ scope: 'branch', identifier: bs.branchId });
+      if (bs?.snapshotId) out.push({ scope: 'snapshot', identifier: bs.snapshotId });
+      return out;
+    },
+  );
+  const hasBranchShare = createMemo(() => branchTargets().length > 0);
+  const selectedBranchTarget = createMemo(
+    () => branchTargets().find(t => t.scope === branchScope()) ?? branchTargets()[0],
+  );
 
   let rootRef: HTMLDivElement | undefined;
 
@@ -283,6 +340,41 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
     void doMintAndCopy();
   }
 
+  // AgentFS branch shares are short-lived; there is no "no expiry" option.
+  const branchTtlString = (t: ShareTtl): string => (t === 'none' ? '7d' : t);
+
+  async function doBranchMintAndCopy(): Promise<void> {
+    const target = selectedBranchTarget();
+    if (!target) {
+      setBranchError('This session has no AgentFS branch or snapshot to share.');
+      return;
+    }
+    setBranchBusy(true);
+    setBranchError(null);
+    setBranchCopied(false);
+    try {
+      const key = `${target.scope}|${branchTtl()}`;
+      let url = branchLinks.get(key);
+      if (!url) {
+        const request: CreateAgentFsShareRequest = {
+          identifier: target.identifier,
+          scope: target.scope,
+          ttl: branchTtlString(branchTtl()),
+        };
+        const response = await props.client.createAgentFsShare(request);
+        url = response.url;
+        branchLinks.set(key, url);
+      }
+      const write = props.writeClipboard ?? defaultClipboard;
+      await write(url);
+      setBranchCopied(true);
+    } catch (e) {
+      setBranchError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBranchBusy(false);
+    }
+  }
+
   async function onRevoke(grantId: string): Promise<void> {
     setBusy(true);
     setError(null);
@@ -376,228 +468,346 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
           aria-label="Share session"
           data-testid="share-menu"
         >
-          {/* Share mode */}
+          {/* What to share: the session vs. the code/branch — two distinct
+              entries producing distinct links (Session-Sharing M10). */}
           <div class="mb-3">
             <div class="mb-1 text-[10px] font-semibold uppercase tracking-wider text-muted">
-              Share mode
+              What to share
             </div>
             <div
               class="flex gap-1"
               role="group"
-              aria-label="Share mode"
-              data-testid="share-mode-group"
+              aria-label="What to share"
+              data-testid="share-target-group"
             >
-              <For each={availableModes()}>
-                {m => (
+              <button
+                type="button"
+                onClick={() => setShareTarget('session')}
+                class={`flex-1 rounded border px-2 py-1 text-xs transition-colors ${
+                  shareTarget() === 'session'
+                    ? 'border-cyan-400/50 bg-cyan-500/15 text-cyan-100'
+                    : 'border-bdr bg-surface-hover text-secondary hover:text-heading'
+                }`}
+                aria-pressed={shareTarget() === 'session' ? 'true' : 'false'}
+                data-testid="share-target-session"
+              >
+                Share the session
+              </button>
+              <button
+                type="button"
+                onClick={() => setShareTarget('branch')}
+                disabled={!hasBranchShare()}
+                class={`flex-1 rounded border px-2 py-1 text-xs transition-colors disabled:opacity-40 ${
+                  shareTarget() === 'branch'
+                    ? 'border-cyan-400/50 bg-cyan-500/15 text-cyan-100'
+                    : 'border-bdr bg-surface-hover text-secondary hover:text-heading'
+                }`}
+                aria-pressed={shareTarget() === 'branch' ? 'true' : 'false'}
+                title={
+                  hasBranchShare()
+                    ? 'Share the code / branch (filesystem state)'
+                    : 'This session has no AgentFS branch or snapshot to share'
+                }
+                data-testid="share-target-branch"
+              >
+                Share the code / branch
+              </button>
+            </div>
+            <p class="mt-1 text-[10px] text-muted" data-testid="share-target-help">
+              <Show
+                when={shareTarget() === 'session'}
+                fallback="Shares the code / branch — the filesystem state — so another machine can materialize it. This is a separate link from the session share."
+              >
+                Shares the live run and its conversation. Use "Share the code / branch" to hand out
+                the filesystem state instead.
+              </Show>
+            </p>
+          </div>
+
+          <Show when={shareTarget() === 'branch'}>
+            <div data-testid="share-branch-panel">
+              {/* Branch/snapshot scope */}
+              <Show when={branchTargets().length > 1}>
+                <div class="mb-3">
+                  <label class="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-muted">
+                    What code state
+                  </label>
+                  <select
+                    class="w-full rounded border border-bdr bg-surface-hover px-2 py-1 text-xs text-secondary focus:border-brand/50 focus:outline-none"
+                    value={branchScope()}
+                    onInput={e => setBranchScope(e.currentTarget.value as 'branch' | 'snapshot')}
+                    data-testid="share-branch-scope-select"
+                  >
+                    <For each={branchTargets()}>
+                      {t => (
+                        <option value={t.scope}>
+                          {t.scope === 'branch' ? 'Branch' : 'Snapshot'}
+                        </option>
+                      )}
+                    </For>
+                  </select>
+                </div>
+              </Show>
+
+              {/* Branch TTL */}
+              <div class="mb-3">
+                <label class="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-muted">
+                  Expiry
+                </label>
+                <select
+                  class="w-full rounded border border-bdr bg-surface-hover px-2 py-1 text-xs text-secondary focus:border-brand/50 focus:outline-none"
+                  value={branchTtl()}
+                  onInput={e => setBranchTtl(e.currentTarget.value as ShareTtl)}
+                  data-testid="share-branch-ttl-select"
+                >
+                  <For each={['1h', '24h', '7d'] as ShareTtl[]}>
+                    {t => <option value={t}>{TTL_LABEL[t]}</option>}
+                  </For>
+                </select>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => void doBranchMintAndCopy()}
+                disabled={branchBusy() || !hasBranchShare()}
+                class="w-full rounded bg-cyan-500/80 px-2 py-1.5 text-xs font-medium text-black transition-colors hover:bg-cyan-400 disabled:opacity-50"
+                data-testid="share-branch-copy-link"
+              >
+                {branchCopied() ? 'Link copied' : 'Copy code / branch link'}
+              </button>
+
+              <Show when={branchError()}>
+                <p class="mt-2 text-[10px] text-red-400" data-testid="share-branch-error">
+                  {branchError()}
+                </p>
+              </Show>
+            </div>
+          </Show>
+
+          <Show when={shareTarget() === 'session'}>
+            {/* Share mode */}
+            <div class="mb-3">
+              <div class="mb-1 text-[10px] font-semibold uppercase tracking-wider text-muted">
+                Share mode
+              </div>
+              <div
+                class="flex gap-1"
+                role="group"
+                aria-label="Share mode"
+                data-testid="share-mode-group"
+              >
+                <For each={availableModes()}>
+                  {m => (
+                    <button
+                      type="button"
+                      onClick={() => setMode(m)}
+                      class={`flex-1 rounded border px-2 py-1 text-xs transition-colors ${
+                        mode() === m
+                          ? 'border-cyan-400/50 bg-cyan-500/15 text-cyan-100'
+                          : 'border-bdr bg-surface-hover text-secondary hover:text-heading'
+                      }`}
+                      aria-pressed={mode() === m ? 'true' : 'false'}
+                      data-testid={`share-mode-${m}`}
+                    >
+                      {MODE_LABEL[m]}
+                    </button>
+                  )}
+                </For>
+              </div>
+              <Show when={completed()}>
+                <p class="mt-1 text-[10px] text-muted" data-testid="share-run-ended-note">
+                  The run has ended — viewers replay the recording.
+                </p>
+              </Show>
+            </div>
+
+            {/* Scope */}
+            <div class="mb-3">
+              <label class="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-muted">
+                Who can open the link
+              </label>
+              <select
+                class="w-full rounded border border-bdr bg-surface-hover px-2 py-1 text-xs text-secondary focus:border-brand/50 focus:outline-none"
+                value={scope()}
+                onInput={e => {
+                  setScope(e.currentTarget.value as ShareScope);
+                  setAwaitingAnyoneConfirm(false);
+                }}
+                data-testid="share-scope-select"
+              >
+                <For each={allowedScopes(policy())}>
+                  {s => <option value={s}>{SCOPE_LABEL[s]}</option>}
+                </For>
+              </select>
+            </div>
+
+            {/* TTL */}
+            <div class="mb-3">
+              <label class="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-muted">
+                Expiry
+              </label>
+              <select
+                class="w-full rounded border border-bdr bg-surface-hover px-2 py-1 text-xs text-secondary focus:border-brand/50 focus:outline-none"
+                value={ttl()}
+                onInput={e => setTtl(e.currentTarget.value as ShareTtl)}
+                data-testid="share-ttl-select"
+              >
+                <For each={Object.keys(TTL_LABEL) as ShareTtl[]}>
+                  {t => <option value={t}>{TTL_LABEL[t]}</option>}
+                </For>
+              </select>
+            </div>
+
+            {/* First-time "Anyone with the link" confirmation */}
+            <Show when={awaitingAnyoneConfirm()}>
+              <div
+                class="mb-3 rounded border border-amber-400/40 bg-amber-500/10 p-2"
+                data-testid="share-anyone-confirm"
+              >
+                <p class="text-[11px] text-amber-100">
+                  This publishes session content to <strong>anyone with the link</strong>, beyond
+                  your organization. Secrets and credentials are redacted. Continue?
+                </p>
+                <div class="mt-2 flex justify-end gap-1">
                   <button
                     type="button"
-                    onClick={() => setMode(m)}
-                    class={`flex-1 rounded border px-2 py-1 text-xs transition-colors ${
-                      mode() === m
-                        ? 'border-cyan-400/50 bg-cyan-500/15 text-cyan-100'
-                        : 'border-bdr bg-surface-hover text-secondary hover:text-heading'
-                    }`}
-                    aria-pressed={mode() === m ? 'true' : 'false'}
-                    data-testid={`share-mode-${m}`}
+                    onClick={() => setAwaitingAnyoneConfirm(false)}
+                    class="rounded border border-bdr px-2 py-0.5 text-[11px] text-secondary hover:text-heading"
+                    data-testid="share-anyone-cancel"
                   >
-                    {MODE_LABEL[m]}
+                    Cancel
                   </button>
-                )}
-              </For>
-            </div>
-            <Show when={completed()}>
-              <p class="mt-1 text-[10px] text-muted" data-testid="share-run-ended-note">
-                The run has ended — viewers replay the recording.
+                  <button
+                    type="button"
+                    onClick={confirmAnyone}
+                    class="rounded bg-amber-500/80 px-2 py-0.5 text-[11px] font-medium text-black hover:bg-amber-400"
+                    data-testid="share-anyone-continue"
+                  >
+                    Share anyway
+                  </button>
+                </div>
+              </div>
+            </Show>
+
+            {/* Copy link */}
+            <button
+              type="button"
+              onClick={onCopyClick}
+              disabled={busy()}
+              class="w-full rounded bg-cyan-500/80 px-2 py-1.5 text-xs font-medium text-black transition-colors hover:bg-cyan-400 disabled:opacity-50"
+              data-testid="share-copy-link"
+            >
+              {copied() ? 'Link copied' : 'Copy link'}
+            </button>
+
+            <Show when={error()}>
+              <p class="mt-2 text-[10px] text-red-400" data-testid="share-error">
+                {error()}
               </p>
             </Show>
-          </div>
 
-          {/* Scope */}
-          <div class="mb-3">
-            <label class="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-muted">
-              Who can open the link
-            </label>
-            <select
-              class="w-full rounded border border-bdr bg-surface-hover px-2 py-1 text-xs text-secondary focus:border-brand/50 focus:outline-none"
-              value={scope()}
-              onInput={e => {
-                setScope(e.currentTarget.value as ShareScope);
-                setAwaitingAnyoneConfirm(false);
-              }}
-              data-testid="share-scope-select"
+            {/* Manage toggle */}
+            <button
+              type="button"
+              onClick={() => setManageOpen(v => !v)}
+              class="mt-3 flex w-full items-center justify-between rounded px-1 py-1 text-[11px] text-secondary hover:text-heading"
+              data-testid="share-manage-toggle"
             >
-              <For each={allowedScopes(policy())}>
-                {s => <option value={s}>{SCOPE_LABEL[s]}</option>}
-              </For>
-            </select>
-          </div>
+              <span>Manage participants &amp; links</span>
+              <span class="text-muted">{manageOpen() ? '▲' : '▼'}</span>
+            </button>
 
-          {/* TTL */}
-          <div class="mb-3">
-            <label class="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-muted">
-              Expiry
-            </label>
-            <select
-              class="w-full rounded border border-bdr bg-surface-hover px-2 py-1 text-xs text-secondary focus:border-brand/50 focus:outline-none"
-              value={ttl()}
-              onInput={e => setTtl(e.currentTarget.value as ShareTtl)}
-              data-testid="share-ttl-select"
-            >
-              <For each={Object.keys(TTL_LABEL) as ShareTtl[]}>
-                {t => <option value={t}>{TTL_LABEL[t]}</option>}
-              </For>
-            </select>
-          </div>
-
-          {/* First-time "Anyone with the link" confirmation */}
-          <Show when={awaitingAnyoneConfirm()}>
-            <div
-              class="mb-3 rounded border border-amber-400/40 bg-amber-500/10 p-2"
-              data-testid="share-anyone-confirm"
-            >
-              <p class="text-[11px] text-amber-100">
-                This publishes session content to <strong>anyone with the link</strong>, beyond your
-                organization. Secrets and credentials are redacted. Continue?
-              </p>
-              <div class="mt-2 flex justify-end gap-1">
-                <button
-                  type="button"
-                  onClick={() => setAwaitingAnyoneConfirm(false)}
-                  class="rounded border border-bdr px-2 py-0.5 text-[11px] text-secondary hover:text-heading"
-                  data-testid="share-anyone-cancel"
+            <Show when={manageOpen()}>
+              <div class="mt-1 border-t border-bdr-subtle pt-2" data-testid="share-manage-panel">
+                {/* Active links */}
+                <div class="mb-2 text-[10px] font-semibold uppercase tracking-wider text-muted">
+                  Active links
+                </div>
+                <Show
+                  when={activeShares().length > 0}
+                  fallback={<p class="text-[11px] text-muted">No active links.</p>}
                 >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  onClick={confirmAnyone}
-                  class="rounded bg-amber-500/80 px-2 py-0.5 text-[11px] font-medium text-black hover:bg-amber-400"
-                  data-testid="share-anyone-continue"
-                >
-                  Share anyway
-                </button>
-              </div>
-            </div>
-          </Show>
-
-          {/* Copy link */}
-          <button
-            type="button"
-            onClick={onCopyClick}
-            disabled={busy()}
-            class="w-full rounded bg-cyan-500/80 px-2 py-1.5 text-xs font-medium text-black transition-colors hover:bg-cyan-400 disabled:opacity-50"
-            data-testid="share-copy-link"
-          >
-            {copied() ? 'Link copied' : 'Copy link'}
-          </button>
-
-          <Show when={error()}>
-            <p class="mt-2 text-[10px] text-red-400" data-testid="share-error">
-              {error()}
-            </p>
-          </Show>
-
-          {/* Manage toggle */}
-          <button
-            type="button"
-            onClick={() => setManageOpen(v => !v)}
-            class="mt-3 flex w-full items-center justify-between rounded px-1 py-1 text-[11px] text-secondary hover:text-heading"
-            data-testid="share-manage-toggle"
-          >
-            <span>Manage participants &amp; links</span>
-            <span class="text-muted">{manageOpen() ? '▲' : '▼'}</span>
-          </button>
-
-          <Show when={manageOpen()}>
-            <div class="mt-1 border-t border-bdr-subtle pt-2" data-testid="share-manage-panel">
-              {/* Active links */}
-              <div class="mb-2 text-[10px] font-semibold uppercase tracking-wider text-muted">
-                Active links
-              </div>
-              <Show
-                when={activeShares().length > 0}
-                fallback={<p class="text-[11px] text-muted">No active links.</p>}
-              >
-                <ul class="space-y-1" data-testid="share-links-list">
-                  <For each={activeShares()}>
-                    {grant => (
-                      <li
-                        class="flex items-center justify-between gap-2 rounded bg-surface-hover px-2 py-1"
-                        data-testid={`share-link-${grant.id}`}
-                      >
-                        <div class="min-w-0">
-                          <div class="truncate text-[11px] text-secondary">
-                            {MODE_LABEL[grant.mode]} · {SCOPE_LABEL[grant.scope]}
-                          </div>
-                          <div class="truncate text-[9px] text-muted">{formatExpiry(grant)}</div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => void onRevoke(grant.id)}
-                          disabled={busy()}
-                          class="flex-shrink-0 rounded border border-red-400/40 px-1.5 py-0.5 text-[10px] text-red-300 hover:bg-red-500/10 disabled:opacity-50"
-                          data-testid={`share-revoke-${grant.id}`}
+                  <ul class="space-y-1" data-testid="share-links-list">
+                    <For each={activeShares()}>
+                      {grant => (
+                        <li
+                          class="flex items-center justify-between gap-2 rounded bg-surface-hover px-2 py-1"
+                          data-testid={`share-link-${grant.id}`}
                         >
-                          Revoke
-                        </button>
-                      </li>
-                    )}
-                  </For>
-                </ul>
-              </Show>
-
-              {/* Participants */}
-              <div class="mb-2 mt-3 text-[10px] font-semibold uppercase tracking-wider text-muted">
-                Participants
-              </div>
-              <Show
-                when={participants().length > 0}
-                fallback={<p class="text-[11px] text-muted">No participants yet.</p>}
-              >
-                <ul class="space-y-1" data-testid="share-participants-list">
-                  <For each={participants()}>
-                    {p => (
-                      <li
-                        class="flex items-center justify-between gap-2 rounded bg-surface-hover px-2 py-1"
-                        data-testid={`share-participant-${p.participant_id}`}
-                      >
-                        <div class="min-w-0">
-                          <div class="truncate text-[11px] text-secondary">{p.display_name}</div>
-                          <div class="truncate text-[9px] text-muted">
-                            {p.kind} · {p.state}
-                            {p.trust === 'untrusted' ? ' · view' : ''}
+                          <div class="min-w-0">
+                            <div class="truncate text-[11px] text-secondary">
+                              {MODE_LABEL[grant.mode]} · {SCOPE_LABEL[grant.scope]}
+                            </div>
+                            <div class="truncate text-[9px] text-muted">{formatExpiry(grant)}</div>
                           </div>
-                        </div>
-                        <Show when={p.kind !== 'owner' && p.state !== 'left'}>
-                          <div class="flex flex-shrink-0 gap-1">
-                            <Show when={p.trust !== 'untrusted'}>
+                          <button
+                            type="button"
+                            onClick={() => void onRevoke(grant.id)}
+                            disabled={busy()}
+                            class="flex-shrink-0 rounded border border-red-400/40 px-1.5 py-0.5 text-[10px] text-red-300 hover:bg-red-500/10 disabled:opacity-50"
+                            data-testid={`share-revoke-${grant.id}`}
+                          >
+                            Revoke
+                          </button>
+                        </li>
+                      )}
+                    </For>
+                  </ul>
+                </Show>
+
+                {/* Participants */}
+                <div class="mb-2 mt-3 text-[10px] font-semibold uppercase tracking-wider text-muted">
+                  Participants
+                </div>
+                <Show
+                  when={participants().length > 0}
+                  fallback={<p class="text-[11px] text-muted">No participants yet.</p>}
+                >
+                  <ul class="space-y-1" data-testid="share-participants-list">
+                    <For each={participants()}>
+                      {p => (
+                        <li
+                          class="flex items-center justify-between gap-2 rounded bg-surface-hover px-2 py-1"
+                          data-testid={`share-participant-${p.participant_id}`}
+                        >
+                          <div class="min-w-0">
+                            <div class="truncate text-[11px] text-secondary">{p.display_name}</div>
+                            <div class="truncate text-[9px] text-muted">
+                              {p.kind} · {p.state}
+                              {p.trust === 'untrusted' ? ' · view' : ''}
+                            </div>
+                          </div>
+                          <Show when={p.kind !== 'owner' && p.state !== 'left'}>
+                            <div class="flex flex-shrink-0 gap-1">
+                              <Show when={p.trust !== 'untrusted'}>
+                                <button
+                                  type="button"
+                                  onClick={() => void onDowngradeParticipant(p.participant_id)}
+                                  disabled={busy()}
+                                  class="rounded border border-bdr px-1.5 py-0.5 text-[10px] text-secondary hover:text-heading disabled:opacity-50"
+                                  data-testid={`share-downgrade-${p.participant_id}`}
+                                >
+                                  Downgrade
+                                </button>
+                              </Show>
                               <button
                                 type="button"
-                                onClick={() => void onDowngradeParticipant(p.participant_id)}
+                                onClick={() => void onRemoveParticipant(p.participant_id)}
                                 disabled={busy()}
-                                class="rounded border border-bdr px-1.5 py-0.5 text-[10px] text-secondary hover:text-heading disabled:opacity-50"
-                                data-testid={`share-downgrade-${p.participant_id}`}
+                                class="rounded border border-red-400/40 px-1.5 py-0.5 text-[10px] text-red-300 hover:bg-red-500/10 disabled:opacity-50"
+                                data-testid={`share-remove-${p.participant_id}`}
                               >
-                                Downgrade
+                                Remove
                               </button>
-                            </Show>
-                            <button
-                              type="button"
-                              onClick={() => void onRemoveParticipant(p.participant_id)}
-                              disabled={busy()}
-                              class="rounded border border-red-400/40 px-1.5 py-0.5 text-[10px] text-red-300 hover:bg-red-500/10 disabled:opacity-50"
-                              data-testid={`share-remove-${p.participant_id}`}
-                            >
-                              Remove
-                            </button>
-                          </div>
-                        </Show>
-                      </li>
-                    )}
-                  </For>
-                </ul>
-              </Show>
-            </div>
+                            </div>
+                          </Show>
+                        </li>
+                      )}
+                    </For>
+                  </ul>
+                </Show>
+              </div>
+            </Show>
           </Show>
         </div>
       </Show>

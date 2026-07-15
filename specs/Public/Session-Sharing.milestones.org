@@ -684,7 +684,7 @@
 
 ** M10: Branch/Snapshot Share Reconciliation and Deep-Link Scheme
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M7
    :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"Relationship to Branch/Snapshot Sharing"]]
    :END:
@@ -695,17 +695,19 @@
     deep-link scheme. Independent of the driving milestones; needs only the Share menu.
 
 *** Deliverables
-    - [ ] Top-bar Share menu surfaces "Share the session" (this initiative) and "Share the code / branch" (=POST /api/v1/agentfs/share=) as separate entries with separate links.
-    - [ ] =agent-harbor://= deep-link form for a shared session resolves to the same view in desktop/IDE contexts.
-    - [ ] Docs/help copy distinguishes the two so users hand out the right link.
+    - [X] Top-bar Share menu surfaces "Share the session" (this initiative) and "Share the code / branch" (=POST /api/v1/agentfs/share=) as separate entries with separate links. The M7 =ShareControl= gained a "What to share" segmented toggle (=share-target-session= / =share-target-branch=) that switches the menu between the session-permalink panel (mints =/s/<id>?st== via =POST /sessions/{id}/shares=) and a new branch/snapshot panel (mints an =agent-harbor://fs/…= URL via the reused =createAgentFsShare= → =POST /api/v1/agentfs/share=). Each panel mints and copies independently, reusing its own cached link; the branch entry is disabled when the session exposes no AgentFS branch or snapshot. Wired in the task-details header with the focused session's =agentfsBranchId= / =headSnapshot.id=. (=webui/shared/src/components/task-details/ShareControl.tsx=; =webui/app/src/routes/(app)/tasks/[id].tsx=.) The branch-share endpoint (=POST /api/v1/agentfs/share=, =handlers::agentfs::create_share=) and the rest-client =createAgentFsShare= method were reused unchanged — not duplicated (Editor-Support M45).
+    - [X] =agent-harbor://= deep-link form for a shared session resolves to the same view in desktop/IDE contexts. Added the =agent-harbor://shared/<session_id>?st=<token>= form to the URL-scheme resolver: =parseSharedSessionUrl= validates the session id against the existing =^[A-Za-z0-9_-]{6,128}$= pattern, carries the opaque =st= token (and optional =owner=/=scope= hints) through unchanged, and =getWebuiRoute= maps it to =/shared/<session_id>?st=<token>= — the same scoped read-only viewer the web permalink =<origin>/s/<session_id>?st== resolves to. The existing =handleDeepLink= consumes any action generically, so no navigation wiring change was needed. (=electron-app/src/main/protocol-handler.ts=.)
+    - [X] Docs/help copy distinguishes the two so users hand out the right link. In-UI: the Share menu shows a =share-target-help= line explaining "session = live run + conversation" vs "code / branch = filesystem state". In specs: =Handling-AH-URL-Scheme.md= gained the =agent-harbor://shared/…= URL shape + validation + action-mapping rows, and =Session-Sharing.md= §"Relationship to Branch/Snapshot Sharing" already contrasts the two entries.
 
 *** Verification
     - test_name: test_share_menu_lists_session_and_branch_entries
       description: The menu offers session-share and branch-share as distinct actions producing distinct links.
-      status: pending
+      status: passing
+      file: webui/app/src/components/task-details/__tests__/ShareControl.test.tsx
     - test_name: e2e_shared_session_deep_link_opens_view
       description: An agent-harbor:// shared-session link opens the scoped viewer in a desktop/IDE context.
-      status: pending
+      status: passing
+      file: electron-app/src/main/__tests__/protocol-handler.test.ts
 
 ** M11: Hosted-Platform Layer and OSS/Platform Boundary
    :PROPERTIES:
