@@ -435,6 +435,193 @@ long ah_h2_exec_policy(long nr, long a1, long a2, long a3, long a4) {
 }
 
 /* ==========================================================================
+ * SBI-A5c-1 — in-tracee NON-EXEC H5 file-interpose policy (aarch64).
+ *
+ * AArch64 port of ah_h5_file_policy (h1_installer.c). A body-patched
+ * file-MUTATING syscall (openat with O_WRONLY/O_CREAT/O_RDWR, mkdirat, unlinkat)
+ * whose target path is under an env-configured interpose PREFIX is REDIRECTED to
+ * a remote-FS / AgentFS interpose socket (AH_H5_FS_INTERPOSE_SOCKET) over the
+ * authoritative agentfs-proto SSZ wire (agentfs_fs_client_aarch64.c), and the
+ * LOCAL syscall is SKIPPED. A path NOT under the prefix passes through to the
+ * local FS. write/read/close on a fd we minted at forwarded-openat time forward
+ * the byte lifecycle; every other fd fast-passes.
+ *
+ * The policy returns `struct ah_h5_ctl { long skip; long rc; }` — a 16-byte
+ * composite AAPCS64-returned in x0:x1 (skip in x0, rc in x1). The per-site
+ * AH_HOOK_H5_NONEXEC hook stub honors that protocol:
+ *   skip == 0 → passthrough (re-issue `movz x8,#nr; svc #0`, replay the tail);
+ *   skip != 0 → do NOT re-issue; put `rc` in x0 as the synthetic result.
+ *
+ * Env is read from /proc/self/environ (non-exec syscalls carry no envp), all via
+ * raw syscalls so the shim stays zero-DT_NEEDED. renameat/renameat2 under the
+ * prefix are passed through (no FsRequest rename verb) — a documented deferral,
+ * matching x86_64. connect-redirect is NOT ported here (x86_64-only for now).
+ * ========================================================================== */
+
+#define AH_NR_openat    56
+#define AH_NR_unlinkat  35
+#define AH_NR_mkdirat   34
+#define AH_NR_renameat  38
+#define AH_NR_renameat2 276
+
+/* SBI-F1 AgentFS FsRequest client (agentfs_fs_client_aarch64.c). Forwards the
+ * file lifecycle to a REAL AgentFS interpose daemon over the agentfs-proto SSZ
+ * wire. `*skip`/`*rc` mirror ah_h5_ctl. */
+extern void fsc_openat_forward(const char *sock, const char *path, long flags,
+                               long *skip, long *rc);
+extern void fsc_write_forward(int fd, const unsigned char *buf, long len,
+                              long *skip, long *rc);
+extern void fsc_read_forward(int fd, unsigned char *buf, long len,
+                             long *skip, long *rc);
+extern void fsc_close_forward(int fd, long *skip, long *rc);
+extern void fsc_pathop_forward(const char *sock, unsigned char sel,
+                               const char *path, long *skip, long *rc);
+
+/* File open flags (Linux asm-generic) that make an openat a WRITE/create. */
+#define AH_O_WRONLY 0x1
+#define AH_O_RDWR   0x2
+#define AH_O_CREAT  0x40
+
+struct ah_h5_ctl {
+  long skip; /* 0 = passthrough; non-0 = skip syscall, use `rc` */
+  long rc;   /* synthetic x0 when skip != 0 */
+};
+
+/* Read /proc/self/environ into an arena buffer and build a NULL-terminated
+ * envp-style vector of "KEY=VALUE" pointers (entries are NUL-separated in the
+ * file). Returns the vector, or NULL on failure. All raw-syscall. */
+static char **ah_read_environ(struct ah_arena *a) {
+  const char path[] = "/proc/self/environ";
+  long fd = ah_sc3(AH_NR_openat, -100 /*AT_FDCWD*/, (long)(uintptr_t)path, 0);
+  if (fd < 0) return (char **)0;
+  unsigned long cap = 1 << 15;
+  char *buf = (char *)ah_arena_alloc(a, cap + 1);
+  if (!buf) { (void)ah_sc1(AH_NR_close, fd); return (char **)0; }
+  unsigned long got = 0;
+  while (got < cap) {
+    long r = ah_sc3(AH_NR_read, fd, (long)(uintptr_t)(buf + got),
+                    (long)(cap - got));
+    if (r <= 0) break;
+    got += (unsigned long)r;
+  }
+  (void)ah_sc1(AH_NR_close, fd);
+  buf[got] = 0;
+  unsigned long n = 0;
+  for (unsigned long i = 0; i < got; i++) {
+    if (buf[i] == 0) n++;
+  }
+  char **envp = (char **)ah_arena_alloc(a, (n + 2) * sizeof(char *));
+  if (!envp) return (char **)0;
+  unsigned long k = 0;
+  unsigned long start = 0;
+  for (unsigned long i = 0; i < got; i++) {
+    if (buf[i] == 0) {
+      if (i > start) envp[k++] = buf + start;
+      start = i + 1;
+    }
+  }
+  if (start < got) envp[k++] = buf + start;
+  envp[k] = (char *)0;
+  return envp;
+}
+
+/* Whether NUL-terminated `s` begins with `prefix`. */
+static int ah_starts_with(const char *s, const char *prefix) {
+  if (!s || !prefix) return 0;
+  unsigned long i = 0;
+  while (prefix[i]) {
+    if (s[i] != prefix[i]) return 0;
+    i++;
+  }
+  return 1;
+}
+
+/* The file-mutating-syscall interposition policy. `nr` is the file syscall
+ * number; a1..a5 are the LIVE syscall registers at the site (aarch64):
+ *   openat(56):    x0=dirfd x1=pathname x2=flags x3=mode
+ *   unlinkat(35):  x0=dirfd x1=pathname x2=flags
+ *   mkdirat(34):   x0=dirfd x1=pathname x2=mode
+ *   write(64):     x0=fd    x1=buf      x2=len
+ *   read(63):      x0=fd    x1=buf      x2=len
+ *   close(57):     x0=fd
+ * Returns an ah_h5_ctl (x0:x1). */
+struct ah_h5_ctl ah_h5_file_policy(long nr, long a1, long a2, long a3, long a4,
+                                    long a5);
+struct ah_h5_ctl ah_h5_file_policy(long nr, long a1, long a2, long a3, long a4,
+                                    long a5) {
+  struct ah_h5_ctl pass = {0, 0};
+  (void)a4; (void)a5;
+
+  /* --- FAST PATH: write/read/close on a fd we minted at openat time. These
+   * carry NO path and MUST stay cheap for the (overwhelmingly common) case of a
+   * fd we do NOT own — the fsc_*_forward table lookup fails instantly and
+   * returns *skip=0 (passthrough) without reading /proc/self/environ. --- */
+  if (nr == AH_NR_write) {
+    long skip = 0, rc = 0;
+    fsc_write_forward((int)a1, (const unsigned char *)(uintptr_t)a2, a3,
+                      &skip, &rc);
+    struct ah_h5_ctl ctl = {skip, rc};
+    return ctl;
+  }
+  if (nr == AH_NR_read) {
+    long skip = 0, rc = 0;
+    fsc_read_forward((int)a1, (unsigned char *)(uintptr_t)a2, a3, &skip, &rc);
+    struct ah_h5_ctl ctl = {skip, rc};
+    return ctl;
+  }
+  if (nr == AH_NR_close) {
+    long skip = 0, rc = 0;
+    fsc_close_forward((int)a1, &skip, &rc);
+    struct ah_h5_ctl ctl = {skip, rc};
+    return ctl;
+  }
+
+  /* --- PATH-BASED ops: openat (byte lifecycle) + mkdirat/unlinkat (metadata). */
+  const char *path;
+  unsigned char pathop_sel = 0;  /* non-zero → a Mkdir/Unlink metadata op */
+  int is_open;
+
+  if (nr == AH_NR_openat) {
+    path = (const char *)(uintptr_t)a2;   /* x1 = pathname */
+    long flags = a3;                      /* x2 = flags */
+    if ((flags & (AH_O_WRONLY | AH_O_RDWR | AH_O_CREAT)) == 0) return pass;
+    is_open = 1;
+  } else if (nr == AH_NR_mkdirat) {
+    path = (const char *)(uintptr_t)a2;   /* x1 = pathname */
+    pathop_sel = 0x06;                    /* FsRequest::Mkdir */
+    is_open = 0;
+  } else if (nr == AH_NR_unlinkat) {
+    path = (const char *)(uintptr_t)a2;   /* x1 = pathname */
+    pathop_sel = 0x07;                    /* FsRequest::Unlink */
+    is_open = 0;
+  } else if (nr == AH_NR_renameat || nr == AH_NR_renameat2) {
+    return pass;                          /* no rename verb: local FS (deferral) */
+  } else {
+    return pass;                          /* not a file-mutating nr */
+  }
+  if (!path) return pass;
+
+  struct ah_arena arena;
+  if (!ah_arena_init(&arena, 1 << 17)) return pass; /* 128 KiB scratch */
+
+  char **envp = ah_read_environ(&arena);
+  const char *sock = ah_env_lookup(envp, "AH_H5_FS_INTERPOSE_SOCKET");
+  const char *prefix = ah_env_lookup(envp, "AH_H5_FS_INTERPOSE_PREFIX");
+  if (!sock || !sock[0] || !prefix || !prefix[0]) return pass;
+
+  if (!ah_starts_with(path, prefix)) return pass;
+
+  long skip = 0, rc = 0;
+  if (is_open) {
+    fsc_openat_forward(sock, path, a3, &skip, &rc);
+  } else {
+    fsc_pathop_forward(sock, pathop_sel, path, &skip, &rc);
+  }
+  struct ah_h5_ctl ctl = {skip, rc};
+  return ctl;
+}
+
+/* ==========================================================================
  * Installer — measure tail, emit A64 hook stub, body-patch the site.
  * ========================================================================== */
 
@@ -541,8 +728,9 @@ static void ah_emit_movabs(unsigned char **p, unsigned reg, uint64_t val) {
                    (((uint32_t)((val >> 48) & 0xFFFF)) << 5) | reg);
 }
 
-#define AH_HOOK_LOG   0   /* passthrough (re-issue + tail + branch back) */
-#define AH_HOOK_EXEC  1   /* exec route policy (execve/execveat) */
+#define AH_HOOK_LOG        0   /* passthrough (re-issue + tail + branch back) */
+#define AH_HOOK_EXEC       1   /* exec route policy (execve/execveat) */
+#define AH_HOOK_H5_NONEXEC 2   /* H5 file policy (skip-or-passthrough, x0:x1) */
 
 /*
  * Per-site A64 hook stub, emitted at run time into an RX(W) pool page.
@@ -560,12 +748,25 @@ static void ah_emit_movabs(unsigned char **p, unsigned reg, uint64_t val) {
  *   <relocated tail>
  *   movabs x16,<site+patch_len> ; br x16
  *
- * PASSTHROUGH (policy_kind == AH_HOOK_LOG):
- *   movz x8,#nr ; svc #0 ; <relocated tail> ; movabs x16,<back> ; br x16
+ * H5_NONEXEC (policy_kind == AH_HOOK_H5_NONEXEC) — the file-interpose policy:
+ *   stp x29,x30,[sp,#-160]! ; mov x29,sp
+ *   stp x0..x15,[sp,#16..#128]      ; save the full caller-saved set (so the
+ *                                   ;  SKIP path presents the same register
+ *                                   ;  state a real syscall would, sans x0)
+ *   mov x5,x4;…;mov x1,x0; movz x0,#nr   ; AAPCS args (nr,a1..a5)
+ *   movabs x16,<policy> ; blr x16        ; ah_h5_file_policy → x0=skip x1=rc
+ *   str x0,[sp,#144] ; str x1,[sp,#152]  ; stash skip/rc
+ *   ldp x0..x15,[sp,#16..#128]           ; restore original syscall registers
+ *   ldr x16,[sp,#144] ; cbz x16,PASS     ; skip==0 → passthrough
+ *     ldr x0,[sp,#152] ; b DONE          ; skip!=0 → x0 = synthetic rc, no svc
+ *   PASS: movz x8,#nr ; svc #0           ; re-issue the original syscall
+ *   DONE: ldp x29,x30,[sp],#160
+ *   <relocated tail> ; movabs x16,<back> ; br x16
  *
  * On the EXEC route path the policy execve's and never returns; on Local/miss it
- * returns and the passthrough re-issues the original syscall. Returns the hook
- * entry or NULL.
+ * returns and the passthrough re-issues the original syscall. On H5 the policy
+ * returns {skip,rc} in x0:x1 and the stub either re-issues the syscall or
+ * synthesizes rc in x0 WITHOUT re-issuing. Returns the hook entry or NULL.
  */
 static unsigned char *ah_h1_emit_stub_hook(unsigned long site, long nr,
                                            const unsigned char *tail,
@@ -596,6 +797,47 @@ static unsigned char *ah_h1_emit_stub_hook(unsigned long site, long nr,
     ah_emit_w(&p, 0xD2800000u | (nrw << 5) | 8);/* movz x8,#nr */
     ah_emit_w(&p, 0xD4000001u);                 /* svc #0 (passthrough) */
     ah_emit_w(&p, 0xA8C47BFDu);                 /* ldp x29,x30,[sp],#64 */
+  } else if (policy_kind == AH_HOOK_H5_NONEXEC) {
+    /* --- H5 non-exec policy call (file) — returns {skip,rc} in x0:x1. Save the
+     * full caller-saved set x0..x15 so the SKIP path leaves the same register
+     * state a real syscall would (kernel preserves x1..x30, sets only x0). --- */
+    ah_emit_w(&p, 0xA9B67BFDu);                 /* stp x29,x30,[sp,#-160]! */
+    ah_emit_w(&p, 0x910003FDu);                 /* mov x29,sp */
+    ah_emit_w(&p, 0xA90107E0u);                 /* stp x0,x1,[sp,#16] */
+    ah_emit_w(&p, 0xA9020FE2u);                 /* stp x2,x3,[sp,#32] */
+    ah_emit_w(&p, 0xA90317E4u);                 /* stp x4,x5,[sp,#48] */
+    ah_emit_w(&p, 0xA9041FE6u);                 /* stp x6,x7,[sp,#64] */
+    ah_emit_w(&p, 0xA90527E8u);                 /* stp x8,x9,[sp,#80] */
+    ah_emit_w(&p, 0xA9062FEAu);                 /* stp x10,x11,[sp,#96] */
+    ah_emit_w(&p, 0xA90737ECu);                 /* stp x12,x13,[sp,#112] */
+    ah_emit_w(&p, 0xA9083FEEu);                 /* stp x14,x15,[sp,#128] */
+    /* AAPCS args: policy(nr, orig_x0, orig_x1, orig_x2, orig_x3, orig_x4). Each
+     * source is consumed before it is overwritten (high→low). */
+    ah_emit_w(&p, 0xAA0403E5u);                 /* mov x5,x4 (arg5 = orig x4) */
+    ah_emit_w(&p, 0xAA0303E4u);                 /* mov x4,x3 (arg4 = orig x3) */
+    ah_emit_w(&p, 0xAA0203E3u);                 /* mov x3,x2 (arg3 = orig x2) */
+    ah_emit_w(&p, 0xAA0103E2u);                 /* mov x2,x1 (arg2 = orig x1) */
+    ah_emit_w(&p, 0xAA0003E1u);                 /* mov x1,x0 (arg1 = orig x0) */
+    ah_emit_w(&p, 0xD2800000u | (nrw << 5) | 0);/* movz x0,#nr (arg0) */
+    ah_emit_movabs(&p, 16, (uint64_t)policy_fn);
+    ah_emit_w(&p, 0xD63F0200u);                 /* blr x16 */
+    ah_emit_w(&p, 0xF90047E0u);                 /* str x0,[sp,#144] (skip) */
+    ah_emit_w(&p, 0xF9004BE1u);                 /* str x1,[sp,#152] (rc) */
+    ah_emit_w(&p, 0xA94107E0u);                 /* ldp x0,x1,[sp,#16] */
+    ah_emit_w(&p, 0xA9420FE2u);                 /* ldp x2,x3,[sp,#32] */
+    ah_emit_w(&p, 0xA94317E4u);                 /* ldp x4,x5,[sp,#48] */
+    ah_emit_w(&p, 0xA9441FE6u);                 /* ldp x6,x7,[sp,#64] */
+    ah_emit_w(&p, 0xA94527E8u);                 /* ldp x8,x9,[sp,#80] */
+    ah_emit_w(&p, 0xA9462FEAu);                 /* ldp x10,x11,[sp,#96] */
+    ah_emit_w(&p, 0xA94737ECu);                 /* ldp x12,x13,[sp,#112] */
+    ah_emit_w(&p, 0xA9483FEEu);                 /* ldp x14,x15,[sp,#128] */
+    ah_emit_w(&p, 0xF94047F0u);                 /* ldr x16,[sp,#144] (skip) */
+    ah_emit_w(&p, 0xB4000070u);                 /* cbz x16,+12 (→ PASS) */
+    ah_emit_w(&p, 0xF9404BE0u);                 /* ldr x0,[sp,#152] (rc→x0) */
+    ah_emit_w(&p, 0x14000003u);                 /* b +12 (→ DONE, skip the svc) */
+    ah_emit_w(&p, 0xD2800000u | (nrw << 5) | 8);/* PASS: movz x8,#nr */
+    ah_emit_w(&p, 0xD4000001u);                 /* svc #0 (passthrough) */
+    ah_emit_w(&p, 0xA8CA7BFDu);                 /* DONE: ldp x29,x30,[sp],#160 */
   } else {
     /* PASSTHROUGH: the live syscall args (x0..x5) are untouched. */
     ah_emit_w(&p, 0xD2800000u | (nrw << 5) | 8);/* movz x8,#nr */
@@ -655,6 +897,16 @@ long ah_h1_install(unsigned long req_addr) {
     if (nr == AH_NR_execve || nr == AH_NR_execveat) {
       policy_fn = (unsigned long)(uintptr_t)&ah_h2_exec_policy;
       policy_kind = AH_HOOK_EXEC;
+    } else if (nr == AH_NR_openat || nr == AH_NR_unlinkat ||
+               nr == AH_NR_mkdirat || nr == AH_NR_renameat ||
+               nr == AH_NR_renameat2 || nr == AH_NR_read ||
+               nr == AH_NR_write || nr == AH_NR_close) {
+      /* SBI-F1: read/write/close route to the SAME H5 file policy — it
+       * fast-passes any fd not in the synthetic fd→handle table, and forwards
+       * the byte lifecycle (Write/Read/Close over agentfs-proto) for the fds it
+       * minted at a forwarded openat. */
+      policy_fn = (unsigned long)(uintptr_t)&ah_h5_file_policy;
+      policy_kind = AH_HOOK_H5_NONEXEC;
     }
 
     unsigned char *hook = ah_h1_emit_stub_hook(
