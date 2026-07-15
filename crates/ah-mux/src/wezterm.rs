@@ -142,6 +142,16 @@ fn wezterm_mux_server_command() -> Command {
     cmd
 }
 
+/// WezTerm's client may lose a single connection attempt while a busy mux
+/// server is draining several spawn/title requests. Listing is read-only, so a
+/// short retry is safe and avoids treating transient socket backpressure as a
+/// dead server.
+fn is_transient_mux_connection_failure(stderr: &str) -> bool {
+    stderr.contains("failed to connect")
+        || stderr.contains("after spawning server failed to connect")
+        || stderr.contains("Connection refused")
+}
+
 /// WezTerm multiplexer implementation
 #[derive(Debug)]
 pub struct WezTermMultiplexer {
@@ -224,31 +234,45 @@ impl WezTermMultiplexer {
     fn list_all_entities(&self) -> Result<Value, MuxError> {
         info!("Retrieving complete WezTerm entity listing");
 
-        let output = wezterm_command()
-            .arg("cli")
-            .arg("--prefer-mux")
-            .arg("list")
-            .arg("--format")
-            .arg("json")
-            .output()
-            .map_err(|e| {
-                error!("Failed to execute wezterm cli list command: {}", e);
-                MuxError::Other(format!("Failed to list wezterm entities: {}", e))
-            })?;
+        const MAX_ATTEMPTS: usize = 3;
+        for attempt in 1..=MAX_ATTEMPTS {
+            let output = wezterm_command()
+                .arg("cli")
+                .arg("--prefer-mux")
+                .arg("list")
+                .arg("--format")
+                .arg("json")
+                .output()
+                .map_err(|e| {
+                    error!("Failed to execute wezterm cli list command: {}", e);
+                    MuxError::Other(format!("Failed to list wezterm entities: {}", e))
+                })?;
 
-        if !output.status.success() {
+            if output.status.success() {
+                let entities_json = Self::parse_json_response(&output.stdout)?;
+                debug!("WezTerm entity listing retrieved successfully");
+                info!("Successfully retrieved complete WezTerm entity listing");
+                return Ok(entities_json);
+            }
+
             let stderr = String::from_utf8_lossy(&output.stderr);
+            if attempt < MAX_ATTEMPTS && is_transient_mux_connection_failure(&stderr) {
+                warn!(
+                    attempt,
+                    max_attempts = MAX_ATTEMPTS,
+                    "WezTerm list hit a transient mux connection failure; retrying"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                continue;
+            }
+
             error!("WezTerm list command failed: {}", stderr);
             return Err(MuxError::CommandFailed(format!(
-                "wezterm list failed: {}",
-                stderr
+                "wezterm list failed after {attempt} attempt(s): {stderr}"
             )));
         }
 
-        let entities_json = Self::parse_json_response(&output.stdout)?;
-        debug!("WezTerm entity listing retrieved successfully");
-        info!("Successfully retrieved complete WezTerm entity listing");
-        Ok(entities_json)
+        unreachable!("WezTerm list retry loop always returns")
     }
 
     /// Find the tab containing a given pane ID
@@ -1334,15 +1358,30 @@ mod tests {
                 "unix_domains = {{ {{ name = 't', socket_path = '{}' }} }}",
                 socket_path
             );
+            let log_path = private_runtime_test_log_path("test_mux_server");
+            let log = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&log_path)
+                .map_err(|e| {
+                    anyhow::anyhow!("create wezterm mux log {}: {e}", log_path.display())
+                })?;
+            eprintln!("WezTerm test mux log: {}", log_path.display());
             let mut spawn_cmd = wezterm_mux_server_command();
             spawn_cmd
                 .arg("--config")
                 .arg(&unix_domain)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            let child = spawn_cmd
-                .spawn()
-                .map_err(|e| anyhow::anyhow!("failed to spawn wezterm-mux-server: {e}"))?;
+                .stdout(log.try_clone().map_err(|e| {
+                    anyhow::anyhow!("clone wezterm mux log {}: {e}", log_path.display())
+                })?)
+                .stderr(log);
+            let mut child = spawn_cmd.spawn().map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to spawn wezterm-mux-server: {e}; log={}",
+                    log_path.display()
+                )
+            })?;
 
             // Wait for the socket to become responsive.  Bound deadline keeps
             // a misconfigured environment from hanging the test indefinitely.
@@ -1352,7 +1391,15 @@ mod tests {
             // for CPU and the prior 10 s window left no margin).
             let deadline = std::time::Instant::now() + Duration::from_secs(30);
             let mut ready = false;
+            let mut exit_status = None;
             while std::time::Instant::now() < deadline {
+                if let Some(status) = child
+                    .try_wait()
+                    .map_err(|e| anyhow::anyhow!("query wezterm-mux-server status: {e}"))?
+                {
+                    exit_status = Some(status);
+                    break;
+                }
                 if std::path::Path::new(&socket_path).exists() {
                     let probe =
                         wezterm_command().args(["cli", "--prefer-mux", "list"]).output().ok();
@@ -1372,8 +1419,11 @@ mod tests {
                     socket_dir: Some(socket_dir.clone()),
                 });
                 return Err(anyhow::anyhow!(
-                    "wezterm-mux-server did not become ready on {} within 30s",
-                    socket_path
+                    "wezterm-mux-server did not become ready on {} within 30s; status={:?}; log={} ({} bytes)",
+                    socket_path,
+                    exit_status,
+                    log_path.display(),
+                    std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or_default(),
                 ));
             }
 
@@ -1410,7 +1460,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
     fn private_runtime_test_log_path(test_name: &str) -> std::path::PathBuf {
         let root = std::env::var_os("AH_TEST_WORKTREE_ROOT")
             .map(std::path::PathBuf::from)
@@ -1423,6 +1472,26 @@ mod tests {
             .expect("system clock should follow Unix epoch")
             .as_nanos();
         log_dir.join(format!("{test_name}-{}-{nonce}.log", std::process::id()))
+    }
+
+    #[test]
+    fn transient_mux_connection_errors_are_retryable() {
+        let log_path = private_runtime_test_log_path("transient_mux_connection_errors");
+        std::fs::write(
+            &log_path,
+            "verifying retry classification for saturated mux socket failures\n",
+        )
+        .unwrap_or_else(|err| panic!("failed to write {}: {err}", log_path.display()));
+
+        assert!(is_transient_mux_connection_failure(
+            "after spawning server failed to connect: Connection refused"
+        ));
+        assert!(is_transient_mux_connection_failure(
+            "failed to connect to private socket"
+        ));
+        assert!(!is_transient_mux_connection_failure(
+            "invalid json in configuration"
+        ));
     }
 
     #[cfg(target_os = "linux")]

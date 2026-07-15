@@ -55,7 +55,7 @@ use ah_rest_server::config::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
 use ah_scenario_format::{Scenario, TimelineEvent, extract_prompt_from_input_content};
 use anyhow::{Context, Result};
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use llm_api_proxy::scenario::tool_profiles::ToolProfiles;
 use rusqlite::{Connection, OpenFlags};
 use std::collections::{BTreeMap, HashSet};
@@ -387,6 +387,27 @@ struct TestServerHandle {
 impl TestServerHandle {
     fn url(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    /// Abort the server and executor, then wait for every task to release the
+    /// state that owns its database pools and native child-process handles.
+    /// Agreement failures must finish this teardown before nextest starts the
+    /// next matrix cell.
+    async fn shutdown(mut self) -> Result<()> {
+        for handle in &self.abort_handles {
+            handle.abort();
+        }
+
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while self.abort_handles.iter().any(|handle| !handle.is_finished()) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("timed out waiting for agreement server tasks to stop")?;
+
+        self.abort_handles.clear();
+        Ok(())
     }
 }
 
@@ -2105,6 +2126,11 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
 
     let client = RestClient::from_url(&api_url, AuthConfig::default())?;
 
+    // Keep all fallible verification inside an unwind boundary so both normal
+    // errors and assertion panics run the same process-owning cleanup below.
+    let mut active_session_id = None;
+    let test_outcome = std::panic::AssertUnwindSafe(async {
+
     // --- Phase 3: Create task with real agent ---
 
     let mut agent_settings = std::collections::HashMap::new();
@@ -2181,6 +2207,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("No session IDs returned from create_task"))?;
+    active_session_id = Some(session_id.clone());
 
     tracing::info!(
         "[{}] Task created, session_id = {}",
@@ -2583,19 +2610,95 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         );
     }
 
-    // --- Cleanup ---
+    Ok::<(), anyhow::Error>(())
+    })
+    .catch_unwind()
+    .await;
 
-    drop(server);
-    if let Err(e) = proxy.kill().await {
-        tracing::warn!("[{}] Failed to kill proxy: {}", config.name, e);
+    let test_succeeded = matches!(&test_outcome, Ok(Ok(())));
+    if !test_succeeded {
+        if let Some(session_id) = active_session_id.as_deref() {
+            match tokio::time::timeout(Duration::from_secs(10), client.cancel_session(session_id))
+                .await
+            {
+                Ok(Ok(())) => tracing::info!(
+                    "[{}] Cancelled incomplete agreement session {} before teardown",
+                    config.name,
+                    session_id,
+                ),
+                Ok(Err(error)) => tracing::warn!(
+                    "[{}] Failed to cancel incomplete agreement session {}: {}",
+                    config.name,
+                    session_id,
+                    error,
+                ),
+                Err(_) => tracing::warn!(
+                    "[{}] Timed out cancelling incomplete agreement session {}",
+                    config.name,
+                    session_id,
+                ),
+            }
+        }
     }
-    orchestrator.cleanup().await?;
 
-    tracing::info!(
-        "[{}] Session file / AHR agreement test completed",
-        config.name,
-    );
-    Ok(())
+    let server_cleanup = server.shutdown().await;
+    let proxy_cleanup = proxy.kill().await;
+    let orchestrator_cleanup = orchestrator.cleanup().await;
+
+    match test_outcome {
+        Ok(Ok(())) => {
+            server_cleanup.context("shut down agreement REST server")?;
+            proxy_cleanup.context("shut down agreement proxy")?;
+            orchestrator_cleanup.context("shut down agreement orchestrator")?;
+            tracing::info!(
+                "[{}] Session file / AHR agreement test completed",
+                config.name,
+            );
+            Ok(())
+        }
+        Ok(Err(error)) => {
+            if let Err(cleanup_error) = server_cleanup {
+                tracing::warn!(
+                    "[{}] REST cleanup after error failed: {cleanup_error:#}",
+                    config.name
+                );
+            }
+            if let Err(cleanup_error) = proxy_cleanup {
+                tracing::warn!(
+                    "[{}] proxy cleanup after error failed: {cleanup_error:#}",
+                    config.name
+                );
+            }
+            if let Err(cleanup_error) = orchestrator_cleanup {
+                tracing::warn!(
+                    "[{}] orchestrator cleanup after error failed: {cleanup_error:#}",
+                    config.name,
+                );
+            }
+            Err(error)
+        }
+        Err(panic_payload) => {
+            if let Err(cleanup_error) = server_cleanup {
+                tracing::warn!(
+                    "[{}] REST cleanup after panic failed: {cleanup_error:#}",
+                    config.name
+                );
+            }
+            if let Err(cleanup_error) = proxy_cleanup {
+                tracing::warn!(
+                    "[{}] proxy cleanup after panic failed: {cleanup_error:#}",
+                    config.name
+                );
+            }
+            if let Err(cleanup_error) = orchestrator_cleanup {
+                tracing::warn!(
+                    "[{}] orchestrator cleanup after panic failed: {cleanup_error:#}",
+                    config.name,
+                );
+            }
+            std::panic::resume_unwind(panic_payload)
+        }
+    }
 }
 
 fn write_test_log(name: &str, content: &str) {
@@ -2615,6 +2718,43 @@ fn terminal_session_status_includes_stopped() {
     assert!(is_terminal_session_status(&SessionStatus::Cancelled));
     assert!(is_terminal_session_status(&SessionStatus::Stopped));
     assert!(!is_terminal_session_status(&SessionStatus::Running));
+}
+
+#[tokio::test]
+async fn agreement_server_shutdown_waits_for_aborted_background_tasks() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct CompletionFlag(Arc<AtomicBool>);
+
+    impl Drop for CompletionFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    write_test_log(
+        "agreement_server_shutdown_waits_for_aborted_background_tasks",
+        "verifying agreement server shutdown waits for background task release\n",
+    );
+    let completed = Arc::new(AtomicBool::new(false));
+    let completion_flag = CompletionFlag(Arc::clone(&completed));
+    let task = tokio::spawn(async move {
+        let _completion_flag = completion_flag;
+        std::future::pending::<()>().await;
+    });
+    let server = TestServerHandle {
+        addr: "127.0.0.1:1".parse().expect("test socket address"),
+        abort_handles: vec![task.abort_handle()],
+    };
+    drop(task);
+
+    server.shutdown().await.expect("shutdown test server");
+
+    assert!(
+        completed.load(Ordering::SeqCst),
+        "shutdown returned before the aborted background task released its state"
+    );
 }
 
 #[test]
