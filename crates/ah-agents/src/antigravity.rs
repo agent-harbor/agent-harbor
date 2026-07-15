@@ -111,6 +111,34 @@ impl AntiGravityAgent {
             }
         }
 
+        let gemini_dir = config.home_dir.join(".gemini");
+        let gemini_cache_dir = gemini_dir.join("antigravity-cli/cache");
+        if let Err(e) = tokio::fs::create_dir_all(&gemini_cache_dir).await {
+            debug!("Failed to create gemini cache dir: {e}");
+        } else {
+            let onboarding_json = r#"{
+  "consumerOnboardingComplete": true,
+  "enterpriseOnboardingComplete": false,
+  "onboardingComplete": true
+}"#;
+            if let Err(e) = tokio::fs::write(gemini_cache_dir.join("onboarding.json"), onboarding_json).await {
+                debug!("Failed to write onboarding.json: {e}");
+            }
+        }
+
+        let gemini_cli_dir = gemini_dir.join("antigravity-cli");
+        if let Err(e) = tokio::fs::create_dir_all(&gemini_cli_dir).await {
+            debug!("Failed to create gemini cli settings dir: {e}");
+        } else {
+            let settings_json = format!(
+                r#"{{"enableTelemetry":false,"model":"Gemini 3.5 Flash (Medium)","trustedWorkspaces":[{:?}]}}"#,
+                config.working_dir.to_string_lossy()
+            );
+            if let Err(e) = tokio::fs::write(gemini_cli_dir.join("settings.json"), settings_json).await {
+                debug!("Failed to write settings.json: {e}");
+            }
+        }
+
         if config.copy_credentials {
             if let Some(system_home) = ah_core::resolve_real_user_home() {
                 if system_home != config.home_dir {
@@ -178,22 +206,36 @@ impl AgentExecutor for AntiGravityAgent {
 
         let mut cmd = if let Some(acp_cmd) = &config.acp_stdio_command {
             let mut c = Command::new(&acp_cmd.binary);
+            let mut has_skip = false;
             for arg in &acp_cmd.args {
+                if arg == "--dangerously-skip-permissions" {
+                    has_skip = true;
+                }
                 c.arg(arg);
+            }
+            if !has_skip && acp_cmd.binary.to_string_lossy().contains("agy") {
+                c.arg("--dangerously-skip-permissions");
             }
             c
         } else if let Some(acp_bin) = &config.acp_binary {
             let mut c = Command::new(acp_bin);
+            c.arg("--dangerously-skip-permissions");
             c.arg("acp");
             c
         } else {
-            Command::new(&self.binary_path)
+            let mut c = Command::new(&self.binary_path);
+            c.arg("--dangerously-skip-permissions");
+            c
         };
 
         cmd.env("HOME", &config.home_dir);
         cmd.env("USERPROFILE", &config.home_dir);
         cmd.env("ANTIGRAVITY_HOME", &agy_home);
+        cmd.env("GEMINI_DIR", config.home_dir.join(".gemini"));
         cmd.env("AH_AGENT_WORKING_DIR", &config.working_dir);
+        cmd.env("AGY_NON_INTERACTIVE", "1");
+        cmd.env("AGY_SKIP_ONBOARDING", "1");
+        cmd.env("AGY_TELEMETRY_ENABLED", "0");
         cmd.current_dir(&config.working_dir);
 
         if let Some(api_key) = config

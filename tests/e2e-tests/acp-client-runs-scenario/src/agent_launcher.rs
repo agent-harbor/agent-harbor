@@ -1080,7 +1080,13 @@ impl AgentLauncher {
             base_url, api_key
         );
 
-        let mut cmd = Command::new(self.resolve_agent_binary(AgentType::AntiGravity)?);
+        let mut cmd = portable_pty::CommandBuilder::new(
+            self.resolve_agent_binary(AgentType::AntiGravity)?
+                .to_string_lossy()
+                .into_owned(),
+        );
+
+        cmd.arg("--dangerously-skip-permissions");
 
         for arg in AgentType::AntiGravity.acp_args() {
             cmd.arg(arg);
@@ -1097,18 +1103,43 @@ impl AgentLauncher {
             "[ui]\npermission_mode = \"always-approve\"\n",
         )?;
 
-        cmd.env("AGY_API_BASE_URL", &base_url)
-            .env("AGY_API_KEY", &api_key)
-            .env("ANTIGRAVITY_HOME", &agy_home)
-            .env("HOME", &self.working_dir)
-            .env("USERPROFILE", &self.working_dir)
-            .current_dir(&self.working_dir);
+        let gemini_cache_dir = self.working_dir.join(".gemini/antigravity-cli/cache");
+        std::fs::create_dir_all(&gemini_cache_dir)
+            .with_context(|| format!("creating gemini cache dir at {}", gemini_cache_dir.display()))?;
+        
+        let onboarding_json = r#"{
+  "consumerOnboardingComplete": true,
+  "enterpriseOnboardingComplete": false,
+  "onboardingComplete": true
+}"#;
+        std::fs::write(gemini_cache_dir.join("onboarding.json"), onboarding_json)
+            .with_context(|| format!("writing onboarding.json at {}", gemini_cache_dir.display()))?;
 
-        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let gemini_cli_dir = self.working_dir.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&gemini_cli_dir)
+            .with_context(|| format!("creating gemini cli dir at {}", gemini_cli_dir.display()))?;
+        
+        let settings_json = format!(
+            r#"{{"enableTelemetry":false,"model":"Gemini 3.5 Flash (Medium)","trustedWorkspaces":[{:?}]}}"#,
+            self.working_dir.to_string_lossy()
+        );
+        std::fs::write(gemini_cli_dir.join("settings.json"), settings_json)
+            .with_context(|| format!("writing settings.json at {}", gemini_cli_dir.display()))?;
+
+        cmd.env("AGY_API_BASE_URL", &base_url);
+        cmd.env("AGY_API_KEY", &api_key);
+        cmd.env("ANTIGRAVITY_HOME", &agy_home);
+        cmd.env("GEMINI_DIR", self.working_dir.join(".gemini"));
+        cmd.env("HOME", &self.working_dir);
+        cmd.env("USERPROFILE", &self.working_dir);
+        cmd.env("AGY_NON_INTERACTIVE", "1");
+        cmd.env("AGY_SKIP_ONBOARDING", "1");
+        cmd.env("AGY_TELEMETRY_ENABLED", "0");
+        cmd.cwd(&self.working_dir);
 
         let placeholder_config = self.working_dir.join(format!("antigravity-{}.env", session_id));
 
-        AgentHandle::spawn(cmd, placeholder_config).await
+        AgentHandle::spawn_with_pty(cmd, placeholder_config).await
     }
 }
 
