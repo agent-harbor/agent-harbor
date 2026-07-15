@@ -2331,6 +2331,11 @@ impl FsSnapshotProvider for AgentFsProvider {
                 Some(MacOsSession::Interpose(_)) => Ok(()),
                 #[cfg(target_os = "macos")]
                 Some(MacOsSession::FSKit(session)) if !session.owns_mount => Ok(()),
+                // On macOS this catches FSKit-with-owns_mount (and any future
+                // owns-process-local variant); on Linux `MacOsSession` has only
+                // Fuse/Interpose, so the arms above are exhaustive for `Some` and
+                // this is unreachable — allowed so `-D warnings` passes on Linux.
+                #[allow(unreachable_patterns)]
                 Some(session) => {
                     self._state
                         .lock()
