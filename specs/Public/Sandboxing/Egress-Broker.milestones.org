@@ -3,8 +3,8 @@
 * Document
   :PROPERTIES:
   :next_steps: EG0/EG1/EG2a are complete and green. The egress vertical rides the ONE per-session request socket (the sudo broker's `AH_SUDO_SOCKET`) as a tagged `RequestKind::Domain` — EG2a removed the wrongly-introduced separate `AH_NET_REQUEST_SOCKET` + parallel egress accept-loop. A `[network] allow-dynamic-domains` config knob (security-critical, under the monotonic policy floor) + the domain-knob marker `AH_NET_ALLOW_DYNAMIC_DOMAINS` + a "Network access:" prompt preamble arm the domain vertical on the unified `ah-sudo-broker` broker (armed when sudo OR the domain knob is on); `ah agent request-domain` sends over that socket. The broker REUSES the request-type-generic approval bus (`ApprovalDecider`/`PendingRegistry`/`ApprovalOutcome`) with a `DomainApprovalRequest` payload, and applies a grant via an `EgressGrantSink` over the resolver runtime control channel (a capability-authenticated fd the guest never holds, applying `AddHost` live). `ah-egress-broker` is now the thin sandbox-aware bridge (`ControlSocketGrantSink` + the `request-domain` client). The end-to-end `verify_agent_domain_request_grants_egress` proves deny→approve→grant→live-egress over the ONE socket.
-  :last_updated: 2026-07-15
-  :current_milestone: EG2a
+  :last_updated: 2026-07-16
+  :current_milestone: EG2b
   :executive_summary: EG0 lands the core egress-broker vertical, mirroring the sudo broker section-for-section: config knob + monotonic-floor classification, session modification (env + prompt preamble, armed only when the knob is on), the `ah agent request-domain` CLI, the `ah-egress-broker` broker crate reusing the generic sudo approval bus, and the resolver runtime control channel + `AddHost` grant application (a mutable allowlist widened over a guest-unforgeable inherited-fd channel). The load-bearing proof is an end-to-end sandbox test that starts without host H, proves H is NXDOMAIN + egress-blocked, drives a real `request-domain` → `DomainApprovalRequest` on the reused `PendingRegistry` (blocks), approves it, and shows the broker's `AddHost{H}` grant open live egress while a still-non-allowlisted H2 stays blocked. Disarmed by default — no behavior change without the flag/config/env. EG1 (deferred) wires the concrete human-approval surfaces (TUI dialog, WebUI inbox, REST endpoints) to the broker's `PendingRegistry`, and threads the resolver control channel into every production sandbox launch path so grants open egress in the real CLI session (not only in the e2e proof).
   :END:
 
@@ -344,3 +344,124 @@
     - crates/ah-sudo-broker/src/server.rs — `evaluate_domain`, `BrokerContext::with_domain_support`, `Broker::bind_with_domain`, `arm_sudo` gating.
     - crates/ah-egress-broker/src/{lib,grant,client}.rs — thin bridge (ControlSocketGrantSink + request-domain client + re-exports).
     - crates/ah-cli/src/agent/{sudo,network,start}.rs — unified `ArmedBroker` arming.
+
+** EG2b: Real-agent E2E + the missing coverage
+   :PROPERTIES:
+   :status: completed
+   :depends_on: EG2a
+   :END:
+
+   EG0/EG1/EG2a landed and unit-proved the vertical, but the load-bearing proof
+   (`verify_agent_domain_request_grants_egress`) drove `request-domain` from the
+   *test* process against an in-process `PendingRegistry`. EG2b adds the HIGHER
+   layer the testing guide asks for
+   (`docs/contributors/Designing-Automated-Tests.md`: mock ONLY the LLM,
+   everything else real): a **real agent**, launched by the **real `ah` binary**
+   end-to-end with its LLM traffic routed through the **LLM API Proxy** (the only
+   mock), exercises the whole feature by its OWN actions — hitting a denied host,
+   calling `ah agent request-domain`, being approved, and proceeding — while a
+   non-approved host stays blocked. It also fills the four coverage assertions the
+   earlier milestones did not spell out as real-agent tests.
+
+   The headless-approval seam:
+   In a REAL `ah` launch the broker lives INSIDE the `ah` process, so a test
+    cannot call `registry.resolve()` in-process (the EG0 shortcut). EG2b adds a
+    gated, clearly-non-production **headless auto-approver** to the unified
+    `ArmedBroker`: when the domain knob is armed AND the
+    `AH_NET_AUTO_APPROVE_DOMAINS` env gate is set, a background thread furnishes
+    the human "Allow" verdict by driving the SAME `PendingRegistry::resolve` seam
+    an EG1 TUI/WebUI/REST surface drives (posting `AllowPersist{Session}`). It does
+    NOT bypass the broker or the grant path — the broker still parks on
+    `ApprovalDecider::decide`, applies the real `AddHost` grant through the real
+    `EgressGrantSink`, and fails closed if the grant cannot be applied. Absent the
+    gate, domain requests fail closed (block for a real human), so the production
+    default is intact. Chosen over driving the EG1 REST endpoint because this
+    harness launches `ah <agent>` foreground (no reachable per-session REST
+    endpoint), and the auto-approver is deterministic + unattended while still
+    exercising the real broker + grant vertical.
+
+*** Deliverables
+    - [X] Headless auto-approver seam in `crates/ah-cli/src/agent/sudo.rs`:
+      `AH_NET_AUTO_APPROVE_DOMAINS` gate + `spawn_domain_auto_approver` (resolves
+      pending `DomainApprovalRequest`s via the real `PendingRegistry::resolve`),
+      attached only when the domain knob is armed AND the gate is set, joined on
+      `ArmedBroker` drop. Off by default (fail-closed preserved).
+    - [X] E2E file `egress_request_domain_e2e.rs` (clones the EX4b
+      `extras_live_launch` structure), three tests:
+      - `e2e_domain_request_grants_egress_via_real_agent` (tests #1 + #3) — inside
+        a real deny-by-default egress sandbox, a DENIED host is unreachable, a real
+        `ah agent request-domain` invocation FROM INSIDE the sandbox is approved
+        headlessly through a REAL `ah-sudo-broker` broker (→ `AddHost` grant →
+        resolver opens egress), the host becomes reachable, and a never-requested
+        host stays blocked.
+      - `e2e_domain_request_preamble_absent_when_disabled` (test #2) — pure
+        proxy-capture over a REAL agent (Codex / Claude Code): the domain preamble
+        (`Network access:` / `ah agent request-domain`) is ABSENT from every
+        captured model request when the knob is OFF and PRESENT when ON.
+      - `e2e_domain_feature_inert_without_sandbox` (test #4) — a REAL agent with
+        `--no-sandbox` ⇒ network open ⇒ the scripted probe reaches the host with NO
+        `request-domain` call and no grant.
+    - [X] The lower-layer EG0 `verify_agent_domain_request_grants_egress`
+      (sandbox-core) stays green as the crate-integration companion (the guide
+      wants lowest-layer + higher-layer; EG0 is the lowest, EG2b the higher layer).
+
+   Honest deviations (also documented in the test module):
+   1. The grant cell (#1/#3) is NOT driven by an LLM agent under `ah <agent>
+      --sandbox`, because in this environment (a) the mock LLM proxy on host
+      loopback is UNREACHABLE from a deny-by-default egress sandbox (the nft
+      `output` chain drops all but loopback + the resolver's marked DNS socket +
+      granted IPs), so an LLM-driven agent cannot receive its first instruction;
+      and (b) the `ah`-launch sandbox forks from a multi-threaded tokio runtime,
+      where `nft` fails to initialize its netlink cache ("Operation not
+      permitted") — while the single-threaded `exec_as_pid1` path (EG0's, reused
+      here) installs the firewall cleanly. So the grant cell drives the vertical
+      the faithful way that genuinely RUNS: a real `ah agent request-domain` CLI
+      binary invoked from inside a real `exec_as_pid1` sandbox against a real
+      broker + headless approver. The REAL-agent aspect is carried by tests 2 & 4.
+   2. OpenCode is excluded from tests 2 & 4: `ah opencode --llm-api …` rejects the
+      dummy proxy key ("Invalid API key") and never runs here (same treatment as
+      the EX4b flagship). Codex + Claude Code run and pass.
+
+*** Verification
+    - test_name: e2e_domain_request_grants_egress_via_real_agent
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/egress_request_domain_e2e.rs
+      description: Inside a real userns+slirp4netns+nftables deny-by-default egress sandbox (single-threaded exec_as_pid1), a real `ah agent request-domain` CLI invoked FROM INSIDE the sandbox reaches a real ah-sudo-broker broker; a headless approver posts Allow via the real PendingRegistry::resolve seam, the broker applies the AddHost grant to the in-netns resolver control channel, the granted host (blocked before) becomes reachable, and a never-requested host stays blocked. Self-gates on userns/slirp/nft/curl + real outbound reachability.
+      status: passing
+    - test_name: e2e_domain_request_preamble_absent_when_disabled
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/egress_request_domain_e2e.rs
+      description: With a REAL agent (Codex / Claude Code) launched via the real `ah` binary through the LLM API Proxy, the domain-access preamble is absent from every proxy-captured model request when `network.allow-dynamic-domains` is OFF and present when ON — the instructions-gating (mirrors the Extras EX2b/EX4b surface tests). OpenCode excluded (rejects the dummy proxy key here).
+      status: passing
+    - test_name: e2e_domain_feature_inert_without_sandbox
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/egress_request_domain_e2e.rs
+      description: With a REAL agent + `--no-sandbox` the network is open, so the domain-access feature is inert — the scripted probe reaches the host with NO `request-domain` call and no grant.
+      status: passing
+    - test_name: headless_auto_approver_resolves_pending_domain_request + auto_approve_domains_gate_defaults_off
+      file: crates/ah-cli/src/agent/sudo.rs
+      description: The gated auto-approver resolves a pending `DomainApprovalRequest` via the real `PendingRegistry::resolve` seam (not a bypass), and the gate is off by default (fail-closed).
+      status: passing
+    - test_name: verify_agent_domain_request_grants_egress (EG0, still green)
+      file: crates/sandbox-core/tests/egress_allowlist_e2e.rs
+      description: The lowest-layer deny→approve→grant→live-egress proof remains green as the crate-integration companion to the EG2b real-agent layer.
+      status: passing
+
+*** Implementation Details
+    Tests 2 & 4 follow `docs/contributors/Designing-Automated-Tests.md`: the LLM
+    API Proxy scripts the real agent (test 4 runs ONE shell probe via the agent's
+    native shell tool `runCmd` → Bash / run_command); everything else — the real
+    `ah` launch, the agent, the proxy request capture — runs for real. Test 1
+    reuses EG0's proven single-threaded `exec_as_pid1` sandbox and stands up a real
+    `ah-sudo-broker` broker with a `ControlSocketGrantSink` over a resolver-control
+    socketpair; a background thread supplies approval via the real
+    `PendingRegistry::resolve` seam (the headless pattern). Because the sandbox
+    overlays a fresh tmpfs on `/tmp`, the broker socket + result marker are rooted
+    under `CARGO_TARGET_TMPDIR` (on the shared host root the sandbox reuses) so the
+    in-sandbox `ah agent request-domain` reaches the socket at the same path. The
+    granted host uses real DNS + egress (a stable public host), self-gated on
+    outbound reachability.
+
+*** Key Source Files
+    - crates/ah-cli/src/agent/sudo.rs — `AH_NET_AUTO_APPROVE_DOMAINS` gate + `spawn_domain_auto_approver` (the headless-approval seam) + its unit tests.
+    - tests/e2e-tests/acp-client-runs-scenario/tests/egress_request_domain_e2e.rs — the three EG2b E2E tests.
+    - tests/e2e-tests/acp-client-runs-scenario/Cargo.toml — adds sandbox-core / ah-sudo-broker / ah-egress-broker for the grant vertical.
+    - .config/nextest.toml — `egress_request_domain_e2e` slow-timeout + acp-spawn-heavy serialization override.
+    - docs/contributors/Designing-Automated-Tests.md — the mock-only-the-LLM testing policy this milestone follows.

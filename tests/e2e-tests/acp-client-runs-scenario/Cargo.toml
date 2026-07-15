@@ -383,6 +383,12 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 ci-skip-tracker = { workspace = true }
 llm-api-proxy = { workspace = true }
 
+# EG2b: the real sandbox-egress + broker/grant vertical for the domain-request
+# e2e (Linux only; used only by egress_request_domain_e2e).
+ah-egress-broker = { workspace = true }
+ah-sudo-broker = { workspace = true }
+sandbox-core = { workspace = true }
+
 # Unix signal handling
 nix = { version = "0.29", features = ["signal"] }
 
