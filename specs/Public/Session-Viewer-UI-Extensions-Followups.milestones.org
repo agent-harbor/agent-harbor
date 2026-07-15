@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement FM2 — make the Agent Activity RAN card (TUI + WebUI) render the actual command line instead of the tool name, and update the M7 dual-UI activity goldens.
+  :next_steps: Implement FM3 — activate SessionEvent::LinkSpans emission for agent thought/message text in production ah serve (the M6 deferral), so WebUI activity-thought file paths linkify via the production emission path.
   :last_updated: 2026-07-15
-  :current_milestone: FM2
-  :executive_summary: FM1 landed: ah agent record now runs the per-agent native session-file watcher and routes parsed SessionEvents through the recorder's EventFusionBuffer, so real recordings' AHR carry fused tool/thought/message RecAgentEvents (event_fusion="full"), and the M7 dual-UI fixtures are recorder-produced. Remaining: the Activity RAN card command display, WebUI production agent-thought link emission, and WebUI terminal-buffer click-to-open.
+  :current_milestone: FM3
+  :executive_summary: FM1 + FM2 landed. FM1: ah agent record now runs the per-agent native session-file watcher and routes parsed SessionEvents through the recorder's EventFusionBuffer, so real recordings' AHR carry fused tool/thought/message RecAgentEvents (event_fusion="full"), and the M7 dual-UI fixtures are recorder-produced. FM2: the Agent Activity RAN card (TUI + WebUI) now renders the actual command line (e.g. $ echo "hello from terminal" > terminal-output.txt) instead of the tool name ($ Bash) — a render/mapping-layer fix (the command was already carried in the tool_use args); the M7 dual-UI activity goldens were regenerated to show the command. Remaining: WebUI production agent-thought link emission (FM3) and WebUI terminal-buffer click-to-open (FM4).
   :END:
 
 * Introduction
@@ -73,30 +73,48 @@
 
 ** FM2: Agent Activity RAN card renders the actual command
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: small
    :depends_on:
    :END:
 
 *** Deliverables
-    - [ ] The Agent Activity RAN card (TUI and WebUI) displays the actual command
+    - [x] The Agent Activity RAN card (TUI and WebUI) displays the actual command
       line (e.g. =$ echo "hello from terminal" > terminal-output.txt=) instead of
-      the tool name (=$ Bash=), surfaced by the M7 parity goldens. Investigate
-      whether the command string is missing from the =tool_use= event args
-      (fusion/contract population) or is present but not rendered by the RAN card.
-    - [ ] Fix at the correct layer: populate the command in the tool_use event if
-      absent, and/or render it in the RAN card view.
-    - [ ] Update the M7 dual-UI activity goldens to show the command once fixed.
+      the tool name (=$ Bash=), surfaced by the M7 parity goldens. Investigated:
+      the command string is NOT missing from the =tool_use= event args — it flows
+      correctly through the contract → core =SessionEvent::ToolUse.tool_args=
+      (={"command": "echo …"}=, populated by the codex/claude session watchers).
+      The defect was purely at the RENDER/mapping layer: the TUI dropped
+      =tool_args= when building =AgentActivityRow::ToolUse= (rendering =tool_name=),
+      and the WebUI =buildCommandDescription= matched only lowercase =bash=/=shell=
+      while real agents emit =Bash= (capital), falling through to the tool-name
+      default.
+    - [x] Fixed at the render/mapping layer on both surfaces: TUI
+      =AgentActivityRow::ToolUse= gains a =command: Option<String>= lifted from the
+      shell tool's =tool_args["command"]= (=command_from_tool_args=, reusing
+      =is_bash_like_tool=), and the RAN card renders it on the =$ …= line (title
+      keeps the =RAN Bash= tool-name label); the WebUI =buildCommandDescription=
+      now matches shell-like tools case-insensitively over the same tool set. The
+      RAN card falls back to the tool name when no command is carried.
+    - [x] Updated the M7 dual-UI activity goldens (regenerated via =UPDATE_GOLDENS=1=
+      through the =scenario_tests= harness): the command line changed from =$ Bash=
+      to =$ echo "hello from terminal" > terminal-output.txt= in all five affected
+      activity goldens; native goldens unchanged; parity tests re-run green.
 
 *** Verification
     - test_name: test_activity_ran_card_renders_command_line
       description: The RAN card renders the tool_use command string (the real command), not just the tool name.
-      status: pending
+      status: passing
+      file: [[file:../../crates/ah-tui/src/view/agent_session_view.rs::2669]]
 
 *** Key Source Files
-    - crates/ah-tui/src/view/card_rendering.rs - RAN card rendering
-    - crates/ah-tui/src/view_model/task_execution.rs - AgentActivityRow tool mapping
-    - webui/shared/src/components/task-details/cards/RanCard.tsx - WebUI RAN card
+    - crates/ah-tui/src/view_model/task_execution.rs - AgentActivityRow::ToolUse gains command: Option<String>; command_from_tool_args lifts tool_args["command"] for shell-like tools
+    - crates/ah-tui/src/view/agent_session_view.rs - RAN card renders the command line (display_command); hosts test_activity_ran_card_renders_command_line
+    - crates/ah-tui/src/acp_client.rs - parallel catch-up mapping also carries the command for shell tools
+    - webui/shared/src/hooks/useActivityTimeline.ts - buildCommandDescription matches shell-like tools case-insensitively (Bash/shell/…) and extracts args["command"]
+    - webui/shared/src/components/task-details/cards/RanCard.tsx - WebUI RAN card (already renders props.command)
+    - crates/ah-tui/tests/__goldens__/dual_ui_{capture,parity_codex,parity_claude} - M7 dual-UI activity goldens regenerated ($ Bash → $ echo …)
 
 ** FM3: WebUI production agent-thought link emission
    :PROPERTIES:

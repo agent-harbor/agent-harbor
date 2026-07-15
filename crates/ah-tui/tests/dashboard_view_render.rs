@@ -157,6 +157,7 @@ fn create_test_active_card() -> TaskExecutionViewModel {
             thought: "Analyzing authentication flow".to_string(),
         },
         AgentActivityRow::ToolUse {
+            command: None,
             tool_name: "search_codebase".to_string(),
             tool_execution_id: "tool-1".to_string(),
             last_line: Some("Found 12 matches in 5 files".to_string()),

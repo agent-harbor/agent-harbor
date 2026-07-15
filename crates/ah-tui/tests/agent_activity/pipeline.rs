@@ -419,6 +419,7 @@ fn test_pipeline_all_succeed() {
 
     let now = std::time::Instant::now();
     vm.push_row(AgentActivityRow::ToolUse {
+        command: None,
         tool_name: "cat data.txt | grep important | sort".into(),
         tool_execution_id: "pipe-all-succeed".into(),
         last_line: Some("Processing complete".into()),
@@ -464,6 +465,7 @@ fn test_pipeline_first_fails() {
 
     let now = std::time::Instant::now();
     vm.push_row(AgentActivityRow::ToolUse {
+        command: None,
         tool_name: "cat nonexistent.txt | grep important | sort".into(),
         tool_execution_id: "pipe-first-fails".into(),
         last_line: Some("cat: nonexistent.txt: No such file or directory".into()),
@@ -509,6 +511,7 @@ fn test_pipeline_middle_fails() {
 
     let now = std::time::Instant::now();
     vm.push_row(AgentActivityRow::ToolUse {
+        command: None,
         tool_name: "cat data.txt | grep nonexistent | sort".into(),
         tool_execution_id: "pipe-middle-fails".into(),
         last_line: Some("grep: pattern not found".into()),
@@ -585,6 +588,7 @@ fn test_production_pipeline_coloring() {
 
     let now = std::time::Instant::now();
     vm.push_row(AgentActivityRow::ToolUse {
+        command: None,
         tool_name: "cat file | grep missing | wc".into(),
         tool_execution_id: "prod-color-test".into(),
         last_line: Some("Command completed".into()),
@@ -668,6 +672,7 @@ fn test_pipeline_success_failure_colors() {
 
     let now = std::time::Instant::now();
     vm.push_row(AgentActivityRow::ToolUse {
+        command: None,
         tool_name: "echo ok | false | echo never".into(),
         tool_execution_id: "color-test".into(),
         last_line: Some("pipeline failed".into()),
@@ -749,6 +754,7 @@ fn test_output_size_displayed() {
 
     let now = std::time::Instant::now();
     vm.push_row(AgentActivityRow::ToolUse {
+        command: None,
         tool_name: "cat data | grep pattern | head".into(),
         tool_execution_id: "size-test".into(),
         last_line: Some("3 lines".into()),

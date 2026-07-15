@@ -480,6 +480,7 @@ pub fn make_task_cards_with_activity(
                         thought: format!("Analyzing module {} for task {}", j, i),
                     },
                     1 => AgentActivityRow::ToolUse {
+                        command: None,
                         tool_name: "sed".to_string(),
                         tool_execution_id: format!("exec-{i}-{j}"),
                         last_line: Some(format!("editing file_{j}.rs permissions")),
@@ -755,6 +756,7 @@ pub fn make_task_cards_with_extreme_activity(
                         thought: format!("Deep analysis step {} for module {}", j, i),
                     },
                     1 => AgentActivityRow::ToolUse {
+                        command: None,
                         tool_name: "bash".to_string(),
                         tool_execution_id: format!("extreme-{i}-{j}"),
                         last_line: Some(format!("running command {j}")),
