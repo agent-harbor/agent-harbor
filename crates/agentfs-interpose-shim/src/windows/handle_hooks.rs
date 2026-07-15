@@ -28,12 +28,12 @@
 //! Outcomes:
 //!
 //!   * `None`            → `call_next!` immediately (non-daemon handle;
-//!                          the kernel owns it).
+//!     the kernel owns it).
 //!   * `Some(entry)`     → the dispatch logic in the hook body decides
-//!                          whether to route through the daemon (rename,
-//!                          delete) or pass through to the real OS API
-//!                          (pure-metadata reads — the HANDLE points at
-//!                          the right backing-store file).
+//!     whether to route through the daemon (rename,
+//!     delete) or pass through to the real OS API
+//!     (pure-metadata reads — the HANDLE points at
+//!     the right backing-store file).
 //!
 //! ## "No fallback on daemon error" still holds
 //!

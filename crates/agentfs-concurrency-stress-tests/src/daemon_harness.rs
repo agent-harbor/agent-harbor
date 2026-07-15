@@ -14,7 +14,10 @@
 //! - Providing socket path and working directory
 //! - Automatic cleanup on drop
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
+// `Context` is only used by the macOS Interpose / Linux FUSE launch paths.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use anyhow::Context;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;

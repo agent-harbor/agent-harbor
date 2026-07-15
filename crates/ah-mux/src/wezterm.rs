@@ -2523,6 +2523,7 @@ mod tests {
             .stderr(std::process::Stdio::null())
             .spawn()
             .expect("spawn sleep");
+        #[cfg_attr(not(unix), allow(unused_variables))]
         let child_pid = child.id();
 
         let socket_clone = socket_path.clone();

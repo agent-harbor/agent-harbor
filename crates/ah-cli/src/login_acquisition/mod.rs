@@ -9,6 +9,9 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod import;
 
+mod gateway;
+pub use gateway::{RestLoginRequestGateway, discover_rest_login_gateway};
+
 use crate::cloud_coding::{self, ChatService};
 #[cfg(target_os = "linux")]
 use crate::display_session::{LinuxLocalDesktopDetector, LinuxLoginSurface};
@@ -29,6 +32,7 @@ use async_trait::async_trait;
 use browser_credentials_migration::Cookie;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -155,6 +159,65 @@ pub struct InteractiveLoginResult {
     pub detail: Option<String>,
 }
 
+/// A request to raise a durable [`LoginRequest`](ah_rest_api_contract::LoginRequest)
+/// for an interactive provider login (Interactive-Login-Requests M1).
+///
+/// This is the parameter the orchestrator hands the [`LoginRequestGateway`] in
+/// place of the old ad-hoc `acquire_interactively` tail: rather than driving a
+/// timeout-bound browser window inline, the orchestrator *raises* a durable
+/// request and hands control to the gateway's durable wait.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RaiseLoginRequest {
+    pub service: ChatService,
+    pub profile_path: PathBuf,
+    pub provider_class: ProviderLoginClass,
+    pub surface: LoginSurface,
+    pub trigger: LoginAcquisitionTrigger,
+    /// Optional owning task (absent for a bare `ah ask`).
+    pub task_id: Option<String>,
+    /// Optional parked session to resume through `Session::deliver` on completion.
+    pub session_id: Option<String>,
+}
+
+/// The terminal outcome of a durable [`LoginRequest`] the requester blocked on.
+///
+/// Mirrors the `LoginStatus` terminal states the requester cares about: a
+/// `Completed` request means "retry the provider query"; `Withdrawn`/`Expired`
+/// means "fail cleanly".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginWaitOutcome {
+    /// The login was completed (the automation profile is authenticated); the
+    /// requester should retry the provider call.
+    Completed,
+    /// The request was withdrawn (requester death / user cancel).
+    Withdrawn,
+    /// The request expired after its generous outer bound.
+    Expired,
+}
+
+/// The durable park/resume seam for an interactive login (Interactive-Login-
+/// Requests M1, normative decision 2).
+///
+/// This replaces the ad-hoc, timeout-bound `acquire_interactively` tail: the
+/// orchestrator *raises* a durable [`LoginRequest`] (via the M0 store/REST
+/// resource) and then *blocks durably* on it. A **task-less** `ah ask` long-polls
+/// the request status; a **task-backed** caller parks its `Session` via
+/// `Session::await_login` and is resumed by the `deliver` seam on completion. The
+/// gateway abstracts which of the two durable waits is used so `ensure_authenticated`
+/// stays independent of the entry point.
+#[async_trait]
+pub trait LoginRequestGateway: Send + Sync {
+    /// Raise a durable login request, returning its stable request id. The
+    /// surface is created and the request enters `Pending`.
+    async fn raise(&self, request: RaiseLoginRequest) -> Result<String>;
+
+    /// Block durably until the raised request reaches a terminal state, returning
+    /// which terminal state it reached. For a task-less caller this long-polls
+    /// the request status; for a task-backed caller the completion is delivered
+    /// through `Session::deliver` and this resolves once the record is terminal.
+    async fn wait_for_completion(&self, request_id: &str) -> Result<LoginWaitOutcome>;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcquisitionOutcome {
     pub service: ChatService,
@@ -176,6 +239,46 @@ pub fn has_valid_imported_session(cookies: &[Cookie], service: ChatService) -> b
     import::has_valid_session_cookie(cookies, import::session_spec(service))
 }
 
+/// The task-less `ah ask` durable-login retry loop (Interactive-Login-Requests
+/// M1, normative decision 2): run `provider_call`; if it fails an authentication
+/// check, raise a durable `LoginRequest` through `gateway`, **block durably** on
+/// it, and — only if the request `Completed` — retry `provider_call` exactly
+/// once. `Withdrawn`/`Expired` fail cleanly with no retry.
+///
+/// This is the durable analog of the former in-line `block_on` reacquire arm: the
+/// requester does not return a "login needed" signal for the caller to poll; it
+/// blocks on the durable resource and retries on completion.
+pub async fn block_on_login_and_retry<T, F, Fut>(
+    gateway: &dyn LoginRequestGateway,
+    request: RaiseLoginRequest,
+    is_auth_error: impl Fn(&anyhow::Error) -> bool,
+    mut provider_call: F,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    match provider_call().await {
+        Ok(value) => Ok(value),
+        Err(error) if is_auth_error(&error) => {
+            let request_id = gateway.raise(request).await?;
+            match gateway.wait_for_completion(&request_id).await? {
+                LoginWaitOutcome::Completed => {
+                    // Retry the provider call exactly once now the durable login
+                    // request has completed and the session is authenticated.
+                    provider_call().await
+                }
+                outcome @ (LoginWaitOutcome::Withdrawn | LoginWaitOutcome::Expired) => {
+                    Err(anyhow!(
+                        "login request {request_id} resolved {outcome:?} without completing: {error}"
+                    ))
+                }
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
 #[async_trait]
 pub trait LoginAcquisitionRuntime: Send + Sync {
     async fn verify_login(&self, service: ChatService, profile_path: &Path) -> Result<LoginCheck>;
@@ -195,11 +298,44 @@ pub trait LoginAcquisitionRuntime: Send + Sync {
 
 pub struct LoginAcquisitionOrchestrator<R> {
     runtime: R,
+    /// When attached, the interactive fallback tail raises a durable
+    /// [`LoginRequest`] through this gateway and blocks on it, instead of driving
+    /// the ad-hoc `acquire_interactively` transport inline (Interactive-Login-
+    /// Requests M1). When absent, the legacy interactive tail is used (kept so the
+    /// transports and existing fixtures still work).
+    login_gateway: Option<Arc<dyn LoginRequestGateway>>,
+    /// Optional task id linked onto raised login requests (task-backed callers).
+    task_id: Option<String>,
+    /// Optional session id linked onto raised login requests (task-backed
+    /// callers park this `Session` via `await_login`).
+    session_id: Option<String>,
 }
 
 impl<R> LoginAcquisitionOrchestrator<R> {
     pub fn new(runtime: R) -> Self {
-        Self { runtime }
+        Self {
+            runtime,
+            login_gateway: None,
+            task_id: None,
+            session_id: None,
+        }
+    }
+
+    /// Attach the durable [`LoginRequestGateway`] used to raise a `LoginRequest`
+    /// on the interactive fallback (Interactive-Login-Requests M1). With a
+    /// gateway attached, `ensure_authenticated` no longer drives the ad-hoc
+    /// interactive tail; it raises a request and blocks on the durable wait.
+    pub fn with_login_gateway(mut self, gateway: Arc<dyn LoginRequestGateway>) -> Self {
+        self.login_gateway = Some(gateway);
+        self
+    }
+
+    /// Link raised login requests to an owning `task_id` / `session_id` (a
+    /// task-backed caller). Absent for a bare `ah ask`.
+    pub fn with_owner(mut self, task_id: Option<String>, session_id: Option<String>) -> Self {
+        self.task_id = task_id;
+        self.session_id = session_id;
+        self
     }
 }
 
@@ -356,31 +492,84 @@ where
                 }
             }),
         });
-        let interactive = self
-            .runtime
-            .acquire_interactively(InteractiveLoginRequest {
-                service,
-                profile_path: profile_path.clone(),
-                provider_class,
-                browser,
-                surface,
-                trigger,
-            })
-            .await?;
-        reporter.report(LoginAcquisitionProgress {
-            step: AcquisitionStep::LoginSurface,
-            state: if interactive.completed {
-                ProgressState::Succeeded
-            } else {
-                ProgressState::Failed
-            },
-            message: interactive.detail.clone(),
-        });
-        if !interactive.completed {
-            let detail = interactive
-                .detail
-                .unwrap_or_else(|| "interactive login did not complete".to_string());
-            bail!("interactive login failed for {service}: {detail}");
+        // Interactive-Login-Requests M1: when a durable login gateway is
+        // attached, the ad-hoc `acquire_interactively` tail is replaced by
+        // *raising* a durable `LoginRequest` and *blocking durably* on it. The
+        // surface transports are unchanged (they are driven behind the request);
+        // only the ownership/lifetime move to the request. Without a gateway the
+        // legacy interactive tail is retained.
+        if let Some(gateway) = self.login_gateway.clone() {
+            reporter.report(LoginAcquisitionProgress {
+                step: AcquisitionStep::LoginSurface,
+                state: ProgressState::Started,
+                message: Some(format!("raising a durable login request for {service}")),
+            });
+            let request_id = gateway
+                .raise(RaiseLoginRequest {
+                    service,
+                    profile_path: profile_path.clone(),
+                    provider_class,
+                    surface,
+                    trigger,
+                    task_id: self.task_id.clone(),
+                    session_id: self.session_id.clone(),
+                })
+                .await?;
+            reporter.report(LoginAcquisitionProgress {
+                step: AcquisitionStep::LoginSurface,
+                state: ProgressState::Started,
+                message: Some(format!(
+                    "blocking on login request {request_id} until completion"
+                )),
+            });
+            let outcome = gateway.wait_for_completion(&request_id).await?;
+            match outcome {
+                LoginWaitOutcome::Completed => {
+                    reporter.report(LoginAcquisitionProgress {
+                        step: AcquisitionStep::LoginSurface,
+                        state: ProgressState::Succeeded,
+                        message: Some(format!("login request {request_id} completed")),
+                    });
+                }
+                LoginWaitOutcome::Withdrawn | LoginWaitOutcome::Expired => {
+                    reporter.report(LoginAcquisitionProgress {
+                        step: AcquisitionStep::LoginSurface,
+                        state: ProgressState::Failed,
+                        message: Some(format!("login request {request_id} {outcome:?}")),
+                    });
+                    bail!(
+                        "interactive login failed for {service}: login request {request_id} \
+                         resolved {outcome:?} without completing"
+                    );
+                }
+            }
+        } else {
+            let interactive = self
+                .runtime
+                .acquire_interactively(InteractiveLoginRequest {
+                    service,
+                    profile_path: profile_path.clone(),
+                    provider_class,
+                    browser,
+                    surface,
+                    trigger,
+                })
+                .await?;
+            reporter.report(LoginAcquisitionProgress {
+                step: AcquisitionStep::LoginSurface,
+                state: if interactive.completed {
+                    ProgressState::Succeeded
+                } else {
+                    ProgressState::Failed
+                },
+                message: interactive.detail.clone(),
+            });
+            if !interactive.completed {
+                let detail = interactive
+                    .detail
+                    .unwrap_or_else(|| "interactive login did not complete".to_string());
+                bail!("interactive login failed for {service}: {detail}");
+            }
         }
 
         reporter.report(LoginAcquisitionProgress {

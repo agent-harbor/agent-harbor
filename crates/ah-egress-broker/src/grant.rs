@@ -6,7 +6,7 @@
 //!
 //! When a domain request is approved, the broker must actually **open egress**
 //! to the host. It does so by sending an
-//! [`AddHost`](sandbox_core::process::dns_filter::ResolverControlMessage::AddHost)
+//! [`AddHost`](sandbox_proto::ResolverControlMessage::AddHost)
 //! control message to the in-netns filtering resolver, which widens its running
 //! allowlist so the guest's next lookup of the host forwards upstream and
 //! populates the nftables dynamic set — the connection then succeeds.
@@ -20,7 +20,7 @@
 use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
 
-use sandbox_core::process::dns_filter::ResolverControlMessage;
+use sandbox_proto::ResolverControlMessage;
 
 /// The seam the broker applies an approved grant through. Kept as a trait so the
 /// production control-socket writer, a test-recording sink, and (later) a REST/

@@ -3316,7 +3316,12 @@ tags = ["latest"]
             .expect("watchdog should spawn");
 
         let mut child_pgid = String::new();
-        for _ in 0..50 {
+        // A cold ephemeral runner may still be scheduling the Perl interpreter
+        // after one second while the workspace suite is saturated. The
+        // watchdog contract is about process-group isolation, not sub-second
+        // startup, so allow the same five-second window used by other
+        // process-tree regressions.
+        for _ in 0..250 {
             if let Ok(contents) = std::fs::read_to_string(&pgid_file) {
                 if !contents.trim().is_empty() {
                     child_pgid = contents;

@@ -509,10 +509,9 @@ fn connect_named_pipe_overlapped(handle: HANDLE, timeout_ms: u32) -> Result<(), 
                     )));
                 }
                 if wait != WAIT_OBJECT_0 {
-                    return Err(SupervisorError::Io(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        format!("WaitForSingleObject failed: wait_result={wait}"),
-                    )));
+                    return Err(SupervisorError::Io(std::io::Error::other(format!(
+                        "WaitForSingleObject failed: wait_result={wait}"
+                    ))));
                 }
                 // Verify the connect completed successfully
                 let mut bytes = 0u32;
@@ -558,8 +557,7 @@ fn read_pipe_data_overlapped(handle: HANDLE, timeout_ms: u32) -> Result<String, 
 
     let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
     if event.is_null() {
-        return Err(SupervisorError::Io(std::io::Error::new(
-            std::io::ErrorKind::Other,
+        return Err(SupervisorError::Io(std::io::Error::other(
             "failed to create event for overlapped ReadFile",
         )));
     }
@@ -602,10 +600,9 @@ fn read_pipe_data_overlapped(handle: HANDLE, timeout_ms: u32) -> Result<String, 
                         CancelIoEx(handle, &overlapped);
                         CloseHandle(event);
                     }
-                    return Err(SupervisorError::Io(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        format!("WaitForSingleObject failed: wait_result={wait}"),
-                    )));
+                    return Err(SupervisorError::Io(std::io::Error::other(format!(
+                        "WaitForSingleObject failed: wait_result={wait}"
+                    ))));
                 }
 
                 // Get actual bytes read

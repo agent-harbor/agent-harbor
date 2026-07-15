@@ -10,7 +10,9 @@ use anyhow::Result;
 use clap::Parser;
 #[cfg(unix)]
 use ssz::{Decode, Encode};
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::Arc;
 #[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
@@ -309,7 +311,13 @@ fn resolve_daemon_logging_paths(logging: &ah_logging::CliLoggingArgs) -> (PathBu
 
 #[cfg(not(unix))]
 fn main() -> Result<()> {
-    eprintln!("ah-fs-snapshots-daemon is only supported on Unix platforms.");
+    use std::io::Write;
+    // User-facing "not supported" message: goes to stderr directly since a
+    // stub main has no reason to spin up a tracing subscriber.
+    let _ = writeln!(
+        std::io::stderr(),
+        "ah-fs-snapshots-daemon is only supported on Unix platforms."
+    );
     Ok(())
 }
 
@@ -344,6 +352,8 @@ fn try_systemd_listener() -> Option<tokio::net::UnixListener> {
 }
 
 /// Notify systemd that the daemon is ready to accept connections.
+/// Only called from `run_socket_mode`, which is `#[cfg(unix)]`.
+#[cfg(unix)]
 fn notify_ready() {
     #[cfg(target_os = "linux")]
     {

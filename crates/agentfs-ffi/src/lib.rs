@@ -87,7 +87,7 @@ mod tests {
         let core = {
             let instances = super::c_api::FS_INSTANCES.lock().unwrap();
             // Clone the snapshot/branch info we need
-            instances.get(&fs).unwrap() as *const agentfs_core::FsCore
+            std::sync::Arc::as_ptr(instances.get(&fs).unwrap())
         };
         let core_ref = unsafe { &*core };
         let _pid = agentfs_core::PID::new(0);

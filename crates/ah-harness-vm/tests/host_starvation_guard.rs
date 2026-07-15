@@ -283,7 +283,7 @@ fn ubuntu_with_nix_recipe_matches_test_vm_resource_profile() {
         recipe_path.display()
     );
     assert!(
-        recipe.contains("https://agent-harbor.cachix.org")
+        recipe.contains("https://cache.nixos.org")
             && recipe.contains("https://nix-community.cachix.org"),
         "{} must trust the project-selected binary caches in the VM seed",
         recipe_path.display()
@@ -441,11 +441,13 @@ fn ah_test_guest_recipe_matches_test_vm_disk_profile() {
         recipe_path.display()
     );
     assert!(
-        recipe.contains("agent-harbor.cachix.org-1:2x123W9OUoHUzXoSvPv2CRXPo7rjLKAOd6/MkaHFNRA=")
+        recipe.contains("cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=")
             && recipe.contains(
-                "mcl-public-cache.cachix.org-1:OcUzMeoSAwNEd3YCaEbNjLV5/Gd+U5VFxdN2WGHfpCI="
-            ),
-        "{} must use the current project-selected Cachix keys",
+                "nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs="
+            )
+            && !recipe.contains("agent-harbor.cachix.org")
+            && !recipe.contains("mcl-public-cache.cachix.org"),
+        "{} must use the live public substituters and drop the decommissioned Cachix caches",
         recipe_path.display()
     );
     assert!(

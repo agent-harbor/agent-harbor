@@ -289,6 +289,16 @@ Because `ah task` / `ah implement` / `ah plan` / `ah research` default their exe
 `agent-harbor` (see [CLI.md](CLI.md)), those commands default to `auto-answer = all`; the direct
 agent launchers (`ah agent start`, `ah <agent>`) default to `native` and therefore `none`.
 
+The resolved boundary is **carried on every mode** of these commands, but it is only
+_consulted_ where an agent can actually raise a blocking question. Under the `agent-harbor`
+engine (the task path and the agentic `refine` campaigns) a Manager is available and answers on
+demand — its context is assembled the first time a question arises and `auto-answer` decides
+whether to answer or escalate. The rigid provider fan-out generation (`ah spec new`,
+`ah research new`, `ah plan new`) is single-turn and cannot pause to ask, so the carried
+boundary is latent there — never consulted, but retained so a later hand-off to a
+Manager-supervised session honours it. See
+[Agent-Question-Automation.md](Agent-Question-Automation.md#answering-policy-the---auto-answer-knob).
+
 The `manager.auto-answer` knob is the **hard capability gate**; the Manager's autonomy **curve**
 (the timing bias in [Manager-Agent.md](Manager-Agent.md#autonomy-bias)) is an orthogonal
 refinement that may still defer an enabled category early.

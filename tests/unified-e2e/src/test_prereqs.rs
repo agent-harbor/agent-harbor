@@ -280,16 +280,23 @@ pub fn init_git_repo_with_initial_commit(dir: &Path, message: &str) -> Result<()
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
+    #[cfg(unix)]
     use std::sync::Mutex;
 
+    // Only consumed by the `#[cfg(unix)]` test below (unix `PermissionsExt`
+    // required to make an executable script).
+    #[cfg(unix)]
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
+    #[cfg(unix)]
     struct RestoreEnv {
         key: &'static str,
         value: Option<OsString>,
     }
 
+    #[cfg(unix)]
     impl RestoreEnv {
         fn capture(key: &'static str) -> Self {
             Self {
@@ -299,6 +306,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for RestoreEnv {
         fn drop(&mut self) {
             if let Some(value) = &self.value {

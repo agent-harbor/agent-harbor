@@ -703,6 +703,17 @@ opt-level = 3
 [profile.dev.package.sha2]
 opt-level = 3
 
+# SAML signature regressions generate several fresh 2048-bit RSA fixtures.
+# Unoptimized big-integer primality work can take 30-60 seconds per test when
+# nextest runs the whole workspace under load, turning security assertions into
+# scheduler-dependent timeouts. Optimize the implementation dependencies while
+# leaving our own test code in the normal dev profile.
+[profile.dev.package.rsa]
+opt-level = 3
+
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
+
 [profile.release]
 # Use "thin" LTO instead of "fat" LTO to avoid duplicate symbol errors in
 # cdylib shim crates that use stackable-hooks. These crates define multiple

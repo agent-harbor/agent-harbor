@@ -204,10 +204,7 @@ mod windows_approval_tests {
         let supervisor = Supervisor::with_policy_store(&session_id, policy, false);
         let pipe_path = supervisor.pipe_path();
 
-        let supervisor_handle = std::thread::spawn(move || {
-            let result = supervisor.run_for(10);
-            result
-        });
+        let supervisor_handle = std::thread::spawn(move || supervisor.run_for(10));
 
         std::thread::sleep(std::time::Duration::from_millis(500));
 
@@ -310,7 +307,7 @@ mod windows_approval_tests {
         let result = new_store.evaluate(r"C:\approved\project\src\main.rs");
         assert!(result.is_some(), "should find policy for approved path");
         assert!(
-            result.map_or(false, |d| d.is_allow()),
+            result.is_some_and(|d| d.is_allow()),
             "approved path should be allowed"
         );
 
@@ -318,7 +315,7 @@ mod windows_approval_tests {
         let result = new_store.evaluate(r"C:\denied\secrets\key.pem");
         assert!(result.is_some(), "should find policy for denied path");
         assert!(
-            result.map_or(false, |d| d.is_deny()),
+            result.is_some_and(|d| d.is_deny()),
             "denied path should be denied"
         );
 

@@ -14,10 +14,9 @@ use ah_domain_types::OutputFormat;
 use async_trait::async_trait;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::{
-    ffi::OsString,
-    path::{Path, PathBuf},
-};
+#[cfg(not(windows))]
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use tokio::fs;
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::{Child, Command};
@@ -803,7 +802,7 @@ fn wrap_command_with_prompt_stdin(original: Command, prompt_file: &Path) -> Comm
                 );
             }
         }
-        return original;
+        original
     }
 
     #[cfg(not(windows))]

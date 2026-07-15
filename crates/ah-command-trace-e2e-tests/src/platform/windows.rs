@@ -200,7 +200,7 @@ fn inject_shim_and_run_blocking(
         command.clone()
     };
 
-    let mut security = SECURITY_ATTRIBUTES {
+    let security = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: std::ptr::null_mut(),
         bInheritHandle: 1,
@@ -210,8 +210,8 @@ fn inject_shim_and_run_blocking(
     let mut stdout_write: HANDLE = std::ptr::null_mut();
     let mut stderr_read: HANDLE = std::ptr::null_mut();
     let mut stderr_write: HANDLE = std::ptr::null_mut();
-    let ok_stdout = unsafe { CreatePipe(&mut stdout_read, &mut stdout_write, &mut security, 0) };
-    let ok_stderr = unsafe { CreatePipe(&mut stderr_read, &mut stderr_write, &mut security, 0) };
+    let ok_stdout = unsafe { CreatePipe(&mut stdout_read, &mut stdout_write, &security, 0) };
+    let ok_stderr = unsafe { CreatePipe(&mut stderr_read, &mut stderr_write, &security, 0) };
     if ok_stdout == 0 || ok_stderr == 0 {
         return Err("failed to create child output pipes".into());
     }

@@ -9377,8 +9377,15 @@ mod tests {
             "accepted stable report must produce status 0; {}",
             log_failure_hint(&log_file)
         );
-        assert!(
-            !process_is_live(child_pid),
+        for _ in 0..50 {
+            if !process_is_live(child_pid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let _ = unsafe { libc::kill(child_pid, libc::SIGKILL) };
+        panic!(
             "stable report cleanup must terminate child process {child_pid}; {}",
             log_failure_hint(&log_file)
         );

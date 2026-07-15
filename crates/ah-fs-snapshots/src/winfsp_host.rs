@@ -22,8 +22,10 @@
 //! Per Auto-Daemonization.md, ownership of this lifecycle eventually
 //! moves to the unified `ah daemon serve` process; the helper itself
 //! does not depend on that and is reusable from either site.
-
-#![cfg(target_os = "windows")]
+//!
+//! Module-level `#[cfg(target_os = "windows")]` gate is set at the mod
+//! declaration site in `lib.rs`; a redundant `#![cfg(...)]` here would
+//! trip `clippy::duplicated_attributes`.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -632,7 +634,7 @@ fn spawn_host_isolated(
         } else {
             FILE_GENERIC_READ
         };
-        let mut sa = SECURITY_ATTRIBUTES {
+        let sa = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: std::ptr::null_mut(),
             bInheritHandle: 1,
@@ -642,7 +644,7 @@ fn spawn_host_isolated(
                 path.as_ptr(),
                 access,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                &mut sa,
+                &sa,
                 OPEN_EXISTING,
                 FILE_ATTRIBUTE_NORMAL,
                 std::ptr::null_mut(),
@@ -660,7 +662,7 @@ fn spawn_host_isolated(
         // Create+truncate the log file, inheritable, share-with-readers
         // so the operator can tail it while the host is running.
         let wide = to_wide(path.as_os_str());
-        let mut sa = SECURITY_ATTRIBUTES {
+        let sa = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: std::ptr::null_mut(),
             bInheritHandle: 1,
@@ -670,7 +672,7 @@ fn spawn_host_isolated(
                 wide.as_ptr(),
                 GENERIC_WRITE,
                 FILE_SHARE_READ | FILE_SHARE_DELETE,
-                &mut sa,
+                &sa,
                 CREATE_ALWAYS,
                 FILE_ATTRIBUTE_NORMAL,
                 std::ptr::null_mut(),

@@ -7,6 +7,7 @@
 //! as specified in REST-Service.md. These types are shared between
 //! the mock server, production server, and REST client implementations.
 
+pub mod domain;
 pub mod error;
 pub mod fleet;
 pub mod link_map;
@@ -16,6 +17,7 @@ pub mod types;
 pub mod validation;
 
 pub use ah_domain_types::{AcpLaunchCommand, AgentCatalog, AgentChoice, AgentMetadata, LogLevel};
+pub use domain::*;
 pub use error::*;
 pub use fleet::*;
 pub use link_map::{
@@ -111,6 +113,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionAgentQuestionKind,
             SessionAgentQuestionOption,
             SessionAgentQuestionEvent,
+            SessionLoginRequiredEvent,
             SessionEvent,
             // M4 click-to-open source map + resolve-path fallback
             LinkTarget,
@@ -209,6 +212,16 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             FeedbackContentFile,
             FeedbackContentListResponse,
             FeedbackContentPutResponse,
+            // Interactive login request types
+            LoginStatus,
+            CreateLoginRequest,
+            LoginRequestLinks,
+            CreateLoginResponse,
+            LoginRequest,
+            LoginRequestListResponse,
+            TransitionLoginRequest,
+            TransitionLoginResponse,
+            LoginRequestFilterQuery,
             // Fleet shape types
             FleetMode,
             OsRequirement,
@@ -359,7 +372,15 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SudoApproval,
             SudoApprovalListResponse,
             ResolveSudoApprovalRequest,
-            ResolveSudoApprovalResponse
+            ResolveSudoApprovalResponse,
+            // Egress (Domain) Broker EG1 — REST integration
+            DomainPolicyScope,
+            DomainDecision,
+            DomainRequester,
+            DomainApproval,
+            DomainApprovalListResponse,
+            ResolveDomainApprovalRequest,
+            ResolveDomainApprovalResponse
         ))
     )]
     struct ApiDoc;

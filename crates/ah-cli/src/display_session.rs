@@ -245,17 +245,14 @@ impl DisplaySession {
         }
     }
 
-    /// Chromium/Electron command-line flags appropriate for the detected
-    /// environment.
+    /// Chromium command-line flags appropriate for the detected display and
+    /// rendering environment.
     ///
     /// On headless hosts (where we launched a nested compositor) or hosts
     /// without a usable GPU (no DRM render node under `/dev/dri/renderD*`),
-    /// Electron's GPU process and Chromium zygote hang during startup, freezing
-    /// the main thread *before* `app.whenReady()` resolves — so the automation
-    /// RPC server never reports ready. These flags force software rendering and
-    /// skip the zygote/sandbox so the host comes up. `--no-zygote` is the
-    /// critical one. This matches the project's known-good NixOS CI arguments
-    /// (see `electron-app/tests/fixtures/electron-app.fixture.ts`).
+    /// Chromium's hardware-GPU probing can hang during startup on those hosts.
+    /// These flags force software rendering while retaining Chromium's sandbox,
+    /// which is required for user-facing login and browser-profile windows.
     ///
     /// Returns an empty list on a normal hardware-accelerated desktop, so we do
     /// not degrade rendering or weaken the sandbox when it is not necessary.
@@ -279,17 +276,8 @@ impl DisplaySession {
                 flags.push("--use-angle=swiftshader".to_string());
                 flags.push("--enable-unsafe-swiftshader".to_string());
                 flags.push("--disable-dev-shm-usage".to_string());
-                // `--no-zygote` is the critical flag that lets the automation host
-                // come up in a nested/headless compositor. Chromium refuses to
-                // start with `--no-zygote` unless the sandbox is also disabled
-                // ("Zygote cannot be disabled if sandbox is enabled"), so the two
-                // MUST be passed together. This is the nested *automation* host
-                // (verifyLogin/awaitLogin polling); untrusted OAuth login happens in
-                // the separate real-Chromium window, which keeps its own sandbox.
-                flags.push("--no-zygote".to_string());
-                flags.push("--no-sandbox".to_string());
             }
-            // When we launched a nested Wayland compositor, point Electron at it
+            // When we launched a nested Wayland compositor, point Chromium at it
             // deterministically rather than letting Chromium probe for X11.
             if self.wayland_display.is_some() {
                 flags.push("--ozone-platform=wayland".to_string());
@@ -300,6 +288,40 @@ impl DisplaySession {
         {
             Vec::new()
         }
+    }
+
+    /// Electron automation-host flags for a nested/headless display.
+    ///
+    /// Electron can hang before `app.whenReady()` when its zygote starts inside
+    /// the nested automation compositor. Chromium requires `--no-sandbox`
+    /// whenever `--no-zygote` is used, so this narrowly scoped launcher receives
+    /// the pair. User-facing Chromium callers must use [`Self::chromium_flags`]
+    /// and therefore retain the sandbox for untrusted login pages.
+    // The `return` inside the linux cfg block is required: the `#[cfg(not(linux))]`
+    // block below is a separate arm, so this is not a tail expression on Linux —
+    // clippy's needless_return is a false positive under the cfg split.
+    #[allow(clippy::needless_return)]
+    pub(crate) fn electron_automation_flags(&self) -> Vec<String> {
+        #[cfg(target_os = "linux")]
+        {
+            return self
+                .electron_automation_flags_for_environment(self.is_nested() || !has_usable_gpu());
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.chromium_flags()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn electron_automation_flags_for_environment(&self, needs_zygote_bypass: bool) -> Vec<String> {
+        let mut flags = self.chromium_flags();
+        if needs_zygote_bypass {
+            flags.push("--no-zygote".to_string());
+            flags.push("--no-sandbox".to_string());
+        }
+        flags
     }
 
     #[cfg(target_os = "linux")]
@@ -695,13 +717,23 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn chromium_flags_keep_chromium_sandbox_enabled() {
+    fn chromium_flags_keep_user_facing_browser_sandboxed() {
         let session = DisplaySession::for_test_wayland("wayland-test-9");
         let flags = session.chromium_flags();
         assert!(
-            !flags.iter().any(|flag| flag == "--no-sandbox"),
-            "login/session browser flags must not disable Chromium sandbox: {flags:?}"
+            !flags.iter().any(|flag| flag == "--no-zygote" || flag == "--no-sandbox"),
+            "user-facing Chromium must keep its sandbox even on a nested display: {flags:?}"
         );
+        assert!(flags.iter().any(|flag| flag == "--ozone-platform=wayland"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn electron_automation_flags_pair_no_zygote_with_no_sandbox() {
+        let session = DisplaySession::for_test_wayland("wayland-test-10");
+        let flags = session.electron_automation_flags_for_environment(true);
+        assert!(flags.iter().any(|flag| flag == "--no-zygote"));
+        assert!(flags.iter().any(|flag| flag == "--no-sandbox"));
     }
 
     #[cfg(target_os = "linux")]

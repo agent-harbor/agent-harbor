@@ -3612,6 +3612,40 @@ export class ApiClient {
             body: JSON.stringify(request),
         });
     }
+    // ===========================================================================
+    // Egress (Domain) Broker Approvals (EG1 — Configurable Egress Broker)
+    // ===========================================================================
+    /**
+     * Lists pending domain approvals for a session.
+     *
+     * Backed by the egress broker's in-process `PendingRegistry` via
+     * `GET /api/v1/sessions/{id}/domain-approvals`. Returns an empty list when no
+     * broker is armed for the session.
+     *
+     * @param sessionId - Session ID
+     * @returns Pending domain approvals (ordered by request id)
+     */
+    async listDomainApprovals(sessionId) {
+        return this.request(`/sessions/${sessionId}/domain-approvals`);
+    }
+    /**
+     * Resolves a pending domain approval with a decision.
+     *
+     * Posts to `POST /api/v1/sessions/{id}/domain-approvals/{rid}/decision`,
+     * unblocking the parked broker invocation. A domain grant carries no
+     * credential (contrast {@link resolveSudoApproval}).
+     *
+     * @param sessionId - Session ID
+     * @param requestId - Broker-assigned approval request id
+     * @param request - The decision to apply
+     * @returns Whether the pending request was found and resolved
+     */
+    async resolveDomainApproval(sessionId, requestId, request) {
+        return this.request(`/sessions/${sessionId}/domain-approvals/${requestId}/decision`, {
+            method: 'POST',
+            body: JSON.stringify(request),
+        });
+    }
 }
 function toUint8Array(buffer) {
     if (buffer instanceof Uint8Array) {

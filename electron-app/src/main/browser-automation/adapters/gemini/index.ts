@@ -402,151 +402,74 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
     }
     await modeButton.click();
 
-    // 1b. Deep Think is only offered when the outer MODEL is Pro — if the model is on
-    // a Flash tier (e.g. after a Pro rate-limit forced a downgrade), the Thinking-level
-    // submenu drops Deep Think. So when targeting Deep Think, select the Pro model
-    // first (unless it is already current), then re-open the menu.
-    if (/deep think/i.test(target)) {
-      await frame
-        .waitForSelector(geminiModeSelectors.menuItemRole, {
-          state: 'visible',
-          timeout: GeminiAdapter.MODE_SELECTION_TIMEOUT_MS,
-        })
-        .catch(() => undefined);
-      const currentText = ((await modeButton.textContent().catch(() => '')) || '')
-        .replace(/\s+/g, ' ')
-        .trim();
-      if (!/\bpro\b/i.test(currentText)) {
-        const pickedPro = await frame.evaluate(sel => {
-          const items = Array.from(document.querySelectorAll(sel)) as HTMLElement[];
-          const norm = (e: Element) => (e.textContent || '').replace(/\s+/g, ' ').trim();
-          // The Pro model row contains "Pro" but is not a Flash row, the "Thinking
-          // level" trigger, or a thinking-level option.
-          const pro = items.find(e => {
-            const t = norm(e);
-            return (
-              /\bpro\b/i.test(t) && !/flash|thinking level|deep think|standard|extended/i.test(t)
-            );
-          });
-          if (!pro) return false;
-          if (pro.getAttribute('aria-disabled') === 'true' || pro.hasAttribute('disabled')) {
-            return 'disabled';
-          }
-          (pro.closest('[role="menuitem"],button') ?? pro).dispatchEvent(
-            new MouseEvent('click', { bubbles: true }),
-          );
-          return true;
-        }, geminiModeSelectors.menuItemRole);
-        if (pickedPro === 'disabled') {
-          await frame
-            .page()
-            .keyboard.press('Escape')
-            .catch(() => undefined);
-          throw new ChatError(
-            'ServiceError',
-            'Gemini Deep Think requires the Pro model, which is currently rate-limited ' +
-              '(the mode menu shows "Limit resets …"). Retry after the limit resets.',
-            { level, target },
-          );
-        }
-        // Re-open the mode menu after the model switch (the click may close it).
-        await new Promise(r => setTimeout(r, 500));
-        const reopen =
-          (await frame.$(geminiModeSelectors.modeButton)) ??
-          (await frame.$(geminiModeSelectors.modeButtonFallback));
-        await reopen?.click().catch(() => undefined);
-      }
-    }
-
-    // 2. Click the "Thinking level" row to open the submenu.
+    // 2. Select the thinking level. The current Gemini mode menu is FLAT: the models
+    // (3.x Flash-Lite / Flash / Pro) and the thinking modes ("Extended thinking",
+    // "Deep Think") are sibling `<gem-menu-item role="menuitem">` rows in one menu —
+    // there is no longer a separate "Thinking level" submenu to open first, and
+    // Deep Think is offered directly (no Pro-model pre-selection step). So click the
+    // target row directly. The menu can render lazily under load, so poll for a few
+    // seconds rather than probing once.
     await frame
       .waitForSelector(geminiModeSelectors.menuItemRole, {
         state: 'visible',
         timeout: GeminiAdapter.MODE_SELECTION_TIMEOUT_MS,
       })
       .catch(() => undefined);
-    const openedSub = await frame.evaluate(
-      ({ sel, text }) => {
-        const items = Array.from(document.querySelectorAll(sel)) as HTMLElement[];
-        const row = items.find(el =>
-          (el.textContent || '').replace(/\s+/g, ' ').trim().startsWith(text),
-        );
-        if (!row) return false;
-        (row.closest('[role="menuitem"],button') ?? row).dispatchEvent(
-          new MouseEvent('click', { bubbles: true }),
-        );
-        return true;
-      },
-      {
-        sel: geminiModeSelectors.menuItemRole,
-        text: geminiModeSelectors.thinkingLevelMenuItemText,
-      },
-    );
-    if (!openedSub) {
+
+    // "Standard"/instant is not a menu row in the flat UI — it is simply the absence
+    // of an elevated thinking mode. If that is the target, close the menu and return.
+    if (/^standard$/i.test(target)) {
       await frame
         .page()
         .keyboard.press('Escape')
         .catch(() => undefined);
-      throw ChatError.elementNotFound(
-        'Gemini "Thinking level" menu item',
-        'menuitem text="Thinking level"',
-      );
+      await new Promise(r => setTimeout(r, 300));
+      return;
     }
 
-    // 3. Click the target level option (Standard / Extended / Deep Think). The
-    // submenu can render lazily (and sometimes only opens on hover), so poll for the
-    // option for a few seconds, re-triggering the "Thinking level" row each attempt,
-    // rather than checking once after a fixed delay.
     let clicked = false;
+    let optionDisabled = false;
     const optDeadline = Date.now() + GeminiAdapter.MODE_SELECTION_TIMEOUT_MS;
-    while (Date.now() < optDeadline && !clicked) {
-      await new Promise(r => setTimeout(r, 400));
-      clicked = await frame.evaluate(
-        ({ sel, label, rowText }) => {
+    while (Date.now() < optDeadline && !clicked && !optionDisabled) {
+      const result = await frame.evaluate(
+        ({ sel, label }) => {
           const items = Array.from(document.querySelectorAll(sel)) as HTMLElement[];
           const norm = (el: Element) => (el.textContent || '').replace(/\s+/g, ' ').trim();
-          const opt = items.find(el => norm(el).startsWith(label));
-          if (opt) {
-            opt.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-            return true;
+          // Match the row whose text STARTS WITH the target label ("Deep Think",
+          // "Extended…"), tolerant of the trailing descriptor (e.g. "Deep Think Max
+          // parallel reasoning", "Extended thinking Complex problem solving").
+          const row = items.find(el => norm(el).toLowerCase().startsWith(label.toLowerCase()));
+          if (!row) return 'missing';
+          const el = (row.closest('[role="menuitem"],button') ?? row) as HTMLElement;
+          if (el.getAttribute('aria-disabled') === 'true' || el.hasAttribute('disabled')) {
+            return 'disabled';
           }
-          // Submenu not open yet — re-trigger the "Thinking level" row (hover + click).
-          const row = items.find(el => norm(el).startsWith(rowText));
-          if (row) {
-            const target = row.closest('[role="menuitem"],button') ?? row;
-            target.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
-            target.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-          }
-          return false;
+          el.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+          return 'clicked';
         },
-        {
-          sel: geminiModeSelectors.menuItemRole,
-          label: target,
-          rowText: geminiModeSelectors.thinkingLevelMenuItemText,
-        },
+        { sel: geminiModeSelectors.menuItemRole, label: target },
       );
+      if (result === 'clicked') clicked = true;
+      else if (result === 'disabled') optionDisabled = true;
+      else await new Promise(r => setTimeout(r, 400));
     }
     if (!clicked) {
-      // Distinguish "option genuinely unavailable" (e.g. Deep Think requires Pro, and
-      // Pro is rate-limited → the option is removed from the submenu and the model rows
-      // show a "Limit resets …" label) from a real selector/timing bug. This is a
-      // usage-quota condition, not a broken adapter.
+      // Distinguish a genuine usage-quota condition (the required model shows a
+      // "Limit resets …" label, or the Deep Think row is disabled) from a real
+      // selector/timing bug. Dump the visible menu labels for diagnosis either way.
       const diag = await frame
         .evaluate(sel => {
           const items = Array.from(document.querySelectorAll(sel)) as HTMLElement[];
           const norm = (e: Element) => (e.textContent || '').replace(/\s+/g, ' ').trim();
           const labels = items.map(norm).filter(Boolean);
-          return {
-            submenuOpen: labels.some(t => /^(standard|extended)\b/i.test(t)),
-            limited: labels.some(t => /limit resets/i.test(t)),
-          };
+          return { limited: labels.some(t => /limit resets/i.test(t)), labels };
         }, geminiModeSelectors.menuItemRole)
-        .catch(() => ({ submenuOpen: false, limited: false }));
+        .catch(() => ({ limited: false, labels: [] as string[] }));
       await frame
         .page()
         .keyboard.press('Escape')
         .catch(() => undefined);
-      if (diag.submenuOpen && (diag.limited || /deep think/i.test(target))) {
+      if (optionDisabled || diag.limited) {
         throw new ChatError(
           'ServiceError',
           `Gemini "${target}" thinking level is currently unavailable — the account has ` +
@@ -557,7 +480,7 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
       }
       throw ChatError.elementNotFound(
         `Gemini thinking-level option for "${level}"`,
-        `menuitem text^="${target}"`,
+        `menuitem text^="${target}" (visible items: ${JSON.stringify(diag.labels)})`,
       );
     }
     // Close the menu so it doesn't overlap the composer.
@@ -569,9 +492,11 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
   }
 
   /**
-   * Maps `ah ask` thinking levels to Gemini "Thinking level" submenu labels.
-   * `deep-think` selects Deep Think (max parallel reasoning, requires an
-   * eligible subscription); lighter levels map to Standard/Extended.
+   * Maps `ah ask` thinking levels to the text-prefix of the corresponding row in
+   * Gemini's flat mode menu. `deep-think`/`xthink` → "Deep Think" (max parallel
+   * reasoning, requires an eligible subscription); `think` → "Extended" (matches
+   * "Extended thinking"); `instant` → "Standard", which has no menu row in the flat
+   * UI and is handled as a no-op (default model, no elevated thinking).
    */
   private static readonly THINKING_LEVEL_LABELS: Record<string, string> = {
     'deep-think': 'Deep Think',

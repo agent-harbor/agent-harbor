@@ -182,7 +182,7 @@ in
   # ---------------------------------------------------------------------------
   #
   # The AH devshell relies on flakes + nix-command experimental features.
-  # We also enable the AH cachix substituters so a `nix develop` against the
+  # We also enable the public substituters so a `nix develop` against the
   # synced AH source tree pulls from the cache instead of building from
   # source — without this, the first `just test-rust` inside the guest spends
   # an hour building rustc/playwright/etc.
@@ -199,14 +199,10 @@ in
       ];
       substituters = [
         "https://cache.nixos.org"
-        "https://agent-harbor.cachix.org"
-        "https://mcl-public-cache.cachix.org"
         "https://nix-community.cachix.org"
       ];
       trusted-public-keys = [
         "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="
-        "agent-harbor.cachix.org-1:2x123W9OUoHUzXoSvPv2CRXPo7rjLKAOd6/MkaHFNRA="
-        "mcl-public-cache.cachix.org-1:OcUzMeoSAwNEd3YCaEbNjLV5/Gd+U5VFxdN2WGHfpCI="
         "nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs="
       ];
       # Tune for "give me throughput" rather than "be polite to the host" —

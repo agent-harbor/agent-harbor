@@ -24,8 +24,9 @@ use ah_fs_snapshots::PreparedWorkspace;
 use ah_local_db::{SessionRecord, TaskLaunchParamsRecord, connection::Database};
 use ah_repo::VcsRepo;
 use ah_rest_api_contract::{
-    CreateTaskRequest, CreateTaskResponse, OutputConfig as RestOutputConfig, OutputFlavorConfig,
-    OutputFormatConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType, TaskExecutorRequest,
+    CreateTaskRequest, CreateTaskResponse, ManagerRequest, OutputConfig as RestOutputConfig,
+    OutputFlavorConfig, OutputFormatConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
+    TaskExecutorRequest,
 };
 use ah_rest_client::{AuthConfig, RestClient};
 use ah_rest_mock_client::MockRestClient;
@@ -965,7 +966,15 @@ impl TaskCreateArgs {
             output: self.rest_output_config(),
             task_executor: Some(TaskExecutorRequest::agent_harbor()),
             extras: None,
-            manager: None,
+            // Manager consent boundary for this task: carry the resolved
+            // `--auto-answer` categories to the server so the loop driver's
+            // Manager knows which blocked questions / async feedback / product
+            // decisions it may answer autonomously vs. escalate. `ah task`
+            // implies the agent-harbor engine, so this defaults to `all` unless
+            // the user narrows it (see `resolved_auto_answer`).
+            manager: Some(ManagerRequest {
+                auto_answer: self.resolved_auto_answer(),
+            }),
             labels: labels.iter().cloned().collect(),
             webhooks: vec![],
             fleet: None,
@@ -4136,6 +4145,14 @@ kind = "fixture"
             request.labels.get("campaign").map(String::as_str),
             Some("issue-fixing")
         );
+        // The Manager consent boundary is carried on the request: `ah task`
+        // implies the agent-harbor engine, so with no explicit `--auto-answer`
+        // the resolver defaults it to `all`.
+        assert_eq!(
+            request.manager.as_ref().map(|m| m.auto_answer.as_slice()),
+            Some([AutoAnswerCategory::All].as_slice()),
+            "loop-driver task request must carry the resolved auto-answer boundary"
+        );
     }
 
     #[test]
@@ -7065,15 +7082,19 @@ exit {}
         let mut guard = ReapedTestChild::new(child);
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !pid_path.exists() && std::time::Instant::now() < deadline {
+        let descendant_pid = loop {
+            if let Ok(contents) = fs::read_to_string(&pid_path) {
+                if let Ok(pid) = contents.trim().parse::<libc::pid_t>() {
+                    break pid;
+                }
+            }
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "descendant did not report a complete PID; {}",
+                log_file_hint(&log_path)
+            );
             std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-        anyhow::ensure!(
-            pid_path.exists(),
-            "descendant did not report its PID; {}",
-            log_file_hint(&log_path)
-        );
-        let descendant_pid = fs::read_to_string(&pid_path)?.trim().parse::<libc::pid_t>()?;
+        };
         anyhow::ensure!(
             unix_process_exists(descendant_pid)?,
             "descendant {descendant_pid} exited before cleanup"
@@ -7351,7 +7372,7 @@ exit {}
         fn git_worktree_root(&self) -> PathBuf {
             #[cfg(target_os = "macos")]
             {
-                return self._home.path().join("Library/Caches/ah/git-worktrees");
+                self._home.path().join("Library/Caches/ah/git-worktrees")
             }
             #[cfg(not(target_os = "macos"))]
             {

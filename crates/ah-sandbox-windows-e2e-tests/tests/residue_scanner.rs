@@ -185,10 +185,10 @@ mod residue_tests {
         if let Ok(entries) = std::fs::read_dir(&temp_dir) {
             for entry in entries.flatten() {
                 if let Some(name) = entry.file_name().to_str() {
-                    if name.starts_with("ah-sandbox-") || name.starts_with("ah_sandbox_") {
-                        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                            residue_dirs.push(entry.path());
-                        }
+                    if (name.starts_with("ah-sandbox-") || name.starts_with("ah_sandbox_"))
+                        && entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
+                    {
+                        residue_dirs.push(entry.path());
                     }
                 }
             }

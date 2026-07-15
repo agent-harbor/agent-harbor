@@ -469,6 +469,7 @@ impl MockServerDependencies {
             admission: None,
             safety_controller: None,
             sudo_approvals: crate::sudo_approvals::SudoApprovalBridge::new(),
+            domain_approvals: crate::domain_approvals::DomainApprovalBridge::new(),
         };
 
         Ok(Self {
@@ -1958,6 +1959,7 @@ impl RealAgentDependencies {
             admission: None,
             safety_controller: None,
             sudo_approvals: crate::sudo_approvals::SudoApprovalBridge::new(),
+            domain_approvals: crate::domain_approvals::DomainApprovalBridge::new(),
         };
 
         Ok(Self {

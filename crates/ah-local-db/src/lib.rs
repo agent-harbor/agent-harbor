@@ -335,6 +335,8 @@ pub use models::{
     CreateAuditEventParams,
     // Feedback types (task-centric)
     CreateFeedbackRequestParams,
+    // Login request types (Interactive-Login-Requests M0, top-level durable resource)
+    CreateLoginRequestParams,
     // Starting point types (M7 — Session Starting Points)
     CreateStartingPointArtifactParams,
     CreateStartingPointParams,
@@ -355,6 +357,11 @@ pub use models::{
     FsSnapshotRecord,
     FsSnapshotStore,
     KvStore,
+    LoginRequestFilter,
+    LoginRequestId,
+    LoginRequestRecord,
+    LoginRequestStore,
+    LoginStatus,
     RecordLayer3ProjectImageArtifactParams,
     RecordLayer4BranchStartingPointArtifactParams,
     // Recordings index (Dev-VM-Sessions M3 AHR streaming HWM + finalize state)

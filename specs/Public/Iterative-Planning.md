@@ -7,12 +7,33 @@ independent review. The pattern backing it is documented in
 facing CLI surface, the REST integration, and the workflow-command
 mechanics.
 
+## Command shape (`new` / `refine`)
+
+`ah plan` follows the same lifecycle shape as `ah spec` and `ah research`
+(see [CLI.md §Uniform command shape](CLI.md#9a-ai-ask--research-ah-bundle-ah-ask-ah-research-ah-spec-ah-plan-ah-implement)):
+
+- **`ah plan new`** — generation: produce a `.milestones.org` from a goal (and
+  optional specs/features). This is the prompt-generator surface described below.
+  Bare `ah plan [GOAL]` is a shortcut for `ah plan new`.
+- **`ah plan refine`** — drive an _existing_ plan to its convergence gate (the
+  plan's convergence criterion is milestone-graph coherence: dependencies sound,
+  every deliverable covered by a verification, ordering respects priorities).
+  Like `ah spec refine` / `ah research refine`, it is a first-class agentic
+  campaign reusing the `ah implement --loop agentic` runtime and is resumable via
+  a durable ledger.
+
+The `--iterations {1|auto|N}` knob (below) is the backward-compatible shorthand
+that spans both: `1` == `new` only (draft, no refine); `auto` == generate then
+refine to the gate (`--loop agentic --until-converged`); `N` == generate then
+`--rounds N` refine rounds. Refinement shares the standard `--loop`,
+`--until-converged`/`--rounds`, and workspace-isolation knobs.
+
 ## Surfaces
 
 `ah plan` is reachable through three equivalent surfaces; all three end up
 producing the same REST request to the agent-harbor backend.
 
-- **CLI**: `ah plan [GOAL] [FLAGS]`
+- **CLI**: `ah plan [GOAL] [FLAGS]` (bare form == `ah plan new`)
 - **TUI dashboard**: a "Plan" action that posts the same request
 - **Web UI**: a "Plan" affordance in the task-creation flow
 - **Task description**: a `/plan` workflow command embedded in any task
@@ -161,23 +182,35 @@ The full option set mirrors the CLI flags above.
 
 ## Loop Driver dispatch
 
-The iterative-planning feature is a _prompt generator_ driving a single
-agent invocation; the standard task-launch path applies, no special
-mode is required.
+Generation (`ah plan new`) is a _prompt generator_ driving a single agent
+invocation; the standard task-launch path applies, no special mode is
+required. Refinement (`ah plan refine`) instead runs the shared agentic
+campaign runtime — the same `ah implement --loop agentic` supervisor +
+per-campaign REST server + resumable ledger that `ah spec refine` and
+`ah research refine` use — so an existing plan can be driven to its
+coherence gate across resumable rounds.
 
-`ah plan` builds a `POST /api/v1/tasks` request per
+For **generation**, `ah plan new` builds a `POST /api/v1/tasks` request per
 `specs/Public/REST-Service/API.md` with:
 
 - `prompt`: the substituted outer-agent prompt (the agent reads this
   and follows the embedded Phase A–F instructions itself, using its
   built-in tools)
 - `taskExecutor.engine`: `"agent-harbor"`
+- `manager.autoAnswer`: the resolved `--auto-answer` category set (the
+  Manager consent boundary). `ah plan` defaults its engine to `agent-harbor`
+  and therefore defaults `--auto-answer` to `all`. The boundary applies even
+  to this one-shot generation path: if the agent raises a blocking question,
+  the Manager's context is assembled on demand at that point and the boundary
+  decides whether it may be answered automatically vs. escalated to a human
+  (see [Agent-Question-Automation.md](Agent-Question-Automation.md#answering-policy-the---auto-answer-knob)).
 
 The agent orchestrates Discovery → Draft → Review → Fix → FinalReview →
 Report itself, using its built-in Read/Edit/Write/Bash/Task tools. It
 decides when to stop iterating per the policy embedded in the prompt
-(based on the `--iterations` value). No external loop driver, no REST
-sub-session routing, no dispatcher.
+(based on the `--iterations` value): no external loop driver, no REST
+sub-session routing, no dispatcher for the `new` path — the `refine` path
+adds the agentic runtime described above when a converged plan is required.
 
 The response shape is the standard `CreateTaskResponse`: a task id, a
 session id, and links. The user can subscribe to the task's event

@@ -3458,11 +3458,11 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         nix_base.contains("trusted-users = [")
             && nix_base.contains("\"root\"")
             && nix_base.contains("\"agent\"")
-            && nix_base.contains("https://agent-harbor.cachix.org")
-            && nix_base
-                .contains("agent-harbor.cachix.org-1:2x123W9OUoHUzXoSvPv2CRXPo7rjLKAOd6/MkaHFNRA=")
+            && nix_base.contains("https://cache.nixos.org")
+            && nix_base.contains("cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=")
+            && !nix_base.contains("agent-harbor.cachix.org")
             && nix_base.contains("accept-flake-config = true"),
-        "NixOS VM base must trust the agent user and Agent Harbor Cachix so recipe \
+        "NixOS VM base must trust the agent user and the live public caches so recipe \
          devshell warmup substitutes cached dependencies instead of building them from source"
     );
     assert!(

@@ -13439,6 +13439,12 @@ mod tests {
     /// that creates `link -> <blacklisted host file>` inside its workspace
     /// and then reads `link` must be denied, because in interpose mode the
     /// kernel resolves the link against the real host FS.
+    ///
+    /// Symlink semantics differ on Windows (privileged operation without
+    /// developer mode, no unix `symlink` primitive on `std::fs`), so this
+    /// probe is Unix-only. The equivalent Windows guarantee is covered by
+    /// the WinFsp-host blacklist path in `agentfs-winfsp-host` E2E tests.
+    #[cfg(unix)]
     #[test]
     fn interpose_symlink_to_blacklisted_target_is_denied() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -13453,10 +13459,7 @@ mod tests {
         let work = tmp.path().join("work");
         std::fs::create_dir_all(&work).unwrap();
         let link = work.join("link");
-        #[cfg(unix)]
         std::os::unix::fs::symlink(&secret_file, &link).unwrap();
-        #[cfg(not(unix))]
-        return; // symlink semantics differ; the probe is Unix-focused.
 
         // Build an interpose-mode FsCore whose blacklist names the secret
         // directory by its real path.
