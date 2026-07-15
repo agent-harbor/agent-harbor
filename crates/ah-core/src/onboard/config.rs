@@ -127,8 +127,10 @@ pub fn persist_selections(selections: &UserSelections) -> Result<(), OnboardConf
     );
 
     // Serialize back to TOML with header
-    let serialized = toml::to_string_pretty(&table)
-        .map_err(|e| OnboardConfigError::TomlSerialize { source: Box::new(e) })?;
+    let serialized =
+        toml::to_string_pretty(&table).map_err(|e| OnboardConfigError::TomlSerialize {
+            source: Box::new(e),
+        })?;
 
     let mut output = String::new();
     writeln!(&mut output, "# Agent Harbor Configuration").unwrap();

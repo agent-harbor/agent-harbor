@@ -305,7 +305,8 @@ fn ensure_socket_dir(base_dir: &std::path::Path) {
                 e
             );
         }
-        Ok(()) => {
+        Ok(()) =>
+        {
             #[cfg(unix)]
             if let Err(e) = set_owner_only_socket_dir_permissions(base_dir) {
                 tracing::warn!(
