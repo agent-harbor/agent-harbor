@@ -7368,7 +7368,7 @@ exit {}
         fn git_worktree_root(&self) -> PathBuf {
             #[cfg(target_os = "macos")]
             {
-                return self._home.path().join("Library/Caches/ah/git-worktrees");
+                self._home.path().join("Library/Caches/ah/git-worktrees")
             }
             #[cfg(not(target_os = "macos"))]
             {
